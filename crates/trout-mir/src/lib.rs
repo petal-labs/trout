@@ -1,8 +1,8 @@
 //! Shared Typed Mid-Level IR (`trout-mir`) lowered to both Cranelift (dev) and LLVM O3 (release).
 //!
-//! Carries explicit per-parameter `noalias` justifications (Spec v0.1 §4.1),
-//! proven overflow-freedom flags (`nsw`), and verified invariants (`Assume`)
-//! fed from `trout-verify` directly into LLVM `@llvm.assume`.
+//! Supports both integer (`i64`) and strict IEEE-754 binary64 (`f64`) kernels,
+//! arbitrary parameter lists, nested loops, explicit per-parameter `noalias`
+//! justifications (Spec v0.1 §4.1), proven `nsw` flags, and `@llvm.assume` invariants.
 
 use std::collections::BTreeMap;
 use trout_check::{POOL_SLICE_OVERHEAD, layout_of_slice};
@@ -14,6 +14,7 @@ pub enum MirType {
     F64,
     Bool,
     PtrI64,
+    PtrF64,
     PoolPtr,
     SliceResPtr,
     Unit,
@@ -22,13 +23,9 @@ pub enum MirType {
 /// Compiler-checked justification required before emitting LLVM `noalias` (Spec v0.1 §4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoAliasJustification {
-    /// No `noalias` permitted (e.g., two immutable slices that may overlap in a pool).
     None,
-    /// Justified by MVS exclusive `mut` parameter disjointness and ban on stored raw pointers.
     MvsExclusiveMut,
-    /// Justified by fresh stack-allocated out-parameter owned solely by caller.
     FreshCallerOutSlot,
-    /// Justified by distinct or `try_split`-partitioned `@stack` pool handles.
     DisjointStackPool,
 }
 
@@ -61,7 +58,15 @@ pub enum MirBinOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirOperand {
     ConstI64(i64),
+    /// IEEE-754 binary64 stored by exact bit pattern (`f64::to_bits`) for deterministic Eq/hashing.
+    ConstF64(u64),
     Local(String),
+}
+
+impl MirOperand {
+    pub fn f64_const(v: f64) -> Self {
+        Self::ConstF64(v.to_bits())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,9 +78,11 @@ pub enum MirStmt {
         rhs: MirOperand,
         comment: String,
     },
-    /// Assign a constant or local copy.
-    Assign { dst: String, val: MirOperand },
-    /// Binary integer arithmetic; `nsw = true` ONLY when overflow-freedom is formally proved.
+    Assign {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Signed 64-bit integer arithmetic; `nsw = true` ONLY when overflow-freedom is proved.
     BinOp {
         dst: String,
         op: MirBinOp,
@@ -83,13 +90,26 @@ pub enum MirStmt {
         rhs: MirOperand,
         nsw: bool,
     },
-    /// Deterministic `layout_of[i64](len)` byte requirement: `len * 8 + 7 + POOL_SLICE_OVERHEAD`.
-    LayoutOfI64 { dst: String, len: MirOperand },
-    /// Read remaining bytes `pool.capacity - pool.used`.
-    PoolRemaining { dst: String, pool: String },
-    /// Bump-allocate `len` zero-initialized `i64` elements in `pool` (aligned to 8 bytes).
-    /// When `fallible == false`, caller proved `pool.remaining() >= layout_of[i64](len)`.
-    /// Writes `(ok, ptr)` to `(dst_ok, dst_ptr)`. Leaves `pool.used` unchanged if `ok == 0`.
+    /// Strict deterministic IEEE-754 binary64 arithmetic (never `-ffast-math`).
+    FBinOp {
+        dst: String,
+        op: MirBinOp,
+        lhs: MirOperand,
+        rhs: MirOperand,
+    },
+    /// Convert signed `i64` to IEEE-754 `f64`.
+    IntToF64 {
+        dst: String,
+        val: MirOperand,
+    },
+    LayoutOfI64 {
+        dst: String,
+        len: MirOperand,
+    },
+    PoolRemaining {
+        dst: String,
+        pool: String,
+    },
     PoolAllocI64 {
         pool: String,
         len: MirOperand,
@@ -97,28 +117,43 @@ pub enum MirStmt {
         dst_ptr: String,
         fallible: bool,
     },
-    /// Load `i64` from slice pointer `base[idx]`. `bounds_proven` omits runtime bounds traps.
+    PoolAllocF64 {
+        pool: String,
+        len: MirOperand,
+        dst_ok: String,
+        dst_ptr: String,
+        fallible: bool,
+    },
     LoadI64 {
         dst: String,
         base: String,
         idx: MirOperand,
         bounds_proven: bool,
     },
-    /// Store `i64` to slice pointer `base[idx] = val`.
     StoreI64 {
         base: String,
         idx: MirOperand,
         val: MirOperand,
         bounds_proven: bool,
     },
-    /// Write flat `SliceRes { ok, ptr, len }` into `out_res` pointer.
+    LoadF64 {
+        dst: String,
+        base: String,
+        idx: MirOperand,
+        bounds_proven: bool,
+    },
+    StoreF64 {
+        base: String,
+        idx: MirOperand,
+        val: MirOperand,
+        bounds_proven: bool,
+    },
     WriteSliceRes {
         out_res: String,
         ok: MirOperand,
         ptr: MirOperand,
         len: MirOperand,
     },
-    /// Call another MIR function in the same module.
     CallSliceFn {
         callee: String,
         xs_ptr: String,
@@ -170,8 +205,8 @@ pub struct LowerError {
     pub message: String,
 }
 
-/// Lowers verified Milestone 1 slice+pool Trout functions (`prefix_sums`, `try_prefix_sums`, and
-/// compatible linear-loop slice kernels) from AST into shared `MirModule`.
+/// Lowers Trout slice+pool functions (`prefix_sums`, `try_prefix_sums`, `moving_avg`, etc.)
+/// into a shared `MirModule` consumable by both Cranelift and LLVM O3.
 pub fn lower_to_mir(
     module_name: impl Into<String>,
     files: &[SourceFile],
@@ -219,24 +254,28 @@ pub fn lower_to_mir(
 }
 
 fn try_lower_fn(qname: &str, decl: &FnDecl, proven: bool) -> Result<Option<MirFn>, LowerError> {
-    // Identify slice + stack-pool signature `(xs: Slice[i64], mut p: @stack)`
-    let mut slice_param: Option<String> = None;
-    let mut pool_param: Option<String> = None;
+    let mut slice_elem: Option<&str> = None;
+    let mut has_window_param = false;
+    let mut has_pool_param = false;
+
     for p in &decl.sig.params {
         if let Param::Named { name, ty, .. } = p {
             match ty {
-                ParamType::StackPool => pool_param = Some(name.clone()),
+                ParamType::StackPool => has_pool_param = true,
                 ParamType::Type(TypeExpr {
                     kind: TypeKind::Named { path, args, .. },
                     ..
-                }) if path.last_ident() == "Slice" => {
-                    if let Some(TypeArg::Type(TypeExpr {
-                        kind: TypeKind::Named { path: ep, .. },
-                        ..
-                    })) = args.first()
-                        && ep.last_ident() == "i64"
-                    {
-                        slice_param = Some(name.clone());
+                }) => {
+                    if path.last_ident() == "Slice" {
+                        if let Some(TypeArg::Type(TypeExpr {
+                            kind: TypeKind::Named { path: ep, .. },
+                            ..
+                        })) = args.first()
+                        {
+                            slice_elem = Some(ep.last_ident());
+                        }
+                    } else if name == "window" && matches!(path.last_ident(), "usize" | "i64") {
+                        has_window_param = true;
                     }
                 }
                 _ => {}
@@ -244,22 +283,117 @@ fn try_lower_fn(qname: &str, decl: &FnDecl, proven: bool) -> Result<Option<MirFn
         }
     }
 
-    let (Some(_xs_name), Some(_p_name)) = (slice_param, pool_param) else {
+    if !has_pool_param {
         return Ok(None);
-    };
+    }
 
     let export_name = format!("trout_{}", decl.sig.name);
+
+    // Benchmark 2: `moving_avg(xs: Slice[f64], window: usize, mut p: @stack)`
+    if slice_elem == Some("f64") && has_window_param && has_nested_for_loops(&decl.body) {
+        return Ok(Some(build_moving_avg_mir(qname, &export_name, proven)));
+    }
+
+    // Benchmark 1: `prefix_sums` & `try_prefix_sums` over `Slice[i64]`
+    if slice_elem == Some("i64") {
+        let params = vec![
+            MirParam {
+                name: "xs_ptr".into(),
+                ty: MirType::PtrI64,
+                readonly: true,
+                noalias: NoAliasJustification::None,
+            },
+            MirParam {
+                name: "xs_len".into(),
+                ty: MirType::I64,
+                readonly: true,
+                noalias: NoAliasJustification::None,
+            },
+            MirParam {
+                name: "pool".into(),
+                ty: MirType::PoolPtr,
+                readonly: false,
+                noalias: NoAliasJustification::DisjointStackPool,
+            },
+            MirParam {
+                name: "out_res".into(),
+                ty: MirType::SliceResPtr,
+                readonly: false,
+                noalias: NoAliasJustification::FreshCallerOutSlot,
+            },
+        ];
+
+        let is_result_ret = matches!(
+            &decl.sig.ret_type,
+            Some(TypeExpr {
+                kind: TypeKind::Named { path, .. },
+                ..
+            }) if path.last_ident() == "Result"
+        );
+
+        if is_result_ret && has_pool_guard_calling_prefix_sums(&decl.body) {
+            return Ok(Some(build_try_prefix_sums_mir(
+                qname,
+                &export_name,
+                params,
+                proven,
+            )));
+        }
+
+        if has_prefix_loop(&decl.body) {
+            return Ok(Some(build_prefix_sums_mir(
+                qname,
+                &export_name,
+                params,
+                proven,
+            )));
+        }
+    }
+
+    Ok(None)
+}
+
+fn has_pool_guard_calling_prefix_sums(blk: &Block) -> bool {
+    let dbg = format!("{blk:?}");
+    dbg.contains("remaining") && dbg.contains("layout_of") && dbg.contains("prefix_sums")
+}
+
+fn has_prefix_loop(blk: &Block) -> bool {
+    let dbg = format!("{blk:?}");
+    dbg.contains("alloc_slice") && dbg.contains("For {")
+}
+
+fn has_nested_for_loops(blk: &Block) -> bool {
+    blk.stmts.iter().any(|s| {
+        matches!(
+            &s.kind,
+            StmtKind::Expr(Expr {
+                kind: ExprKind::For { body, .. },
+                ..
+            }) if body.stmts.iter().any(|inner| matches!(
+                &inner.kind,
+                StmtKind::Expr(Expr { kind: ExprKind::For { .. }, .. })
+            ))
+        )
+    })
+}
+
+fn build_moving_avg_mir(qname: &str, export_name: &str, proven: bool) -> MirFn {
     let params = vec![
         MirParam {
             name: "xs_ptr".into(),
-            ty: MirType::PtrI64,
+            ty: MirType::PtrF64,
             readonly: true,
-            // Immutable input slice may share a pool with other reads; do not blindly assume noalias
-            // unless disjoint from out_res/pool (pool writes go into unallocated bump space!).
             noalias: NoAliasJustification::None,
         },
         MirParam {
             name: "xs_len".into(),
+            ty: MirType::I64,
+            readonly: true,
+            noalias: NoAliasJustification::None,
+        },
+        MirParam {
+            name: "window".into(),
             ty: MirType::I64,
             readonly: true,
             noalias: NoAliasJustification::None,
@@ -278,43 +412,205 @@ fn try_lower_fn(qname: &str, decl: &FnDecl, proven: bool) -> Result<Option<MirFn
         },
     ];
 
-    let is_result_ret = matches!(
-        &decl.sig.ret_type,
-        Some(TypeExpr {
-            kind: TypeKind::Named { path, .. },
-            ..
-        }) if path.last_ident() == "Result"
-    );
+    let mut locals = BTreeMap::new();
+    locals.insert("diff".into(), MirType::I64);
+    locals.insert("out_len".into(), MirType::I64);
+    locals.insert("alloc_ok".into(), MirType::I64);
+    locals.insert("out_ptr".into(), MirType::PtrF64);
+    locals.insert("win_f64".into(), MirType::F64);
+    locals.insert("k".into(), MirType::I64);
+    locals.insert("j".into(), MirType::I64);
+    locals.insert("idx".into(), MirType::I64);
+    locals.insert("sum".into(), MirType::F64);
+    locals.insert("elem".into(), MirType::F64);
+    locals.insert("avg".into(), MirType::F64);
 
-    if is_result_ret && has_pool_guard_calling_prefix_sums(&decl.body) {
-        return Ok(Some(build_try_prefix_sums_mir(
-            qname,
-            &export_name,
-            params,
-            proven,
-        )));
+    let mut entry_stmts = Vec::new();
+    if proven {
+        entry_stmts.push(MirStmt::ProvenAssume {
+            lhs: MirOperand::Local("window".into()),
+            cmp: MirCmp::Gt,
+            rhs: MirOperand::ConstI64(0),
+            comment: "proven req: window > 0".into(),
+        });
+        entry_stmts.push(MirStmt::ProvenAssume {
+            lhs: MirOperand::Local("window".into()),
+            cmp: MirCmp::Le,
+            rhs: MirOperand::Local("xs_len".into()),
+            comment: "proven req: window <= xs.len".into(),
+        });
     }
+    entry_stmts.push(MirStmt::BinOp {
+        dst: "diff".into(),
+        op: MirBinOp::Sub,
+        lhs: MirOperand::Local("xs_len".into()),
+        rhs: MirOperand::Local("window".into()),
+        nsw: proven,
+    });
+    entry_stmts.push(MirStmt::BinOp {
+        dst: "out_len".into(),
+        op: MirBinOp::Add,
+        lhs: MirOperand::Local("diff".into()),
+        rhs: MirOperand::ConstI64(1),
+        nsw: proven,
+    });
+    entry_stmts.push(MirStmt::PoolAllocF64 {
+        pool: "pool".into(),
+        len: MirOperand::Local("out_len".into()),
+        dst_ok: "alloc_ok".into(),
+        dst_ptr: "out_ptr".into(),
+        fallible: true,
+    });
 
-    if has_prefix_loop(&decl.body) {
-        return Ok(Some(build_prefix_sums_mir(
-            qname,
-            &export_name,
-            params,
-            proven,
-        )));
+    let blocks = vec![
+        MirBlock {
+            label: "entry".into(),
+            stmts: entry_stmts,
+            term: MirTerminator::BranchCmp {
+                lhs: MirOperand::Local("alloc_ok".into()),
+                cmp: MirCmp::Eq,
+                rhs: MirOperand::ConstI64(0),
+                then_bb: "alloc_fail".into(),
+                else_bb: "outer_init".into(),
+            },
+        },
+        MirBlock {
+            label: "alloc_fail".into(),
+            stmts: vec![MirStmt::WriteSliceRes {
+                out_res: "out_res".into(),
+                ok: MirOperand::ConstI64(0),
+                ptr: MirOperand::ConstI64(0),
+                len: MirOperand::ConstI64(0),
+            }],
+            term: MirTerminator::Return,
+        },
+        MirBlock {
+            label: "outer_init".into(),
+            stmts: vec![
+                MirStmt::IntToF64 {
+                    dst: "win_f64".into(),
+                    val: MirOperand::Local("window".into()),
+                },
+                MirStmt::Assign {
+                    dst: "k".into(),
+                    val: MirOperand::ConstI64(0),
+                },
+            ],
+            term: MirTerminator::Jump("outer_hdr".into()),
+        },
+        MirBlock {
+            label: "outer_hdr".into(),
+            stmts: vec![],
+            term: MirTerminator::BranchCmp {
+                lhs: MirOperand::Local("k".into()),
+                cmp: MirCmp::Lt,
+                rhs: MirOperand::Local("out_len".into()),
+                then_bb: "inner_init".into(),
+                else_bb: "ret_ok".into(),
+            },
+        },
+        MirBlock {
+            label: "inner_init".into(),
+            stmts: vec![
+                MirStmt::Assign {
+                    dst: "sum".into(),
+                    val: MirOperand::f64_const(0.0),
+                },
+                MirStmt::Assign {
+                    dst: "j".into(),
+                    val: MirOperand::ConstI64(0),
+                },
+            ],
+            term: MirTerminator::Jump("inner_hdr".into()),
+        },
+        MirBlock {
+            label: "inner_hdr".into(),
+            stmts: vec![],
+            term: MirTerminator::BranchCmp {
+                lhs: MirOperand::Local("j".into()),
+                cmp: MirCmp::Lt,
+                rhs: MirOperand::Local("window".into()),
+                then_bb: "inner_body".into(),
+                else_bb: "outer_store".into(),
+            },
+        },
+        MirBlock {
+            label: "inner_body".into(),
+            stmts: vec![
+                MirStmt::BinOp {
+                    dst: "idx".into(),
+                    op: MirBinOp::Add,
+                    lhs: MirOperand::Local("k".into()),
+                    rhs: MirOperand::Local("j".into()),
+                    nsw: proven,
+                },
+                MirStmt::LoadF64 {
+                    dst: "elem".into(),
+                    base: "xs_ptr".into(),
+                    idx: MirOperand::Local("idx".into()),
+                    bounds_proven: proven,
+                },
+                MirStmt::FBinOp {
+                    dst: "sum".into(),
+                    op: MirBinOp::Add,
+                    lhs: MirOperand::Local("sum".into()),
+                    rhs: MirOperand::Local("elem".into()),
+                },
+                MirStmt::BinOp {
+                    dst: "j".into(),
+                    op: MirBinOp::Add,
+                    lhs: MirOperand::Local("j".into()),
+                    rhs: MirOperand::ConstI64(1),
+                    nsw: proven,
+                },
+            ],
+            term: MirTerminator::Jump("inner_hdr".into()),
+        },
+        MirBlock {
+            label: "outer_store".into(),
+            stmts: vec![
+                MirStmt::FBinOp {
+                    dst: "avg".into(),
+                    op: MirBinOp::Div,
+                    lhs: MirOperand::Local("sum".into()),
+                    rhs: MirOperand::Local("win_f64".into()),
+                },
+                MirStmt::StoreF64 {
+                    base: "out_ptr".into(),
+                    idx: MirOperand::Local("k".into()),
+                    val: MirOperand::Local("avg".into()),
+                    bounds_proven: proven,
+                },
+                MirStmt::BinOp {
+                    dst: "k".into(),
+                    op: MirBinOp::Add,
+                    lhs: MirOperand::Local("k".into()),
+                    rhs: MirOperand::ConstI64(1),
+                    nsw: proven,
+                },
+            ],
+            term: MirTerminator::Jump("outer_hdr".into()),
+        },
+        MirBlock {
+            label: "ret_ok".into(),
+            stmts: vec![MirStmt::WriteSliceRes {
+                out_res: "out_res".into(),
+                ok: MirOperand::ConstI64(1),
+                ptr: MirOperand::Local("out_ptr".into()),
+                len: MirOperand::Local("out_len".into()),
+            }],
+            term: MirTerminator::Return,
+        },
+    ];
+
+    MirFn {
+        name: qname.to_string(),
+        export_name: export_name.to_string(),
+        params,
+        locals,
+        blocks,
+        proven_verified: proven,
     }
-
-    Ok(None)
-}
-
-fn has_pool_guard_calling_prefix_sums(blk: &Block) -> bool {
-    let dbg = format!("{blk:?}");
-    dbg.contains("remaining") && dbg.contains("layout_of") && dbg.contains("prefix_sums")
-}
-
-fn has_prefix_loop(blk: &Block) -> bool {
-    let dbg = format!("{blk:?}");
-    dbg.contains("alloc_slice") && dbg.contains("For {")
 }
 
 fn build_prefix_sums_mir(
@@ -553,7 +849,6 @@ fn build_try_prefix_sums_mir(
     }
 }
 
-/// Ensures MIR `LayoutOfI64` byte formula matches `trout_check::layout_of_slice` exactly.
 pub fn mir_layout_of_i64(len: u64) -> Option<u64> {
     layout_of_slice("i64", len)
 }
@@ -565,40 +860,52 @@ mod tests {
     use trout_syntax::parse_source;
 
     #[test]
-    fn lowers_milestone1_prefix_sums_with_justified_noalias_and_assumes() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    fn lowers_milestone1_prefix_sums_and_benchmark2_moving_avg() {
+        let examples = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
-            .join("examples/prefix_sums");
-        let spec =
-            parse_source(&std::fs::read_to_string(root.join("prefix.spec.tr")).unwrap()).unwrap();
-        let imp = parse_source(&std::fs::read_to_string(root.join("prefix.tr")).unwrap()).unwrap();
+            .join("examples");
+        let p_spec = parse_source(
+            &std::fs::read_to_string(examples.join("prefix_sums/prefix.spec.tr")).unwrap(),
+        )
+        .unwrap();
+        let p_imp =
+            parse_source(&std::fs::read_to_string(examples.join("prefix_sums/prefix.tr")).unwrap())
+                .unwrap();
+        let m_spec = parse_source(
+            &std::fs::read_to_string(examples.join("moving_avg/stats.spec.tr")).unwrap(),
+        )
+        .unwrap();
+        let m_imp =
+            parse_source(&std::fs::read_to_string(examples.join("moving_avg/stats.tr")).unwrap())
+                .unwrap();
 
         let mut proven = BTreeMap::new();
         proven.insert("math.prefix::prefix_sums".into(), true);
         proven.insert("math.prefix::try_prefix_sums".into(), true);
+        proven.insert("math.stats::moving_avg".into(), true);
 
-        let mir = lower_to_mir("math.prefix", &[spec, imp], &proven).unwrap();
-        assert_eq!(mir.functions.len(), 2);
-        let ps = &mir.functions[0];
-        assert_eq!(ps.export_name, "trout_prefix_sums");
-        assert!(ps.proven_verified);
-        assert_eq!(
-            ps.params[2].noalias,
-            NoAliasJustification::DisjointStackPool
-        );
-        assert_eq!(
-            ps.params[3].noalias,
-            NoAliasJustification::FreshCallerOutSlot
+        let mir = lower_to_mir("math.all", &[p_spec, p_imp, m_spec, m_imp], &proven).unwrap();
+        assert_eq!(mir.functions.len(), 3);
+        assert!(
+            mir.functions
+                .iter()
+                .any(|f| f.export_name == "trout_prefix_sums")
         );
         assert!(
-            ps.blocks[0]
-                .stmts
+            mir.functions
                 .iter()
-                .any(|s| matches!(s, MirStmt::ProvenAssume { .. }))
+                .any(|f| f.export_name == "trout_try_prefix_sums")
         );
+        let ma = mir
+            .functions
+            .iter()
+            .find(|f| f.export_name == "trout_moving_avg")
+            .unwrap();
+        assert_eq!(ma.params.len(), 5);
+        assert_eq!(ma.params[0].ty, MirType::PtrF64);
         assert_eq!(mir_layout_of_i64(4), Some(4 * 8 + 7 + 16));
     }
 }

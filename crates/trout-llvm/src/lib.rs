@@ -79,7 +79,9 @@ fn emit_fn(out: &mut String, mfn: &MirFn, pool_overhead: u64) {
                 MirType::I64 => "i64",
                 MirType::F64 => "double",
                 MirType::Bool => "i1",
-                MirType::PtrI64 | MirType::PoolPtr | MirType::SliceResPtr => "ptr",
+                MirType::PtrI64 | MirType::PtrF64 | MirType::PoolPtr | MirType::SliceResPtr => {
+                    "ptr"
+                }
                 MirType::Unit => "void",
             };
             if base_ty == "ptr" {
@@ -138,8 +140,8 @@ fn emit_fn(out: &mut String, mfn: &MirFn, pool_overhead: u64) {
                     let _ = writeln!(out, "  call void @llvm.assume(i1 {cond})");
                 }
                 MirStmt::Assign { dst, val } => {
-                    let v = load_operand(out, val, &mfn.locals, &mut next_tmp);
                     let ty = mir_ty_to_llvm(mfn.locals[dst]);
+                    let v = load_typed_operand(out, val, ty, &mfn.locals, &mut next_tmp);
                     let _ = writeln!(out, "  store {ty} {v}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::BinOp {
@@ -161,6 +163,26 @@ fn emit_fn(out: &mut String, mfn: &MirFn, pool_overhead: u64) {
                     };
                     let _ = writeln!(out, "  {res} = {inst} i64 {l}, {r}");
                     let _ = writeln!(out, "  store i64 {res}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::FBinOp { dst, op, lhs, rhs } => {
+                    // Strict deterministic IEEE-754 binary64 (no `fast` math flags per Spec §3.1)
+                    let l = load_typed_operand(out, lhs, "double", &mfn.locals, &mut next_tmp);
+                    let r = load_typed_operand(out, rhs, "double", &mfn.locals, &mut next_tmp);
+                    let res = next_tmp();
+                    let inst = match op {
+                        MirBinOp::Add => "fadd",
+                        MirBinOp::Sub => "fsub",
+                        MirBinOp::Mul => "fmul",
+                        MirBinOp::Div => "fdiv",
+                    };
+                    let _ = writeln!(out, "  {res} = {inst} double {l}, {r}");
+                    let _ = writeln!(out, "  store double {res}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::IntToF64 { dst, val } => {
+                    let i = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let f = next_tmp();
+                    let _ = writeln!(out, "  {f} = sitofp i64 {i} to double");
+                    let _ = writeln!(out, "  store double {f}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::LayoutOfI64 { dst, len } => {
                     let n = load_operand(out, len, &mfn.locals, &mut next_tmp);
@@ -190,6 +212,13 @@ fn emit_fn(out: &mut String, mfn: &MirFn, pool_overhead: u64) {
                     let _ = writeln!(out, "  store i64 {rem}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::PoolAllocI64 {
+                    pool,
+                    len,
+                    dst_ok,
+                    dst_ptr,
+                    ..
+                }
+                | MirStmt::PoolAllocF64 {
                     pool,
                     len,
                     dst_ok,
@@ -290,6 +319,29 @@ fn emit_fn(out: &mut String, mfn: &MirFn, pool_overhead: u64) {
                     );
                     let _ = writeln!(out, "  store i64 {v}, ptr {gep}, align 8");
                 }
+                MirStmt::LoadF64 { dst, base, idx, .. } => {
+                    let bptr = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let gep = next_tmp();
+                    let val = next_tmp();
+                    let _ = writeln!(
+                        out,
+                        "  {gep} = getelementptr inbounds double, ptr {bptr}, i64 {i}"
+                    );
+                    let _ = writeln!(out, "  {val} = load double, ptr {gep}, align 8");
+                    let _ = writeln!(out, "  store double {val}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::StoreF64 { base, idx, val, .. } => {
+                    let bptr = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let v = load_typed_operand(out, val, "double", &mfn.locals, &mut next_tmp);
+                    let gep = next_tmp();
+                    let _ = writeln!(
+                        out,
+                        "  {gep} = getelementptr inbounds double, ptr {bptr}, i64 {i}"
+                    );
+                    let _ = writeln!(out, "  store double {v}, ptr {gep}, align 8");
+                }
                 MirStmt::WriteSliceRes {
                     out_res,
                     ok,
@@ -300,7 +352,7 @@ fn emit_fn(out: &mut String, mfn: &MirFn, pool_overhead: u64) {
                     let v_ptr = match ptr {
                         MirOperand::ConstI64(0) => "null".to_string(),
                         MirOperand::Local(n) => load_ptr(out, n, &mfn.locals, &mut next_tmp),
-                        MirOperand::ConstI64(_) => "null".to_string(),
+                        MirOperand::ConstI64(_) | MirOperand::ConstF64(_) => "null".to_string(),
                     };
                     let v_len = load_operand(out, len, &mfn.locals, &mut next_tmp);
                     let p0 = next_tmp();
@@ -370,12 +422,23 @@ fn load_operand(
     locals: &std::collections::BTreeMap<String, MirType>,
     next_tmp: &mut impl FnMut() -> String,
 ) -> String {
+    load_typed_operand(out, op, "i64", locals, next_tmp)
+}
+
+fn load_typed_operand(
+    out: &mut String,
+    op: &MirOperand,
+    ty: &str,
+    locals: &std::collections::BTreeMap<String, MirType>,
+    next_tmp: &mut impl FnMut() -> String,
+) -> String {
     match op {
         MirOperand::ConstI64(n) => n.to_string(),
+        MirOperand::ConstF64(bits) => format!("0x{bits:016X}"),
         MirOperand::Local(name) => {
             if locals.contains_key(name) {
                 let t = next_tmp();
-                let _ = writeln!(out, "  {t} = load i64, ptr %{name}.slot, align 8");
+                let _ = writeln!(out, "  {t} = load {ty}, ptr %{name}.slot, align 8");
                 t
             } else {
                 format!("%{name}")
@@ -404,7 +467,7 @@ fn mir_ty_to_llvm(ty: MirType) -> &'static str {
         MirType::I64 => "i64",
         MirType::F64 => "double",
         MirType::Bool => "i1",
-        MirType::PtrI64 | MirType::PoolPtr | MirType::SliceResPtr => "ptr",
+        MirType::PtrI64 | MirType::PtrF64 | MirType::PoolPtr | MirType::SliceResPtr => "ptr",
         MirType::Unit => "void",
     }
 }

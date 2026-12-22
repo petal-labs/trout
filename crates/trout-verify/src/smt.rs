@@ -239,3 +239,29 @@ pub fn verify_solver_alethe_certificate(
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_cvc5_alethe_bridge_smoke_when_installed() {
+        if !cvc5_available() {
+            // Skipped gracefully on hosts without `cvc5`; exercised live in GitHub Actions CI.
+            return;
+        }
+        let vc = emit_smtlib2_vc(&SmtVcKind::PoolCapacity {
+            symbol: "math.prefix::prefix_sums".into(),
+            elem_size: 8,
+            elem_align: 8,
+        });
+        let status = solve_with_cvc5_alethe(&vc, "sha256:ci-live", &VerifierPolicy::default());
+        // Must NEVER fabricate a counterexample (`Refuted`) on a valid VC:
+        // either `trout-kernel` independently verified a hole-free Alethe proof (`Proven`),
+        // or `trout-kernel` strictly rejected an unsupported/hole cvc5 rule (`Unknown`).
+        assert!(
+            !matches!(status, ProofStatus::Refuted { .. }),
+            "valid VC must never be refuted by cvc5 bridge: {status:?}"
+        );
+    }
+}

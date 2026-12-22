@@ -11,7 +11,7 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, Clippy, Tests, Differential Backends & LSP/MCP
+    name: Format, Clippy, Tests, Differential Backends, DST & Live cvc5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +21,12 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Verify clang availability for LLVM O3 differential tests
-        run: clang --version
+      - name: Install cvc5 for Tier 1 SMT Alethe bridge verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cvc5
+          cvc5 --version
+          clang --version
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -30,7 +34,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run full workspace unit, CLI, LSP/MCP, and 3-way differential tests
+      - name: Run full workspace unit, CLI, LSP/MCP, DST, cvc5, and 3-way differential tests
         run: cargo test --workspace -- --nocapture
 
       - name: Milestone 1 format round-trip gate
@@ -39,5 +43,8 @@ jobs:
       - name: Milestone 1 formal verification gate
         run: cargo run -p trout-cli -- verify --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
 
-      - name: Dual backend LLVM O3 IR emission gate
-        run: cargo run -p trout-cli -- build --backend llvm --emit-ir examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
+      - name: Deterministic simulation gate (fetch_context retry + cancel ack)
+        run: cargo run -p trout-cli -- sim --seed 0xA1B2C3D4 --json
+
+      - name: Dual backend compile-latency benchmark gate
+        run: cargo run -p trout-cli -- bench --iters 3 --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr

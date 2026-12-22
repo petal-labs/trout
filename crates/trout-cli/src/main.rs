@@ -14,6 +14,7 @@ use trout_db::TroutDb;
 use trout_kernel::{JsonVal, ProofStatus};
 use trout_llvm::{compile_mir_to_o3_object, emit_llvm_ir};
 use trout_mir::lower_to_mir;
+use trout_runtime::run_canonical_planner_sim;
 use trout_syntax::{format_file, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
 
@@ -29,6 +30,8 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "sim" => cmd_sim(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
         "query" => cmd_query(&args[1..]),
         "lsp" => cmd_lsp(),
@@ -48,7 +51,9 @@ fn print_usage() {
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] <files...>\n\
          \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] <files...>\n\
-         \x20 trout build [--backend cranelift|llvm] [--emit-ir] [-o OUT.o] <files...>\n\
+         \x20 trout build [--backend cranelift|llvm] [--emit-ir] [--allow-unverified] [-o OUT.o] <files...>\n\
+         \x20 trout sim [--seed U64] [--json]\n\
+         \x20 trout bench [--iters N] [--json] <files...>\n\
          \x20 trout spec lock <files...> [-o trout.lock.spec]\n\
          \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] <files...>\n\
          \x20 trout lsp\n\
@@ -314,6 +319,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut backend = "cranelift".to_string();
     let mut emit_ir = false;
+    let mut allow_unverified = false;
     let mut out_path: Option<PathBuf> = None;
     let mut paths = Vec::new();
 
@@ -331,6 +337,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
             "--release" => backend = "llvm".to_string(),
             "--emit-ir" => emit_ir = true,
+            "--allow-unverified" => allow_unverified = true,
             "-o" => {
                 i += 1;
                 out_path = args.get(i).map(PathBuf::from);
@@ -359,7 +366,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
     let mut proven = BTreeMap::new();
     for r in &reports {
-        if !r.overall.is_proven() {
+        if !r.overall.is_proven() && !allow_unverified {
             eprintln!(
                 "error: refusing to emit verified build — `{}` is `{}`",
                 r.symbol,
@@ -367,7 +374,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        proven.insert(r.symbol.clone(), true);
+        proven.insert(r.symbol.clone(), r.overall.is_proven());
     }
 
     let mir = match lower_to_mir("trout_module", &files, &proven) {
@@ -456,6 +463,172 @@ fn cmd_build(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_sim(args: &[String]) -> ExitCode {
+    let mut seed: u64 = 0xA1B2_C3D4;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--seed" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("error: `--seed` requires a u64 (decimal or 0x hex)");
+                    return ExitCode::FAILURE;
+                };
+                let parsed =
+                    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+                        u64::from_str_radix(&hex.replace('_', ""), 16)
+                    } else {
+                        raw.replace('_', "").parse::<u64>()
+                    };
+                match parsed {
+                    Ok(s) => seed = s,
+                    Err(e) => {
+                        eprintln!("error: invalid `--seed` `{raw}`: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            other => {
+                eprintln!("error: unknown `trout sim` flag `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let (_, trace_a) = run_canonical_planner_sim(seed);
+    let (_, trace_b) = run_canonical_planner_sim(seed);
+    let deterministic = trace_a == trace_b;
+
+    if json {
+        let mut root = BTreeMap::new();
+        root.insert("deterministic".into(), JsonVal::Bool(deterministic));
+        root.insert("trace".into(), trace_a.to_json());
+        println!("{}", JsonVal::Object(root).to_pretty_string());
+    } else {
+        println!(
+            "sim seed=0x{seed:x} deterministic={deterministic} elapsed={}ms retries={} cancel_acked={} reclaim_after_ack={} leaked_handles={} outcome={}",
+            trace_a.elapsed_virtual_ms,
+            trace_a.retried_count,
+            trace_a.cancelled_acked,
+            trace_a.reclaim_after_ack,
+            trace_a.leaked_handles,
+            trace_a.outcome
+        );
+    }
+
+    if deterministic && trace_a.reclaim_after_ack && trace_a.leaked_handles == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_bench(args: &[String]) -> ExitCode {
+    let mut iters: usize = 3;
+    let mut json = false;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--iters" => {
+                i += 1;
+                if let Some(n) = args.get(i).and_then(|s| s.parse::<usize>().ok())
+                    && n > 0
+                {
+                    iters = n;
+                } else {
+                    eprintln!("error: `--iters` requires a positive integer");
+                    return ExitCode::FAILURE;
+                }
+            }
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = db.files();
+    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    let mut proven = BTreeMap::new();
+    for r in &reports {
+        proven.insert(r.symbol.clone(), r.overall.is_proven());
+    }
+    let mir = match lower_to_mir("trout_bench", &files, &proven) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("MIR error: {}", e.message);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut cl_us = Vec::with_capacity(iters);
+    let mut ll_us = Vec::with_capacity(iters);
+    let tmp = env::temp_dir().join(format!("trout_bench_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+
+    for _ in 0..iters {
+        match compile_mir_to_object(&mir) {
+            Ok(a) => cl_us.push(a.compile_time.as_micros() as i128),
+            Err(e) => {
+                eprintln!("{e}");
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+        }
+        match compile_mir_to_o3_object(&mir, &tmp) {
+            Ok(a) => ll_us.push(a.compile_time.as_micros() as i128),
+            Err(e) => {
+                eprintln!("{e}");
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+
+    let cl_cold = cl_us[0];
+    let ll_cold = ll_us[0];
+    cl_us.sort();
+    ll_us.sort();
+    let cl_p50 = cl_us[cl_us.len() / 2];
+    let ll_p50 = ll_us[ll_us.len() / 2];
+
+    if json {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "functions".into(),
+            JsonVal::Int(mir.functions.len() as i128),
+        );
+        root.insert("iterations".into(), JsonVal::Int(iters as i128));
+        root.insert("cranelift_cold_us".into(), JsonVal::Int(cl_cold));
+        root.insert("cranelift_p50_us".into(), JsonVal::Int(cl_p50));
+        root.insert("llvm_o3_cold_us".into(), JsonVal::Int(ll_cold));
+        root.insert("llvm_o3_p50_us".into(), JsonVal::Int(ll_p50));
+        println!("{}", JsonVal::Object(root).to_pretty_string());
+    } else {
+        println!(
+            "bench ({} fn, {} iters): cranelift cold={}us p50={}us | llvm-o3 cold={}us p50={}us",
+            mir.functions.len(),
+            iters,
+            cl_cold,
+            cl_p50,
+            ll_cold,
+            ll_p50
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_lsp() -> ExitCode {
