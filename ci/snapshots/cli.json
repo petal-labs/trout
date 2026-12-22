@@ -1,0 +1,232 @@
+{
+  "bench": {
+    "cranelift_cold_us": "integer",
+    "cranelift_p50_us": "integer",
+    "cranelift_run_p50_us": "integer",
+    "functions": "integer",
+    "iterations": "integer",
+    "llvm_o3_cold_us": "integer",
+    "llvm_o3_p50_us": "integer",
+    "llvm_o3_run_p50_us": "integer",
+    "parity_ok": "boolean"
+  },
+  "build": {
+    "artifact_kind": "string",
+    "backend": "string",
+    "compile_us": "integer",
+    "disk_proof_hits": "integer",
+    "functions": "integer",
+    "lto": "string",
+    "object_cache_hit": "boolean",
+    "output_path": "string",
+    "size_bytes": "integer"
+  },
+  "check": [
+    {
+      "code": "string",
+      "message": "string",
+      "severity": "string",
+      "symbol": "string"
+    }
+  ],
+  "query_effects": {
+    "math.prefix::prefix_sums": [
+      "string"
+    ],
+    "math.prefix::try_prefix_sums": [
+      "string"
+    ]
+  },
+  "query_layout": {
+    "async_frames": {
+      "agent.planner::fetch_context": {
+        "align": "integer",
+        "total_size": "integer"
+      }
+    },
+    "structs": {
+      "Context": {
+        "align": "integer",
+        "size": "integer"
+      }
+    }
+  },
+  "query_proof": [
+    {
+      "cache_key": "string",
+      "cert_hash": "string",
+      "obligations": [
+        {
+          "code": "string",
+          "kind": "string",
+          "message": "string",
+          "status": "string"
+        }
+      ],
+      "spec_closure_hash": "string",
+      "status": "string",
+      "symbol": "string",
+      "tier": "string"
+    }
+  ],
+  "query_surface": [
+    {
+      "contracts": [
+        "string"
+      ],
+      "effects": [
+        "string"
+      ],
+      "pools": [
+        "string"
+      ],
+      "signature": "string",
+      "symbol": "string"
+    }
+  ],
+  "query_trust": [
+    {
+      "detail": "string",
+      "kind": "string",
+      "symbol": "string"
+    }
+  ],
+  "run": {
+    "backend": "string",
+    "compile_us": "integer",
+    "exit_code": "integer",
+    "run_us": "integer",
+    "stderr": "string",
+    "stdout": "string"
+  },
+  "sim": {
+    "deterministic": "boolean",
+    "trace": {
+      "cancelled_acked": "integer",
+      "cancelled_requested": "integer",
+      "elapsed_virtual_ms": "integer",
+      "events": [
+        "string"
+      ],
+      "leaked_handles": "integer",
+      "outcome": "string",
+      "reclaim_after_ack": "boolean",
+      "retried_count": "integer",
+      "scheduler_version": "string",
+      "seed": "integer"
+    }
+  },
+  "test": {
+    "backend": "string",
+    "compile_us": "integer",
+    "failed": "integer",
+    "ok": "boolean",
+    "passed": "integer",
+    "seed": "string",
+    "tests": [
+      {
+        "deterministic": "boolean",
+        "duration_us": "integer",
+        "elapsed_virtual_ms": "integer",
+        "kind": "string",
+        "name": "string",
+        "seed": "string",
+        "status": "string"
+      },
+      {
+        "duration_us": "integer",
+        "exit_code": "integer",
+        "kind": "string",
+        "name": "string",
+        "status": "string",
+        "stderr": "string",
+        "stdout": "string"
+      }
+    ]
+  },
+  "verify": {
+    "check_diagnostics": [],
+    "disk_proof_hits": "integer",
+    "disk_proof_writes": "integer",
+    "lock_violations": [],
+    "reports": [
+      {
+        "cache_key": "string",
+        "cert_hash": "string",
+        "obligations": [
+          {
+            "code": "string",
+            "kind": "string",
+            "message": "string",
+            "status": "string"
+          }
+        ],
+        "spec_closure_hash": "string",
+        "status": "string",
+        "symbol": "string",
+        "tier": "string"
+      }
+    ],
+    "verified": "boolean"
+  },
+  "verify_refuted": {
+    "check_diagnostics": [],
+    "disk_proof_hits": "integer",
+    "disk_proof_writes": "integer",
+    "lock_violations": [],
+    "reports": [
+      {
+        "counterexample": {
+          "expected": {
+            "postcondition": "string"
+          },
+          "inputs": {
+            "p.remaining": "string",
+            "xs": "string"
+          },
+          "observed": {
+            "p.remaining_after": "string",
+            "ret": "string"
+          },
+          "validated": "boolean"
+        },
+        "obligations": [
+          {
+            "code": "string",
+            "kind": "string",
+            "message": "string",
+            "status": "string"
+          }
+        ],
+        "spec_closure_hash": "string",
+        "status": "string",
+        "symbol": "string"
+      }
+    ],
+    "verified": "boolean"
+  },
+  "verify_unknown": {
+    "check_diagnostics": [],
+    "disk_proof_hits": "integer",
+    "disk_proof_writes": "integer",
+    "lock_violations": [],
+    "reports": [
+      {
+        "detail": "string",
+        "obligations": [
+          {
+            "code": "string",
+            "kind": "string",
+            "message": "string",
+            "status": "string"
+          }
+        ],
+        "reason": "string",
+        "spec_closure_hash": "string",
+        "status": "string",
+        "symbol": "string"
+      }
+    ],
+    "verified": "boolean"
+  }
+}

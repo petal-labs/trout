@@ -1,5 +1,7 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
+mod spec_lock;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -7,9 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
-use trout_check::{
-    CheckOptions, SpecLockManifest, compute_spec_lock, resolve_project, verify_against_baseline,
-};
+use trout_check::{CheckOptions, compute_spec_lock, resolve_project, verify_against_baseline};
 use trout_cranelift::compile_mir_to_object;
 use trout_db::TroutDb;
 use trout_kernel::{JsonVal, ProofStatus, sha256_prefixed};
@@ -76,22 +76,29 @@ fn print_usage() {
     );
 }
 
+fn input_manifest(paths: &[String]) -> Option<PathBuf> {
+    let [input] = paths else { return None };
+    let path = Path::new(input);
+    if path.is_dir() {
+        Some(path.join("trout.toml"))
+    } else {
+        (path.file_name()? == "trout.toml").then(|| path.to_owned())
+    }
+}
+
 fn load_db(paths: &[String]) -> Result<TroutDb, String> {
     if paths.is_empty() {
         return Err("no input `.tr` files or `trout.toml` manifest provided".to_string());
     }
-    if paths.len() == 1 {
-        let p = Path::new(&paths[0]);
-        if p.is_dir() || p.file_name().and_then(|n| n.to_str()) == Some("trout.toml") {
-            let proj = resolve_project(p).map_err(|e| e.to_string())?;
-            let mut db = TroutDb::new();
-            db.policy = proj.manifest.verifier_policy();
-            db.trust_modules = proj.manifest.trust_modules;
-            for (fp, src, _) in proj.files {
-                db.set_file(fp.display().to_string(), src)?;
-            }
-            return Ok(db);
+    if let Some(manifest) = input_manifest(paths) {
+        let proj = resolve_project(&manifest).map_err(|e| e.to_string())?;
+        let mut db = TroutDb::new();
+        db.policy = proj.manifest.verifier_policy();
+        db.trust_modules = proj.manifest.trust_modules;
+        for (fp, src, _) in proj.files {
+            db.set_file(fp.display().to_string(), src)?;
         }
+        return Ok(db);
     }
     let mut db = TroutDb::new();
     for p in paths {
@@ -310,9 +317,9 @@ fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: boo
          name = \"{pkg_name}\"\n\
          version = \"0.1.0\"\n\
          entry = \"src/main.tr\"\n\n\
-         [verifier]\n\
+         [verify]\n\
          rlimit = 100000\n\
-         timeout_ms = 5000\n\n\
+         strict = true\n\n\
          [trust]\n\
          modules = []\n"
     );
@@ -491,7 +498,11 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             }
             "--lock-baseline" => {
                 i += 1;
-                lock_baseline = args.get(i).cloned();
+                let Some(path) = args.get(i) else {
+                    eprintln!("error: `--lock-baseline` requires a lockfile path");
+                    return ExitCode::FAILURE;
+                };
+                lock_baseline = Some(path.clone());
             }
             other => paths.push(other.to_string()),
         }
@@ -517,22 +528,15 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     // 1. Transitive spec-lock check against CI baseline if supplied
     let mut lock_violations = Vec::new();
     if let Some(base_path) = lock_baseline {
-        let base_src = match fs::read_to_string(&base_path) {
-            Ok(s) => s,
+        let (baseline, local) = match spec_lock::read_locks(Path::new(&base_path), &paths) {
+            Ok(locks) => locks,
             Err(e) => {
-                eprintln!("error reading baseline `{base_path}`: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let baseline = match SpecLockManifest::parse_lockfile_text(&base_src) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("error parsing baseline `{base_path}`: {e}");
+                eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
         };
         let computed = compute_spec_lock(&files, &db.trust_modules, &policy);
-        lock_violations = verify_against_baseline(&computed, &baseline, None);
+        lock_violations = verify_against_baseline(&computed, &baseline, local.as_ref());
     }
 
     // 2. Static semantic checks via TroutDb

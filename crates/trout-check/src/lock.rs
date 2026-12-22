@@ -249,14 +249,11 @@ pub fn verify_against_baseline(
     let mut violations = Vec::new();
 
     if let Some(local) = local_lockfile
-        && local.manifest_hash != ci_baseline.manifest_hash
+        && local != ci_baseline
     {
         violations.push(LockViolation {
             code: "L0103",
-            message: format!(
-                "local trout.lock.spec ({}) was replaced and does not match CI-approved baseline ({})",
-                local.manifest_hash, ci_baseline.manifest_hash
-            ),
+            message: "local trout.lock.spec differs from the CI-approved baseline".to_string(),
         });
     }
 

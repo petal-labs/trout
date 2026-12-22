@@ -157,7 +157,7 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 | `trout query <surface\|proof\|effects\|layout\|trust-audit> [--json]` | Machine-readable semantic introspection queries. |
 | `trout lsp` / `trout mcp` | Start the multi-file Language Server (LSP) or Model Context Protocol (MCP) server over stdio. |
 
-All workspace commands accept either explicit `.tr` files or `--manifest trout.toml`.
+All workspace commands accept either explicit `.tr` files or `--manifest trout.toml`. The manifest accepts `[package]` (`name`, `version`, `entry`), `[verify]` (`rlimit`, `strict`), and `[trust]` (`modules`). An unknown section or key produces `E0149` with the source line. For projects created by the v0.1 scaffold, rename `[verifier]` to `[verify]` and remove `timeout_ms`. The verifier measures its budget in `rlimit` units.
 
 ---
 
@@ -238,6 +238,22 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+PR CI runs the CLI contracts on Linux x86_64 and macOS ARM64 with cvc5 1.3.2. To reproduce the CI gates locally, install Python 3.11+, `cargo-deny`, `cargo-llvm-cov`, and the Rust `llvm-tools-preview` component. Use cvc5 1.3.2 on `PATH` for the coverage run.
+
+```bash
+python3 ci/quality.py
+cargo deny --locked check advisories bans licenses
+cargo llvm-cov --workspace --locked --json --summary-only --output-path target/coverage.json
+python3 ci/quality.py --coverage target/coverage.json
+cargo build -p trout-cli
+python3 ci/test_cli.py
+bash ci/spec-baseline.sh origin/main
+```
+
+The coverage gate checks the 85% line floor separately for the kernel, checker, verifier, and MIR. The spec-lock gate compares the prefix-sums project and its committed lock with the PR base. During the first run it derives the approved lock from the base commit's compiler and sources.
+
+Nightly verification runs seeded parser, proof, and native-backend tests, 128 simulation replays, and a benchmark with a 100 ms Cranelift compile p50 limit. Each failing generated case prints a seed for local replay with `TROUT_FUZZ_SEED=<seed> TROUT_FUZZ_CASES=1 cargo test --workspace fuzz_`. The workflow saves the benchmark JSON as the `trout-bench` artifact.
 
 ---
 

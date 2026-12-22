@@ -1,0 +1,54 @@
+use super::*;
+use crate::format_file;
+#[path = "../../../ci/generative/cases.rs"]
+mod cases;
+#[path = "../../../ci/generative/program.rs"]
+mod grammar;
+
+// Coordinates change with formatting. Clear token spans before parsing both
+// sides so derived AST equality compares every syntactic field and comment.
+fn structural_parse(source: &str) -> SourceFile {
+    let mut tokens = lex(source).unwrap();
+    for token in &mut tokens {
+        token.span = Span::default();
+    }
+    Parser { tokens, pos: 0 }.parse_file().unwrap()
+}
+
+fn round_trip(source: &str, ast: &SourceFile) {
+    let formatted = format_file(ast);
+    assert_eq!(
+        structural_parse(source),
+        structural_parse(&formatted),
+        "{source}"
+    );
+    assert_eq!(format_file(&parse_source(&formatted).unwrap()), formatted);
+}
+
+#[test]
+fn fuzz_parser_and_formatter() {
+    cases::cases(32, |rng| {
+        let source = match rng.range_u64(0, 4) {
+            0 => include_str!("../../../examples/prefix_sums/prefix.spec.tr").to_string(),
+            1 => include_str!("../../../examples/runnable/generics_math.tr").to_string(),
+            _ => grammar::program(rng),
+        };
+        round_trip(&source, &parse_source(&source).unwrap());
+        let mut input = source.into_bytes();
+        // Include damaged programs and arbitrary byte strings, decoded as UTF-8.
+        if rng.next_u64() % 2 == 0 {
+            input = (0..rng.range_u64(0, 128))
+                .map(|_| rng.next_u64() as u8)
+                .collect();
+        } else {
+            for _ in 0..rng.range_u64(1, 9) {
+                let i = rng.range_u64(0, input.len() as u64) as usize;
+                input[i] = rng.next_u64() as u8;
+            }
+        }
+        let input = String::from_utf8_lossy(&input);
+        if let Ok(ast) = parse_source(&input) {
+            round_trip(&input, &ast);
+        }
+    });
+}

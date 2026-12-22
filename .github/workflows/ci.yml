@@ -6,27 +6,36 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check-and-test:
-    name: Format, Clippy, Tests, Differential Backends, DST & Live cvc5
-    runs-on: ubuntu-latest
+    name: Conformance (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Install cvc5 and lld for Tier 1 SMT Alethe bridge & ThinLTO linking
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cvc5 lld
-          cvc5 --version
-          clang --version
+      - name: Install pinned cvc5
+        run: bash ci/install-cvc5.sh
+
+      - name: Install Linux ThinLTO linker
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lld
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -71,3 +80,36 @@ jobs:
           cargo run -p trout-cli -- bench --iters 3 --json examples/runnable/bench_matrix_pool.tr
           cargo run -p trout-cli -- build --bin --release --lto=thin --json -o /tmp/trout_ci_demo --manifest examples/project_demo/trout.toml
           /tmp/trout_ci_demo
+
+      - name: CLI JSON schemas and negative lock and verifier mutations
+        run: python3 ci/test_cli.py
+
+      - name: Verify transitive spec lock against the approved base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash ci/spec-baseline.sh "$BASE_SHA"
+
+  quality:
+    name: Trusted kernel, supply chain and coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - name: Check TCB invariants
+        run: |
+          python3 -B ci/test_quality.py
+          python3 ci/quality.py
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2,cargo-llvm-cov@0.9.1
+          fallback: none
+      - name: Audit locked dependencies
+        run: cargo deny --locked check advisories bans licenses
+      - name: Install pinned cvc5 for live solver coverage
+        run: bash ci/install-cvc5.sh
+      - name: Measure each core crate across the full workspace suite
+        run: |
+          cargo llvm-cov --workspace --locked --json --summary-only --output-path coverage.json
+          python3 ci/quality.py --coverage coverage.json
