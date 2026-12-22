@@ -76,7 +76,7 @@ fn test_pool_str_bytes_and_fmt() {
     assert_eq(neg, "neg=-17")
     let mut raw = match Bytes::try_alloc(mut p, 3, 65) {
         Ok(b) => b,
-        Err(_) => "err",
+        Err(_) => return,
     }
     raw[1] = 66
     raw[2] = 67

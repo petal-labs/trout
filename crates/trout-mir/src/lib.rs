@@ -190,7 +190,7 @@ pub enum MirStmt {
     PrintStr {
         text: String,
     },
-    /// Prints a zero-GC pool-backed byte/string slice (`ptr: *const i64`, `len: i64`) followed by `\n`.
+    /// Prints a zero-GC pool-backed byte/string slice (`ptr: *const u8`, `len: i64`) followed by `\n`.
     PrintBytes {
         ptr: MirOperand,
         len: MirOperand,
@@ -206,6 +206,36 @@ pub enum MirStmt {
     PoolRemaining {
         dst: String,
         pool: String,
+    },
+    PtrOffset {
+        dst: String,
+        base: String,
+        bytes: MirOperand,
+    },
+    PtrNonNull {
+        dst: String,
+        ptr: MirOperand,
+    },
+    ByteLiteral {
+        dst: String,
+        text: String,
+    },
+    PoolAllocU8 {
+        pool: String,
+        len: MirOperand,
+        dst_ok: String,
+        dst_ptr: String,
+        fallible: bool,
+    },
+    LoadU8 {
+        dst: String,
+        base: String,
+        idx: MirOperand,
+    },
+    StoreU8 {
+        base: String,
+        idx: MirOperand,
+        val: MirOperand,
     },
     PoolAllocI64 {
         pool: String,

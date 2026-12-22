@@ -4,6 +4,9 @@
 //! `trout-mir::interp` == `trout-cranelift` == `trout-llvm` (`-O3`) on arbitrary
 //! general MIR modules (structs, enums, `match`, `?`, loops, recursion, `f64`, and generics).
 
+mod memory;
+use memory::VirtualMemory;
+
 use crate::{MirBinOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType};
 use std::collections::BTreeMap;
 
@@ -12,6 +15,7 @@ pub struct InterpOutput {
     pub ret_i64: i64,
     pub ret_f64_bits: u64,
     pub stdout: Vec<String>,
+    pub stdout_bytes: Vec<u8>,
     pub steps: usize,
 }
 
@@ -54,6 +58,7 @@ impl MVal {
     fn as_ptr(self) -> Result<usize, InterpError> {
         match self {
             Self::Ptr(p) => Ok(p),
+            Self::I64(0) => Ok(usize::MAX),
             other => Err(ierr(format!("expected ptr, found {other:?}"))),
         }
     }
@@ -62,8 +67,11 @@ impl MVal {
 struct Machine<'a> {
     fns: BTreeMap<String, &'a MirFn>,
     mem: Vec<Vec<MVal>>,
+    bytes: BTreeMap<usize, Vec<u8>>,
+    virtuals: BTreeMap<usize, VirtualMemory>,
+    views: BTreeMap<usize, (usize, usize)>,
     pool_slice_overhead: u64,
-    stdout: Vec<String>,
+    stdout: Vec<Vec<u8>>,
     steps: usize,
     max_steps: usize,
 }
@@ -87,6 +95,9 @@ pub fn run_mir_fn(
     let mut m = Machine {
         fns,
         mem: Vec::new(),
+        bytes: BTreeMap::new(),
+        virtuals: BTreeMap::new(),
+        views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
         stdout: Vec::new(),
         steps: 0,
@@ -102,7 +113,16 @@ pub fn run_mir_fn(
     Ok(InterpOutput {
         ret_i64,
         ret_f64_bits,
-        stdout: m.stdout,
+        stdout: m
+            .stdout
+            .iter()
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect(),
+        stdout_bytes: m
+            .stdout
+            .into_iter()
+            .flat_map(|line| line.into_iter().chain(std::iter::once(b'\n')))
+            .collect(),
         steps: m.steps,
     })
 }
@@ -122,6 +142,9 @@ pub fn run_mir_frame_init(
     let mut m = Machine {
         fns,
         mem: vec![frame.iter().copied().map(MVal::I64).collect()],
+        bytes: BTreeMap::new(),
+        virtuals: BTreeMap::new(),
+        views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
         stdout: Vec::new(),
         steps: 0,
@@ -158,6 +181,9 @@ pub fn run_mir_frame_poll(
             frame.iter().copied().map(MVal::I64).collect(),
             out_poll.iter().copied().map(MVal::I64).collect(),
         ],
+        bytes: BTreeMap::new(),
+        virtuals: BTreeMap::new(),
+        views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
         stdout: Vec::new(),
         steps: 0,
@@ -181,6 +207,9 @@ pub fn run_mir_frame_poll(
 
 impl<'a> Machine<'a> {
     fn exec_fn(&mut self, export_name: &str, args: &[MVal]) -> Result<MVal, InterpError> {
+        if let Some(value) = self.memory_call(export_name, args)? {
+            return Ok(value);
+        }
         let mfn = *self
             .fns
             .get(export_name)
@@ -325,7 +354,9 @@ impl<'a> Machine<'a> {
                     }
                     MirStmt::LayoutOfI64 { dst, len } => {
                         let n = eval_op(len, &env)?.as_i64()?;
-                        let total = n.saturating_mul(8) + 7 + self.pool_slice_overhead as i64;
+                        let total = n
+                            .wrapping_mul(8)
+                            .wrapping_add(7 + self.pool_slice_overhead as i64);
                         env.insert(dst.clone(), MVal::I64(total));
                     }
                     MirStmt::PoolRemaining { dst, pool } => {
@@ -334,11 +365,19 @@ impl<'a> Machine<'a> {
                             .copied()
                             .ok_or_else(|| ierr(format!("unknown pool `{pool}`")))?
                             .as_ptr()?;
-                        let cap = self.mem[pid][1].as_i64()?;
-                        let used = self.mem[pid][2].as_i64()?;
+                        let (root, hdr) = self.word_address(pid, 0)?;
+                        let cap = self.read_word(root, hdr + 1)?.as_i64()?;
+                        let used = self.read_word(root, hdr + 2)?.as_i64()?;
                         env.insert(dst.clone(), MVal::I64(cap - used));
                     }
-                    MirStmt::PoolAllocI64 {
+                    MirStmt::PoolAllocU8 {
+                        pool,
+                        len,
+                        dst_ok,
+                        dst_ptr,
+                        ..
+                    }
+                    | MirStmt::PoolAllocI64 {
                         pool,
                         len,
                         dst_ok,
@@ -358,18 +397,20 @@ impl<'a> Machine<'a> {
                             .ok_or_else(|| ierr(format!("unknown pool `{pool}`")))?
                             .as_ptr()?;
                         let n = eval_op(len, &env)?.as_i64()?;
-                        let needed = n.saturating_mul(8) + 7 + self.pool_slice_overhead as i64;
-                        let cap = self.mem[pid][1].as_i64()?;
-                        let used = self.mem[pid][2].as_i64()?;
-                        if n >= 0 && cap - used >= needed {
-                            self.mem[pid][2] = MVal::I64(used + needed);
-                            let slice_id = self.mem.len();
-                            let init_val = if matches!(stmt, MirStmt::PoolAllocF64 { .. }) {
-                                MVal::F64(0)
-                            } else {
-                                MVal::I64(0)
-                            };
-                            self.mem.push(vec![init_val; (n as usize).max(1)]);
+                        let packed = matches!(stmt, MirStmt::PoolAllocU8 { .. });
+                        let stride = if packed { 1 } else { 8 };
+                        let needed = n.checked_mul(stride).and_then(|size| {
+                            size.checked_add(stride - 1 + self.pool_slice_overhead as i64)
+                        });
+                        let (root, hdr) = self.word_address(pid, 0)?;
+                        let cap = self.read_word(root, hdr + 1)?.as_i64()?;
+                        let used = self.read_word(root, hdr + 2)?.as_i64()?;
+                        if let Some(needed) = needed.filter(|size| n >= 0 && cap - used >= *size) {
+                            self.write_word(root, hdr + 2, MVal::I64(used + needed))?;
+                            let base = self.read_word(root, hdr)?.as_ptr()?;
+                            let (root, start) = self.views.get(&base).copied().unwrap_or((base, 0));
+                            let offset = (start + used as usize).next_multiple_of(stride as usize);
+                            let slice_id = self.new_view(root, offset);
                             env.insert(dst_ok.clone(), MVal::I64(1));
                             env.insert(dst_ptr.clone(), MVal::Ptr(slice_id));
                         } else {
@@ -377,99 +418,57 @@ impl<'a> Machine<'a> {
                             env.insert(dst_ptr.clone(), MVal::Ptr(usize::MAX));
                         }
                     }
-                    MirStmt::LoadPtr { dst, base, idx } => {
-                        let ptr = env
-                            .get(base)
-                            .copied()
-                            .ok_or_else(|| ierr(format!("unknown ptr `{base}`")))?
-                            .as_ptr()?;
-                        let i = eval_op(idx, &env)?.as_i64()? as usize;
-                        let v = *self
-                            .mem
-                            .get(ptr)
-                            .and_then(|s| s.get(i))
-                            .ok_or_else(|| ierr(format!("OOB LoadPtr `{base}[{i}]`")))?;
-                        env.insert(dst.clone(), v);
+                    MirStmt::PtrNonNull { dst, ptr } => {
+                        let p = eval_op(ptr, &env)?.as_ptr()?;
+                        env.insert(dst.clone(), MVal::I64((p != usize::MAX).into()));
                     }
-                    MirStmt::StorePtr { base, idx, val } => {
-                        let ptr = env
-                            .get(base)
-                            .copied()
-                            .ok_or_else(|| ierr(format!("unknown ptr `{base}`")))?
-                            .as_ptr()?;
-                        let i = eval_op(idx, &env)?.as_i64()? as usize;
-                        let v = eval_op(val, &env)?;
-                        let slot = self
-                            .mem
-                            .get_mut(ptr)
-                            .and_then(|s| s.get_mut(i))
-                            .ok_or_else(|| ierr(format!("OOB StorePtr `{base}[{i}]`")))?;
-                        *slot = v;
+                    MirStmt::PtrOffset { dst, base, bytes } => {
+                        let p = env[base].as_ptr()?;
+                        let (root, start) = self.views.get(&p).copied().unwrap_or((p, 0));
+                        let off = eval_op(bytes, &env)?.as_i64()? as usize;
+                        let id = self.new_view(
+                            root,
+                            start
+                                .checked_add(off)
+                                .ok_or_else(|| ierr("address overflow"))?,
+                        );
+                        env.insert(dst.clone(), MVal::Ptr(id));
                     }
-                    MirStmt::LoadI64 { dst, base, idx, .. } => {
-                        let ptr = env
-                            .get(base)
-                            .copied()
-                            .ok_or_else(|| ierr(format!("unknown ptr `{base}`")))?
-                            .as_ptr()?;
-                        let i = eval_op(idx, &env)?.as_i64()? as usize;
-                        let v = *self
-                            .mem
-                            .get(ptr)
-                            .and_then(|s| s.get(i))
-                            .ok_or_else(|| ierr(format!("OOB LoadI64 `{base}[{i}]`")))?;
-                        env.insert(dst.clone(), v);
+                    MirStmt::ByteLiteral { dst, text } => {
+                        let id = self.mem.len();
+                        self.mem.push(Vec::new());
+                        self.bytes.insert(id, text.as_bytes().to_vec());
+                        env.insert(dst.clone(), MVal::Ptr(id));
                     }
-                    MirStmt::StoreI64 { base, idx, val, .. } => {
-                        let ptr = env
-                            .get(base)
-                            .copied()
-                            .ok_or_else(|| ierr(format!("unknown ptr `{base}`")))?
-                            .as_ptr()?;
+                    MirStmt::LoadU8 { dst, base, idx } => {
+                        let id = env[base].as_ptr()?;
                         let i = eval_op(idx, &env)?.as_i64()? as usize;
-                        let v = eval_op(val, &env)?;
-                        let slot = self
-                            .mem
-                            .get_mut(ptr)
-                            .and_then(|s| s.get_mut(i))
-                            .ok_or_else(|| ierr(format!("OOB StoreI64 `{base}[{i}]`")))?;
-                        *slot = v;
+                        let byte = self.byte_at(id, i)?;
+                        env.insert(dst.clone(), MVal::I64(i64::from(byte)));
                     }
-                    MirStmt::LoadF64 { dst, base, idx, .. } => {
-                        let ptr = env
-                            .get(base)
-                            .copied()
-                            .ok_or_else(|| ierr(format!("unknown ptr `{base}`")))?
-                            .as_ptr()?;
+                    MirStmt::StoreU8 { base, idx, val } => {
+                        let id = env[base].as_ptr()?;
                         let i = eval_op(idx, &env)?.as_i64()? as usize;
-                        let v = *self
-                            .mem
-                            .get(ptr)
-                            .and_then(|s| s.get(i))
-                            .ok_or_else(|| ierr(format!("OOB LoadF64 `{base}[{i}]`")))?;
-                        let fval = match v {
-                            MVal::F64(b) => MVal::F64(b),
-                            MVal::I64(b) => MVal::F64(b as u64),
-                            other => {
-                                return Err(ierr(format!("expected f64 slot, found {other:?}")));
-                            }
+                        let v = eval_op(val, &env)?.as_i64()? as u8;
+                        self.store_byte(id, i, v)?;
+                    }
+                    MirStmt::LoadPtr { dst, base, idx }
+                    | MirStmt::LoadI64 { dst, base, idx, .. }
+                    | MirStmt::LoadF64 { dst, base, idx, .. } => {
+                        let (root, word) =
+                            self.word_address(env[base].as_ptr()?, eval_op(idx, &env)?.as_i64()?)?;
+                        let value = match (self.read_word(root, word)?, stmt) {
+                            (MVal::I64(bits), MirStmt::LoadF64 { .. }) => MVal::F64(bits as u64),
+                            (value, _) => value,
                         };
-                        env.insert(dst.clone(), fval);
+                        env.insert(dst.clone(), value);
                     }
-                    MirStmt::StoreF64 { base, idx, val, .. } => {
-                        let ptr = env
-                            .get(base)
-                            .copied()
-                            .ok_or_else(|| ierr(format!("unknown ptr `{base}`")))?
-                            .as_ptr()?;
-                        let i = eval_op(idx, &env)?.as_i64()? as usize;
-                        let v = eval_op(val, &env)?;
-                        let slot = self
-                            .mem
-                            .get_mut(ptr)
-                            .and_then(|s| s.get_mut(i))
-                            .ok_or_else(|| ierr(format!("OOB StoreF64 `{base}[{i}]`")))?;
-                        *slot = v;
+                    MirStmt::StorePtr { base, idx, val }
+                    | MirStmt::StoreI64 { base, idx, val, .. }
+                    | MirStmt::StoreF64 { base, idx, val, .. } => {
+                        let (root, word) =
+                            self.word_address(env[base].as_ptr()?, eval_op(idx, &env)?.as_i64()?)?;
+                        self.write_word(root, word, eval_op(val, &env)?)?;
                     }
                     MirStmt::Call { dst, callee, args } => {
                         let mut cargs = Vec::with_capacity(args.len());
@@ -483,31 +482,23 @@ impl<'a> Machine<'a> {
                     }
                     MirStmt::PrintI64 { val } => {
                         let v = eval_op(val, &env)?.as_i64()?;
-                        self.stdout.push(v.to_string());
+                        self.stdout.push(v.to_string().into_bytes());
                     }
                     MirStmt::PrintF64 { val } => {
                         let v = eval_op(val, &env)?.as_f64()?;
                         // Matches C `printf("%.6g\n", v)` formatting used by native runtime shim!
-                        self.stdout.push(format_f64_compat(v));
+                        self.stdout.push(format_f64_compat(v).into_bytes());
                     }
                     MirStmt::PrintStr { text } => {
-                        self.stdout.push(text.clone());
+                        self.stdout.push(text.as_bytes().to_vec());
                     }
                     MirStmt::PrintBytes { ptr, len } => {
                         let pid = eval_op(ptr, &env)?.as_ptr()?;
                         let n = eval_op(len, &env)?.as_i64()?.max(0) as usize;
-                        let mut bytes = Vec::with_capacity(n);
-                        for i in 0..n {
-                            let b = self
-                                .mem
-                                .get(pid)
-                                .and_then(|s| s.get(i))
-                                .ok_or_else(|| ierr(format!("OOB PrintBytes[{i}]")))?
-                                .as_i64()?;
-                            bytes.push((b & 0xFF) as u8);
-                        }
-                        self.stdout
-                            .push(String::from_utf8_lossy(&bytes).into_owned());
+                        let bytes = (0..n)
+                            .map(|i| self.byte_at(pid, i))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        self.stdout.push(bytes);
                     }
                     MirStmt::Trap { code } => {
                         return Err(ierr(format!("trout_rt_trap({code})")));
@@ -587,5 +578,39 @@ fn eval_icomp(cmp: MirCmp, l: i64, r: i64) -> bool {
 fn ierr(message: impl Into<String>) -> InterpError {
     InterpError {
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    #[test]
+    fn reservation_materializes_only_words_that_are_touched() {
+        let mut m = Machine {
+            fns: BTreeMap::new(),
+            mem: vec![vec![MVal::I64(0)]],
+            bytes: BTreeMap::new(),
+            virtuals: BTreeMap::new(),
+            views: BTreeMap::new(),
+            pool_slice_overhead: 16,
+            stdout: vec![],
+            steps: 0,
+            max_steps: 50,
+        };
+        let p = m
+            .exec_fn("trout_rt_vm_map", &[MVal::Ptr(0), MVal::I64(8192)])
+            .unwrap()
+            .as_ptr()
+            .unwrap();
+        assert!(
+            m.mem[p].is_empty(),
+            "a virtual reservation eagerly committed the entire mapping"
+        );
+        m.store_byte(p, 8191, 255).unwrap();
+        assert_eq!(m.byte_at(p, 8190).unwrap(), 0);
+        assert_eq!(m.byte_at(p, 8191).unwrap(), 255);
+        assert!(m.store_byte(p, 8192, 1).is_err());
+        m.exec_fn("trout_rt_vm_drop", &[MVal::Ptr(0)]).unwrap();
+        assert!(m.byte_at(p, 8191).is_err());
     }
 }

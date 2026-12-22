@@ -26,7 +26,7 @@ extern int64_t trout_main(void);
 void trout_rt_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
 void trout_rt_print_f64(double v) { printf("%.6g\n", v); }
 void trout_rt_print_str(const char *s) { printf("%s\n", s); }
-void trout_rt_print_bytes(const int64_t *p, int64_t n) {
+void trout_rt_print_bytes(const uint8_t *p, int64_t n) {
     for (int64_t i = 0; i < n; ++i) putchar((int)(p[i] & 0xFF));
     putchar('\n');
 }

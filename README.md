@@ -232,6 +232,7 @@ trout-syntax ──▶ trout-check ──▶ trout-verify ──▶ trout-kernel
 ## Documentation
 
 - [Trout v0.1 Language Specification](docs/spec-v0.1.md)
+- [Additive Trout v0.2 specification draft](docs/spec-v0.2.md)
 - [Specification v0.1 Conformance Audit](docs/conformance-v0.1.md)
 - [Changelog](CHANGELOG.md)
 

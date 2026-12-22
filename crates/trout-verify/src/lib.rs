@@ -720,6 +720,11 @@ fn check_postcondition_obligations(
         .filter(|c| c.kind == ContractKind::Ens)
         .collect();
     if ens_clauses.is_empty() {
+        if let Some(obs) =
+            vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy)
+        {
+            obligations.extend(obs);
+        }
         return;
     }
 
@@ -982,6 +987,13 @@ fn check_postcondition_obligations(
             contract_span: Some(ens_clauses[0].span),
             status,
         });
+        return;
+    }
+
+    if let Some(obs) =
+        vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy)
+    {
+        obligations.extend(obs);
         return;
     }
 

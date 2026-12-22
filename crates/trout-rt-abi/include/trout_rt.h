@@ -9,7 +9,11 @@ extern "C" {
 void trout_rt_print_i64(int64_t value);
 void trout_rt_print_f64(double value);
 void trout_rt_print_str(const char *terminated);
-void trout_rt_print_bytes(const int64_t *words, int64_t length);
+void trout_rt_print_bytes(const uint8_t *data, int64_t length);
+int64_t trout_rt_utf8(const uint8_t *data, int64_t length);
+void *trout_rt_vm_map(void **owner, int64_t bytes);
+void trout_rt_vm_drop(void **owner);
+int64_t trout_rt_pool_op(int64_t *table, int64_t words, int64_t op, int64_t a, int64_t b);
 void trout_rt_trap(int64_t code);
 
 /* The caller supplies the initialized, aligned frame of this poll function.

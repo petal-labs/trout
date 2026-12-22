@@ -1,0 +1,19 @@
+fn budget(n: i64) -> i64 ! Mem {
+    pool p = StackPool::virtual(n)
+    let _ = Bytes::try_alloc(mut p, 6, 65)
+    p.remaining()
+}
+
+fn main() -> i64 ! IO, Mem {
+    println(budget(22))
+    println(budget(21))
+    let mut shared = SharedPool::fixed(48)
+    let mut a = match shared.try_chunk(24) { Ok(p) => p, Err(_) => return 1 }
+    let mut b = match shared.try_chunk(24) { Ok(p) => p, Err(_) => return 2 }
+    let first = match Bytes::try_alloc(mut a, 8, 65) { Ok(x) => x, Err(_) => return 3 }
+    let second = match Bytes::try_alloc(mut b, 8, 66) { Ok(x) => x, Err(_) => return 4 }
+    println(first)
+    println(second)
+    println(match shared.try_chunk(1) { Ok(_) => 0, Err(_) => 1 })
+    0
+}
