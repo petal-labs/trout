@@ -76,10 +76,10 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (set-logic QF_LIA)\n\
                  (declare-const n Int)\n\
                  (declare-const p_rem Int)\n\
-                 (assert (>= n 0))\n\
-                 (assert (>= p_rem (+ (* n {elem_size}) {overhead})))\n\
+                 (assert (<= 0 n))\n\
+                 (assert (<= (+ (* {elem_size} n) {overhead}) p_rem))\n\
                  ; Negated allocation safety: p_rem < layout_bytes(n)\n\
-                 (assert (< p_rem (+ (* n {elem_size}) {overhead})))\n\
+                 (assert (not (<= (+ (* {elem_size} n) {overhead}) p_rem)))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -91,12 +91,13 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (declare-const avail Int)\n\
                  (declare-const qty Int)\n\
                  (declare-const after Int)\n\
-                 (assert (>= avail 0))\n\
-                 (assert (> qty 0))\n\
+                 (assert (<= 0 avail))\n\
+                 (assert (<= 1 qty))\n\
                  (assert (<= qty avail))\n\
-                 (assert (= after (- avail qty)))\n\
-                 ; Negated postcondition: after < 0\n\
-                 (assert (< after 0))\n\
+                 (assert (<= after (- avail qty)))\n\
+                 (assert (<= (- avail qty) after))\n\
+                 ; Negated postcondition: after <= -1\n\
+                 (assert (<= after (- 1)))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -173,7 +174,7 @@ pub fn solve_with_cvc5_alethe(
             "--produce-proofs",
             "--proof-format-mode=alethe",
             "--proof-alethe-res-pivots",
-            "--proof-granularity=theory-rewrite",
+            "--proof-granularity=dsl-rewrite",
             "--simplification=none",
             "--rlimit",
             &policy.rlimit.to_string(),
@@ -303,7 +304,7 @@ mod tests {
                 "valid VC `{label}` must never be refuted by cvc5 bridge: {status:?}"
             );
             eprintln!("live cvc5 [{label}] -> {status:?}");
-            if label == "FetchContextOutcome" {
+            if label == "FetchContextOutcome" || label == "PoolCapacity" {
                 assert!(
                     matches!(
                         status,
@@ -312,7 +313,7 @@ mod tests {
                             ..
                         }
                     ),
-                    "live cvc5 QF_UF FetchContextOutcome proof MUST verify hole-free through trout-kernel: {status:?}"
+                    "live cvc5 `{label}` proof MUST verify hole-free through trout-kernel: {status:?}"
                 );
             }
         }

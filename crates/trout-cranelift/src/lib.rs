@@ -360,6 +360,47 @@ fn lower_fn_to_clif(
                     let addr = builder.ins().stack_addr(ptr_ty, ss, 0);
                     builder.def_var(vars[dst], addr);
                 }
+                MirStmt::PoolInit {
+                    pool_dst,
+                    buf_words,
+                    cap_bytes,
+                } => {
+                    let hdr_ss = builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        24,
+                        3,
+                    ));
+                    let arena_bytes = ((*buf_words).max(1) * 8) as u32;
+                    let arena_ss = builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        arena_bytes,
+                        3,
+                    ));
+                    let hdr_ptr = builder.ins().stack_addr(ptr_ty, hdr_ss, 0);
+                    let arena_ptr = builder.ins().stack_addr(ptr_ty, arena_ss, 0);
+                    let cap_v = builder.ins().iconst(types::I64, *cap_bytes as i64);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    builder.ins().store(trusted_mem, arena_ptr, hdr_ptr, 0);
+                    builder.ins().store(trusted_mem, cap_v, hdr_ptr, 8);
+                    builder.ins().store(trusted_mem, zero, hdr_ptr, 16);
+                    builder.def_var(vars[pool_dst], hdr_ptr);
+                }
+                MirStmt::LoadPtr { dst, base, idx } => {
+                    let bptr = builder.use_var(vars[base]);
+                    let i = eval_operand(idx, &vars, &mut builder)?;
+                    let off = builder.ins().imul_imm_s(i, 8);
+                    let addr = builder.ins().iadd(bptr, off);
+                    let val = builder.ins().load(ptr_ty, trusted_mem, addr, 0);
+                    builder.def_var(vars[dst], val);
+                }
+                MirStmt::StorePtr { base, idx, val } => {
+                    let bptr = builder.use_var(vars[base]);
+                    let i = eval_operand(idx, &vars, &mut builder)?;
+                    let v = eval_operand_ptr(val, ptr_ty, &vars, &mut builder)?;
+                    let off = builder.ins().imul_imm_s(i, 8);
+                    let addr = builder.ins().iadd(bptr, off);
+                    builder.ins().store(trusted_mem, v, addr, 0);
+                }
                 MirStmt::Call { dst, callee, args } => {
                     let callee_id = *func_ids
                         .get(callee)

@@ -1,0 +1,33 @@
+fn invert_pixels(xs: Slice[u8], mut p: @stack) -> Slice[u8] @p ! Alloc(p)
+  req p.remaining() >= layout_of[u8](xs.len)
+{
+    let mut out = p.alloc_slice[u8](xs.len, 0)
+    for i in 0..xs.len {
+        out[i] = (255 as u8) -| xs[i]
+    }
+    out.freeze()
+}
+
+fn try_invert_pixels(xs: Slice[u8], mut p: @stack) -> Result[Slice[u8], PoolFull] @p ! Alloc(p) {
+    let mut out = p.try_alloc_slice[u8](xs.len, 0)?
+    for i in 0..xs.len {
+        out[i] = (255 as u8) -| xs[i]
+    }
+    Ok(out.freeze())
+}
+
+fn main() -> i64 ! IO, Mem {
+    pool p = StackPool::virtual(256)
+    let raw: Slice[u8] = [0, 55, 200, 255]
+    let inv_ok = invert_pixels(raw, mut p)
+    for i in 0..inv_ok.len {
+        println(inv_ok[i] as i64)
+    }
+    pool tiny = StackPool::virtual(32)
+    let status = match try_invert_pixels(raw, mut tiny) {
+        Ok(sl) => sl.len,
+        Err(_) => -1,
+    }
+    println(status)
+    0
+}

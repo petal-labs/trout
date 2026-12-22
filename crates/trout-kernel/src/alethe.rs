@@ -880,9 +880,11 @@ fn verify_rule(
             }
             Err(invalid("`not_equiv1`/`not_equiv2` mismatch"))
         }
-        "contraction" | "reordering" => {
+        "contraction" | "reordering" | "duplicate_literals" => {
             if premises.len() != 1 {
-                return Err(invalid("`contraction`/`reordering` requires 1 premise"));
+                return Err(invalid(
+                    "`contraction`/`reordering`/`duplicate_literals` requires 1 premise",
+                ));
             }
             let plits = clause_literals(premises[0]);
             if plits.iter().all(|l| lits.contains(l)) {
@@ -892,6 +894,26 @@ fn verify_rule(
                 "`contraction`/`reordering` dropped a non-duplicate literal",
             ))
         }
+        "tautology" => {
+            for (i, a) in lits.iter().enumerate() {
+                if lits[i + 1..].iter().any(|b| is_complementary(a, b)) {
+                    return Ok(());
+                }
+            }
+            Err(invalid("`tautology` clause lacks complementary literals"))
+        }
+        "poly_norm"
+        | "arith_poly_norm"
+        | "sum_simplify"
+        | "prod_simplify"
+        | "minus_simplify"
+        | "unary_minus_simplify" => verify_poly_eq(target),
+        "comp_simplify" => verify_comp_simplify(target),
+        "bool_simplify" | "not_simplify" | "and_simplify" | "or_simplify" | "implies_simplify"
+        | "equiv_simplify" | "eq_simplify" | "nary_elim" => verify_bool_or_eq_simplify(target),
+        "ac_simp" | "all_simplify" => verify_poly_eq(target)
+            .or_else(|_| verify_comp_simplify(target))
+            .or_else(|_| verify_bool_or_eq_simplify(target)),
         "resolution" | "th_resolution" => verify_resolution(clause, premises, args),
         "la_generic" => verify_la_generic(clause, premises, args),
         "la_totality" => {
@@ -1447,6 +1469,368 @@ fn verify_pool_capacity(clause: &SExpr, premises: &[&SExpr]) -> Result<(), Kerne
         Err(invalid(
             "`pool_capacity` premises do not complement each other",
         ))
+    }
+}
+
+/// Exact multivariate rational polynomial `sum(coeff * prod(vars))` for sound `poly_norm` /
+/// `sum_simplify` / `prod_simplify` / `minus_simplify` / `ac_simp` verification.
+type Poly = BTreeMap<Vec<String>, Rat>;
+
+fn poly_add(a: &Poly, b: &Poly) -> Result<Poly, KernelError> {
+    let mut out = a.clone();
+    for (m, c) in b {
+        let cur = out.get(m).copied().unwrap_or(Rat::ZERO);
+        let sum = cur.add(*c)?;
+        if sum.is_zero() {
+            out.remove(m);
+        } else {
+            out.insert(m.clone(), sum);
+        }
+    }
+    Ok(out)
+}
+
+fn poly_neg(a: &Poly) -> Result<Poly, KernelError> {
+    let mut out = BTreeMap::new();
+    for (m, c) in a {
+        out.insert(m.clone(), c.neg()?);
+    }
+    Ok(out)
+}
+
+fn poly_sub(a: &Poly, b: &Poly) -> Result<Poly, KernelError> {
+    poly_add(a, &poly_neg(b)?)
+}
+
+fn poly_mul(a: &Poly, b: &Poly) -> Result<Poly, KernelError> {
+    let mut out: Poly = BTreeMap::new();
+    for (ma, ca) in a {
+        for (mb, cb) in b {
+            let mut m = Vec::with_capacity(ma.len() + mb.len());
+            m.extend(ma.iter().cloned());
+            m.extend(mb.iter().cloned());
+            m.sort();
+            let prod = ca.mul(*cb)?;
+            let cur = out.get(&m).copied().unwrap_or(Rat::ZERO);
+            let sum = cur.add(prod)?;
+            if sum.is_zero() {
+                out.remove(&m);
+            } else {
+                out.insert(m, sum);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_poly(expr: &SExpr) -> Result<Poly, KernelError> {
+    match expr {
+        SExpr::Atom(s) => {
+            if let Ok(r) = parse_rat_atom(s) {
+                let mut p = BTreeMap::new();
+                if !r.is_zero() {
+                    p.insert(Vec::new(), r);
+                }
+                Ok(p)
+            } else {
+                let mut p = BTreeMap::new();
+                p.insert(vec![s.clone()], Rat::from_int(1));
+                Ok(p)
+            }
+        }
+        SExpr::List(xs) if !xs.is_empty() => {
+            let op = xs[0].as_atom().unwrap_or("");
+            match op {
+                "+" => {
+                    let mut acc = BTreeMap::new();
+                    for sub in &xs[1..] {
+                        let sp = parse_poly(sub)?;
+                        acc = poly_add(&acc, &sp)?;
+                    }
+                    Ok(acc)
+                }
+                "-" if xs.len() == 2 => poly_neg(&parse_poly(&xs[1])?),
+                "-" if xs.len() >= 3 => {
+                    let mut acc = parse_poly(&xs[1])?;
+                    for sub in &xs[2..] {
+                        let sp = parse_poly(sub)?;
+                        acc = poly_sub(&acc, &sp)?;
+                    }
+                    Ok(acc)
+                }
+                "*" if xs.len() >= 2 => {
+                    let mut acc = parse_poly(&xs[1])?;
+                    for sub in &xs[2..] {
+                        let sp = parse_poly(sub)?;
+                        acc = poly_mul(&acc, &sp)?;
+                    }
+                    Ok(acc)
+                }
+                "/" if xs.len() == 3 => {
+                    let r = parse_rat(expr)?;
+                    let mut p = BTreeMap::new();
+                    if !r.is_zero() {
+                        p.insert(Vec::new(), r);
+                    }
+                    Ok(p)
+                }
+                "to_real" if xs.len() == 2 => parse_poly(&xs[1]),
+                _ => {
+                    let mut p = BTreeMap::new();
+                    p.insert(vec![expr.canonical()], Rat::from_int(1));
+                    Ok(p)
+                }
+            }
+        }
+        _ => Err(invalid("empty expression in polynomial parser")),
+    }
+}
+
+/// Sound polynomial identity verification: accepts `(= lhs rhs)` iff `poly(lhs) == poly(rhs)`.
+fn verify_poly_eq(target: &SExpr) -> Result<(), KernelError> {
+    let SExpr::List(xs) = target else {
+        return Err(invalid("polynomial rewrite must be `(= lhs rhs)`"));
+    };
+    if xs.len() != 3 || xs[0].as_atom() != Some("=") {
+        return Err(invalid("polynomial rewrite must be `(= lhs rhs)`"));
+    }
+    let lhs = parse_poly(&xs[1])?;
+    let rhs = parse_poly(&xs[2])?;
+    if lhs == rhs {
+        Ok(())
+    } else {
+        Err(invalid("polynomial sides are NOT algebraically equal"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormComp {
+    Const(bool),
+    /// `poly <= 0`
+    LeZero(Poly),
+    /// `poly < 0`
+    LtZero(Poly),
+    /// `poly == 0`
+    EqZero(Poly),
+    /// `poly != 0`
+    NeZero(Poly),
+}
+
+fn normalize_comp(expr: &SExpr) -> Result<NormComp, KernelError> {
+    match expr {
+        SExpr::Atom(s) if s == "true" => Ok(NormComp::Const(true)),
+        SExpr::Atom(s) if s == "false" => Ok(NormComp::Const(false)),
+        SExpr::List(xs) if xs.len() == 2 && xs[0].as_atom() == Some("not") => {
+            match normalize_comp(&xs[1])? {
+                NormComp::Const(b) => Ok(NormComp::Const(!b)),
+                NormComp::LeZero(p) => Ok(NormComp::LtZero(poly_neg(&p)?)),
+                NormComp::LtZero(p) => Ok(NormComp::LeZero(poly_neg(&p)?)),
+                NormComp::EqZero(p) => Ok(NormComp::NeZero(p)),
+                NormComp::NeZero(p) => Ok(NormComp::EqZero(p)),
+            }
+        }
+        SExpr::List(xs) if xs.len() == 3 => {
+            let op = xs[0].as_atom().unwrap_or("");
+            let diff = poly_sub(&parse_poly(&xs[1])?, &parse_poly(&xs[2])?)?;
+            let is_const = diff.keys().all(Vec::is_empty);
+            let cval = diff.get(&Vec::new()).copied().unwrap_or(Rat::ZERO);
+            match op {
+                "<=" => {
+                    if is_const {
+                        Ok(NormComp::Const(!cval.is_pos()))
+                    } else {
+                        Ok(NormComp::LeZero(diff))
+                    }
+                }
+                "<" => {
+                    if is_const {
+                        Ok(NormComp::Const(cval.is_neg()))
+                    } else {
+                        Ok(NormComp::LtZero(diff))
+                    }
+                }
+                ">=" => {
+                    if is_const {
+                        Ok(NormComp::Const(!cval.is_neg()))
+                    } else {
+                        Ok(NormComp::LeZero(poly_neg(&diff)?))
+                    }
+                }
+                ">" => {
+                    if is_const {
+                        Ok(NormComp::Const(cval.is_pos()))
+                    } else {
+                        Ok(NormComp::LtZero(poly_neg(&diff)?))
+                    }
+                }
+                "=" => {
+                    if is_const {
+                        Ok(NormComp::Const(cval.is_zero()))
+                    } else {
+                        Ok(NormComp::EqZero(diff))
+                    }
+                }
+                _ => Err(invalid(&format!("unsupported comparison operator `{op}`"))),
+            }
+        }
+        _ => Err(invalid("expected comparison expression in `comp_simplify`")),
+    }
+}
+
+/// Sound comparison equivalence verification: accepts `(= lhs rhs)` iff both sides normalize
+/// to the exact same canonical comparison relation (or negated polynomial for `=`/`!=`).
+fn verify_comp_simplify(target: &SExpr) -> Result<(), KernelError> {
+    let SExpr::List(xs) = target else {
+        return Err(invalid("`comp_simplify` requires `(= lhs rhs)`"));
+    };
+    if xs.len() != 3 || xs[0].as_atom() != Some("=") {
+        return Err(invalid("`comp_simplify` requires `(= lhs rhs)`"));
+    }
+    let l = normalize_comp(&xs[1])?;
+    let r = normalize_comp(&xs[2])?;
+    let equal = match (&l, &r) {
+        (NormComp::EqZero(a), NormComp::EqZero(b)) | (NormComp::NeZero(a), NormComp::NeZero(b)) => {
+            a == b || *a == poly_neg(b)?
+        }
+        _ => l == r,
+    };
+    if equal {
+        Ok(())
+    } else {
+        Err(invalid("`comp_simplify` sides are NOT equivalent"))
+    }
+}
+
+/// Exact truth-table equivalence checker for propositional/equality rewrites (`<= 6` atoms).
+fn verify_bool_or_eq_simplify(target: &SExpr) -> Result<(), KernelError> {
+    let SExpr::List(xs) = target else {
+        return Err(invalid("boolean/eq simplify requires `(= lhs rhs)`"));
+    };
+    if xs.len() != 3 || xs[0].as_atom() != Some("=") {
+        return Err(invalid("boolean/eq simplify requires `(= lhs rhs)`"));
+    }
+    // Reflexive equality simplification: `(= (= x x) true)`
+    if let SExpr::List(eq) = &xs[1]
+        && eq.len() == 3
+        && eq[0].as_atom() == Some("=")
+        && eq[1] == eq[2]
+        && xs[2].as_atom() == Some("true")
+    {
+        return Ok(());
+    }
+    // Distinct constant equality simplification: `(= (= 1 2) false)`
+    if let SExpr::List(eq) = &xs[1]
+        && eq.len() == 3
+        && eq[0].as_atom() == Some("=")
+        && let (Ok(r1), Ok(r2)) = (parse_rat(&eq[1]), parse_rat(&eq[2]))
+        && xs[2].as_atom() == Some(if r1 == r2 { "true" } else { "false" })
+    {
+        return Ok(());
+    }
+    // General truth-table equivalence over atomic subformulas (max 6 atoms => 64 rows)
+    let mut atoms: Vec<SExpr> = Vec::new();
+    collect_bool_atoms(&xs[1], &mut atoms);
+    collect_bool_atoms(&xs[2], &mut atoms);
+    if atoms.len() > 6 {
+        return Err(invalid(
+            "boolean simplify exceeds kernel 6-atom truth-table bound",
+        ));
+    }
+    let rows = 1usize << atoms.len();
+    for mask in 0..rows {
+        let lv = eval_bool_formula(&xs[1], &atoms, mask)?;
+        let rv = eval_bool_formula(&xs[2], &atoms, mask)?;
+        if lv != rv {
+            return Err(invalid(
+                "boolean simplify sides are NOT tautologically equal",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_bool_atoms(expr: &SExpr, atoms: &mut Vec<SExpr>) {
+    match expr {
+        SExpr::Atom(s) if s == "true" || s == "false" => {}
+        SExpr::List(xs) if !xs.is_empty() => match xs[0].as_atom() {
+            Some("not" | "and" | "or" | "=>" | "xor") => {
+                for sub in &xs[1..] {
+                    collect_bool_atoms(sub, atoms);
+                }
+            }
+            Some("=") if xs.len() == 3 => {
+                // Only recurse into `=` if at least one side is boolean connective/const
+                let is_bool_side = |e: &SExpr| match e {
+                    SExpr::Atom(s) => s == "true" || s == "false",
+                    SExpr::List(l) => matches!(
+                        l.first().and_then(SExpr::as_atom),
+                        Some("not" | "and" | "or" | "=>" | "xor")
+                    ),
+                };
+                if is_bool_side(&xs[1]) || is_bool_side(&xs[2]) {
+                    collect_bool_atoms(&xs[1], atoms);
+                    collect_bool_atoms(&xs[2], atoms);
+                } else if !atoms.contains(expr) {
+                    atoms.push(expr.clone());
+                }
+            }
+            _ => {
+                if !atoms.contains(expr) {
+                    atoms.push(expr.clone());
+                }
+            }
+        },
+        _ => {
+            if !atoms.contains(expr) {
+                atoms.push(expr.clone());
+            }
+        }
+    }
+}
+
+fn eval_bool_formula(expr: &SExpr, atoms: &[SExpr], mask: usize) -> Result<bool, KernelError> {
+    if let Some(pos) = atoms.iter().position(|a| a == expr) {
+        return Ok(((mask >> pos) & 1) != 0);
+    }
+    match expr {
+        SExpr::Atom(s) if s == "true" => Ok(true),
+        SExpr::Atom(s) if s == "false" => Ok(false),
+        SExpr::List(xs) if !xs.is_empty() => match xs[0].as_atom() {
+            Some("not") if xs.len() == 2 => Ok(!eval_bool_formula(&xs[1], atoms, mask)?),
+            Some("and") => {
+                for sub in &xs[1..] {
+                    if !eval_bool_formula(sub, atoms, mask)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Some("or") => {
+                for sub in &xs[1..] {
+                    if eval_bool_formula(sub, atoms, mask)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Some("=>") if xs.len() == 3 => {
+                let a = eval_bool_formula(&xs[1], atoms, mask)?;
+                let b = eval_bool_formula(&xs[2], atoms, mask)?;
+                Ok(!a || b)
+            }
+            Some("xor") if xs.len() == 3 => {
+                let a = eval_bool_formula(&xs[1], atoms, mask)?;
+                let b = eval_bool_formula(&xs[2], atoms, mask)?;
+                Ok(a ^ b)
+            }
+            Some("=") if xs.len() == 3 => {
+                let a = eval_bool_formula(&xs[1], atoms, mask)?;
+                let b = eval_bool_formula(&xs[2], atoms, mask)?;
+                Ok(a == b)
+            }
+            _ => Err(invalid("non-boolean formula in bool_simplify")),
+        },
+        _ => Err(invalid("unexpected atom in bool_simplify")),
     }
 }
 

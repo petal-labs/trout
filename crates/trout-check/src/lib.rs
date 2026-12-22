@@ -3,6 +3,7 @@
 pub mod checker;
 pub mod layout;
 pub mod lock;
+pub mod manifest;
 
 pub use checker::{
     CheckDiagnostic, CheckOptions, CheckOutput, SurfaceFn, TrustAuditEntry, check_workspace,
@@ -15,6 +16,7 @@ pub use layout::{
 pub use lock::{
     LockViolation, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,
 };
+pub use manifest::{ManifestError, ResolvedProject, TroutManifest, resolve_project};
 
 #[cfg(test)]
 mod tests {

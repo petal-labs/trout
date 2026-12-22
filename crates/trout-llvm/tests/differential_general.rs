@@ -248,3 +248,83 @@ fn three_way_differential_general_ast_lowering_interp_cranelift_llvm_o3() {
         interp_out.ret_i64, cl_art.compile_time, ll_art.compile_time
     );
 }
+
+#[test]
+fn three_way_differential_methods_pools_slices_and_closures() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+
+    for rel in [
+        "examples/runnable/pool_image_invert.tr",
+        "examples/runnable/methods_and_pools.tr",
+    ] {
+        let src = std::fs::read_to_string(root.join(rel)).unwrap();
+        let file = parse_source(&src).expect("parse failed");
+        let mir = lower_to_mir("phase5_diff", &[file], &BTreeMap::new())
+            .unwrap_or_else(|e| panic!("MIR lowering failed for {rel}: {e}"));
+
+        let interp_out = run_mir_main(&mir, 1_000_000)
+            .unwrap_or_else(|e| panic!("MIR interp failed for {rel}: {e}"));
+        let mut expected_stdout = interp_out.stdout.join("\n");
+        if !expected_stdout.is_empty() {
+            expected_stdout.push('\n');
+        }
+        expected_stdout.push_str(&format!("RET={}\n", interp_out.ret_i64));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "trout_diff_p5_{}_{}",
+            std::process::id(),
+            rel.replace(['/', '.'], "_")
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cl_art = compile_mir_to_object(&mir).expect("Cranelift failed");
+        let ll_art = compile_mir_to_o3_object(&mir, &tmp).expect("LLVM O3 failed");
+
+        let driver_c = tmp.join("driver.c");
+        let cl_o = tmp.join("p5_cl.o");
+        let ll_o = tmp.join("p5_ll.o");
+        let cl_bin = tmp.join("run_cl");
+        let ll_bin = tmp.join("run_ll");
+        std::fs::write(&driver_c, RUNTIME_DRIVER_C).unwrap();
+        std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
+        std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
+
+        for (opt, obj, bin, label) in [
+            ("-O0", &cl_o, &cl_bin, "Cranelift"),
+            ("-O3", &ll_o, &ll_bin, "LLVM O3"),
+        ] {
+            let link = Command::new("clang")
+                .args([
+                    opt,
+                    driver_c.to_str().unwrap(),
+                    obj.to_str().unwrap(),
+                    "-o",
+                    bin.to_str().unwrap(),
+                ])
+                .output()
+                .expect("clang link failed");
+            assert!(
+                link.status.success(),
+                "{label} link failed for {rel}: {}",
+                String::from_utf8_lossy(&link.stderr)
+            );
+        }
+
+        let cl_out = String::from_utf8(Command::new(&cl_bin).output().unwrap().stdout).unwrap();
+        let ll_out = String::from_utf8(Command::new(&ll_bin).output().unwrap().stdout).unwrap();
+        assert_eq!(cl_out, ll_out, "Cranelift != LLVM O3 for {rel}");
+        assert_eq!(cl_out, expected_stdout, "Native != MIR interp for {rel}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        eprintln!(
+            "Phase 5 3-way differential pass ({rel}): Cranelift={:?}, LLVM O3={:?}",
+            cl_art.compile_time, ll_art.compile_time
+        );
+    }
+}

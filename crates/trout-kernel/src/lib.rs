@@ -168,4 +168,50 @@ mod tests {
         let checked = check_alethe_proof(cert).expect("anchor subproof must verify");
         assert_eq!(checked.step_count, 3);
     }
+
+    #[test]
+    fn alethe_kernel_verifies_exact_poly_comp_and_bool_rewrites_and_rejects_bogus_ones() {
+        let valid = r#"
+        (assume a0 (<= x 5))
+        (assume a1 (not (<= x 5)))
+        (step t1 (cl (= (+ (* n 8) 23) (+ 23 (* 8 n)))) :rule poly_norm)
+        (step t2 (cl (= (< a b) (not (>= a b)))) :rule comp_simplify)
+        (step t3 (cl (= (and p (and q r)) (and r p q))) :rule bool_simplify)
+        (step t4 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert!(check_alethe_proof(valid).is_ok());
+
+        let bogus_poly = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (+ x 1) (+ x 2))) :rule poly_norm)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_poly).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+
+        let bogus_comp = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (<= x 5) (<= x 6))) :rule comp_simplify)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_comp).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+
+        let bogus_bool = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (and p q) (or p q))) :rule bool_simplify)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_bool).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+    }
 }

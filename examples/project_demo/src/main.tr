@@ -1,0 +1,34 @@
+use ledger
+
+use math
+
+fn double_slice(xs: Slice[i64], mut p: @stack) -> Result[Slice[i64], PoolFull] @p ! Alloc(p) {
+    let mut out = p.try_alloc_slice[i64](xs.len, 0)?
+    let twice = |v| v * 2
+    for i in 0..xs.len {
+        out[i] = twice(xs[i])
+    }
+    Ok(out.freeze())
+}
+
+fn main() -> i64 ! IO, Mem {
+    let mut acct = Account { balance: 100, tx_count: 0 }
+    let _c = acct.credit(40)
+    let rem = match acct.debit(35) {
+        Ok(v) => v,
+        Err(cur) => -cur,
+    }
+    let clamped = clamp[i64](rem, 0, 100)
+    let g = gcd(48, 18)
+    pool p = StackPool::virtual(256)
+    let items: Slice[i64] = [3, 5, 7]
+    let sum_doubled = match double_slice(items, mut p) {
+        Ok(sl) => sl[0] + sl[1] + sl[2],
+        Err(_) => -1,
+    }
+    println(clamped)
+    println(g)
+    println(acct.total_score())
+    println(sum_doubled)
+    0
+}

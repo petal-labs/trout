@@ -1,0 +1,61 @@
+struct Ledger {
+    balance: i64,
+    ops: i64,
+}
+
+impl Ledger {
+    fn deposit(mut self, amount: i64) -> i64 {
+        self.balance += amount
+        self.ops += 1
+        self.balance
+    }
+
+    fn withdraw(mut self, amount: i64) -> Result[i64, i64] {
+        if amount > self.balance {
+            return Err(self.balance)
+        }
+        self.balance -= amount
+        self.ops += 1
+        Ok(self.balance)
+    }
+
+    fn summary(self) -> i64 {
+        self.balance * 10 + self.ops
+    }
+}
+
+fn sum_mapped(xs: Slice[i64], f: fn(i64) -> i64) -> i64 {
+    let mut acc: i64 = 0
+    for i in 0..xs.len {
+        acc += f(xs[i])
+    }
+    acc
+}
+
+fn scale_in_pool(xs: Slice[i64], factor: i64, mut p: @stack) -> Result[Slice[i64], PoolFull] @p ! Alloc(p) {
+    let mut out = p.try_alloc_slice[i64](xs.len, 0)?
+    let mul = |x| x * factor + 1
+    for i in 0..xs.len {
+        out[i] = mul(xs[i])
+    }
+    Ok(out.freeze())
+}
+
+fn main() -> i64 ! IO, Mem {
+    let mut ledger = Ledger { balance: 100, ops: 0 }
+    let _b1 = ledger.deposit(50)
+    let w = match ledger.withdraw(40) {
+        Ok(rem) => rem,
+        Err(cur) => -cur,
+    }
+    pool arena = StackPool::virtual(512)
+    let nums: Slice[i64] = [2, 4, 6, 8]
+    let scaled_sum = match scale_in_pool(nums, 3, mut arena) {
+        Ok(sl) => sum_mapped(sl, |x| x + 2),
+        Err(_) => -1,
+    }
+    println(w)
+    println(ledger.summary())
+    println(scaled_sum)
+    0
+}
