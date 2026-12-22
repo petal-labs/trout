@@ -4,7 +4,7 @@
 //! subpools, and eager `try_join` sibling cancellation contract as `SimRuntime` (Spec v0.1 §7.2),
 //! driving real non-blocking OS TCP sockets (`std::net::TcpStream`) against real wall-clock deadlines.
 
-use crate::async_sim::{ContextResult, FetchErr, TaskPool};
+use crate::async_sim::{CompiledScopeOutcome, ContextResult, FetchErr, TaskPool};
 use crate::pools::{PoolFull, StackPool, SubPool};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -184,6 +184,225 @@ impl OsRuntime {
             reclaim_ok,
         );
         (outcome, trace)
+    }
+
+    /// Drives a compiled Trout stackless `async scope` `FutureFrame` state machine
+    /// (`step(ev_kind, ev_child, ev_val) -> [i64; 5]`) over real non-blocking OS TCP sockets,
+    /// enforcing disjoint `StackPool::try_split`, fixed `TaskPool`, eager sibling cancellation
+    /// (`POLL_CANCEL_CHILD`), and completion-before-reclaim socket shutdown acknowledgement.
+    pub fn drive_compiled_scope_os<F>(
+        &mut self,
+        deadline: Duration,
+        tasks: &mut TaskPool,
+        parent_pool: &mut StackPool,
+        mut step: F,
+    ) -> CompiledScopeOutcome
+    where
+        F: FnMut(i64, i64, i64) -> [i64; 5],
+    {
+        const EV_START: i64 = 0;
+        const EV_CHILD_OK: i64 = 1;
+        const EV_CHILD_ERR: i64 = 2;
+        const EV_CANCEL_ACK: i64 = 3;
+        const POLL_READY_OK: i64 = 1;
+        const POLL_READY_ERR: i64 = 2;
+        const POLL_SPAWN_PAIR: i64 = 3;
+        const POLL_CANCEL_CHILD: i64 = 4;
+
+        let started = Instant::now();
+        let deadline_at = started + deadline;
+        let mut events = Vec::new();
+
+        let cmd = step(EV_START, 0, 0);
+        if cmd[0] == POLL_READY_ERR {
+            return CompiledScopeOutcome {
+                value: Err(cmd[1]),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                premature_reclaim_rejected: false,
+                reclaim_after_ack: true,
+                cancelled_child: None,
+                cancelled_acked: 0,
+                subpool_budgets: (0, 0),
+                events,
+            };
+        }
+        if cmd[0] != POLL_SPAWN_PAIR {
+            return CompiledScopeOutcome {
+                value: if cmd[0] == POLL_READY_OK {
+                    Ok(cmd[1])
+                } else {
+                    Err(-103)
+                },
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                premature_reclaim_rejected: false,
+                reclaim_after_ack: true,
+                cancelled_child: None,
+                cancelled_acked: 0,
+                subpool_budgets: (0, 0),
+                events,
+            };
+        }
+
+        let arg0 = cmd[1];
+        let arg1 = cmd[2];
+        let bud0 = cmd[3].max(0) as usize;
+        let bud1 = cmd[4].max(0) as usize;
+        if parent_pool
+            .try_split("os_scope_a", bud0, "os_scope_b", bud1)
+            .is_err()
+            || tasks.try_spawn_slot().is_err()
+            || tasks.try_spawn_slot().is_err()
+        {
+            let _ = tasks.try_reclaim_scope();
+            return CompiledScopeOutcome {
+                value: Err(-101),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                premature_reclaim_rejected: false,
+                reclaim_after_ack: true,
+                cancelled_child: None,
+                cancelled_acked: 0,
+                subpool_budgets: (bud0, bud1),
+                events,
+            };
+        }
+
+        enum Slot {
+            Reading(TcpStream, Vec<u8>),
+            CancelPending(Option<TcpStream>),
+            Done,
+        }
+
+        let mut open_slot = |idx: usize, arg: i64| -> Slot {
+            match TcpStream::connect_timeout(&self.base_addr, Duration::from_millis(400)) {
+                Ok(mut s) => {
+                    let _ = s.set_nonblocking(true);
+                    let req = format!(
+                        "GET /item/{arg} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(req.as_bytes());
+                    tasks.begin_io();
+                    self.open_sockets += 1;
+                    events.push(format!("os_compiled_spawn child={idx} arg={arg}"));
+                    Slot::Reading(s, Vec::new())
+                }
+                Err(_) => Slot::Done,
+            }
+        };
+
+        let mut slots = [open_slot(0, arg0), open_slot(1, arg1)];
+        let mut premature_reclaim_rejected = false;
+        let mut cancelled_child = None;
+        let mut cancelled_acked = 0u32;
+
+        let final_val = loop {
+            if Instant::now() >= deadline_at {
+                for s in &mut slots {
+                    if let Slot::Reading(stream, _) = s {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        tasks.ack_io_complete();
+                        self.open_sockets = self.open_sockets.saturating_sub(1);
+                        *s = Slot::Done;
+                    }
+                }
+                break Err(-408);
+            }
+            let mut finished: Option<Result<i64, i64>> = None;
+            for i in 0..2 {
+                let mut pending_ev: Option<(i64, i64)> = None;
+                match &mut slots[i] {
+                    Slot::Done => {}
+                    Slot::CancelPending(stream_opt) => {
+                        stream_opt.take();
+                        tasks.ack_io_complete();
+                        self.open_sockets = self.open_sockets.saturating_sub(1);
+                        cancelled_acked += 1;
+                        slots[i] = Slot::Done;
+                        events.push(format!("os_compiled_cancel_acked child={i}"));
+                        pending_ev = Some((EV_CANCEL_ACK, 0));
+                    }
+                    Slot::Reading(stream, buf) => {
+                        let mut tmp = [0u8; 256];
+                        let mut eof = false;
+                        let mut err_hit = false;
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => {
+                                    eof = true;
+                                    break;
+                                }
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                Err(_) => {
+                                    err_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if eof || err_hit {
+                            let text = String::from_utf8_lossy(buf).to_string();
+                            tasks.ack_io_complete();
+                            self.open_sockets = self.open_sockets.saturating_sub(1);
+                            slots[i] = Slot::Done;
+                            if err_hit || !text.starts_with("HTTP/1.1 200") {
+                                pending_ev = Some((EV_CHILD_ERR, -500));
+                            } else {
+                                let body = text
+                                    .split_once("\r\n\r\n")
+                                    .map(|(_, b)| b.trim())
+                                    .unwrap_or("0");
+                                let num = body.parse::<i64>().unwrap_or(0);
+                                pending_ev = Some((EV_CHILD_OK, num));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((ev_k, ev_v)) = pending_ev {
+                    let resp = step(ev_k, i as i64, ev_v);
+                    match resp[0] {
+                        POLL_READY_OK => {
+                            finished = Some(Ok(resp[1]));
+                            break;
+                        }
+                        POLL_READY_ERR => {
+                            finished = Some(Err(resp[1]));
+                            break;
+                        }
+                        POLL_CANCEL_CHILD => {
+                            let tgt = resp[1] as usize;
+                            cancelled_child = Some(tgt);
+                            if tasks.try_reclaim_scope().is_err() {
+                                premature_reclaim_rejected = true;
+                            }
+                            if let Slot::Reading(ref s, _) = slots[tgt] {
+                                let _ = s.shutdown(Shutdown::Both);
+                            }
+                            let taken = std::mem::replace(&mut slots[tgt], Slot::Done);
+                            if let Slot::Reading(s, _) = taken {
+                                slots[tgt] = Slot::CancelPending(Some(s));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(res) = finished {
+                break res;
+            }
+            thread::sleep(Duration::from_millis(2));
+        };
+
+        let reclaim_after_ack = tasks.try_reclaim_scope().is_ok();
+        CompiledScopeOutcome {
+            value: final_val,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            premature_reclaim_rejected,
+            reclaim_after_ack,
+            cancelled_child,
+            cancelled_acked,
+            subpool_budgets: (bud0, bud1),
+            events,
+        }
     }
 
     fn start_attempt(

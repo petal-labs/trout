@@ -62,6 +62,17 @@ impl TroutDb {
         self.parsed.values().map(|(_, f)| f.clone()).collect()
     }
 
+    /// Returns `(path_or_uri, raw_source, parsed_ast)` for every file currently loaded in `TroutDb`.
+    pub fn parsed_entries(&self) -> Vec<(&str, &str, &SourceFile)> {
+        self.parsed
+            .iter()
+            .filter_map(|(k, (_, ast))| {
+                let src = self.sources.get(k)?.as_str();
+                Some((k.as_str(), src, ast))
+            })
+            .collect()
+    }
+
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
         let files = self.files();
         check_workspace(&files, &self.trust_modules, opts)

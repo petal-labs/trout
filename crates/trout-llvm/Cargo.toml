@@ -11,6 +11,7 @@ trout-mir = { path = "../trout-mir" }
 trout-check = { path = "../trout-check" }
 trout-cranelift = { path = "../trout-cranelift" }
 trout-lir = { path = "../trout-lir" }
+trout-runtime = { path = "../trout-runtime" }
 trout-syntax = { path = "../trout-syntax" }
 trout-verify = { path = "../trout-verify" }
 

@@ -107,6 +107,19 @@ pub struct SimEndpointRule {
     pub cancel_ack_delay_ms: u64,
 }
 
+/// Result of driving a compiled Trout stackless `async scope` `FutureFrame` through `SimRuntime` or `OsRuntime`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledScopeOutcome {
+    pub value: Result<i64, i64>,
+    pub elapsed_ms: u64,
+    pub premature_reclaim_rejected: bool,
+    pub reclaim_after_ack: bool,
+    pub cancelled_child: Option<usize>,
+    pub cancelled_acked: u32,
+    pub subpool_budgets: (usize, usize),
+    pub events: Vec<String>,
+}
+
 /// Deterministic simulation trace recording every scheduler event for bit-identical replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimTrace {
@@ -336,6 +349,210 @@ impl SimRuntime {
             &outcome_str,
         );
         (outcome, trace)
+    }
+
+    /// Drives a compiled Trout stackless `async scope` `FutureFrame` state machine
+    /// (`step(ev_kind, ev_child, ev_val) -> [i64; 5]`) on the deterministic virtual-clock
+    /// `SimRuntime`, bridging compiled MIR/Cranelift/LLVM O3 coroutines directly with
+    /// `StackPool::try_split`, fixed-capacity `TaskPool`, eager `try_join` cancellation,
+    /// and strict completion-before-reclaim I/O verification.
+    pub fn drive_compiled_scope<F>(
+        &mut self,
+        tasks: &mut TaskPool,
+        parent_pool: &mut StackPool,
+        child_specs: [(u64, Result<i64, i64>, u64); 2],
+        mut step: F,
+    ) -> CompiledScopeOutcome
+    where
+        F: FnMut(i64, i64, i64) -> [i64; 5],
+    {
+        const EV_START: i64 = 0;
+        const EV_CHILD_OK: i64 = 1;
+        const EV_CHILD_ERR: i64 = 2;
+        const EV_CANCEL_ACK: i64 = 3;
+        const POLL_READY_OK: i64 = 1;
+        const POLL_READY_ERR: i64 = 2;
+        const POLL_SPAWN_PAIR: i64 = 3;
+        const POLL_CANCEL_CHILD: i64 = 4;
+
+        let mut events = Vec::new();
+        let cmd = step(EV_START, 0, 0);
+        if cmd[0] == POLL_READY_ERR {
+            events.push(format!(
+                "t={}ms compiled_scope_early_err={}",
+                self.now_ms, cmd[1]
+            ));
+            return CompiledScopeOutcome {
+                value: Err(cmd[1]),
+                elapsed_ms: self.now_ms,
+                premature_reclaim_rejected: false,
+                reclaim_after_ack: true,
+                cancelled_child: None,
+                cancelled_acked: 0,
+                subpool_budgets: (0, 0),
+                events,
+            };
+        }
+        if cmd[0] != POLL_SPAWN_PAIR {
+            return CompiledScopeOutcome {
+                value: if cmd[0] == POLL_READY_OK {
+                    Ok(cmd[1])
+                } else {
+                    Err(-103)
+                },
+                elapsed_ms: self.now_ms,
+                premature_reclaim_rejected: false,
+                reclaim_after_ack: true,
+                cancelled_child: None,
+                cancelled_acked: 0,
+                subpool_budgets: (0, 0),
+                events,
+            };
+        }
+
+        let arg0 = cmd[1];
+        let arg1 = cmd[2];
+        let bud0 = cmd[3].max(0) as usize;
+        let bud1 = cmd[4].max(0) as usize;
+        if parent_pool
+            .try_split("scope_a", bud0, "scope_b", bud1)
+            .is_err()
+        {
+            return CompiledScopeOutcome {
+                value: Err(-101),
+                elapsed_ms: self.now_ms,
+                premature_reclaim_rejected: false,
+                reclaim_after_ack: true,
+                cancelled_child: None,
+                cancelled_acked: 0,
+                subpool_budgets: (bud0, bud1),
+                events,
+            };
+        }
+        if tasks.try_spawn_slot().is_err() || tasks.try_spawn_slot().is_err() {
+            let _ = tasks.try_reclaim_scope();
+            return CompiledScopeOutcome {
+                value: Err(-101),
+                elapsed_ms: self.now_ms,
+                premature_reclaim_rejected: false,
+                reclaim_after_ack: true,
+                cancelled_child: None,
+                cancelled_acked: 0,
+                subpool_budgets: (bud0, bud1),
+                events,
+            };
+        }
+
+        #[derive(Clone, Copy)]
+        enum SimSlotState {
+            WaitingIo(u64),
+            WaitingCancelAck(u64),
+            Done,
+        }
+
+        tasks.begin_io();
+        tasks.begin_io();
+        let j0 = self.rng.range_u64(0, 3);
+        let j1 = self.rng.range_u64(0, 3);
+        let mut slots = [
+            SimSlotState::WaitingIo(self.now_ms + child_specs[0].0 + j0),
+            SimSlotState::WaitingIo(self.now_ms + child_specs[1].0 + j1),
+        ];
+        events.push(format!(
+            "t={}ms compiled_spawn arg0={arg0} arg1={arg1} budgets=({bud0},{bud1})",
+            self.now_ms
+        ));
+
+        let mut premature_reclaim_rejected = false;
+        let mut cancelled_child = None;
+        let mut cancelled_acked = 0u32;
+
+        let final_val = loop {
+            let next_t = slots
+                .iter()
+                .filter_map(|s| match *s {
+                    SimSlotState::WaitingIo(t) | SimSlotState::WaitingCancelAck(t) => Some(t),
+                    SimSlotState::Done => None,
+                })
+                .min();
+            let Some(t) = next_t else {
+                break Err(-104);
+            };
+            self.now_ms = self.now_ms.max(t);
+
+            let mut completed: Option<Result<i64, i64>> = None;
+            for i in 0..2 {
+                let ev = match slots[i] {
+                    SimSlotState::WaitingIo(fin) if self.now_ms >= fin => {
+                        slots[i] = SimSlotState::Done;
+                        tasks.ack_io_complete();
+                        match child_specs[i].1 {
+                            Ok(v) => Some((EV_CHILD_OK, v)),
+                            Err(e) => Some((EV_CHILD_ERR, e)),
+                        }
+                    }
+                    SimSlotState::WaitingCancelAck(ack_t) if self.now_ms >= ack_t => {
+                        slots[i] = SimSlotState::Done;
+                        tasks.ack_io_complete();
+                        cancelled_acked += 1;
+                        events.push(format!(
+                            "t={}ms compiled_cancel_acked child={i}",
+                            self.now_ms
+                        ));
+                        Some((EV_CANCEL_ACK, 0))
+                    }
+                    _ => None,
+                };
+                if let Some((ev_kind, ev_val)) = ev {
+                    let resp = step(ev_kind, i as i64, ev_val);
+                    match resp[0] {
+                        POLL_READY_OK => {
+                            completed = Some(Ok(resp[1]));
+                            break;
+                        }
+                        POLL_READY_ERR => {
+                            completed = Some(Err(resp[1]));
+                            break;
+                        }
+                        POLL_CANCEL_CHILD => {
+                            let target = resp[1] as usize;
+                            cancelled_child = Some(target);
+                            if tasks.try_reclaim_scope().is_err() {
+                                premature_reclaim_rejected = true;
+                            }
+                            if let SimSlotState::WaitingIo(_) = slots[target] {
+                                let ack_at = self.now_ms + child_specs[target].2;
+                                slots[target] = SimSlotState::WaitingCancelAck(ack_at);
+                                events.push(format!(
+                                    "t={}ms compiled_eager_cancel target={target} root_err={} ack_at={ack_at}ms",
+                                    self.now_ms, resp[2]
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(res) = completed {
+                break res;
+            }
+        };
+
+        let reclaim_after_ack = tasks.try_reclaim_scope().is_ok();
+        events.push(format!(
+            "t={}ms compiled_scope_reclaim ok={reclaim_after_ack} outcome={final_val:?}",
+            self.now_ms
+        ));
+        CompiledScopeOutcome {
+            value: final_val,
+            elapsed_ms: self.now_ms,
+            premature_reclaim_rejected,
+            reclaim_after_ack,
+            cancelled_child,
+            cancelled_acked,
+            subpool_budgets: (bud0, bud1),
+            events,
+        }
     }
 
     fn start_attempt(

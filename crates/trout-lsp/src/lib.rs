@@ -74,4 +74,126 @@ mod tests {
         assert!(out_str.contains("trout_verify"));
         assert!(out_str.contains("proven"));
     }
+
+    #[test]
+    fn lsp_multi_file_trout_toml_workspace_definition_hover_completion_and_symbols() {
+        let proj_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples/project_demo");
+        let main_path = proj_dir.join("src/main.tr");
+        let main_src = std::fs::read_to_string(&main_path).unwrap();
+        let main_escaped = main_src
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        let root_uri = format!("file://{}", proj_dir.display());
+        let main_uri = format!("file://{}", main_path.display());
+
+        // In examples/project_demo/src/main.tr:
+        // Line 0:  `use ledger`
+        // Line 14: `    let mut acct = Account { balance: 100, tx_count: 0 }`
+        // Line 15: `    let _c = acct.credit(40)`
+        // Line 20: `    let clamped = clamp[i64](rem, 0, 100)`
+        let input = [
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"{root_uri}"}}}}"#
+            )),
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{main_uri}","languageId":"trout","version":1,"text":"{main_escaped}"}}}}}}"#
+            )),
+            // Go-to-definition on `clamp` (line 20, col 20) -> must jump to src/math.tr!
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":20,"character":20}}}}}}"#
+            )),
+            // Go-to-definition on `credit` (line 15, col 20) -> must jump to src/ledger.tr!
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":15,"character":20}}}}}}"#
+            )),
+            // Go-to-definition on `use ledger` (line 0, col 6) -> must jump to src/ledger.tr!
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":0,"character":6}}}}}}"#
+            )),
+            // Hover on `credit` (line 15, col 20) -> must include Account::credit signature!
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"textDocument/hover","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":15,"character":20}}}}}}"#
+            )),
+            // Completion on dot `acct.` (line 15, col 18) -> must suggest `credit` and `try_alloc_slice`
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{main_uri}"}},"position":{{"line":15,"character":18}}}}}}"#
+            )),
+            // Workspace symbol search for "debit" -> finds Account::debit in src/ledger.tr!
+            frame(
+                r#"{"jsonrpc":"2.0","id":7,"method":"workspace/symbol","params":{"query":"debit"}}"#,
+            ),
+            // Document symbols for src/main.tr -> includes double_slice & main
+            frame(&format!(
+                r#"{{"jsonrpc":"2.0","id":8,"method":"textDocument/documentSymbol","params":{{"textDocument":{{"uri":"{main_uri}"}}}}}}"#
+            )),
+            frame(r#"{"jsonrpc":"2.0","id":9,"method":"shutdown","params":null}"#),
+            frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#),
+        ]
+        .concat();
+
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        run_lsp(&mut reader, &mut out).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+
+        assert!(out_str.contains("\"definitionProvider\":true"));
+        assert!(out_str.contains("\"workspaceSymbolProvider\":true"));
+        assert!(
+            out_str.contains("src/math.tr"),
+            "definition of clamp must jump to math.tr: {out_str}"
+        );
+        assert!(
+            out_str.contains("src/ledger.tr"),
+            "definition of credit/ledger must jump to ledger.tr: {out_str}"
+        );
+        assert!(
+            out_str.contains("Account::credit"),
+            "hover must report Account::credit: {out_str}"
+        );
+        assert!(
+            out_str.contains("Account::debit"),
+            "workspace/symbol must locate Account::debit: {out_str}"
+        );
+        assert!(
+            out_str.contains("double_slice"),
+            "documentSymbol must list double_slice: {out_str}"
+        );
+        assert!(
+            out_str.contains("try_alloc_slice"),
+            "dot completion must include pool APIs: {out_str}"
+        );
+    }
+
+    #[test]
+    fn mcp_supports_trout_toml_manifest_and_cross_file_definition_tool() {
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples/project_demo/trout.toml");
+
+        let input = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"trout_surface\",\"arguments\":{{\"manifest\":\"{}\"}}}}}}\n\
+             {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"trout_definition\",\"arguments\":{{\"manifest\":\"{}\",\"symbol\":\"Account::credit\"}}}}}}\n",
+            manifest.display(),
+            manifest.display()
+        );
+
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        run_mcp(&mut reader, &mut out).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+
+        assert!(out_str.contains("double_slice"));
+        assert!(out_str.contains("Account::credit"));
+        assert!(out_str.contains("ledger.tr"));
+    }
 }

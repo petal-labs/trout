@@ -2,6 +2,7 @@
 //! Independent Counterexample Validator + Tier 1 cvc5 Bridge (`trout-verify`).
 
 pub mod smt;
+pub mod vc_gen;
 
 use std::collections::BTreeMap;
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
@@ -196,6 +197,36 @@ fn verify_fn(
             message: format!(
                 "Precondition on `{var}` is unsatisfiable ({lo} <= {var} <= {hi} is empty)."
             ),
+            span: sp,
+            contract_span: Some(sp),
+            status: status.clone(),
+        });
+        return VerificationReport {
+            symbol: qname.to_string(),
+            spec_closure_hash: spec_hash.to_string(),
+            obligations,
+            overall: status,
+        };
+    }
+    if let Some((detail, sp)) = vc_gen::check_relational_vacuity(&spec_sig.contracts) {
+        let mut ce_in = BTreeMap::new();
+        ce_in.insert("precondition".into(), "relational".into());
+        let mut obs = BTreeMap::new();
+        obs.insert("satisfiable".into(), "false".into());
+        let mut exp = BTreeMap::new();
+        exp.insert("satisfiable".into(), "true".into());
+        let status = ProofStatus::Refuted {
+            counterexample: ValidatedCounterexample {
+                validated: true,
+                inputs: ce_in,
+                observed: obs,
+                expected: exp,
+            },
+        };
+        obligations.push(ObligationResult {
+            code: "V0201",
+            kind: "vacuous_precondition",
+            message: detail,
             span: sp,
             contract_span: Some(sp),
             status: status.clone(),
@@ -951,6 +982,15 @@ fn check_postcondition_obligations(
             contract_span: Some(ens_clauses[0].span),
             status,
         });
+        return;
+    }
+
+    // General AST-to-SMT symbolic verifier for arbitrary linear-arithmetic / branching / `old(...)`
+    // Trout functions (proves via exact Farkas Alethe certificates checked by `trout-kernel`, or
+    // refutes with independently validated concrete integer counterexamples).
+    if let Some(gen_obs) = vc_gen::verify_general_fn(qname, spec_sig, impl_decl, spec_hash, policy)
+    {
+        obligations.extend(gen_obs);
         return;
     }
 

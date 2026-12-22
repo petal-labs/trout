@@ -7,8 +7,8 @@ pub mod pools;
 pub mod task_graph;
 
 pub use async_sim::{
-    ContextResult, FetchErr, SIM_SCHEDULER_VERSION, SimEndpointRule, SimRng, SimRuntime, SimTrace,
-    TaskPool, run_canonical_planner_sim,
+    CompiledScopeOutcome, ContextResult, FetchErr, SIM_SCHEDULER_VERSION, SimEndpointRule, SimRng,
+    SimRuntime, SimTrace, TaskPool, run_canonical_planner_sim,
 };
 pub use ffi::{FfiBoundaryViolation, call_quarantined_ffi};
 pub use os_runtime::{OsRuntime, OsTrace};
@@ -318,6 +318,66 @@ mod tests {
         assert_eq!(res, Err(FetchErr::DeadlineExceeded));
         assert!(trace.reclaim_after_ack);
         assert_eq!(trace.leaked_handles, 0);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn os_runtime_drives_compiled_scope_state_machine_over_real_tcp() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                thread::spawn(move || {
+                    let mut req = [0u8; 256];
+                    let n = conn.read(&mut req).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    let body = if line.contains("/item/41") { "7" } else { "5" };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let mut rt = OsRuntime::new(addr);
+        let mut pool = StackPool::new(2048);
+        let mut tasks = TaskPool::fixed(4);
+        let mut vals = [0i64; 2];
+        let mut done = [false; 2];
+        let outcome = rt.drive_compiled_scope_os(
+            Duration::from_secs(2),
+            &mut tasks,
+            &mut pool,
+            |ev_k, ev_c, ev_v| match ev_k {
+                0 => [3, 41, 42, 1024, 1024], // POLL_SPAWN_PAIR
+                1 => {
+                    vals[ev_c as usize] = ev_v;
+                    done[ev_c as usize] = true;
+                    if done[0] && done[1] {
+                        [1, vals[0] * 10 + vals[1], 0, 0, 0] // POLL_READY_OK
+                    } else {
+                        [0, 0, 0, 0, 0]
+                    }
+                }
+                _ => [2, ev_v, 0, 0, 0],
+            },
+        );
+        assert_eq!(outcome.value, Ok(75));
+        assert_eq!(outcome.subpool_budgets, (1024, 1024));
+        assert!(outcome.reclaim_after_ack);
+        assert_eq!(tasks.remaining(), 4);
         let _ = srv.join();
     }
 }

@@ -132,6 +132,13 @@ pub fn json_str(val: &JsonVal) -> Option<&str> {
     }
 }
 
+pub fn json_int(val: &JsonVal) -> Option<i128> {
+    match val {
+        JsonVal::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
 pub fn rpc_result(id: JsonVal, result: JsonVal) -> JsonVal {
     let mut o = BTreeMap::new();
     o.insert("jsonrpc".into(), JsonVal::Str("2.0".into()));

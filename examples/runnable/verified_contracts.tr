@@ -1,0 +1,63 @@
+struct Vault {
+    balance: i64,
+    ops: i64,
+}
+
+impl Vault {
+    pub fn credit(mut self, amt: i64) -> i64
+      req self.balance >= 0 && amt >= 1
+      ens self.balance == old(self.balance) + amt
+      ens self.ops == old(self.ops) + 1
+      ens ret == self.balance && ret > old(self.balance)
+    {
+        self.balance += amt
+        self.ops += 1
+        self.balance
+    }
+}
+
+pub fn clamp(x: i64, lo: i64, hi: i64) -> i64
+  req lo <= hi
+  ens ret >= lo && ret <= hi
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn reserve_units(avail: i64, qty: i64) -> i64
+  req avail >= 0 && qty >= 1 && qty <= avail
+  ens ret == avail - qty
+  ens ret >= 0 && ret < avail
+{
+    let rem = avail - qty
+    rem
+}
+
+pub fn abs_i64(x: i64) -> i64
+  req x >= -1000000
+  ens ret >= 0
+{
+    if x < 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn main() -> i64 ! IO {
+    let mut v = Vault { balance: 50, ops: 0 }
+    let bal = v.credit(25)
+    let clamped = clamp(140, 0, 100)
+    let rem = reserve_units(bal, 30)
+    let pos = abs_i64(-19)
+    println(bal)
+    println(clamped)
+    println(rem)
+    println(pos)
+    0
+}
