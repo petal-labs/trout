@@ -1,0 +1,26 @@
+// Benchmark 1 (Milestone 1): verified prefix_sums implementation
+impl math.prefix {
+    pub fn prefix_sums(xs: Slice[i64], mut p: @stack) -> Slice[i64] @p ! Alloc(p) {
+        let mut out = p.alloc_slice[i64](xs.len, 0)
+        if xs.len == 0 {
+            return out.freeze()
+        }
+        out[0] = xs[0]
+        for i in 1..xs.len
+          inv 1 <= i && i <= xs.len
+          inv out[0] == xs[0]
+          inv forall k in 1..i => out[k] == out[k - 1] + xs[k]
+          inv out[i - 1] >= -1_000_000 * (i as i64) && out[i - 1] <= 1_000_000 * (i as i64)
+        {
+            out[i] = out[i - 1] + xs[i]
+        }
+        out.freeze()
+    }
+
+    pub fn try_prefix_sums(xs: Slice[i64], mut p: @stack) -> Result[Slice[i64] @p, PoolFull] ! Alloc(p) {
+        if p.remaining() < layout_of[i64](xs.len) {
+            return Err(PoolFull)
+        }
+        Ok(prefix_sums(xs, mut p))
+    }
+}

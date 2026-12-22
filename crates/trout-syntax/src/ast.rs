@@ -1,0 +1,512 @@
+//! Trout v0.1 Abstract Syntax Tree covering Spec §2.3 EBNF.
+
+use crate::span::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub imports: Vec<Import>,
+    pub items: Vec<TopItem>,
+    pub trailing_comments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Path {
+    pub segments: Vec<PathSegment>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathSegment {
+    pub name: String,
+    pub sep: PathSep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSep {
+    None,
+    Dot,
+    ColonColon,
+}
+
+impl Path {
+    pub fn display_str(&self) -> String {
+        let mut out = String::new();
+        for seg in &self.segments {
+            match seg.sep {
+                PathSep::None => {}
+                PathSep::Dot => out.push('.'),
+                PathSep::ColonColon => out.push_str("::"),
+            }
+            out.push_str(&seg.name);
+        }
+        out
+    }
+
+    pub fn last_ident(&self) -> &str {
+        self.segments.last().map(|s| s.name.as_str()).unwrap_or("")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub comments: Vec<String>,
+    pub path: Path,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attr {
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopItem {
+    pub comments: Vec<String>,
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub kind: TopItemKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopItemKind {
+    Spec(SpecDecl),
+    Impl(ImplDecl),
+    Fn(FnDecl),
+    GhostFn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    TypeAlias(TypeAliasDecl),
+    Const(ConstDecl),
+    ExternBlock(ExternBlock),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecDecl {
+    pub path: Path,
+    pub generics: Vec<GenericParam>,
+    pub bounds: Vec<Path>,
+    pub members: Vec<SpecMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecMember {
+    pub comments: Vec<String>,
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub kind: SpecMemberKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecMemberKind {
+    Import(Import),
+    FnSig(FnSig),
+    GhostFn(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    TypeAlias(TypeAliasDecl),
+    Const(ConstDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplDecl {
+    pub path: Path,
+    pub for_type: Option<TypeExpr>,
+    pub members: Vec<ImplMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplMember {
+    pub comments: Vec<String>,
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub kind: ImplMemberKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImplMemberKind {
+    Import(Import),
+    Fn(FnDecl),
+    GhostFn(FnDecl),
+    Const(ConstDecl),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternBlock {
+    pub abi: String,
+    pub fns: Vec<FnSig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParam {
+    pub is_effect: bool,
+    pub name: String,
+    pub bounds: Vec<Path>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ParamMode {
+    In,
+    Mut,
+    Move,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParamType {
+    Type(TypeExpr),
+    StackPool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Param {
+    Receiver {
+        mode: ParamMode,
+        span: Span,
+    },
+    Named {
+        mode: ParamMode,
+        name: String,
+        ty: ParamType,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectSpec {
+    pub name: String,
+    pub arg: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContractKind {
+    Req,
+    Ens,
+    Inv,
+    Dec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractClause {
+    pub kind: ContractKind,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnSig {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub ret_type: Option<TypeExpr>,
+    pub effects: Vec<EffectSpec>,
+    pub contracts: Vec<ContractClause>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnDecl {
+    pub sig: FnSig,
+    pub body: Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDecl {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub region: Option<String>,
+    pub fields: Vec<FieldDecl>,
+    pub invariants: Vec<ContractClause>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub region: Option<String>,
+    pub variants: Vec<VariantDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantDecl {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeAliasDecl {
+    pub name: String,
+    pub generics: Vec<GenericParam>,
+    pub target: Option<TypeExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeKind {
+    Named {
+        path: Path,
+        args: Vec<TypeArg>,
+        member: Option<String>,
+        region: Option<String>,
+    },
+    Array {
+        elem: Box<TypeExpr>,
+        len: Box<Expr>,
+    },
+    Tuple(Vec<TypeExpr>),
+    Dyn(Path),
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Option<Box<TypeExpr>>,
+        effects: Vec<EffectSpec>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeArg {
+    Type(TypeExpr),
+    Effect(EffectSpec),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stmt {
+    pub comments: Vec<String>,
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StmtKind {
+    Let {
+        is_mut: bool,
+        pattern: Pattern,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    Pool {
+        name: String,
+        value: Expr,
+    },
+    Assign {
+        target: Expr,
+        op: AssignOp,
+        value: Expr,
+    },
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Ident(String, Span),
+    MutIdent(String, Span),
+    Wildcard(Span),
+    Tuple(Vec<Pattern>, Span),
+    Variant {
+        path: Path,
+        args: Vec<Pattern>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArg {
+    pub mode: ParamMode,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BracketItem {
+    Type(TypeExpr),
+    Effect(EffectSpec),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructLitField {
+    pub name: String,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantKind {
+    Forall,
+    Exists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Range,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    AddWrap,
+    SubWrap,
+    MulWrap,
+    AddSat,
+    SubSat,
+    MulSat,
+    AddChk,
+    SubChk,
+    MulChk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprKind {
+    IntLit(String),
+    FloatLit(String),
+    StringLit(String),
+    BoolLit(bool),
+    Ident(String),
+    Path(Path),
+    SelfRef,
+    Grouped(Box<Expr>),
+    Tuple(Vec<Expr>),
+    ArrayLit(Vec<Expr>),
+    StructLit {
+        path: Path,
+        fields: Vec<StructLitField>,
+    },
+    Block(Block),
+    If {
+        cond: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Box<Expr>>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    For {
+        var: String,
+        iter: Box<Expr>,
+        contracts: Vec<ContractClause>,
+        body: Block,
+    },
+    While {
+        cond: Box<Expr>,
+        contracts: Vec<ContractClause>,
+        body: Block,
+    },
+    AsyncScope {
+        pool_expr: Box<CallArg>,
+        scope_var: String,
+        body: Block,
+    },
+    Closure {
+        params: Vec<String>,
+        body: Box<Expr>,
+    },
+    Return(Option<Box<Expr>>),
+    Break,
+    Continue,
+    Old(Box<Expr>),
+    Quant {
+        kind: QuantKind,
+        var: String,
+        domain: Box<Expr>,
+        body: Box<Expr>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+    },
+    Field {
+        target: Box<Expr>,
+        name: String,
+    },
+    Bracket {
+        target: Box<Expr>,
+        items: Vec<BracketItem>,
+    },
+    Await(Box<Expr>),
+    Try(Box<Expr>),
+}

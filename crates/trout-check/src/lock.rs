@@ -1,0 +1,346 @@
+//! Transitive CI-baselined Specification Lock (`trout.lock.spec`) — Spec v0.1 §5.3.
+//!
+//! Hashes not just surface `spec` syntax, but the full transitive closure over:
+//! - normalized `spec` AST
+//! - resolved external and inline `ghost fn` bodies
+//! - referenced `const`, `struct`/`enum` layouts and `inv` clauses
+//! - imported `spec` closures
+//! - `[trust]` manifest declarations
+//! - verifier policy (`rlimit`, target arithmetic profile, `trout-kernel` version)
+
+use crate::layout::TARGET_ARITH_PROFILE;
+use std::collections::{BTreeMap, BTreeSet};
+use trout_kernel::{KERNEL_VERSION, Sha256};
+use trout_syntax::ast::*;
+use trout_syntax::format_file;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifierPolicy {
+    pub rlimit: u64,
+    pub target_arith: String,
+    pub kernel_version: String,
+}
+
+impl Default for VerifierPolicy {
+    fn default() -> Self {
+        Self {
+            rlimit: 500_000,
+            target_arith: TARGET_ARITH_PROFILE.to_string(),
+            kernel_version: KERNEL_VERSION.to_string(),
+        }
+    }
+}
+
+impl VerifierPolicy {
+    pub fn canonical_str(&self) -> String {
+        format!(
+            "rlimit={};target={};kernel={}",
+            self.rlimit, self.target_arith, self.kernel_version
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecLockManifest {
+    pub spec_closures: BTreeMap<String, String>,
+    pub trust_modules: Vec<String>,
+    pub verifier_policy: String,
+    pub manifest_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockViolation {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl SpecLockManifest {
+    pub fn to_lockfile_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Trout Transitive Spec Lock v0.1 (DO NOT EDIT IN AGENT IMPL MODE)\n");
+        out.push_str(&format!("verifier_policy = \"{}\"\n", self.verifier_policy));
+        out.push_str(&format!(
+            "trust_modules = \"{}\"\n",
+            self.trust_modules.join(",")
+        ));
+        for (k, v) in &self.spec_closures {
+            out.push_str(&format!("spec.{k} = \"{v}\"\n"));
+        }
+        out.push_str(&format!("manifest_hash = \"{}\"\n", self.manifest_hash));
+        out
+    }
+
+    pub fn parse_lockfile_text(src: &str) -> Result<Self, String> {
+        let mut spec_closures = BTreeMap::new();
+        let mut trust_modules = Vec::new();
+        let mut verifier_policy = String::new();
+        let mut manifest_hash = String::new();
+
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (k, raw_v) = trimmed
+                .split_once('=')
+                .ok_or_else(|| format!("malformed lockfile line: {trimmed}"))?;
+            let k = k.trim();
+            let v = raw_v.trim().trim_matches('"').to_string();
+            if k == "verifier_policy" {
+                verifier_policy = v;
+            } else if k == "trust_modules" {
+                if !v.is_empty() {
+                    trust_modules = v.split(',').map(|s| s.trim().to_string()).collect();
+                    trust_modules.sort();
+                }
+            } else if k == "manifest_hash" {
+                manifest_hash = v;
+            } else if let Some(spec_name) = k.strip_prefix("spec.") {
+                spec_closures.insert(spec_name.to_string(), v);
+            }
+        }
+        Ok(Self {
+            spec_closures,
+            trust_modules,
+            verifier_policy,
+            manifest_hash,
+        })
+    }
+}
+
+/// Computes the deterministic transitive Merkle lock manifest over a set of parsed Trout files.
+pub fn compute_spec_lock(
+    files: &[SourceFile],
+    trust_modules: &[String],
+    policy: &VerifierPolicy,
+) -> SpecLockManifest {
+    // Index all ghost functions, consts, structs, enums, and specs across the workspace
+    let mut ghost_fns: BTreeMap<String, String> = BTreeMap::new();
+    let mut consts: BTreeMap<String, String> = BTreeMap::new();
+    let mut types: BTreeMap<String, String> = BTreeMap::new();
+    let mut specs: BTreeMap<String, &SpecDecl> = BTreeMap::new();
+
+    for f in files {
+        for item in &f.items {
+            match &item.kind {
+                TopItemKind::GhostFn(g) => {
+                    ghost_fns.insert(g.sig.name.clone(), canonical_top_item(item));
+                }
+                TopItemKind::Const(c) => {
+                    consts.insert(c.name.clone(), canonical_top_item(item));
+                }
+                TopItemKind::Struct(s) => {
+                    types.insert(s.name.clone(), canonical_top_item(item));
+                }
+                TopItemKind::Enum(e) => {
+                    types.insert(e.name.clone(), canonical_top_item(item));
+                }
+                TopItemKind::Spec(sp) => {
+                    specs.insert(sp.path.display_str(), sp);
+                    for m in &sp.members {
+                        if let SpecMemberKind::GhostFn(g) = &m.kind {
+                            let pseudo = TopItem {
+                                comments: Vec::new(),
+                                attrs: m.attrs.clone(),
+                                is_pub: m.is_pub,
+                                kind: TopItemKind::GhostFn(g.clone()),
+                                span: m.span,
+                            };
+                            ghost_fns.insert(g.sig.name.clone(), canonical_top_item(&pseudo));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let policy_str = policy.canonical_str();
+    let mut sorted_trust = trust_modules.to_vec();
+    sorted_trust.sort();
+    sorted_trust.dedup();
+
+    let mut spec_closures = BTreeMap::new();
+    for (spec_name, sp) in &specs {
+        let mut referenced_idents = BTreeSet::new();
+        collect_spec_idents(sp, &mut referenced_idents);
+
+        // Compute transitive closure over referenced ghost fns, consts, and structs/enums
+        let mut closure_items: BTreeMap<String, String> = BTreeMap::new();
+        let mut queue: Vec<String> = referenced_idents.into_iter().collect();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+
+        while let Some(sym) = queue.pop() {
+            if !visited.insert(sym.clone()) {
+                continue;
+            }
+            if let Some(body) = ghost_fns.get(&sym) {
+                closure_items.insert(format!("ghost:{sym}"), body.clone());
+                for token in extract_word_tokens(body) {
+                    if !visited.contains(&token) {
+                        queue.push(token);
+                    }
+                }
+            }
+            if let Some(body) = consts.get(&sym) {
+                closure_items.insert(format!("const:{sym}"), body.clone());
+            }
+            if let Some(body) = types.get(&sym) {
+                closure_items.insert(format!("type:{sym}"), body.clone());
+            }
+        }
+
+        let spec_pseudo = TopItem {
+            comments: Vec::new(),
+            attrs: Vec::new(),
+            is_pub: true,
+            kind: TopItemKind::Spec((*sp).clone()),
+            span: sp.path.span,
+        };
+        let spec_norm = canonical_top_item(&spec_pseudo);
+
+        let mut h = Sha256::new();
+        h.update(b"trout-spec-closure-v1\0");
+        h.update(policy_str.as_bytes());
+        h.update(b"\0");
+        h.update(spec_norm.as_bytes());
+        h.update(b"\0");
+        for (k, v) in &closure_items {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+            h.update(b"\0");
+        }
+        spec_closures.insert(spec_name.clone(), format!("sha256:{}", h.finalize_hex()));
+    }
+
+    let mut root = Sha256::new();
+    root.update(b"trout-lock-manifest-v1\0");
+    root.update(policy_str.as_bytes());
+    root.update(b"\0");
+    for t in &sorted_trust {
+        root.update(b"trust:");
+        root.update(t.as_bytes());
+        root.update(b"\0");
+    }
+    for (k, v) in &spec_closures {
+        root.update(k.as_bytes());
+        root.update(b"=");
+        root.update(v.as_bytes());
+        root.update(b"\0");
+    }
+    let manifest_hash = format!("sha256:{}", root.finalize_hex());
+
+    SpecLockManifest {
+        spec_closures,
+        trust_modules: sorted_trust,
+        verifier_policy: policy_str,
+        manifest_hash,
+    }
+}
+
+/// Verifies the computed workspace lock against an independently approved CI baseline
+/// (and optionally an in-workspace `trout.lock.spec` file to detect local lock tampering).
+pub fn verify_against_baseline(
+    computed: &SpecLockManifest,
+    ci_baseline: &SpecLockManifest,
+    local_lockfile: Option<&SpecLockManifest>,
+) -> Vec<LockViolation> {
+    let mut violations = Vec::new();
+
+    if let Some(local) = local_lockfile
+        && local.manifest_hash != ci_baseline.manifest_hash
+    {
+        violations.push(LockViolation {
+            code: "L0103",
+            message: format!(
+                "local trout.lock.spec ({}) was replaced and does not match CI-approved baseline ({})",
+                local.manifest_hash, ci_baseline.manifest_hash
+            ),
+        });
+    }
+
+    if computed.trust_modules != ci_baseline.trust_modules {
+        violations.push(LockViolation {
+            code: "L0102",
+            message: format!(
+                "unapproved [trust] manifest change: workspace {:?} != CI baseline {:?}",
+                computed.trust_modules, ci_baseline.trust_modules
+            ),
+        });
+    }
+
+    if computed.verifier_policy != ci_baseline.verifier_policy {
+        violations.push(LockViolation {
+            code: "L0101",
+            message: format!(
+                "verifier policy changed: workspace `{}` != CI baseline `{}`",
+                computed.verifier_policy, ci_baseline.verifier_policy
+            ),
+        });
+    }
+
+    for (spec_name, base_hash) in &ci_baseline.spec_closures {
+        match computed.spec_closures.get(spec_name) {
+            None => violations.push(LockViolation {
+                code: "L0101",
+                message: format!("locked spec `{spec_name}` was removed"),
+            }),
+            Some(cur_hash) if cur_hash != base_hash => violations.push(LockViolation {
+                code: "L0101",
+                message: format!(
+                    "transitive spec closure mismatch for `{spec_name}` (expected {base_hash}, got {cur_hash}; check spec clauses, referenced ghost helpers, constants, or type invariants)"
+                ),
+            }),
+            Some(_) => {}
+        }
+    }
+
+    violations
+}
+
+fn canonical_top_item(item: &TopItem) -> String {
+    let stripped = TopItem {
+        comments: Vec::new(),
+        attrs: item.attrs.clone(),
+        is_pub: item.is_pub,
+        kind: item.kind.clone(),
+        span: item.span,
+    };
+    let sf = SourceFile {
+        imports: Vec::new(),
+        items: vec![stripped],
+        trailing_comments: Vec::new(),
+    };
+    format_file(&sf)
+}
+
+fn collect_spec_idents(sp: &SpecDecl, out: &mut BTreeSet<String>) {
+    let pseudo = TopItem {
+        comments: Vec::new(),
+        attrs: Vec::new(),
+        is_pub: true,
+        kind: TopItemKind::Spec(sp.clone()),
+        span: sp.path.span,
+    };
+    let text = canonical_top_item(&pseudo);
+    for tok in extract_word_tokens(&text) {
+        out.insert(tok);
+    }
+}
+
+fn extract_word_tokens(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}

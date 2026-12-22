@@ -1,0 +1,20 @@
+[package]
+name = "trout-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "trout"
+path = "src/main.rs"
+
+[dependencies]
+trout-check = { path = "../trout-check" }
+trout-db = { path = "../trout-db" }
+trout-kernel = { path = "../trout-kernel" }
+trout-lir = { path = "../trout-lir" }
+trout-syntax = { path = "../trout-syntax" }
+trout-verify = { path = "../trout-verify" }
+
+[lints]
+workspace = true

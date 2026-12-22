@@ -1,0 +1,22 @@
+// Mutant 3b: TaskGraph add_task without rollback on PoolFull (must be refuted: V0104)
+impl TaskGraph {
+    pub fn add_task_leaky(
+        mut self,
+        id: u64,
+        deps: Slice[DetachedHandle[TaskNode]],
+    ) -> Result[DetachedHandle[TaskNode], PoolFull]
+      ens match ret {
+          Ok(_) =>
+              self.nodes.len() == old(self.nodes.len()) + 1
+              && self.dep_edges.len() == old(self.dep_edges.len()) + deps.len,
+          Err(_) =>
+              self.nodes.len() == old(self.nodes.len())
+              && self.dep_edges.len() == old(self.dep_edges.len()),
+      }
+    {
+        let local_span = self.dep_edges.try_push_slice(deps)?
+        let span = self.dep_edges.detach(local_span)
+        let local_h = self.nodes.try_insert(TaskNode { id: id, deps: span, done: false })?
+        Ok(self.nodes.detach(local_h))
+    }
+}

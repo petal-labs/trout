@@ -1,0 +1,13 @@
+[package]
+name = "trout-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trout-check = { path = "../trout-check" }
+trout-kernel = { path = "../trout-kernel" }
+trout-syntax = { path = "../trout-syntax" }
+
+[lints]
+workspace = true

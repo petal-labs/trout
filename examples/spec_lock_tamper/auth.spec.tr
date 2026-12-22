@@ -1,0 +1,7 @@
+// Benchmark 5: transitive spec-lock & trust boundary suite
+spec auth.policy {
+    use auth.ghost_helpers::valid_signature
+
+    pub fn verify_token(tok: Bytes, key: Bytes) -> bool
+      ens ret == valid_signature(tok, key)
+}

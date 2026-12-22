@@ -1,0 +1,5 @@
+// Mutant 1c: caller passes 4 MiB pool with 1_000_000 i64 elements (must be refuted: V0101 capacity)
+pub fn bad_caller(xs: Slice[i64]) -> Slice[i64] ! Mem {
+    pool p = StackPool::virtual(4_194_304)
+    prefix_sums(xs, mut p)
+}

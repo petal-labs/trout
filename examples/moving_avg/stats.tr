@@ -1,0 +1,24 @@
+// Benchmark 2: moving_avg implementation
+impl math.stats {
+    pub fn moving_avg(
+        xs: Slice[f64],
+        window: usize,
+        mut p: @stack,
+    ) -> Result[Slice[f64] @p, PoolFull] ! Alloc(p) {
+        let out_len = xs.len - window + 1
+        let mut out = p.try_alloc_slice[f64](out_len, 0.0)?
+        for k in 0..out_len
+          inv 0 <= k && k <= out_len
+        {
+            let mut sum = 0.0
+            for j in 0..window
+              inv 0 <= j && j <= window
+              inv sum.is_finite()
+            {
+                sum = sum + xs[k + j]
+            }
+            out[k] = sum / (window as f64)
+        }
+        Ok(out.freeze())
+    }
+}

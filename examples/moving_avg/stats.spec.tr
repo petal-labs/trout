@@ -1,0 +1,33 @@
+// Benchmark 2: moving_avg specification with exact ghost sum & bounded binary64
+spec math.stats {
+    ghost fn exact_window_sum(xs: Slice[f64], start: usize, len: usize) -> real {
+        if len == 0 {
+            0.0 as real
+        } else {
+            exact_window_sum(xs, start, len - 1) + (xs[start + len - 1] as real)
+        }
+    }
+
+    ghost fn exact_avg(xs: Slice[f64], start: usize, window: usize) -> real {
+        exact_window_sum(xs, start, window) / (window as real)
+    }
+
+    pub fn moving_avg(
+        xs: Slice[f64],
+        window: usize,
+        mut p: @stack,
+    ) -> Result[Slice[f64] @p, PoolFull] ! Alloc(p)
+      req window > 0 && window <= xs.len && window <= 1024
+      req forall i in 0..xs.len => xs[i].is_finite() && xs[i].abs() <= 1e100
+      ens match ret {
+          Ok(out) =>
+              out.len == xs.len - window + 1
+              && (forall k in 0..out.len =>
+                  out[k].is_finite()
+                  && ((out[k] as real) - exact_avg(xs, k, window)).abs()
+                     <= (window as real) * 1e-12 * 1e100),
+          Err(_) =>
+              old(p.remaining()) < layout_of[f64](xs.len - window + 1)
+              && p.remaining() == old(p.remaining()),
+      }
+}

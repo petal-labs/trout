@@ -1,0 +1,6 @@
+// Benchmark 5: verified auth implementation
+impl auth.policy {
+    pub fn verify_token(tok: Bytes, key: Bytes) -> bool {
+        tok.len == 64 && key.len == 32 && hmac_eq(tok, key)
+    }
+}

@@ -1,0 +1,1066 @@
+//! Static semantic analyzer: MVS disjointness, `@stack` pool mutation & effects,
+//! per-instance path-dependent pool identity, sync-only effect polymorphism,
+//! executable contract subset, and transitive `@unverified` trust auditing.
+
+use crate::layout::{
+    AsyncFrameLayout, StructLayoutInfo, compute_async_frame_layout, compute_struct_layout,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use trout_syntax::ast::*;
+use trout_syntax::span::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDiagnostic {
+    pub code: &'static str,
+    pub severity: &'static str,
+    pub symbol: String,
+    pub message: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceFn {
+    pub qualified_name: String,
+    pub signature_summary: String,
+    pub effects: Vec<String>,
+    pub pools: Vec<String>,
+    pub is_verified: bool,
+    pub is_ghost: bool,
+    pub contracts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustAuditEntry {
+    pub symbol: String,
+    pub kind: String, // "trusted_ffi" | "unverified" | "transitively_tainted"
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckOutput {
+    pub diagnostics: Vec<CheckDiagnostic>,
+    pub surface: Vec<SurfaceFn>,
+    pub struct_layouts: BTreeMap<String, StructLayoutInfo>,
+    pub async_frames: BTreeMap<String, AsyncFrameLayout>,
+    pub trust_audit: Vec<TrustAuditEntry>,
+    pub effect_map: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CheckOptions {
+    pub strict_verify: bool,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self {
+            strict_verify: true,
+        }
+    }
+}
+
+pub fn check_workspace(
+    files: &[SourceFile],
+    approved_trust_modules: &[String],
+    opts: CheckOptions,
+) -> CheckOutput {
+    let mut diagnostics = Vec::new();
+    let mut surface = Vec::new();
+    let mut struct_layouts = BTreeMap::new();
+    let mut async_frames = BTreeMap::new();
+    let mut trust_audit = Vec::new();
+    let mut effect_map = BTreeMap::new();
+
+    // Pass 1: Collect ghost functions, unverified functions, structs, and spec signatures
+    let mut ghost_names: BTreeSet<String> = BTreeSet::new();
+    let mut unverified_fns: BTreeSet<String> = BTreeSet::new();
+    let mut fn_sigs: BTreeMap<String, FnSig> = BTreeMap::new();
+    let mut struct_decls: Vec<StructDecl> = Vec::new();
+
+    for file in files {
+        for item in &file.items {
+            let is_unverified = has_attr(&item.attrs, "unverified");
+            match &item.kind {
+                TopItemKind::GhostFn(f) => {
+                    ghost_names.insert(f.sig.name.clone());
+                }
+                TopItemKind::Fn(f) => {
+                    if is_unverified {
+                        unverified_fns.insert(f.sig.name.clone());
+                    }
+                    fn_sigs.insert(f.sig.name.clone(), f.sig.clone());
+                }
+                TopItemKind::Struct(s) => {
+                    struct_decls.push(s.clone());
+                }
+                TopItemKind::Spec(sp) => {
+                    let prefix = sp.path.display_str();
+                    for m in &sp.members {
+                        match &m.kind {
+                            SpecMemberKind::GhostFn(g) => {
+                                ghost_names.insert(g.sig.name.clone());
+                            }
+                            SpecMemberKind::Struct(s) => {
+                                struct_decls.push(s.clone());
+                            }
+                            SpecMemberKind::FnSig(sig) => {
+                                fn_sigs.insert(sig.name.clone(), sig.clone());
+                                surface.push(build_surface_fn(&prefix, sig, true, false));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        let m_unverified = is_unverified || has_attr(&m.attrs, "unverified");
+                        match &m.kind {
+                            ImplMemberKind::GhostFn(g) => {
+                                ghost_names.insert(g.sig.name.clone());
+                            }
+                            ImplMemberKind::Fn(f) => {
+                                if m_unverified {
+                                    unverified_fns.insert(f.sig.name.clone());
+                                }
+                                fn_sigs
+                                    .entry(f.sig.name.clone())
+                                    .or_insert_with(|| f.sig.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TopItemKind::ExternBlock(ex) => {
+                    for sig in &ex.fns {
+                        trust_audit.push(TrustAuditEntry {
+                            symbol: sig.name.clone(),
+                            kind: "trusted_ffi".to_string(),
+                            detail: format!("trusted extern \"{}\"", ex.abi),
+                        });
+                        if !sig.effects.iter().any(|e| e.name == "FFI") {
+                            diagnostics.push(CheckDiagnostic {
+                                code: "E0314",
+                                severity: "error",
+                                symbol: sig.name.clone(),
+                                message: format!(
+                                    "trusted extern function `{}` must declare `! FFI` effect",
+                                    sig.name
+                                ),
+                                span: sig.span,
+                            });
+                        }
+                        if approved_trust_modules.is_empty() {
+                            diagnostics.push(CheckDiagnostic {
+                                code: "L0102",
+                                severity: "error",
+                                symbol: sig.name.clone(),
+                                message: format!(
+                                    "trusted extern `{}` requires an approved `[trust]` entry in trout.toml",
+                                    sig.name
+                                ),
+                                span: sig.span,
+                            });
+                        }
+                        check_executable_contracts(
+                            &sig.name,
+                            &sig.contracts,
+                            &ghost_names,
+                            &mut diagnostics,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for s in &struct_decls {
+        let info = compute_struct_layout(s, &struct_layouts);
+        struct_layouts.insert(s.name.clone(), info);
+    }
+
+    // Pass 2: Check all function implementations and top-level functions
+    let mut all_impl_fns: Vec<(String, bool, &FnDecl)> = Vec::new();
+    for file in files {
+        for item in &file.items {
+            let item_unverified = has_attr(&item.attrs, "unverified");
+            match &item.kind {
+                TopItemKind::Fn(f) => {
+                    let is_ver = !item_unverified;
+                    if item_unverified {
+                        trust_audit.push(TrustAuditEntry {
+                            symbol: f.sig.name.clone(),
+                            kind: "unverified".to_string(),
+                            detail: "marked @unverified".to_string(),
+                        });
+                    }
+                    surface.push(build_surface_fn("", &f.sig, is_ver, false));
+                    all_impl_fns.push((f.sig.name.clone(), is_ver, f));
+                }
+                TopItemKind::Impl(imp) => {
+                    let prefix = imp.path.display_str();
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind {
+                            let is_ver = !(item_unverified || has_attr(&m.attrs, "unverified"));
+                            let qname = format!("{prefix}::{}", f.sig.name);
+                            if !is_ver {
+                                trust_audit.push(TrustAuditEntry {
+                                    symbol: qname.clone(),
+                                    kind: "unverified".to_string(),
+                                    detail: "marked @unverified".to_string(),
+                                });
+                            }
+                            all_impl_fns.push((qname, is_ver, f));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (qname, is_verified, f) in &all_impl_fns {
+        let effs: Vec<String> = f.sig.effects.iter().map(format_effect).collect();
+        effect_map.insert(qname.clone(), effs);
+
+        check_fn_decl(
+            qname,
+            *is_verified,
+            f,
+            &ghost_names,
+            &unverified_fns,
+            opts,
+            &mut diagnostics,
+            &mut trust_audit,
+        );
+    }
+
+    // Two-pass Async FutureFrame layout calculation:
+    // Pass A: compute base frame sizes for all `! Async` functions (order-independent).
+    let mut short_frames: BTreeMap<String, AsyncFrameLayout> = BTreeMap::new();
+    for (qname, _, f) in &all_impl_fns {
+        if f.sig.effects.iter().any(|e| e.name == "Async") {
+            let base = compute_async_frame_layout(f, &struct_layouts, &BTreeMap::new());
+            short_frames.insert(f.sig.name.clone(), base.clone());
+            async_frames.insert(qname.clone(), base);
+        }
+    }
+    // Pass B: incorporate embedded callee sub-frames so caller layouts track callee await locals.
+    for (qname, _, f) in &all_impl_fns {
+        if f.sig.effects.iter().any(|e| e.name == "Async") {
+            let full = compute_async_frame_layout(f, &struct_layouts, &short_frames);
+            async_frames.insert(qname.clone(), full);
+        }
+    }
+
+    CheckOutput {
+        diagnostics,
+        surface,
+        struct_layouts,
+        async_frames,
+        trust_audit,
+        effect_map,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_fn_decl(
+    qname: &str,
+    is_verified: bool,
+    f: &FnDecl,
+    ghost_names: &BTreeSet<String>,
+    unverified_fns: &BTreeSet<String>,
+    opts: CheckOptions,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+    trust_audit: &mut Vec<TrustAuditEntry>,
+) {
+    // 1. Sync-only effect polymorphism check (Spec v0.1 §6.1): generic `!E` cannot bound/instantiate Async
+    let effect_vars: BTreeSet<&str> = f
+        .sig
+        .generics
+        .iter()
+        .filter(|g| g.is_effect)
+        .map(|g| g.name.as_str())
+        .collect();
+    for g in &f.sig.generics {
+        if g.is_effect && g.bounds.iter().any(|b| b.last_ident() == "Async") {
+            diagnostics.push(CheckDiagnostic {
+                code: "E0313",
+                severity: "error",
+                symbol: qname.to_string(),
+                message: format!(
+                    "effect variable `!{}` cannot include `Async` in v0.1 (sync-only effect polymorphism)",
+                    g.name
+                ),
+                span: g.span,
+            });
+        }
+    }
+
+    // 2. Collect pool parameter modes & declared effects
+    let mut stack_pools: BTreeMap<String, ParamMode> = BTreeMap::new();
+    for p in &f.sig.params {
+        if let Param::Named {
+            mode,
+            name,
+            ty: ParamType::StackPool,
+            ..
+        } = p
+        {
+            stack_pools.insert(name.clone(), *mode);
+        }
+    }
+    let declared_allocs: BTreeSet<String> = f
+        .sig
+        .effects
+        .iter()
+        .filter(|e| e.name == "Alloc")
+        .filter_map(|e| e.arg.clone())
+        .collect();
+    let has_mem_effect = f.sig.effects.iter().any(|e| e.name == "Mem");
+    let has_async_effect = f.sig.effects.iter().any(|e| e.name == "Async");
+
+    // 3. If @unverified, enforce executable contract subset (Spec v0.1 §5.1)
+    if !is_verified {
+        check_executable_contracts(qname, &f.sig.contracts, ghost_names, diagnostics);
+    }
+
+    // 4. Track local pools and path-dependent pool index bindings (`let idx = a.nodes.push(...)`)
+    let mut local_pools: BTreeSet<String> = BTreeSet::new();
+    let mut subpool_origins: BTreeMap<String, String> = BTreeMap::new();
+    let mut idx_roots: BTreeMap<String, String> = BTreeMap::new();
+
+    let mut ctx = FnCheckCtx {
+        qname,
+        is_verified,
+        stack_pools: &stack_pools,
+        local_pools: &mut local_pools,
+        subpool_origins: &mut subpool_origins,
+        idx_roots: &mut idx_roots,
+        declared_allocs: &declared_allocs,
+        has_mem_effect,
+        has_async_effect,
+        effect_vars: &effect_vars,
+        unverified_fns,
+        opts,
+        diagnostics,
+        trust_audit,
+    };
+
+    check_block(&f.body, &mut ctx);
+}
+
+struct FnCheckCtx<'a> {
+    qname: &'a str,
+    is_verified: bool,
+    stack_pools: &'a BTreeMap<String, ParamMode>,
+    local_pools: &'a mut BTreeSet<String>,
+    subpool_origins: &'a mut BTreeMap<String, String>,
+    idx_roots: &'a mut BTreeMap<String, String>,
+    declared_allocs: &'a BTreeSet<String>,
+    has_mem_effect: bool,
+    has_async_effect: bool,
+    effect_vars: &'a BTreeSet<&'a str>,
+    unverified_fns: &'a BTreeSet<String>,
+    opts: CheckOptions,
+    diagnostics: &'a mut Vec<CheckDiagnostic>,
+    trust_audit: &'a mut Vec<TrustAuditEntry>,
+}
+
+fn check_block(blk: &Block, ctx: &mut FnCheckCtx<'_>) {
+    for st in &blk.stmts {
+        match &st.kind {
+            StmtKind::Pool { name, value } => {
+                ctx.local_pools.insert(name.clone());
+                check_expr(value, ctx);
+            }
+            StmtKind::Let { pattern, value, .. } => {
+                // Track subpool split origin: `let (mut p1, mut p2) = p.try_split(...)`
+                if let Some(parent_pool) = extract_split_parent(value)
+                    && let Pattern::Tuple(pats, _) = pattern
+                {
+                    for p in pats {
+                        if let Pattern::MutIdent(n, _) | Pattern::Ident(n, _) = p {
+                            ctx.subpool_origins.insert(n.clone(), parent_pool.clone());
+                        }
+                    }
+                }
+                // Track path-dependent pool index binding: `let i = a.nodes.push(...)`
+                if let Pattern::Ident(var, _) = pattern
+                    && let Some(pool_path) = extract_pool_push_path(value)
+                {
+                    ctx.idx_roots.insert(var.clone(), pool_path);
+                }
+                check_expr(value, ctx);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                check_expr(target, ctx);
+                check_expr(value, ctx);
+            }
+            StmtKind::Expr(e) => check_expr(e, ctx),
+        }
+    }
+    if let Some(tail) = &blk.tail {
+        check_expr(tail, ctx);
+    }
+}
+
+fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
+    match &expr.kind {
+        ExprKind::Await(inner) => {
+            if !ctx.has_async_effect {
+                ctx.diagnostics.push(CheckDiagnostic {
+                    code: "E0315",
+                    severity: "error",
+                    symbol: ctx.qname.to_string(),
+                    message: "`.await` requires `! Async` in function effect set".to_string(),
+                    span: expr.span,
+                });
+            }
+            check_expr(inner, ctx);
+        }
+        ExprKind::AsyncScope {
+            pool_expr,
+            scope_var,
+            body,
+        } => {
+            if !ctx.has_async_effect {
+                ctx.diagnostics.push(CheckDiagnostic {
+                    code: "E0315",
+                    severity: "error",
+                    symbol: ctx.qname.to_string(),
+                    message: "`async scope` requires `! Async` in function effect set".to_string(),
+                    span: expr.span,
+                });
+            }
+            check_expr(&pool_expr.expr, ctx);
+            // Enforce MVS disjointness on concurrent `s.spawn(...)` mutable pool args!
+            let mut spawned_mut_pools: BTreeMap<String, Span> = BTreeMap::new();
+            check_concurrent_spawns(body, scope_var, &mut spawned_mut_pools, ctx);
+            check_block(body, ctx);
+        }
+        ExprKind::Call { callee, args } => {
+            // 1. Local MVS call-site disjointness check (`f(mut a, mut a)` or `f(mut a, a)`)
+            let mut mut_roots: Vec<(String, Span)> = Vec::new();
+            let mut all_roots: Vec<(String, ParamMode, Span)> = Vec::new();
+            for a in args {
+                if let Some(root) = expr_path_root(&a.expr) {
+                    if a.mode == ParamMode::Mut {
+                        mut_roots.push((root.clone(), a.span));
+                    }
+                    all_roots.push((root, a.mode, a.span));
+                }
+            }
+            for (i, (r1, m1, sp1)) in all_roots.iter().enumerate() {
+                for (r2, m2, sp2) in all_roots.iter().skip(i + 1) {
+                    if (*m1 == ParamMode::Mut || *m2 == ParamMode::Mut) && paths_overlap(r1, r2) {
+                        ctx.diagnostics.push(CheckDiagnostic {
+                            code: "E0304",
+                            severity: "error",
+                            symbol: ctx.qname.to_string(),
+                            message: format!(
+                                "MVS disjointness violation: overlapping paths `{r1}` and `{r2}` passed to call with mutable access"
+                            ),
+                            span: sp1.merge(*sp2),
+                        });
+                    }
+                }
+            }
+
+            // 2. Check `! Mem` on OS root pool reservations
+            if let ExprKind::Path(p) = &callee.kind {
+                let disp = p.display_str();
+                if matches!(
+                    disp.as_str(),
+                    "StackPool::virtual"
+                        | "SlotPool::try_reserve"
+                        | "SlicePool::try_reserve"
+                        | "ArenaPool::try_reserve"
+                        | "TaskPool::reserve"
+                ) && !ctx.has_mem_effect
+                {
+                    ctx.diagnostics.push(CheckDiagnostic {
+                        code: "E0312",
+                        severity: "error",
+                        symbol: ctx.qname.to_string(),
+                        message: format!("`{disp}` reserves OS memory and requires `! Mem` effect"),
+                        span: expr.span,
+                    });
+                }
+            }
+
+            // 3. Check pool mutation (`mut p: @stack`) and `! Alloc(p)` on `.alloc_slice`, `.try_alloc_slice`, `.try_split`
+            if let Some((recv_name, method_name)) = extract_method_call(callee) {
+                if matches!(
+                    method_name,
+                    "alloc_slice" | "try_alloc_slice" | "alloc" | "try_alloc" | "try_split"
+                ) {
+                    verify_pool_alloc_access(recv_name, expr.span, ctx);
+                }
+
+                // 4. Per-instance path-dependent pool identity check (`a.nodes.get(idx_from_b)`)
+                if method_name == "get"
+                    && let Some(recv_path) = extract_receiver_path(callee)
+                    && let Some(first_arg) = args.first()
+                    && let ExprKind::Ident(idx_var) = &first_arg.expr.kind
+                    && let Some(origin_path) = ctx.idx_roots.get(idx_var)
+                    && origin_path != &recv_path
+                {
+                    ctx.diagnostics.push(CheckDiagnostic {
+                        code: "E0215",
+                        severity: "error",
+                        symbol: ctx.qname.to_string(),
+                        message: format!(
+                            "path-dependent pool identity mismatch: `{idx_var}` belongs to `{origin_path}` and cannot index `{recv_path}`"
+                        ),
+                        span: first_arg.span,
+                    });
+                }
+            }
+
+            // 5. Check passing `mut p` to a callee where `p` is an immutable `@stack` param
+            for (r, sp) in &mut_roots {
+                if ctx.stack_pools.contains_key(r) || ctx.subpool_origins.contains_key(r) {
+                    verify_pool_alloc_access(r, *sp, ctx);
+                }
+            }
+
+            // 6. Check sync-only effect polymorphism instantiation with `Async`
+            if let ExprKind::Bracket { items, .. } = &callee.kind {
+                for it in items {
+                    if let BracketItem::Effect(eff) = it
+                        && eff.name == "Async"
+                        && !ctx.effect_vars.contains("Async")
+                    {
+                        ctx.diagnostics.push(CheckDiagnostic {
+                            code: "E0313",
+                            severity: "error",
+                            symbol: ctx.qname.to_string(),
+                            message:
+                                "cannot instantiate sync-only effect variable with `!Async` in v0.1"
+                                    .to_string(),
+                            span: eff.span,
+                        });
+                    }
+                }
+            }
+
+            // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3)
+            if ctx.is_verified
+                && let ExprKind::Ident(callee_name) = &callee.kind
+                && ctx.unverified_fns.contains(callee_name)
+            {
+                ctx.trust_audit.push(TrustAuditEntry {
+                    symbol: ctx.qname.to_string(),
+                    kind: "transitively_tainted".to_string(),
+                    detail: format!("verified function calls @unverified `{callee_name}`"),
+                });
+                if ctx.opts.strict_verify {
+                    ctx.diagnostics.push(CheckDiagnostic {
+                        code: "V0301",
+                        severity: "error",
+                        symbol: ctx.qname.to_string(),
+                        message: format!(
+                            "@verified function `{}` cannot call @unverified `{callee_name}` under --strict",
+                            ctx.qname
+                        ),
+                        span: expr.span,
+                    });
+                }
+            }
+
+            check_expr(callee, ctx);
+            for a in args {
+                check_expr(&a.expr, ctx);
+            }
+        }
+        ExprKind::Bracket { target, items } => {
+            // Disambiguation check: mixing explicit type/effect args with value exprs is E0118
+            let has_type_or_eff = items
+                .iter()
+                .any(|i| matches!(i, BracketItem::Type(_) | BracketItem::Effect(_)));
+            let has_value_expr = items
+                .iter()
+                .any(|i| matches!(i, BracketItem::Expr(e) if !looks_like_type_ident(e)));
+            if has_type_or_eff && has_value_expr {
+                ctx.diagnostics.push(CheckDiagnostic {
+                    code: "E0118",
+                    severity: "error",
+                    symbol: ctx.qname.to_string(),
+                    message:
+                        "ambiguous bracket suffix mixes type/effect arguments and value expressions"
+                            .to_string(),
+                    span: expr.span,
+                });
+            }
+            check_expr(target, ctx);
+            for it in items {
+                if let BracketItem::Expr(e) = it {
+                    check_expr(e, ctx);
+                }
+            }
+        }
+        ExprKind::Block(b) => check_block(b, ctx),
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            check_expr(cond, ctx);
+            check_block(then_branch, ctx);
+            if let Some(el) = else_branch {
+                check_expr(el, ctx);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            check_expr(scrutinee, ctx);
+            for arm in arms {
+                check_expr(&arm.body, ctx);
+            }
+        }
+        ExprKind::For { iter, body, .. } => {
+            check_expr(iter, ctx);
+            check_block(body, ctx);
+        }
+        ExprKind::While { cond, body, .. } => {
+            check_expr(cond, ctx);
+            check_block(body, ctx);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            check_expr(lhs, ctx);
+            check_expr(rhs, ctx);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Grouped(inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Old(inner)
+        | ExprKind::Closure { body: inner, .. } => check_expr(inner, ctx),
+        ExprKind::Return(Some(e)) => check_expr(e, ctx),
+        ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+            for e in es {
+                check_expr(e, ctx);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                check_expr(&f.value, ctx);
+            }
+        }
+        ExprKind::Quant { domain, body, .. } => {
+            check_expr(domain, ctx);
+            check_expr(body, ctx);
+        }
+        _ => {}
+    }
+}
+
+fn verify_pool_alloc_access(pool_name: &str, span: Span, ctx: &mut FnCheckCtx<'_>) {
+    let root_pool = ctx
+        .subpool_origins
+        .get(pool_name)
+        .map(String::as_str)
+        .unwrap_or(pool_name);
+
+    if ctx.local_pools.contains(root_pool) {
+        return;
+    }
+
+    if let Some(&mode) = ctx.stack_pools.get(root_pool) {
+        if mode != ParamMode::Mut {
+            ctx.diagnostics.push(CheckDiagnostic {
+                code: "E0310",
+                severity: "error",
+                symbol: ctx.qname.to_string(),
+                message: format!(
+                    "allocating in stack pool `{root_pool}` mutates its cursor and requires `mut {root_pool}: @stack`"
+                ),
+                span,
+            });
+        }
+        if !ctx.declared_allocs.contains(root_pool) {
+            ctx.diagnostics.push(CheckDiagnostic {
+                code: "E0311",
+                severity: "error",
+                symbol: ctx.qname.to_string(),
+                message: format!(
+                    "allocating in stack pool `{root_pool}` requires `! Alloc({root_pool})` in function effect set"
+                ),
+                span,
+            });
+        }
+    }
+}
+
+fn check_concurrent_spawns(
+    blk: &Block,
+    scope_var: &str,
+    spawned_mut_pools: &mut BTreeMap<String, Span>,
+    ctx: &mut FnCheckCtx<'_>,
+) {
+    for st in &blk.stmts {
+        let e = match &st.kind {
+            StmtKind::Let { value, .. }
+            | StmtKind::Pool { value, .. }
+            | StmtKind::Assign { value, .. }
+            | StmtKind::Expr(value) => value,
+        };
+        scan_spawn_expr(e, scope_var, spawned_mut_pools, ctx);
+    }
+    if let Some(tail) = &blk.tail {
+        scan_spawn_expr(tail, scope_var, spawned_mut_pools, ctx);
+    }
+}
+
+fn scan_spawn_expr(
+    expr: &Expr,
+    scope_var: &str,
+    spawned_mut_pools: &mut BTreeMap<String, Span>,
+    ctx: &mut FnCheckCtx<'_>,
+) {
+    if let ExprKind::Call { callee, args } = &expr.kind
+        && let ExprKind::Field { target, name } = &callee.kind
+        && name == "spawn"
+        && matches!(&target.kind, ExprKind::Ident(s) if s == scope_var)
+    {
+        for a in args {
+            collect_mut_pool_args(&a.expr, spawned_mut_pools, ctx);
+        }
+    }
+}
+
+fn collect_mut_pool_args(
+    expr: &Expr,
+    spawned_mut_pools: &mut BTreeMap<String, Span>,
+    ctx: &mut FnCheckCtx<'_>,
+) {
+    if let ExprKind::Call { args, .. } = &expr.kind {
+        for a in args {
+            if a.mode == ParamMode::Mut
+                && let Some(root) = expr_path_root(&a.expr)
+            {
+                if let Some(prev_span) = spawned_mut_pools.get(&root) {
+                    ctx.diagnostics.push(CheckDiagnostic {
+                        code: "E0305",
+                        severity: "error",
+                        symbol: ctx.qname.to_string(),
+                        message: format!(
+                            "MVS concurrent cursor violation: sibling `spawn` tasks cannot share mutable pool `{root}`; partition with `{root}.try_split(...)`"
+                        ),
+                        span: prev_span.merge(a.span),
+                    });
+                } else {
+                    spawned_mut_pools.insert(root, a.span);
+                }
+            }
+        }
+    }
+}
+
+fn check_executable_contracts(
+    symbol: &str,
+    contracts: &[ContractClause],
+    ghost_names: &BTreeSet<String>,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    for c in contracts {
+        scan_non_executable_expr(symbol, &c.expr, ghost_names, diagnostics);
+    }
+}
+
+fn scan_non_executable_expr(
+    symbol: &str,
+    expr: &Expr,
+    ghost_names: &BTreeSet<String>,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(name) = &callee.kind
+                && ghost_names.contains(name)
+            {
+                diagnostics.push(CheckDiagnostic {
+                    code: "V0302",
+                    severity: "error",
+                    symbol: symbol.to_string(),
+                    message: format!(
+                        "runtime-checked contract on `{symbol}` references erased `ghost fn {name}` (outside executable contract subset)"
+                    ),
+                    span: expr.span,
+                });
+            }
+            for a in args {
+                scan_non_executable_expr(symbol, &a.expr, ghost_names, diagnostics);
+            }
+        }
+        ExprKind::Cast { expr: inner, ty } => {
+            if let TypeKind::Named { path, .. } = &ty.kind
+                && matches!(path.last_ident(), "real" | "int")
+            {
+                diagnostics.push(CheckDiagnostic {
+                    code: "V0302",
+                    severity: "error",
+                    symbol: symbol.to_string(),
+                    message: format!(
+                        "runtime-checked contract on `{symbol}` uses mathematical ghost type `{}`",
+                        path.last_ident()
+                    ),
+                    span: expr.span,
+                });
+            }
+            scan_non_executable_expr(symbol, inner, ghost_names, diagnostics);
+        }
+        ExprKind::Quant { domain, body, .. } => {
+            if !matches!(
+                domain.kind,
+                ExprKind::Binary {
+                    op: BinOp::Range,
+                    ..
+                }
+            ) {
+                diagnostics.push(CheckDiagnostic {
+                    code: "V0302",
+                    severity: "error",
+                    symbol: symbol.to_string(),
+                    message: format!(
+                        "runtime-checked contract on `{symbol}` uses unbounded quantifier (must use finite `lo..hi` range)"
+                    ),
+                    span: expr.span,
+                });
+            }
+            scan_non_executable_expr(symbol, domain, ghost_names, diagnostics);
+            scan_non_executable_expr(symbol, body, ghost_names, diagnostics);
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            scan_non_executable_expr(symbol, lhs, ghost_names, diagnostics);
+            scan_non_executable_expr(symbol, rhs, ghost_names, diagnostics);
+        }
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Grouped(inner) | ExprKind::Old(inner) => {
+            scan_non_executable_expr(symbol, inner, ghost_names, diagnostics)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            scan_non_executable_expr(symbol, scrutinee, ghost_names, diagnostics);
+            for a in arms {
+                scan_non_executable_expr(symbol, &a.body, ghost_names, diagnostics);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_method_call(callee: &Expr) -> Option<(&str, &str)> {
+    match &callee.kind {
+        ExprKind::Field { target, name } => {
+            if let ExprKind::Ident(recv) = &target.kind {
+                return Some((recv.as_str(), name.as_str()));
+            }
+            if let ExprKind::Field { name: inner, .. } = &target.kind {
+                return Some((inner.as_str(), name.as_str()));
+            }
+            None
+        }
+        ExprKind::Bracket { target, .. } => extract_method_call(target),
+        _ => None,
+    }
+}
+
+fn extract_receiver_path(callee: &Expr) -> Option<String> {
+    match &callee.kind {
+        ExprKind::Field { target, .. } => expr_path_root(target),
+        ExprKind::Bracket { target, .. } => extract_receiver_path(target),
+        _ => None,
+    }
+}
+
+fn extract_split_parent(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Try(inner) => extract_split_parent(inner),
+        ExprKind::Call { callee, .. } => {
+            if let ExprKind::Field { target, name } = &callee.kind
+                && name == "try_split"
+                && let ExprKind::Ident(p) = &target.kind
+            {
+                return Some(p.clone());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_pool_push_path(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Try(inner) => extract_pool_push_path(inner),
+        ExprKind::Call { callee, .. } => {
+            if let ExprKind::Field { target, name } = &callee.kind
+                && matches!(name.as_str(), "push" | "try_push" | "insert" | "try_insert")
+            {
+                return expr_path_root(target);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn expr_path_root(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::SelfRef => Some("self".to_string()),
+        ExprKind::Field { target, name } => Some(format!("{}.{name}", expr_path_root(target)?)),
+        _ => None,
+    }
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if let Some(rest) = a.strip_prefix(b)
+        && rest.starts_with('.')
+    {
+        return true;
+    }
+    if let Some(rest) = b.strip_prefix(a)
+        && rest.starts_with('.')
+    {
+        return true;
+    }
+    false
+}
+
+fn looks_like_type_ident(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Ident(s) => s
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_uppercase())
+            .unwrap_or(false),
+        ExprKind::Path(p) => p
+            .last_ident()
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_uppercase())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn has_attr(attrs: &[Attr], name: &str) -> bool {
+    attrs.iter().any(|a| a.name == name)
+}
+
+fn format_effect(e: &EffectSpec) -> String {
+    match &e.arg {
+        Some(a) => format!("{}({a})", e.name),
+        None => e.name.clone(),
+    }
+}
+
+fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool) -> SurfaceFn {
+    let qualified_name = if prefix.is_empty() {
+        sig.name.clone()
+    } else {
+        format!("{prefix}::{}", sig.name)
+    };
+    let effects: Vec<String> = sig.effects.iter().map(format_effect).collect();
+    let pools: Vec<String> = sig
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            Param::Named {
+                mode,
+                name,
+                ty: ParamType::StackPool,
+                ..
+            } => Some(format!(
+                "{}{name}: @stack",
+                match mode {
+                    ParamMode::Mut => "mut ",
+                    ParamMode::Move => "move ",
+                    ParamMode::In => "",
+                }
+            )),
+            _ => None,
+        })
+        .collect();
+    let mut dummy_file = SourceFile {
+        imports: Vec::new(),
+        items: vec![TopItem {
+            comments: Vec::new(),
+            attrs: Vec::new(),
+            is_pub: true,
+            kind: TopItemKind::Spec(SpecDecl {
+                path: Path {
+                    segments: vec![PathSegment {
+                        name: "_".into(),
+                        sep: PathSep::None,
+                    }],
+                    span: Span::default(),
+                },
+                generics: Vec::new(),
+                bounds: Vec::new(),
+                members: vec![SpecMember {
+                    comments: Vec::new(),
+                    attrs: Vec::new(),
+                    is_pub: true,
+                    kind: SpecMemberKind::FnSig(FnSig {
+                        contracts: Vec::new(),
+                        ..sig.clone()
+                    }),
+                    span: sig.span,
+                }],
+            }),
+            span: sig.span,
+        }],
+        trailing_comments: Vec::new(),
+    };
+    let formatted = trout_syntax::format_file(&dummy_file);
+    let sig_line = formatted.lines().nth(1).unwrap_or("").trim().to_string();
+
+    // Format individual contract clauses cleanly
+    let mut contracts = Vec::new();
+    for c in &sig.contracts {
+        dummy_file.items[0].kind = TopItemKind::Spec(SpecDecl {
+            path: Path {
+                segments: vec![PathSegment {
+                    name: "_".into(),
+                    sep: PathSep::None,
+                }],
+                span: Span::default(),
+            },
+            generics: Vec::new(),
+            bounds: Vec::new(),
+            members: vec![SpecMember {
+                comments: Vec::new(),
+                attrs: Vec::new(),
+                is_pub: false,
+                kind: SpecMemberKind::FnSig(FnSig {
+                    name: "_".into(),
+                    generics: Vec::new(),
+                    params: Vec::new(),
+                    ret_type: None,
+                    effects: Vec::new(),
+                    contracts: vec![c.clone()],
+                    span: c.span,
+                }),
+                span: c.span,
+            }],
+        });
+        let cf = trout_syntax::format_file(&dummy_file);
+        if let Some(line) = cf.lines().nth(2) {
+            contracts.push(line.trim().to_string());
+        }
+    }
+
+    SurfaceFn {
+        qualified_name,
+        signature_summary: sig_line,
+        effects,
+        pools,
+        is_verified,
+        is_ghost,
+        contracts,
+    }
+}

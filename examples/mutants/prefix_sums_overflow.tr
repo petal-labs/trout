@@ -1,0 +1,29 @@
+// Mutant 1b: prefix_sums missing element range precondition (must be refuted: V0108 overflow)
+spec math.prefix_unbounded {
+    pub fn prefix_sums_unbounded(
+        xs: Slice[i64],
+        mut p: @stack,
+    ) -> Slice[i64] @p ! Alloc(p)
+      req xs.len <= 1_000_000
+      req p.remaining() >= layout_of[i64](xs.len)
+      ens ret.len == xs.len
+}
+
+impl math.prefix_unbounded {
+    pub fn prefix_sums_unbounded(
+        xs: Slice[i64],
+        mut p: @stack,
+    ) -> Slice[i64] @p ! Alloc(p) {
+        let mut out = p.alloc_slice[i64](xs.len, 0)
+        if xs.len == 0 {
+            return out.freeze()
+        }
+        out[0] = xs[0]
+        for i in 1..xs.len
+          inv 1 <= i && i <= xs.len
+        {
+            out[i] = out[i - 1] + xs[i]
+        }
+        out.freeze()
+    }
+}
