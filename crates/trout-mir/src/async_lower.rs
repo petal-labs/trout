@@ -85,6 +85,7 @@ pub fn lower_async_to_mir(
         mir: MirModule {
             name: module_name.into(),
             functions,
+            extern_fns: Vec::new(),
             pool_slice_overhead: POOL_SLICE_OVERHEAD,
         },
         frames,

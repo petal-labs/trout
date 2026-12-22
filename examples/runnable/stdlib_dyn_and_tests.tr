@@ -1,0 +1,215 @@
+// Phase 7 Showcase: Zero-GC pool-backed Str/Bytes/fmt, Arena/Slice/SlotPool,
+// scoped `dyn Spec` & `Box[dyn Spec] @p`, plus native `@test` and `@sim_test`.
+spec Scorer {
+    fn score(self, x: i64) -> i64
+
+    fn bump(mut self, delta: i64) -> i64
+}
+
+pub struct LinearScorer {
+    pub weight: i64,
+    pub bias: i64,
+}
+
+pub struct QuadScorer {
+    pub scale: i64,
+}
+
+impl Scorer for LinearScorer {
+    pub fn score(self, x: i64) -> i64 {
+        self.weight * x + self.bias
+    }
+
+    pub fn bump(mut self, delta: i64) -> i64 {
+        self.bias += delta
+        self.bias
+    }
+}
+
+impl Scorer for QuadScorer {
+    pub fn score(self, x: i64) -> i64 {
+        self.scale * x * x
+    }
+
+    pub fn bump(mut self, delta: i64) -> i64 {
+        self.scale += delta
+        self.scale
+    }
+}
+
+pub fn eval_scoped(s: dyn Scorer, x: i64) -> i64 {
+    s.score(x)
+}
+
+pub fn bump_scoped(mut s: dyn Scorer, d: i64) -> i64 {
+    s.bump(d)
+}
+
+pub fn make_label(mut p: @stack, tag: Str, count: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    let pref = fmt::concat(mut p, tag, ":")?
+    let full = fmt::concat_u64(mut p, pref, count)?
+    Ok(full)
+}
+
+pub fn make_boxed_scorer(mut p: @stack, use_quad: bool) -> Result[Box[dyn Scorer] @p, PoolFull] ! Alloc(p) {
+    if use_quad {
+        p.try_alloc_box[dyn Scorer](QuadScorer { scale: 3 })
+    } else {
+        p.try_alloc_box[dyn Scorer](LinearScorer { weight: 4, bias: 2 })
+    }
+}
+
+@test
+fn test_pool_str_bytes_and_fmt() {
+    pool p = StackPool::fixed(4096)
+    let label = match make_label(mut p, "score", 42) {
+        Ok(s) => s,
+        Err(_) => "err",
+    }
+    assert_eq(label, "score:42")
+    assert_eq(label.len, 8)
+    assert_eq(label[0], 115)
+    let neg = match fmt::concat_u64(mut p, "neg=", -17) {
+        Ok(s) => s,
+        Err(_) => "err",
+    }
+    assert_eq(neg, "neg=-17")
+    let mut raw = match Bytes::try_alloc(mut p, 3, 65) {
+        Ok(b) => b,
+        Err(_) => "err",
+    }
+    raw[1] = 66
+    raw[2] = 67
+    assert_eq(raw, "ABC")
+    pool tiny = StackPool::fixed(16)
+    let full_err = match Bytes::try_alloc(mut tiny, 4, 0) {
+        Ok(_) => false,
+        Err(_) => true,
+    }
+    assert(full_err)
+}
+
+@test
+fn test_arena_slice_and_slot_pools() {
+    let mut arena = ArenaPool::fixed(3)
+    let i0 = match arena.try_push(10) {
+        Ok(i) => i,
+        Err(_) => -1,
+    }
+    let i1 = match arena.try_push(20) {
+        Ok(i) => i,
+        Err(_) => -1,
+    }
+    assert_eq(i0, 0)
+    assert_eq(i1, 1)
+    assert_eq(arena.len(), 2)
+    assert_eq(arena.remaining(), 1)
+    let v1 = match arena.get(1) {
+        Some(v) => v,
+        None => -1,
+    }
+    assert_eq(v1, 20)
+    arena.reset()
+    assert_eq(arena.len(), 0)
+    let mut sp = SlicePool::fixed(4)
+    let _ = sp.try_push(100)
+    let mark = sp.mark()
+    let _ = sp.try_push(200)
+    let _ = sp.try_push(300)
+    assert_eq(sp.len(), 3)
+    sp.rollback_to(mark)
+    assert_eq(sp.len(), 1)
+    let mut slots_a = SlotPool::fixed(2)
+    let mut slots_b = SlotPool::fixed(2)
+    let h1 = match slots_a.try_insert(777) {
+        Ok(h) => h,
+        Err(_) => 0,
+    }
+    let got_a = match slots_a.get(h1) {
+        Some(v) => v,
+        None => -1,
+    }
+    assert_eq(got_a, 777)
+    // Cross-pool handle isolation: handle from slots_a must NOT resolve in slots_b!
+    let cross = match slots_b.get(h1) {
+        Some(v) => v,
+        None => -1,
+    }
+    assert_eq(cross, -1)
+    // Remove and reinsert -> stale handle h1 must fail generation check!
+    let rm = match slots_a.remove(h1) {
+        Some(v) => v,
+        None => -1,
+    }
+    assert_eq(rm, 777)
+    let h2 = match slots_a.try_insert(999) {
+        Ok(h) => h,
+        Err(_) => 0,
+    }
+    let stale = match slots_a.get(h1) {
+        Some(v) => v,
+        None => -1,
+    }
+    let fresh = match slots_a.get(h2) {
+        Some(v) => v,
+        None => -1,
+    }
+    assert_eq(stale, -1)
+    assert_eq(fresh, 999)
+}
+
+@test
+fn test_scoped_dyn_and_pool_boxed_dyn() {
+    let mut lin = LinearScorer { weight: 3, bias: 5 }
+    let quad = QuadScorer { scale: 2 }
+    assert_eq(eval_scoped(lin, 4), 17)
+    assert_eq(eval_scoped(quad, 4), 32)
+    assert_eq(bump_scoped(mut lin, 10), 15)
+    assert_eq(lin.score(4), 27)
+    pool p = StackPool::fixed(4096)
+    let mut b0 = match make_boxed_scorer(mut p, false) {
+        Ok(b) => b,
+        Err(_) => p.alloc_box[dyn Scorer](QuadScorer { scale: 0 }),
+    }
+    let b1 = match make_boxed_scorer(mut p, true) {
+        Ok(b) => b,
+        Err(_) => p.alloc_box[dyn Scorer](QuadScorer { scale: 0 }),
+    }
+    assert_eq(b0.score(5), 22)
+    assert_eq(b0.bump(8), 10)
+    assert_eq(b0.score(5), 30)
+    assert_eq(b1.score(5), 75)
+}
+
+@sim_test
+fn sim_deterministic_planner_smoke() {
+    assert(true)
+}
+
+pub fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(4096)
+    let msg = match make_label(mut p, "phase7", 7) {
+        Ok(s) => s,
+        Err(_) => "fail",
+    }
+    println(msg)
+    let mut slots = SlotPool::fixed(2)
+    let h = match slots.try_insert(55) {
+        Ok(h) => h,
+        Err(_) => 0,
+    }
+    let sv = match slots.get(h) {
+        Some(v) => v,
+        None => -1,
+    }
+    println(sv)
+    let mut s0 = LinearScorer { weight: 3, bias: 5 }
+    let _ = bump_scoped(mut s0, 10)
+    println(eval_scoped(s0, 4))
+    let b = match make_boxed_scorer(mut p, true) {
+        Ok(b) => b,
+        Err(_) => p.alloc_box[dyn Scorer](QuadScorer { scale: 0 }),
+    }
+    println(b.score(5))
+    0
+}

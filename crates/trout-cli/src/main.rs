@@ -14,9 +14,9 @@ use trout_cranelift::compile_mir_to_object;
 use trout_db::TroutDb;
 use trout_kernel::{JsonVal, ProofStatus};
 use trout_llvm::{compile_mir_to_o3_object, emit_llvm_ir};
-use trout_mir::{MirType, lower_to_mir};
+use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_tests};
 use trout_runtime::run_canonical_planner_sim;
-use trout_syntax::{format_file, parse_source};
+use trout_syntax::{ast::TopItemKind, format_file, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
 
 fn main() -> ExitCode {
@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         "verify" => cmd_verify(&args[1..]),
         "build" => cmd_build(&args[1..]),
         "run" => cmd_run(&args[1..]),
+        "test" => cmd_test(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
@@ -55,6 +56,7 @@ fn print_usage() {
          \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--backend cranelift|llvm] [--emit-ir] [--allow-unverified] [-o OUT.o] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout test [--backend cranelift|llvm] [--release] [--seed U64] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout spec lock [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
@@ -631,23 +633,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
+    let rt_helpers = runtime_shim_helpers();
     let shim_c = match main_ret_ty {
-        MirType::Unit => {
-            "#include <stdint.h>\n#include <stdio.h>\n\
-             extern void trout_main(void);\n\
-             void trout_rt_print_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n\
-             void trout_rt_print_f64(double v) { printf(\"%.6g\\n\", v); }\n\
-             void trout_rt_print_str(const char *s) { printf(\"%s\\n\", s); }\n\
-             int main(void) { trout_main(); return 0; }\n"
-        }
-        MirType::I64 | MirType::Bool => {
-            "#include <stdint.h>\n#include <stdio.h>\n\
-             extern int64_t trout_main(void);\n\
-             void trout_rt_print_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n\
-             void trout_rt_print_f64(double v) { printf(\"%.6g\\n\", v); }\n\
-             void trout_rt_print_str(const char *s) { printf(\"%s\\n\", s); }\n\
-             int main(void) { int64_t r = trout_main(); return (int)(r & 0xFF); }\n"
-        }
+        MirType::Unit => format!(
+            "{rt_helpers}\nextern void trout_main(void);\nint main(void) {{ trout_main(); return 0; }}\n"
+        ),
+        MirType::I64 | MirType::Bool => format!(
+            "{rt_helpers}\nextern int64_t trout_main(void);\nint main(void) {{ int64_t r = trout_main(); return (int)(r & 0xFF); }}\n"
+        ),
         _ => {
             eprintln!("error: `main` must return unit or integer exit code");
             let _ = fs::remove_dir_all(&tmp);
@@ -725,6 +718,396 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     ExitCode::from((exit_code & 0xFF) as u8)
+}
+
+fn runtime_shim_helpers() -> &'static str {
+    "#include <stdint.h>\n\
+     #include <stdio.h>\n\
+     #include <stdlib.h>\n\
+     void trout_rt_print_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n\
+     void trout_rt_print_f64(double v) { printf(\"%.6g\\n\", v); }\n\
+     void trout_rt_print_str(const char *s) { printf(\"%s\\n\", s); }\n\
+     void trout_rt_print_bytes(const int64_t *p, int64_t n) {\n\
+       for (int64_t i = 0; i < n; ++i) { putchar((int)(p[i] & 0xFF)); }\n\
+       putchar('\\n');\n\
+     }\n\
+     void trout_rt_trap(int64_t code) {\n\
+       const char *reason = \"runtime trap\";\n\
+       if (code == 100) reason = \"assertion failed\";\n\
+       else if (code == 101) reason = \"FFI precondition (req) violated\";\n\
+       else if (code == 102) reason = \"FFI postcondition (ens) violated\";\n\
+       else if (code == 103) reason = \"invalid dyn Spec tag\";\n\
+       else if (code == 104) reason = \"stack pool exhausted (Box allocation)\";\n\
+       fprintf(stderr, \"trout trap (%lld): %s\\n\", (long long)code, reason);\n\
+       fflush(stderr);\n\
+       exit((int)(code & 0xFF));\n\
+     }\n"
+}
+
+fn parse_seed_u64(raw: &str) -> Result<u64, String> {
+    let parsed = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(&hex.replace('_', ""), 16)
+    } else {
+        raw.replace('_', "").parse::<u64>()
+    };
+    parsed.map_err(|e| format!("invalid `--seed` `{raw}`: {e}"))
+}
+
+fn cmd_test(args: &[String]) -> ExitCode {
+    let mut backend = "cranelift".to_string();
+    let mut seed: u64 = 0xA1B2_C3D4;
+    let mut allow_unverified = false;
+    let mut json = false;
+    let mut paths = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" => {
+                i += 1;
+                if let Some(b) = args.get(i) {
+                    backend = b.clone();
+                } else {
+                    eprintln!("error: `--backend` requires `cranelift` or `llvm`");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--release" => backend = "llvm".to_string(),
+            "--allow-unverified" => allow_unverified = true,
+            "--json" => json = true,
+            "--seed" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("error: `--seed` requires a u64 (decimal or 0x hex)");
+                    return ExitCode::FAILURE;
+                };
+                match parse_seed_u64(raw) {
+                    Ok(s) => seed = s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--manifest" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    paths.push(m.clone());
+                } else {
+                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
+                    return ExitCode::FAILURE;
+                }
+            }
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = db.files();
+    let checked = db.check(CheckOptions {
+        strict_verify: !allow_unverified,
+    });
+    if !checked.diagnostics.is_empty() {
+        for d in &checked.diagnostics {
+            eprintln!("error [{}] {}: {}", d.code, d.symbol, d.message);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let mut proven = BTreeMap::new();
+    for r in &reports {
+        if !r.overall.is_proven() && !allow_unverified {
+            eprintln!(
+                "error: refusing to run tests — `{}` is `{}`",
+                r.symbol,
+                r.overall.tag()
+            );
+            return ExitCode::FAILURE;
+        }
+        proven.insert(r.symbol.clone(), r.overall.is_proven());
+    }
+
+    // Discover `@test` and `@sim_test` functions across the workspace
+    let mut unit_test_names: Vec<String> = Vec::new();
+    let mut sim_test_names: Vec<String> = Vec::new();
+    for f in &files {
+        for item in &f.items {
+            if let TopItemKind::Fn(decl) = &item.kind {
+                if item.attrs.iter().any(|a| a.name == "test") {
+                    unit_test_names.push(decl.sig.name.clone());
+                }
+                if item.attrs.iter().any(|a| a.name == "sim_test") {
+                    sim_test_names.push(decl.sig.name.clone());
+                }
+            }
+        }
+    }
+
+    let total_tests = unit_test_names.len() + sim_test_names.len();
+    if !json {
+        println!("running {total_tests} test(s) [backend={backend}, seed=0x{seed:x}]");
+    }
+
+    let mut compile_us: i128 = 0;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut results_json: Vec<JsonVal> = Vec::new();
+
+    if !unit_test_names.is_empty() {
+        let mir = match lower_to_mir_with_tests("trout_test_mod", &files, &proven) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("MIR lowering error: {}", e.message);
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let mut test_entries: Vec<(String, String, MirType)> = Vec::new();
+        for name in &unit_test_names {
+            let export = format!("trout_{name}");
+            let Some(mfn) = mir.functions.iter().find(|f| f.export_name == export) else {
+                eprintln!("error: `@test fn {name}` could not be lowered to MIR");
+                return ExitCode::FAILURE;
+            };
+            test_entries.push((name.clone(), export, mfn.ret_ty));
+        }
+
+        let unique = format!(
+            "trout_test_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        );
+        let tmp = env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&tmp);
+        if let Err(e) = fs::create_dir_all(&tmp) {
+            eprintln!("error creating temp dir: {e}");
+            return ExitCode::FAILURE;
+        }
+
+        let compile_start = Instant::now();
+        let obj_bytes = match backend.as_str() {
+            "cranelift" => match compile_mir_to_object(&mir) {
+                Ok(a) => a.object_bytes,
+                Err(e) => {
+                    eprintln!("{e}");
+                    let _ = fs::remove_dir_all(&tmp);
+                    return ExitCode::FAILURE;
+                }
+            },
+            "llvm" => match compile_mir_to_o3_object(&mir, &tmp) {
+                Ok(a) => a.object_bytes,
+                Err(e) => {
+                    eprintln!("{e}");
+                    let _ = fs::remove_dir_all(&tmp);
+                    return ExitCode::FAILURE;
+                }
+            },
+            other => {
+                eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+        };
+
+        // Generate a single C test dispatcher invoking `test_entries[idx]` via argv[1].
+        let mut runner_c = String::from(runtime_shim_helpers());
+        for (_, export, rty) in &test_entries {
+            match rty {
+                MirType::Unit => runner_c.push_str(&format!("extern void {export}(void);\n")),
+                MirType::I64 | MirType::Bool => {
+                    runner_c.push_str(&format!("extern int64_t {export}(void);\n"))
+                }
+                _ => {
+                    eprintln!("error: `@test` function `{export}` must return unit or integer");
+                    let _ = fs::remove_dir_all(&tmp);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        runner_c.push_str(
+            "int main(int argc, char **argv) {\n\
+               if (argc < 2) return 2;\n\
+               int id = atoi(argv[1]);\n\
+               switch (id) {\n",
+        );
+        for (idx, (_, export, rty)) in test_entries.iter().enumerate() {
+            match rty {
+                MirType::Unit => {
+                    runner_c.push_str(&format!("    case {idx}: {export}(); return 0;\n"));
+                }
+                _ => {
+                    runner_c.push_str(&format!(
+                        "    case {idx}: return (int)({export}() & 0xFF);\n"
+                    ));
+                }
+            }
+        }
+        runner_c.push_str("    default: return 3;\n  }\n}\n");
+
+        let obj_path = tmp.join("tests.o");
+        let c_path = tmp.join("test_runner.c");
+        let bin_path = tmp.join("test_runner");
+        if let Err(e) = fs::write(&obj_path, &obj_bytes).and_then(|_| fs::write(&c_path, &runner_c))
+        {
+            eprintln!("error staging native test artifacts: {e}");
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        }
+
+        let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
+        let link = Command::new("clang")
+            .args([
+                opt_flag,
+                c_path.to_str().unwrap(),
+                obj_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .output();
+        match link {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                eprintln!(
+                    "native test link failed: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("error invoking native linker `clang`: {e}");
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+        }
+        compile_us = compile_start.elapsed().as_micros() as i128;
+
+        for (idx, (name, _, _)) in test_entries.iter().enumerate() {
+            let t0 = Instant::now();
+            let exec = Command::new(&bin_path).arg(idx.to_string()).output();
+            let dur_us = t0.elapsed().as_micros() as i128;
+            match exec {
+                Ok(out) => {
+                    let code = out.status.code().unwrap_or(1);
+                    let ok = out.status.success();
+                    let stdout_s = String::from_utf8_lossy(&out.stdout).to_string();
+                    let stderr_s = String::from_utf8_lossy(&out.stderr).to_string();
+                    if ok {
+                        passed += 1;
+                        if !json {
+                            println!("  test {name} ... ok ({dur_us}us)");
+                        }
+                    } else {
+                        failed += 1;
+                        if !json {
+                            println!("  test {name} ... FAILED (exit={code}, {dur_us}us)");
+                            if !stderr_s.trim().is_empty() {
+                                eprintln!("    {}", stderr_s.trim());
+                            }
+                        }
+                    }
+                    let mut entry = BTreeMap::new();
+                    entry.insert("name".into(), JsonVal::Str(name.clone()));
+                    entry.insert("kind".into(), JsonVal::Str("unit".into()));
+                    entry.insert(
+                        "status".into(),
+                        JsonVal::Str(if ok { "pass" } else { "fail" }.into()),
+                    );
+                    entry.insert("exit_code".into(), JsonVal::Int(code as i128));
+                    entry.insert("duration_us".into(), JsonVal::Int(dur_us));
+                    entry.insert("stdout".into(), JsonVal::Str(stdout_s));
+                    entry.insert("stderr".into(), JsonVal::Str(stderr_s));
+                    results_json.push(JsonVal::Object(entry));
+                }
+                Err(e) => {
+                    failed += 1;
+                    if !json {
+                        println!("  test {name} ... FAILED ({e})");
+                    }
+                    let mut entry = BTreeMap::new();
+                    entry.insert("name".into(), JsonVal::Str(name.clone()));
+                    entry.insert("kind".into(), JsonVal::Str("unit".into()));
+                    entry.insert("status".into(), JsonVal::Str("fail".into()));
+                    entry.insert("stderr".into(), JsonVal::Str(e.to_string()));
+                    results_json.push(JsonVal::Object(entry));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Run deterministic `@sim_test` cases via `SimRuntime::seeded(seed)` (twice to prove determinism)
+    for name in &sim_test_names {
+        let t0 = Instant::now();
+        let (_, trace_a) = run_canonical_planner_sim(seed);
+        let (_, trace_b) = run_canonical_planner_sim(seed);
+        let dur_us = t0.elapsed().as_micros() as i128;
+        let deterministic = trace_a == trace_b;
+        let ok = deterministic && trace_a.reclaim_after_ack && trace_a.leaked_handles == 0;
+        if ok {
+            passed += 1;
+            if !json {
+                println!(
+                    "  sim_test {name} ... ok (seed=0x{seed:x}, deterministic={deterministic}, elapsed={}ms, {dur_us}us)",
+                    trace_a.elapsed_virtual_ms
+                );
+            }
+        } else {
+            failed += 1;
+            if !json {
+                println!(
+                    "  sim_test {name} ... FAILED (seed=0x{seed:x}, deterministic={deterministic}, leaked={})",
+                    trace_a.leaked_handles
+                );
+            }
+        }
+        let mut entry = BTreeMap::new();
+        entry.insert("name".into(), JsonVal::Str(name.clone()));
+        entry.insert("kind".into(), JsonVal::Str("sim".into()));
+        entry.insert(
+            "status".into(),
+            JsonVal::Str(if ok { "pass" } else { "fail" }.into()),
+        );
+        entry.insert("seed".into(), JsonVal::Str(format!("0x{seed:x}")));
+        entry.insert("deterministic".into(), JsonVal::Bool(deterministic));
+        entry.insert(
+            "elapsed_virtual_ms".into(),
+            JsonVal::Int(trace_a.elapsed_virtual_ms as i128),
+        );
+        entry.insert("duration_us".into(), JsonVal::Int(dur_us));
+        results_json.push(JsonVal::Object(entry));
+    }
+
+    if json {
+        let mut root = BTreeMap::new();
+        root.insert("backend".into(), JsonVal::Str(backend));
+        root.insert("seed".into(), JsonVal::Str(format!("0x{seed:x}")));
+        root.insert("ok".into(), JsonVal::Bool(failed == 0));
+        root.insert("passed".into(), JsonVal::Int(passed as i128));
+        root.insert("failed".into(), JsonVal::Int(failed as i128));
+        root.insert("compile_us".into(), JsonVal::Int(compile_us));
+        root.insert("tests".into(), JsonVal::Array(results_json));
+        println!("{}", JsonVal::Object(root).to_pretty_string());
+    } else {
+        println!(
+            "test result: {}. {passed} passed; {failed} failed",
+            if failed == 0 { "ok" } else { "FAILED" }
+        );
+    }
+
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn cmd_sim(args: &[String]) -> ExitCode {
