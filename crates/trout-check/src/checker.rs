@@ -468,14 +468,20 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             }
 
             // 2. Check `! Mem` on OS root pool reservations
-            if let ExprKind::Path(p) = &callee.kind {
+            let constructor = match &callee.kind {
+                ExprKind::Bracket { target, .. } => target.as_ref(),
+                _ => callee,
+            };
+            if let ExprKind::Path(p) = &constructor.kind {
                 let disp = p.display_str();
                 if matches!(
                     disp.as_str(),
                     "StackPool::virtual"
+                        | "StackPool::try_reserve"
                         | "SlotPool::try_reserve"
                         | "SlicePool::try_reserve"
                         | "ArenaPool::try_reserve"
+                        | "SharedPool::try_reserve"
                         | "TaskPool::reserve"
                 ) && !ctx.has_mem_effect
                 {

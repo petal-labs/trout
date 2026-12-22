@@ -1,0 +1,29 @@
+struct Pair { first: i64, second: f64 }
+
+fn main() -> i64 ! IO, Mem {
+    let value = Pair { first: 7, second: 2.5 }
+    let mut arena = ArenaPool::fixed[Pair](1)
+    let index = match arena.try_push(value) { Ok(i) => i, Err(_) => return 1 }
+    let pair = match arena.get(index) { Some(v) => v, None => return 2 }
+    println(pair.second)
+    let mut other = ArenaPool::fixed[Pair](1)
+    let _ = other.try_push(value)
+    println(match other.get(index) { None => 1, Some(_) => 0 })
+    let mut slice = SlicePool::fixed[Pair](2)
+    let mark = slice.mark()
+    let _ = slice.try_push(pair)
+    let item = match slice.get(0) { Some(v) => v, None => return 3 }
+    println(item.first)
+    slice.rollback_to(mark)
+    println(slice.len())
+    let capacity = 1
+    let mut slots = match SlotPool::try_reserve[Pair](capacity) { Ok(p) => p, Err(_) => return 4 }
+    let h = match slots.try_insert(pair) { Ok(h) => h, Err(_) => return 5 }
+    let removed = match slots.remove(h) { Some(v) => v, None => return 6 }
+    println(removed.second)
+    let _ = slots.try_insert(removed)
+    println(match slots.get(h) { Some(_) => 0, None => 1 })
+    let fail = match ArenaPool::try_reserve[Pair](-1) { Err(_) => 1, Ok(_) => 0 }
+    println(fail)
+    0
+}

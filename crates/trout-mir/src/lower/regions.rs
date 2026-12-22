@@ -1,0 +1,213 @@
+//! A view carries the lexical depth of its shortest-lived backing store.
+//! Zero denotes static data or storage supplied by the caller. At control-flow
+//! joins the deepest possible origin wins, including inside aggregate payloads.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Regions {
+    pub(super) scopes: Vec<Option<String>>,
+    origins: BTreeMap<String, usize>,
+    pub(super) slots: BTreeMap<String, usize>,
+    expressions: BTreeMap<(usize, usize), usize>,
+}
+
+impl Regions {
+    pub(super) fn origin(&self, local: &str) -> usize {
+        self.origins.get(local).copied().unwrap_or(0)
+    }
+
+    pub(super) fn mark(&mut self, local: &str, depth: usize) {
+        if depth > self.origin(local) {
+            self.origins.insert(local.into(), depth);
+        }
+    }
+
+    pub(super) fn check(depth: usize, destination: usize) -> Result<(), LowerError> {
+        if depth > destination {
+            Err(err("pool-backed value escapes its owner's lexical scope"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl WorkspaceIndex {
+    fn contains_view(&self, ty: &ResolvedTy) -> bool {
+        match ty {
+            ResolvedTy::Str
+            | ResolvedTy::Bytes
+            | ResolvedTy::Slice(_)
+            | ResolvedTy::Chunk
+            | ResolvedTy::StackPool
+            | ResolvedTy::Pool { .. }
+            | ResolvedTy::DynSpec(_) => true,
+            ResolvedTy::Struct { name, type_args } => self
+                .struct_fields(name, type_args)
+                .is_ok_and(|fields| fields.iter().any(|(_, t, _)| self.contains_view(t))),
+            ResolvedTy::Enum { name, type_args } => {
+                self.enum_variants(name, type_args).is_ok_and(|vs| {
+                    vs.iter()
+                        .any(|(_, _, fields)| fields.iter().any(|t| self.contains_view(t)))
+                })
+            }
+            ResolvedTy::Tuple(ts) => ts.iter().any(|t| self.contains_view(t)),
+            _ => false,
+        }
+    }
+}
+
+impl FnLowerer<'_> {
+    pub(super) fn value_region(&self, value: &LoweredVal) -> usize {
+        match value {
+            LoweredVal::AggregatePtr { ptr_local, ty } if self.index.contains_view(ty) => {
+                self.regions.origin(ptr_local)
+            }
+            _ => 0,
+        }
+    }
+
+    fn expression_region(&self, e: &Expr) -> usize {
+        match &e.kind {
+            ExprKind::Ident(n) => self
+                .vars
+                .get(n)
+                .map_or(0, |b| self.regions.origin(&b.mir_name)),
+            ExprKind::Grouped(inner) | ExprKind::Field { target: inner, .. } => {
+                self.expression_region(inner)
+            }
+            _ => self
+                .regions
+                .expressions
+                .get(&(e.span.start, e.span.end))
+                .copied()
+                .unwrap_or(0),
+        }
+    }
+
+    pub(super) fn record_region(&mut self, e: &Expr, v: &LoweredVal) -> Result<(), LowerError> {
+        if let ExprKind::Call { callee, args } = &e.kind {
+            self.check_argument_regions(callee, args)?;
+        }
+        let LoweredVal::AggregatePtr { ptr_local, ty } = v else {
+            return Ok(());
+        };
+        if !self.index.contains_view(ty) {
+            return Ok(());
+        }
+        let depth = match &e.kind {
+            ExprKind::ArrayLit(_) => self.regions.scopes.len(),
+            ExprKind::Call { callee, args } => {
+                let callee = match &callee.kind {
+                    ExprKind::Bracket { target, .. } => target.as_ref(),
+                    _ => callee,
+                };
+                match &callee.kind {
+                    ExprKind::Path(p) if p.last_ident() == "fixed" => self.regions.scopes.len(),
+                    ExprKind::Path(p)
+                        if p.last_ident() == "try_reserve"
+                            && self.index.owns_pool(&self.ret_ty)
+                            && self.index.owns_pool(ty) =>
+                    {
+                        0
+                    }
+                    ExprKind::Path(p) if p.last_ident() == "try_reserve" => {
+                        self.regions.scopes.len()
+                    }
+                    ExprKind::Path(p)
+                        if matches!(
+                            p.last_ident(),
+                            "from_bytes" | "from_str" | "try_alloc" | "format"
+                        ) =>
+                    {
+                        args.first().map_or(0, |a| self.expression_region(&a.expr))
+                    }
+                    _ if self.index.owns_pool(ty) && !self.index.owns_pool(&self.ret_ty) => {
+                        self.regions.scopes.len()
+                    }
+                    _ => args
+                        .iter()
+                        .map(|a| self.expression_region(&a.expr))
+                        .chain(std::iter::once(self.expression_region(callee)))
+                        .max()
+                        .unwrap_or(0),
+                }
+            }
+            ExprKind::Bracket { target, .. } => self.expression_region(target),
+            _ => 0,
+        }
+        .max(self.value_region(v));
+        self.regions.mark(ptr_local, depth);
+        self.regions
+            .expressions
+            .insert((e.span.start, e.span.end), depth);
+        Ok(())
+    }
+
+    fn check_argument_regions(&self, callee: &Expr, args: &[CallArg]) -> Result<(), LowerError> {
+        let callee = match &callee.kind {
+            ExprKind::Bracket { target, .. } => target.as_ref(),
+            _ => callee,
+        };
+        // A collection retains inserted elements; their backing stores must
+        // survive for at least as long as the collection's own storage.
+        if let ExprKind::Field { target, name } = &callee.kind
+            && matches!(name.as_str(), "try_push" | "try_insert" | "try_push_slice")
+            && matches!(
+                self.peek_expr_resolved_ty(target),
+                Some(ResolvedTy::Pool { .. })
+            )
+        {
+            let dest = self.expression_region(target);
+            for arg in args {
+                if name != "try_push_slice"
+                    || matches!(self.peek_expr_resolved_ty(&arg.expr), Some(ResolvedTy::Slice(t)) if self.index.contains_view(&t))
+                {
+                    Regions::check(self.expression_region(&arg.expr), dest)?;
+                }
+            }
+        }
+        // User functions with a mutable aggregate can retain views from other
+        // arguments. A stack-pool parameter only allocates in the given region.
+        for arg in args.iter().filter(|a| a.mode == ParamMode::Mut) {
+            let Some(ty) = self.peek_expr_resolved_ty(&arg.expr) else {
+                continue;
+            };
+            if !self.index.contains_view(&ty)
+                || matches!(ty, ResolvedTy::StackPool | ResolvedTy::Chunk)
+            {
+                continue;
+            }
+            let ExprKind::Ident(n) = &arg.expr.kind else {
+                continue;
+            };
+            let binding = self
+                .vars
+                .get(n)
+                .ok_or_else(|| err("missing mutable binding"))?;
+            let dest = self
+                .regions
+                .slots
+                .get(&binding.mir_name)
+                .copied()
+                .unwrap_or(0);
+            for other in args {
+                if other.span != arg.span {
+                    Regions::check(self.expression_region(&other.expr), dest)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn drop_scopes_from(&mut self, depth: usize) {
+        for i in (depth..self.regions.scopes.len()).rev() {
+            if let Some(owner) = self.regions.scopes[i].clone() {
+                self.emit(MirStmt::Call {
+                    dst: None,
+                    callee: "trout_rt_vm_drop".into(),
+                    args: vec![(MirOperand::Local(owner), MirType::PtrI64)],
+                });
+            }
+        }
+    }
+}

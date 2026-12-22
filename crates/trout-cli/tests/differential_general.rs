@@ -22,18 +22,6 @@ const RUNTIME_DRIVER_C: &str = r#"
 
 extern int64_t trout_main(void);
 
-void trout_rt_print_i64(int64_t v) {
-    printf("%lld\n", (long long)v);
-}
-
-void trout_rt_print_f64(double v) {
-    printf("%.6g\n", v);
-}
-
-void trout_rt_print_str(const char *s) {
-    printf("%s\n", s);
-}
-
 int main(void) {
     int64_t ret = trout_main();
     printf("RET=%lld\n", (long long)ret);
@@ -216,6 +204,8 @@ fn three_way_differential_general_ast_lowering_interp_cranelift_llvm_o3() {
                 "-o",
                 bin.to_str().unwrap(),
             ])
+            .arg(env!("TROUT_RUNTIME_ARCHIVE"))
+            .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
             .output()
             .expect("clang link failed");
         assert!(
@@ -307,6 +297,8 @@ fn three_way_differential_methods_pools_slices_and_closures() {
                     "-o",
                     bin.to_str().unwrap(),
                 ])
+                .arg(env!("TROUT_RUNTIME_ARCHIVE"))
+                .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
                 .output()
                 .expect("clang link failed");
             assert!(

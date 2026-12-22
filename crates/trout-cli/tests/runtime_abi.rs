@@ -33,7 +33,7 @@ int main(void) {
     trout_rt_print_i64(-42);
     trout_rt_print_f64(1.23456789);
     trout_rt_print_str("ok");
-    int64_t words[] = {65, 322};
+    uint8_t words[] = {65, 66};
     trout_rt_print_bytes(words, 2);
     trout_rt_print_bytes(0, 0);
     return 0;

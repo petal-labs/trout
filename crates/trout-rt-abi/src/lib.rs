@@ -1,4 +1,5 @@
 //! Native C ABI. Pointer ownership and lengths are specified in include/trout_rt.h.
+mod memory;
 mod scope;
 
 use std::ffi::{CStr, c_char, c_int};
@@ -54,34 +55,32 @@ pub unsafe extern "C" fn trout_rt_print_str(text: *const c_char) {
 }
 
 /// # Safety
-/// For positive lengths, words must reference that many initialized, aligned i64s.
+/// For positive lengths, data must reference that many readable bytes for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn trout_rt_print_bytes(words: *const i64, len: i64) {
+pub unsafe extern "C" fn trout_rt_print_bytes(data: *const u8, len: i64) {
+    // SAFETY: the caller guarantees the lifetime and extent of this borrow.
+    write_line(unsafe { byte_slice(data, len) });
+}
+
+/// # Safety
+/// The input follows the same readable byte-slice contract as trout_rt_print_bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trout_rt_utf8(data: *const u8, len: i64) -> i64 {
+    // SAFETY: this call only reads the caller-owned slice.
+    std::str::from_utf8(unsafe { byte_slice(data, len) })
+        .is_ok()
+        .into()
+}
+
+unsafe fn byte_slice<'a>(data: *const u8, len: i64) -> &'a [u8] {
     if len == 0 {
-        return write_line(b"");
+        return &[];
     }
-    let Ok(count) = usize::try_from(len) else {
-        trout_rt_trap(100)
-    };
-    if words.is_null() || !words.is_aligned() || count > isize::MAX as usize / size_of::<i64>() {
+    if data.is_null() || len < 0 {
         trout_rt_trap(100);
     }
-    // SAFETY: the caller owns this readable word slice for this call; its size was checked above.
-    let words = unsafe { std::slice::from_raw_parts(words, count) };
-    let mut out = io::stdout().lock();
-    const CHUNK_BYTES: usize = 256;
-    let mut bytes = [0u8; CHUNK_BYTES];
-    for chunk in words.chunks(CHUNK_BYTES) {
-        for (dst, word) in bytes.iter_mut().zip(chunk) {
-            *dst = *word as u8;
-        }
-        if out.write_all(&bytes[..chunk.len()]).is_err() {
-            std::process::exit(1);
-        }
-    }
-    if out.write_all(b"\n").is_err() {
-        std::process::exit(1);
-    }
+    // SAFETY: the caller guarantees len initialized bytes, and len fits isize on supported targets.
+    unsafe { std::slice::from_raw_parts(data, len as usize) }
 }
 
 #[unsafe(no_mangle)]

@@ -471,6 +471,7 @@ name = "trout-mir"
 version = "0.1.0"
 dependencies = [
  "trout-check",
+ "trout-runtime",
  "trout-syntax",
 ]
 

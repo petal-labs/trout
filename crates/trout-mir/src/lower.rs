@@ -10,6 +10,14 @@
 //! - Multi-function call graphs, `mut` aggregate parameters (MVS exclusive pointers), recursion
 //! - On-demand static monomorphization of generic functions (`fn f[T](...)`)
 
+mod bytes;
+mod format;
+mod memory;
+mod pools;
+mod regions;
+pub use pools::PoolKind;
+use regions::Regions;
+
 use crate::{
     LowerError, MirBinOp, MirBlock, MirCmp, MirExternFn, MirFn, MirOperand, MirParam, MirStmt,
     MirTerminator, MirType, NoAliasJustification,
@@ -78,17 +86,17 @@ pub enum ResolvedTy {
     Int(IntKind),
     F64,
     StrLit,
+    Str,
     Bytes,
     StackPool,
-    ArenaPool {
-        cap: u64,
+    Pool {
+        kind: PoolKind,
+        elem: Box<ResolvedTy>,
+        typed: bool,
     },
-    SlicePool {
-        cap: u64,
-    },
-    SlotPool {
-        cap: u64,
-    },
+    PoolKey(PoolKind, Box<ResolvedTy>),
+    Span(Box<ResolvedTy>),
+    Chunk,
     DynSpec(String),
     FnClosure,
     Slice(Box<ResolvedTy>),
@@ -110,10 +118,12 @@ impl ResolvedTy {
             Self::Struct { .. }
                 | Self::Enum { .. }
                 | Self::Slice(_)
+                | Self::Str
                 | Self::Bytes
-                | Self::ArenaPool { .. }
-                | Self::SlicePool { .. }
-                | Self::SlotPool { .. }
+                | Self::Pool { .. }
+                | Self::Span(_)
+                | Self::PoolKey(..)
+                | Self::Chunk
                 | Self::DynSpec(_)
         ) || matches!(self, Self::Tuple(es) if !es.is_empty())
     }
@@ -134,12 +144,13 @@ impl ResolvedTy {
             Self::Unit => "unit".into(),
             Self::Int(k) => k.mangle().into(),
             Self::F64 => "f64".into(),
-            Self::StrLit => "str".into(),
+            Self::StrLit | Self::Str => "str".into(),
             Self::Bytes => "bytes".into(),
             Self::StackPool => "pool".into(),
-            Self::ArenaPool { cap } => format!("arenapool_{cap}"),
-            Self::SlicePool { cap } => format!("slicepool_{cap}"),
-            Self::SlotPool { cap } => format!("slotpool_{cap}"),
+            Self::Pool { kind, elem, .. } => format!("{kind:?}_{}", elem.mangle()),
+            Self::Span(elem) => format!("span_{}", elem.mangle()),
+            Self::PoolKey(kind, elem) => format!("key_{kind:?}_{}", elem.mangle()),
+            Self::Chunk => "chunk".into(),
             Self::DynSpec(s) => format!("dyn_{s}"),
             Self::FnClosure => "fn".into(),
             Self::Slice(elem) => format!("slice_{}", elem.mangle()),
@@ -164,10 +175,12 @@ impl ResolvedTy {
             Self::Int(_) => MirType::I64,
             Self::F64 => MirType::F64,
             Self::StackPool => MirType::PoolPtr,
-            Self::Bytes
-            | Self::ArenaPool { .. }
-            | Self::SlicePool { .. }
-            | Self::SlotPool { .. }
+            Self::Str
+            | Self::Bytes
+            | Self::Pool { .. }
+            | Self::Span(_)
+            | Self::PoolKey(..)
+            | Self::Chunk
             | Self::DynSpec(_)
             | Self::Slice(_)
             | Self::Struct { .. }
@@ -221,7 +234,7 @@ struct WorkspaceIndex {
     mono_queue: VecDeque<MonoInstanceKey>,
     mono_seen: BTreeSet<String>,
     next_closure_tag: usize,
-    next_slot_pool_id: i64,
+    runtime_fns: BTreeMap<String, MirExternFn>,
 }
 
 impl WorkspaceIndex {
@@ -244,7 +257,7 @@ impl WorkspaceIndex {
             mono_queue: VecDeque::new(),
             mono_seen: BTreeSet::new(),
             next_closure_tag: 0,
-            next_slot_pool_id: 1,
+            runtime_fns: BTreeMap::new(),
         };
 
         // Pass 1: collect structs, enums, consts, specs, and extern FFI declarations.
@@ -525,16 +538,26 @@ impl WorkspaceIndex {
                     "u64" => Ok(ResolvedTy::Int(IntKind::U64)),
                     "usize" => Ok(ResolvedTy::Int(IntKind::Usize)),
                     "f64" | "f32" | "real" => Ok(ResolvedTy::F64),
-                    "Str" | "Bytes" => Ok(ResolvedTy::Bytes),
-                    "ArenaPool" => Ok(ResolvedTy::ArenaPool { cap: 64 }),
-                    "SlicePool" => Ok(ResolvedTy::SlicePool { cap: 64 }),
-                    "SlotPool" => Ok(ResolvedTy::SlotPool { cap: 64 }),
+                    "Str" => Ok(ResolvedTy::Str),
+                    "Bytes" => Ok(ResolvedTy::Bytes),
+                    "SharedChunk" => Ok(ResolvedTy::Chunk),
+                    name if PoolKind::named(name).is_some() => {
+                        let elem = match args.first() {
+                            Some(TypeArg::Type(t)) => self.resolve_type(t, subst)?,
+                            _ => ResolvedTy::Int(IntKind::I64),
+                        };
+                        Ok(ResolvedTy::Pool {
+                            kind: PoolKind::named(name).unwrap(),
+                            elem: Box::new(elem),
+                            typed: !args.is_empty(),
+                        })
+                    }
                     "Box" => match args.first() {
                         Some(TypeArg::Type(inner)) => self.resolve_type(inner, subst),
                         _ => Err(err("`Box[...]` requires a target type argument")),
                     },
-                    "PoolFull" => Ok(ResolvedTy::Enum {
-                        name: "PoolFull".into(),
+                    "PoolFull" | "Utf8Error" => Ok(ResolvedTy::Enum {
+                        name: last.into(),
                         type_args: vec![],
                     }),
                     "Slice" => {
@@ -636,6 +659,12 @@ impl WorkspaceIndex {
         name: &str,
         type_args: &[ResolvedTy],
     ) -> Result<Vec<(i64, String, Vec<ResolvedTy>)>, LowerError> {
+        if name == "Utf8Error" {
+            return Ok(vec![
+                (0, "InvalidUtf8".into(), vec![]),
+                (1, "PoolFull".into(), vec![]),
+            ]);
+        }
         if name == "PoolFull" {
             return Ok(vec![(0, "PoolFull".into(), vec![])]);
         }
@@ -690,10 +719,13 @@ impl WorkspaceIndex {
     fn word_count(&self, ty: &ResolvedTy) -> Result<u64, LowerError> {
         match ty {
             ResolvedTy::Unit | ResolvedTy::StrLit | ResolvedTy::FnClosure => Ok(0),
-            ResolvedTy::Int(_) | ResolvedTy::F64 | ResolvedTy::StackPool => Ok(1),
-            ResolvedTy::Slice(_) | ResolvedTy::Bytes | ResolvedTy::DynSpec(_) => Ok(2),
-            ResolvedTy::ArenaPool { cap } | ResolvedTy::SlicePool { cap } => Ok(cap + 2),
-            ResolvedTy::SlotPool { cap } => Ok(4 + 3 * cap),
+            ResolvedTy::Int(_) | ResolvedTy::F64 | ResolvedTy::StackPool | ResolvedTy::Chunk => {
+                Ok(1)
+            }
+            ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes | ResolvedTy::DynSpec(_) => {
+                Ok(2)
+            }
+            ResolvedTy::Pool { .. } | ResolvedTy::PoolKey(..) | ResolvedTy::Span(_) => Ok(3),
             ResolvedTy::Tuple(elems) => {
                 let mut total = 0;
                 for e in elems {
@@ -763,11 +795,7 @@ fn is_general_lowerable(decl: &FnDecl) -> bool {
         return false;
     }
     let dbg = format!("{:?}", decl.body);
-    !(dbg.contains("TaskPool")
-        || dbg.contains("AsyncScope")
-        || dbg.contains("try_reserve")
-        || dbg.contains("get_detached")
-        || dbg.contains("try_push_slice"))
+    !(dbg.contains("TaskPool") || dbg.contains("AsyncScope"))
 }
 
 fn type_uses_unlowerable_runtime_type(te: &TypeExpr) -> bool {
@@ -847,6 +875,7 @@ pub fn lower_general_functions(
         out.push(wrapper_fn);
     }
 
+    extern_fns.extend(index.runtime_fns.into_values());
     Ok((out, extern_fns))
 }
 
@@ -889,7 +918,8 @@ struct FnLowerer<'a> {
     terminated: bool,
     tmp_id: usize,
     bb_id: usize,
-    loop_stack: Vec<(String, String)>, // (continue_bb, break_bb)
+    regions: Regions,
+    loop_stack: Vec<(String, String, usize)>, // (continue_bb, break_bb)
 }
 
 impl<'a> FnLowerer<'a> {
@@ -897,6 +927,9 @@ impl<'a> FnLowerer<'a> {
         let name = format!("{prefix}_{}", self.tmp_id);
         self.tmp_id += 1;
         self.locals.insert(name.clone(), ty);
+        self.regions
+            .slots
+            .insert(name.clone(), self.regions.scopes.len());
         name
     }
 
@@ -914,6 +947,9 @@ impl<'a> FnLowerer<'a> {
 
     fn terminate(&mut self, term: MirTerminator) {
         if !self.terminated {
+            if matches!(term, MirTerminator::Return | MirTerminator::ReturnVal(_)) {
+                self.drop_scopes_from(0);
+            }
             let stmts = std::mem::take(&mut self.cur_stmts);
             let label = self.cur_label.clone();
             self.blocks.push(MirBlock { label, stmts, term });
@@ -962,6 +998,9 @@ impl<'a> FnLowerer<'a> {
         dst_ptr: &str,
         base_word_offset: u64,
     ) -> Result<(), LowerError> {
+        let depth = self.value_region(val);
+        Regions::check(depth, self.regions.slots.get(dst_ptr).copied().unwrap_or(0))?;
+        self.regions.mark(dst_ptr, depth);
         match val {
             LoweredVal::Unit => Ok(()),
             LoweredVal::StrConst(text) => {
@@ -992,7 +1031,10 @@ impl<'a> FnLowerer<'a> {
                 Ok(())
             }
             LoweredVal::AggregatePtr { ptr_local, ty } => {
-                if matches!(ty, ResolvedTy::Slice(_) | ResolvedTy::Bytes) {
+                if matches!(
+                    ty,
+                    ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes
+                ) {
                     let p_tmp = self.fresh_local("sl_p", MirType::PtrI64);
                     let l_tmp = self.fresh_local("sl_l", MirType::I64);
                     self.emit(MirStmt::LoadPtr {
@@ -1108,7 +1150,11 @@ impl<'a> FnLowerer<'a> {
             }
             _ if ty.is_aggregate() => {
                 let dst = self.alloc_aggregate("agg_cp", ty)?;
-                if matches!(ty, ResolvedTy::Slice(_) | ResolvedTy::Bytes) {
+                self.regions.mark(&dst, self.regions.origin(src_ptr));
+                if matches!(
+                    ty,
+                    ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes
+                ) {
                     let p_tmp = self.fresh_local("sl_p", MirType::PtrI64);
                     let l_tmp = self.fresh_local("sl_l", MirType::I64);
                     self.emit(MirStmt::LoadPtr {
@@ -1219,6 +1265,7 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<LoweredVal, LowerError> {
         let saved_vars = self.vars.clone();
         let saved_closures = self.closures.clone();
+        self.regions.scopes.push(None);
         for st in &blk.stmts {
             if self.terminated {
                 break;
@@ -1234,6 +1281,12 @@ impl<'a> FnLowerer<'a> {
         };
         self.vars = saved_vars;
         self.closures = saved_closures;
+        let outer = self.regions.scopes.len() - 1;
+        if !self.terminated {
+            Regions::check(self.value_region(&res), outer)?;
+            self.drop_scopes_from(outer);
+        }
+        self.regions.scopes.pop();
         Ok(res)
     }
 
@@ -1267,7 +1320,34 @@ impl<'a> FnLowerer<'a> {
                 Ok(())
             }
             StmtKind::Pool { name, value } => {
-                let cap_bytes = self.extract_pool_capacity(value).unwrap_or(4096);
+                if let ExprKind::Call { callee, args } = &value.kind
+                    && matches!(&callee.kind, ExprKind::Path(p) if p.display_str() == "StackPool::virtual")
+                {
+                    let cap = self.scalar_arg(args)?;
+                    let base = self.vm_map(cap.clone(), false);
+                    let ok = self.nonnull(&base);
+                    self.emit_trap_if_zero(ok, 106);
+                    let ptr_local = self.fresh_local("stack_pool", MirType::PoolPtr);
+                    self.emit(MirStmt::StackAllocWords {
+                        dst: ptr_local.clone(),
+                        words: 3,
+                    });
+                    self.init_stack_header(&ptr_local, base, cap);
+                    self.regions.mark(&ptr_local, self.regions.scopes.len());
+                    self.vars.insert(
+                        name.clone(),
+                        VarBinding {
+                            mir_name: ptr_local,
+                            ty: ResolvedTy::StackPool,
+                            is_ptr_to_scalar: false,
+                        },
+                    );
+                    return Ok(());
+                }
+                let cap_bytes = self
+                    .extract_pool_capacity(value)
+                    .filter(|n| *n <= (i32::MAX as u64) - 128)
+                    .ok_or_else(|| err("invalid fixed stack-pool capacity"))?;
                 let buf_words = (cap_bytes / 8).max(16) + 8;
                 let pool_dst = self.fresh_local(&format!("pool_{name}"), MirType::PoolPtr);
                 self.emit(MirStmt::PoolInit {
@@ -1275,6 +1355,7 @@ impl<'a> FnLowerer<'a> {
                     buf_words,
                     cap_bytes,
                 });
+                self.regions.mark(&pool_dst, self.regions.scopes.len());
                 self.vars.insert(
                     name.clone(),
                     VarBinding {
@@ -1336,12 +1417,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 let effective_ty = match (annot, val.ty()) {
                     // Preserve concrete fixed-capacity pool layout from constructor!
-                    (
-                        _,
-                        vty @ (ResolvedTy::ArenaPool { .. }
-                        | ResolvedTy::SlicePool { .. }
-                        | ResolvedTy::SlotPool { .. }),
-                    ) => vty,
+                    (_, vty @ ResolvedTy::Pool { .. }) => vty,
                     (Some(a), _) => a.clone(),
                     (None, vty) => vty,
                 };
@@ -1354,12 +1430,8 @@ impl<'a> FnLowerer<'a> {
                     return Ok(());
                 }
                 // Bind fixed-capacity pools directly without redundant stack-to-stack copy.
-                if matches!(
-                    effective_ty,
-                    ResolvedTy::ArenaPool { .. }
-                        | ResolvedTy::SlicePool { .. }
-                        | ResolvedTy::SlotPool { .. }
-                ) && let LoweredVal::AggregatePtr { ptr_local, .. } = val
+                if matches!(effective_ty, ResolvedTy::Pool { .. })
+                    && let LoweredVal::AggregatePtr { ptr_local, .. } = val
                 {
                     self.vars.insert(
                         name.clone(),
@@ -1493,7 +1565,10 @@ impl<'a> FnLowerer<'a> {
                     LoweredVal::AggregatePtr {
                         ptr_local,
                         ty: ResolvedTy::Slice(elem_ty),
-                    } => (ptr_local, *elem_ty, false),
+                    } => {
+                        let packed = *elem_ty == ResolvedTy::Int(IntKind::U8);
+                        (ptr_local, *elem_ty, packed)
+                    }
                     LoweredVal::AggregatePtr {
                         ptr_local,
                         ty: ResolvedTy::Bytes,
@@ -1508,12 +1583,23 @@ impl<'a> FnLowerer<'a> {
                 let LoweredVal::Scalar { op: idx_op, .. } = iv else {
                     return Err(err("slice index must be an integer"));
                 };
+                self.check_index(&ptr_local, &idx_op);
                 let data_ptr = self.fresh_local("sl_data", MirType::PtrI64);
                 self.emit(MirStmt::LoadPtr {
                     dst: data_ptr.clone(),
                     base: ptr_local,
                     idx: MirOperand::ConstI64(0),
                 });
+                if elem_ty.is_aggregate() {
+                    if op != AssignOp::Eq {
+                        return Err(err("aggregate element requires simple assignment"));
+                    }
+                    let stride = self.index.word_count(&elem_ty)? as i64 * 8;
+                    let off = self.math(MirBinOp::Mul, idx_op, MirOperand::ConstI64(stride));
+                    let addr = self.ptr_offset(&data_ptr, off);
+                    let rhs = self.lower_expr(value, Some(&elem_ty))?;
+                    return self.store_val_into_words(&rhs, &addr, 0);
+                }
                 let rhs = self.lower_expr(value, Some(&elem_ty))?;
                 let final_val = if op == AssignOp::Eq {
                     rhs
@@ -1532,12 +1618,7 @@ impl<'a> FnLowerer<'a> {
                         }
                     } else {
                         let tmp = self.fresh_local("sl_cur", MirType::I64);
-                        self.emit(MirStmt::LoadI64 {
-                            dst: tmp.clone(),
-                            base: data_ptr.clone(),
-                            idx: idx_op.clone(),
-                            bounds_proven: false,
-                        });
+                        self.load_indexed_int(&tmp, &data_ptr, idx_op.clone(), is_bytes);
                         LoweredVal::Scalar {
                             op: MirOperand::Local(tmp),
                             ty: elem_ty.clone(),
@@ -1556,19 +1637,10 @@ impl<'a> FnLowerer<'a> {
                         bounds_proven: false,
                     });
                 } else if is_bytes {
-                    let masked = self.fresh_local("byte_m", MirType::I64);
-                    self.emit(MirStmt::BinOp {
-                        dst: masked.clone(),
-                        op: MirBinOp::BitAnd,
-                        lhs: val_op,
-                        rhs: MirOperand::ConstI64(0xFF),
-                        nsw: false,
-                    });
-                    self.emit(MirStmt::StoreI64 {
+                    self.emit(MirStmt::StoreU8 {
                         base: data_ptr,
                         idx: idx_op,
-                        val: MirOperand::Local(masked),
-                        bounds_proven: false,
+                        val: val_op,
                     });
                 } else {
                     self.emit(MirStmt::StoreI64 {
@@ -1671,12 +1743,66 @@ impl<'a> FnLowerer<'a> {
         expr: &Expr,
         expected: Option<&ResolvedTy>,
     ) -> Result<LoweredVal, LowerError> {
+        let value = self.lower_expr_inner(expr, expected)?;
+        self.record_region(expr, &value)?;
+        if !self.terminated
+            && let Some(ty) = expected
+        {
+            Self::validate_type(ty, &value.ty())?;
+        }
+        Ok(value)
+    }
+
+    fn validate_type(ty: &ResolvedTy, actual: &ResolvedTy) -> Result<(), LowerError> {
+        fn constrained(t: &ResolvedTy) -> bool {
+            match t {
+                ResolvedTy::F64
+                | ResolvedTy::Str
+                | ResolvedTy::Bytes
+                | ResolvedTy::Pool { .. }
+                | ResolvedTy::PoolKey(..)
+                | ResolvedTy::Span(_)
+                | ResolvedTy::Chunk
+                | ResolvedTy::Slice(_) => true,
+                ResolvedTy::Enum { type_args: v, .. }
+                | ResolvedTy::Struct { type_args: v, .. }
+                | ResolvedTy::Tuple(v) => v.iter().any(constrained),
+                _ => false,
+            }
+        }
+        if (constrained(ty) || constrained(actual))
+            && actual != ty
+            && !(actual == &ResolvedTy::StrLit && ty == &ResolvedTy::Str)
+        {
+            return Err(err(format!("expected {ty:?}, found {actual:?}")));
+        }
+        Ok(())
+    }
+
+    fn lower_expr_inner(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&ResolvedTy>,
+    ) -> Result<LoweredVal, LowerError> {
         match &expr.kind {
             ExprKind::IntLit(raw) => {
                 let cleaned = raw.replace('_', "");
                 let val = cleaned
                     .parse::<i64>()
                     .map_err(|_| err(format!("invalid integer literal `{raw}`")))?;
+                // The v0.1 slot API uses zero as its invalid-handle sentinel.
+                if val == 0
+                    && let Some(t @ ResolvedTy::PoolKey(PoolKind::Slot, _)) = expected
+                {
+                    let ptr = self.alloc_aggregate("null_handle", t)?;
+                    for w in 0..self.index.word_count(t)? {
+                        self.put_word(&ptr, w as i64, MirOperand::ConstI64(0));
+                    }
+                    return Ok(LoweredVal::AggregatePtr {
+                        ptr_local: ptr,
+                        ty: t.clone(),
+                    });
+                }
                 let ty = match expected {
                     Some(ResolvedTy::Int(k)) => ResolvedTy::Int(*k),
                     _ => ResolvedTy::Int(IntKind::I64),
@@ -1701,7 +1827,7 @@ impl<'a> FnLowerer<'a> {
                 ty: ResolvedTy::Int(IntKind::Bool),
             }),
             ExprKind::StringLit(s) => {
-                if matches!(expected, Some(ResolvedTy::Bytes)) {
+                if matches!(expected, Some(ResolvedTy::Str | ResolvedTy::Bytes)) {
                     self.materialize_str_const(s)
                 } else {
                     Ok(LoweredVal::StrConst(s.clone()))
@@ -1806,29 +1932,33 @@ impl<'a> FnLowerer<'a> {
                     }
                     lowered.push(ev);
                 }
+                let packed = elem_ty == ResolvedTy::Int(IntKind::U8);
                 let data_ptr = self.fresh_local("arr_data", MirType::PtrI64);
                 self.emit(MirStmt::StackAllocWords {
                     dst: data_ptr.clone(),
-                    words: (elems.len() as u64).max(1),
+                    words: (if packed {
+                        elems.len().div_ceil(8) as u64
+                    } else {
+                        elems.len() as u64 * self.index.word_count(&elem_ty)?
+                    })
+                    .max(1),
                 });
                 for (i, ev) in lowered.iter().enumerate() {
-                    let LoweredVal::Scalar { op, .. } = ev else {
-                        return Err(err("array literal elements must be scalars"));
-                    };
-                    if elem_ty.is_f64() {
-                        self.emit(MirStmt::StoreF64 {
+                    if packed {
+                        let LoweredVal::Scalar { op, .. } = ev else {
+                            return Err(err("expected u8"));
+                        };
+                        self.emit(MirStmt::StoreU8 {
                             base: data_ptr.clone(),
                             idx: MirOperand::ConstI64(i as i64),
                             val: op.clone(),
-                            bounds_proven: true,
                         });
                     } else {
-                        self.emit(MirStmt::StoreI64 {
-                            base: data_ptr.clone(),
-                            idx: MirOperand::ConstI64(i as i64),
-                            val: op.clone(),
-                            bounds_proven: true,
-                        });
+                        self.store_val_into_words(
+                            ev,
+                            &data_ptr,
+                            i as u64 * self.index.word_count(&elem_ty)?,
+                        )?;
                     }
                 }
                 let sl_ty = ResolvedTy::Slice(Box::new(elem_ty));
@@ -1861,7 +1991,7 @@ impl<'a> FnLowerer<'a> {
                     } => (ptr_local, *elem_ty),
                     LoweredVal::AggregatePtr {
                         ptr_local,
-                        ty: ResolvedTy::Bytes,
+                        ty: ResolvedTy::Str | ResolvedTy::Bytes,
                     } => (ptr_local, ResolvedTy::Int(IntKind::U8)),
                     _ => {
                         return Err(err(
@@ -1873,12 +2003,19 @@ impl<'a> FnLowerer<'a> {
                 let LoweredVal::Scalar { op: idx_op, .. } = iv else {
                     return Err(err("slice index must be an integer"));
                 };
+                self.check_index(&ptr_local, &idx_op);
                 let data_ptr = self.fresh_local("sl_ptr", MirType::PtrI64);
                 self.emit(MirStmt::LoadPtr {
                     dst: data_ptr.clone(),
                     base: ptr_local,
                     idx: MirOperand::ConstI64(0),
                 });
+                if elem_ty.is_aggregate() {
+                    let stride = self.index.word_count(&elem_ty)? as i64 * 8;
+                    let off = self.math(MirBinOp::Mul, idx_op, MirOperand::ConstI64(stride));
+                    let addr = self.ptr_offset(&data_ptr, off);
+                    return self.load_val_from_words(&addr, 0, &elem_ty);
+                }
                 if elem_ty.is_f64() {
                     let dst = self.fresh_local("sl_f", MirType::F64);
                     self.emit(MirStmt::LoadF64 {
@@ -1893,12 +2030,12 @@ impl<'a> FnLowerer<'a> {
                     })
                 } else {
                     let dst = self.fresh_local("sl_v", MirType::I64);
-                    self.emit(MirStmt::LoadI64 {
-                        dst: dst.clone(),
-                        base: data_ptr,
-                        idx: idx_op,
-                        bounds_proven: false,
-                    });
+                    self.load_indexed_int(
+                        &dst,
+                        &data_ptr,
+                        idx_op,
+                        elem_ty == ResolvedTy::Int(IntKind::U8),
+                    );
                     Ok(LoweredVal::Scalar {
                         op: MirOperand::Local(dst),
                         ty: elem_ty.clone(),
@@ -1977,7 +2114,12 @@ impl<'a> FnLowerer<'a> {
                 let LoweredVal::AggregatePtr { ptr_local, ty } = base else {
                     return Err(err(format!("cannot read field `.{name}` on non-aggregate")));
                 };
-                if name == "len" && matches!(ty, ResolvedTy::Slice(_) | ResolvedTy::Bytes) {
+                if name == "len"
+                    && matches!(
+                        ty,
+                        ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes
+                    )
+                {
                     let dst = self.fresh_local("sl_len", MirType::I64);
                     self.emit(MirStmt::LoadI64 {
                         dst: dst.clone(),
@@ -2110,20 +2252,22 @@ impl<'a> FnLowerer<'a> {
                 Ok(LoweredVal::Unit)
             }
             ExprKind::Break => {
-                let (_, break_bb) = self
+                let (_, break_bb, depth) = self
                     .loop_stack
                     .last()
                     .cloned()
                     .ok_or_else(|| err("`break` outside loop"))?;
+                self.drop_scopes_from(depth);
                 self.terminate(MirTerminator::Jump(break_bb));
                 Ok(LoweredVal::Unit)
             }
             ExprKind::Continue => {
-                let (cont_bb, _) = self
+                let (cont_bb, _, depth) = self
                     .loop_stack
                     .last()
                     .cloned()
                     .ok_or_else(|| err("`continue` outside loop"))?;
+                self.drop_scopes_from(depth);
                 self.terminate(MirTerminator::Jump(cont_bb));
                 Ok(LoweredVal::Unit)
             }
@@ -2214,8 +2358,21 @@ impl<'a> FnLowerer<'a> {
             });
         }
 
-        let lv = self.lower_expr(lhs, expected)?;
-        let rv = self.lower_expr(rhs, Some(&lv.ty()))?;
+        let lv = self.lower_expr(
+            lhs,
+            if binop_to_cmp(op).is_some() {
+                None
+            } else {
+                expected
+            },
+        )?;
+        let lhs_ty = lv.ty();
+        let byte_comparison = matches!(op, BinOp::Eq | BinOp::Ne)
+            && matches!(
+                lhs_ty,
+                ResolvedTy::Str | ResolvedTy::Bytes | ResolvedTy::StrLit
+            );
+        let rv = self.lower_expr(rhs, (!byte_comparison).then_some(&lhs_ty))?;
 
         // Comparisons (including `Str` / `Bytes` byte-for-byte equality!)
         if let Some(cmp) = binop_to_cmp(op) {
@@ -2224,14 +2381,14 @@ impl<'a> FnLowerer<'a> {
                     lv,
                     LoweredVal::StrConst(_)
                         | LoweredVal::AggregatePtr {
-                            ty: ResolvedTy::Bytes,
+                            ty: ResolvedTy::Str | ResolvedTy::Bytes,
                             ..
                         }
                 ) || matches!(
                     rv,
                     LoweredVal::StrConst(_)
                         | LoweredVal::AggregatePtr {
-                            ty: ResolvedTy::Bytes,
+                            ty: ResolvedTy::Str | ResolvedTy::Bytes,
                             ..
                         }
                 ))
@@ -2715,7 +2872,8 @@ impl<'a> FnLowerer<'a> {
             else_bb: exit_bb.clone(),
         });
 
-        self.loop_stack.push((hdr_bb.clone(), exit_bb.clone()));
+        self.loop_stack
+            .push((hdr_bb.clone(), exit_bb.clone(), self.regions.scopes.len()));
         self.start_block(body_bb);
         let _ = self.lower_block(body, None)?;
         if !self.terminated {
@@ -2779,7 +2937,8 @@ impl<'a> FnLowerer<'a> {
                 is_ptr_to_scalar: false,
             },
         );
-        self.loop_stack.push((step_bb.clone(), exit_bb.clone()));
+        self.loop_stack
+            .push((step_bb.clone(), exit_bb.clone(), self.regions.scopes.len()));
         self.start_block(body_bb);
         let _ = self.lower_block(body, None)?;
         if !self.terminated {
@@ -3083,6 +3242,11 @@ impl<'a> FnLowerer<'a> {
             return Ok(());
         }
         *any_reaches_join = true;
+        let arm_val = if let LoweredVal::StrConst(ref text) = arm_val {
+            self.materialize_str_const(text)?
+        } else {
+            arm_val
+        };
         if res_ty.is_none() && arm_val.ty() != ResolvedTy::Unit {
             let ty = arm_val.ty();
             if ty.is_aggregate() {
@@ -3097,6 +3261,9 @@ impl<'a> FnLowerer<'a> {
                 *scalar_res_loc = Some(self.fresh_local("match_res", ty.scalar_mir_type()));
             }
             *res_ty = Some(ty);
+        }
+        if let Some(ty) = res_ty.as_ref() {
+            Self::validate_type(ty, &arm_val.ty())?;
         }
         if let Some(ptr) = agg_res_ptr {
             self.store_val_into_words(&arm_val, ptr, 0)?;
@@ -3341,6 +3508,10 @@ impl<'a> FnLowerer<'a> {
             return Ok(res);
         }
 
+        if let Some(pool) = self.pool_constructor(callee, args, expected)? {
+            return Ok(pool);
+        }
+
         // 0b. Built-in `layout_of[T](n)`
         if let ExprKind::Bracket { target, .. } = &callee.kind
             && matches!(&target.kind, ExprKind::Ident(n) if n == "layout_of")
@@ -3352,6 +3523,19 @@ impl<'a> FnLowerer<'a> {
             let LoweredVal::Scalar { op: len_op, .. } = lv else {
                 return Err(err("`layout_of` length must be an integer"));
             };
+            if let ExprKind::Bracket { items, .. } = &callee.kind
+                && self.type_arguments(items)?.as_slice() == [ResolvedTy::Int(IntKind::U8)]
+            {
+                let bytes = self.math(
+                    MirBinOp::Add,
+                    len_op,
+                    MirOperand::ConstI64(trout_check::layout::POOL_SLICE_OVERHEAD as i64),
+                );
+                return Ok(LoweredVal::Scalar {
+                    op: bytes,
+                    ty: ResolvedTy::Int(IntKind::I64),
+                });
+            }
             let dst = self.fresh_local("layout_bytes", MirType::I64);
             self.emit(MirStmt::LayoutOfI64 {
                 dst: dst.clone(),
@@ -3373,14 +3557,15 @@ impl<'a> FnLowerer<'a> {
             // `@stack` pool methods
             if let ExprKind::Ident(pvar) = &recv_expr.kind
                 && let Some(pb) = self.vars.get(pvar).cloned()
-                && pb.ty == ResolvedTy::StackPool
+                && matches!(pb.ty, ResolvedTy::StackPool | ResolvedTy::Chunk)
             {
+                let header = self.pool_header(&pb);
                 match method_name.as_str() {
                     "remaining" => {
                         let dst = self.fresh_local("p_rem", MirType::I64);
                         self.emit(MirStmt::PoolRemaining {
                             dst: dst.clone(),
-                            pool: pb.mir_name,
+                            pool: header,
                         });
                         return Ok(LoweredVal::Scalar {
                             op: MirOperand::Local(dst),
@@ -3389,7 +3574,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     "alloc_slice" | "try_alloc_slice" => {
                         return self.lower_pool_alloc_slice(
-                            &pb.mir_name,
+                            &header,
                             method_name == "try_alloc_slice",
                             &method_type_args,
                             args,
@@ -3397,7 +3582,7 @@ impl<'a> FnLowerer<'a> {
                     }
                     "alloc_box" | "try_alloc_box" => {
                         return self.lower_pool_alloc_box(
-                            &pb.mir_name,
+                            &header,
                             method_name == "try_alloc_box",
                             &method_type_args,
                             args,
@@ -3416,39 +3601,14 @@ impl<'a> FnLowerer<'a> {
             // Fixed pool (`ArenaPool` / `SlicePool` / `SlotPool`), `Bytes`/`Str`, and `dyn Spec` methods
             if let Some(rty) = self.peek_expr_resolved_ty(recv_expr) {
                 match rty {
-                    ResolvedTy::ArenaPool { .. } => {
-                        let (base_ptr, offset, _) = self.resolve_field_lvalue(recv_expr)?;
-                        if offset != 0 {
-                            return Err(err("nested ArenaPool field methods unsupported"));
-                        }
-                        return self.lower_arena_or_slice_pool_method(
-                            &base_ptr,
-                            &method_name,
-                            args,
-                            false,
-                        );
+                    ResolvedTy::Pool { kind, elem, typed } => {
+                        let (base, offset, _) = self.resolve_field_lvalue(recv_expr)?;
+                        let header =
+                            self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64));
+                        return self.pool_method(&header, kind, &elem, typed, &method_name, args);
                     }
-                    ResolvedTy::SlicePool { .. } => {
-                        let (base_ptr, offset, _) = self.resolve_field_lvalue(recv_expr)?;
-                        if offset != 0 {
-                            return Err(err("nested SlicePool field methods unsupported"));
-                        }
-                        return self.lower_arena_or_slice_pool_method(
-                            &base_ptr,
-                            &method_name,
-                            args,
-                            true,
-                        );
-                    }
-                    ResolvedTy::SlotPool { .. } => {
-                        let (base_ptr, offset, _) = self.resolve_field_lvalue(recv_expr)?;
-                        if offset != 0 {
-                            return Err(err("nested SlotPool field methods unsupported"));
-                        }
-                        return self.lower_slot_pool_method(&base_ptr, &method_name, args);
-                    }
-                    ResolvedTy::Bytes => {
-                        let rv = self.lower_expr(recv_expr, Some(&ResolvedTy::Bytes))?;
+                    ResolvedTy::Str | ResolvedTy::Bytes => {
+                        let rv = self.lower_expr(recv_expr, None)?;
                         if method_name == "len" && args.is_empty() {
                             if let LoweredVal::AggregatePtr { ptr_local, .. } = rv {
                                 let dst = self.fresh_local("b_len", MirType::I64);
@@ -3464,7 +3624,7 @@ impl<'a> FnLowerer<'a> {
                                 });
                             }
                         } else if method_name == "eq" && args.len() == 1 {
-                            let ov = self.lower_expr(&args[0].expr, Some(&ResolvedTy::Bytes))?;
+                            let ov = self.lower_expr(&args[0].expr, None)?;
                             return self.lower_bytes_eq(rv, ov);
                         }
                     }
@@ -3489,7 +3649,7 @@ impl<'a> FnLowerer<'a> {
                     .get(&(sname.clone(), method_name.clone()))
                     .cloned()
             {
-                return self.lower_method_call(recv_expr, &fn_key, args);
+                return self.lower_method_call(recv_expr, &fn_key, args, &method_type_args);
             }
         }
 
@@ -3511,19 +3671,23 @@ impl<'a> FnLowerer<'a> {
                     return Err(err("`assert_eq` expects 2 arguments"));
                 }
                 let lv = self.lower_expr(&args[0].expr, None)?;
-                let rv = self.lower_expr(&args[1].expr, Some(&lv.ty()))?;
+                let lt = lv.ty();
+                let hint =
+                    (!matches!(lt, ResolvedTy::Str | ResolvedTy::Bytes | ResolvedTy::StrLit))
+                        .then_some(&lt);
+                let rv = self.lower_expr(&args[1].expr, hint)?;
                 let eq_op = if matches!(
                     lv,
                     LoweredVal::StrConst(_)
                         | LoweredVal::AggregatePtr {
-                            ty: ResolvedTy::Bytes,
+                            ty: ResolvedTy::Str | ResolvedTy::Bytes,
                             ..
                         }
                 ) || matches!(
                     rv,
                     LoweredVal::StrConst(_)
                         | LoweredVal::AggregatePtr {
-                            ty: ResolvedTy::Bytes,
+                            ty: ResolvedTy::Str | ResolvedTy::Bytes,
                             ..
                         }
                 ) {
@@ -3565,8 +3729,8 @@ impl<'a> FnLowerer<'a> {
                 if args.len() < 2 {
                     return Err(err(format!("`{fname}` expects 2 arguments")));
                 }
-                let lv = self.lower_expr(&args[0].expr, Some(&ResolvedTy::Bytes))?;
-                let rv = self.lower_expr(&args[1].expr, Some(&ResolvedTy::Bytes))?;
+                let lv = self.lower_expr(&args[0].expr, None)?;
+                let rv = self.lower_expr(&args[1].expr, None)?;
                 return self.lower_bytes_eq(lv, rv);
             }
         }
@@ -3577,30 +3741,11 @@ impl<'a> FnLowerer<'a> {
             let disp = p.display_str();
             match disp.as_str() {
                 "Bytes::try_alloc" => return self.lower_bytes_try_alloc(args),
-                "Bytes::from_str" | "Str::from_lit" => return self.lower_bytes_from_str(args),
+                "Bytes::from_str" => return self.copy_text(args, ResolvedTy::Bytes, false),
+                "Str::from_lit" => return self.copy_text(args, ResolvedTy::Str, false),
+                "Str::from_bytes" => return self.copy_text(args, ResolvedTy::Str, true),
                 "fmt::concat" => return self.lower_fmt_concat(args),
                 "fmt::concat_u64" | "fmt::concat_i64" => return self.lower_fmt_concat_u64(args),
-                "ArenaPool::fixed" => {
-                    let cap = args
-                        .first()
-                        .and_then(|a| self.eval_const_u64(&a.expr))
-                        .unwrap_or(64);
-                    return self.lower_fixed_bump_pool_init(cap, false);
-                }
-                "SlicePool::fixed" => {
-                    let cap = args
-                        .first()
-                        .and_then(|a| self.eval_const_u64(&a.expr))
-                        .unwrap_or(64);
-                    return self.lower_fixed_bump_pool_init(cap, true);
-                }
-                "SlotPool::fixed" => {
-                    let cap = args
-                        .first()
-                        .and_then(|a| self.eval_const_u64(&a.expr))
-                        .unwrap_or(16);
-                    return self.lower_slot_pool_init(cap);
-                }
                 "Box::try_new_in" => {
                     if args.len() < 2 {
                         return Err(err("`Box::try_new_in(mut p, val)` requires 2 arguments"));
@@ -3637,10 +3782,22 @@ impl<'a> FnLowerer<'a> {
                 .ok_or_else(|| err(format!("`{fname}` expects 1 argument")))?;
             let val = self.lower_expr(&arg.expr, None)?;
             match val {
+                LoweredVal::StrConst(text) if text.contains('\0') => {
+                    let len = MirOperand::ConstI64(text.len() as i64);
+                    let dst = self.fresh_local("literal", MirType::PtrI64);
+                    self.emit(MirStmt::ByteLiteral {
+                        dst: dst.clone(),
+                        text,
+                    });
+                    self.emit(MirStmt::PrintBytes {
+                        ptr: MirOperand::Local(dst),
+                        len,
+                    });
+                }
                 LoweredVal::StrConst(text) => self.emit(MirStmt::PrintStr { text }),
                 LoweredVal::AggregatePtr {
                     ptr_local,
-                    ty: ResolvedTy::Bytes,
+                    ty: ResolvedTy::Str | ResolvedTy::Bytes,
                 } => {
                     let data_ptr = self.fresh_local("pr_ptr", MirType::PtrI64);
                     let len_loc = self.fresh_local("pr_len", MirType::I64);
@@ -3708,35 +3865,7 @@ impl<'a> FnLowerer<'a> {
                     ExprKind::Path(p) => p.last_ident().to_string(),
                     _ => return Err(err("unsupported generic callee target")),
                 };
-                let mut targs = Vec::new();
-                for it in items {
-                    match it {
-                        BracketItem::Type(t) => targs.push(self.index.resolve_type(t, self.subst)?),
-                        BracketItem::Expr(Expr {
-                            kind: ExprKind::Ident(id),
-                            ..
-                        }) => {
-                            let te = TypeExpr {
-                                kind: TypeKind::Named {
-                                    path: Path {
-                                        segments: vec![PathSegment {
-                                            name: id.clone(),
-                                            sep: PathSep::None,
-                                        }],
-                                        span: callee.span,
-                                    },
-                                    args: vec![],
-                                    member: None,
-                                    region: None,
-                                },
-                                span: callee.span,
-                            };
-                            targs.push(self.index.resolve_type(&te, self.subst)?);
-                        }
-                        BracketItem::Effect(_) => {}
-                        _ => return Err(err("unsupported generic bracket argument")),
-                    }
-                }
+                let targs = self.type_arguments(items)?;
                 (base_name, targs)
             }
             _ => return Err(err("unsupported indirect call expression")),
@@ -3851,9 +3980,10 @@ impl<'a> FnLowerer<'a> {
                 ParamType::StackPool => {
                     if let ExprKind::Ident(pvar) = &a.expr.kind
                         && let Some(pb) = self.vars.get(pvar).cloned()
-                        && pb.ty == ResolvedTy::StackPool
+                        && matches!(pb.ty, ResolvedTy::StackPool | ResolvedTy::Chunk)
                     {
-                        mir_args.push((MirOperand::Local(pb.mir_name), MirType::PoolPtr));
+                        let header = self.pool_header(&pb);
+                        mir_args.push((MirOperand::Local(header), MirType::PoolPtr));
                         continue;
                     }
                     return Err(err("`@stack` argument must be a stack pool variable"));
@@ -3870,6 +4000,7 @@ impl<'a> FnLowerer<'a> {
                                 .get(vname)
                                 .cloned()
                                 .ok_or_else(|| err(format!("unknown mut arg `{vname}`")))?;
+                            Self::validate_type(&pty, &b.ty)?;
                             if let ResolvedTy::DynSpec(ref spec_name) = pty
                                 && !matches!(b.ty, ResolvedTy::DynSpec(_))
                             {
@@ -3907,6 +4038,7 @@ impl<'a> FnLowerer<'a> {
                         } else {
                             self.lower_expr(&a.expr, Some(&pty))?
                         };
+                        Self::validate_type(&pty, &av.ty())?;
                         if let ResolvedTy::DynSpec(ref spec_name) = pty
                             && !matches!(av.ty(), ResolvedTy::DynSpec(_))
                         {
@@ -3932,6 +4064,7 @@ impl<'a> FnLowerer<'a> {
             None => ResolvedTy::Unit,
         };
 
+        self.pass_mapping_owner(&callee_ret_ty, &mut mir_args);
         let result_val = if callee_ret_ty.is_aggregate() {
             let out_ptr = self.alloc_aggregate("call_ret", &callee_ret_ty)?;
             mir_args.push((MirOperand::Local(out_ptr.clone()), MirType::PtrI64));
@@ -3978,6 +4111,38 @@ impl<'a> FnLowerer<'a> {
         Ok(result_val)
     }
 
+    fn type_arguments(&self, items: &[BracketItem]) -> Result<Vec<ResolvedTy>, LowerError> {
+        items
+            .iter()
+            .filter(|item| !matches!(item, BracketItem::Effect(_)))
+            .map(|item| match item {
+                BracketItem::Type(t) => self.index.resolve_type(t, self.subst),
+                BracketItem::Expr(Expr {
+                    kind: ExprKind::Ident(name),
+                    span,
+                }) => {
+                    let ty = TypeExpr {
+                        kind: TypeKind::Named {
+                            path: Path {
+                                segments: vec![PathSegment {
+                                    name: name.clone(),
+                                    sep: PathSep::None,
+                                }],
+                                span: *span,
+                            },
+                            args: vec![],
+                            member: None,
+                            region: None,
+                        },
+                        span: *span,
+                    };
+                    self.index.resolve_type(&ty, self.subst)
+                }
+                _ => Err(err("expected a type argument")),
+            })
+            .collect()
+    }
+
     #[allow(clippy::type_complexity)]
     fn extract_method_target<'e>(
         &self,
@@ -3987,12 +4152,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Field { target, name } => Ok(Some((target, name.clone(), Vec::new()))),
             ExprKind::Bracket { target, items } => {
                 if let ExprKind::Field { target: recv, name } = &target.kind {
-                    let mut targs = Vec::new();
-                    for it in items {
-                        if let BracketItem::Type(t) = it {
-                            targs.push(self.index.resolve_type(t, self.subst)?);
-                        }
-                    }
+                    let targs = self.type_arguments(items)?;
                     return Ok(Some((recv, name.clone(), targs)));
                 }
                 Ok(None)
@@ -4071,6 +4231,14 @@ impl<'a> FnLowerer<'a> {
                 dst_ptr: ptr_loc.clone(),
                 fallible,
             });
+        } else if elem_ty == ResolvedTy::Int(IntKind::U8) {
+            self.emit(MirStmt::PoolAllocU8 {
+                pool: pool_mir.into(),
+                len: MirOperand::Local(len_loc.clone()),
+                dst_ok: ok_loc.clone(),
+                dst_ptr: ptr_loc.clone(),
+                fallible,
+            });
         } else {
             self.emit(MirStmt::PoolAllocI64 {
                 pool: pool_mir.to_string(),
@@ -4120,6 +4288,12 @@ impl<'a> FnLowerer<'a> {
                 val: init_op,
                 bounds_proven: true,
             });
+        } else if elem_ty == ResolvedTy::Int(IntKind::U8) {
+            self.emit(MirStmt::StoreU8 {
+                base: ptr_loc.clone(),
+                idx: MirOperand::Local(idx_loc.clone()),
+                val: init_op,
+            });
         } else {
             self.emit(MirStmt::StoreI64 {
                 base: ptr_loc.clone(),
@@ -4141,38 +4315,13 @@ impl<'a> FnLowerer<'a> {
 
         let sl_ty = ResolvedTy::Slice(Box::new(elem_ty));
         if fallible {
-            let res_ty = ResolvedTy::Enum {
-                name: "Result".into(),
-                type_args: vec![
-                    sl_ty,
-                    ResolvedTy::Enum {
-                        name: "PoolFull".into(),
-                        type_args: vec![],
-                    },
-                ],
-            };
-            let res_ptr = self.alloc_aggregate("try_al_res", &res_ty)?;
-            self.emit(MirStmt::StoreI64 {
-                base: res_ptr.clone(),
-                idx: MirOperand::ConstI64(0),
-                val: MirOperand::Local(ok_loc),
-                bounds_proven: true,
-            });
-            self.emit(MirStmt::StorePtr {
-                base: res_ptr.clone(),
-                idx: MirOperand::ConstI64(1),
-                val: MirOperand::Local(ptr_loc),
-            });
-            self.emit(MirStmt::StoreI64 {
-                base: res_ptr.clone(),
-                idx: MirOperand::ConstI64(2),
-                val: MirOperand::Local(len_loc),
-                bounds_proven: true,
-            });
-            Ok(LoweredVal::AggregatePtr {
-                ptr_local: res_ptr,
-                ty: res_ty,
-            })
+            self.view_result(
+                Self::result_bytes_ty(sl_ty),
+                ok_loc,
+                ptr_loc,
+                len_loc,
+                MirOperand::ConstI64(0),
+            )
         } else {
             let sl_ptr = self.alloc_aggregate("al_sl", &sl_ty)?;
             self.emit(MirStmt::StorePtr {
@@ -4198,6 +4347,7 @@ impl<'a> FnLowerer<'a> {
         recv_expr: &Expr,
         fn_key: &str,
         args: &[CallArg],
+        explicit: &[ResolvedTy],
     ) -> Result<LoweredVal, LowerError> {
         let tmpl = self
             .index
@@ -4213,9 +4363,55 @@ impl<'a> FnLowerer<'a> {
             })
         );
 
-        let callee_export =
-            self.index
-                .enqueue_mono(fn_key.to_string(), Vec::new(), BTreeMap::new(), None);
+        let params: Vec<_> = tmpl
+            .decl
+            .sig
+            .generics
+            .iter()
+            .filter(|g| !g.is_effect)
+            .collect();
+        let mut subst: BTreeMap<String, ResolvedTy> = params
+            .iter()
+            .zip(explicit)
+            .map(|(g, t)| (g.name.clone(), t.clone()))
+            .collect();
+        if explicit.is_empty() {
+            for (param, arg) in tmpl.decl.sig.params.iter().skip(1).zip(args) {
+                if let Param::Named {
+                    ty:
+                        ParamType::Type(TypeExpr {
+                            kind: TypeKind::Named { path, .. },
+                            ..
+                        }),
+                    ..
+                } = param
+                    && params.iter().any(|g| g.name == path.last_ident())
+                    && let Some(t) =
+                        self.peek_expr_resolved_ty(&arg.expr)
+                            .or(match &arg.expr.kind {
+                                ExprKind::IntLit(_) => Some(ResolvedTy::Int(IntKind::I64)),
+                                ExprKind::FloatLit(_) => Some(ResolvedTy::F64),
+                                _ => None,
+                            })
+                {
+                    subst.insert(path.last_ident().into(), t);
+                }
+            }
+        } else if explicit.len() != params.len() {
+            return Err(err("generic method type argument count mismatch"));
+        }
+        let types = params
+            .iter()
+            .map(|g| {
+                subst
+                    .get(&g.name)
+                    .cloned()
+                    .ok_or_else(|| err("could not infer method type argument"))
+            })
+            .collect::<Result<_, _>>()?;
+        let callee_export = self
+            .index
+            .enqueue_mono(fn_key.into(), types, BTreeMap::new(), None);
         let mut mir_args: Vec<(MirOperand, MirType)> = Vec::new();
 
         if is_mut_self {
@@ -4232,7 +4428,6 @@ impl<'a> FnLowerer<'a> {
             mir_args.push((MirOperand::Local(copy_ptr), MirType::PtrI64));
         }
 
-        let empty_subst = BTreeMap::new();
         for (p, a) in tmpl.decl.sig.params.iter().skip(1).zip(args.iter()) {
             let Param::Named { mode, ty, .. } = p else {
                 continue;
@@ -4242,17 +4437,19 @@ impl<'a> FnLowerer<'a> {
                     if let ExprKind::Ident(pvar) = &a.expr.kind
                         && let Some(pb) = self.vars.get(pvar).cloned()
                     {
-                        mir_args.push((MirOperand::Local(pb.mir_name), MirType::PoolPtr));
+                        let header = self.pool_header(&pb);
+                        mir_args.push((MirOperand::Local(header), MirType::PoolPtr));
                     } else {
                         return Err(err("expected stack pool arg in method call"));
                     }
                 }
                 ParamType::Type(te) => {
-                    let pty = self.index.resolve_type(te, &empty_subst)?;
+                    let pty = self.index.resolve_type(te, &subst)?;
                     if *mode == ParamMode::Mut {
                         if let ExprKind::Ident(vname) = &a.expr.kind
                             && let Some(b) = self.vars.get(vname).cloned()
                         {
+                            Self::validate_type(&pty, &b.ty)?;
                             mir_args.push((MirOperand::Local(b.mir_name), MirType::PtrI64));
                         } else {
                             return Err(err("`mut` method arg must be a variable"));
@@ -4272,9 +4469,10 @@ impl<'a> FnLowerer<'a> {
         }
 
         let ret_ty = match &tmpl.decl.sig.ret_type {
-            Some(rt) => self.index.resolve_type(rt, &empty_subst)?,
+            Some(rt) => self.index.resolve_type(rt, &subst)?,
             None => ResolvedTy::Unit,
         };
+        self.pass_mapping_owner(&ret_ty, &mut mir_args);
         if ret_ty.is_aggregate() {
             let out_ptr = self.alloc_aggregate("mcall_ret", &ret_ty)?;
             mir_args.push((MirOperand::Local(out_ptr.clone()), MirType::PtrI64));
@@ -4336,1965 +4534,6 @@ impl<'a> FnLowerer<'a> {
                     .map(|(_, ty)| ty)
             }
             _ => None,
-        }
-    }
-
-    fn materialize_str_const(&mut self, text: &str) -> Result<LoweredVal, LowerError> {
-        let bytes = text.as_bytes();
-        let data_ptr = self.fresh_local("str_data", MirType::PtrI64);
-        self.emit(MirStmt::StackAllocWords {
-            dst: data_ptr.clone(),
-            words: (bytes.len() as u64).max(1),
-        });
-        for (i, &b) in bytes.iter().enumerate() {
-            self.emit(MirStmt::StoreI64 {
-                base: data_ptr.clone(),
-                idx: MirOperand::ConstI64(i as i64),
-                val: MirOperand::ConstI64(b as i64),
-                bounds_proven: true,
-            });
-        }
-        let hdr = self.alloc_aggregate("str_hdr", &ResolvedTy::Bytes)?;
-        self.emit(MirStmt::StorePtr {
-            base: hdr.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::Local(data_ptr),
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: hdr.clone(),
-            idx: MirOperand::ConstI64(1),
-            val: MirOperand::ConstI64(bytes.len() as i64),
-            bounds_proven: true,
-        });
-        Ok(LoweredVal::AggregatePtr {
-            ptr_local: hdr,
-            ty: ResolvedTy::Bytes,
-        })
-    }
-
-    fn ensure_bytes_parts(&mut self, val: LoweredVal) -> Result<(String, String), LowerError> {
-        let bytes_val = match val {
-            LoweredVal::StrConst(text) => self.materialize_str_const(&text)?,
-            other => other,
-        };
-        let LoweredVal::AggregatePtr {
-            ptr_local,
-            ty: ResolvedTy::Bytes,
-        } = bytes_val
-        else {
-            return Err(err("expected `Str` or `Bytes` value"));
-        };
-        let data_ptr = self.fresh_local("b_ptr", MirType::PtrI64);
-        let len_loc = self.fresh_local("b_len", MirType::I64);
-        self.emit(MirStmt::LoadPtr {
-            dst: data_ptr.clone(),
-            base: ptr_local.clone(),
-            idx: MirOperand::ConstI64(0),
-        });
-        self.emit(MirStmt::LoadI64 {
-            dst: len_loc.clone(),
-            base: ptr_local,
-            idx: MirOperand::ConstI64(1),
-            bounds_proven: true,
-        });
-        Ok((data_ptr, len_loc))
-    }
-
-    fn lower_bytes_eq(&mut self, lv: LoweredVal, rv: LoweredVal) -> Result<LoweredVal, LowerError> {
-        let (lp, ll) = self.ensure_bytes_parts(lv)?;
-        let (rp, rl) = self.ensure_bytes_parts(rv)?;
-        let res = self.fresh_local("beq_res", MirType::I64);
-        let idx = self.fresh_local("beq_i", MirType::I64);
-
-        let loop_init = self.fresh_bb("beq_init");
-        let loop_hdr = self.fresh_bb("beq_hdr");
-        let loop_body = self.fresh_bb("beq_body");
-        let eq_bb = self.fresh_bb("beq_true");
-        let ne_bb = self.fresh_bb("beq_false");
-        let join_bb = self.fresh_bb("beq_join");
-
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(ll.clone()),
-            cmp: MirCmp::Eq,
-            rhs: MirOperand::Local(rl),
-            then_bb: loop_init.clone(),
-            else_bb: ne_bb.clone(),
-        });
-
-        self.start_block(loop_init);
-        self.emit(MirStmt::Assign {
-            dst: idx.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(loop_hdr.clone()));
-
-        self.start_block(loop_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(idx.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::Local(ll),
-            then_bb: loop_body.clone(),
-            else_bb: eq_bb.clone(),
-        });
-
-        self.start_block(loop_body);
-        let lb = self.fresh_local("beq_lb", MirType::I64);
-        let rb = self.fresh_local("beq_rb", MirType::I64);
-        self.emit(MirStmt::LoadI64 {
-            dst: lb.clone(),
-            base: lp,
-            idx: MirOperand::Local(idx.clone()),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::LoadI64 {
-            dst: rb.clone(),
-            base: rp,
-            idx: MirOperand::Local(idx.clone()),
-            bounds_proven: true,
-        });
-        let step_bb = self.fresh_bb("beq_step");
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(lb),
-            cmp: MirCmp::Eq,
-            rhs: MirOperand::Local(rb),
-            then_bb: step_bb.clone(),
-            else_bb: ne_bb.clone(),
-        });
-
-        self.start_block(step_bb);
-        self.emit(MirStmt::BinOp {
-            dst: idx.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(idx),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(loop_hdr));
-
-        self.start_block(eq_bb);
-        self.emit(MirStmt::Assign {
-            dst: res.clone(),
-            val: MirOperand::ConstI64(1),
-        });
-        self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-        self.start_block(ne_bb);
-        self.emit(MirStmt::Assign {
-            dst: res.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-        self.start_block(join_bb);
-        Ok(LoweredVal::Scalar {
-            op: MirOperand::Local(res),
-            ty: ResolvedTy::Int(IntKind::Bool),
-        })
-    }
-
-    fn extract_pool_arg(&self, arg: &CallArg, ctx_name: &str) -> Result<String, LowerError> {
-        if let ExprKind::Ident(pvar) = &arg.expr.kind
-            && let Some(pb) = self.vars.get(pvar)
-            && pb.ty == ResolvedTy::StackPool
-        {
-            return Ok(pb.mir_name.clone());
-        }
-        Err(err(format!(
-            "`{ctx_name}` first argument must be a `@stack` pool variable"
-        )))
-    }
-
-    fn result_bytes_ty() -> ResolvedTy {
-        ResolvedTy::Enum {
-            name: "Result".into(),
-            type_args: vec![
-                ResolvedTy::Bytes,
-                ResolvedTy::Enum {
-                    name: "PoolFull".into(),
-                    type_args: vec![],
-                },
-            ],
-        }
-    }
-
-    fn lower_bytes_try_alloc(&mut self, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
-        if args.len() < 3 {
-            return Err(err(
-                "`Bytes::try_alloc(mut p, len, fill)` requires 3 arguments",
-            ));
-        }
-        let pool_mir = self.extract_pool_arg(&args[0], "Bytes::try_alloc")?;
-        let lv = self.lower_expr(&args[1].expr, Some(&ResolvedTy::Int(IntKind::I64)))?;
-        let fv = self.lower_expr(&args[2].expr, Some(&ResolvedTy::Int(IntKind::U8)))?;
-        let (LoweredVal::Scalar { op: len_op, .. }, LoweredVal::Scalar { op: fill_op, .. }) =
-            (lv, fv)
-        else {
-            return Err(err("`Bytes::try_alloc` length and fill must be integers"));
-        };
-
-        let len_loc = self.fresh_local("ba_len", MirType::I64);
-        self.emit(MirStmt::Assign {
-            dst: len_loc.clone(),
-            val: len_op,
-        });
-        let fill_loc = self.fresh_local("ba_fill", MirType::I64);
-        self.emit(MirStmt::BinOp {
-            dst: fill_loc.clone(),
-            op: MirBinOp::BitAnd,
-            lhs: fill_op,
-            rhs: MirOperand::ConstI64(0xFF),
-            nsw: false,
-        });
-
-        let ok_loc = self.fresh_local("ba_ok", MirType::I64);
-        let ptr_loc = self.fresh_local("ba_ptr", MirType::PtrI64);
-        let do_alloc = self.fresh_bb("ba_do");
-        let bad_len = self.fresh_bb("ba_neg");
-        let after_alloc = self.fresh_bb("ba_after");
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(len_loc.clone()),
-            cmp: MirCmp::Ge,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: do_alloc.clone(),
-            else_bb: bad_len.clone(),
-        });
-
-        self.start_block(bad_len);
-        self.emit(MirStmt::Assign {
-            dst: ok_loc.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(after_alloc.clone()));
-
-        self.start_block(do_alloc);
-        self.emit(MirStmt::PoolAllocI64 {
-            pool: pool_mir,
-            len: MirOperand::Local(len_loc.clone()),
-            dst_ok: ok_loc.clone(),
-            dst_ptr: ptr_loc.clone(),
-            fallible: true,
-        });
-        let fill_init = self.fresh_bb("ba_finit");
-        let fill_hdr = self.fresh_bb("ba_fhdr");
-        let fill_body = self.fresh_bb("ba_fbody");
-        let idx = self.fresh_local("ba_i", MirType::I64);
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(ok_loc.clone()),
-            cmp: MirCmp::Ne,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: fill_init.clone(),
-            else_bb: after_alloc.clone(),
-        });
-
-        self.start_block(fill_init);
-        self.emit(MirStmt::Assign {
-            dst: idx.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(fill_hdr.clone()));
-
-        self.start_block(fill_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(idx.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::Local(len_loc.clone()),
-            then_bb: fill_body.clone(),
-            else_bb: after_alloc.clone(),
-        });
-
-        self.start_block(fill_body);
-        self.emit(MirStmt::StoreI64 {
-            base: ptr_loc.clone(),
-            idx: MirOperand::Local(idx.clone()),
-            val: MirOperand::Local(fill_loc),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: idx.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(idx),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(fill_hdr));
-
-        self.start_block(after_alloc);
-        let res_ty = Self::result_bytes_ty();
-        let res_ptr = self.alloc_aggregate("ba_res", &res_ty)?;
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::Local(ok_loc),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StorePtr {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(1),
-            val: MirOperand::Local(ptr_loc),
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(2),
-            val: MirOperand::Local(len_loc),
-            bounds_proven: true,
-        });
-        Ok(LoweredVal::AggregatePtr {
-            ptr_local: res_ptr,
-            ty: res_ty,
-        })
-    }
-
-    fn lower_bytes_from_str(&mut self, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
-        if args.len() < 2 {
-            return Err(err("`Bytes::from_str(mut p, s)` requires 2 arguments"));
-        }
-        let pool_mir = self.extract_pool_arg(&args[0], "Bytes::from_str")?;
-        let sv = self.lower_expr(&args[1].expr, Some(&ResolvedTy::Bytes))?;
-        let (sp, sl) = self.ensure_bytes_parts(sv)?;
-
-        let ok_loc = self.fresh_local("bfs_ok", MirType::I64);
-        let dst_ptr = self.fresh_local("bfs_ptr", MirType::PtrI64);
-        self.emit(MirStmt::PoolAllocI64 {
-            pool: pool_mir,
-            len: MirOperand::Local(sl.clone()),
-            dst_ok: ok_loc.clone(),
-            dst_ptr: dst_ptr.clone(),
-            fallible: true,
-        });
-
-        let cp_init = self.fresh_bb("bfs_init");
-        let cp_hdr = self.fresh_bb("bfs_hdr");
-        let cp_body = self.fresh_bb("bfs_body");
-        let cp_done = self.fresh_bb("bfs_done");
-        let idx = self.fresh_local("bfs_i", MirType::I64);
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(ok_loc.clone()),
-            cmp: MirCmp::Ne,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: cp_init.clone(),
-            else_bb: cp_done.clone(),
-        });
-
-        self.start_block(cp_init);
-        self.emit(MirStmt::Assign {
-            dst: idx.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(cp_hdr.clone()));
-
-        self.start_block(cp_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(idx.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::Local(sl.clone()),
-            then_bb: cp_body.clone(),
-            else_bb: cp_done.clone(),
-        });
-
-        self.start_block(cp_body);
-        let ch = self.fresh_local("bfs_c", MirType::I64);
-        self.emit(MirStmt::LoadI64 {
-            dst: ch.clone(),
-            base: sp,
-            idx: MirOperand::Local(idx.clone()),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: dst_ptr.clone(),
-            idx: MirOperand::Local(idx.clone()),
-            val: MirOperand::Local(ch),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: idx.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(idx),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(cp_hdr));
-
-        self.start_block(cp_done);
-        let res_ty = Self::result_bytes_ty();
-        let res_ptr = self.alloc_aggregate("bfs_res", &res_ty)?;
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::Local(ok_loc),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StorePtr {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(1),
-            val: MirOperand::Local(dst_ptr),
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(2),
-            val: MirOperand::Local(sl),
-            bounds_proven: true,
-        });
-        Ok(LoweredVal::AggregatePtr {
-            ptr_local: res_ptr,
-            ty: res_ty,
-        })
-    }
-
-    fn lower_fmt_concat(&mut self, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
-        if args.len() < 3 {
-            return Err(err("`fmt::concat(mut p, a, b)` requires 3 arguments"));
-        }
-        let pool_mir = self.extract_pool_arg(&args[0], "fmt::concat")?;
-        let av = self.lower_expr(&args[1].expr, Some(&ResolvedTy::Bytes))?;
-        let bv = self.lower_expr(&args[2].expr, Some(&ResolvedTy::Bytes))?;
-        let (ap, al) = self.ensure_bytes_parts(av)?;
-        let (bp, bl) = self.ensure_bytes_parts(bv)?;
-
-        let total = self.fresh_local("cat_tot", MirType::I64);
-        self.emit(MirStmt::BinOp {
-            dst: total.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(al.clone()),
-            rhs: MirOperand::Local(bl.clone()),
-            nsw: false,
-        });
-
-        let ok_loc = self.fresh_local("cat_ok", MirType::I64);
-        let dst_ptr = self.fresh_local("cat_ptr", MirType::PtrI64);
-        self.emit(MirStmt::PoolAllocI64 {
-            pool: pool_mir,
-            len: MirOperand::Local(total.clone()),
-            dst_ok: ok_loc.clone(),
-            dst_ptr: dst_ptr.clone(),
-            fallible: true,
-        });
-
-        let copy_a_init = self.fresh_bb("cat_a_init");
-        let copy_a_hdr = self.fresh_bb("cat_a_hdr");
-        let copy_a_body = self.fresh_bb("cat_a_body");
-        let copy_b_init = self.fresh_bb("cat_b_init");
-        let copy_b_hdr = self.fresh_bb("cat_b_hdr");
-        let copy_b_body = self.fresh_bb("cat_b_body");
-        let done_bb = self.fresh_bb("cat_done");
-        let i_loc = self.fresh_local("cat_i", MirType::I64);
-
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(ok_loc.clone()),
-            cmp: MirCmp::Ne,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: copy_a_init.clone(),
-            else_bb: done_bb.clone(),
-        });
-
-        self.start_block(copy_a_init);
-        self.emit(MirStmt::Assign {
-            dst: i_loc.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(copy_a_hdr.clone()));
-
-        self.start_block(copy_a_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(i_loc.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::Local(al.clone()),
-            then_bb: copy_a_body.clone(),
-            else_bb: copy_b_init.clone(),
-        });
-
-        self.start_block(copy_a_body);
-        let ca = self.fresh_local("cat_ca", MirType::I64);
-        self.emit(MirStmt::LoadI64 {
-            dst: ca.clone(),
-            base: ap,
-            idx: MirOperand::Local(i_loc.clone()),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: dst_ptr.clone(),
-            idx: MirOperand::Local(i_loc.clone()),
-            val: MirOperand::Local(ca),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: i_loc.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(i_loc.clone()),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(copy_a_hdr));
-
-        self.start_block(copy_b_init);
-        self.emit(MirStmt::Assign {
-            dst: i_loc.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(copy_b_hdr.clone()));
-
-        self.start_block(copy_b_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(i_loc.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::Local(bl),
-            then_bb: copy_b_body.clone(),
-            else_bb: done_bb.clone(),
-        });
-
-        self.start_block(copy_b_body);
-        let cb = self.fresh_local("cat_cb", MirType::I64);
-        let d_idx = self.fresh_local("cat_di", MirType::I64);
-        self.emit(MirStmt::LoadI64 {
-            dst: cb.clone(),
-            base: bp,
-            idx: MirOperand::Local(i_loc.clone()),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: d_idx.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(al),
-            rhs: MirOperand::Local(i_loc.clone()),
-            nsw: false,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: dst_ptr.clone(),
-            idx: MirOperand::Local(d_idx),
-            val: MirOperand::Local(cb),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: i_loc.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(i_loc),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(copy_b_hdr));
-
-        self.start_block(done_bb);
-        let res_ty = Self::result_bytes_ty();
-        let res_ptr = self.alloc_aggregate("cat_res", &res_ty)?;
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::Local(ok_loc),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StorePtr {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(1),
-            val: MirOperand::Local(dst_ptr),
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(2),
-            val: MirOperand::Local(total),
-            bounds_proven: true,
-        });
-        Ok(LoweredVal::AggregatePtr {
-            ptr_local: res_ptr,
-            ty: res_ty,
-        })
-    }
-
-    fn lower_fmt_concat_u64(&mut self, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
-        if args.len() < 3 {
-            return Err(err(
-                "`fmt::concat_u64(mut p, prefix, n)` requires 3 arguments",
-            ));
-        }
-        let pool_mir = self.extract_pool_arg(&args[0], "fmt::concat_u64")?;
-        let pv = self.lower_expr(&args[1].expr, Some(&ResolvedTy::Bytes))?;
-        let (pp, pl) = self.ensure_bytes_parts(pv)?;
-        let nv = self.lower_expr(&args[2].expr, Some(&ResolvedTy::Int(IntKind::I64)))?;
-        let LoweredVal::Scalar { op: n_op, .. } = nv else {
-            return Err(err("`fmt::concat_u64` integer argument must be scalar"));
-        };
-
-        // Scratch buffer for reversed decimal ASCII digits (max 20 digits for 64-bit int).
-        let digits = self.fresh_local("fnum_dig", MirType::PtrI64);
-        self.emit(MirStmt::StackAllocWords {
-            dst: digits.clone(),
-            words: 24,
-        });
-        let cur = self.fresh_local("fnum_cur", MirType::I64);
-        let is_neg = self.fresh_local("fnum_neg", MirType::I64);
-        let dc = self.fresh_local("fnum_dc", MirType::I64);
-
-        self.emit(MirStmt::Assign {
-            dst: cur.clone(),
-            val: n_op,
-        });
-        self.emit(MirStmt::Assign {
-            dst: is_neg.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.emit(MirStmt::Assign {
-            dst: dc.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-
-        let neg_bb = self.fresh_bb("fnum_is_neg");
-        let zero_chk = self.fresh_bb("fnum_zchk");
-        let zero_bb = self.fresh_bb("fnum_zero");
-        let dig_hdr = self.fresh_bb("fnum_dhdr");
-        let dig_body = self.fresh_bb("fnum_dbody");
-        let alloc_bb = self.fresh_bb("fnum_alloc");
-
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(cur.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: neg_bb.clone(),
-            else_bb: zero_chk.clone(),
-        });
-
-        self.start_block(neg_bb);
-        self.emit(MirStmt::Assign {
-            dst: is_neg.clone(),
-            val: MirOperand::ConstI64(1),
-        });
-        self.emit(MirStmt::BinOp {
-            dst: cur.clone(),
-            op: MirBinOp::Sub,
-            lhs: MirOperand::ConstI64(0),
-            rhs: MirOperand::Local(cur.clone()),
-            nsw: false,
-        });
-        self.terminate(MirTerminator::Jump(dig_hdr.clone()));
-
-        self.start_block(zero_chk);
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(cur.clone()),
-            cmp: MirCmp::Eq,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: zero_bb.clone(),
-            else_bb: dig_hdr.clone(),
-        });
-
-        self.start_block(zero_bb);
-        self.emit(MirStmt::StoreI64 {
-            base: digits.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::ConstI64(48), // '0'
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::Assign {
-            dst: dc.clone(),
-            val: MirOperand::ConstI64(1),
-        });
-        self.terminate(MirTerminator::Jump(alloc_bb.clone()));
-
-        self.start_block(dig_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(cur.clone()),
-            cmp: MirCmp::Gt,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: dig_body.clone(),
-            else_bb: alloc_bb.clone(),
-        });
-
-        self.start_block(dig_body);
-        let rem = self.fresh_local("fnum_rem", MirType::I64);
-        let ascii = self.fresh_local("fnum_asc", MirType::I64);
-        self.emit(MirStmt::BinOp {
-            dst: rem.clone(),
-            op: MirBinOp::Rem,
-            lhs: MirOperand::Local(cur.clone()),
-            rhs: MirOperand::ConstI64(10),
-            nsw: false,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: ascii.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(rem),
-            rhs: MirOperand::ConstI64(48),
-            nsw: false,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: digits.clone(),
-            idx: MirOperand::Local(dc.clone()),
-            val: MirOperand::Local(ascii),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: dc.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(dc.clone()),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: cur.clone(),
-            op: MirBinOp::Div,
-            lhs: MirOperand::Local(cur),
-            rhs: MirOperand::ConstI64(10),
-            nsw: false,
-        });
-        self.terminate(MirTerminator::Jump(dig_hdr));
-
-        self.start_block(alloc_bb);
-        let tot1 = self.fresh_local("fnum_t1", MirType::I64);
-        let total = self.fresh_local("fnum_tot", MirType::I64);
-        self.emit(MirStmt::BinOp {
-            dst: tot1.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(pl.clone()),
-            rhs: MirOperand::Local(is_neg.clone()),
-            nsw: false,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: total.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(tot1),
-            rhs: MirOperand::Local(dc.clone()),
-            nsw: false,
-        });
-
-        let ok_loc = self.fresh_local("fnum_ok", MirType::I64);
-        let dst_ptr = self.fresh_local("fnum_ptr", MirType::PtrI64);
-        self.emit(MirStmt::PoolAllocI64 {
-            pool: pool_mir,
-            len: MirOperand::Local(total.clone()),
-            dst_ok: ok_loc.clone(),
-            dst_ptr: dst_ptr.clone(),
-            fallible: true,
-        });
-
-        let cp_p_init = self.fresh_bb("fnum_p_init");
-        let cp_p_hdr = self.fresh_bb("fnum_p_hdr");
-        let cp_p_body = self.fresh_bb("fnum_p_body");
-        let sign_chk = self.fresh_bb("fnum_sign_chk");
-        let write_sign = self.fresh_bb("fnum_wsign");
-        let cp_d_init = self.fresh_bb("fnum_d_init");
-        let cp_d_hdr = self.fresh_bb("fnum_d_hdr");
-        let cp_d_body = self.fresh_bb("fnum_d_body");
-        let done_bb = self.fresh_bb("fnum_done");
-
-        let pos = self.fresh_local("fnum_pos", MirType::I64);
-        let k = self.fresh_local("fnum_k", MirType::I64);
-
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(ok_loc.clone()),
-            cmp: MirCmp::Ne,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: cp_p_init.clone(),
-            else_bb: done_bb.clone(),
-        });
-
-        self.start_block(cp_p_init);
-        self.emit(MirStmt::Assign {
-            dst: pos.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(cp_p_hdr.clone()));
-
-        self.start_block(cp_p_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(pos.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::Local(pl),
-            then_bb: cp_p_body.clone(),
-            else_bb: sign_chk.clone(),
-        });
-
-        self.start_block(cp_p_body);
-        let pch = self.fresh_local("fnum_pc", MirType::I64);
-        self.emit(MirStmt::LoadI64 {
-            dst: pch.clone(),
-            base: pp,
-            idx: MirOperand::Local(pos.clone()),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: dst_ptr.clone(),
-            idx: MirOperand::Local(pos.clone()),
-            val: MirOperand::Local(pch),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: pos.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(pos.clone()),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(cp_p_hdr));
-
-        self.start_block(sign_chk);
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(is_neg),
-            cmp: MirCmp::Ne,
-            rhs: MirOperand::ConstI64(0),
-            then_bb: write_sign.clone(),
-            else_bb: cp_d_init.clone(),
-        });
-
-        self.start_block(write_sign);
-        self.emit(MirStmt::StoreI64 {
-            base: dst_ptr.clone(),
-            idx: MirOperand::Local(pos.clone()),
-            val: MirOperand::ConstI64(45), // '-'
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: pos.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(pos.clone()),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(cp_d_init.clone()));
-
-        self.start_block(cp_d_init);
-        self.emit(MirStmt::Assign {
-            dst: k.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        self.terminate(MirTerminator::Jump(cp_d_hdr.clone()));
-
-        self.start_block(cp_d_hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(k.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::Local(dc.clone()),
-            then_bb: cp_d_body.clone(),
-            else_bb: done_bb.clone(),
-        });
-
-        self.start_block(cp_d_body);
-        let rev1 = self.fresh_local("fnum_r1", MirType::I64);
-        let rev_idx = self.fresh_local("fnum_ri", MirType::I64);
-        let dch = self.fresh_local("fnum_dc_c", MirType::I64);
-        self.emit(MirStmt::BinOp {
-            dst: rev1.clone(),
-            op: MirBinOp::Sub,
-            lhs: MirOperand::Local(dc.clone()),
-            rhs: MirOperand::ConstI64(1),
-            nsw: false,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: rev_idx.clone(),
-            op: MirBinOp::Sub,
-            lhs: MirOperand::Local(rev1),
-            rhs: MirOperand::Local(k.clone()),
-            nsw: false,
-        });
-        self.emit(MirStmt::LoadI64 {
-            dst: dch.clone(),
-            base: digits,
-            idx: MirOperand::Local(rev_idx),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: dst_ptr.clone(),
-            idx: MirOperand::Local(pos.clone()),
-            val: MirOperand::Local(dch),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: pos.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(pos),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: k.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(k),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(cp_d_hdr));
-
-        self.start_block(done_bb);
-        let res_ty = Self::result_bytes_ty();
-        let res_ptr = self.alloc_aggregate("fnum_res", &res_ty)?;
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::Local(ok_loc),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StorePtr {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(1),
-            val: MirOperand::Local(dst_ptr),
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: res_ptr.clone(),
-            idx: MirOperand::ConstI64(2),
-            val: MirOperand::Local(total),
-            bounds_proven: true,
-        });
-        Ok(LoweredVal::AggregatePtr {
-            ptr_local: res_ptr,
-            ty: res_ty,
-        })
-    }
-
-    fn lower_fixed_bump_pool_init(
-        &mut self,
-        cap: u64,
-        is_slice_pool: bool,
-    ) -> Result<LoweredVal, LowerError> {
-        let ty = if is_slice_pool {
-            ResolvedTy::SlicePool { cap }
-        } else {
-            ResolvedTy::ArenaPool { cap }
-        };
-        let ptr = self.alloc_aggregate(if is_slice_pool { "slp" } else { "arp" }, &ty)?;
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::ConstI64(0), // len = 0
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::ConstI64(1),
-            val: MirOperand::ConstI64(cap as i64), // cap
-            bounds_proven: true,
-        });
-        Ok(LoweredVal::AggregatePtr { ptr_local: ptr, ty })
-    }
-
-    fn lower_arena_or_slice_pool_method(
-        &mut self,
-        pool_ptr: &str,
-        method: &str,
-        args: &[CallArg],
-        is_slice_pool: bool,
-    ) -> Result<LoweredVal, LowerError> {
-        match method {
-            "len" | "mark" => {
-                let dst = self.fresh_local("bp_len", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: dst.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                Ok(LoweredVal::Scalar {
-                    op: MirOperand::Local(dst),
-                    ty: ResolvedTy::Int(IntKind::I64),
-                })
-            }
-            "cap" => {
-                let dst = self.fresh_local("bp_cap", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: dst.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                Ok(LoweredVal::Scalar {
-                    op: MirOperand::Local(dst),
-                    ty: ResolvedTy::Int(IntKind::I64),
-                })
-            }
-            "remaining" => {
-                let len = self.fresh_local("bp_l", MirType::I64);
-                let cap = self.fresh_local("bp_c", MirType::I64);
-                let rem = self.fresh_local("bp_r", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: len.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: cap.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: rem.clone(),
-                    op: MirBinOp::Sub,
-                    lhs: MirOperand::Local(cap),
-                    rhs: MirOperand::Local(len),
-                    nsw: false,
-                });
-                Ok(LoweredVal::Scalar {
-                    op: MirOperand::Local(rem),
-                    ty: ResolvedTy::Int(IntKind::I64),
-                })
-            }
-            "reset" if !is_slice_pool => {
-                self.emit(MirStmt::StoreI64 {
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                Ok(LoweredVal::Unit)
-            }
-            "rollback_to" if is_slice_pool => {
-                let arg = args
-                    .first()
-                    .ok_or_else(|| err("`SlicePool::rollback_to` requires mark argument"))?;
-                let mv = self.lower_expr(&arg.expr, Some(&ResolvedTy::Int(IntKind::I64)))?;
-                let LoweredVal::Scalar { op: mark_op, .. } = mv else {
-                    return Err(err("`rollback_to` mark must be integer"));
-                };
-                let mark_loc = self.fresh_local("rb_m", MirType::I64);
-                let cur_len = self.fresh_local("rb_l", MirType::I64);
-                self.emit(MirStmt::Assign {
-                    dst: mark_loc.clone(),
-                    val: mark_op,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: cur_len.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                let chk_hi = self.fresh_bb("rb_hi");
-                let do_rb = self.fresh_bb("rb_do");
-                let done = self.fresh_bb("rb_done");
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(mark_loc.clone()),
-                    cmp: MirCmp::Ge,
-                    rhs: MirOperand::ConstI64(0),
-                    then_bb: chk_hi.clone(),
-                    else_bb: done.clone(),
-                });
-                self.start_block(chk_hi);
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(mark_loc.clone()),
-                    cmp: MirCmp::Le,
-                    rhs: MirOperand::Local(cur_len),
-                    then_bb: do_rb.clone(),
-                    else_bb: done.clone(),
-                });
-                self.start_block(do_rb);
-                self.emit(MirStmt::StoreI64 {
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::Local(mark_loc),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(done.clone()));
-                self.start_block(done);
-                Ok(LoweredVal::Unit)
-            }
-            "try_push" => {
-                let arg = args
-                    .first()
-                    .ok_or_else(|| err("`try_push` requires value argument"))?;
-                let vv = self.lower_expr(&arg.expr, Some(&ResolvedTy::Int(IntKind::I64)))?;
-                let LoweredVal::Scalar { op: val_op, .. } = vv else {
-                    return Err(err("`try_push` currently supports scalar `i64` values"));
-                };
-                let len = self.fresh_local("bp_len", MirType::I64);
-                let cap = self.fresh_local("bp_cap", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: len.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: cap.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-
-                let res_ty = ResolvedTy::Enum {
-                    name: "Result".into(),
-                    type_args: vec![
-                        ResolvedTy::Int(IntKind::I64),
-                        ResolvedTy::Enum {
-                            name: "PoolFull".into(),
-                            type_args: vec![],
-                        },
-                    ],
-                };
-                let res_ptr = self.alloc_aggregate("bp_push_res", &res_ty)?;
-                let ok_bb = self.fresh_bb("bp_ok");
-                let full_bb = self.fresh_bb("bp_full");
-                let join_bb = self.fresh_bb("bp_join");
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(len.clone()),
-                    cmp: MirCmp::Lt,
-                    rhs: MirOperand::Local(cap),
-                    then_bb: ok_bb.clone(),
-                    else_bb: full_bb.clone(),
-                });
-
-                self.start_block(ok_bb);
-                let slot_idx = self.fresh_local("bp_sidx", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: slot_idx.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(len.clone()),
-                    rhs: MirOperand::ConstI64(2),
-                    nsw: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(slot_idx),
-                    val: val_op,
-                    bounds_proven: true,
-                });
-                let new_len = self.fresh_local("bp_nl", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: new_len.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(len.clone()),
-                    rhs: MirOperand::ConstI64(1),
-                    nsw: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::Local(new_len),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::Local(len),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-                self.start_block(full_bb);
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-                self.start_block(join_bb);
-                Ok(LoweredVal::AggregatePtr {
-                    ptr_local: res_ptr,
-                    ty: res_ty,
-                })
-            }
-            "get" => {
-                let arg = args
-                    .first()
-                    .ok_or_else(|| err("`get` requires index argument"))?;
-                let iv = self.lower_expr(&arg.expr, Some(&ResolvedTy::Int(IntKind::I64)))?;
-                let LoweredVal::Scalar { op: idx_op, .. } = iv else {
-                    return Err(err("`get` index must be integer"));
-                };
-                let idx_loc = self.fresh_local("bpg_i", MirType::I64);
-                let len = self.fresh_local("bpg_l", MirType::I64);
-                self.emit(MirStmt::Assign {
-                    dst: idx_loc.clone(),
-                    val: idx_op,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: len.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-
-                let opt_ty = ResolvedTy::Enum {
-                    name: "Option".into(),
-                    type_args: vec![ResolvedTy::Int(IntKind::I64)],
-                };
-                let res_ptr = self.alloc_aggregate("bpg_opt", &opt_ty)?;
-                let chk_hi = self.fresh_bb("bpg_hi");
-                let some_bb = self.fresh_bb("bpg_some");
-                let none_bb = self.fresh_bb("bpg_none");
-                let join_bb = self.fresh_bb("bpg_join");
-
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(idx_loc.clone()),
-                    cmp: MirCmp::Ge,
-                    rhs: MirOperand::ConstI64(0),
-                    then_bb: chk_hi.clone(),
-                    else_bb: none_bb.clone(),
-                });
-                self.start_block(chk_hi);
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(idx_loc.clone()),
-                    cmp: MirCmp::Lt,
-                    rhs: MirOperand::Local(len),
-                    then_bb: some_bb.clone(),
-                    else_bb: none_bb.clone(),
-                });
-
-                self.start_block(some_bb);
-                let slot_idx = self.fresh_local("bpg_si", MirType::I64);
-                let loaded = self.fresh_local("bpg_v", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: slot_idx.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(idx_loc),
-                    rhs: MirOperand::ConstI64(2),
-                    nsw: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: loaded.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(slot_idx),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::Local(loaded),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-                self.start_block(none_bb);
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-                self.start_block(join_bb);
-                Ok(LoweredVal::AggregatePtr {
-                    ptr_local: res_ptr,
-                    ty: opt_ty,
-                })
-            }
-            other => Err(err(format!("unsupported pool method `.{other}`"))),
-        }
-    }
-
-    fn lower_slot_pool_init(&mut self, cap: u64) -> Result<LoweredVal, LowerError> {
-        let ty = ResolvedTy::SlotPool { cap };
-        let ptr = self.alloc_aggregate("slotp", &ty)?;
-        let pool_id = self.index.next_slot_pool_id;
-        self.index.next_slot_pool_id = (self.index.next_slot_pool_id % 32766) + 1;
-
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::ConstI64(0),
-            val: MirOperand::ConstI64(cap as i64),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::ConstI64(1),
-            val: MirOperand::ConstI64(0), // live
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::ConstI64(2),
-            val: MirOperand::ConstI64(0), // retired
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::ConstI64(3),
-            val: MirOperand::ConstI64(pool_id),
-            bounds_proven: true,
-        });
-
-        let i = self.fresh_local("sp_init_i", MirType::I64);
-        self.emit(MirStmt::Assign {
-            dst: i.clone(),
-            val: MirOperand::ConstI64(0),
-        });
-        let hdr = self.fresh_bb("sp_init_hdr");
-        let body = self.fresh_bb("sp_init_body");
-        let done = self.fresh_bb("sp_init_done");
-        self.terminate(MirTerminator::Jump(hdr.clone()));
-
-        self.start_block(hdr.clone());
-        self.terminate(MirTerminator::BranchCmp {
-            lhs: MirOperand::Local(i.clone()),
-            cmp: MirCmp::Lt,
-            rhs: MirOperand::ConstI64(cap as i64),
-            then_bb: body.clone(),
-            else_bb: done.clone(),
-        });
-
-        self.start_block(body);
-        let st_off = self.fresh_local("sp_st_o", MirType::I64);
-        let gen_off = self.fresh_local("sp_gn_o", MirType::I64);
-        let val_off = self.fresh_local("sp_vl_o", MirType::I64);
-        self.emit(MirStmt::BinOp {
-            dst: st_off.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::ConstI64(4),
-            rhs: MirOperand::Local(i.clone()),
-            nsw: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: gen_off.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::ConstI64(4 + cap as i64),
-            rhs: MirOperand::Local(i.clone()),
-            nsw: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: val_off.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::ConstI64(4 + 2 * cap as i64),
-            rhs: MirOperand::Local(i.clone()),
-            nsw: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::Local(st_off),
-            val: MirOperand::ConstI64(0), // Free
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::Local(gen_off),
-            val: MirOperand::ConstI64(1), // generation starts at 1
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::StoreI64 {
-            base: ptr.clone(),
-            idx: MirOperand::Local(val_off),
-            val: MirOperand::ConstI64(0),
-            bounds_proven: true,
-        });
-        self.emit(MirStmt::BinOp {
-            dst: i.clone(),
-            op: MirBinOp::Add,
-            lhs: MirOperand::Local(i),
-            rhs: MirOperand::ConstI64(1),
-            nsw: true,
-        });
-        self.terminate(MirTerminator::Jump(hdr));
-
-        self.start_block(done);
-        Ok(LoweredVal::AggregatePtr { ptr_local: ptr, ty })
-    }
-
-    fn lower_slot_pool_method(
-        &mut self,
-        pool_ptr: &str,
-        method: &str,
-        args: &[CallArg],
-    ) -> Result<LoweredVal, LowerError> {
-        match method {
-            "len" => {
-                let dst = self.fresh_local("sp_live", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: dst.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                Ok(LoweredVal::Scalar {
-                    op: MirOperand::Local(dst),
-                    ty: ResolvedTy::Int(IntKind::I64),
-                })
-            }
-            "retired_count" => {
-                let dst = self.fresh_local("sp_ret", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: dst.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(2),
-                    bounds_proven: true,
-                });
-                Ok(LoweredVal::Scalar {
-                    op: MirOperand::Local(dst),
-                    ty: ResolvedTy::Int(IntKind::I64),
-                })
-            }
-            "try_insert" => {
-                let arg = args
-                    .first()
-                    .ok_or_else(|| err("`SlotPool::try_insert` requires value argument"))?;
-                let vv = self.lower_expr(&arg.expr, Some(&ResolvedTy::Int(IntKind::I64)))?;
-                let LoweredVal::Scalar { op: val_op, .. } = vv else {
-                    return Err(err("`SlotPool::try_insert` requires scalar `i64` value"));
-                };
-                let cap = self.fresh_local("spi_cap", MirType::I64);
-                let pid = self.fresh_local("spi_pid", MirType::I64);
-                let live = self.fresh_local("spi_live", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: cap.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: live.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: pid.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(3),
-                    bounds_proven: true,
-                });
-
-                let res_ty = ResolvedTy::Enum {
-                    name: "Result".into(),
-                    type_args: vec![
-                        ResolvedTy::Int(IntKind::I64),
-                        ResolvedTy::Enum {
-                            name: "PoolFull".into(),
-                            type_args: vec![],
-                        },
-                    ],
-                };
-                let res_ptr = self.alloc_aggregate("spi_res", &res_ty)?;
-                let idx = self.fresh_local("spi_i", MirType::I64);
-                self.emit(MirStmt::Assign {
-                    dst: idx.clone(),
-                    val: MirOperand::ConstI64(0),
-                });
-
-                let hdr = self.fresh_bb("spi_hdr");
-                let body = self.fresh_bb("spi_body");
-                let found = self.fresh_bb("spi_found");
-                let step = self.fresh_bb("spi_step");
-                let full = self.fresh_bb("spi_full");
-                let join = self.fresh_bb("spi_join");
-                self.terminate(MirTerminator::Jump(hdr.clone()));
-
-                self.start_block(hdr.clone());
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(idx.clone()),
-                    cmp: MirCmp::Lt,
-                    rhs: MirOperand::Local(cap.clone()),
-                    then_bb: body.clone(),
-                    else_bb: full.clone(),
-                });
-
-                self.start_block(body);
-                let st_off = self.fresh_local("spi_sto", MirType::I64);
-                let st = self.fresh_local("spi_st", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: st_off.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::ConstI64(4),
-                    rhs: MirOperand::Local(idx.clone()),
-                    nsw: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: st.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(st_off.clone()),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(st),
-                    cmp: MirCmp::Eq,
-                    rhs: MirOperand::ConstI64(0),
-                    then_bb: found.clone(),
-                    else_bb: step.clone(),
-                });
-
-                self.start_block(step);
-                self.emit(MirStmt::BinOp {
-                    dst: idx.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(idx.clone()),
-                    rhs: MirOperand::ConstI64(1),
-                    nsw: true,
-                });
-                self.terminate(MirTerminator::Jump(hdr));
-
-                self.start_block(found);
-                // Mark Occupied
-                self.emit(MirStmt::StoreI64 {
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(st_off),
-                    val: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                // Store value at 4 + 2*cap + idx
-                let cap2 = self.fresh_local("spi_c2", MirType::I64);
-                let vo1 = self.fresh_local("spi_vo1", MirType::I64);
-                let val_off = self.fresh_local("spi_vo", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: cap2.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(cap.clone()),
-                    rhs: MirOperand::Local(cap.clone()),
-                    nsw: true,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: vo1.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::ConstI64(4),
-                    rhs: MirOperand::Local(cap2),
-                    nsw: true,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: val_off.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(vo1),
-                    rhs: MirOperand::Local(idx.clone()),
-                    nsw: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(val_off),
-                    val: val_op,
-                    bounds_proven: true,
-                });
-                // live += 1
-                let nlive = self.fresh_local("spi_nl", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: nlive.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(live),
-                    rhs: MirOperand::ConstI64(1),
-                    nsw: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::Local(nlive),
-                    bounds_proven: true,
-                });
-                // Read gen at 4 + cap + idx and pack handle = (pid << 48) | (gen << 16) | idx
-                let go1 = self.fresh_local("spi_go1", MirType::I64);
-                let gen_off = self.fresh_local("spi_go", MirType::I64);
-                let gen_v = self.fresh_local("spi_gn", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: go1.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::ConstI64(4),
-                    rhs: MirOperand::Local(cap),
-                    nsw: true,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: gen_off.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(go1),
-                    rhs: MirOperand::Local(idx.clone()),
-                    nsw: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: gen_v.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(gen_off),
-                    bounds_proven: true,
-                });
-                let p_hi = self.fresh_local("spi_phi", MirType::I64);
-                let g_mid = self.fresh_local("spi_gmid", MirType::I64);
-                let h1 = self.fresh_local("spi_h1", MirType::I64);
-                let handle = self.fresh_local("spi_h", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: p_hi.clone(),
-                    op: MirBinOp::Shl,
-                    lhs: MirOperand::Local(pid),
-                    rhs: MirOperand::ConstI64(48),
-                    nsw: false,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: g_mid.clone(),
-                    op: MirBinOp::Shl,
-                    lhs: MirOperand::Local(gen_v),
-                    rhs: MirOperand::ConstI64(16),
-                    nsw: false,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: h1.clone(),
-                    op: MirBinOp::BitOr,
-                    lhs: MirOperand::Local(p_hi),
-                    rhs: MirOperand::Local(g_mid),
-                    nsw: false,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: handle.clone(),
-                    op: MirBinOp::BitOr,
-                    lhs: MirOperand::Local(h1),
-                    rhs: MirOperand::Local(idx),
-                    nsw: false,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::Local(handle),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join.clone()));
-
-                self.start_block(full);
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join.clone()));
-
-                self.start_block(join);
-                Ok(LoweredVal::AggregatePtr {
-                    ptr_local: res_ptr,
-                    ty: res_ty,
-                })
-            }
-            "get" | "remove" => {
-                let is_remove = method == "remove";
-                let arg = args
-                    .first()
-                    .ok_or_else(|| err(format!("`SlotPool::{method}` requires handle argument")))?;
-                let hv = self.lower_expr(&arg.expr, Some(&ResolvedTy::Int(IntKind::I64)))?;
-                let LoweredVal::Scalar { op: h_op, .. } = hv else {
-                    return Err(err("`SlotPool` handle must be an integer"));
-                };
-                let h_loc = self.fresh_local("sp_h", MirType::I64);
-                self.emit(MirStmt::Assign {
-                    dst: h_loc.clone(),
-                    val: h_op,
-                });
-
-                // Unpack handle
-                let h_pool_sh = self.fresh_local("sp_hps", MirType::I64);
-                let h_pool = self.fresh_local("sp_hp", MirType::I64);
-                let h_gen_sh = self.fresh_local("sp_hgs", MirType::I64);
-                let h_gen = self.fresh_local("sp_hg", MirType::I64);
-                let h_idx = self.fresh_local("sp_hi", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: h_pool_sh.clone(),
-                    op: MirBinOp::Shr,
-                    lhs: MirOperand::Local(h_loc.clone()),
-                    rhs: MirOperand::ConstI64(48),
-                    nsw: false,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: h_pool.clone(),
-                    op: MirBinOp::BitAnd,
-                    lhs: MirOperand::Local(h_pool_sh),
-                    rhs: MirOperand::ConstI64(0xFFFF),
-                    nsw: false,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: h_gen_sh.clone(),
-                    op: MirBinOp::Shr,
-                    lhs: MirOperand::Local(h_loc.clone()),
-                    rhs: MirOperand::ConstI64(16),
-                    nsw: false,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: h_gen.clone(),
-                    op: MirBinOp::BitAnd,
-                    lhs: MirOperand::Local(h_gen_sh),
-                    rhs: MirOperand::ConstI64(0xFFFF_FFFF),
-                    nsw: false,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: h_idx.clone(),
-                    op: MirBinOp::BitAnd,
-                    lhs: MirOperand::Local(h_loc),
-                    rhs: MirOperand::ConstI64(0xFFFF),
-                    nsw: false,
-                });
-
-                let cap = self.fresh_local("sp_cap", MirType::I64);
-                let pid = self.fresh_local("sp_pid", MirType::I64);
-                self.emit(MirStmt::LoadI64 {
-                    dst: cap.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: pid.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::ConstI64(3),
-                    bounds_proven: true,
-                });
-
-                let opt_ty = ResolvedTy::Enum {
-                    name: "Option".into(),
-                    type_args: vec![ResolvedTy::Int(IntKind::I64)],
-                };
-                let res_ptr = self.alloc_aggregate("sp_opt", &opt_ty)?;
-                let chk_idx = self.fresh_bb("sp_chk_idx");
-                let chk_st = self.fresh_bb("sp_chk_st");
-                let chk_gen = self.fresh_bb("sp_chk_gen");
-                let hit_bb = self.fresh_bb("sp_hit");
-                let none_bb = self.fresh_bb("sp_none");
-                let join_bb = self.fresh_bb("sp_join");
-
-                // 1. Cross-pool identity check (`h_pool == pool.pool_id`)
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(h_pool),
-                    cmp: MirCmp::Eq,
-                    rhs: MirOperand::Local(pid),
-                    then_bb: chk_idx.clone(),
-                    else_bb: none_bb.clone(),
-                });
-
-                // 2. Bounds check (`h_idx < cap`)
-                self.start_block(chk_idx);
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(h_idx.clone()),
-                    cmp: MirCmp::Lt,
-                    rhs: MirOperand::Local(cap.clone()),
-                    then_bb: chk_st.clone(),
-                    else_bb: none_bb.clone(),
-                });
-
-                // 3. Slot occupied check (`states[h_idx] == 1`)
-                self.start_block(chk_st);
-                let st_off = self.fresh_local("sp_sto", MirType::I64);
-                let st = self.fresh_local("sp_st", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: st_off.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::ConstI64(4),
-                    rhs: MirOperand::Local(h_idx.clone()),
-                    nsw: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: st.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(st_off.clone()),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(st),
-                    cmp: MirCmp::Eq,
-                    rhs: MirOperand::ConstI64(1),
-                    then_bb: chk_gen.clone(),
-                    else_bb: none_bb.clone(),
-                });
-
-                // 4. Generation match check (`gens[h_idx] == h_gen`)
-                self.start_block(chk_gen);
-                let go1 = self.fresh_local("sp_go1", MirType::I64);
-                let gen_off = self.fresh_local("sp_go", MirType::I64);
-                let cur_gen = self.fresh_local("sp_cg", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: go1.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::ConstI64(4),
-                    rhs: MirOperand::Local(cap.clone()),
-                    nsw: true,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: gen_off.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(go1),
-                    rhs: MirOperand::Local(h_idx.clone()),
-                    nsw: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: cur_gen.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(gen_off.clone()),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::BranchCmp {
-                    lhs: MirOperand::Local(cur_gen.clone()),
-                    cmp: MirCmp::Eq,
-                    rhs: MirOperand::Local(h_gen),
-                    then_bb: hit_bb.clone(),
-                    else_bb: none_bb.clone(),
-                });
-
-                self.start_block(hit_bb);
-                let cap2 = self.fresh_local("sp_c2", MirType::I64);
-                let vo1 = self.fresh_local("sp_vo1", MirType::I64);
-                let val_off = self.fresh_local("sp_vo", MirType::I64);
-                let loaded = self.fresh_local("sp_val", MirType::I64);
-                self.emit(MirStmt::BinOp {
-                    dst: cap2.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(cap.clone()),
-                    rhs: MirOperand::Local(cap),
-                    nsw: true,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: vo1.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::ConstI64(4),
-                    rhs: MirOperand::Local(cap2),
-                    nsw: true,
-                });
-                self.emit(MirStmt::BinOp {
-                    dst: val_off.clone(),
-                    op: MirBinOp::Add,
-                    lhs: MirOperand::Local(vo1),
-                    rhs: MirOperand::Local(h_idx),
-                    nsw: true,
-                });
-                self.emit(MirStmt::LoadI64 {
-                    dst: loaded.clone(),
-                    base: pool_ptr.to_string(),
-                    idx: MirOperand::Local(val_off),
-                    bounds_proven: true,
-                });
-
-                if is_remove {
-                    let live = self.fresh_local("spr_lv", MirType::I64);
-                    let nlive = self.fresh_local("spr_nlv", MirType::I64);
-                    self.emit(MirStmt::LoadI64 {
-                        dst: live.clone(),
-                        base: pool_ptr.to_string(),
-                        idx: MirOperand::ConstI64(1),
-                        bounds_proven: true,
-                    });
-                    self.emit(MirStmt::BinOp {
-                        dst: nlive.clone(),
-                        op: MirBinOp::Sub,
-                        lhs: MirOperand::Local(live),
-                        rhs: MirOperand::ConstI64(1),
-                        nsw: true,
-                    });
-                    self.emit(MirStmt::StoreI64 {
-                        base: pool_ptr.to_string(),
-                        idx: MirOperand::ConstI64(1),
-                        val: MirOperand::Local(nlive),
-                        bounds_proven: true,
-                    });
-
-                    // Spec v0.1 §4.3: retire permanently at u32::MAX generation!
-                    let retire_bb = self.fresh_bb("sp_retire");
-                    let free_bb = self.fresh_bb("sp_free");
-                    let after_rm = self.fresh_bb("sp_after_rm");
-                    self.terminate(MirTerminator::BranchCmp {
-                        lhs: MirOperand::Local(cur_gen.clone()),
-                        cmp: MirCmp::Eq,
-                        rhs: MirOperand::ConstI64(0xFFFF_FFFF),
-                        then_bb: retire_bb.clone(),
-                        else_bb: free_bb.clone(),
-                    });
-
-                    self.start_block(retire_bb);
-                    self.emit(MirStmt::StoreI64 {
-                        base: pool_ptr.to_string(),
-                        idx: MirOperand::Local(st_off.clone()),
-                        val: MirOperand::ConstI64(2), // Retired
-                        bounds_proven: true,
-                    });
-                    let retc = self.fresh_local("spr_rc", MirType::I64);
-                    let nretc = self.fresh_local("spr_nrc", MirType::I64);
-                    self.emit(MirStmt::LoadI64 {
-                        dst: retc.clone(),
-                        base: pool_ptr.to_string(),
-                        idx: MirOperand::ConstI64(2),
-                        bounds_proven: true,
-                    });
-                    self.emit(MirStmt::BinOp {
-                        dst: nretc.clone(),
-                        op: MirBinOp::Add,
-                        lhs: MirOperand::Local(retc),
-                        rhs: MirOperand::ConstI64(1),
-                        nsw: true,
-                    });
-                    self.emit(MirStmt::StoreI64 {
-                        base: pool_ptr.to_string(),
-                        idx: MirOperand::ConstI64(2),
-                        val: MirOperand::Local(nretc),
-                        bounds_proven: true,
-                    });
-                    self.terminate(MirTerminator::Jump(after_rm.clone()));
-
-                    self.start_block(free_bb);
-                    self.emit(MirStmt::StoreI64 {
-                        base: pool_ptr.to_string(),
-                        idx: MirOperand::Local(st_off),
-                        val: MirOperand::ConstI64(0), // Free
-                        bounds_proven: true,
-                    });
-                    let ngen = self.fresh_local("spr_ng", MirType::I64);
-                    self.emit(MirStmt::BinOp {
-                        dst: ngen.clone(),
-                        op: MirBinOp::Add,
-                        lhs: MirOperand::Local(cur_gen),
-                        rhs: MirOperand::ConstI64(1),
-                        nsw: true,
-                    });
-                    self.emit(MirStmt::StoreI64 {
-                        base: pool_ptr.to_string(),
-                        idx: MirOperand::Local(gen_off),
-                        val: MirOperand::Local(ngen),
-                        bounds_proven: true,
-                    });
-                    self.terminate(MirTerminator::Jump(after_rm.clone()));
-
-                    self.start_block(after_rm);
-                }
-
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(1),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::Local(loaded),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-                self.start_block(none_bb);
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(0),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.emit(MirStmt::StoreI64 {
-                    base: res_ptr.clone(),
-                    idx: MirOperand::ConstI64(1),
-                    val: MirOperand::ConstI64(0),
-                    bounds_proven: true,
-                });
-                self.terminate(MirTerminator::Jump(join_bb.clone()));
-
-                self.start_block(join_bb);
-                Ok(LoweredVal::AggregatePtr {
-                    ptr_local: res_ptr,
-                    ty: opt_ty,
-                })
-            }
-            other => Err(err(format!("unsupported `SlotPool` method `.{other}`"))),
         }
     }
 
@@ -6550,6 +4789,7 @@ impl<'a> FnLowerer<'a> {
                         if let ExprKind::Ident(vname) = &a.expr.kind
                             && let Some(b) = self.vars.get(vname).cloned()
                         {
+                            Self::validate_type(&pty, &b.ty)?;
                             extra_args.push((MirOperand::Local(b.mir_name), MirType::PtrI64));
                         } else {
                             return Err(err("`mut` argument in dyn call must be a variable"));
@@ -6778,6 +5018,7 @@ fn synthesize_ffi_wrapper(
         terminated: false,
         tmp_id: 0,
         bb_id: 0,
+        regions: Regions::default(),
         loop_stack: Vec::new(),
     };
 
@@ -6997,6 +5238,14 @@ fn lower_single_fn(
         }
     }
 
+    if index.owns_pool(&ret_ty) {
+        params.push(MirParam {
+            name: "out_owner".into(),
+            ty: MirType::PtrI64,
+            readonly: false,
+            noalias: NoAliasJustification::None,
+        });
+    }
     let (mir_ret_ty, ret_out_ptr) = if ret_ty.is_aggregate() {
         let out_name = "out_ret".to_string();
         params.push(MirParam {
@@ -7024,6 +5273,7 @@ fn lower_single_fn(
         terminated: false,
         tmp_id: 0,
         bb_id: 0,
+        regions: Regions::default(),
         loop_stack: Vec::new(),
     };
 

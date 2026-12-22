@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+trout-runtime = { path = "../trout-runtime" }
 trout-check = { path = "../trout-check" }
 trout-syntax = { path = "../trout-syntax" }
 

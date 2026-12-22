@@ -115,7 +115,7 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     for mfn in &mir.functions {
         for blk in &mfn.blocks {
             for stmt in &blk.stmts {
-                if let MirStmt::PrintStr { text } = stmt
+                if let MirStmt::PrintStr { text } | MirStmt::ByteLiteral { text, .. } = stmt
                     && !str_globals.contains_key(text)
                 {
                     let sym = format!("@.str.{str_idx}");
@@ -503,6 +503,24 @@ fn emit_fn(
                     let v = load_typed_operand(out, val, "double", &mfn.locals, &mut next_tmp);
                     let _ = writeln!(out, "  call void @trout_rt_print_f64(double {v})");
                 }
+                MirStmt::PtrOffset { dst, base, bytes } => {
+                    let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, bytes, &mfn.locals, &mut next_tmp);
+                    let addr = next_tmp();
+                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    let _ = writeln!(out, "  store ptr {addr}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::PtrNonNull { dst, ptr } => {
+                    let p = load_typed_operand(out, ptr, "ptr", &mfn.locals, &mut next_tmp);
+                    let (b, v) = (next_tmp(), next_tmp());
+                    let _ = writeln!(out, "  {b} = icmp ne ptr {p}, null");
+                    let _ = writeln!(out, "  {v} = zext i1 {b} to i64");
+                    let _ = writeln!(out, "  store i64 {v}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::ByteLiteral { dst, text } => {
+                    let (sym, _) = &str_globals[text];
+                    let _ = writeln!(out, "  store ptr {sym}, ptr %{dst}.slot, align 8");
+                }
                 MirStmt::PrintStr { text } => {
                     let (sym, _) = &str_globals[text];
                     let _ = writeln!(out, "  call void @trout_rt_print_str(ptr {sym})");
@@ -546,7 +564,14 @@ fn emit_fn(
                     let _ = writeln!(out, "  {rem} = sub i64 {cap}, {used}");
                     let _ = writeln!(out, "  store i64 {rem}, ptr %{dst}.slot, align 8");
                 }
-                MirStmt::PoolAllocI64 {
+                MirStmt::PoolAllocU8 {
+                    pool,
+                    len,
+                    dst_ok,
+                    dst_ptr,
+                    ..
+                }
+                | MirStmt::PoolAllocI64 {
                     pool,
                     len,
                     dst_ok,
@@ -577,8 +602,21 @@ fn emit_fn(
                     let fail_lbl = format!("alloc_fail_{lbl_tag}");
                     let cont_lbl = format!("alloc_cont_{lbl_tag}");
 
-                    let _ = writeln!(out, "  {b} = mul i64 {n}, 8");
-                    let _ = writeln!(out, "  {needed} = add i64 {b}, {}", 7 + pool_overhead);
+                    let stride = if matches!(stmt, MirStmt::PoolAllocU8 { .. }) {
+                        1i64
+                    } else {
+                        8
+                    };
+                    let overhead = pool_overhead as i64 + stride - 1;
+                    let valid = next_tmp();
+                    let fits = next_tmp();
+                    let _ = writeln!(
+                        out,
+                        "  {valid} = icmp ule i64 {n}, {}",
+                        (i64::MAX - overhead) / stride
+                    );
+                    let _ = writeln!(out, "  {b} = mul i64 {n}, {stride}");
+                    let _ = writeln!(out, "  {needed} = add i64 {b}, {overhead}");
                     let _ = writeln!(
                         out,
                         "  {base_p} = getelementptr inbounds %struct.TroutStackPool, ptr {p_ptr}, i32 0, i32 0"
@@ -596,10 +634,8 @@ fn emit_fn(
                     let _ = writeln!(out, "  {used} = load i64, ptr {used_p}, align 8");
                     let _ = writeln!(out, "  {rem} = sub i64 {cap}, {used}");
                     let _ = writeln!(out, "  {has_room} = icmp sge i64 {rem}, {needed}");
-                    let _ = writeln!(
-                        out,
-                        "  br i1 {has_room}, label %{ok_lbl}, label %{fail_lbl}"
-                    );
+                    let _ = writeln!(out, "  {fits} = and i1 {valid}, {has_room}");
+                    let _ = writeln!(out, "  br i1 {fits}, label %{ok_lbl}, label %{fail_lbl}");
 
                     let _ = writeln!(out, "{ok_lbl}:");
                     let raw_ptr = next_tmp();
@@ -613,8 +649,8 @@ fn emit_fn(
                         "  {raw_ptr} = getelementptr inbounds i8, ptr {base}, i64 {used}"
                     );
                     let _ = writeln!(out, "  {raw_int} = ptrtoint ptr {raw_ptr} to i64");
-                    let _ = writeln!(out, "  {plus7} = add i64 {raw_int}, 7");
-                    let _ = writeln!(out, "  {aligned_int} = and i64 {plus7}, -8");
+                    let _ = writeln!(out, "  {plus7} = add i64 {raw_int}, {}", stride - 1);
+                    let _ = writeln!(out, "  {aligned_int} = and i64 {plus7}, {}", -stride);
                     let _ = writeln!(out, "  {aligned_ptr} = inttoptr i64 {aligned_int} to ptr");
                     let _ = writeln!(out, "  {new_used} = add i64 {used}, {needed}");
                     let _ = writeln!(out, "  store i64 {new_used}, ptr {used_p}, align 8");
@@ -631,6 +667,24 @@ fn emit_fn(
                     let _ = writeln!(out, "  br label %{cont_lbl}");
 
                     let _ = writeln!(out, "{cont_lbl}:");
+                }
+                MirStmt::LoadU8 { dst, base, idx } => {
+                    let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let (addr, byte, ext) = (next_tmp(), next_tmp(), next_tmp());
+                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    let _ = writeln!(out, "  {byte} = load i8, ptr {addr}, align 1");
+                    let _ = writeln!(out, "  {ext} = zext i8 {byte} to i64");
+                    let _ = writeln!(out, "  store i64 {ext}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::StoreU8 { base, idx, val } => {
+                    let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let v = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let (addr, byte) = (next_tmp(), next_tmp());
+                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    let _ = writeln!(out, "  {byte} = trunc i64 {v} to i8");
+                    let _ = writeln!(out, "  store i8 {byte}, ptr {addr}, align 1");
                 }
                 MirStmt::LoadI64 { dst, base, idx, .. } => {
                     let bptr = load_ptr(out, base, &mfn.locals, &mut next_tmp);
@@ -774,6 +828,7 @@ fn load_typed_operand(
     next_tmp: &mut impl FnMut() -> String,
 ) -> String {
     match op {
+        MirOperand::ConstI64(0) if ty == "ptr" => "null".into(),
         MirOperand::ConstI64(n) => n.to_string(),
         MirOperand::ConstF64(bits) => format!("0x{bits:016X}"),
         MirOperand::Local(name) => {

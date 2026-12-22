@@ -12,6 +12,8 @@
 //! 4. Canonical monic `QF_LRA` SMT-LIB2 VC emission for live `cvc5 1.3.2` -> `Tier1AletheKernel`
 //!    verification.
 
+pub(crate) mod structured;
+
 use crate::ObligationResult;
 use crate::smt::{cvc5_available, solve_with_cvc5_alethe};
 use std::cmp::Ordering;

@@ -1,9 +1,13 @@
 //! Trout Core Zero-GC Runtime (`trout-runtime`): pools, TaskGraph, stackless Async + DST, and FFI guard.
 
 pub mod async_sim;
+pub mod compiled_abi;
 pub mod ffi;
 pub mod os_runtime;
+pub mod pool_table;
 pub mod pools;
+mod shared_pool;
+pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;
 
 pub use async_sim::{

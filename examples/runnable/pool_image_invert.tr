@@ -23,7 +23,7 @@ fn main() -> i64 ! IO, Mem {
     for i in 0..inv_ok.len {
         println(inv_ok[i] as i64)
     }
-    pool tiny = StackPool::virtual(32)
+    pool tiny = StackPool::virtual(19)
     let status = match try_invert_pixels(raw, mut tiny) {
         Ok(sl) => sl.len,
         Err(_) => -1,

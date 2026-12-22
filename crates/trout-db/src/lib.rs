@@ -112,7 +112,7 @@ impl TroutDb {
         let files = self.files();
         let lock = compute_spec_lock(&files, &self.trust_modules, &self.policy);
         let mut h = Sha256::new();
-        h.update(b"trout-proof-graph-v1\0");
+        h.update(b"trout-proof-graph-v2\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(TARGET_ARITH_PROFILE.as_bytes());
@@ -183,7 +183,7 @@ impl TroutDb {
         mir_fingerprint: &str,
     ) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-object-cache-v2\0");
+        h.update(b"trout-object-cache-v3\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(triple.as_bytes());
@@ -303,7 +303,7 @@ impl TroutDb {
 
     fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v1\0");
+        h.update(b"trout-sym-proof-v2\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());

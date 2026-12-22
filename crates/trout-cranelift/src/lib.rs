@@ -172,12 +172,13 @@ pub fn compile_mir_to_object_for_target(
             .declare_function("trout_rt_print_str", Linkage::Import, &sig)
             .map_err(|e| err(format!("declare print_str failed: {e}")))?;
         helpers.print_str = Some(id);
-
+    }
+    {
         let mut str_idx = 0usize;
         for mfn in &mir.functions {
             for blk in &mfn.blocks {
                 for stmt in &blk.stmts {
-                    if let MirStmt::PrintStr { text } = stmt
+                    if let MirStmt::PrintStr { text } | MirStmt::ByteLiteral { text, .. } = stmt
                         && !helpers.str_data.contains_key(text)
                     {
                         let sym = format!("trout_str_{str_idx}");
@@ -495,6 +496,23 @@ fn lower_fn_to_clif(
                     let v = eval_operand(val, &vars, &mut builder)?;
                     builder.ins().call(fref, &[v]);
                 }
+                MirStmt::PtrOffset { dst, base, bytes } => {
+                    let p = builder.use_var(vars[base]);
+                    let off = eval_operand(bytes, &vars, &mut builder)?;
+                    let v = builder.ins().iadd(p, off);
+                    builder.def_var(vars[dst], v);
+                }
+                MirStmt::PtrNonNull { dst, ptr } => {
+                    let p = eval_operand_ptr(ptr, ptr_ty, &vars, &mut builder)?;
+                    let b = builder.ins().icmp_imm_s(IntCC::NotEqual, p, 0);
+                    let v = builder.ins().uextend(types::I64, b);
+                    builder.def_var(vars[dst], v);
+                }
+                MirStmt::ByteLiteral { dst, text } => {
+                    let gv = module.declare_data_in_func(helpers.str_data[text], builder.func);
+                    let ptr = builder.ins().symbol_value(ptr_ty, gv);
+                    builder.def_var(vars[dst], ptr);
+                }
                 MirStmt::PrintStr { text } => {
                     let fid = helpers
                         .print_str
@@ -535,7 +553,14 @@ fn lower_fn_to_clif(
                     let rem = builder.ins().isub(cap, used);
                     builder.def_var(vars[dst], rem);
                 }
-                MirStmt::PoolAllocI64 {
+                MirStmt::PoolAllocU8 {
+                    pool,
+                    len,
+                    dst_ok,
+                    dst_ptr,
+                    ..
+                }
+                | MirStmt::PoolAllocI64 {
                     pool,
                     len,
                     dst_ok,
@@ -551,10 +576,19 @@ fn lower_fn_to_clif(
                 } => {
                     let p_ptr = builder.use_var(vars[pool]);
                     let n = eval_operand(len, &vars, &mut builder)?;
-                    let needed = {
-                        let b = builder.ins().imul_imm_s(n, 8);
-                        builder.ins().iadd_imm_s(b, 7 + pool_overhead as i64)
+                    let stride = if matches!(stmt, MirStmt::PoolAllocU8 { .. }) {
+                        1
+                    } else {
+                        8
                     };
+                    let overhead = pool_overhead as i64 + stride - 1;
+                    let max_len = (i64::MAX - overhead) / stride;
+                    let valid =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, n, max_len);
+                    let bytes = builder.ins().imul_imm_s(n, stride);
+                    let needed = builder.ins().iadd_imm_s(bytes, overhead);
                     let base = builder.ins().load(ptr_ty, trusted_mem, p_ptr, 0);
                     let cap = builder.ins().load(types::I64, trusted_mem, p_ptr, 8);
                     let used = builder.ins().load(types::I64, trusted_mem, p_ptr, 16);
@@ -567,12 +601,13 @@ fn lower_fn_to_clif(
                     let has_room = builder
                         .ins()
                         .icmp(IntCC::SignedGreaterThanOrEqual, rem, needed);
-                    builder.ins().brif(has_room, ok_bb, &[], fail_bb, &[]);
+                    let fits = builder.ins().band(valid, has_room);
+                    builder.ins().brif(fits, ok_bb, &[], fail_bb, &[]);
 
                     builder.switch_to_block(ok_bb);
                     let raw_addr = builder.ins().iadd(base, used);
-                    let plus7 = builder.ins().iadd_imm_s(raw_addr, 7);
-                    let aligned = builder.ins().band_imm_s(plus7, !7i64);
+                    let plus7 = builder.ins().iadd_imm_s(raw_addr, stride - 1);
+                    let aligned = builder.ins().band_imm_s(plus7, -stride);
                     let new_used = builder.ins().iadd(used, needed);
                     builder.ins().store(trusted_mem, new_used, p_ptr, 16);
                     let one = builder.ins().iconst(types::I64, 1);
@@ -588,6 +623,20 @@ fn lower_fn_to_clif(
                     builder.ins().jump(cont_bb, &[]);
 
                     builder.switch_to_block(cont_bb);
+                }
+                MirStmt::LoadU8 { dst, base, idx } => {
+                    let p = builder.use_var(vars[base]);
+                    let i = eval_operand(idx, &vars, &mut builder)?;
+                    let addr = builder.ins().iadd(p, i);
+                    let byte = builder.ins().uload8(types::I64, trusted_mem, addr, 0);
+                    builder.def_var(vars[dst], byte);
+                }
+                MirStmt::StoreU8 { base, idx, val } => {
+                    let p = builder.use_var(vars[base]);
+                    let i = eval_operand(idx, &vars, &mut builder)?;
+                    let v = eval_operand(val, &vars, &mut builder)?;
+                    let addr = builder.ins().iadd(p, i);
+                    builder.ins().istore8(trusted_mem, v, addr, 0);
                 }
                 MirStmt::LoadI64 { dst, base, idx, .. } => {
                     let bptr = builder.use_var(vars[base]);

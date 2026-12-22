@@ -25,31 +25,6 @@ const RUNTIME_DRIVER_C: &str = r#"
 
 extern int64_t trout_main(void);
 
-void trout_rt_print_i64(int64_t v) {
-    printf("%lld\n", (long long)v);
-}
-
-void trout_rt_print_f64(double v) {
-    printf("%.6g\n", v);
-}
-
-void trout_rt_print_str(const char *s) {
-    printf("%s\n", s);
-}
-
-void trout_rt_print_bytes(const int64_t *p, int64_t n) {
-    for (int64_t i = 0; i < n; ++i) {
-        putchar((int)(p[i] & 0xFF));
-    }
-    putchar('\n');
-}
-
-void trout_rt_trap(int64_t code) {
-    fprintf(stderr, "TRAP=%lld\n", (long long)code);
-    fflush(stderr);
-    exit((int)(code & 0xFF));
-}
-
 int main(void) {
     int64_t ret = trout_main();
     printf("RET=%lld\n", (long long)ret);
@@ -122,6 +97,8 @@ fn three_way_differential_pool_stdlib_str_bytes_arena_slice_slot_and_dyn_spec() 
             "-o",
             cl_bin.to_str().unwrap(),
         ])
+        .arg(env!("TROUT_RUNTIME_ARCHIVE"))
+        .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
         .output()
         .unwrap();
     assert!(
@@ -146,6 +123,8 @@ fn three_way_differential_pool_stdlib_str_bytes_arena_slice_slot_and_dyn_spec() 
             "-o",
             ll_bin.to_str().unwrap(),
         ])
+        .arg(env!("TROUT_RUNTIME_ARCHIVE"))
+        .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
         .output()
         .unwrap();
     assert!(
@@ -306,6 +285,8 @@ int main(int argc, char **argv) {
             "-o",
             c_lib_obj.to_str().unwrap(),
         ])
+        .arg(env!("TROUT_RUNTIME_ARCHIVE"))
+        .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
         .output()
         .unwrap();
     assert!(
@@ -337,6 +318,8 @@ int main(int argc, char **argv) {
                 "-o",
                 bin.to_str().unwrap(),
             ])
+            .arg(env!("TROUT_RUNTIME_ARCHIVE"))
+            .args(env!("TROUT_RUNTIME_LINK_LIBS").split_whitespace())
             .output()
             .unwrap();
         assert!(

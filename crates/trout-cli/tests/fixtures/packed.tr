@@ -1,0 +1,26 @@
+fn literal() -> Str { "é🐟" }
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(22)
+    let mut bytes = match Bytes::from_str(mut p, literal()) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    println(bytes)
+    println(p.remaining())
+    pool copy = StackPool::fixed(22)
+    let text = match Str::from_bytes(mut copy, bytes) {
+        Ok(s) => s,
+        Err(_) => return 2,
+    }
+    bytes[0] = 255
+    println(text)
+    pool spare = StackPool::fixed(32)
+    let invalid = match Str::from_bytes(mut spare, bytes) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+    println(invalid)
+    println(spare.remaining())
+    0
+}
