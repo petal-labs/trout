@@ -125,10 +125,11 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             format!(
                 "; Trout Tier 1 VC: FetchContextOutcome ({symbol})\n\
                  (set-logic QF_UF)\n\
+                 (declare-sort UserId 0)\n\
                  (declare-sort Str 0)\n\
-                 (declare-fun model_prof (Int) Str)\n\
-                 (declare-fun model_mem (Int) Str)\n\
-                 (declare-const uid Int)\n\
+                 (declare-fun model_prof (UserId) Str)\n\
+                 (declare-fun model_mem (UserId) Str)\n\
+                 (declare-const uid UserId)\n\
                  (declare-const prof Str)\n\
                  (declare-const mem Str)\n\
                  (assert (= prof (model_prof uid)))\n\
@@ -172,6 +173,8 @@ pub fn solve_with_cvc5_alethe(
             "--produce-proofs",
             "--proof-format-mode=alethe",
             "--proof-alethe-res-pivots",
+            "--proof-granularity=theory-rewrite",
+            "--simplification=none",
             "--rlimit",
             &policy.rlimit.to_string(),
             "--seed=0",
@@ -300,6 +303,18 @@ mod tests {
                 "valid VC `{label}` must never be refuted by cvc5 bridge: {status:?}"
             );
             eprintln!("live cvc5 [{label}] -> {status:?}");
+            if label == "FetchContextOutcome" {
+                assert!(
+                    matches!(
+                        status,
+                        ProofStatus::Proven {
+                            tier: ProofTier::Tier1AletheKernel,
+                            ..
+                        }
+                    ),
+                    "live cvc5 QF_UF FetchContextOutcome proof MUST verify hole-free through trout-kernel: {status:?}"
+                );
+            }
         }
     }
 }
