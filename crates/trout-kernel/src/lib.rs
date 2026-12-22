@@ -258,5 +258,27 @@ mod tests {
             check_alethe_proof(forged_sign).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
+
+        // Sound `la_mult_neg` + slash-rational `1/1` weights in `la_generic`
+        let valid_mult = r#"
+        (assume a0 (>= x 10))
+        (assume a1 (not (>= x 10)))
+        (step t1 (cl (=> (and (< -1 0) (>= x 10)) (<= (* -1 x) (* -1 10)))) :rule la_mult_neg)
+        (step t2 (cl (not (<= x 5)) (not (>= x 6))) :rule la_generic :args (1/1 1/1))
+        (step t3 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert!(check_alethe_proof(valid_mult).is_ok());
+
+        // Negative: `la_mult_neg` preserving `>=` instead of flipping to `<=` MUST fail!
+        let bogus_mult = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (=> (and (< -1 0) (>= x 10)) (>= (* -1 x) (* -1 10)))) :rule la_mult_neg)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_mult).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
     }
 }

@@ -61,6 +61,9 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             elem_min,
             elem_max,
         } => {
+            // Emitted in QF_LRA (Real relaxation, strictly stronger than QF_LIA since Z ⊂ R)
+            // with positive leading coefficients in declaration order so cvc5 emits hole-free
+            // pure Farkas Alethe proofs.
             let neg_min_coeff = smt_int(-elem_min);
             let max_coeff = smt_int(*elem_max);
             let max_len_plus_1 = smt_int(max_len + 1);
@@ -69,10 +72,10 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             let max_bound_gt = (i64::MAX as i128) + 1;
             format!(
                 "; Trout Tier 1 VC: LinearOverflow ({symbol})\n\
-                 (set-logic QF_LIA)\n\
-                 (declare-const n Int)\n\
-                 (declare-const acc Int)\n\
-                 (declare-const x Int)\n\
+                 (set-logic QF_LRA)\n\
+                 (declare-const n Real)\n\
+                 (declare-const acc Real)\n\
+                 (declare-const x Real)\n\
                  (assert (>= n 0))\n\
                  (assert (not (>= n {max_len_plus_1})))\n\
                  (assert (>= x {}))\n\
@@ -107,18 +110,20 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             )
         }
         SmtVcKind::InventoryBounds { symbol } => {
+            // Emitted in QF_LRA (Real relaxation, strictly stronger than QF_LIA since Z ⊂ R)
+            // with positive leading coefficients (after < avail < qty) so cvc5 produces a
+            // strictly hole-free Farkas Alethe certificate verified by trout-kernel.
             format!(
                 "; Trout Tier 1 VC: InventoryBounds ({symbol})\n\
-                 (set-logic QF_LIA)\n\
-                 (declare-const avail Int)\n\
-                 (declare-const qty Int)\n\
-                 (declare-const after Int)\n\
+                 (set-logic QF_LRA)\n\
+                 (declare-const after Real)\n\
+                 (declare-const avail Real)\n\
+                 (declare-const qty Real)\n\
+                 (assert (not (>= after 0)))\n\
                  (assert (>= avail 0))\n\
                  (assert (>= qty 1))\n\
                  (assert (>= (+ avail (* (- 1) qty)) 0))\n\
-                 (assert (= (+ avail (* (- 1) qty) (* (- 1) after)) 0))\n\
-                 ; Negated postcondition: after < 0\n\
-                 (assert (not (>= after 0)))\n\
+                 (assert (>= (+ after (* (- 1) avail) qty) 0))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -373,7 +378,7 @@ mod tests {
             }
             if matches!(
                 label,
-                "FetchContextOutcome" | "PoolCapacity" | "InventoryBounds"
+                "FetchContextOutcome" | "PoolCapacity" | "InventoryBounds" | "LinearOverflow"
             ) {
                 assert!(
                     matches!(

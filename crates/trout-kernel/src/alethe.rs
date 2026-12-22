@@ -943,6 +943,8 @@ fn verify_rule(
         "eq_congruent_pred" => verify_eq_congruent_pred(&lits),
         "resolution" | "th_resolution" => verify_resolution(clause, premises, args),
         "la_generic" => verify_la_generic(clause, premises, args),
+        "la_mult_pos" => verify_la_mult(target, true),
+        "la_mult_neg" => verify_la_mult(target, false),
         "la_totality" => {
             if lits.len() == 2
                 && let (SExpr::List(a), SExpr::List(b)) = (&lits[0], &lits[1])
@@ -1411,6 +1413,15 @@ fn parse_rat_atom(s: &str) -> Result<Rat, KernelError> {
     if let Ok(n) = s.parse::<i128>() {
         return Ok(Rat::from_int(n));
     }
+    if let Some((num_s, den_s)) = s.split_once('/') {
+        let num = num_s
+            .parse::<i128>()
+            .map_err(|_| invalid(&format!("invalid rational numerator `{s}`")))?;
+        let den = den_s
+            .parse::<i128>()
+            .map_err(|_| invalid(&format!("invalid rational denominator `{s}`")))?;
+        return Rat::new(num, den);
+    }
     if let Some((int_part, frac_part)) = s.split_once('.') {
         let neg = int_part.starts_with('-');
         let digits = format!("{}{}", int_part.trim_start_matches('-'), frac_part);
@@ -1762,6 +1773,72 @@ fn verify_comp_simplify(target: &SExpr) -> Result<(), KernelError> {
         Ok(())
     } else {
         Err(invalid("`comp_simplify` sides are NOT equivalent"))
+    }
+}
+
+/// Sound `la_mult_pos` / `la_mult_neg`:
+/// Verifies `(=> (and (< c 0) (op1 a b)) (op2 (* c a) (* c b)))` (and `> c 0` for pos).
+fn verify_la_mult(target: &SExpr, is_pos: bool) -> Result<(), KernelError> {
+    let SExpr::List(imp) = target else {
+        return Err(invalid("`la_mult` requires `(=> (and cond rel1) rel2)`"));
+    };
+    if imp.len() != 3 || imp[0].as_atom() != Some("=>") {
+        return Err(invalid("`la_mult` requires implication `(=> ...)`"));
+    }
+    let SExpr::List(conj) = &imp[1] else {
+        return Err(invalid("`la_mult` antecedent must be `(and cond rel1)`"));
+    };
+    if conj.len() != 3 || conj[0].as_atom() != Some("and") {
+        return Err(invalid("`la_mult` antecedent must be `(and cond rel1)`"));
+    }
+    let SExpr::List(cond) = &conj[1] else {
+        return Err(invalid("`la_mult` sign condition must be a comparison"));
+    };
+    if cond.len() != 3 {
+        return Err(invalid("`la_mult` sign condition invalid"));
+    }
+    let c = match (is_pos, cond[0].as_atom()) {
+        (true, Some(">")) if parse_rat(&cond[2]).ok() == Some(Rat::ZERO) => parse_rat(&cond[1])?,
+        (true, Some("<")) if parse_rat(&cond[1]).ok() == Some(Rat::ZERO) => parse_rat(&cond[2])?,
+        (false, Some("<")) if parse_rat(&cond[2]).ok() == Some(Rat::ZERO) => parse_rat(&cond[1])?,
+        (false, Some(">")) if parse_rat(&cond[1]).ok() == Some(Rat::ZERO) => parse_rat(&cond[2])?,
+        _ => return Err(invalid("`la_mult` sign condition does not match rule sign")),
+    };
+    if (is_pos && !c.is_pos()) || (!is_pos && !c.is_neg()) {
+        return Err(invalid("`la_mult` constant sign check failed"));
+    }
+    let (SExpr::List(r1), SExpr::List(r2)) = (&conj[2], &imp[2]) else {
+        return Err(invalid("`la_mult` relations must be comparisons"));
+    };
+    if r1.len() != 3 || r2.len() != 3 {
+        return Err(invalid("`la_mult` relations must be binary"));
+    }
+    let op1 = r1[0].as_atom().unwrap_or("");
+    let op2 = r2[0].as_atom().unwrap_or("");
+    let op_ok = if is_pos {
+        matches!(op1, "<" | "<=" | ">" | ">=" | "=") && op1 == op2
+    } else {
+        matches!(
+            (op1, op2),
+            ("<", ">") | ("<=", ">=") | (">", "<") | (">=", "<=") | ("=", "=")
+        )
+    };
+    if !op_ok {
+        return Err(invalid("`la_mult` comparison direction mismatch"));
+    }
+    let p1 = poly_sub(&parse_poly(&r1[1])?, &parse_poly(&r1[2])?)?;
+    let p2 = poly_sub(&parse_poly(&r2[1])?, &parse_poly(&r2[2])?)?;
+    let mut scaled = BTreeMap::new();
+    for (m, coeff) in &p1 {
+        let v = coeff.mul(c)?;
+        if !v.is_zero() {
+            scaled.insert(m.clone(), v);
+        }
+    }
+    if p2 == scaled {
+        Ok(())
+    } else {
+        Err(invalid("`la_mult` scaled polynomials do not match"))
     }
 }
 
