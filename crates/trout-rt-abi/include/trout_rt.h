@@ -1,0 +1,32 @@
+#ifndef TROUT_RT_H
+#define TROUT_RT_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void trout_rt_print_i64(int64_t value);
+void trout_rt_print_f64(double value);
+void trout_rt_print_str(const char *terminated);
+void trout_rt_print_bytes(const int64_t *words, int64_t length);
+void trout_rt_trap(int64_t code);
+
+/* The caller supplies the initialized, aligned frame of this poll function.
+ * The callback runs synchronously with exclusive access to the frame and five
+ * output words. It must not retain these pointers or unwind across the ABI. */
+typedef void (*trout_rt_poll)(int64_t *frame, int64_t event, int64_t child,
+                              int64_t value, int64_t out[5]);
+typedef struct { int64_t tag, value; } trout_rt_result; /* 0 = Ok, 1 = Err, 2 = invalid input */
+typedef struct { uint32_t delay_ms; int64_t value; uint32_t is_error, cancel_ms; } trout_rt_child;
+
+trout_rt_result trout_rt_drive_sim(trout_rt_poll poll, int64_t *frame, size_t pool_bytes,
+                                   uint64_t seed, trout_rt_child first, trout_rt_child second);
+/* ipv4 uses network numeric order, e.g. 0x7f000001 for 127.0.0.1. */
+trout_rt_result trout_rt_drive_os(trout_rt_poll poll, int64_t *frame, size_t pool_bytes,
+                                  uint32_t ipv4, uint16_t port, uint32_t deadline_ms);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

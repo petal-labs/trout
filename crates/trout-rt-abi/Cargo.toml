@@ -1,0 +1,18 @@
+[package]
+name = "trout-rt-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "trout_rt"
+crate-type = ["staticlib"]
+
+[dependencies]
+trout-runtime = { path = "../trout-runtime" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

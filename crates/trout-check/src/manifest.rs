@@ -149,7 +149,7 @@ pub fn resolve_project(manifest_or_dir: &Path) -> Result<ResolvedProject, Manife
         message: format!("failed reading `{}`: {e}", manifest_path.display()),
     })?;
     let manifest = TroutManifest::parse_toml(&toml_src)?;
-    let entry_path = root_dir.join(&manifest.entry);
+    let entry_path = crate::paths::manifest_entry(&root_dir, &manifest.entry);
     let src_root = entry_path
         .parent()
         .unwrap_or(root_dir.as_path())
@@ -183,7 +183,10 @@ fn visit_module(
     visiting: &mut Vec<PathBuf>,
     ordered: &mut Vec<(PathBuf, String, SourceFile)>,
 ) -> Result<(), ManifestError> {
-    let canon = path.to_path_buf();
+    let canon = path.canonicalize().map_err(|e| ManifestError {
+        code: "E0150",
+        message: format!("failed resolving module `{}`: {e}", path.display()),
+    })?;
     if visited.contains(&canon) {
         return Ok(());
     }

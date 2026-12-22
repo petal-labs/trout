@@ -2,6 +2,8 @@
 //! slice+pool kernels AND general structs, enums, `match`, `?`, loops, recursion, `f64`,
 //! and monomorphized generics) to native host machine code (`.o`) via Cranelift with zero `unsafe`.
 
+mod darwin;
+
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, types,
@@ -12,6 +14,7 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+use trout_check::TargetProfile;
 use trout_mir::{MirBinOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType};
 
 #[derive(Debug)]
@@ -53,6 +56,13 @@ struct RuntimeHelpers {
 
 /// Compiles a shared `MirModule` into a native host `.o` object file via Cranelift.
 pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, CraneliftError> {
+    compile_mir_to_object_for_target(mir, TargetProfile::host().map_err(err)?)
+}
+
+pub fn compile_mir_to_object_for_target(
+    mir: &MirModule,
+    target: TargetProfile,
+) -> Result<CraneliftArtifact, CraneliftError> {
     let start = Instant::now();
 
     let mut flag_builder = settings::builder();
@@ -63,8 +73,20 @@ pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, Crane
         .set("is_pic", "true")
         .map_err(|e| err(format!("failed setting is_pic: {e}")))?;
 
-    let isa_builder =
-        cranelift_native::builder().map_err(|msg| err(format!("unsupported host ISA: {msg}")))?;
+    for (name, value) in [
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "inline"),
+    ] {
+        flag_builder
+            .set(name, value)
+            .map_err(|e| err(e.to_string()))?;
+    }
+    let triple = target
+        .triple
+        .parse()
+        .map_err(|_| err("invalid target triple".into()))?;
+    let isa_builder = cranelift_codegen::isa::lookup(triple)
+        .map_err(|e| err(format!("unsupported ISA for {}: {e}", target.triple)))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| err(format!("failed building host ISA: {e}")))?;
@@ -228,12 +250,7 @@ pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, Crane
         )?;
         clif_ir.push_str(&format!("; --- {} ---\n{}\n", mfn.export_name, ctx.func));
 
-        module.define_function(id, &mut ctx).map_err(|e| {
-            err(format!(
-                "define_function `{}` failed: {e:?}\nCLIF:\n{}",
-                mfn.export_name, ctx.func
-            ))
-        })?;
+        darwin::define(&mut module, id, &mut ctx, target)?;
     }
 
     let product = module.finish();
@@ -388,7 +405,7 @@ fn lower_fn_to_clif(
                     builder.def_var(vars[dst], ext);
                 }
                 MirStmt::StackAllocWords { dst, words } => {
-                    let byte_size = ((*words).max(1) * 8) as u32;
+                    let byte_size = stack_bytes(*words)?;
                     let ss = builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         byte_size,
@@ -407,7 +424,7 @@ fn lower_fn_to_clif(
                         24,
                         3,
                     ));
-                    let arena_bytes = ((*buf_words).max(1) * 8) as u32;
+                    let arena_bytes = stack_bytes(*buf_words)?;
                     let arena_ss = builder.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         arena_bytes,
@@ -711,6 +728,13 @@ fn eval_operand_ptr(
             .map(|&v| builder.use_var(v))
             .ok_or_else(|| err(format!("unknown MIR ptr local `{name}`"))),
     }
+}
+
+fn stack_bytes(words: u64) -> Result<u32, CraneliftError> {
+    u32::try_from(words.max(1))
+        .ok()
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| err("native stack slot too large".into()))
 }
 
 fn err(message: String) -> CraneliftError {

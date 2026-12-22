@@ -6,6 +6,8 @@
 //!    body-dependent `! Async` `FutureFrame` sizes so editing an async callee body
 //!    rebuilds caller layouts WITHOUT invalidating valid caller proofs!
 
+mod atomic;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -165,13 +167,26 @@ impl TroutDb {
 
     /// Computes a deterministic content-addressed key for caching a compiled native object.
     pub fn object_cache_key(&self, backend: &str, lto_mode: &str, mir_fingerprint: &str) -> String {
+        self.object_key_for_triple(
+            trout_check::TargetProfile::host().map_or(std::env::consts::ARCH, |t| t.triple),
+            backend,
+            lto_mode,
+            mir_fingerprint,
+        )
+    }
+
+    fn object_key_for_triple(
+        &self,
+        triple: &str,
+        backend: &str,
+        lto_mode: &str,
+        mir_fingerprint: &str,
+    ) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-object-cache-v1\0");
+        h.update(b"trout-object-cache-v2\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
-        h.update(std::env::consts::ARCH.as_bytes());
-        h.update(b"-");
-        h.update(std::env::consts::OS.as_bytes());
+        h.update(triple.as_bytes());
         h.update(b"\0");
         h.update(backend.as_bytes());
         h.update(b"\0");
@@ -194,6 +209,26 @@ impl TroutDb {
         F: FnOnce() -> Result<Vec<u8>, E>,
     {
         let key = self.object_cache_key(backend, lto_mode, mir_fingerprint);
+        self.cached_object(key, compute)
+    }
+
+    pub fn query_object_for_target<E>(
+        &mut self,
+        target: trout_check::TargetProfile,
+        backend: &str,
+        lto_mode: &str,
+        mir_fingerprint: &str,
+        compute: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<(Vec<u8>, bool), E> {
+        let key = self.object_key_for_triple(target.triple, backend, lto_mode, mir_fingerprint);
+        self.cached_object(key, compute)
+    }
+
+    fn cached_object<E>(
+        &mut self,
+        key: String,
+        compute: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<(Vec<u8>, bool), E> {
         if let Some(bytes) = self.load_disk_object(&key) {
             self.metrics.disk_object_hits += 1;
             return Ok((bytes, true));
@@ -366,11 +401,7 @@ impl TroutDb {
             tier.as_str()
         );
         let final_path = proofs_dir.join(format!("{hex}.proof"));
-        let tmp_path = proofs_dir.join(format!("{hex}.proof.tmp.{}", std::process::id()));
-        if fs::write(&tmp_path, body).is_err() {
-            return false;
-        }
-        fs::rename(&tmp_path, &final_path).is_ok()
+        atomic::replace(&final_path, body.as_bytes()).is_ok()
     }
 
     fn object_entry_mac(key: &str, bytes: &[u8]) -> String {
@@ -388,8 +419,12 @@ impl TroutDb {
         let dir = self.disk_cache_dir.as_ref()?;
         let hex = key.strip_prefix("sha256:").unwrap_or(key);
         let obj_dir = dir.join("objects");
-        let bytes = fs::read(obj_dir.join(format!("{hex}.o"))).ok()?;
         let mac_text = fs::read_to_string(obj_dir.join(format!("{hex}.mac"))).ok()?;
+        let blob = mac_text.trim().strip_prefix("sha256:")?;
+        if blob.len() != 64 || !blob.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes = fs::read(obj_dir.join(format!("{blob}.o"))).ok()?;
         let expected = Self::object_entry_mac(key, &bytes);
         if mac_text.trim() == expected {
             Some(bytes)
@@ -408,14 +443,13 @@ impl TroutDb {
         }
         let hex = key.strip_prefix("sha256:").unwrap_or(key);
         let mac = Self::object_entry_mac(key, bytes);
-        let pid = std::process::id();
-        let tmp_o = obj_dir.join(format!("{hex}.o.tmp.{pid}"));
-        let tmp_m = obj_dir.join(format!("{hex}.mac.tmp.{pid}"));
-        if fs::write(&tmp_o, bytes).is_err() || fs::write(&tmp_m, format!("{mac}\n")).is_err() {
-            return false;
-        }
-        fs::rename(&tmp_o, obj_dir.join(format!("{hex}.o"))).is_ok()
-            && fs::rename(&tmp_m, obj_dir.join(format!("{hex}.mac"))).is_ok()
+        // Publish the immutable content first, then switch the index in a single rename.
+        // Concurrent writers cannot pair one writer's bytes with another writer's metadata.
+        let blob = mac
+            .strip_prefix("sha256:")
+            .expect("object_entry_mac format");
+        atomic::replace(&obj_dir.join(format!("{blob}.o")), bytes).is_ok()
+            && atomic::replace(&obj_dir.join(format!("{hex}.mac")), mac.as_bytes()).is_ok()
     }
 
     /// Queries the Layout / Codegen Graph for an `! Async` function's `FutureFrame` layout.

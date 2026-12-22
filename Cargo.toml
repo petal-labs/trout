@@ -8,6 +8,7 @@ members = [
     "crates/trout-mir",
     "crates/trout-lir",
     "crates/trout-runtime",
+    "crates/trout-rt-abi",
     "crates/trout-verify",
     "crates/trout-cranelift",
     "crates/trout-llvm",

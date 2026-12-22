@@ -1,0 +1,20 @@
+fn fill(mut p: @stack, n: i64) -> Slice[i64] @p ! Alloc(p)
+  req p.remaining() >= layout_of[i64](n)
+{
+    let mut xs = p.alloc_slice[i64](n, 0)
+    xs[0] = 111
+    xs[n - 1] = 123
+    xs.freeze()
+}
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(131072)
+    let values = fill(mut p, 8192)
+    println(values[0] + values[8191])
+    let label = match fmt::concat(mut p, "o", "k") {
+        Ok(s) => s,
+        Err(_) => "full",
+    }
+    println(label)
+    0
+}

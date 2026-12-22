@@ -33,11 +33,17 @@ pub struct AsyncFrameLayout {
 }
 
 pub fn primitive_layout(name: &str) -> Option<TypeLayout> {
+    // Both supported targets use the frozen LP64 arithmetic and pool layout.
+    primitive_layout_for_target(name, crate::TargetProfile::LINUX_X64)
+}
+
+pub fn primitive_layout_for_target(name: &str, target: crate::TargetProfile) -> Option<TypeLayout> {
     Some(match name {
+        "usize" => target.pointer,
         "bool" | "i8" | "u8" => TypeLayout { size: 1, align: 1 },
         "i16" | "u16" => TypeLayout { size: 2, align: 2 },
         "i32" | "u32" | "f32" | "char" => TypeLayout { size: 4, align: 4 },
-        "i64" | "u64" | "usize" | "f64" => TypeLayout { size: 8, align: 8 },
+        "i64" | "u64" | "f64" => TypeLayout { size: 8, align: 8 },
         "unit" => TypeLayout { size: 0, align: 1 },
         // Standard fat views / pool handles
         "Str" | "Bytes" | "Slice" | "MutSlice" => TypeLayout { size: 16, align: 8 },

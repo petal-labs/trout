@@ -37,6 +37,18 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lld
 
+      - name: Verify native host, live solver, and standalone runtime archive
+        env:
+          EXPECTED_ARCH: ${{ runner.os == 'macOS' && 'arm64' || 'x86_64' }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          cvc5 --version
+          cargo build --locked -p trout-rt-abi -p trout-cli
+          test -s target/debug/libtrout_rt.a
+          cp target/debug/trout "$RUNNER_TEMP/trout"
+          "$RUNNER_TEMP/trout" build --bin --release --lto=thin -o "$RUNNER_TEMP/large-pool" crates/trout-cli/tests/fixtures/large_pool.tr
+          test "$("$RUNNER_TEMP/large-pool")" = "$(printf '234\nok')"
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
