@@ -39,7 +39,19 @@ pub enum SmtVcKind {
     },
 }
 
+fn smt_int(v: i128) -> String {
+    if v < 0 {
+        format!("(- {})", v.unsigned_abs())
+    } else {
+        v.to_string()
+    }
+}
+
 /// Generates a deterministic, self-contained SMT-LIB2 verification condition script.
+///
+/// Linear arithmetic VCs (`QF_LIA`) are emitted in canonical `(>= <linear-vars> <const>)`
+/// normal form so `cvc5 1.3.2`'s Alethe proof generator produces strictly hole-free
+/// certificates (avoiding internal `ARITH_POLY_NORM_REL` preprocessing holes).
 pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
     match vc {
         SmtVcKind::LinearOverflow {
@@ -48,21 +60,29 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             elem_min,
             elem_max,
         } => {
+            let neg_min_coeff = smt_int(-elem_min);
+            let max_coeff = smt_int(*elem_max);
+            let min_bound_gt = -(i64::MIN as i128) + 1;
+            let max_bound_gt = (i64::MAX as i128) + 1;
             format!(
                 "; Trout Tier 1 VC: LinearOverflow ({symbol})\n\
                  (set-logic QF_LIA)\n\
                  (declare-const n Int)\n\
                  (declare-const acc Int)\n\
                  (declare-const x Int)\n\
-                 (assert (and (>= n 0) (<= n {max_len})))\n\
-                 (assert (and (>= x {elem_min}) (<= x {elem_max})))\n\
-                 (assert (and (>= acc (* {elem_min} n)) (<= acc (* {elem_max} n))))\n\
+                 (assert (>= n 0))\n\
+                 (assert (>= (* (- 1) n) {}))\n\
+                 (assert (>= x {}))\n\
+                 (assert (>= (* (- 1) x) {}))\n\
+                 (assert (>= (+ (* {neg_min_coeff} n) acc) 0))\n\
+                 (assert (>= (+ (* {max_coeff} n) (* (- 1) acc)) 0))\n\
                  ; Negated safety obligation: acc + x overflows signed 64-bit integer\n\
-                 (assert (or (< (+ acc x) {}) (> (+ acc x) {})))\n\
+                 (assert (or (>= (+ (* (- 1) acc) (* (- 1) x)) {min_bound_gt}) (>= (+ acc x) {max_bound_gt})))\n\
                  (check-sat)\n\
                  (get-proof)\n",
-                i64::MIN,
-                i64::MAX
+                smt_int(-max_len),
+                smt_int(*elem_min),
+                smt_int(-elem_max),
             )
         }
         SmtVcKind::PoolCapacity {
@@ -76,10 +96,10 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (set-logic QF_LIA)\n\
                  (declare-const n Int)\n\
                  (declare-const p_rem Int)\n\
-                 (assert (<= 0 n))\n\
-                 (assert (<= (+ (* {elem_size} n) {overhead}) p_rem))\n\
+                 (assert (>= n 0))\n\
+                 (assert (>= (+ (* (- {elem_size}) n) p_rem) {overhead}))\n\
                  ; Negated allocation safety: p_rem < layout_bytes(n)\n\
-                 (assert (not (<= (+ (* {elem_size} n) {overhead}) p_rem)))\n\
+                 (assert (not (>= (+ (* (- {elem_size}) n) p_rem) {overhead})))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -91,13 +111,13 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (declare-const avail Int)\n\
                  (declare-const qty Int)\n\
                  (declare-const after Int)\n\
-                 (assert (<= 0 avail))\n\
-                 (assert (<= 1 qty))\n\
-                 (assert (<= qty avail))\n\
-                 (assert (<= after (- avail qty)))\n\
-                 (assert (<= (- avail qty) after))\n\
-                 ; Negated postcondition: after <= -1\n\
-                 (assert (<= after (- 1)))\n\
+                 (assert (>= avail 0))\n\
+                 (assert (>= qty 1))\n\
+                 (assert (>= (+ avail (* (- 1) qty)) 0))\n\
+                 (assert (>= (+ avail (* (- 1) qty) (* (- 1) after)) 0))\n\
+                 (assert (>= (+ (* (- 1) avail) qty after) 0))\n\
+                 ; Negated postcondition: after <= -1 (i.e. -after >= 1)\n\
+                 (assert (>= (* (- 1) after) 1))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -290,6 +310,15 @@ mod tests {
                 }),
             ),
             (
+                "LinearOverflow",
+                emit_smtlib2_vc(&SmtVcKind::LinearOverflow {
+                    symbol: "math.prefix::prefix_sums".into(),
+                    max_len: 1_000_000,
+                    elem_min: -1_000_000,
+                    elem_max: 1_000_000,
+                }),
+            ),
+            (
                 "FetchContextOutcome",
                 emit_smtlib2_vc(&SmtVcKind::FetchContextOutcome {
                     symbol: "agent.planner::fetch_context".into(),
@@ -341,7 +370,10 @@ mod tests {
                     }
                 }
             }
-            if label == "FetchContextOutcome" || label == "PoolCapacity" {
+            if matches!(
+                label,
+                "FetchContextOutcome" | "PoolCapacity" | "InventoryBounds"
+            ) {
                 assert!(
                     matches!(
                         status,
