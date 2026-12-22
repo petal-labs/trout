@@ -62,14 +62,22 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             elem_max,
         } => {
             // Emitted in QF_LRA (Real relaxation, strictly stronger than QF_LIA since Z ⊂ R)
-            // with positive leading coefficients in declaration order so cvc5 emits hole-free
-            // pure Farkas Alethe proofs.
-            let neg_min_coeff = smt_int(-elem_min);
-            let max_coeff = smt_int(*elem_max);
+            // with monic (+1) leading coefficients in declaration order so cvc5 emits strictly
+            // hole-free pure Farkas Alethe proofs.
             let max_len_plus_1 = smt_int(max_len + 1);
             let elem_max_plus_1 = smt_int(elem_max + 1);
             let min_i64 = smt_int(i64::MIN as i128);
             let max_bound_gt = (i64::MAX as i128) + 1;
+            let acc_lower = if *elem_min < 0 {
+                format!("(>= (+ n (* (/ 1 {}) acc)) 0)", -elem_min)
+            } else {
+                format!("(>= (+ acc (* {} n)) 0)", smt_int(-elem_min))
+            };
+            let acc_upper = if *elem_max > 0 {
+                format!("(>= (+ n (* (/ (- 1) {}) acc)) 0)", elem_max)
+            } else {
+                format!("(>= (+ (* {} n) (* (- 1) acc)) 0)", smt_int(*elem_max))
+            };
             format!(
                 "; Trout Tier 1 VC: LinearOverflow ({symbol})\n\
                  (set-logic QF_LRA)\n\
@@ -80,8 +88,8 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (assert (not (>= n {max_len_plus_1})))\n\
                  (assert (>= x {}))\n\
                  (assert (not (>= x {elem_max_plus_1})))\n\
-                 (assert (>= (+ (* {neg_min_coeff} n) acc) 0))\n\
-                 (assert (>= (+ (* {max_coeff} n) (* (- 1) acc)) 0))\n\
+                 (assert {acc_lower})\n\
+                 (assert {acc_upper})\n\
                  ; Negated safety obligation: acc + x overflows signed 64-bit integer\n\
                  (assert (or (not (>= (+ acc x) {min_i64})) (>= (+ acc x) {max_bound_gt})))\n\
                  (check-sat)\n\
