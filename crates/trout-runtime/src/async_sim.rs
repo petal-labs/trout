@@ -180,6 +180,7 @@ impl SimTrace {
 /// `Async`, `Clock`, `Rand`, and `Net` effects with zero wall-clock sleeps.
 #[derive(Debug)]
 pub struct SimRuntime {
+    files: crate::standard_io::FileTable,
     seed: u64,
     rng: SimRng,
     now_ms: u64,
@@ -189,8 +190,13 @@ pub struct SimRuntime {
 }
 
 impl SimRuntime {
+    pub fn files_mut(&mut self) -> &mut crate::standard_io::FileTable {
+        &mut self.files
+    }
+
     pub fn seeded(seed: u64) -> Self {
         Self {
+            files: crate::standard_io::FileTable::simulated(),
             seed,
             rng: SimRng::seeded(seed),
             now_ms: 0,

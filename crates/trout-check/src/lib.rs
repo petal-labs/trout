@@ -5,6 +5,7 @@ pub mod layout;
 pub mod lock;
 pub mod manifest;
 pub mod paths;
+pub mod stdlib;
 pub mod target;
 
 pub use target::TargetProfile;
@@ -167,3 +168,6 @@ mod tests {
         assert!(out.diagnostics.iter().any(|d| d.code == "E0311"));
     }
 }
+
+mod linear;
+mod system_effects;

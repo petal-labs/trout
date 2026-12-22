@@ -79,6 +79,9 @@ pub fn main() -> i64 ! IO {
 - **Scoped `dyn Spec` & `Box[dyn Spec] @p`:** Polymorphic dispatch uses zero-GC 2-word static-vtable fat pointers (`[type_tag, data_ptr]`)—either scoped on the stack or allocated inside a caller's `@stack` pool.
 
 ### Explicit Side-Effects & Deterministic Execution
+
+The toolchain ships Trout modules for text, numeric formatting, slices, collections, math, JSON, streams, files, and the process environment. See the [standard library guide](docs/standard-library.md).
+
 - **Capabilities in the type signature:** Side effects (`! IO`, `! Net`, `! Alloc(p)`, `! Mem`, `! Async`, `! FFI`) are explicit and statically checked. Pure functions are guaranteed side-effect-free.
 - **Predictable arithmetic:** Default integer operations are overflow-checked, with explicit wrapping (`+%`, `-%`, `*%`), saturating (`+|`, `-|`, `*|`), and checked (`+?`, `-?`, `*?`) operators plus strict deterministic IEEE-754 `f64` (no `-ffast-math`).
 - **Built-in Deterministic Simulation Testing (DST):** Structured stackless `! Async` (`async scope`, `p.try_split`, `s.try_join`) shares the same `TaskPool` completion-before-reclaim engine across both real OS networking and seeded virtual-time simulation (`@sim_test` / `trout sim --seed`), making concurrency bugs deterministically reproducible.

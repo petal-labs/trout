@@ -98,16 +98,19 @@ fn load_db(paths: &[String]) -> Result<TroutDb, String> {
         let mut db = TroutDb::new();
         db.policy = proj.manifest.verifier_policy();
         db.trust_modules = proj.manifest.trust_modules;
-        for (fp, src, _) in proj.files {
-            db.set_file(fp.display().to_string(), src)?;
-        }
+        db.set_resolved_files(proj.files);
         return Ok(db);
     }
     let mut db = TroutDb::new();
-    for p in paths {
-        let src = fs::read_to_string(p).map_err(|e| format!("failed to read `{p}`: {e}"))?;
-        db.set_file(p.clone(), src)?;
-    }
+    let sources = paths
+        .iter()
+        .map(|p| {
+            fs::read_to_string(p)
+                .map(|src| (p.clone(), src))
+                .map_err(|e| format!("failed to read `{p}`: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    db.set_files(sources)?;
     Ok(db)
 }
 
@@ -1154,7 +1157,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     // Discover `@test` and `@sim_test` functions across the workspace
     let mut unit_test_names: Vec<String> = Vec::new();
     let mut sim_test_names: Vec<String> = Vec::new();
-    for f in &files {
+    for f in db.root_files() {
         for item in &f.items {
             if let TopItemKind::Fn(decl) = &item.kind {
                 if item.attrs.iter().any(|a| a.name == "test") {
@@ -1177,7 +1180,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut failed = 0usize;
     let mut results_json: Vec<JsonVal> = Vec::new();
 
-    if !unit_test_names.is_empty() {
+    if total_tests > 0 {
         let mir = match lower_to_mir_with_tests("trout_test_mod", &files, &proven) {
             Ok(m) => m,
             Err(e) => {
@@ -1187,7 +1190,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         };
 
         let mut test_entries: Vec<(String, String, MirType)> = Vec::new();
-        for name in &unit_test_names {
+        for name in unit_test_names.iter().chain(&sim_test_names) {
             let export = format!("trout_{name}");
             let Some(mfn) = mir.functions.iter().find(|f| f.export_name == export) else {
                 eprintln!("error: `@test fn {name}` could not be lowered to MIR");
@@ -1227,7 +1230,8 @@ fn cmd_test(args: &[String]) -> ExitCode {
         };
 
         // Generate a single C test dispatcher invoking `test_entries[idx]` via argv[1].
-        let mut runner_c = String::from("#include <stdint.h>\n#include <stdlib.h>\n");
+        let mut runner_c = String::from(include_str!("../../trout-rt-abi/include/trout_rt.h"));
+        runner_c.push_str("\n#include <stdio.h>\n#include <stdlib.h>\n");
         for (_, export, rty) in &test_entries {
             match rty {
                 MirType::Unit => runner_c.push_str(&format!("extern void {export}(void);\n")),
@@ -1240,13 +1244,31 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 }
             }
         }
+        for (idx, (name, export, rty)) in test_entries.iter().enumerate() {
+            if sim_test_names.contains(name) {
+                let body = if *rty == MirType::Unit {
+                    format!("{export}(); return 0;")
+                } else {
+                    format!("return {export}();")
+                };
+                runner_c.push_str(&format!("static int64_t sim_{idx}(void) {{ {body} }}\n"));
+            }
+        }
         runner_c.push_str(
             "int main(int argc, char **argv) {\n\
                if (argc < 2) return 2;\n\
                int id = atoi(argv[1]);\n\
                switch (id) {\n",
         );
-        for (idx, (_, export, rty)) in test_entries.iter().enumerate() {
+        for (idx, (name, export, rty)) in test_entries.iter().enumerate() {
+            if sim_test_names.contains(name) {
+                runner_c.push_str(&format!(
+                    "    case {idx}: {{ TroutReplayResult r = trout_rt_sim_run(UINT64_C({seed}), sim_{idx});\n\
+                        printf(\"%llu %lld\\n\", (unsigned long long)r.elapsed_ms, (long long)r.deterministic);\n\
+                        return r.passed ? 0 : 1; }}\n"
+                ));
+                continue;
+            }
             match rty {
                 MirType::Unit => {
                     runner_c.push_str(&format!("    case {idx}: {export}(); return 0;\n"));
@@ -1301,15 +1323,35 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     }
                     let mut entry = BTreeMap::new();
                     entry.insert("name".into(), JsonVal::Str(name.clone()));
-                    entry.insert("kind".into(), JsonVal::Str("unit".into()));
+                    let sim = sim_test_names.contains(name);
+                    entry.insert(
+                        "kind".into(),
+                        JsonVal::Str(if sim { "sim" } else { "unit" }.into()),
+                    );
                     entry.insert(
                         "status".into(),
                         JsonVal::Str(if ok { "pass" } else { "fail" }.into()),
                     );
-                    entry.insert("exit_code".into(), JsonVal::Int(code as i128));
+                    if sim {
+                        entry.insert("seed".into(), JsonVal::Str(format!("0x{seed:x}")));
+                        let stats = stdout_s
+                            .lines()
+                            .last()
+                            .and_then(|line| line.split_once(' '));
+                        let elapsed = stats
+                            .and_then(|(ms, _)| ms.parse::<u64>().ok())
+                            .unwrap_or_default();
+                        entry.insert(
+                            "deterministic".into(),
+                            JsonVal::Bool(stats.is_some_and(|(_, d)| d == "1")),
+                        );
+                        entry.insert("elapsed_virtual_ms".into(), JsonVal::Int(elapsed.into()));
+                    } else {
+                        entry.insert("exit_code".into(), JsonVal::Int(code as i128));
+                        entry.insert("stdout".into(), JsonVal::Str(stdout_s));
+                        entry.insert("stderr".into(), JsonVal::Str(stderr_s));
+                    }
                     entry.insert("duration_us".into(), JsonVal::Int(dur_us));
-                    entry.insert("stdout".into(), JsonVal::Str(stdout_s));
-                    entry.insert("stderr".into(), JsonVal::Str(stderr_s));
                     results_json.push(JsonVal::Object(entry));
                 }
                 Err(e) => {
@@ -1319,55 +1361,17 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     }
                     let mut entry = BTreeMap::new();
                     entry.insert("name".into(), JsonVal::Str(name.clone()));
-                    entry.insert("kind".into(), JsonVal::Str("unit".into()));
+                    let sim = sim_test_names.contains(name);
+                    entry.insert(
+                        "kind".into(),
+                        JsonVal::Str(if sim { "sim" } else { "unit" }.into()),
+                    );
                     entry.insert("status".into(), JsonVal::Str("fail".into()));
                     entry.insert("stderr".into(), JsonVal::Str(e.to_string()));
                     results_json.push(JsonVal::Object(entry));
                 }
             }
         }
-    }
-
-    // Run deterministic `@sim_test` cases via `SimRuntime::seeded(seed)` (twice to prove determinism)
-    for name in &sim_test_names {
-        let t0 = Instant::now();
-        let (_, trace_a) = run_canonical_planner_sim(seed);
-        let (_, trace_b) = run_canonical_planner_sim(seed);
-        let dur_us = t0.elapsed().as_micros() as i128;
-        let deterministic = trace_a == trace_b;
-        let ok = deterministic && trace_a.reclaim_after_ack && trace_a.leaked_handles == 0;
-        if ok {
-            passed += 1;
-            if !json {
-                println!(
-                    "  sim_test {name} ... ok (seed=0x{seed:x}, deterministic={deterministic}, elapsed={}ms, {dur_us}us)",
-                    trace_a.elapsed_virtual_ms
-                );
-            }
-        } else {
-            failed += 1;
-            if !json {
-                println!(
-                    "  sim_test {name} ... FAILED (seed=0x{seed:x}, deterministic={deterministic}, leaked={})",
-                    trace_a.leaked_handles
-                );
-            }
-        }
-        let mut entry = BTreeMap::new();
-        entry.insert("name".into(), JsonVal::Str(name.clone()));
-        entry.insert("kind".into(), JsonVal::Str("sim".into()));
-        entry.insert(
-            "status".into(),
-            JsonVal::Str(if ok { "pass" } else { "fail" }.into()),
-        );
-        entry.insert("seed".into(), JsonVal::Str(format!("0x{seed:x}")));
-        entry.insert("deterministic".into(), JsonVal::Bool(deterministic));
-        entry.insert(
-            "elapsed_virtual_ms".into(),
-            JsonVal::Int(trace_a.elapsed_virtual_ms as i128),
-        );
-        entry.insert("duration_us".into(), JsonVal::Int(dur_us));
-        results_json.push(JsonVal::Object(entry));
     }
 
     if json {
@@ -1831,7 +1835,18 @@ fn cmd_query(args: &[String]) -> ExitCode {
         "layout" => {
             let mut obj = BTreeMap::new();
             let mut structs = BTreeMap::new();
+            let requested: std::collections::BTreeSet<_> = db
+                .root_files()
+                .flat_map(|f| &f.items)
+                .filter_map(|item| match &item.kind {
+                    TopItemKind::Struct(s) => Some(&s.name),
+                    _ => None,
+                })
+                .collect();
             for (name, l) in &checked.struct_layouts {
+                if name.starts_with("std__") && !requested.contains(name) {
+                    continue;
+                }
                 let mut s = BTreeMap::new();
                 s.insert("size".into(), JsonVal::Int(l.size as i128));
                 s.insert("align".into(), JsonVal::Int(l.align as i128));

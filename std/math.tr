@@ -1,0 +1,72 @@
+const INFINITY_BITS: i64 = 9218868437227405312
+
+const NAN_BITS: i64 = 9221120237041090560
+
+fn magnitude(bits: i64) -> i64 {
+    if bits < 0 {
+        bits -% i64::MIN
+    } else {
+        bits
+    }
+}
+
+pub fn is_nan(x: f64) -> bool {
+    magnitude(core::bits(x)) > INFINITY_BITS
+}
+
+pub fn is_finite(x: f64) -> bool {
+    magnitude(core::bits(x)) < INFINITY_BITS
+}
+
+pub fn canonical(x: f64) -> f64 {
+    if is_nan(x) {
+        core::from_bits(NAN_BITS)
+    } else {
+        x
+    }
+}
+
+pub fn abs(x: f64) -> f64 {
+    canonical(core::from_bits(magnitude(core::bits(x))))
+}
+
+pub fn min(x: f64, y: f64) -> f64 {
+    if is_nan(x) {
+        return canonical(y)
+    }
+    if is_nan(y) || x < y {
+        return x
+    }
+    if x == y && core::bits(x) < 0 {
+        return x
+    }
+    y
+}
+
+pub fn max(x: f64, y: f64) -> f64 {
+    if is_nan(x) {
+        return canonical(y)
+    }
+    if is_nan(y) || x > y {
+        return x
+    }
+    if x == y && core::bits(x) >= 0 {
+        return x
+    }
+    y
+}
+
+pub fn sqrt(x: f64) -> f64 {
+    canonical(core::sqrt(x))
+}
+
+pub fn mul_add(x: f64, y: f64, z: f64) -> f64 {
+    canonical(core::mul_add(x, y, z))
+}
+
+@test
+fn math_edges() {
+    assert(is_nan(sqrt(-1.0)))
+    assert(is_finite(mul_add(2.0, 3.0, 1.0)))
+    assert_eq(core::bits(canonical(sqrt(-1.0))), 9221120237041090560)
+}

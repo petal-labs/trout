@@ -1,10 +1,6 @@
-use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
-use trout_runtime::{OsRuntime, SimRuntime, StackPool, TaskPool};
-
 type Poll = unsafe extern "C" fn(*mut i64, i64, i64, i64, *mut i64);
 
-use trout_runtime::compiled_abi::{Child, ScopeResult};
+use trout_runtime::compiled_abi::{self, Child, ScopeResult};
 
 // SAFETY contract of both exported drivers: frame is the exclusively borrowed, initialized
 // frame of poll, which writes at most five output words and retains neither pointer.
@@ -41,14 +37,7 @@ pub unsafe extern "C" fn trout_rt_drive_sim(
     }
     // SAFETY: the caller supplies the matching frame; the runtime calls poll synchronously.
     let step = unsafe { step(poll, frame) };
-    SimRuntime::seeded(seed)
-        .drive_compiled_scope(
-            &mut TaskPool::fixed(2),
-            &mut StackPool::new(pool_bytes),
-            [a, b],
-            step,
-        )
-        .into()
+    compiled_abi::sim(pool_bytes, seed, a, b, step)
 }
 
 /// # Safety
@@ -70,13 +59,5 @@ pub unsafe extern "C" fn trout_rt_drive_os(
     }
     // SAFETY: the caller supplies the matching frame; the runtime calls poll synchronously.
     let step = unsafe { step(poll, frame) };
-    let addr = SocketAddr::from((Ipv4Addr::from(ipv4), port));
-    OsRuntime::new(addr)
-        .drive_compiled_scope_os(
-            Duration::from_millis(deadline_ms.into()),
-            &mut TaskPool::fixed(2),
-            &mut StackPool::new(pool_bytes),
-            step,
-        )
-        .into()
+    compiled_abi::os(pool_bytes, ipv4, port, deadline_ms, step)
 }

@@ -1,0 +1,94 @@
+use std::text as shared
+
+pub fn slice(s: Str, lo: i64, hi: i64) -> Option[Str] {
+    core::view(s, lo, hi)
+}
+
+pub fn find(s: Str, needle: Str) -> i64 {
+    shared::find[Str](s, needle)
+}
+
+pub fn starts_with(s: Str, needle: Str) -> bool {
+    shared::matches_at[Str](s, needle, 0)
+}
+
+pub fn ends_with(s: Str, needle: Str) -> bool {
+    shared::matches_at[Str](s, needle, s.len - needle.len)
+}
+
+fn whitespace(c: i64) -> bool {
+    shared::space(c) || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+pub fn trim(s: Str) -> Str {
+    let mut lo = 0
+    let mut hi = s.len
+    while lo < hi && whitespace(shared::decode[Str](s, lo)) {
+        lo += shared::lead_width(core::octet(s, lo))
+    }
+    while hi > lo {
+        let mut start = hi - 1
+        while start > lo && core::octet(s, start) >= 128 && core::octet(s, start) < 192 {
+            start -= 1
+        }
+        if !whitespace(shared::decode[Str](s, start)) {
+            break
+        }
+        hi = start
+    }
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => s,
+    }
+}
+
+pub fn split(s: Str, delimiter: Str) -> Option[(Str, Str)] {
+    let at = find(s, delimiter)
+    if at < 0 {
+        return None
+    }
+    let head = match core::view(s, 0, at) {
+        Some(v) => v,
+        None => return None,
+    }
+    let tail = match core::view(s, at + delimiter.len, s.len) {
+        Some(v) => v,
+        None => return None,
+    }
+    Some((head, tail))
+}
+
+pub fn next_codepoint(s: Str, at: i64) -> Option[(i64, i64)] {
+    let scalar = shared::decode[Str](s, at)
+    if scalar < 0 {
+        return None
+    }
+    Some((scalar, at + shared::lead_width(core::octet(s, at))))
+}
+
+@test
+fn unicode_boundaries() {
+    assert_eq(trim("　🐟 "), "🐟")
+    assert_eq(find("abc", ""), 0)
+    assert(starts_with("é", "é"))
+    let pair = match split("猫/魚", "/") {
+        Some(x) => x,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let (left, right) = pair
+    assert_eq(left, "猫")
+    assert_eq(right, "魚")
+    let code = match next_codepoint(right, 0) {
+        Some(x) => x,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let (scalar, next) = code
+    assert_eq(scalar, 39770)
+    assert_eq(next, 3)
+}

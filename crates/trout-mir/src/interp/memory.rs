@@ -127,6 +127,47 @@ impl Machine<'_> {
         args: &[MVal],
     ) -> Result<Option<MVal>, InterpError> {
         let v = match (name, args) {
+            ("trout_rt_input", [op, ptr, len, arg, owner]) => {
+                let (id, n) = (
+                    ptr.as_ptr()?,
+                    usize::try_from(len.as_i64()?).map_err(|_| ierr("invalid buffer length"))?,
+                );
+                let buf = (0..n)
+                    .map(|i| self.byte_at(id, i))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let code = op.as_i64()?;
+                use trout_runtime::standard_io::Op;
+                if code == Op::Stdout as i64 || code == Op::Stderr as i64 {
+                    let dest = if code == Op::Stdout as i64 {
+                        &mut self.stdout_bytes
+                    } else {
+                        &mut self.stderr_bytes
+                    };
+                    dest.extend_from_slice(&buf);
+                    return Ok(Some(MVal::I64(n as i64)));
+                }
+                let owner = owner.as_ptr()?;
+                let root = self.views.get(&owner).map_or(owner, |(root, _)| *root);
+                MVal::I64(self.files.input(op.as_i64()?, &buf, arg.as_i64()?, root))
+            }
+            ("trout_rt_output", [op, ptr, len, arg]) => {
+                let (id, n) = (
+                    ptr.as_ptr()?,
+                    usize::try_from(len.as_i64()?).map_err(|_| ierr("invalid buffer length"))?,
+                );
+                let mut buf = (0..n)
+                    .map(|i| self.byte_at(id, i))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let count = self.files.output(op.as_i64()?, &mut buf, arg.as_i64()?);
+                for (i, byte) in buf.iter().take(count.max(0) as usize).enumerate() {
+                    self.store_byte(id, i, *byte)?;
+                }
+                MVal::I64(count)
+            }
+            ("trout_rt_release_files", [owner, _extent]) => {
+                self.files.release(owner.as_ptr()?, 1);
+                MVal::Unit
+            }
             ("trout_rt_utf8", [ptr, len]) => {
                 let id = ptr.as_ptr()?;
                 let n = usize::try_from(len.as_i64()?).map_err(|_| ierr("invalid byte length"))?;
@@ -161,6 +202,7 @@ impl Machine<'_> {
             }
             ("trout_rt_vm_drop", [owner]) => {
                 for p in self.mem[owner.as_ptr()?].split_off(1) {
+                    self.files.release(p.as_ptr()?, 1);
                     self.virtuals.remove(&p.as_ptr()?);
                 }
                 MVal::Unit

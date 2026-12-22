@@ -1,0 +1,272 @@
+//! A file has one owner. Passing it by value transfers ownership, while a
+//! borrowed function parameter can only be reborrowed.
+use crate::checker::CheckDiagnostic;
+use std::collections::BTreeMap;
+use trout_syntax::{ast::*, span::Span};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Owned,
+    Borrowed,
+    Moved,
+}
+type Locals = BTreeMap<String, State>;
+fn resource(t: &TypeExpr) -> bool {
+    match &t.kind {
+        TypeKind::Named { path, args, .. } => {
+            path.last_ident() == "std__fs__File"
+                || args
+                    .iter()
+                    .any(|a| matches!(a,TypeArg::Type(t) if resource(t)))
+        }
+        TypeKind::Tuple(es) => es.iter().any(resource),
+        _ => false,
+    }
+}
+struct Check<'a> {
+    sigs: &'a BTreeMap<String, FnSig>,
+    symbol: &'a str,
+    library: bool,
+    out: &'a mut Vec<CheckDiagnostic>,
+}
+pub(super) fn check(
+    d: &FnDecl,
+    module: Option<&str>,
+    sigs: &BTreeMap<String, FnSig>,
+    out: &mut Vec<CheckDiagnostic>,
+) {
+    let mut locals = Locals::new();
+    for p in &d.sig.params {
+        if let Param::Named {
+            name,
+            mode,
+            ty: ParamType::Type(t),
+            ..
+        } = p
+            && resource(t)
+        {
+            locals.insert(
+                name.clone(),
+                if *mode == ParamMode::Move {
+                    State::Owned
+                } else {
+                    State::Borrowed
+                },
+            );
+        }
+    }
+    Check {
+        sigs,
+        symbol: &d.sig.name,
+        library: module == Some("std::fs"),
+        out,
+    }
+    .block(&d.body, &mut locals, true);
+}
+fn bind(p: &Pattern, linear: bool, locals: &mut Locals) {
+    match p {
+        Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
+            if linear {
+                locals.insert(n.clone(), State::Owned);
+            } else {
+                locals.remove(n);
+            }
+        }
+        Pattern::Tuple(ps, _) | Pattern::Variant { args: ps, .. } => {
+            for p in ps {
+                bind(p, linear, locals);
+            }
+        }
+        _ => {}
+    }
+}
+fn join(before: &mut Locals, after: &Locals) {
+    for (n, v) in before {
+        if after.get(n) == Some(&State::Moved) {
+            *v = State::Moved;
+        }
+    }
+}
+impl Check<'_> {
+    fn fail(&mut self, span: Span, msg: &str) {
+        self.out.push(CheckDiagnostic {
+            code: "E0320",
+            severity: "error",
+            symbol: self.symbol.into(),
+            message: msg.into(),
+            span,
+        });
+    }
+    fn block(&mut self, b: &Block, locals: &mut Locals, take: bool) -> bool {
+        let mut env = locals.clone();
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Let {
+                    pattern, ty, value, ..
+                } => {
+                    let r = self.expr(value, &mut env, true);
+                    bind(pattern, r || ty.as_ref().is_some_and(resource), &mut env);
+                }
+                StmtKind::Assign { target, value, .. } => {
+                    self.expr(target, &mut env, false);
+                    self.expr(value, &mut env, true);
+                }
+                StmtKind::Pool { value, .. } | StmtKind::Expr(value) => {
+                    self.expr(value, &mut env, false);
+                }
+            }
+        }
+        let r = b
+            .tail
+            .as_ref()
+            .is_some_and(|e| self.expr(e, &mut env, take));
+        join(locals, &env);
+        r
+    }
+    fn expr(&mut self, e: &Expr, env: &mut Locals, take: bool) -> bool {
+        match &e.kind {
+            ExprKind::Ident(n) => {
+                if let Some(s) = env.get_mut(n) {
+                    if *s == State::Moved {
+                        self.fail(e.span, "use after move of a linear file");
+                    } else if take && *s == State::Borrowed {
+                        self.fail(e.span, "cannot move a borrowed file");
+                    } else if take {
+                        *s = State::Moved;
+                    }
+                    return true;
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                let base = match &callee.kind {
+                    ExprKind::Bracket { target, .. } => target.as_ref(),
+                    _ => callee,
+                };
+                let n = match &base.kind {
+                    ExprKind::Ident(n) => n.as_str(),
+                    ExprKind::Path(p) => p.last_ident(),
+                    _ => "",
+                };
+                if matches!(&base.kind,ExprKind::Path(p) if p.display_str().starts_with("core::fs_"))
+                    && !self.library
+                {
+                    self.fail(e.span, "file handles must be accessed through std::fs");
+                }
+                let sig = self.sigs.get(n);
+                let mut payload = false;
+                for (i, a) in args.iter().enumerate() {
+                    let constructor = matches!(n, "Some" | "Ok" | "Err");
+                    let consuming = a.mode == ParamMode::Move || constructor;
+                    let r = self.expr(&a.expr, env, consuming);
+                    if r && !constructor && !sig.is_some_and(|s|matches!(s.params.get(i),Some(Param::Named{ty:ParamType::Type(t),..}) if resource(t))){
+                        self.fail(a.span,"linear file requires a declared File parameter");
+                    }
+                    payload |= constructor && r;
+                }
+                return payload || sig.and_then(|s| s.ret_type.as_ref()).is_some_and(resource);
+            }
+            ExprKind::Field { target, .. } => {
+                if self.expr(target, env, false) && !self.library {
+                    self.fail(e.span, "file representation is private to std::fs");
+                }
+            }
+            ExprKind::StructLit { path, fields } => {
+                let mut r = false;
+                for f in fields {
+                    r |= self.expr(&f.value, env, true);
+                }
+                if path.last_ident() == "std__fs__File" {
+                    if !self.library {
+                        self.fail(e.span, "files must be opened through std::fs");
+                    }
+                    return true;
+                }
+                if r {
+                    self.fail(e.span, "file ownership must remain explicit");
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let r = self.expr(scrutinee, env, true);
+                let mut yes = false;
+                let mut end = env.clone();
+                for a in arms {
+                    let mut arm = env.clone();
+                    bind(
+                        &a.pattern,
+                        r && !matches!(&a.pattern,Pattern::Variant{path,..} if path.last_ident()=="Err"),
+                        &mut arm,
+                    );
+                    yes |= self.expr(&a.body, &mut arm, take);
+                    join(&mut end, &arm);
+                }
+                *env = end;
+                return yes;
+            }
+            ExprKind::Block(b) => return self.block(b, env, take),
+            ExprKind::Grouped(x) | ExprKind::Try(x) => return self.expr(x, env, take),
+            ExprKind::Return(Some(x)) => {
+                self.expr(x, env, true);
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond, env, false);
+                let mut a = env.clone();
+                let yes = self.block(then_branch, &mut a, take);
+                let no = else_branch
+                    .as_ref()
+                    .is_some_and(|x| self.expr(x, env, take));
+                join(env, &a);
+                return yes || no;
+            }
+            ExprKind::For { iter, body, .. }
+            | ExprKind::While {
+                cond: iter, body, ..
+            } => {
+                self.expr(iter, env, false);
+                let before = env.clone();
+                self.block(body, env, false);
+                if *env != before {
+                    self.fail(e.span, "a loop may move a file more than once");
+                }
+            }
+            ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+                for x in es {
+                    if self.expr(x, env, true) {
+                        self.fail(x.span, "file ownership must remain explicit");
+                    }
+                }
+            }
+            ExprKind::Unary { expr: x, .. }
+            | ExprKind::Cast { expr: x, .. }
+            | ExprKind::Await(x)
+            | ExprKind::Old(x) => {
+                if self.expr(x, env, false) {
+                    self.fail(e.span, "file used as a scalar");
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.expr(lhs, env, false);
+                self.expr(rhs, env, false);
+            }
+            ExprKind::Closure { body, .. } => {
+                let mut closed = env.clone();
+                self.expr(body, &mut closed, false);
+                if closed != *env {
+                    self.fail(e.span, "callback cannot move a captured file");
+                }
+            }
+            ExprKind::Bracket { target, items } => {
+                self.expr(target, env, false);
+                for i in items {
+                    if let BracketItem::Expr(x) = i {
+                        self.expr(x, env, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}

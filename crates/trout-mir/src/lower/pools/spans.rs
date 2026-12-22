@@ -1,7 +1,7 @@
 use super::*;
 
 impl FnLowerer<'_> {
-    pub(super) fn element_bytes(&self, elem: &ResolvedTy) -> Result<i64, LowerError> {
+    pub(in crate::lower) fn element_bytes(&self, elem: &ResolvedTy) -> Result<i64, LowerError> {
         if *elem == ResolvedTy::Int(IntKind::U8) {
             return Ok(1);
         }
@@ -13,7 +13,7 @@ impl FnLowerer<'_> {
             .ok_or_else(|| err("element layout too large"))
     }
 
-    pub(super) fn load_element(
+    pub(in crate::lower) fn load_element(
         &mut self,
         ptr: &str,
         elem: &ResolvedTy,
@@ -29,7 +29,7 @@ impl FnLowerer<'_> {
         self.load_val_from_words(ptr, 0, elem)
     }
 
-    pub(super) fn store_element(
+    pub(in crate::lower) fn store_element(
         &mut self,
         ptr: &str,
         val: &LoweredVal,

@@ -1,0 +1,132 @@
+//! Walk executable expressions and contracts without changing names or source spans.
+use crate::ast::*;
+
+pub fn block(b: &Block, f: &mut impl FnMut(&Expr)) {
+    for s in &b.stmts {
+        match &s.kind {
+            StmtKind::Let { value, .. } | StmtKind::Pool { value, .. } | StmtKind::Expr(value) => {
+                expr(value, f)
+            }
+            StmtKind::Assign { target, value, .. } => {
+                expr(target, f);
+                expr(value, f);
+            }
+        }
+    }
+    if let Some(e) = &b.tail {
+        expr(e, f);
+    }
+}
+pub fn expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
+    f(e);
+    match &e.kind {
+        ExprKind::Grouped(x)
+        | ExprKind::Unary { expr: x, .. }
+        | ExprKind::Cast { expr: x, .. }
+        | ExprKind::Try(x)
+        | ExprKind::Old(x)
+        | ExprKind::Await(x)
+        | ExprKind::Return(Some(x))
+        | ExprKind::Closure { body: x, .. }
+        | ExprKind::Field { target: x, .. } => expr(x, f),
+        ExprKind::Call { callee, args } => {
+            expr(callee, f);
+            for a in args {
+                expr(&a.expr, f);
+            }
+        }
+        ExprKind::Block(b) => block(b, f),
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr(cond, f);
+            block(then_branch, f);
+            if let Some(e) = else_branch {
+                expr(e, f);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr(scrutinee, f);
+            for a in arms {
+                expr(&a.body, f);
+            }
+        }
+        ExprKind::Bracket { target, items } => {
+            expr(target, f);
+            for i in items {
+                if let BracketItem::Expr(e) = i {
+                    expr(e, f);
+                }
+            }
+        }
+        ExprKind::For {
+            iter,
+            contracts,
+            body,
+            ..
+        }
+        | ExprKind::While {
+            cond: iter,
+            contracts,
+            body,
+        } => {
+            expr(iter, f);
+            for c in contracts {
+                expr(&c.expr, f);
+            }
+            block(body, f);
+        }
+        ExprKind::Quant {
+            domain: lhs,
+            body: rhs,
+            ..
+        }
+        | ExprKind::Binary { lhs, rhs, .. } => {
+            expr(lhs, f);
+            expr(rhs, f);
+        }
+        ExprKind::AsyncScope {
+            pool_expr, body, ..
+        } => {
+            expr(&pool_expr.expr, f);
+            block(body, f);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for field in fields {
+                expr(&field.value, f);
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+            for x in es {
+                expr(x, f);
+            }
+        }
+        _ => {}
+    }
+}
+pub fn functions(file: &SourceFile) -> Vec<&FnDecl> {
+    let mut out = Vec::new();
+    for i in &file.items {
+        match &i.kind {
+            TopItemKind::Fn(d) | TopItemKind::GhostFn(d) => out.push(d),
+            TopItemKind::Impl(d) => {
+                for m in &d.members {
+                    if let ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) = &m.kind {
+                        out.push(f);
+                    }
+                }
+            }
+            TopItemKind::Spec(d) => {
+                for m in &d.members {
+                    if let SpecMemberKind::GhostFn(f) = &m.kind {
+                        out.push(f);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}

@@ -8,7 +8,7 @@
 
 mod atomic;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use trout_check::{
@@ -33,6 +33,7 @@ pub struct DbMetrics {
 #[derive(Debug, Default)]
 pub struct TroutDb {
     sources: BTreeMap<String, String>,
+    source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
     proof_cache: BTreeMap<String, ProofStatus>,     // proof_key -> status
     layout_cache: BTreeMap<String, (String, AsyncFrameLayout)>, // fn_name -> (layout_dep_hash, layout)
@@ -66,23 +67,59 @@ impl TroutDb {
         path: impl Into<String>,
         src: impl Into<String>,
     ) -> Result<(), String> {
-        let path = path.into();
-        let src = src.into();
-        let hash = sha256_prefixed(src.as_bytes());
-        if let Some((old_hash, _)) = self.parsed.get(&path)
-            && old_hash == &hash
-        {
-            return Ok(());
+        self.set_files([(path.into(), src.into())])
+    }
+
+    /// Re-link the complete set of source roots before publishing an editor or CLI update.
+    pub fn set_files(
+        &mut self,
+        changes: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<(), String> {
+        let mut roots: BTreeMap<_, _> = changes.into_iter().collect();
+        for path in &self.source_roots {
+            roots
+                .entry(path.clone())
+                .or_insert_with(|| self.sources[path].clone());
         }
-        let ast =
-            parse_source(&src).map_err(|e| format!("{}:{:?}: {}", path, e.span, e.message))?;
-        self.sources.insert(path.clone(), src);
-        self.parsed.insert(path, (hash, ast));
+        let inputs = roots
+            .into_iter()
+            .map(|(path, src)| {
+                let ast = parse_source(&src)
+                    .map_err(|e| format!("{path}:{:?}: {}", e.span, e.message))?;
+                Ok((PathBuf::from(path), src, ast))
+            })
+            .collect::<Result<_, String>>()?;
+        let units = trout_check::stdlib::link(inputs).map_err(|e| e.to_string())?;
+        self.parsed.clear();
+        self.sources.clear();
+        self.source_roots.clear();
+        self.set_resolved_files(units);
         Ok(())
+    }
+
+    pub fn set_resolved_files(&mut self, units: Vec<trout_check::stdlib::SourceUnit>) {
+        for (path, src, ast) in units {
+            let key = path.display().to_string();
+            if ast
+                .std_module
+                .as_ref()
+                .is_none_or(|name| path != trout_check::stdlib::logical_path(name))
+            {
+                self.source_roots.insert(key.clone());
+            }
+            let hash = sha256_prefixed(src.as_bytes());
+            self.sources.insert(key.clone(), src);
+            self.parsed.insert(key, (hash, ast));
+        }
     }
 
     pub fn files(&self) -> Vec<SourceFile> {
         self.parsed.values().map(|(_, f)| f.clone()).collect()
+    }
+
+    /// Source files selected by the client, including its manifest modules.
+    pub fn root_files(&self) -> impl Iterator<Item = &SourceFile> {
+        self.source_roots.iter().map(|path| &self.parsed[path].1)
     }
 
     /// Returns `(path_or_uri, raw_source, parsed_ast)` for every file currently loaded in `TroutDb`.
@@ -123,6 +160,14 @@ impl TroutDb {
         h.update(b"\0");
         h.update(own_body_canonical.as_bytes());
         h.update(b"\0");
+        for (name, hash) in lock
+            .spec_closures
+            .iter()
+            .filter(|(n, _)| n.starts_with("std::"))
+        {
+            h.update(name.as_bytes());
+            h.update(hash.as_bytes());
+        }
         for cs in callee_specs {
             if let Some(sh) = lock.spec_closures.get(cs) {
                 h.update(cs.as_bytes());
@@ -496,6 +541,29 @@ impl TroutDb {
 mod tests {
     use super::*;
     use trout_kernel::ProofTier;
+
+    #[test]
+    fn editing_virtual_files_relinks_the_prelude_and_preserves_other_roots() {
+        let mut db = TroutDb::new();
+        let path = "file:///editor/value.tr";
+        db.set_file("file:///editor/other.tr", "fn other() {}")
+            .unwrap();
+        db.set_file(path, "fn number() -> Option[i64] { i64::parse(\"1\") }")
+            .unwrap();
+        assert!(
+            db.files()
+                .iter()
+                .any(|f| f.std_module.as_deref() == Some("std::fmt"))
+        );
+        assert!(db.set_file(path, "use std::missing\nfn bad() {}").is_err());
+        assert!(
+            db.files()
+                .iter()
+                .any(|f| f.std_module.as_deref() == Some("std::fmt"))
+        );
+        db.set_file(path, "fn number() -> i64 { 1 }").unwrap();
+        assert_eq!(db.parsed_entries().len(), 2);
+    }
 
     /// Verifies Codex review §Incremental builds:
     /// Keeping an extra value live across an `.await` in an async callee MUST rebuild the

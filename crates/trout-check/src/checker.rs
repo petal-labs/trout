@@ -174,6 +174,7 @@ pub fn check_workspace(
         }
     }
 
+    crate::system_effects::check(files, &fn_sigs, &mut diagnostics);
     for s in &struct_decls {
         let info = compute_struct_layout(s, &struct_layouts);
         struct_layouts.insert(s.name.clone(), info);
@@ -998,6 +999,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         })
         .collect();
     let mut dummy_file = SourceFile {
+        std_module: None,
         imports: Vec::new(),
         items: vec![TopItem {
             comments: Vec::new(),

@@ -1,0 +1,85 @@
+use std::text as shared
+
+pub fn slice(s: Bytes, lo: i64, hi: i64) -> Option[Bytes] {
+    core::view(s, lo, hi)
+}
+
+pub fn find(s: Bytes, needle: Bytes) -> i64 {
+    shared::find[Bytes](s, needle)
+}
+
+pub fn starts_with(s: Bytes, needle: Bytes) -> bool {
+    shared::matches_at[Bytes](s, needle, 0)
+}
+
+pub fn ends_with(s: Bytes, needle: Bytes) -> bool {
+    shared::matches_at[Bytes](s, needle, s.len - needle.len)
+}
+
+pub fn trim(s: Bytes) -> Bytes {
+    let mut lo = 0
+    let mut hi = s.len
+    while lo < hi && shared::space(core::octet(s, lo)) {
+        lo += 1
+    }
+    while lo < hi && shared::space(core::octet(s, hi - 1)) {
+        hi -= 1
+    }
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => s,
+    }
+}
+
+pub fn split(s: Bytes, delimiter: Bytes) -> Option[(Bytes, Bytes)] {
+    let at = find(s, delimiter)
+    if at < 0 {
+        return None
+    }
+    let head = match core::view(s, 0, at) {
+        Some(v) => v,
+        None => return None,
+    }
+    let tail = match core::view(s, at + delimiter.len, s.len) {
+        Some(v) => v,
+        None => return None,
+    }
+    Some((head, tail))
+}
+
+pub fn next_codepoint(s: Bytes, at: i64) -> Option[(i64, i64)] {
+    let scalar = shared::decode[Bytes](s, at)
+    if scalar < 0 {
+        return None
+    }
+    Some((scalar, at + shared::lead_width(core::octet(s, at))))
+}
+
+pub fn is_utf8(s: Bytes) -> bool {
+    let mut pos = 0
+    while pos < s.len {
+        if shared::decode[Bytes](s, pos) < 0 {
+            return false
+        }
+        pos += shared::lead_width(core::octet(s, pos))
+    }
+    true
+}
+
+@test
+fn utf8_edges() {
+    pool p = StackPool::fixed(512)
+    let mut b = match Bytes::from_str(mut p, "🐟") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(is_utf8(b))
+    b[0] = 244
+    b[1] = 144
+    assert(!is_utf8(b))
+    b[0] = 192
+    assert(!is_utf8(b))
+}

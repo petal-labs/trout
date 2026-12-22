@@ -172,9 +172,7 @@ fn load_db_from_args(args: Option<&JsonVal>) -> Result<TroutDb, String> {
             .map_err(|e| format!("failed resolving manifest `{manifest_str}`: {e}"))?;
         db.policy = proj.manifest.verifier_policy();
         db.trust_modules = proj.manifest.trust_modules;
-        for (path, src, _) in proj.files {
-            db.set_file(path.display().to_string(), src)?;
-        }
+        db.set_resolved_files(proj.files);
         return Ok(db);
     }
 
@@ -188,9 +186,7 @@ fn load_db_from_args(args: Option<&JsonVal>) -> Result<TroutDb, String> {
             let proj = resolve_project(path).map_err(|e| format!("failed resolving `{p}`: {e}"))?;
             db.policy = proj.manifest.verifier_policy();
             db.trust_modules = proj.manifest.trust_modules;
-            for (fp, src, _) in proj.files {
-                db.set_file(fp.display().to_string(), src)?;
-            }
+            db.set_resolved_files(proj.files);
         } else {
             let src =
                 std::fs::read_to_string(p).map_err(|e| format!("failed to read `{p}`: {e}"))?;

@@ -6,6 +6,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Regions {
     pub(super) scopes: Vec<Option<String>>,
+    pub(super) file_owners: Vec<Vec<(String, i64)>>,
     origins: BTreeMap<String, usize>,
     pub(super) slots: BTreeMap<String, usize>,
     expressions: BTreeMap<(usize, usize), usize>,
@@ -32,7 +33,7 @@ impl Regions {
 }
 
 impl WorkspaceIndex {
-    fn contains_view(&self, ty: &ResolvedTy) -> bool {
+    pub(super) fn contains_view(&self, ty: &ResolvedTy) -> bool {
         match ty {
             ResolvedTy::Str
             | ResolvedTy::Bytes
@@ -41,6 +42,7 @@ impl WorkspaceIndex {
             | ResolvedTy::StackPool
             | ResolvedTy::Pool { .. }
             | ResolvedTy::DynSpec(_) => true,
+            ResolvedTy::Struct { name, .. } if name == "std__fs__File" => true,
             ResolvedTy::Struct { name, type_args } => self
                 .struct_fields(name, type_args)
                 .is_ok_and(|fields| fields.iter().any(|(_, t, _)| self.contains_view(t))),
@@ -66,7 +68,7 @@ impl FnLowerer<'_> {
         }
     }
 
-    fn expression_region(&self, e: &Expr) -> usize {
+    pub(super) fn expression_region(&self, e: &Expr) -> usize {
         match &e.kind {
             ExprKind::Ident(n) => self
                 .vars
@@ -95,7 +97,7 @@ impl FnLowerer<'_> {
             return Ok(());
         }
         let depth = match &e.kind {
-            ExprKind::ArrayLit(_) => self.regions.scopes.len(),
+            ExprKind::ArrayLit(es) if !es.is_empty() => self.regions.scopes.len(),
             ExprKind::Call { callee, args } => {
                 let callee = match &callee.kind {
                     ExprKind::Bracket { target, .. } => target.as_ref(),
@@ -116,7 +118,7 @@ impl FnLowerer<'_> {
                     ExprKind::Path(p)
                         if matches!(
                             p.last_ident(),
-                            "from_bytes" | "from_str" | "try_alloc" | "format"
+                            "from_bytes" | "from_str" | "try_alloc" | "format" | "build_text"
                         ) =>
                     {
                         args.first().map_or(0, |a| self.expression_region(&a.expr))
@@ -201,6 +203,18 @@ impl FnLowerer<'_> {
 
     pub(super) fn drop_scopes_from(&mut self, depth: usize) {
         for i in (depth..self.regions.scopes.len()).rev() {
+            if self.index.structs.contains_key("std__fs__File") {
+                for (pool, extent) in self.regions.file_owners[i].clone().into_iter().rev() {
+                    self.runtime_call(
+                        "trout_rt_release_files",
+                        MirType::Unit,
+                        vec![
+                            (MirOperand::Local(pool), MirType::PtrI64),
+                            (MirOperand::ConstI64(extent), MirType::I64),
+                        ],
+                    );
+                }
+            }
             if let Some(owner) = self.regions.scopes[i].clone() {
                 self.emit(MirStmt::Call {
                     dst: None,

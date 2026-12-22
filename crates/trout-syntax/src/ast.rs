@@ -4,6 +4,8 @@ use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
+    /// Set by the toolchain module resolver after parsing.
+    pub std_module: Option<String>,
     pub imports: Vec<Import>,
     pub items: Vec<TopItem>,
     pub trailing_comments: Vec<String>,

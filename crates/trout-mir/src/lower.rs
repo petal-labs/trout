@@ -11,10 +11,14 @@
 //! - On-demand static monomorphization of generic functions (`fn f[T](...)`)
 
 mod bytes;
-mod format;
+mod closures;
 mod memory;
 mod pools;
 mod regions;
+use closures::Closure;
+mod standard;
+mod standard_build;
+mod standard_io;
 pub use pools::PoolKind;
 use regions::Regions;
 
@@ -202,7 +206,7 @@ struct FnTemplate {
 struct MonoInstanceKey {
     fn_name: String,
     type_args: Vec<ResolvedTy>,
-    closure_bindings: BTreeMap<String, (Vec<String>, Expr)>,
+    closure_bindings: BTreeMap<String, Closure>,
     closure_tag: Option<usize>,
 }
 
@@ -325,7 +329,7 @@ impl WorkspaceIndex {
             for item in &f.items {
                 let is_sim_test = item.attrs.iter().any(|a| a.name == "sim_test");
                 let is_unit_test = item.attrs.iter().any(|a| a.name == "test");
-                if is_sim_test || (is_unit_test && !include_tests) {
+                if (is_sim_test || is_unit_test) && !include_tests {
                     continue;
                 }
                 match &item.kind {
@@ -445,11 +449,29 @@ impl WorkspaceIndex {
         }
 
         // Seed monomorphization queue with all non-generic, non-higher-order general functions.
+        let library_only = files.iter().all(|f| f.std_module.is_some());
+        let tests: BTreeSet<_> = files
+            .iter()
+            .flat_map(|f| &f.items)
+            .filter(|i| {
+                i.attrs
+                    .iter()
+                    .any(|a| a.name == "test" || a.name == "sim_test")
+            })
+            .filter_map(|i| {
+                if let TopItemKind::Fn(f) = &i.kind {
+                    Some(&f.sig.name)
+                } else {
+                    None
+                }
+            })
+            .collect();
         let roots: Vec<String> = idx
             .fns
             .iter()
-            .filter(|(_, t)| {
-                t.decl.sig.generics.iter().all(|g| g.is_effect)
+            .filter(|(name, t)| {
+                (library_only || !name.starts_with("std__") || tests.contains(name))
+                    && t.decl.sig.generics.iter().all(|g| g.is_effect)
                     && !fn_takes_closure_param(&t.decl)
                     && t.receiver_struct.is_none()
             })
@@ -486,7 +508,7 @@ impl WorkspaceIndex {
         &mut self,
         fn_name: String,
         type_args: Vec<ResolvedTy>,
-        closure_bindings: BTreeMap<String, (Vec<String>, Expr)>,
+        closure_bindings: BTreeMap<String, Closure>,
         closure_tag: Option<usize>,
     ) -> String {
         let key = MonoInstanceKey {
@@ -862,7 +884,8 @@ pub fn lower_general_functions(
             &subst,
             &key.closure_bindings,
             &mut index,
-        )?;
+        )
+        .map_err(|e| err(format!("{}: {}", tmpl.qname, e.message)))?;
         out.push(mfn);
     }
 
@@ -911,7 +934,7 @@ struct FnLowerer<'a> {
     ret_out_ptr: Option<String>,
     locals: BTreeMap<String, MirType>,
     vars: BTreeMap<String, VarBinding>,
-    closures: BTreeMap<String, (Vec<String>, Expr)>,
+    closures: BTreeMap<String, Closure>,
     blocks: Vec<MirBlock>,
     cur_label: String,
     cur_stmts: Vec<MirStmt>,
@@ -1266,6 +1289,7 @@ impl<'a> FnLowerer<'a> {
         let saved_vars = self.vars.clone();
         let saved_closures = self.closures.clone();
         self.regions.scopes.push(None);
+        self.regions.file_owners.push(Vec::new());
         for st in &blk.stmts {
             if self.terminated {
                 break;
@@ -1287,6 +1311,7 @@ impl<'a> FnLowerer<'a> {
             self.drop_scopes_from(outer);
         }
         self.regions.scopes.pop();
+        self.regions.file_owners.pop();
         Ok(res)
     }
 
@@ -1300,7 +1325,7 @@ impl<'a> FnLowerer<'a> {
                     && let Pattern::Ident(name, _) | Pattern::MutIdent(name, _) = pattern
                 {
                     self.closures
-                        .insert(name.clone(), (params.clone(), (**body).clone()));
+                        .insert(name.clone(), self.capture(params, body));
                     return Ok(());
                 }
                 let annot = match ty {
@@ -1333,6 +1358,11 @@ impl<'a> FnLowerer<'a> {
                         words: 3,
                     });
                     self.init_stack_header(&ptr_local, base, cap);
+                    self.regions
+                        .file_owners
+                        .last_mut()
+                        .unwrap()
+                        .push((ptr_local.clone(), 1));
                     self.regions.mark(&ptr_local, self.regions.scopes.len());
                     self.vars.insert(
                         name.clone(),
@@ -1356,6 +1386,11 @@ impl<'a> FnLowerer<'a> {
                     cap_bytes,
                 });
                 self.regions.mark(&pool_dst, self.regions.scopes.len());
+                self.regions
+                    .file_owners
+                    .last_mut()
+                    .unwrap()
+                    .push((pool_dst.clone(), 1));
                 self.vars.insert(
                     name.clone(),
                     VarBinding {
@@ -1598,6 +1633,8 @@ impl<'a> FnLowerer<'a> {
                     let off = self.math(MirBinOp::Mul, idx_op, MirOperand::ConstI64(stride));
                     let addr = self.ptr_offset(&data_ptr, off);
                     let rhs = self.lower_expr(value, Some(&elem_ty))?;
+                    Self::check_element_type(&elem_ty, &rhs)?;
+                    Regions::check(self.value_region(&rhs), self.expression_region(slice_expr))?;
                     return self.store_val_into_words(&rhs, &addr, 0);
                 }
                 let rhs = self.lower_expr(value, Some(&elem_ty))?;
@@ -1934,15 +1971,22 @@ impl<'a> FnLowerer<'a> {
                 }
                 let packed = elem_ty == ResolvedTy::Int(IntKind::U8);
                 let data_ptr = self.fresh_local("arr_data", MirType::PtrI64);
-                self.emit(MirStmt::StackAllocWords {
-                    dst: data_ptr.clone(),
-                    words: (if packed {
-                        elems.len().div_ceil(8) as u64
-                    } else {
-                        elems.len() as u64 * self.index.word_count(&elem_ty)?
-                    })
-                    .max(1),
-                });
+                if elems.is_empty() {
+                    self.emit(MirStmt::ByteLiteral {
+                        dst: data_ptr.clone(),
+                        text: String::new(),
+                    });
+                } else {
+                    self.emit(MirStmt::StackAllocWords {
+                        dst: data_ptr.clone(),
+                        words: (if packed {
+                            elems.len().div_ceil(8) as u64
+                        } else {
+                            elems.len() as u64 * self.index.word_count(&elem_ty)?
+                        })
+                        .max(1),
+                    });
+                }
                 for (i, ev) in lowered.iter().enumerate() {
                     if packed {
                         let LoweredVal::Scalar { op, .. } = ev else {
@@ -2144,11 +2188,19 @@ impl<'a> FnLowerer<'a> {
                     UnaryOp::Neg => {
                         if ty.is_f64() {
                             let dst = self.fresh_local("fneg", MirType::F64);
-                            self.emit(MirStmt::FBinOp {
+                            let bits = self.fresh_local("bits", MirType::I64);
+                            self.emit(MirStmt::BitcastF64ToI64 {
+                                dst: bits.clone(),
+                                val: mop,
+                            });
+                            let neg = self.math(
+                                MirBinOp::BitXor,
+                                MirOperand::Local(bits),
+                                MirOperand::ConstI64(i64::MIN),
+                            );
+                            self.emit(MirStmt::BitcastI64ToF64 {
                                 dst: dst.clone(),
-                                op: MirBinOp::Sub,
-                                lhs: MirOperand::f64_const(0.0),
-                                rhs: mop,
+                                val: neg,
                             });
                             Ok(LoweredVal::Scalar {
                                 op: MirOperand::Local(dst),
@@ -2426,6 +2478,16 @@ impl<'a> FnLowerer<'a> {
                     rhs: rop,
                 });
             } else {
+                let (lop, rop) = if matches!(lty, ResolvedTy::Int(IntKind::U64 | IntKind::Usize))
+                    && !matches!(op, BinOp::Eq | BinOp::Ne)
+                {
+                    (
+                        self.math(MirBinOp::BitXor, lop, MirOperand::ConstI64(i64::MIN)),
+                        self.math(MirBinOp::BitXor, rop, MirOperand::ConstI64(i64::MIN)),
+                    )
+                } else {
+                    (lop, rop)
+                };
                 self.emit(MirStmt::Cmp {
                     dst: dst.clone(),
                     lhs: lop,
@@ -2488,6 +2550,9 @@ impl<'a> FnLowerer<'a> {
                     BinOp::Add => MirBinOp::Add,
                     BinOp::Sub => MirBinOp::Sub,
                     BinOp::Mul => MirBinOp::Mul,
+                    BinOp::Div if matches!(kind, IntKind::U64 | IntKind::Usize) => MirBinOp::UDiv,
+                    BinOp::Rem if matches!(kind, IntKind::U64 | IntKind::Usize) => MirBinOp::URem,
+                    BinOp::Shr if matches!(kind, IntKind::U64 | IntKind::Usize) => MirBinOp::UShr,
                     BinOp::Div => MirBinOp::Div,
                     BinOp::Rem => MirBinOp::Rem,
                     BinOp::Shl => MirBinOp::Shl,
@@ -3486,12 +3551,12 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<LoweredVal, LowerError> {
         // 0. Zero-allocation inline closure invocation (`let f = |x| ...; f(a)`)
         if let ExprKind::Ident(fname) = &callee.kind
-            && let Some((cparams, cbody)) = self.closures.get(fname).cloned()
+            && let Some(closure) = self.closures.get(fname).cloned()
         {
-            if cparams.len() != args.len() {
+            if closure.params.len() != args.len() {
                 return Err(err(format!(
                     "closure `{fname}` expected {} args, got {}",
-                    cparams.len(),
+                    closure.params.len(),
                     args.len()
                 )));
             }
@@ -3499,15 +3564,20 @@ impl<'a> FnLowerer<'a> {
             for a in args {
                 arg_vals.push(self.lower_expr(&a.expr, None)?);
             }
-            let saved_vars = self.vars.clone();
-            for (pname, aval) in cparams.iter().zip(arg_vals) {
+            let saved_vars = std::mem::replace(&mut self.vars, closure.captures);
+            for (pname, aval) in closure.params.iter().zip(arg_vals) {
                 self.bind_pattern(&Pattern::Ident(pname.clone(), callee.span), aval, None)?;
             }
-            let res = self.lower_expr(&cbody, expected)?;
+            let res = self.lower_expr(&closure.body, expected)?;
             self.vars = saved_vars;
             return Ok(res);
         }
 
+        if let ExprKind::Path(p) = &callee.kind
+            && let Some(v) = self.core_primitive(&p.display_str(), args)?
+        {
+            return Ok(v);
+        }
         if let Some(pool) = self.pool_constructor(callee, args, expected)? {
             return Ok(pool);
         }
@@ -3735,8 +3805,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        // 0e. Zero-GC Pool-backed stdlib path builtins (`Bytes::try_alloc`, `fmt::concat`,
-        //     `fmt::concat_u64`, `ArenaPool::fixed`, `SlicePool::fixed`, `SlotPool::fixed`, `Box::try_new_in`)
+        // Pool-backed storage and validated text-copy primitives.
         if let ExprKind::Path(p) = &callee.kind {
             let disp = p.display_str();
             match disp.as_str() {
@@ -3744,8 +3813,6 @@ impl<'a> FnLowerer<'a> {
                 "Bytes::from_str" => return self.copy_text(args, ResolvedTy::Bytes, false),
                 "Str::from_lit" => return self.copy_text(args, ResolvedTy::Str, false),
                 "Str::from_bytes" => return self.copy_text(args, ResolvedTy::Str, true),
-                "fmt::concat" => return self.lower_fmt_concat(args),
-                "fmt::concat_u64" | "fmt::concat_i64" => return self.lower_fmt_concat_u64(args),
                 "Box::try_new_in" => {
                     if args.len() < 2 {
                         return Err(err("`Box::try_new_in(mut p, val)` requires 2 arguments"));
@@ -3931,7 +3998,7 @@ impl<'a> FnLowerer<'a> {
                 .collect()
         };
 
-        let mut closure_bindings: BTreeMap<String, (Vec<String>, Expr)> = BTreeMap::new();
+        let mut closure_bindings: BTreeMap<String, Closure> = BTreeMap::new();
         for (p, a) in tmpl.decl.sig.params.iter().zip(args.iter()) {
             if let Param::Named {
                 name,
@@ -3945,7 +4012,7 @@ impl<'a> FnLowerer<'a> {
             {
                 match &a.expr.kind {
                     ExprKind::Closure { params, body } => {
-                        closure_bindings.insert(name.clone(), (params.clone(), (**body).clone()));
+                        closure_bindings.insert(name.clone(), self.capture(params, body));
                     }
                     ExprKind::Ident(cname) if self.closures.contains_key(cname) => {
                         closure_bindings.insert(name.clone(), self.closures[cname].clone());
@@ -3965,10 +4032,6 @@ impl<'a> FnLowerer<'a> {
             self.index.next_closure_tag += 1;
             Some(tag)
         };
-
-        let callee_export =
-            self.index
-                .enqueue_mono(fn_name.clone(), type_args, closure_bindings, closure_tag);
 
         let mut mir_args: Vec<(MirOperand, MirType)> = Vec::new();
         let mut mut_scalar_writebacks: Vec<(VarBinding, String)> = Vec::new();
@@ -4064,6 +4127,16 @@ impl<'a> FnLowerer<'a> {
             None => ResolvedTy::Unit,
         };
 
+        let capture_depth = self.pass_captures(
+            &mut closure_bindings,
+            args,
+            &mut mir_args,
+            &mut mut_scalar_writebacks,
+        )?;
+        let callee_export =
+            self.index
+                .enqueue_mono(fn_name.clone(), type_args, closure_bindings, closure_tag);
+
         self.pass_mapping_owner(&callee_ret_ty, &mut mir_args);
         let result_val = if callee_ret_ty.is_aggregate() {
             let out_ptr = self.alloc_aggregate("call_ret", &callee_ret_ty)?;
@@ -4108,6 +4181,11 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        if let LoweredVal::AggregatePtr { ptr_local, ty } = &result_val
+            && self.index.contains_view(ty)
+        {
+            self.regions.mark(ptr_local, capture_depth);
+        }
         Ok(result_val)
     }
 
@@ -4206,10 +4284,9 @@ impl<'a> FnLowerer<'a> {
         };
         let init_val = self.lower_expr(&args[1].expr, type_args.first())?;
         let elem_ty = type_args.first().cloned().unwrap_or_else(|| init_val.ty());
-        let LoweredVal::Scalar { op: init_op, .. } = init_val else {
-            return Err(err("slice allocation init value must be scalar"));
-        };
-
+        Self::check_element_type(&elem_ty, &init_val)?;
+        Regions::check(self.value_region(&init_val), self.regions.origin(pool_mir))?;
+        let width = self.element_bytes(&elem_ty)?;
         let len_loc = self.fresh_local("al_len", MirType::I64);
         self.emit(MirStmt::Assign {
             dst: len_loc.clone(),
@@ -4240,9 +4317,26 @@ impl<'a> FnLowerer<'a> {
                 fallible,
             });
         } else {
+            let words = width / 8;
+            let n = MirOperand::Local(len_loc.clone());
+            let count = if words == 1 {
+                n
+            } else {
+                let short = self.compare(n.clone(), MirCmp::Lt, MirOperand::ConstI64(0));
+                let large = self.compare(
+                    n.clone(),
+                    MirCmp::Gt,
+                    MirOperand::ConstI64(i64::MAX / width),
+                );
+                let invalid = self.math(MirBinOp::BitOr, short, large);
+                let product = self.math(MirBinOp::Mul, n, MirOperand::ConstI64(words));
+                // Set every bit on invalid input, so the allocator rejects the count.
+                let mask = self.math(MirBinOp::Sub, MirOperand::ConstI64(0), invalid);
+                self.math(MirBinOp::BitOr, product, mask)
+            };
             self.emit(MirStmt::PoolAllocI64 {
                 pool: pool_mir.to_string(),
-                len: MirOperand::Local(len_loc.clone()),
+                len: count,
                 dst_ok: ok_loc.clone(),
                 dst_ptr: ptr_loc.clone(),
                 fallible,
@@ -4281,27 +4375,13 @@ impl<'a> FnLowerer<'a> {
         });
 
         self.start_block(init_body);
-        if elem_ty.is_f64() {
-            self.emit(MirStmt::StoreF64 {
-                base: ptr_loc.clone(),
-                idx: MirOperand::Local(idx_loc.clone()),
-                val: init_op,
-                bounds_proven: true,
-            });
-        } else if elem_ty == ResolvedTy::Int(IntKind::U8) {
-            self.emit(MirStmt::StoreU8 {
-                base: ptr_loc.clone(),
-                idx: MirOperand::Local(idx_loc.clone()),
-                val: init_op,
-            });
-        } else {
-            self.emit(MirStmt::StoreI64 {
-                base: ptr_loc.clone(),
-                idx: MirOperand::Local(idx_loc.clone()),
-                val: init_op,
-                bounds_proven: true,
-            });
-        }
+        let offset = self.math(
+            MirBinOp::Mul,
+            MirOperand::Local(idx_loc.clone()),
+            MirOperand::ConstI64(width),
+        );
+        let addr = self.ptr_offset(&ptr_loc, offset);
+        self.store_element(&addr, &init_val, &elem_ty)?;
         self.emit(MirStmt::BinOp {
             dst: idx_loc.clone(),
             op: MirBinOp::Add,
@@ -5100,7 +5180,7 @@ fn lower_single_fn(
     tmpl: &FnTemplate,
     export_name: &str,
     subst: &BTreeMap<String, ResolvedTy>,
-    closure_bindings: &BTreeMap<String, (Vec<String>, Expr)>,
+    closure_bindings: &BTreeMap<String, Closure>,
     index: &mut WorkspaceIndex,
 ) -> Result<MirFn, LowerError> {
     let sig = &tmpl.decl.sig;
@@ -5236,6 +5316,15 @@ fn lower_single_fn(
                 }
             }
         }
+    }
+
+    for capture in closure_bindings.values().flat_map(|c| c.captures.values()) {
+        params.push(MirParam {
+            name: capture.mir_name.clone(),
+            ty: MirType::PtrI64,
+            readonly: false,
+            noalias: NoAliasJustification::None,
+        });
     }
 
     if index.owns_pool(&ret_ty) {

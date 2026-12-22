@@ -16,6 +16,7 @@ pub struct InterpOutput {
     pub ret_f64_bits: u64,
     pub stdout: Vec<String>,
     pub stdout_bytes: Vec<u8>,
+    pub stderr_bytes: Vec<u8>,
     pub steps: usize,
 }
 
@@ -65,6 +66,7 @@ impl MVal {
 }
 
 struct Machine<'a> {
+    files: trout_runtime::standard_io::FileTable,
     fns: BTreeMap<String, &'a MirFn>,
     mem: Vec<Vec<MVal>>,
     bytes: BTreeMap<usize, Vec<u8>>,
@@ -72,6 +74,8 @@ struct Machine<'a> {
     views: BTreeMap<usize, (usize, usize)>,
     pool_slice_overhead: u64,
     stdout: Vec<Vec<u8>>,
+    stdout_bytes: Vec<u8>,
+    stderr_bytes: Vec<u8>,
     steps: usize,
     max_steps: usize,
 }
@@ -88,11 +92,28 @@ pub fn run_mir_fn(
     args: &[i64],
     max_steps: usize,
 ) -> Result<InterpOutput, InterpError> {
+    run_mir_fn_with_files(
+        mir,
+        export_name,
+        args,
+        max_steps,
+        &mut trout_runtime::standard_io::FileTable::simulated(),
+    )
+}
+/// Execute with an explicitly supplied filesystem. Standard output/error are captured as bytes.
+pub fn run_mir_fn_with_files(
+    mir: &MirModule,
+    export_name: &str,
+    args: &[i64],
+    max_steps: usize,
+    files: &mut trout_runtime::standard_io::FileTable,
+) -> Result<InterpOutput, InterpError> {
     let mut fns = BTreeMap::new();
     for f in &mir.functions {
         fns.insert(f.export_name.clone(), f);
     }
     let mut m = Machine {
+        files: std::mem::take(files),
         fns,
         mem: Vec::new(),
         bytes: BTreeMap::new(),
@@ -100,11 +121,15 @@ pub fn run_mir_fn(
         views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
         stdout: Vec::new(),
+        stdout_bytes: Vec::new(),
+        stderr_bytes: Vec::new(),
         steps: 0,
         max_steps,
     };
     let margs: Vec<MVal> = args.iter().copied().map(MVal::I64).collect();
-    let ret = m.exec_fn(export_name, &margs)?;
+    let ret = m.exec_fn(export_name, &margs);
+    *files = m.files;
+    let ret = ret?;
     let (ret_i64, ret_f64_bits) = match ret {
         MVal::I64(v) => (v, 0),
         MVal::F64(b) => (0, b),
@@ -118,11 +143,8 @@ pub fn run_mir_fn(
             .iter()
             .map(|line| String::from_utf8_lossy(line).into_owned())
             .collect(),
-        stdout_bytes: m
-            .stdout
-            .into_iter()
-            .flat_map(|line| line.into_iter().chain(std::iter::once(b'\n')))
-            .collect(),
+        stdout_bytes: m.stdout_bytes,
+        stderr_bytes: m.stderr_bytes,
         steps: m.steps,
     })
 }
@@ -140,6 +162,7 @@ pub fn run_mir_frame_init(
         fns.insert(f.export_name.clone(), f);
     }
     let mut m = Machine {
+        files: Default::default(),
         fns,
         mem: vec![frame.iter().copied().map(MVal::I64).collect()],
         bytes: BTreeMap::new(),
@@ -147,6 +170,8 @@ pub fn run_mir_frame_init(
         views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
         stdout: Vec::new(),
+        stdout_bytes: Vec::new(),
+        stderr_bytes: Vec::new(),
         steps: 0,
         max_steps,
     };
@@ -176,6 +201,7 @@ pub fn run_mir_frame_poll(
         fns.insert(f.export_name.clone(), f);
     }
     let mut m = Machine {
+        files: Default::default(),
         fns,
         mem: vec![
             frame.iter().copied().map(MVal::I64).collect(),
@@ -186,6 +212,8 @@ pub fn run_mir_frame_poll(
         views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
         stdout: Vec::new(),
+        stdout_bytes: Vec::new(),
+        stderr_bytes: Vec::new(),
         steps: 0,
         max_steps,
     };
@@ -206,7 +234,18 @@ pub fn run_mir_frame_poll(
 }
 
 impl<'a> Machine<'a> {
+    fn line(&mut self, bytes: Vec<u8>) {
+        self.stdout_bytes.extend_from_slice(&bytes);
+        self.stdout_bytes.push(b'\n');
+        self.stdout.push(bytes);
+    }
     fn exec_fn(&mut self, export_name: &str, args: &[MVal]) -> Result<MVal, InterpError> {
+        if let ("trout_rt_float", [op, a, b, c]) = (export_name, args) {
+            return Ok(MVal::F64(
+                trout_runtime::standard::float(op.as_i64()?, a.as_f64()?, b.as_f64()?, c.as_f64()?)
+                    .to_bits(),
+            ));
+        }
         if let Some(value) = self.memory_call(export_name, args)? {
             return Ok(value);
         }
@@ -264,6 +303,15 @@ impl<'a> Machine<'a> {
                             MirBinOp::Add => l.wrapping_add(r),
                             MirBinOp::Sub => l.wrapping_sub(r),
                             MirBinOp::Mul => l.wrapping_mul(r),
+                            MirBinOp::UDiv => (l as u64)
+                                .checked_div(r as u64)
+                                .ok_or_else(|| ierr("division by zero"))?
+                                as i64,
+                            MirBinOp::URem => (l as u64)
+                                .checked_rem(r as u64)
+                                .ok_or_else(|| ierr("remainder by zero"))?
+                                as i64,
+                            MirBinOp::UShr => (l as u64).wrapping_shr(r as u32) as i64,
                             MirBinOp::Div => {
                                 if r == 0 {
                                     return Err(ierr("division by zero"));
@@ -482,15 +530,15 @@ impl<'a> Machine<'a> {
                     }
                     MirStmt::PrintI64 { val } => {
                         let v = eval_op(val, &env)?.as_i64()?;
-                        self.stdout.push(v.to_string().into_bytes());
+                        self.line(v.to_string().into_bytes());
                     }
                     MirStmt::PrintF64 { val } => {
                         let v = eval_op(val, &env)?.as_f64()?;
                         // Matches C `printf("%.6g\n", v)` formatting used by native runtime shim!
-                        self.stdout.push(format_f64_compat(v).into_bytes());
+                        self.line(format_f64_compat(v).into_bytes());
                     }
                     MirStmt::PrintStr { text } => {
-                        self.stdout.push(text.as_bytes().to_vec());
+                        self.line(text.as_bytes().to_vec());
                     }
                     MirStmt::PrintBytes { ptr, len } => {
                         let pid = eval_op(ptr, &env)?.as_ptr()?;
@@ -498,7 +546,7 @@ impl<'a> Machine<'a> {
                         let bytes = (0..n)
                             .map(|i| self.byte_at(pid, i))
                             .collect::<Result<Vec<_>, _>>()?;
-                        self.stdout.push(bytes);
+                        self.line(bytes);
                     }
                     MirStmt::Trap { code } => {
                         return Err(ierr(format!("trout_rt_trap({code})")));
@@ -587,6 +635,7 @@ mod memory_tests {
     #[test]
     fn reservation_materializes_only_words_that_are_touched() {
         let mut m = Machine {
+            files: Default::default(),
             fns: BTreeMap::new(),
             mem: vec![vec![MVal::I64(0)]],
             bytes: BTreeMap::new(),
@@ -594,6 +643,8 @@ mod memory_tests {
             views: BTreeMap::new(),
             pool_slice_overhead: 16,
             stdout: vec![],
+            stdout_bytes: vec![],
+            stderr_bytes: vec![],
             steps: 0,
             max_steps: 50,
         };

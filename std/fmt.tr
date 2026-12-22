@@ -1,0 +1,299 @@
+use std::bytes
+
+pub struct Writer {
+    buffer: Bytes,
+    used: i64,
+}
+
+pub fn writer(mut p: @stack, capacity: i64) -> Result[Writer, PoolFull] ! Alloc(p) {
+    let b = Bytes::try_alloc(mut p, capacity, 0)?
+    Ok(Writer { buffer: b, used: 0 })
+}
+
+pub fn remaining(w: Writer) -> i64 {
+    w.buffer.len - w.used
+}
+
+pub fn write_byte(mut w: Writer, byte: u8) -> bool {
+    if w.used < 0 || w.used >= w.buffer.len {
+        return false
+    }
+    let mut b = w.buffer
+    b[w.used] = byte
+    w.used += 1
+    true
+}
+
+pub fn write_str(mut w: Writer, s: Str) -> bool {
+    if s.len > remaining(w) {
+        return false
+    }
+    for i in 0..s.len {
+        let _ = write_byte(mut w, core::octet(s, i) as u8)
+    }
+    true
+}
+
+pub fn finish(mut p: @stack, w: Writer) -> Result[Str, PoolFull] ! Alloc(p) {
+    let b = match bytes::slice(w.buffer, 0, w.used) {
+        Some(v) => v,
+        None => return Err(PoolFull),
+    }
+    match Str::from_bytes(mut p, b) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+fn decimal_digit(b: i64) -> i64
+  ens (ret == -1 && (b < 48 || b > 57)) || (ret >= 0 && ret <= 9 && ret == b - 48)
+{
+    if b < 48 || b > 57 {
+        -1
+    } else {
+        b - 48
+    }
+}
+
+pub fn parse_i64(s: Str) -> Option[i64] {
+    if s.len == 0 {
+        return None
+    }
+    let first = core::octet(s, 0)
+    let neg = first == 45
+    let mut i = 0
+    if neg || first == 43 {
+        i = 1
+    }
+    if i == s.len {
+        return None
+    }
+    let limit = if neg {
+        i64::MIN
+    } else {
+        -9223372036854775807
+    }
+    let mut acc = 0
+    while i < s.len {
+        let d = decimal_digit(core::octet(s, i))
+        if d < 0 || acc < limit / 10 {
+            return None
+        }
+        acc = acc * 10
+        if acc < limit + d {
+            return None
+        }
+        acc = acc - d
+        i += 1
+    }
+    if neg {
+        Some(acc)
+    } else {
+        Some(-acc)
+    }
+}
+
+pub fn format_i64(mut p: @stack, n: i64) -> Result[Str, PoolFull] ! Alloc(p) {
+    pool scratch = StackPool::fixed(36)
+    let mut b = Bytes::try_alloc(mut scratch, 20, 0)?
+    let mut pos = 20
+    let mut v = if n > 0 {
+        -n
+    } else {
+        n
+    }
+    while true {
+        pos -= 1
+        b[pos] = (48 - v % 10) as u8
+        v = v / 10
+        if v == 0 {
+            break
+        }
+    }
+    if n < 0 {
+        pos -= 1
+        b[pos] = 45
+    }
+    let digits = match core::view(b, pos, 20) {
+        Some(x) => x,
+        None => return Err(PoolFull),
+    }
+    match Str::from_bytes(mut p, digits) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+pub fn format_bool(v: bool) -> Str {
+    if v {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+pub fn concat(mut p: @stack, a: Str, b: Str) -> Result[Str, PoolFull] ! Alloc(p) {
+    if a.len > i64::MAX - b.len {
+        return Err(PoolFull)
+    }
+    core::build_text(mut p, a.len + b.len, |i| if i < a.len {
+        core::octet(a, i)
+    } else {
+        core::octet(b, i - a.len)
+    })
+}
+
+pub fn concat_u64[T](mut p: @stack, a: Str, n: T) -> Result[Str, PoolFull] ! Alloc(p) {
+    pool tmp = StackPool::fixed(36)
+    let digits = if core::is_unsigned(n) {
+        format_u64(mut tmp, n as u64)?
+    } else {
+        format_i64(mut tmp, n as i64)?
+    }
+    if a.len > i64::MAX - digits.len {
+        return Err(PoolFull)
+    }
+    core::build_text(mut p, a.len + digits.len, |i| if i < a.len {
+        core::octet(a, i)
+    } else {
+        core::octet(digits, i - a.len)
+    })
+}
+
+pub fn concat_i64(mut p: @stack, a: Str, n: i64) -> Result[Str, PoolFull] ! Alloc(p) {
+    concat_u64[i64](mut p, a, n)
+}
+
+pub fn join(mut p: @stack, parts: Slice[Str], sep: Str) -> Result[Str, PoolFull] ! Alloc(p) {
+    let mut n = 0
+    for i in 0..parts.len {
+        let part = match core::get(parts, i) {
+            Some(v) => v,
+            None => return Err(PoolFull),
+        }
+        if i > 0 {
+            if sep.len > i64::MAX - n {
+                return Err(PoolFull)
+            }
+            n += sep.len
+        }
+        if part.len > i64::MAX - n {
+            return Err(PoolFull)
+        }
+        n += part.len
+    }
+    let mut w = writer(mut p, n)?
+    for i in 0..parts.len {
+        if i > 0 {
+            let _ = write_str(mut w, sep)
+        }
+        let part = match core::get(parts, i) {
+            Some(v) => v,
+            None => return Err(PoolFull),
+        }
+        let _ = write_str(mut w, part)
+    }
+    finish(mut p, w)
+}
+
+pub fn parse_u64(s: Str) -> Option[u64] {
+    let mut i = 0
+    if core::octet(s, 0) == 43 {
+        i = 1
+    }
+    if i == s.len {
+        return None
+    }
+    let mut n: u64 = 0
+    while i < s.len {
+        let d = decimal_digit(core::octet(s, i))
+        if d < 0 || n > 1844674407370955161 || (n == 1844674407370955161 && d > 5) {
+            return None
+        }
+        n = n *% 10 +% (d as u64)
+        i += 1
+    }
+    Some(n)
+}
+
+fn unsigned(mut p: @stack, n: u64, radix: u64) -> Result[Str, PoolFull] ! Alloc(p) {
+    pool scratch = StackPool::fixed(36)
+    let mut b = Bytes::try_alloc(mut scratch, 20, 0)?
+    let mut pos = 20
+    let mut v = n
+    while true {
+        pos -= 1
+        let d = v % radix
+        b[pos] = (if d < 10 {
+            48 + d
+        } else {
+            87 + d
+        }) as u8
+        v = v / radix
+        if v == 0 {
+            break
+        }
+    }
+    let digits = match core::view(b, pos, 20) {
+        Some(x) => x,
+        None => return Err(PoolFull),
+    }
+    match Str::from_bytes(mut p, digits) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+pub fn format_u64(mut p: @stack, n: u64) -> Result[Str, PoolFull] ! Alloc(p) {
+    unsigned(mut p, n, 10)
+}
+
+pub fn format_hex(mut p: @stack, n: u64) -> Result[Str, PoolFull] ! Alloc(p) {
+    unsigned(mut p, n, 16)
+}
+
+pub fn parse_f64(s: Str) -> Option[f64] {
+    let bits = core::parse_decimal(s, 0)
+    if bits == 9221120237041090561 {
+        return None
+    }
+    Some(core::from_bits(bits))
+}
+
+pub fn format_f64(mut p: @stack, n: f64) -> Result[Str, PoolFull] ! Alloc(p) {
+    pool scratch = StackPool::fixed(48)
+    let mut b = Bytes::try_alloc(mut scratch, 32, 0)?
+    let len = core::write_decimal(mut b, core::bits(n))
+    let text = match core::view(b, 0, len) {
+        Some(v) => v,
+        None => return Err(PoolFull),
+    }
+    match Str::from_bytes(mut p, text) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+@test
+fn integer_edges() {
+    assert_eq(match parse_i64("+42") {
+        Some(x) => x,
+        None => 0,
+    }, 42)
+    assert_eq(match parse_i64("-") {
+        Some(_) => 1,
+        None => 0,
+    }, 0)
+    assert_eq(match parse_u64("-1") {
+        Some(_) => 1,
+        None => 0,
+    }, 0)
+}
+
+@test
+fn decimal_digits_accept_only_ascii() {
+    assert_eq(decimal_digit(47), -1)
+    assert_eq(decimal_digit(48), 0)
+    assert_eq(decimal_digit(57), 9)
+    assert_eq(decimal_digit(58), -1)
+}
