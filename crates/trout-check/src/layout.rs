@@ -292,6 +292,8 @@ fn pattern_label(pat: &Pattern) -> String {
     match pat {
         Pattern::Ident(s, _) | Pattern::MutIdent(s, _) => s.clone(),
         Pattern::Wildcard(_) => "_".to_string(),
+        Pattern::IntLit(v, _) => v.clone(),
+        Pattern::BoolLit(b, _) => b.to_string(),
         Pattern::Tuple(ps, _) => format!(
             "({})",
             ps.iter().map(pattern_label).collect::<Vec<_>>().join(",")

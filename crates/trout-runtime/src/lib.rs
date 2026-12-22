@@ -2,6 +2,7 @@
 
 pub mod async_sim;
 pub mod ffi;
+pub mod os_runtime;
 pub mod pools;
 pub mod task_graph;
 
@@ -10,6 +11,7 @@ pub use async_sim::{
     TaskPool, run_canonical_planner_sim,
 };
 pub use ffi::{FfiBoundaryViolation, call_quarantined_ffi};
+pub use os_runtime::{OsRuntime, OsTrace};
 pub use pools::{
     ArenaPool, DetachedHandle, DetachedIdx, DetachedSpan, PoolFull, PoolIdGen, SlicePool,
     SlicePoolMark, SlotPool, StackPool, SubPool,
@@ -182,5 +184,140 @@ mod tests {
             |len| len + 5,
         );
         assert_eq!(bad_ens.unwrap_err().clause, "ens");
+    }
+
+    #[test]
+    fn os_runtime_real_loopback_tcp_retry_and_success() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let prof_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&prof_hits);
+
+        let srv = thread::spawn(move || {
+            // Serve 3 requests: /users/42 (503), /memory/42 (200), /users/42 retry (200)
+            for _ in 0..3 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_clone);
+                thread::spawn(move || {
+                    let mut req = [0u8; 256];
+                    let n = conn.read(&mut req).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    let resp = if line.contains("/users/42") {
+                        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy"
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nprofile42"
+                        }
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nmemory42"
+                    };
+                    let _ = conn.write_all(resp.as_bytes());
+                });
+            }
+        });
+
+        let mut rt = OsRuntime::new(addr);
+        let mut pool = StackPool::new(4096);
+        let mut tasks = TaskPool::fixed(4);
+        let (res, trace) =
+            rt.run_fetch_context_os(42, 2, Duration::from_secs(2), &mut tasks, &mut pool);
+        let ctx = res.expect("OS loopback retry should succeed");
+        assert_eq!(ctx.profile, "profile42");
+        assert_eq!(ctx.memory, "memory42");
+        assert_eq!(trace.retried_count, 1);
+        assert!(trace.reclaim_after_ack);
+        assert_eq!(trace.leaked_handles, 0);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn os_runtime_real_loopback_tcp_eager_cancel_and_completion_before_reclaim() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                thread::spawn(move || {
+                    let mut req = [0u8; 256];
+                    let n = conn.read(&mut req).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]);
+                    if line.contains("/memory/42") {
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail",
+                        );
+                    } else {
+                        // Hold /users/42 open until client cancels socket!
+                        thread::sleep(Duration::from_millis(300));
+                    }
+                });
+            }
+        });
+
+        let mut rt = OsRuntime::new(addr);
+        let mut pool = StackPool::new(4096);
+        let mut tasks = TaskPool::fixed(4);
+        let (res, trace) =
+            rt.run_fetch_context_os(42, 1, Duration::from_secs(2), &mut tasks, &mut pool);
+        assert!(matches!(res, Err(FetchErr::NetFault(_))));
+        assert!(
+            trace.premature_reclaim_rejected,
+            "TaskPool MUST reject scope reclaim while OS socket is still in flight"
+        );
+        assert_eq!(trace.cancelled_requested, 1);
+        assert_eq!(trace.cancelled_acked, 1);
+        assert!(trace.reclaim_after_ack);
+        assert_eq!(trace.leaked_handles, 0);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn os_runtime_real_loopback_tcp_deadline_exceeded_cancels_and_reclaims() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                thread::spawn(move || {
+                    let mut req = [0u8; 256];
+                    let _ = conn.read(&mut req);
+                    thread::sleep(Duration::from_millis(400));
+                });
+            }
+        });
+
+        let mut rt = OsRuntime::new(addr);
+        let mut pool = StackPool::new(4096);
+        let mut tasks = TaskPool::fixed(4);
+        let (res, trace) =
+            rt.run_fetch_context_os(99, 1, Duration::from_millis(45), &mut tasks, &mut pool);
+        assert_eq!(res, Err(FetchErr::DeadlineExceeded));
+        assert!(trace.reclaim_after_ack);
+        assert_eq!(trace.leaked_handles, 0);
+        let _ = srv.join();
     }
 }

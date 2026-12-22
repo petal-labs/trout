@@ -26,6 +26,9 @@ pub enum SmtVcKind {
         elem_size: u64,
         elem_align: u64,
     },
+    InventoryBounds {
+        symbol: String,
+    },
     MovingAvgBounded {
         symbol: String,
         max_window: u64,
@@ -67,17 +70,33 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             elem_size,
             elem_align,
         } => {
-            let max_pad = elem_align.saturating_sub(1);
+            let overhead = elem_align.saturating_sub(1) + POOL_SLICE_OVERHEAD;
             format!(
                 "; Trout Tier 1 VC: PoolCapacity ({symbol})\n\
                  (set-logic QF_LIA)\n\
                  (declare-const n Int)\n\
                  (declare-const p_rem Int)\n\
-                 (define-fun layout_bytes ((k Int)) Int (+ (* k {elem_size}) {max_pad} {POOL_SLICE_OVERHEAD}))\n\
                  (assert (>= n 0))\n\
-                 (assert (>= p_rem (layout_bytes n)))\n\
+                 (assert (>= p_rem (+ (* n {elem_size}) {overhead})))\n\
                  ; Negated allocation safety: p_rem < layout_bytes(n)\n\
-                 (assert (< p_rem (layout_bytes n)))\n\
+                 (assert (< p_rem (+ (* n {elem_size}) {overhead})))\n\
+                 (check-sat)\n\
+                 (get-proof)\n"
+            )
+        }
+        SmtVcKind::InventoryBounds { symbol } => {
+            format!(
+                "; Trout Tier 1 VC: InventoryBounds ({symbol})\n\
+                 (set-logic QF_LIA)\n\
+                 (declare-const avail Int)\n\
+                 (declare-const qty Int)\n\
+                 (declare-const after Int)\n\
+                 (assert (>= avail 0))\n\
+                 (assert (> qty 0))\n\
+                 (assert (<= qty avail))\n\
+                 (assert (= after (- avail qty)))\n\
+                 ; Negated postcondition: after < 0\n\
+                 (assert (< after 0))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -106,10 +125,11 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             format!(
                 "; Trout Tier 1 VC: FetchContextOutcome ({symbol})\n\
                  (set-logic QF_UF)\n\
+                 (declare-sort UserId 0)\n\
                  (declare-sort Str 0)\n\
-                 (declare-fun model_prof (Int) Str)\n\
-                 (declare-fun model_mem (Int) Str)\n\
-                 (declare-const uid Int)\n\
+                 (declare-fun model_prof (UserId) Str)\n\
+                 (declare-fun model_mem (UserId) Str)\n\
+                 (declare-const uid UserId)\n\
                  (declare-const prof Str)\n\
                  (declare-const mem Str)\n\
                  (assert (= prof (model_prof uid)))\n\
@@ -152,6 +172,9 @@ pub fn solve_with_cvc5_alethe(
             "smt2",
             "--produce-proofs",
             "--proof-format-mode=alethe",
+            "--proof-alethe-res-pivots",
+            "--proof-granularity=theory-rewrite",
+            "--simplification=none",
             "--rlimit",
             &policy.rlimit.to_string(),
             "--seed=0",
@@ -250,18 +273,48 @@ mod tests {
             // Skipped gracefully on hosts without `cvc5`; exercised live in GitHub Actions CI.
             return;
         }
-        let vc = emit_smtlib2_vc(&SmtVcKind::PoolCapacity {
-            symbol: "math.prefix::prefix_sums".into(),
-            elem_size: 8,
-            elem_align: 8,
-        });
-        let status = solve_with_cvc5_alethe(&vc, "sha256:ci-live", &VerifierPolicy::default());
-        // Must NEVER fabricate a counterexample (`Refuted`) on a valid VC:
-        // either `trout-kernel` independently verified a hole-free Alethe proof (`Proven`),
-        // or `trout-kernel` strictly rejected an unsupported/hole cvc5 rule (`Unknown`).
-        assert!(
-            !matches!(status, ProofStatus::Refuted { .. }),
-            "valid VC must never be refuted by cvc5 bridge: {status:?}"
-        );
+        let vcs = [
+            (
+                "PoolCapacity",
+                emit_smtlib2_vc(&SmtVcKind::PoolCapacity {
+                    symbol: "math.prefix::prefix_sums".into(),
+                    elem_size: 8,
+                    elem_align: 8,
+                }),
+            ),
+            (
+                "InventoryBounds",
+                emit_smtlib2_vc(&SmtVcKind::InventoryBounds {
+                    symbol: "inventory::reserve".into(),
+                }),
+            ),
+            (
+                "FetchContextOutcome",
+                emit_smtlib2_vc(&SmtVcKind::FetchContextOutcome {
+                    symbol: "agent.planner::fetch_context".into(),
+                }),
+            ),
+        ];
+
+        for (label, vc) in vcs {
+            let status = solve_with_cvc5_alethe(&vc, "sha256:ci-live", &VerifierPolicy::default());
+            assert!(
+                !matches!(status, ProofStatus::Refuted { .. }),
+                "valid VC `{label}` must never be refuted by cvc5 bridge: {status:?}"
+            );
+            eprintln!("live cvc5 [{label}] -> {status:?}");
+            if label == "FetchContextOutcome" {
+                assert!(
+                    matches!(
+                        status,
+                        ProofStatus::Proven {
+                            tier: ProofTier::Tier1AletheKernel,
+                            ..
+                        }
+                    ),
+                    "live cvc5 QF_UF FetchContextOutcome proof MUST verify hole-free through trout-kernel: {status:?}"
+                );
+            }
+        }
     }
 }

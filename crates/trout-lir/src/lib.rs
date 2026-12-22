@@ -823,6 +823,9 @@ fn bind_pattern(
             Ok(())
         }
         Pattern::Wildcard(_) => Ok(()),
+        Pattern::IntLit(..) | Pattern::BoolLit(..) => {
+            Err(RuntimeTrap::Unsupported("literal let pattern".into()))
+        }
         Pattern::Tuple(ps, _) => {
             if let Val::Tuple(vs) = val {
                 for (p, v) in ps.iter().zip(vs) {
@@ -840,6 +843,14 @@ fn bind_pattern(
 fn match_pattern(pat: &Pattern, val: &Val, env: &mut BTreeMap<String, Val>) -> bool {
     match pat {
         Pattern::Wildcard(_) => true,
+        Pattern::IntLit(s, _) => {
+            if let (Ok(n), Val::Int(v)) = (s.replace('_', "").parse::<i64>(), val) {
+                n == *v
+            } else {
+                false
+            }
+        }
+        Pattern::BoolLit(b, _) => matches!(val, Val::Bool(v) if v == b),
         Pattern::Ident(s, _) | Pattern::MutIdent(s, _) => {
             env.insert(s.clone(), val.clone());
             true

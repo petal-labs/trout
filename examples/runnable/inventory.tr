@@ -1,0 +1,56 @@
+enum ReserveErr {
+    InvalidQty,
+    Insufficient(i64),
+}
+
+struct Inventory {
+    available: i64,
+    reserved: i64,
+}
+
+fn reserve(mut stock: Inventory, qty: i64) -> Result[i64, ReserveErr] {
+    if qty <= 0 {
+        return Err(ReserveErr::InvalidQty)
+    }
+    if qty > stock.available {
+        return Err(ReserveErr::Insufficient(stock.available))
+    }
+    stock.available -= qty
+    stock.reserved += qty
+    Ok(stock.available)
+}
+
+fn reserve_batch(mut stock: Inventory, first: i64, second: i64) -> Result[i64, ReserveErr] {
+    let _a = reserve(mut stock, first)?
+    let remaining = reserve(mut stock, second)?
+    Ok(remaining)
+}
+
+fn main() -> i64 ! IO {
+    let mut stock = Inventory { available: 12, reserved: 0 }
+    let ok_batch = reserve_batch(mut stock, 4, 5)
+    let left = match ok_batch {
+        Ok(v) => v,
+        Err(ReserveErr::InvalidQty) => -1,
+        Err(ReserveErr::Insufficient(avail)) => -avail,
+    }
+    let fail_batch = reserve_batch(mut stock, 2, 5)
+    let shortage = match fail_batch {
+        Ok(v) => v,
+        Err(ReserveErr::InvalidQty) => -1,
+        Err(ReserveErr::Insufficient(avail)) => avail,
+    }
+    let px: u8 = 240
+    let clamped = px +| 40
+    let checked = match px +? 40 {
+        Some(v) => v as i64,
+        None => -99,
+    }
+    println("inventory_ok")
+    println(left)
+    println(shortage)
+    println(stock.reserved)
+    println(clamped as i64)
+    println(checked)
+    0
+}

@@ -555,6 +555,8 @@ impl Formatter {
                 self.out.push_str(s);
             }
             Pattern::Wildcard(_) => self.out.push('_'),
+            Pattern::IntLit(v, _) => self.out.push_str(v),
+            Pattern::BoolLit(b, _) => self.out.push_str(if *b { "true" } else { "false" }),
             Pattern::Tuple(ps, _) => {
                 self.out.push('(');
                 for (i, p) in ps.iter().enumerate() {

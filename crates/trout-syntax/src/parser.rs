@@ -957,6 +957,27 @@ impl Parser {
             let (name, end) = self.expect_ident()?;
             return Ok(Pattern::MutIdent(name, start.merge(end)));
         }
+        if self.eat_kw(Keyword::True) {
+            return Ok(Pattern::BoolLit(true, start));
+        }
+        if self.eat_kw(Keyword::False) {
+            return Ok(Pattern::BoolLit(false, start));
+        }
+        if self.eat(&TokenKind::Minus) {
+            if let TokenKind::IntLit(v) = self.peek().kind.clone() {
+                let end = self.bump().span;
+                return Ok(Pattern::IntLit(format!("-{v}"), start.merge(end)));
+            }
+            return Err(ParseError {
+                code: "E0109",
+                message: "expected integer literal after `-` in pattern".to_string(),
+                span: self.peek().span,
+            });
+        }
+        if let TokenKind::IntLit(v) = self.peek().kind.clone() {
+            let end = self.bump().span;
+            return Ok(Pattern::IntLit(v, start.merge(end)));
+        }
         if self.eat(&TokenKind::LParen) {
             let mut pats = Vec::new();
             while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
