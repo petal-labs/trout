@@ -171,7 +171,7 @@ pub fn resolve_project(manifest_or_dir: &Path) -> Result<ResolvedProject, Manife
     Ok(ResolvedProject {
         manifest,
         root_dir,
-        files: ordered,
+        files: crate::stdlib::link(ordered)?,
     })
 }
 
@@ -242,7 +242,8 @@ fn visit_module(
             .first()
             .map(|s| s.name.as_str())
             .unwrap_or("");
-        if matches!(first, "std" | "core" | "trout") {
+        // Toolchain imports are linked together after resolving the local graph.
+        if first == "std" {
             continue;
         }
         let target = locate_import(&imp.path.display_str(), src_root, root_dir)?;

@@ -3,28 +3,15 @@ mod memory;
 mod scope;
 
 use std::ffi::{CStr, c_char, c_int};
-use std::io::{self, Write};
+use trout_runtime::compiled_abi::{self, write_line};
 
 unsafe extern "C" {
     fn snprintf(buf: *mut c_char, len: usize, format: *const c_char, ...) -> c_int;
 }
 
-fn write_line(bytes: &[u8]) {
-    let mut out = io::stdout().lock();
-    if out
-        .write_all(bytes)
-        .and_then(|()| out.write_all(b"\n"))
-        .is_err()
-    {
-        std::process::exit(1);
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn trout_rt_print_i64(value: i64) {
-    if writeln!(io::stdout().lock(), "{value}").is_err() {
-        std::process::exit(1);
-    }
+    compiled_abi::print_i64(value);
 }
 
 #[unsafe(no_mangle)]
@@ -32,15 +19,7 @@ pub extern "C" fn trout_rt_print_f64(value: f64) {
     let mut buf = [0u8; 64];
     // SAFETY: snprintf receives the buffer's size and one double for the fixed %g conversion.
     let len = unsafe { snprintf(buf.as_mut_ptr().cast(), buf.len(), c"%.6g".as_ptr(), value) };
-    if let Some(bytes) = usize::try_from(len)
-        .ok()
-        .filter(|n| *n < buf.len())
-        .and_then(|n| buf.get(..n))
-    {
-        write_line(bytes);
-    } else {
-        std::process::exit(1);
-    }
+    compiled_abi::print_buffer(&buf, len);
 }
 
 /// # Safety
@@ -85,16 +64,7 @@ unsafe fn byte_slice<'a>(data: *const u8, len: i64) -> &'a [u8] {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn trout_rt_trap(code: i64) -> ! {
-    let reason = match code {
-        100 => "assertion failed",
-        101 => "FFI precondition (req) violated",
-        102 => "FFI postcondition (ens) violated",
-        103 => "invalid dyn Spec tag",
-        104 => "stack pool exhausted (Box allocation)",
-        _ => "runtime trap",
-    };
-    let _ = writeln!(io::stderr().lock(), "trout trap ({code}): {reason}");
-    std::process::exit((code & 255) as i32);
+    compiled_abi::trap(code)
 }
 
 // Darwin's stack-check libcall takes its byte count in x9. The tail branch
@@ -104,4 +74,48 @@ pub extern "C" fn trout_rt_trap(code: i64) -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn trout_rt_probe_stack(_bytes: u64) {
     core::arch::naked_asm!("mov x9, x0", "b ___chkstk_darwin");
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_float(op: i64, a: f64, b: f64, c: f64) -> f64 {
+    trout_runtime::standard::float(op, a, b, c)
+}
+
+use trout_runtime::standard_io::{ReplayResult, process};
+/// # Safety
+/// The buffer must contain len readable bytes. The owner is an opaque identity.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trout_rt_input(
+    op: i64,
+    data: *const u8,
+    len: i64,
+    arg: i64,
+    owner: *const u8,
+) -> i64 {
+    // SAFETY: the validated view is borrowed only for this synchronous dispatch.
+    let buf = unsafe { byte_slice(data, len) };
+    process(|p| p.input(op, buf, arg, owner as usize))
+}
+/// # Safety
+/// The caller grants exclusive access to len initialized writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trout_rt_output(op: i64, data: *mut u8, len: i64, arg: i64) -> i64 {
+    let buf = if len == 0 {
+        &mut []
+    } else if len < 0 || data.is_null() {
+        return -1;
+    } else {
+        // SAFETY: lowering accepts only a live mutable Bytes view of this extent.
+        unsafe { std::slice::from_raw_parts_mut(data, len as usize) }
+    };
+    process(|p| p.output(op, buf, arg))
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_release_files(owner: *const u8, extent: usize) {
+    process(|p| p.release(owner as usize, extent));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_sim_run(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
+    trout_runtime::standard_io::replay(seed, test)
 }

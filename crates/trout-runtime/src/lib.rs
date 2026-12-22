@@ -7,6 +7,7 @@ pub mod os_runtime;
 pub mod pool_table;
 pub mod pools;
 mod shared_pool;
+pub mod standard;
 pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;
 
@@ -385,3 +386,4 @@ mod tests {
         let _ = srv.join();
     }
 }
+pub mod standard_io;

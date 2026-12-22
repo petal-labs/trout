@@ -1,0 +1,121 @@
+pub enum IoError {
+    IoFailed,
+    IoPoolFull,
+}
+
+pub struct Reader @p {
+    buffer: Bytes,
+    pos: i64,
+    end: i64,
+}
+
+pub struct BufferedWriter @p {
+    buffer: Bytes,
+    used: i64,
+}
+
+pub fn stdout(data: Bytes) -> i64 ! IO {
+    core::io_stdout(data, 0)
+}
+
+pub fn stderr(data: Bytes) -> i64 ! IO {
+    core::io_stderr(data, 0)
+}
+
+pub fn stdout_text(data: Str) -> i64 ! IO {
+    core::io_stdout(data, 0)
+}
+
+pub fn stderr_text(data: Str) -> i64 ! IO {
+    core::io_stderr(data, 0)
+}
+
+pub fn stdin(mut p: @stack, limit: i64) -> Result[Bytes, IoError] @p ! IO, Alloc(p) {
+    let mut b = match Bytes::try_alloc(mut p, limit, 0) {
+        Ok(x) => x,
+        Err(_) => return Err(IoPoolFull),
+    }
+    let n = core::io_stdin(mut b, 0)
+    match core::view(b, 0, n) {
+        Some(v) => Ok(v),
+        None => Err(IoFailed),
+    }
+}
+
+pub fn reader(mut p: @stack, capacity: i64) -> Result[Reader, IoError] @p ! Alloc(p) {
+    if capacity <= 0 {
+        return Err(IoPoolFull)
+    }
+    let b = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(x) => x,
+        Err(_) => return Err(IoPoolFull),
+    }
+    Ok(Reader { buffer: b, pos: 0, end: 0 })
+}
+
+// Returns None at EOF and preserves read errors as a separate result.
+pub fn next_byte(mut r: Reader) -> Result[Option[u8], IoError] ! IO {
+    if r.pos == r.end {
+        let mut b = r.buffer
+        let n = core::io_stdin(mut b, 0)
+        if n < 0 {
+            return Err(IoFailed)
+        }
+        if n == 0 {
+            return Ok(None)
+        }
+        r.pos = 0
+        r.end = n
+    }
+    let x = core::get(r.buffer, r.pos)
+    r.pos += 1
+    Ok(x)
+}
+
+pub fn buffered_writer(mut p: @stack, capacity: i64) -> Result[BufferedWriter, IoError] @p ! Alloc(p) {
+    if capacity <= 0 {
+        return Err(IoPoolFull)
+    }
+    let b = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(x) => x,
+        Err(_) => return Err(IoPoolFull),
+    }
+    Ok(BufferedWriter { buffer: b, used: 0 })
+}
+
+pub fn flush(mut w: BufferedWriter) -> bool ! IO {
+    let b = match core::view(w.buffer, 0, w.used) {
+        Some(v) => v,
+        None => return false,
+    }
+    if stdout(b) != w.used {
+        return false
+    }
+    w.used = 0
+    true
+}
+
+pub fn put(mut w: BufferedWriter, byte: u8) -> bool ! IO {
+    if w.used == w.buffer.len && !flush(mut w) {
+        return false
+    }
+    let mut b = w.buffer
+    if !core::set(mut b, w.used, byte) {
+        return false
+    }
+    w.used += 1
+    true
+}
+
+@test
+fn buffered_capacity() {
+    pool p = StackPool::fixed(32)
+    assert(match reader(mut p, 0) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    assert(match buffered_writer(mut p, 4) {
+        Ok(w) => w.used == 0 && w.buffer.len == 4,
+        Err(_) => false,
+    })
+}

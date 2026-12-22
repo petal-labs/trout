@@ -74,6 +74,7 @@ impl Engine<'_> {
 
     pub(super) fn linear(&mut self, s: &mut State, e: &Expr) -> Option<LinExpr> {
         match &e.kind {
+            ExprKind::BoolLit(b) => Some(LinExpr::from_const(i128::from(*b))),
             ExprKind::IntLit(n) => Some(LinExpr::from_const(n.replace('_', "").parse().ok()?)),
             ExprKind::Ident(_) | ExprKind::SelfRef | ExprKind::Field { .. } => {
                 let key = expr_place_key(e)?;

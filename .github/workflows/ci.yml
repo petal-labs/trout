@@ -58,6 +58,13 @@ jobs:
       - name: Run full workspace unit, CLI, LSP/MCP, DST, cvc5, and 3-way differential tests
         run: cargo test --workspace -- --nocapture
 
+      - name: Format, verify, and test the shipped standard library on both native backends
+        run: |
+          target/debug/trout fmt --check std/*.tr
+          target/debug/trout verify --strict std/*.tr
+          target/debug/trout test --backend cranelift std/*.tr
+          target/debug/trout test --release std/*.tr
+
       - name: Milestone 1 format round-trip gate
         run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/runnable/verified_contracts.tr examples/runnable/stdlib_dyn_and_tests.tr examples/runnable/bench_matrix_pool.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
 

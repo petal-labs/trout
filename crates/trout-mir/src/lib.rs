@@ -68,6 +68,9 @@ pub enum MirBinOp {
     Sub,
     Mul,
     Div,
+    UDiv,
+    URem,
+    UShr,
     Rem,
     Shl,
     Shr,
@@ -431,6 +434,25 @@ fn lower_to_mir_internal(
     include_tests: bool,
 ) -> Result<MirModule, LowerError> {
     let mut functions = Vec::new();
+    let linked;
+    let files = if files.iter().all(|f| f.std_module.is_none())
+        && files.iter().any(trout_check::stdlib::needs_link)
+    {
+        let units = files
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, ast)| (format!("<input-{i}>").into(), String::new(), ast))
+            .collect();
+        linked = trout_check::stdlib::link(units)
+            .map_err(|e| LowerError { message: e.message })?
+            .into_iter()
+            .map(|(_, _, ast)| ast)
+            .collect::<Vec<_>>();
+        &linked[..]
+    } else {
+        files
+    };
     let mut specialized_exports = std::collections::BTreeSet::new();
 
     for f in files {

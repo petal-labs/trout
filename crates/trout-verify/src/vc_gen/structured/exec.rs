@@ -49,7 +49,12 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
         | ExprKind::Unary { expr: x, .. }
         | ExprKind::Field { target: x, .. } => visit(x, f),
         ExprKind::Call { callee, args } => {
-            visit(callee, f);
+            // Brackets in the callee position specialize a function. Only the
+            // receiver can contain executable indexing here.
+            match &callee.kind {
+                ExprKind::Bracket { target, .. } => visit(target, f),
+                _ => visit(callee, f),
+            }
             for a in args {
                 visit(&a.expr, f);
             }

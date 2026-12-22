@@ -73,6 +73,7 @@ pub unsafe extern "C" fn trout_rt_vm_drop(owner: *mut *mut Map) {
         while !(*owner).is_null() {
             let node = (*owner).read();
             *owner = node.previous;
+            super::trout_rt_release_files(node.base, node.total);
             if munmap(node.base, node.total) != 0 {
                 super::trout_rt_trap(106);
             }

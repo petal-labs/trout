@@ -10,6 +10,16 @@ void trout_rt_print_i64(int64_t value);
 void trout_rt_print_f64(double value);
 void trout_rt_print_str(const char *terminated);
 void trout_rt_print_bytes(const uint8_t *data, int64_t length);
+double trout_rt_float(int64_t operation, double a, double b, double c);
+/* Buffers are live for one synchronous call. An output view is exclusively writable. */
+int64_t trout_rt_input(int64_t op, const uint8_t *bytes, int64_t len, int64_t arg, const void *owner);
+int64_t trout_rt_output(int64_t op, uint8_t *bytes, int64_t len, int64_t arg);
+void trout_rt_release_files(const void *owner, size_t extent);
+typedef struct {
+    int64_t passed, deterministic;
+    uint64_t elapsed_ms;
+} TroutReplayResult;
+TroutReplayResult trout_rt_sim_run(uint64_t seed, int64_t (*test)(void));
 int64_t trout_rt_utf8(const uint8_t *data, int64_t length);
 void *trout_rt_vm_map(void **owner, int64_t bytes);
 void trout_rt_vm_drop(void **owner);

@@ -1,0 +1,261 @@
+pub struct Vec[T] @p {
+    slots: Slice[Option[T]],
+    len: i64,
+}
+
+pub struct RingBuf[T] @p {
+    slots: Slice[Option[T]],
+    head: i64,
+    len: i64,
+}
+
+pub struct HashMap[K, V] @p {
+    slots: Slice[Option[(K, V)]],
+    len: i64,
+}
+
+pub struct HashSet[T] @p {
+    map: HashMap[T, bool],
+}
+
+pub fn vector[T](mut p: @stack, capacity: i64) -> Result[Vec[T], PoolFull] @p ! Alloc(p) {
+    let empty: Option[T] = None
+    let slots = p.try_alloc_slice(capacity, empty)?
+    Ok(Vec { slots: slots, len: 0 })
+}
+
+pub fn push[T](mut v: Vec[T], value: T) -> bool {
+    let mut slots = v.slots
+    if !core::set(mut slots, v.len, Some(value)) {
+        return false
+    }
+    v.len += 1
+    true
+}
+
+pub fn pop[T](mut v: Vec[T]) -> Option[T] {
+    if v.len <= 0 {
+        return None
+    }
+    v.len -= 1
+    let mut slots = v.slots
+    let result = match core::get(slots, v.len) {
+        Some(x) => x,
+        None => return None,
+    }
+    let _ = core::set(mut slots, v.len, None)
+    result
+}
+
+pub fn ring_buf[T](mut p: @stack, capacity: i64) -> Result[RingBuf[T], PoolFull] @p ! Alloc(p) {
+    let empty: Option[T] = None
+    let slots = p.try_alloc_slice(capacity, empty)?
+    Ok(RingBuf { slots: slots, head: 0, len: 0 })
+}
+
+pub fn enqueue[T](mut r: RingBuf[T], value: T) -> bool {
+    let mut slots = r.slots
+    if r.len >= slots.len {
+        return false
+    }
+    let i = (r.head + r.len) % slots.len
+    if !core::set(mut slots, i, Some(value)) {
+        return false
+    }
+    r.len += 1
+    true
+}
+
+pub fn dequeue[T](mut r: RingBuf[T]) -> Option[T] {
+    if r.len <= 0 {
+        return None
+    }
+    let mut slots = r.slots
+    let elem = match core::get(slots, r.head) {
+        Some(x) => x,
+        None => return None,
+    }
+    let _ = core::set(mut slots, r.head, None)
+    r.head = next_slot(r.head, slots.len)
+    r.len -= 1
+    elem
+}
+
+fn next_slot(i: i64, capacity: i64) -> i64
+  ens ret >= 0 && (capacity <= 0 || ret < capacity)
+{
+    if capacity <= 0 {
+        0
+    } else if i < 0 || i >= capacity - 1 {
+        0
+    } else {
+        i + 1
+    }
+}
+
+fn distance(home: i64, slot: i64, capacity: i64) -> i64 {
+    if slot >= home {
+        slot - home
+    } else {
+        capacity - (home - slot)
+    }
+}
+
+// Fixed polynomial hash over UTF-8 or the little-endian bytes of an integer key.
+fn hash[K](key: K) -> u64 {
+    let mut value: u64 = (-3750763034362895579) as u64
+    for i in 0..core::key_size(key) {
+        value = value *% 1099511628211 +% (core::key_octet(key, i) as u64)
+    }
+    value
+}
+
+pub fn hash_map[K, V](mut p: @stack, capacity: i64) -> Result[HashMap[K, V], PoolFull] @p ! Alloc(p) {
+    let empty: Option[(K, V)] = None
+    let slots = p.try_alloc_slice(capacity, empty)?
+    Ok(HashMap { slots: slots, len: 0 })
+}
+
+fn locate[K, V](m: HashMap[K, V], key: K) -> i64 {
+    let n = m.slots.len
+    if n <= 0 {
+        return -1
+    }
+    let mut i = (hash[K](key) % (n as u64)) as i64
+    for probes in 0..n {
+        let slot = match core::get(m.slots, i) {
+            Some(x) => x,
+            None => return -1,
+        }
+        match slot {
+            Some(pair) => {
+                let (k, v) = pair
+                if k == key {
+                    return i
+                }
+            },
+            None => return i,
+        }
+        i = next_slot(i, n)
+    }
+    return -1
+}
+
+pub fn insert[K, V](mut m: HashMap[K, V], key: K, value: V) -> bool {
+    let i = locate[K, V](m, key)
+    if i < 0 {
+        return false
+    }
+    let mut slots = m.slots
+    let slot = match core::get(slots, i) {
+        Some(x) => x,
+        None => return false,
+    }
+    let new = match slot {
+        Some(_) => 0,
+        None => 1,
+    }
+    if !core::set(mut slots, i, Some((key, value))) {
+        return false
+    }
+    m.len += new
+    true
+}
+
+pub fn lookup[K, V](m: HashMap[K, V], key: K) -> Option[V] {
+    let i = locate[K, V](m, key)
+    let slot = match core::get(m.slots, i) {
+        Some(x) => x,
+        None => return None,
+    }
+    match slot {
+        Some(pair) => {
+            let (k, v) = pair
+            Some(v)
+        },
+        None => None,
+    }
+}
+
+// Shift only entries whose original probe sequence crosses the empty slot.
+pub fn remove[K, V](mut m: HashMap[K, V], key: K) -> Option[V] {
+    let mut slots = m.slots
+    let n = slots.len
+    let mut hole = locate[K, V](m, key)
+    let removed = match entry[K, V](m, hole) {
+        Some(pair) => pair,
+        None => return None,
+    }
+    let _ = core::set(mut slots, hole, None)
+    m.len -= 1
+    let mut i = next_slot(hole, n)
+    for step in 1..n {
+        let pair = match entry[K, V](m, i) {
+            Some(v) => v,
+            None => break,
+        }
+        let (k, value) = pair
+        let home = (hash[K](k) % (n as u64)) as i64
+        if distance(home, hole, n) < distance(home, i, n) {
+            let _ = core::set(mut slots, hole, Some(pair))
+            let _ = core::set(mut slots, i, None)
+            hole = i
+        }
+        i = next_slot(i, n)
+    }
+    let (old_key, value) = removed
+    Some(value)
+}
+
+// Iterate in ascending table-slot order, stable for the same insertion sequence.
+pub fn entry[K, V](m: HashMap[K, V], i: i64) -> Option[(K, V)] {
+    match core::get(m.slots, i) {
+        Some(x) => x,
+        None => None,
+    }
+}
+
+pub fn hash_set[T](mut p: @stack, capacity: i64) -> Result[HashSet[T], PoolFull] @p ! Alloc(p) {
+    let map = hash_map[T, bool](mut p, capacity)?
+    Ok(HashSet { map: map })
+}
+
+pub fn add[T](mut s: HashSet[T], key: T) -> bool {
+    let mut map = s.map
+    let ok = insert[T, bool](mut map, key, true)
+    s.map = map
+    ok
+}
+
+pub fn contains[T](s: HashSet[T], key: T) -> bool {
+    match lookup[T, bool](s.map, key) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn discard[T](mut s: HashSet[T], key: T) -> bool {
+    let mut map = s.map
+    let removed = remove[T, bool](mut map, key)
+    s.map = map
+    match removed {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+@test
+fn circular_probe_and_empty_capacity() {
+    assert_eq(next_slot(0, 0), 0)
+    assert_eq(next_slot(2, 3), 0)
+    assert_eq(next_slot(1, 3), 2)
+    pool p = StackPool::fixed(128)
+    let mut m = match hash_map[i64, i64](mut p, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!insert[i64, i64](mut m, 1, 1))
+}

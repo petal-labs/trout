@@ -1,0 +1,149 @@
+use std::str as text
+
+pub struct File @p {
+    handle: i64,
+}
+
+pub enum FsError {
+    OpenFailed,
+    ReadFailed,
+    WriteFailed,
+    FsPoolFull,
+}
+
+pub fn open(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
+    let id = core::fs_open(mut p, path)
+    if id < 0 {
+        return Err(OpenFailed)
+    }
+    Ok(File { handle: id })
+}
+
+pub fn create(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
+    let id = core::fs_create(mut p, path)
+    if id < 0 {
+        return Err(OpenFailed)
+    }
+    Ok(File { handle: id })
+}
+
+pub fn close(move f: File) -> bool ! FS {
+    core::fs_close("", f.handle) == 0
+}
+
+pub fn size(f: File) -> i64 ! FS {
+    core::fs_size("", f.handle)
+}
+
+pub fn write(mut f: File, data: Bytes) -> i64 ! FS {
+    core::fs_write(data, f.handle)
+}
+
+pub fn write_text(mut f: File, data: Str) -> i64 ! FS {
+    core::fs_write(data, f.handle)
+}
+
+pub fn read(mut f: File, mut buf: Bytes) -> i64 ! FS {
+    core::fs_read(mut buf, f.handle)
+}
+
+fn read_all(mut p: @stack, mut f: File) -> Result[Bytes, FsError] @p ! FS, Alloc(p) {
+    let n = size(f)
+    if n < 0 {
+        return Err(ReadFailed)
+    }
+    let mut b = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(x) => x,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let mut i = 0
+    while i < n {
+        let mut tail = match core::view(b, i, n) {
+            Some(x) => x,
+            None => return Err(ReadFailed),
+        }
+        let count = read(mut f, mut tail)
+        if count < 0 {
+            return Err(ReadFailed)
+        }
+        if count == 0 {
+            break
+        }
+        i += count
+    }
+    match core::view(b, 0, i) {
+        Some(x) => Ok(x),
+        None => Err(ReadFailed),
+    }
+}
+
+pub fn read_file(mut p: @stack, path: Str) -> Result[Bytes, FsError] @p ! FS, Alloc(p) {
+    let mut f = open(mut p, path)?
+    let data = read_all(mut p, mut f)
+    let _ = close(move f)
+    data
+}
+
+pub fn write_file(mut p: @stack, path: Str, data: Bytes) -> Result[i64, FsError] ! FS, Alloc(p) {
+    let mut f = create(mut p, path)?
+    let n = write(mut f, data)
+    let closed = close(move f)
+    if n < 0 || !closed {
+        Err(WriteFailed)
+    } else {
+        Ok(n)
+    }
+}
+
+pub fn basename(path: Str) -> Str {
+    let mut end = path.len
+    while end > 1 && core::octet(path, end - 1) == 47 {
+        end -= 1
+    }
+    let mut i = end
+    while i > 0 && core::octet(path, i - 1) != 47 {
+        i -= 1
+    }
+    match text::slice(path, i, end) {
+        Some(s) => s,
+        None => "",
+    }
+}
+
+pub fn parent(path: Str) -> Str {
+    let mut i = path.len
+    while i > 1 && core::octet(path, i - 1) == 47 {
+        i -= 1
+    }
+    while i > 0 && core::octet(path, i - 1) != 47 {
+        i -= 1
+    }
+    while i > 1 && core::octet(path, i - 1) == 47 {
+        i -= 1
+    }
+    match text::slice(path, 0, i) {
+        Some(s) => s,
+        None => "",
+    }
+}
+
+@sim_test
+fn virtual_round_trip() ! FS {
+    pool p = StackPool::fixed(256)
+    let mut f = match create(mut p, "std-sim-file") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(write_text(mut f, "abc"), 3)
+    let data = match read_file(mut p, "std-sim-file") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(core::octet(data, 2), 99)
+}

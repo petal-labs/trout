@@ -133,6 +133,13 @@ impl FnLowerer<'_> {
                 dst: base.clone(),
                 words: total as u64,
             });
+            if kind == PoolKind::Shared {
+                self.regions
+                    .file_owners
+                    .last_mut()
+                    .unwrap()
+                    .push((base.clone(), total * 8));
+            }
             self.init_table(
                 Storage {
                     base,
@@ -270,7 +277,7 @@ impl FnLowerer<'_> {
         )
     }
 
-    fn tagged(
+    pub(super) fn tagged(
         &mut self,
         name: &str,
         inner: &ResolvedTy,

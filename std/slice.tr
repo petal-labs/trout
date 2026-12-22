@@ -1,0 +1,134 @@
+fn split_point(len: i64, mid: i64) -> i64
+  ens (ret == -1 && (mid < 0 || mid > len)) || (ret == mid && ret >= 0 && ret <= len)
+{
+    if mid < 0 || mid > len {
+        -1
+    } else {
+        mid
+    }
+}
+
+pub fn split_mut[T](mut xs: Slice[T], mid: i64) -> Option[(Slice[T], Slice[T])] {
+    let cut = split_point(xs.len, mid)
+    if cut < 0 {
+        return None
+    }
+    let left = match core::view(xs, 0, cut) {
+        Some(s) => s,
+        None => return None,
+    }
+    let right = match core::view(xs, cut, xs.len) {
+        Some(s) => s,
+        None => return None,
+    }
+    Some((left, right))
+}
+
+pub fn swap[T](mut xs: Slice[T], i: i64, j: i64) -> bool {
+    if i < 0 || i >= xs.len || j < 0 || j >= xs.len {
+        return false
+    }
+    let a = xs[i]
+    let b = xs[j]
+    xs[i] = b
+    xs[j] = a
+    true
+}
+
+// Stable insertion sort, with no scratch allocation.
+pub fn sort[T](mut xs: Slice[T]) {
+    for i in 1..xs.len {
+        let mut j = i
+        while j > 0 {
+            let a = match core::get(xs, j - 1) {
+                Some(x) => x,
+                None => return,
+            }
+            let b = match core::get(xs, j) {
+                Some(x) => x,
+                None => return,
+            }
+            if a <= b {
+                break
+            }
+            let _ = swap[T](mut xs, j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+pub fn binary_search[T](xs: Slice[T], key: T) -> i64 {
+    let mut lo = 0
+    let mut hi = xs.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let x = match core::get(xs, mid) {
+            Some(v) => v,
+            None => return -1,
+        }
+        if x < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    match core::get(xs, lo) {
+        Some(x) => if x == key {
+            lo
+        } else {
+            -1
+        },
+        None => -1,
+    }
+}
+
+pub fn map_slice[T, U, !E](xs: Slice[T], mut p: @stack, f: fn(T) -> U ! E) -> Result[Slice[U], PoolFull] @p ! Alloc(p), E {
+    let first = match core::get(xs, 0) {
+        Some(x) => x,
+        None => {
+            let none: Slice[U] = []
+            return Ok(none)
+        },
+    }
+    let mut out = p.try_alloc_slice[U](xs.len, f(first))?
+    for i in 1..xs.len {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return Err(PoolFull),
+        }
+        let _ = core::set(mut out, i, f(x))
+    }
+    Ok(out)
+}
+
+pub fn filter_slice[T, !E](xs: Slice[T], mut p: @stack, f: fn(T) -> bool ! E) -> Result[Slice[T], PoolFull] @p ! Alloc(p), E {
+    let first = match core::get(xs, 0) {
+        Some(x) => x,
+        None => {
+            let none: Slice[T] = []
+            return Ok(none)
+        },
+    }
+    let mut out = p.try_alloc_slice[T](xs.len, first)?
+    let mut n = 0
+    for i in 0..xs.len {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return Err(PoolFull),
+        }
+        if f(x) {
+            let _ = core::set(mut out, n, x)
+            n += 1
+        }
+    }
+    match core::view(out, 0, n) {
+        Some(v) => Ok(v),
+        None => Err(PoolFull),
+    }
+}
+
+@test
+fn empty_search() {
+    let xs: Slice[i64] = []
+    assert_eq(binary_search[i64](xs, 1), -1)
+}

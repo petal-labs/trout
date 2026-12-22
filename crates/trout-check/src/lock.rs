@@ -108,6 +108,62 @@ impl SpecLockManifest {
     }
 }
 
+fn strip_implementation(item: &mut TopItem) {
+    fn strip(f: &mut FnDecl) {
+        f.body.stmts.clear();
+        f.body.tail = None;
+    }
+    match &mut item.kind {
+        TopItemKind::Fn(f) => strip(f),
+        TopItemKind::Impl(d) => {
+            for m in &mut d.members {
+                if let ImplMemberKind::Fn(f) = &mut m.kind {
+                    strip(f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn standard_closures(files: &[SourceFile], policy: &str) -> BTreeMap<String, String> {
+    let standard: BTreeMap<_, _> = files
+        .iter()
+        .filter_map(|f| Some((f.std_module.clone()?, f)))
+        .collect();
+    let mut hashes = BTreeMap::new();
+    for name in standard.keys() {
+        let mut refs = BTreeSet::new();
+        let mut queue = vec![name.clone()];
+        let mut hash = Sha256::new();
+        hash.update(b"trout-std-surface-v1\0");
+        hash.update(policy.as_bytes());
+        hash.update(b"\0");
+        while let Some(n) = queue.pop() {
+            if !refs.insert(n.clone()) {
+                continue;
+            }
+            if let Some(f) = standard.get(&n) {
+                queue.extend(f.imports.iter().map(crate::stdlib::import_path));
+            }
+        }
+        for n in refs {
+            if let Some(f) = standard.get(&n) {
+                hash.update(n.as_bytes());
+                hash.update(b"\0");
+                for item in &f.items {
+                    let mut surface = item.clone();
+                    strip_implementation(&mut surface);
+                    hash.update(canonical_top_item(&surface).as_bytes());
+                    hash.update(b"\0");
+                }
+            }
+        }
+        hashes.insert(name.clone(), format!("sha256:{}", hash.finalize_hex()));
+    }
+    hashes
+}
+
 /// Computes the deterministic transitive Merkle lock manifest over a set of parsed Trout files.
 pub fn compute_spec_lock(
     files: &[SourceFile],
@@ -118,7 +174,7 @@ pub fn compute_spec_lock(
     let mut ghost_fns: BTreeMap<String, String> = BTreeMap::new();
     let mut consts: BTreeMap<String, String> = BTreeMap::new();
     let mut types: BTreeMap<String, String> = BTreeMap::new();
-    let mut specs: BTreeMap<String, &SpecDecl> = BTreeMap::new();
+    let mut specs = BTreeMap::new();
 
     for f in files {
         for item in &f.items {
@@ -136,7 +192,7 @@ pub fn compute_spec_lock(
                     types.insert(e.name.clone(), canonical_top_item(item));
                 }
                 TopItemKind::Spec(sp) => {
-                    specs.insert(sp.path.display_str(), sp);
+                    specs.insert(sp.path.display_str(), (sp, &f.imports));
                     for m in &sp.members {
                         if let SpecMemberKind::GhostFn(g) = &m.kind {
                             let pseudo = TopItem {
@@ -160,8 +216,8 @@ pub fn compute_spec_lock(
     sorted_trust.sort();
     sorted_trust.dedup();
 
-    let mut spec_closures = BTreeMap::new();
-    for (spec_name, sp) in &specs {
+    let mut spec_closures = standard_closures(files, &policy_str);
+    for (spec_name, (sp, imports)) in specs {
         let mut referenced_idents = BTreeSet::new();
         collect_spec_idents(sp, &mut referenced_idents);
 
@@ -194,7 +250,7 @@ pub fn compute_spec_lock(
             comments: Vec::new(),
             attrs: Vec::new(),
             is_pub: true,
-            kind: TopItemKind::Spec((*sp).clone()),
+            kind: TopItemKind::Spec(sp.clone()),
             span: sp.path.span,
         };
         let spec_norm = canonical_top_item(&spec_pseudo);
@@ -205,6 +261,13 @@ pub fn compute_spec_lock(
         h.update(b"\0");
         h.update(spec_norm.as_bytes());
         h.update(b"\0");
+        for module in imports.iter().map(crate::stdlib::import_path) {
+            if module.starts_with("std::")
+                && let Some(hash) = spec_closures.get(&module)
+            {
+                closure_items.insert(format!("import:{module}"), hash.clone());
+            }
+        }
         for (k, v) in &closure_items {
             h.update(k.as_bytes());
             h.update(b"=");
@@ -305,6 +368,7 @@ fn canonical_top_item(item: &TopItem) -> String {
         span: item.span,
     };
     let sf = SourceFile {
+        std_module: None,
         imports: Vec::new(),
         items: vec![stripped],
         trailing_comments: Vec::new(),
