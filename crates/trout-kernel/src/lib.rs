@@ -214,4 +214,49 @@ mod tests {
             UnknownReason::CertificateInvalid
         );
     }
+
+    #[test]
+    fn alethe_kernel_verifies_sound_rare_rewrite_and_rejects_forged_rare_rewrite() {
+        // Sound cvc5 `--proof-granularity=dsl-rewrite` style `rare_rewrite` + `eq_resolve` + `la_rw_eq`
+        let valid_rare = r#"
+        (assume a0 (<= (+ (* 8 n) 23) p_rem))
+        (assume a1 (not (<= (+ (* 8 n) 23) p_rem)))
+        (step t1 (cl (= (<= (+ (* 8 n) 23) p_rem) (>= p_rem (+ 23 (* n 8)))))
+            :rule rare_rewrite :args ("arith-elim-leq" (+ (* 8 n) 23) p_rem))
+        (step t2 (cl (= (<= (* 2 x) (* 2 y)) (<= x y)))
+            :rule rare_rewrite :args ("arith-poly-norm-rel"))
+        (step t3 (cl (= (= a b) (and (<= a b) (<= b a))))
+            :rule la_rw_eq)
+        (step t4 (cl (>= p_rem (+ 23 (* n 8)))) :rule eq_resolve :premises (a0 t1))
+        (step t5 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert!(check_alethe_proof(valid_rare).is_ok());
+
+        // Negative soundness check: forged `rare_rewrite` claiming `x <= 5` equals `x <= 6`
+        // MUST be rejected even when labeled with a valid-looking cvc5 RARE rule name!
+        let forged_rare = r#"
+        (assume a0 (<= x 5))
+        (assume a1 (not (<= x 5)))
+        (step t1 (cl (= (<= x 5) (<= x 6)))
+            :rule rare_rewrite :args ("arith-elim-leq" x 5))
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(forged_rare).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+
+        // Negative scalar flip in `rare_rewrite`: `(-x <= -y)` is NOT equivalent to `(x <= y)`!
+        let forged_sign = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (<= (- x) (- y)) (<= x y)))
+            :rule rare_rewrite :args ("arith-poly-norm-rel"))
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(forged_sign).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+    }
 }

@@ -304,6 +304,43 @@ mod tests {
                 "valid VC `{label}` must never be refuted by cvc5 bridge: {status:?}"
             );
             eprintln!("live cvc5 [{label}] -> {status:?}");
+            if !matches!(
+                status,
+                ProofStatus::Proven {
+                    tier: ProofTier::Tier1AletheKernel,
+                    ..
+                }
+            ) {
+                // Emit raw cvc5 Alethe proof on failure/unknown for transparent CI diagnosis.
+                if let Ok(mut child) = Command::new("cvc5")
+                    .args([
+                        "--lang",
+                        "smt2",
+                        "--produce-proofs",
+                        "--proof-format-mode=alethe",
+                        "--proof-alethe-res-pivots",
+                        "--proof-granularity=dsl-rewrite",
+                        "--simplification=none",
+                        "--rlimit",
+                        "500000",
+                        "--seed=0",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(vc.as_bytes());
+                    }
+                    if let Ok(out) = child.wait_with_output() {
+                        eprintln!(
+                            "--- raw cvc5 proof [{label}] ---\n{}",
+                            String::from_utf8_lossy(&out.stdout)
+                        );
+                    }
+                }
+            }
             if label == "FetchContextOutcome" || label == "PoolCapacity" {
                 assert!(
                     matches!(
