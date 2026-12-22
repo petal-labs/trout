@@ -5,8 +5,12 @@ members = [
     "crates/trout-kernel",
     "crates/trout-check",
     "crates/trout-db",
+    "crates/trout-mir",
     "crates/trout-lir",
     "crates/trout-verify",
+    "crates/trout-cranelift",
+    "crates/trout-llvm",
+    "crates/trout-lsp",
     "crates/trout-cli",
 ]
 

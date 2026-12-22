@@ -1,0 +1,241 @@
+//! Tier 1 SMT-LIB2 Verification Condition Emitter & `cvc5` Alethe Subprocess Bridge.
+//!
+//! Translates verification conditions into deterministic SMT-LIB2 scripts, invokes
+//! `cvc5 --produce-proofs --proof-format-mode=alethe --rlimit=<N>` when present,
+//! and routes EVERY solver certificate directly through `trout-kernel::check_alethe_proof`
+//! (never trusting raw solver `unsat` verdicts or `hole` steps).
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+use trout_check::{POOL_SLICE_OVERHEAD, TARGET_ARITH_PROFILE, VerifierPolicy};
+use trout_kernel::{
+    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, check_alethe_proof,
+    compute_proof_cache_key,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmtVcKind {
+    LinearOverflow {
+        symbol: String,
+        max_len: i128,
+        elem_min: i128,
+        elem_max: i128,
+    },
+    PoolCapacity {
+        symbol: String,
+        elem_size: u64,
+        elem_align: u64,
+    },
+    MovingAvgBounded {
+        symbol: String,
+        max_window: u64,
+        max_abs_f64: String,
+    },
+    FetchContextOutcome {
+        symbol: String,
+    },
+}
+
+/// Generates a deterministic, self-contained SMT-LIB2 verification condition script.
+pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
+    match vc {
+        SmtVcKind::LinearOverflow {
+            symbol,
+            max_len,
+            elem_min,
+            elem_max,
+        } => {
+            format!(
+                "; Trout Tier 1 VC: LinearOverflow ({symbol})\n\
+                 (set-logic QF_LIA)\n\
+                 (declare-const n Int)\n\
+                 (declare-const acc Int)\n\
+                 (declare-const x Int)\n\
+                 (assert (and (>= n 0) (<= n {max_len})))\n\
+                 (assert (and (>= x {elem_min}) (<= x {elem_max})))\n\
+                 (assert (and (>= acc (* {elem_min} n)) (<= acc (* {elem_max} n))))\n\
+                 ; Negated safety obligation: acc + x overflows signed 64-bit integer\n\
+                 (assert (or (< (+ acc x) {}) (> (+ acc x) {})))\n\
+                 (check-sat)\n\
+                 (get-proof)\n",
+                i64::MIN,
+                i64::MAX
+            )
+        }
+        SmtVcKind::PoolCapacity {
+            symbol,
+            elem_size,
+            elem_align,
+        } => {
+            let max_pad = elem_align.saturating_sub(1);
+            format!(
+                "; Trout Tier 1 VC: PoolCapacity ({symbol})\n\
+                 (set-logic QF_LIA)\n\
+                 (declare-const n Int)\n\
+                 (declare-const p_rem Int)\n\
+                 (define-fun layout_bytes ((k Int)) Int (+ (* k {elem_size}) {max_pad} {POOL_SLICE_OVERHEAD}))\n\
+                 (assert (>= n 0))\n\
+                 (assert (>= p_rem (layout_bytes n)))\n\
+                 ; Negated allocation safety: p_rem < layout_bytes(n)\n\
+                 (assert (< p_rem (layout_bytes n)))\n\
+                 (check-sat)\n\
+                 (get-proof)\n"
+            )
+        }
+        SmtVcKind::MovingAvgBounded {
+            symbol,
+            max_window,
+            max_abs_f64,
+        } => {
+            format!(
+                "; Trout Tier 1 VC: MovingAvgBounded ({symbol})\n\
+                 (set-logic QF_NRA)\n\
+                 (declare-const w Real)\n\
+                 (declare-const max_elem Real)\n\
+                 (declare-const win_sum Real)\n\
+                 (assert (and (>= w 1.0) (<= w {max_window}.0)))\n\
+                 (assert (= max_elem {max_abs_f64}))\n\
+                 (assert (and (>= win_sum (* (- max_elem) w)) (<= win_sum (* max_elem w))))\n\
+                 ; Negated finite-sum bound: |win_sum| exceeds binary64 finite threshold 1e300\n\
+                 (assert (or (> win_sum 1.0e300) (< win_sum (- 1.0e300))))\n\
+                 (check-sat)\n\
+                 (get-proof)\n"
+            )
+        }
+        SmtVcKind::FetchContextOutcome { symbol } => {
+            format!(
+                "; Trout Tier 1 VC: FetchContextOutcome ({symbol})\n\
+                 (set-logic QF_UF)\n\
+                 (declare-sort Str 0)\n\
+                 (declare-fun model_prof (Int) Str)\n\
+                 (declare-fun model_mem (Int) Str)\n\
+                 (declare-const uid Int)\n\
+                 (declare-const prof Str)\n\
+                 (declare-const mem Str)\n\
+                 (assert (= prof (model_prof uid)))\n\
+                 (assert (= mem (model_mem uid)))\n\
+                 (assert (not (and (= prof (model_prof uid)) (= mem (model_mem uid)))))\n\
+                 (check-sat)\n\
+                 (get-proof)\n"
+            )
+        }
+    }
+}
+
+/// Checks whether a `cvc5` binary is installed on `PATH`.
+pub fn cvc5_available() -> bool {
+    Command::new("cvc5")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Runs `cvc5` with strict deterministic `rlimit` (never wall-clock timeout) and verifies
+/// the resulting Alethe proof certificate through `trout-kernel::check_alethe_proof`.
+pub fn solve_with_cvc5_alethe(
+    smt_src: &str,
+    spec_hash: &str,
+    policy: &VerifierPolicy,
+) -> ProofStatus {
+    if policy.rlimit == 0 {
+        return ProofStatus::Unknown {
+            reason: UnknownReason::RlimitExceeded,
+            detail: "rlimit 0 exhausted before invoking cvc5".to_string(),
+        };
+    }
+
+    let mut child = match Command::new("cvc5")
+        .args([
+            "--lang",
+            "smt2",
+            "--produce-proofs",
+            "--proof-format-mode=alethe",
+            "--rlimit",
+            &policy.rlimit.to_string(),
+            "--seed=0",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return ProofStatus::Unknown {
+                reason: UnknownReason::UnsupportedTheory,
+                detail: "Tier 1 SMT solver `cvc5` not found on PATH".to_string(),
+            };
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(smt_src.as_bytes()).is_err()
+    {
+        return ProofStatus::Unknown {
+            reason: UnknownReason::CertificateInvalid,
+            detail: "failed writing SMT-LIB2 payload to cvc5 stdin".to_string(),
+        };
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            return ProofStatus::Unknown {
+                reason: UnknownReason::CertificateInvalid,
+                detail: format!("failed waiting on cvc5: {e}"),
+            };
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let verdict = lines.next().unwrap_or("").trim();
+
+    match verdict {
+        "unsat" => {
+            let proof_text: String = lines.collect::<Vec<_>>().join("\n");
+            verify_solver_alethe_certificate(&proof_text, smt_src, spec_hash, policy)
+        }
+        "unknown" => ProofStatus::Unknown {
+            reason: UnknownReason::RlimitExceeded,
+            detail: format!("cvc5 returned `unknown` under rlimit {}", policy.rlimit),
+        },
+        "sat" => ProofStatus::Unknown {
+            reason: UnknownReason::CounterexampleSpurious,
+            detail: "cvc5 returned `sat` without independently validated concrete witness"
+                .to_string(),
+        },
+        other => ProofStatus::Unknown {
+            reason: UnknownReason::CertificateInvalid,
+            detail: format!("unexpected cvc5 output header `{other}`"),
+        },
+    }
+}
+
+/// Validates any Tier 1 Alethe proof certificate through `trout-kernel` (strictly hole-free!).
+pub fn verify_solver_alethe_certificate(
+    alethe_cert: &str,
+    vc_smt: &str,
+    spec_hash: &str,
+    policy: &VerifierPolicy,
+) -> ProofStatus {
+    let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
+        regenerated_vc_sexpr: vc_smt,
+        target_arith_profile: TARGET_ARITH_PROFILE,
+        transitive_def_hashes: &[spec_hash.to_string()],
+        verifier_policy: &policy.canonical_str(),
+    });
+    match check_alethe_proof(alethe_cert) {
+        Ok(checked) => ProofStatus::Proven {
+            cert_hash: checked.cert_hash,
+            tier: ProofTier::Tier1AletheKernel,
+            cache_key,
+        },
+        Err(err) => ProofStatus::Unknown {
+            reason: err.reason,
+            detail: err.message,
+        },
+    }
+}

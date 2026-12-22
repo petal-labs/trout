@@ -10,9 +10,13 @@ path = "src/main.rs"
 
 [dependencies]
 trout-check = { path = "../trout-check" }
+trout-cranelift = { path = "../trout-cranelift" }
 trout-db = { path = "../trout-db" }
 trout-kernel = { path = "../trout-kernel" }
 trout-lir = { path = "../trout-lir" }
+trout-llvm = { path = "../trout-llvm" }
+trout-lsp = { path = "../trout-lsp" }
+trout-mir = { path = "../trout-mir" }
 trout-syntax = { path = "../trout-syntax" }
 trout-verify = { path = "../trout-verify" }
 

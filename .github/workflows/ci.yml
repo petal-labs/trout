@@ -11,7 +11,7 @@ env:
 
 jobs:
   check-and-test:
-    name: Format, Clippy, Tests & Milestone 1 Gate
+    name: Format, Clippy, Tests, Differential Backends & LSP/MCP
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,17 +21,23 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Verify clang availability for LLVM O3 differential tests
+        run: clang --version
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run workspace unit & CLI integration tests
-        run: cargo test --workspace
+      - name: Run full workspace unit, CLI, LSP/MCP, and 3-way differential tests
+        run: cargo test --workspace -- --nocapture
 
       - name: Milestone 1 format round-trip gate
         run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
 
       - name: Milestone 1 formal verification gate
         run: cargo run -p trout-cli -- verify --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
+
+      - name: Dual backend LLVM O3 IR emission gate
+        run: cargo run -p trout-cli -- build --backend llvm --emit-ir examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
