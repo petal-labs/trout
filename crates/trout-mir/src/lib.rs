@@ -190,6 +190,15 @@ pub enum MirStmt {
     PrintStr {
         text: String,
     },
+    /// Prints a zero-GC pool-backed byte/string slice (`ptr: *const i64`, `len: i64`) followed by `\n`.
+    PrintBytes {
+        ptr: MirOperand,
+        len: MirOperand,
+    },
+    /// Deterministic trap with explicit non-zero exit/failure code (assert failure=100, FFI req=101, FFI ens=102, dyn=103).
+    Trap {
+        code: i64,
+    },
     LayoutOfI64 {
         dst: String,
         len: MirOperand,
@@ -284,9 +293,17 @@ pub struct MirFn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirExternFn {
+    pub name: String,
+    pub params: Vec<MirType>,
+    pub ret_ty: MirType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirModule {
     pub name: String,
     pub functions: Vec<MirFn>,
+    pub extern_fns: Vec<MirExternFn>,
     pub pool_slice_overhead: u64,
 }
 
@@ -320,6 +337,24 @@ impl MirModule {
             })
         })
     }
+
+    pub fn uses_print_bytes(&self) -> bool {
+        self.functions.iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::PrintBytes { .. }))
+            })
+        })
+    }
+
+    pub fn uses_trap(&self) -> bool {
+        self.functions.iter().any(|f| {
+            f.blocks
+                .iter()
+                .any(|b| b.stmts.iter().any(|s| matches!(s, MirStmt::Trap { .. })))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,6 +380,25 @@ pub fn lower_to_mir(
     module_name: impl Into<String>,
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
+) -> Result<MirModule, LowerError> {
+    lower_to_mir_internal(module_name, files, proven_symbols, false)
+}
+
+/// Lowers Trout source files into a `MirModule`, also including `@test` functions as
+/// callable `trout_<test_name>` symbols for the native `trout test` runner.
+pub fn lower_to_mir_with_tests(
+    module_name: impl Into<String>,
+    files: &[SourceFile],
+    proven_symbols: &BTreeMap<String, bool>,
+) -> Result<MirModule, LowerError> {
+    lower_to_mir_internal(module_name, files, proven_symbols, true)
+}
+
+fn lower_to_mir_internal(
+    module_name: impl Into<String>,
+    files: &[SourceFile],
+    proven_symbols: &BTreeMap<String, bool>,
+    include_tests: bool,
 ) -> Result<MirModule, LowerError> {
     let mut functions = Vec::new();
     let mut specialized_exports = std::collections::BTreeSet::new();
@@ -383,12 +437,14 @@ pub fn lower_to_mir(
         }
     }
 
-    let general_fns = lower::lower_general_functions(files, proven_symbols, &specialized_exports)?;
+    let (general_fns, extern_fns) =
+        lower::lower_general_functions(files, proven_symbols, &specialized_exports, include_tests)?;
     functions.extend(general_fns);
 
     Ok(MirModule {
         name: module_name.into(),
         functions,
+        extern_fns,
         pool_slice_overhead: POOL_SLICE_OVERHEAD,
     })
 }

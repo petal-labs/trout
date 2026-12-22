@@ -489,11 +489,17 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 }
             }
 
-            // 3. Check pool mutation (`mut p: @stack`) and `! Alloc(p)` on `.alloc_slice`, `.try_alloc_slice`, `.try_split`
+            // 3. Check pool mutation (`mut p: @stack`) and `! Alloc(p)` on `.alloc_slice`, `.try_alloc_slice`, `.alloc_box`, `.try_alloc_box`, `.try_split`
             if let Some((recv_name, method_name)) = extract_method_call(callee) {
                 if matches!(
                     method_name,
-                    "alloc_slice" | "try_alloc_slice" | "alloc" | "try_alloc" | "try_split"
+                    "alloc_slice"
+                        | "try_alloc_slice"
+                        | "alloc_box"
+                        | "try_alloc_box"
+                        | "alloc"
+                        | "try_alloc"
+                        | "try_split"
                 ) {
                     verify_pool_alloc_access(recv_name, expr.span, ctx);
                 }

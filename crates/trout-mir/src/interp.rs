@@ -493,6 +493,25 @@ impl<'a> Machine<'a> {
                     MirStmt::PrintStr { text } => {
                         self.stdout.push(text.clone());
                     }
+                    MirStmt::PrintBytes { ptr, len } => {
+                        let pid = eval_op(ptr, &env)?.as_ptr()?;
+                        let n = eval_op(len, &env)?.as_i64()?.max(0) as usize;
+                        let mut bytes = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let b = self
+                                .mem
+                                .get(pid)
+                                .and_then(|s| s.get(i))
+                                .ok_or_else(|| ierr(format!("OOB PrintBytes[{i}]")))?
+                                .as_i64()?;
+                            bytes.push((b & 0xFF) as u8);
+                        }
+                        self.stdout
+                            .push(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                    MirStmt::Trap { code } => {
+                        return Err(ierr(format!("trout_rt_trap({code})")));
+                    }
                     _ => {
                         return Err(ierr(format!(
                             "MIR interpreter does not execute slice-pool stmt `{stmt:?}`"

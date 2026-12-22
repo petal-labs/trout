@@ -56,6 +56,17 @@ pub fn emit_llvm_ir(mir: &MirModule) -> String {
     if mir.uses_print_str() {
         let _ = writeln!(out, "declare void @trout_rt_print_str(ptr)");
     }
+    if mir.uses_print_bytes() {
+        let _ = writeln!(out, "declare void @trout_rt_print_bytes(ptr, i64)");
+    }
+    if mir.uses_trap() {
+        let _ = writeln!(out, "declare void @trout_rt_trap(i64)");
+    }
+    for ext in &mir.extern_fns {
+        let ps: Vec<&str> = ext.params.iter().map(|t| mir_ty_to_llvm(*t)).collect();
+        let rt = mir_ty_to_llvm(ext.ret_ty);
+        let _ = writeln!(out, "declare {rt} @{}({})", ext.name, ps.join(", "));
+    }
     let _ = writeln!(out);
 
     // Emit global string literal table
@@ -87,6 +98,9 @@ pub fn emit_llvm_ir(mir: &MirModule) -> String {
     let mut fn_ret_tys: BTreeMap<String, MirType> = BTreeMap::new();
     for mfn in &mir.functions {
         fn_ret_tys.insert(mfn.export_name.clone(), mfn.ret_ty);
+    }
+    for ext in &mir.extern_fns {
+        fn_ret_tys.insert(ext.name.clone(), ext.ret_ty);
     }
 
     for mfn in &mir.functions {
@@ -446,6 +460,17 @@ fn emit_fn(
                 MirStmt::PrintStr { text } => {
                     let (sym, _) = &str_globals[text];
                     let _ = writeln!(out, "  call void @trout_rt_print_str(ptr {sym})");
+                }
+                MirStmt::PrintBytes { ptr, len } => {
+                    let p = match ptr {
+                        MirOperand::Local(n) => load_ptr(out, n, &mfn.locals, &mut next_tmp),
+                        _ => "null".to_string(),
+                    };
+                    let n = load_operand(out, len, &mfn.locals, &mut next_tmp);
+                    let _ = writeln!(out, "  call void @trout_rt_print_bytes(ptr {p}, i64 {n})");
+                }
+                MirStmt::Trap { code } => {
+                    let _ = writeln!(out, "  call void @trout_rt_trap(i64 {code})");
                 }
                 MirStmt::LayoutOfI64 { dst, len } => {
                     let n = load_operand(out, len, &mfn.locals, &mut next_tmp);

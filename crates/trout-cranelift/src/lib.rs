@@ -46,6 +46,8 @@ struct RuntimeHelpers {
     print_i64: Option<FuncId>,
     print_f64: Option<FuncId>,
     print_str: Option<FuncId>,
+    print_bytes: Option<FuncId>,
+    trap: Option<FuncId>,
     str_data: BTreeMap<String, DataId>,
 }
 
@@ -100,11 +102,29 @@ pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, Crane
         func_ids.insert(mfn.export_name.clone(), id);
     }
 
-    // Declare host print runtime helpers ONLY if referenced by the module
+    // Declare quarantined external C ABI functions (`trusted extern "C"`) as `Linkage::Import`.
+    for ext in &mir.extern_fns {
+        let mut sig = module.make_signature();
+        for &pty in &ext.params {
+            sig.params.push(AbiParam::new(mir_ty_to_clif(pty, ptr_ty)));
+        }
+        if ext.ret_ty != MirType::Unit {
+            sig.returns
+                .push(AbiParam::new(mir_ty_to_clif(ext.ret_ty, ptr_ty)));
+        }
+        let id = module
+            .declare_function(&ext.name, Linkage::Import, &sig)
+            .map_err(|e| err(format!("declare extern `{}` failed: {e}", ext.name)))?;
+        func_ids.insert(ext.name.clone(), id);
+    }
+
+    // Declare host print/trap runtime helpers ONLY if referenced by the module
     let mut helpers = RuntimeHelpers {
         print_i64: None,
         print_f64: None,
         print_str: None,
+        print_bytes: None,
+        trap: None,
         str_data: BTreeMap::new(),
     };
     if mir.uses_print_i64() {
@@ -155,6 +175,23 @@ pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, Crane
                 }
             }
         }
+    }
+    if mir.uses_print_bytes() {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(ptr_ty));
+        sig.params.push(AbiParam::new(types::I64));
+        let id = module
+            .declare_function("trout_rt_print_bytes", Linkage::Import, &sig)
+            .map_err(|e| err(format!("declare print_bytes failed: {e}")))?;
+        helpers.print_bytes = Some(id);
+    }
+    if mir.uses_trap() {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        let id = module
+            .declare_function("trout_rt_trap", Linkage::Import, &sig)
+            .map_err(|e| err(format!("declare trap failed: {e}")))?;
+        helpers.trap = Some(id);
     }
 
     let mut ctx = module.make_context();
@@ -450,6 +487,23 @@ fn lower_fn_to_clif(
                     let ptr = builder.ins().symbol_value(ptr_ty, gv);
                     let fref = module.declare_func_in_func(fid, builder.func);
                     builder.ins().call(fref, &[ptr]);
+                }
+                MirStmt::PrintBytes { ptr, len } => {
+                    let fid = helpers
+                        .print_bytes
+                        .ok_or_else(|| err("print_bytes helper not declared".into()))?;
+                    let fref = module.declare_func_in_func(fid, builder.func);
+                    let p = eval_operand_ptr(ptr, ptr_ty, &vars, &mut builder)?;
+                    let n = eval_operand(len, &vars, &mut builder)?;
+                    builder.ins().call(fref, &[p, n]);
+                }
+                MirStmt::Trap { code } => {
+                    let fid = helpers
+                        .trap
+                        .ok_or_else(|| err("trap helper not declared".into()))?;
+                    let fref = module.declare_func_in_func(fid, builder.func);
+                    let c = builder.ins().iconst(types::I64, *code);
+                    builder.ins().call(fref, &[c]);
                 }
                 MirStmt::LayoutOfI64 { dst, len } => {
                     let n = eval_operand(len, &vars, &mut builder)?;
