@@ -1,29 +1,229 @@
-# Trout Programming Language (`troutc`)
+# Trout
 
-**Trout** is an agentic-first, zero-GC systems programming language built around unforgeable formal contracts, explicit `@stack` bump pools + Mutable Value Semantics (MVS), deterministic execution, explicit side-effects, and machine-native semantic introspection.
+[![CI](https://github.com/petal-labs/trout/actions/workflows/ci.yml/badge.svg)](https://github.com/petal-labs/trout/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/petal-labs/trout)](https://github.com/petal-labs/trout/releases/tag/v0.1.0)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](Cargo.toml)
 
-See [docs/spec-v0.1.md](docs/spec-v0.1.md) for the frozen v0.1 Language Specification, [docs/conformance-v0.1.md](docs/conformance-v0.1.md) for the full Spec v0.1 conformance audit, and [CHANGELOG.md](CHANGELOG.md) for `v0.1.0` release notes.
+**Trout** is an agentic-first, zero-GC systems programming language designed for both humans and AI coding agents. It combines **unforgeable formal contracts**, **explicit stack pools with Mutable Value Semantics (MVS)**, **explicit side-effects**, **deterministic execution**, and **dual Cranelift / LLVM `-O3` native code generation** in a small, consistent, token-efficient syntax.
 
-## Workspace Crates (`v0.1.0`, Phases 1 – 8)
+---
 
-| Crate | Purpose |
+## A Taste of Trout
+
+```trout
+struct Vault {
+    balance: i64,
+    ops: i64,
+}
+
+impl Vault {
+    // Formal contracts are statically proved before code generation
+    pub fn credit(mut self, amt: i64) -> i64
+      req self.balance >= 0 && amt >= 1
+      ens self.balance == old(self.balance) + amt
+      ens self.ops == old(self.ops) + 1
+      ens ret == self.balance && ret > old(self.balance)
+    {
+        self.balance += amt
+        self.ops += 1
+        self.balance
+    }
+}
+
+// Caller-supplied @stack pool: zero GC, zero hidden heap allocations
+pub fn format_balance(mut p: @stack, bal: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    fmt::concat_u64(mut p, "balance=", bal)
+}
+
+@test
+fn test_vault_credit() {
+    let mut v = Vault { balance: 50, ops: 0 }
+    assert_eq(v.credit(25), 75)
+    assert_eq(v.ops, 1)
+}
+
+pub fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(4096)
+    let mut v = Vault { balance: 50, ops: 0 }
+    let bal = v.credit(25)
+    let msg = match format_balance(mut p, bal) {
+        Ok(s) => s,
+        Err(_) => "pool full",
+    }
+    println(msg)
+    0
+}
+```
+
+---
+
+## Why Trout?
+
+### Unforgeable Formal Contracts
+- **Proof before codegen:** Functions declare `req` (preconditions), `ens` (postconditions with `old(...)`), and `inv` (invariants) that are verified statically against a strict 3-valued verdict model: `proven`, `refuted` (backed by an independently executed concrete counterexample), or `unknown` (e.g., solver budget exhausted—never silently accepted).
+- **Minimal, zero-dependency proof kernel:** All proof certificates are checked by `trout-kernel` (~3k LOC, 0 external dependencies), which strictly rejects proof holes, `sorry`, or unverified oracles.
+- **Anti-tampering spec locks:** `trout spec lock` hashes the full transitive closure of specs, ghost helpers, `[trust]` permissions, and verifier policy into `trout.lock.spec` so contracts cannot be quietly weakened.
+- **Anti-vacuity checks:** Contradictory preconditions (`req x > 10 && x < 5`) are rejected automatically rather than vacuously proved.
+
+### Zero-GC Memory Safety Without Borrow-Checker Friction
+- **Mutable Value Semantics (MVS):** Values have clean copy semantics and exclusive `mut` parameters checked for path disjointness—eliminating reference lifetimes, dangling pointers, and garbage-collector pauses.
+- **Explicit stack and fixed pools:** Functions that allocate take an explicit `mut p: @stack` pool and declare `! Alloc(p)`. Trout ships with zero-GC pool-backed `Str`, `Bytes`, `Slice[T]`, monotonic `ArenaPool`, transactionally rollback-capable `SlicePool` (`mark` / `rollback_to`), and generational `SlotPool` (with per-instance handle isolation and `u32::MAX` slot retirement).
+- **Scoped `dyn Spec` & `Box[dyn Spec] @p`:** Polymorphic dispatch uses zero-GC 2-word static-vtable fat pointers (`[type_tag, data_ptr]`)—either scoped on the stack or allocated inside a caller's `@stack` pool.
+
+### Explicit Side-Effects & Deterministic Execution
+- **Capabilities in the type signature:** Side effects (`! IO`, `! Net`, `! Alloc(p)`, `! Mem`, `! Async`, `! FFI`) are explicit and statically checked. Pure functions are guaranteed side-effect-free.
+- **Predictable arithmetic:** Default integer operations are overflow-checked, with explicit wrapping (`+%`, `-%`, `*%`), saturating (`+|`, `-|`, `*|`), and checked (`+?`, `-?`, `*?`) operators plus strict deterministic IEEE-754 `f64` (no `-ffast-math`).
+- **Built-in Deterministic Simulation Testing (DST):** Structured stackless `! Async` (`async scope`, `p.try_split`, `s.try_join`) shares the same `TaskPool` completion-before-reclaim engine across both real OS networking and seeded virtual-time simulation (`@sim_test` / `trout sim --seed`), making concurrency bugs deterministically reproducible.
+
+### Quarantined C FFI
+- Foreign `trusted extern "C"` declarations require explicit module approval in `trout.toml` (`[trust]`), `! FFI` effect tracking, and compiler-synthesized executable `req`/`ens` runtime guards that trap before entering C on precondition failures and after returning from C on postcondition violations.
+
+### Fast Dev Builds, Optimized Native Releases
+- **Dual AOT backends from one shared MIR:** Compile rapidly during development with **Cranelift**, or ship standalone optimized native binaries with **LLVM `-O3` and ThinLTO** (`trout build --bin --release --lto=thin`)—with 3-way differential parity verified across the MIR interpreter, Cranelift, and LLVM `-O3`.
+- **Incremental, tamper-checked disk cache:** `trout-db` separates proof invalidation from layout/`FutureFrame` invalidation and persists SHA-256-authenticated proof and object artifacts via `--cache-dir`.
+
+### Built for Humans and Coding Agents
+- **One canonical syntax:** Exact 40 reserved keywords, zero-config `trout fmt`, and unambiguous bracket syntax.
+- **Machine-native introspection:** Every CLI command supports structured `--json` output, `trout query` exposes `surface`, `proof`, `effects`, `layout`, and `trust-audit`, and the toolchain includes both a multi-file **Language Server** (`trout lsp`) and a native **MCP server** (`trout mcp`).
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Rust** (stable toolchain via [rustup](https://rustup.rs/))
+- **Clang** (for native linking, LLVM `-O3`, and ThinLTO)
+- *Optional:* **`cvc5`** (enables live Tier 1 SMT Alethe proof certificates) and **`lld`** (recommended for ThinLTO linking on Linux)
+
+### Install `trout`
+
+```bash
+git clone https://github.com/petal-labs/trout.git
+cd trout
+cargo install --path crates/trout-cli
+```
+
+*(Alternatively, run commands directly from the repository without installing using `cargo run -p trout-cli -- <command>`.)*
+
+### Create, Verify, Test, Run, and Package a Project
+
+```bash
+# 1. Scaffold a new verified Trout project
+trout new hello_trout
+cd hello_trout
+
+# 2. Check canonical formatting
+trout fmt --check src/main.tr
+
+# 3. Formally verify contracts (add --cache-dir .trout-cache for warm disk reuse)
+trout verify --manifest trout.toml
+
+# 4. Run native @test unit tests and deterministic @sim_test simulations
+trout test --manifest trout.toml
+
+# 5. Compile and run (Cranelift dev by default; add --release for LLVM -O3)
+trout run --manifest trout.toml
+
+# 6. Build a standalone zero-GC native executable with LLVM -O3 + ThinLTO
+trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
+./hello_trout
+```
+
+---
+
+## CLI Reference
+
+| Command | Description |
 | :--- | :--- |
-| `trout-syntax` | Lexer (exact 40 reserved keywords), recursive-descent AST parser covering Spec §2.3 EBNF (including literal match patterns), and zero-config canonical `trout fmt`. |
-| `trout-kernel` | Strictly zero-dependency Trusted Computing Base (3,037 LOC, `<5k` cap): FIPS 180-4 SHA-256, 3-valued verdict model (`proven` / `refuted` / `unknown(reason)`), hole-free Alethe certificate verifier (`cvc5` DAG sharing, rational clause/premise `la_generic`, `la_mult_pos`/`la_mult_neg`, `la_rw_eq`, exact polynomial `poly_norm`, `comp_simplify`, truth-table `bool_simplify`, verified `rare_rewrite`, `eq_resolve`, clausal equality, multi-clause `resolution`/`th_resolution`, `cong`, n-ary `trans`, `anchor`/`subproof`), and proof cache keying. |
-| `trout-check` | MVS disjointness & concurrent cursor checker, `@stack` dominance/capacity checker (including `alloc_box`/`try_alloc_box`), per-instance path-dependent pool identity, sync-only effect checker, executable contract subset & transitive `@unverified` taint checker, transitive Merkle spec-lock hasher (`trout.lock.spec`), and zero-dep `trout.toml` manifest + multi-file module resolver (`E0150`/`E0151`) with `[trust]` policy enforcement. |
-| `trout-db` | Incremental query engine with **separate proof vs. layout/`FutureFrame` invalidation graphs** and tamper-checked, SHA-256 content-addressed persistent disk caching (`proofs/` + `objects/`) keyed on `KERNEL_VERSION`. |
-| `trout-mir` | Shared Typed Mid-Level IR with unified general AST-to-MIR lowering (`structs`, `impl` methods `self`/`mut self`, `@stack` bump pools, zero-GC pool-backed `Str`/`Bytes`/`fmt::concat`/`fmt::concat_u64`, fixed `ArenaPool`/`SlicePool`/`SlotPool` with generation & cross-pool handle isolation, scoped `dyn Spec` & `Box[dyn Spec] @p` static-vtable fat-pointer dispatch, quarantined `trusted extern "C"` executable `req`/`ens` FFI wrappers, `Slice[T]` indexing/mutation/freeze/array literals, `enums`, `Option`, `Result`, `match`, `?`, loops, recursion, checked/saturating/wrapping arithmetic, strict IEEE-754 `f64`, monomorphized generics, inline/higher-order closures, and `@test` `assert`/`assert_eq`), stackless `! Async` sequential & structured `async scope` `FutureFrame` compiler (`async_lower`), and pure-Rust MIR reference interpreter (`interp`). |
-| `trout-lir` | Low-level Trout LIR + deterministic bounded stack-pool executor (used for execution tests, differential reference oracle, and independent counterexample validation). |
-| `trout-runtime` | Zero-GC core stdlib, DST & OS async runtime: `StackPool` (`try_split` + LIFO linear cleanup), `ArenaPool`, `SlotPool` (`u32::MAX` generation retirement), `SlicePool` (`rollback_to`), executable `TaskGraph`, fixed-capacity `TaskPool` (completion-before-reclaim), `SimRuntime::seeded` DST + `drive_compiled_scope`, real non-blocking TCP `OsRuntime` + `drive_compiled_scope_os` sharing `TaskPool` I/O guard, and `FfiBoundaryGuard`. |
-| `trout-verify` | Single-variable & relational (`V0201`) anti-vacuity gate, general AST-to-SMT symbolic path executor + exact rational Fourier-Motzkin Farkas prover (`vc_gen`, emitting hole-free Alethe certificates checked by `trout-kernel` and independently validated concrete counterexamples), IEEE-754 `moving_avg` probes, and Tier 1 monic SMT-LIB2 + `cvc5` Alethe bridge (`--proof-granularity=dsl-rewrite`). |
-| `trout-cranelift` | Fast dev AOT backend lowering shared `trout-mir` (general programs, pools, stdlib, `dyn Spec`, FFI C imports, and stackless sequential/scoped async `FutureFrame`s) to native host machine code (`.o`) via Cranelift with zero `unsafe`. |
-| `trout-llvm` | Release LLVM O3 backend emitting opaque-pointer LLVM IR (`.ll`) with justified `noalias`, proven `nsw`, strict IEEE-754 binary64, `@llvm.assume`, C FFI imports, LLVM ThinLTO bitcode (`--lto=thin`), and standalone native executable linking compiled via `clang -O3`, plus 3-way differential suites (`prefix_sums`, `moving_avg`, general AST/pools/methods/closures, pool stdlib + `dyn Spec` + real C-linked FFI guards, ThinLTO parity, and compiled stackless sequential & `async scope` state machines). |
-| `trout-lsp` | Multi-file `trout.toml` Language Server (`trout lsp`: cross-file go-to-definition, position-aware hover with contracts/effects/proof verdicts, dot/`::`/workspace completion, document & workspace symbols, formatting, live diagnostics) and Agent MCP Server (`trout mcp`: `trout_surface`, `trout_verify`, `trout_effects`, `trout_layout`, `trout_trust_audit`, `trout_definition` supporting `manifest` or `files`). |
-| `trout-cli` | `trout` CLI (`new`, `init`, `fmt`, `check`, `verify`, `build`, `run`, `test`, `sim`, `bench`, `spec lock`, `query`, `lsp`, `mcp`) with `--manifest trout.toml`, `--cache-dir`, `--bin`, and `--lto=thin`. |
+| `trout new <name>` / `trout init [dir]` | Scaffold a Trout project with `trout.toml`, `src/main.tr`, and starter tests. |
+| `trout fmt [--check] <files...>` | Zero-config canonical formatter and formatting check. |
+| `trout check [--strict] [--json]` | Run static MVS, `@stack` pool, effect, and `[trust]` checks. |
+| `trout verify [--cache-dir DIR] [--lock-baseline FILE] [--json]` | Formally verify contracts and check transitive spec locks. |
+| `trout test [--release] [--seed U64] [--json]` | Run native `@test` unit tests and deterministic `@sim_test` suites. |
+| `trout run [--backend cranelift\|llvm] [--release] [--json]` | Compile and execute `fn main()`. |
+| `trout build [--bin] [--release] [--lto=thin] [--cache-dir DIR] [-o OUT]` | Emit native object files, LLVM/Cranelift IR (`--emit-ir`), or standalone executables (`--bin`). |
+| `trout sim [--seed U64] [--json]` | Run deterministic virtual-time async simulation checks. |
+| `trout bench [--iters N] [--json]` | Benchmark Cranelift vs. LLVM `-O3` compile latency and runtime throughput with parity verification. |
+| `trout spec lock [-o trout.lock.spec]` | Generate a transitive Merkle lockfile of all specs, ghost helpers, and trust policy. |
+| `trout query <surface\|proof\|effects\|layout\|trust-audit> [--json]` | Machine-readable semantic introspection queries. |
+| `trout lsp` / `trout mcp` | Start the multi-file Language Server (LSP) or Model Context Protocol (MCP) server over stdio. |
 
-## Required Verification Checks
+All workspace commands accept either explicit `.tr` files or `--manifest trout.toml`.
 
-Run all checks before committing:
+---
+
+## Examples
+
+Explore runnable and formally verified Trout programs in [`examples/`](examples/):
+
+| Example | Demonstrates |
+| :--- | :--- |
+| [`examples/runnable/verified_contracts.tr`](examples/runnable/verified_contracts.tr) | Formally verified `req`/`ens` contracts with `old(...)`, structs, and `impl` methods |
+| [`examples/runnable/stdlib_dyn_and_tests.tr`](examples/runnable/stdlib_dyn_and_tests.tr) | Pool-backed `Str`/`Bytes`/`fmt`, `ArenaPool`, `SlicePool`, `SlotPool`, scoped `dyn Spec`, `Box[dyn Spec] @p`, `@test`, and `@sim_test` |
+| [`examples/runnable/pool_image_invert.tr`](examples/runnable/pool_image_invert.tr) | Explicit `@stack` bump pool slice allocation, mutation, and MVS `.freeze()` |
+| [`examples/runnable/generics_math.tr`](examples/runnable/generics_math.tr) | Statically monomorphized generics, `Option`/`Result`, `?`, and wrapping/saturating/checked arithmetic |
+| [`examples/runnable/bench_matrix_pool.tr`](examples/runnable/bench_matrix_pool.tr) | Zero-GC pool compute benchmark comparing Cranelift dev vs. LLVM `-O3` compile and runtime performance |
+| [`examples/project_demo/`](examples/project_demo/) | Multi-file `trout.toml` project with cross-module imports, verification, and ThinLTO binary packaging |
+| [`examples/prefix_sums/`](examples/prefix_sums/) | Separate `spec` / `impl` formal verification with pool-capacity and overflow proofs |
+
+Try any example directly:
+
+```bash
+cargo run -p trout-cli -- verify examples/runnable/verified_contracts.tr
+cargo run -p trout-cli -- test examples/runnable/stdlib_dyn_and_tests.tr
+cargo run -p trout-cli -- bench --iters 3 examples/runnable/bench_matrix_pool.tr
+```
+
+---
+
+## Architecture
+
+The entire toolchain is written in safe Rust (`#![forbid(unsafe_code)]` across all 12 crates):
+
+```text
+Source (.tr / trout.toml)
+   │
+   ▼
+trout-syntax ──▶ trout-check ──▶ trout-verify ──▶ trout-kernel (TCB, 0 deps)
+                      │
+                      ▼
+                  trout-db (incremental Proof vs. Layout graphs + disk cache)
+                      │
+                      ▼
+                  trout-mir (shared typed MIR + reference interpreter)
+                   ├──▶ trout-cranelift (fast dev AOT)
+                   └──▶ trout-llvm      (LLVM -O3, ThinLTO, standalone binaries)
+```
+
+| Crate | Role |
+| :--- | :--- |
+| `trout-syntax` | Lexer, EBNF AST parser, and canonical `trout fmt`. |
+| `trout-kernel` | Zero-dependency verification kernel (SHA-256, 3-valued verdicts, hole-free Alethe proof checker). |
+| `trout-check` | MVS disjointness, `@stack` pool & effect checker, spec-lock hasher, and `trout.toml` module resolver. |
+| `trout-db` | Content-addressed incremental query engine with persistent disk proof and object caching. |
+| `trout-verify` | Anti-vacuity checks, general AST-to-SMT symbolic verifier, Farkas prover, counterexample validator, and `cvc5` bridge. |
+| `trout-mir` | Shared mid-level IR, general AST lowering, stackless async `FutureFrame` lowering, and reference interpreter. |
+| `trout-lir` | Low-level IR and bounded stack-pool executor used for independent counterexample validation. |
+| `trout-runtime` | Zero-GC pools, `TaskPool`, deterministic `SimRuntime`, non-blocking loopback TCP `OsRuntime`, and FFI guards. |
+| `trout-cranelift` | Fast development AOT compiler backend powered by Cranelift. |
+| `trout-llvm` | Release LLVM `-O3` / ThinLTO backend and standalone executable linker. |
+| `trout-lsp` | Multi-file Language Server (`trout lsp`) and Agent MCP server (`trout mcp`). |
+| `trout-cli` | Unified `trout` command-line interface. |
+
+---
+
+## Documentation
+
+- [Trout v0.1 Language Specification](docs/spec-v0.1.md)
+- [Specification v0.1 Conformance Audit](docs/conformance-v0.1.md)
+- [Changelog](CHANGELOG.md)
+
+---
+
+## Contributing & Verification
+
+Before opening a pull request, run the workspace checks:
 
 ```bash
 cargo fmt --all -- --check
@@ -31,31 +231,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-## CLI Smoke Checks
+---
 
-```bash
-# Format round-trip & formal verification gate (Milestone 1 + general AST-to-SMT contracts + multi-file project)
-cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/runnable/verified_contracts.tr examples/runnable/stdlib_dyn_and_tests.tr examples/runnable/bench_matrix_pool.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
-cargo run -p trout-cli -- verify --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
-cargo run -p trout-cli -- verify --json examples/runnable/verified_contracts.tr
-cargo run -p trout-cli -- verify --json --cache-dir /tmp/trout-cache --manifest examples/project_demo/trout.toml
+## License
 
-# Scaffold a new verified Trout project
-cargo run -p trout-cli -- new /tmp/my_trout_app
-
-# Native compile, ThinLTO standalone binary packaging & execute
-cargo run -p trout-cli -- run --backend cranelift examples/runnable/fizzbuzz.tr
-cargo run -p trout-cli -- run --release examples/runnable/stdlib_dyn_and_tests.tr
-cargo run -p trout-cli -- build --bin --release --lto=thin --cache-dir /tmp/trout-cache -o /tmp/project_demo --manifest examples/project_demo/trout.toml
-
-# Native test runner (@test & @sim_test on Cranelift dev + LLVM O3 release)
-cargo run -p trout-cli -- test --json examples/runnable/stdlib_dyn_and_tests.tr
-cargo run -p trout-cli -- test --release --seed 0xA1B2C3D4 --json examples/runnable/stdlib_dyn_and_tests.tr
-
-# Dual backend compile-latency & runtime throughput benchmark (Cranelift dev vs LLVM O3 release)
-cargo run -p trout-cli -- bench --iters 3 --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
-cargo run -p trout-cli -- bench --iters 3 --json examples/runnable/bench_matrix_pool.tr
-
-# Deterministic Simulation Testing (Benchmark 4: fetch_context retry + eager cancel ack)
-cargo run -p trout-cli -- sim --seed 0xA1B2C3D4 --json
-```
+Trout is dual-licensed under either the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or the [MIT License](https://opensource.org/licenses/MIT), at your option.
