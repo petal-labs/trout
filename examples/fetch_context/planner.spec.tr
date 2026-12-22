@@ -1,0 +1,29 @@
+// Benchmark 4: fetch_context specification with disjoint subpools & modeled HTTP
+spec agent.planner {
+    pub struct Context @p {
+        pub profile: Str @p,
+        pub memory: Str @p,
+        pub fetched_at_ms: u64,
+    }
+
+    pub fn fetch_context(
+        user_id: u64,
+        http: HttpClient,
+        clock: Clock,
+        mut tasks: TaskPool,
+        mut p: @stack,
+    ) -> Result[Context @p, FetchErr] ! Async, Net, Clock, Alloc(p)
+      req p.remaining() >= 2 * MIN_SUBPOOL_BYTES
+      req tasks.remaining() >= frame_size(http.get_json) * 2
+      ens match ret {
+          Ok(ctx) =>
+              ctx.profile == http.model_body("/users/", user_id)
+              && ctx.memory == http.model_body("/memory/", user_id)
+              && ctx.fetched_at_ms >= old(clock.now_ms())
+              && ctx.fetched_at_ms <= clock.now_ms(),
+          Err(e) =>
+              e == FetchErr::PoolFull
+              || http.model_failed("/users/", user_id)
+              || http.model_failed("/memory/", user_id),
+      }
+}

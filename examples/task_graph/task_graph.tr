@@ -1,0 +1,76 @@
+// Benchmark 3: TaskGraph with per-instance pool identity & atomic rollback
+pub struct TaskNode {
+    pub id: u64,
+    pub deps: DetachedSpan[DetachedHandle[TaskNode]],
+    pub done: bool,
+}
+
+pub struct TaskGraph {
+    nodes: SlotPool[TaskNode],
+    dep_edges: SlicePool[DetachedHandle[TaskNode]],
+}
+
+impl TaskGraph {
+    pub fn new(cap: usize) -> Result[TaskGraph, PoolFull] ! Mem
+      req cap <= usize::MAX / 4
+    {
+        let nodes = SlotPool::try_reserve(cap)?
+        let dep_edges = SlicePool::try_reserve(cap * 4)?
+        Ok(TaskGraph { nodes: nodes, dep_edges: dep_edges })
+    }
+
+    pub fn add_task(
+        mut self,
+        id: u64,
+        deps: Slice[DetachedHandle[TaskNode]],
+    ) -> Result[DetachedHandle[TaskNode], PoolFull]
+      ens match ret {
+          Ok(_) =>
+              self.nodes.len() == old(self.nodes.len()) + 1
+              && self.dep_edges.len() == old(self.dep_edges.len()) + deps.len,
+          Err(_) =>
+              self.nodes.len() == old(self.nodes.len())
+              && self.dep_edges.len() == old(self.dep_edges.len()),
+      }
+    {
+        if !self.nodes.has_free_slot() || self.dep_edges.remaining() < deps.len {
+            return Err(PoolFull)
+        }
+        let mark = self.dep_edges.mark()
+        let local_span = self.dep_edges.try_push_slice(deps)?
+        let span = self.dep_edges.detach(local_span)
+        match self.nodes.try_insert(TaskNode { id: id, deps: span, done: false }) {
+            Ok(local_h) => Ok(self.nodes.detach(local_h)),
+            Err(e) => {
+                self.dep_edges.rollback_to(mark)
+                Err(e)
+            },
+        }
+    }
+
+    pub fn is_ready(self, h: DetachedHandle[TaskNode]) -> bool {
+        match self.nodes.get_detached(h) {
+            None => false,
+            Some(node) => {
+                if node.done {
+                    return false
+                }
+                let deps = match self.dep_edges.get_detached(node.deps) {
+                    Some(s) => s,
+                    None => return false,
+                }
+                for dep_h in deps {
+                    match self.nodes.get_detached(dep_h) {
+                        Some(d) => {
+                            if !d.done {
+                                return false
+                            }
+                        },
+                        None => return false,
+                    }
+                }
+                true
+            },
+        }
+    }
+}

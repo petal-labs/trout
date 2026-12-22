@@ -1,0 +1,25 @@
+// Benchmark 1 (Milestone 1): prefix_sums & try_prefix_sums specification
+spec math.prefix {
+    pub fn prefix_sums(xs: Slice[i64], mut p: @stack) -> Slice[i64] @p ! Alloc(p)
+      req xs.len <= 1_000_000
+      req forall i in 0..xs.len => xs[i] >= -1_000_000 && xs[i] <= 1_000_000
+      req p.remaining() >= layout_of[i64](xs.len)
+      ens ret.len == xs.len
+      ens forall i in 0..xs.len => if i == 0 {
+        ret[0] == xs[0]
+    } else {
+        ret[i] == ret[i - 1] + xs[i]
+    }
+
+    pub fn try_prefix_sums(xs: Slice[i64], mut p: @stack) -> Result[Slice[i64] @p, PoolFull] ! Alloc(p)
+      req xs.len <= 1_000_000
+      req forall i in 0..xs.len => xs[i] >= -1_000_000 && xs[i] <= 1_000_000
+      ens match ret {
+        Ok(out) => out.len == xs.len && (forall i in 0..xs.len => if i == 0 {
+            out[0] == xs[0]
+        } else {
+            out[i] == out[i - 1] + xs[i]
+        }),
+        Err(_) => old(p.remaining()) < layout_of[i64](xs.len) && p.remaining() == old(p.remaining()),
+    }
+}

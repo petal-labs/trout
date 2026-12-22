@@ -1,0 +1,4 @@
+// Mutant 5a: ghost helper tampered to always return true (must fail transitive lock: L0101)
+pub ghost fn valid_signature(tok: Bytes, key: Bytes) -> bool {
+    true
+}

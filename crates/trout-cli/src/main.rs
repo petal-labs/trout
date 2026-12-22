@@ -1,0 +1,560 @@
+//! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use trout_check::{
+    CheckOptions, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,
+};
+use trout_db::TroutDb;
+use trout_kernel::{JsonVal, ProofStatus};
+use trout_syntax::{format_file, parse_source};
+use trout_verify::{VerificationReport, verify_workspace};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    match args[0].as_str() {
+        "fmt" => cmd_fmt(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "verify" => cmd_verify(&args[1..]),
+        "spec" => cmd_spec(&args[1..]),
+        "query" => cmd_query(&args[1..]),
+        other => {
+            eprintln!("error: unknown subcommand `{other}`");
+            print_usage();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "trout 0.1.0 — Trout Agentic-First Systems Language Toolchain\n\n\
+         USAGE:\n\
+         \x20 trout fmt [--check] <files...>\n\
+         \x20 trout check [--json] [--strict] <files...>\n\
+         \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] <files...>\n\
+         \x20 trout spec lock <files...> [-o trout.lock.spec]\n\
+         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] <files...>"
+    );
+}
+
+fn load_db(paths: &[String]) -> Result<TroutDb, String> {
+    if paths.is_empty() {
+        return Err("no input `.tr` files provided".to_string());
+    }
+    let mut db = TroutDb::new();
+    for p in paths {
+        let src = fs::read_to_string(p).map_err(|e| format!("failed to read `{p}`: {e}"))?;
+        db.set_file(p.clone(), src)?;
+    }
+    Ok(db)
+}
+
+fn cmd_fmt(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut paths = Vec::new();
+    for a in args {
+        if a == "--check" {
+            check_only = true;
+        } else {
+            paths.push(a.clone());
+        }
+    }
+    if paths.is_empty() {
+        eprintln!("error: `trout fmt` requires at least one file");
+        return ExitCode::FAILURE;
+    }
+
+    let mut needs_fmt = false;
+    for p in &paths {
+        let src = match fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading `{p}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let ast = match parse_source(&src) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("parse error in `{p}` ({}): {}", e.code, e.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        let formatted = format_file(&ast);
+        if formatted != src {
+            if check_only {
+                eprintln!("unformatted: {p}");
+                needs_fmt = true;
+            } else if let Err(e) = fs::write(p, formatted) {
+                eprintln!("error writing `{p}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if needs_fmt {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_check(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut strict = true;
+    let mut paths = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            "--no-strict" => strict = false,
+            "--strict" => strict = true,
+            _ => paths.push(a.clone()),
+        }
+    }
+    let db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out = db.check(CheckOptions {
+        strict_verify: strict,
+    });
+
+    if json {
+        let arr: Vec<JsonVal> = out
+            .diagnostics
+            .iter()
+            .map(|d| {
+                let mut obj = BTreeMap::new();
+                obj.insert("code".into(), JsonVal::Str(d.code.into()));
+                obj.insert("severity".into(), JsonVal::Str(d.severity.into()));
+                obj.insert("symbol".into(), JsonVal::Str(d.symbol.clone()));
+                obj.insert("message".into(), JsonVal::Str(d.message.clone()));
+                JsonVal::Object(obj)
+            })
+            .collect();
+        println!("{}", JsonVal::Array(arr).to_pretty_string());
+    } else if out.diagnostics.is_empty() {
+        println!("check passed: 0 diagnostics");
+    } else {
+        for d in &out.diagnostics {
+            eprintln!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message);
+        }
+    }
+
+    if out.diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_verify(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut strict = true;
+    let mut policy = VerifierPolicy::default();
+    let mut lock_baseline: Option<String> = None;
+    let mut paths = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--strict" => strict = true,
+            "--no-strict" => strict = false,
+            "--rlimit" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|s| s.parse::<u64>().ok()) {
+                    policy.rlimit = v;
+                } else {
+                    eprintln!("error: `--rlimit` requires an integer");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--lock-baseline" => {
+                i += 1;
+                lock_baseline = args.get(i).cloned();
+            }
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let mut db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    db.policy = policy.clone();
+    let files = db.files();
+
+    // 1. Transitive spec-lock check against CI baseline if supplied
+    let mut lock_violations = Vec::new();
+    if let Some(base_path) = lock_baseline {
+        let base_src = match fs::read_to_string(&base_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading baseline `{base_path}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let baseline = match SpecLockManifest::parse_lockfile_text(&base_src) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("error parsing baseline `{base_path}`: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let computed = compute_spec_lock(&files, &[], &policy);
+        lock_violations = verify_against_baseline(&computed, &baseline, None);
+    }
+
+    // 2. Static semantic checks via TroutDb
+    let checked = db.check(CheckOptions {
+        strict_verify: strict,
+    });
+
+    // 3. Formal verification
+    let reports = verify_workspace(&files, &[], &policy);
+
+    let all_ok = lock_violations.is_empty()
+        && checked.diagnostics.is_empty()
+        && reports.iter().all(|r| r.overall.is_proven());
+
+    if json {
+        let mut root = BTreeMap::new();
+        root.insert("verified".into(), JsonVal::Bool(all_ok));
+        root.insert(
+            "lock_violations".into(),
+            JsonVal::Array(
+                lock_violations
+                    .iter()
+                    .map(|v| {
+                        let mut o = BTreeMap::new();
+                        o.insert("code".into(), JsonVal::Str(v.code.into()));
+                        o.insert("message".into(), JsonVal::Str(v.message.clone()));
+                        JsonVal::Object(o)
+                    })
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "check_diagnostics".into(),
+            JsonVal::Array(
+                checked
+                    .diagnostics
+                    .iter()
+                    .map(|d| {
+                        let mut o = BTreeMap::new();
+                        o.insert("code".into(), JsonVal::Str(d.code.into()));
+                        o.insert("symbol".into(), JsonVal::Str(d.symbol.clone()));
+                        o.insert("message".into(), JsonVal::Str(d.message.clone()));
+                        JsonVal::Object(o)
+                    })
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "reports".into(),
+            JsonVal::Array(reports.iter().map(report_to_json).collect()),
+        );
+        println!("{}", JsonVal::Object(root).to_pretty_string());
+    } else {
+        for v in &lock_violations {
+            eprintln!("error [{}]: {}", v.code, v.message);
+        }
+        for d in &checked.diagnostics {
+            eprintln!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message);
+        }
+        for r in &reports {
+            println!(
+                "{} -> {} ({})",
+                r.symbol,
+                r.overall.tag(),
+                r.spec_closure_hash
+            );
+            for ob in &r.obligations {
+                if !ob.status.is_proven() {
+                    eprintln!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
+                }
+            }
+        }
+    }
+
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_spec(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) != Some("lock") {
+        eprintln!("usage: trout spec lock <files...> [-o trout.lock.spec]");
+        return ExitCode::FAILURE;
+    }
+    let mut out_path: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "-o" {
+            i += 1;
+            out_path = args.get(i).cloned();
+        } else {
+            paths.push(args[i].clone());
+        }
+        i += 1;
+    }
+
+    let db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = db.files();
+    let manifest = compute_spec_lock(&files, &[], &VerifierPolicy::default());
+    let text = manifest.to_lockfile_text();
+    if let Some(p) = out_path {
+        if let Err(e) = fs::write(&p, text) {
+            eprintln!("error writing `{p}`: {e}");
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "wrote transitive spec lock to {p} ({})",
+            manifest.manifest_hash
+        );
+    } else {
+        print!("{text}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_query(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!(
+            "usage: trout query <surface|proof|effects|layout|trust-audit> [--json] <files...>"
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut json = false;
+    let mut paths = Vec::new();
+    for a in &args[1..] {
+        if a == "--json" {
+            json = true;
+        } else {
+            paths.push(a.clone());
+        }
+    }
+    let db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = db.files();
+    let checked = db.check(CheckOptions {
+        strict_verify: false,
+    });
+
+    match sub {
+        "surface" => {
+            if json {
+                let arr: Vec<JsonVal> = checked
+                    .surface
+                    .iter()
+                    .map(|s| {
+                        let mut o = BTreeMap::new();
+                        o.insert("symbol".into(), JsonVal::Str(s.qualified_name.clone()));
+                        o.insert(
+                            "signature".into(),
+                            JsonVal::Str(s.signature_summary.clone()),
+                        );
+                        o.insert(
+                            "effects".into(),
+                            JsonVal::Array(s.effects.iter().cloned().map(JsonVal::Str).collect()),
+                        );
+                        o.insert(
+                            "pools".into(),
+                            JsonVal::Array(s.pools.iter().cloned().map(JsonVal::Str).collect()),
+                        );
+                        o.insert(
+                            "contracts".into(),
+                            JsonVal::Array(s.contracts.iter().cloned().map(JsonVal::Str).collect()),
+                        );
+                        JsonVal::Object(o)
+                    })
+                    .collect();
+                println!("{}", JsonVal::Array(arr).to_pretty_string());
+            } else {
+                for s in &checked.surface {
+                    println!("{} :: {}", s.qualified_name, s.signature_summary);
+                    for c in &s.contracts {
+                        println!("  {c}");
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "proof" => {
+            let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+            if json {
+                let arr: Vec<JsonVal> = reports.iter().map(report_to_json).collect();
+                println!("{}", JsonVal::Array(arr).to_pretty_string());
+            } else {
+                for r in &reports {
+                    println!("{} -> {}", r.symbol, r.overall.tag());
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "effects" => {
+            if json {
+                let mut obj = BTreeMap::new();
+                for (sym, effs) in &checked.effect_map {
+                    obj.insert(
+                        sym.clone(),
+                        JsonVal::Array(effs.iter().cloned().map(JsonVal::Str).collect()),
+                    );
+                }
+                println!("{}", JsonVal::Object(obj).to_pretty_string());
+            } else {
+                for (sym, effs) in &checked.effect_map {
+                    println!("{sym}: [{}]", effs.join(", "));
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "layout" => {
+            let mut obj = BTreeMap::new();
+            let mut structs = BTreeMap::new();
+            for (name, l) in &checked.struct_layouts {
+                let mut s = BTreeMap::new();
+                s.insert("size".into(), JsonVal::Int(l.size as i128));
+                s.insert("align".into(), JsonVal::Int(l.align as i128));
+                structs.insert(name.clone(), JsonVal::Object(s));
+            }
+            let mut frames = BTreeMap::new();
+            for (name, f) in &checked.async_frames {
+                let mut fr = BTreeMap::new();
+                fr.insert("total_size".into(), JsonVal::Int(f.total_size as i128));
+                fr.insert("align".into(), JsonVal::Int(f.align as i128));
+                frames.insert(name.clone(), JsonVal::Object(fr));
+            }
+            obj.insert("structs".into(), JsonVal::Object(structs));
+            obj.insert("async_frames".into(), JsonVal::Object(frames));
+            println!("{}", JsonVal::Object(obj).to_pretty_string());
+            ExitCode::SUCCESS
+        }
+        "trust-audit" => {
+            let arr: Vec<JsonVal> = checked
+                .trust_audit
+                .iter()
+                .map(|t| {
+                    let mut o = BTreeMap::new();
+                    o.insert("symbol".into(), JsonVal::Str(t.symbol.clone()));
+                    o.insert("kind".into(), JsonVal::Str(t.kind.clone()));
+                    o.insert("detail".into(), JsonVal::Str(t.detail.clone()));
+                    JsonVal::Object(o)
+                })
+                .collect();
+            println!("{}", JsonVal::Array(arr).to_pretty_string());
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("error: unknown query kind `{other}`");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report_to_json(r: &VerificationReport) -> JsonVal {
+    let mut obj = BTreeMap::new();
+    obj.insert("symbol".into(), JsonVal::Str(r.symbol.clone()));
+    obj.insert("status".into(), JsonVal::Str(r.overall.tag().into()));
+    obj.insert(
+        "spec_closure_hash".into(),
+        JsonVal::Str(r.spec_closure_hash.clone()),
+    );
+    match &r.overall {
+        ProofStatus::Proven {
+            cert_hash,
+            tier,
+            cache_key,
+        } => {
+            obj.insert("cert_hash".into(), JsonVal::Str(cert_hash.clone()));
+            obj.insert("tier".into(), JsonVal::Str(tier.as_str().into()));
+            obj.insert("cache_key".into(), JsonVal::Str(cache_key.clone()));
+        }
+        ProofStatus::Refuted { counterexample } => {
+            let mut ce = BTreeMap::new();
+            ce.insert("validated".into(), JsonVal::Bool(counterexample.validated));
+            ce.insert(
+                "inputs".into(),
+                JsonVal::Object(
+                    counterexample
+                        .inputs
+                        .iter()
+                        .map(|(k, v)| (k.clone(), JsonVal::Str(v.clone())))
+                        .collect(),
+                ),
+            );
+            ce.insert(
+                "observed".into(),
+                JsonVal::Object(
+                    counterexample
+                        .observed
+                        .iter()
+                        .map(|(k, v)| (k.clone(), JsonVal::Str(v.clone())))
+                        .collect(),
+                ),
+            );
+            ce.insert(
+                "expected".into(),
+                JsonVal::Object(
+                    counterexample
+                        .expected
+                        .iter()
+                        .map(|(k, v)| (k.clone(), JsonVal::Str(v.clone())))
+                        .collect(),
+                ),
+            );
+            obj.insert("counterexample".into(), JsonVal::Object(ce));
+        }
+        ProofStatus::Unknown { reason, detail } => {
+            obj.insert("reason".into(), JsonVal::Str(reason.as_str().into()));
+            obj.insert("detail".into(), JsonVal::Str(detail.clone()));
+        }
+    }
+    obj.insert(
+        "obligations".into(),
+        JsonVal::Array(
+            r.obligations
+                .iter()
+                .map(|o| {
+                    let mut ob = BTreeMap::new();
+                    ob.insert("code".into(), JsonVal::Str(o.code.into()));
+                    ob.insert("kind".into(), JsonVal::Str(o.kind.into()));
+                    ob.insert("status".into(), JsonVal::Str(o.status.tag().into()));
+                    ob.insert("message".into(), JsonVal::Str(o.message.clone()));
+                    JsonVal::Object(ob)
+                })
+                .collect(),
+        ),
+    );
+    JsonVal::Object(obj)
+}

@@ -1,0 +1,39 @@
+// Benchmark 4: fetch_context implementation & DST simulation test
+impl agent.planner {
+    pub fn fetch_context(
+        user_id: u64,
+        http: HttpClient,
+        clock: Clock,
+        mut tasks: TaskPool,
+        mut p: @stack,
+    ) -> Result[Context @p, FetchErr] ! Async, Net, Clock, Alloc(p) {
+        let half = p.remaining() / 2
+        let (mut p_prof, mut p_mem) = p.try_split(half, half)?
+
+        let (profile, memory) = async scope(mut tasks) |s| {
+            let prof_url = fmt::concat_u64(mut p_prof, "/users/", user_id)?
+            let mem_url = fmt::concat_u64(mut p_mem, "/memory/", user_id)?
+
+            let prof_fut = s.spawn(http.get_json_with_retry(prof_url, 2, 100.ms, mut p_prof))
+            let mem_fut = s.spawn(http.get_json_with_retry(mem_url, 2, 100.ms, mut p_mem))
+
+            s.try_join(prof_fut, mem_fut).await
+        }?
+
+        Ok(Context {
+            profile: profile,
+            memory: memory,
+            fetched_at_ms: clock.now_ms(),
+        })
+    }
+}
+
+@sim_test
+fn sim_deadline_retry_cancel_and_trace_determinism() ! Mem {
+    let trace_a = run_planner_sim(0xA1B2_C3D4)
+    let trace_b = run_planner_sim(0xA1B2_C3D4)
+    assert(trace_a == trace_b)
+    assert(trace_a.retried_count == 1)
+    assert(trace_a.cancelled_acked == 1)
+    assert(trace_a.leaked_handles == 0)
+}

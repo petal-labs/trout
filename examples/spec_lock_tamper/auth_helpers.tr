@@ -1,0 +1,4 @@
+// Benchmark 5: external ghost helper covered by transitive spec lock
+pub ghost fn valid_signature(tok: Bytes, key: Bytes) -> bool {
+    tok.len == 64 && key.len == 32 && hmac_eq(tok, key)
+}

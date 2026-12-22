@@ -1,0 +1,20 @@
+// Mutant 1a: prefix_sums off-by-one output length (must be refuted: V0104)
+impl math.prefix {
+    pub fn prefix_sums(
+        xs: Slice[i64],
+        mut p: @stack,
+    ) -> Slice[i64] @p ! Alloc(p) {
+        let out_len = if xs.len == 0 { 0 } else { xs.len - 1 }
+        let mut out = p.alloc_slice[i64](out_len, 0)
+        if out_len == 0 {
+            return out.freeze()
+        }
+        out[0] = xs[0]
+        for i in 1..out_len
+          inv 1 <= i && i <= out_len
+        {
+            out[i] = out[i - 1] + xs[i]
+        }
+        out.freeze()
+    }
+}
