@@ -1,0 +1,40 @@
+// Phase 8 General-Pipeline Zero-GC Benchmark:
+// Exercises `@stack` pool slice allocation, fixed `ArenaPool`, nested loops,
+// and strict IEEE-754 `f64` dot-product accumulation for `trout bench` & ThinLTO parity.
+pub fn compute_weighted_sum(mut p: @stack, n: i64) -> Result[i64, PoolFull] ! Alloc(p) {
+    let mut xs = p.try_alloc_slice[i64](n, 0)?
+    let mut ys = p.try_alloc_slice[i64](n, 0)?
+    for i in 0..n {
+        xs[i] = (i * 3 + 7) % 97
+        ys[i] = (i * 5 + 11) % 89
+    }
+    let mut acc: i64 = 0
+    for round in 0..40 {
+        let mut inner: i64 = 0
+        for i in 0..n {
+            inner += xs[i] * ys[i] + round
+        }
+        acc += inner % 1000003
+    }
+    Ok(acc)
+}
+
+pub fn f64_energy(n: i64) -> f64 {
+    let mut sum: f64 = 0.0
+    for i in 1..n {
+        let x: f64 = (i as f64) * 0.25
+        sum += x * x
+    }
+    sum
+}
+
+pub fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(8192)
+    let res = match compute_weighted_sum(mut p, 128) {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    println(res)
+    println(f64_energy(33))
+    0
+}

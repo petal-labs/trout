@@ -21,10 +21,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install cvc5 for Tier 1 SMT Alethe bridge verification
+      - name: Install cvc5 and lld for Tier 1 SMT Alethe bridge & ThinLTO linking
         run: |
           sudo apt-get update
-          sudo apt-get install -y cvc5
+          sudo apt-get install -y cvc5 lld
           cvc5 --version
           clang --version
 
@@ -38,7 +38,7 @@ jobs:
         run: cargo test --workspace -- --nocapture
 
       - name: Milestone 1 format round-trip gate
-        run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/runnable/verified_contracts.tr examples/runnable/stdlib_dyn_and_tests.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
+        run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/runnable/verified_contracts.tr examples/runnable/stdlib_dyn_and_tests.tr examples/runnable/bench_matrix_pool.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
 
       - name: Milestone 1 & general AST-to-SMT formal verification gate
         run: |
@@ -65,5 +65,9 @@ jobs:
       - name: Deterministic simulation gate (fetch_context retry + cancel ack)
         run: cargo run -p trout-cli -- sim --seed 0xA1B2C3D4 --json
 
-      - name: Dual backend compile-latency benchmark gate
-        run: cargo run -p trout-cli -- bench --iters 3 --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
+      - name: Dual backend compile & runtime benchmark + ThinLTO standalone binary gate
+        run: |
+          cargo run -p trout-cli -- bench --iters 3 --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
+          cargo run -p trout-cli -- bench --iters 3 --json examples/runnable/bench_matrix_pool.tr
+          cargo run -p trout-cli -- build --bin --release --lto=thin --json -o /tmp/trout_ci_demo --manifest examples/project_demo/trout.toml
+          /tmp/trout_ci_demo
