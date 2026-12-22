@@ -14,11 +14,27 @@ use trout_mir::{
     NoAliasJustification,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LtoMode {
+    None,
+    Thin,
+}
+
+impl LtoMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "off",
+            Self::Thin => "thin",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LlvmArtifact {
     pub llvm_ir: String,
     pub object_bytes: Vec<u8>,
     pub compile_time: Duration,
+    pub lto: LtoMode,
 }
 
 #[derive(Debug, Clone)]
@@ -783,26 +799,45 @@ pub fn compile_mir_to_o3_object(
     mir: &MirModule,
     scratch_dir: &Path,
 ) -> Result<LlvmArtifact, LlvmError> {
+    compile_mir_to_o3_object_with_lto(mir, scratch_dir, LtoMode::None)
+}
+
+/// Emits LLVM IR and compiles it with `clang -O3` (optionally `-flto=thin` producing LLVM ThinLTO bitcode).
+pub fn compile_mir_to_o3_object_with_lto(
+    mir: &MirModule,
+    scratch_dir: &Path,
+    lto: LtoMode,
+) -> Result<LlvmArtifact, LlvmError> {
     let start = Instant::now();
     let llvm_ir = emit_llvm_ir(mir);
-    let ll_path = scratch_dir.join(format!("{}_llvm_o3.ll", mir.name.replace('.', "_")));
-    let obj_path = scratch_dir.join(format!("{}_llvm_o3.o", mir.name.replace('.', "_")));
+    let stem = mir.name.replace('.', "_");
+    let suffix = match lto {
+        LtoMode::None => "llvm_o3",
+        LtoMode::Thin => "llvm_thinlto",
+    };
+    let ll_path = scratch_dir.join(format!("{stem}_{suffix}.ll"));
+    let obj_path = scratch_dir.join(format!("{stem}_{suffix}.o"));
 
     std::fs::write(&ll_path, &llvm_ir).map_err(|e| LlvmError {
         message: format!("failed writing LLVM IR: {e}"),
     })?;
 
+    let mut args = vec!["-O3"];
+    if lto == LtoMode::Thin {
+        args.push("-flto=thin");
+    }
+    args.extend([
+        "-Wno-override-module",
+        "-x",
+        "ir",
+        "-c",
+        ll_path.to_str().unwrap(),
+        "-o",
+        obj_path.to_str().unwrap(),
+    ]);
+
     let status = Command::new("clang")
-        .args([
-            "-O3",
-            "-Wno-override-module",
-            "-x",
-            "ir",
-            "-c",
-            ll_path.to_str().unwrap(),
-            "-o",
-            obj_path.to_str().unwrap(),
-        ])
+        .args(&args)
         .output()
         .map_err(|e| LlvmError {
             message: format!("failed invoking `clang -O3`: {e}"),
@@ -811,7 +846,8 @@ pub fn compile_mir_to_o3_object(
     if !status.status.success() {
         return Err(LlvmError {
             message: format!(
-                "`clang -O3` failed: {}",
+                "`clang -O3` ({}) failed: {}",
+                lto.as_str(),
                 String::from_utf8_lossy(&status.stderr)
             ),
         });
@@ -825,5 +861,142 @@ pub fn compile_mir_to_o3_object(
         llvm_ir,
         object_bytes,
         compile_time: start.elapsed(),
+        lto,
     })
+}
+
+/// Returns `true` when `bytes` begins with LLVM bitcode magic (`BC\xC0\xDE` or bitcode wrapper `0x0B17C0DE`).
+pub fn is_llvm_bitcode(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"BC\xc0\xde") || bytes.starts_with(&[0xDE, 0xC0, 0x17, 0x0B])
+}
+
+/// Links a Trout compiled object (Cranelift native `.o`, LLVM `-O3` native `.o`, or LLVM ThinLTO bitcode `.o`)
+/// with a C runtime entry shim into a standalone native executable binary.
+pub fn link_native_executable(
+    shim_c: &str,
+    obj_bytes: &[u8],
+    lto: LtoMode,
+    opt_flag: &str,
+    out_bin: &Path,
+    scratch_dir: &Path,
+) -> Result<(), LlvmError> {
+    std::fs::create_dir_all(scratch_dir).map_err(|e| LlvmError {
+        message: format!("failed creating link scratch dir: {e}"),
+    })?;
+    let shim_path = scratch_dir.join("trout_shim.c");
+    let obj_path = scratch_dir.join("trout_prog.o");
+    std::fs::write(&shim_path, shim_c).map_err(|e| LlvmError {
+        message: format!("failed staging C shim: {e}"),
+    })?;
+    std::fs::write(&obj_path, obj_bytes).map_err(|e| LlvmError {
+        message: format!("failed staging object file: {e}"),
+    })?;
+
+    if lto == LtoMode::Thin || is_llvm_bitcode(obj_bytes) {
+        // 1. Try native ThinLTO link directly (works on Apple ld and LLVMgold-enabled Linux toolchains).
+        let direct = Command::new("clang")
+            .args([
+                "-O3",
+                "-flto=thin",
+                shim_path.to_str().unwrap(),
+                obj_path.to_str().unwrap(),
+                "-o",
+                out_bin.to_str().unwrap(),
+            ])
+            .output()
+            .map_err(|e| LlvmError {
+                message: format!("failed invoking `clang` linker: {e}"),
+            })?;
+        if direct.status.success() {
+            return Ok(());
+        }
+
+        // 2. Try explicit `-fuse-ld=lld` for Linux systems with `lld` installed.
+        let lld = Command::new("clang")
+            .args([
+                "-O3",
+                "-flto=thin",
+                "-fuse-ld=lld",
+                shim_path.to_str().unwrap(),
+                obj_path.to_str().unwrap(),
+                "-o",
+                out_bin.to_str().unwrap(),
+            ])
+            .output();
+        if let Ok(o) = lld
+            && o.status.success()
+        {
+            return Ok(());
+        }
+
+        // 3. Portable fallback: lower ThinLTO bitcode to native `-O3` object via Clang and link cleanly.
+        let native_obj = scratch_dir.join("trout_prog_native.o");
+        let lower = Command::new("clang")
+            .args([
+                "-O3",
+                "-Wno-override-module",
+                "-x",
+                "ir",
+                "-c",
+                obj_path.to_str().unwrap(),
+                "-o",
+                native_obj.to_str().unwrap(),
+            ])
+            .output()
+            .map_err(|e| LlvmError {
+                message: format!("failed lowering ThinLTO bitcode: {e}"),
+            })?;
+        if !lower.status.success() {
+            return Err(LlvmError {
+                message: format!(
+                    "ThinLTO link failed: {}\nfallback bitcode lower failed: {}",
+                    String::from_utf8_lossy(&direct.stderr),
+                    String::from_utf8_lossy(&lower.stderr)
+                ),
+            });
+        }
+        let fb = Command::new("clang")
+            .args([
+                "-O3",
+                shim_path.to_str().unwrap(),
+                native_obj.to_str().unwrap(),
+                "-o",
+                out_bin.to_str().unwrap(),
+            ])
+            .output()
+            .map_err(|e| LlvmError {
+                message: format!("failed invoking `clang` fallback linker: {e}"),
+            })?;
+        if !fb.status.success() {
+            return Err(LlvmError {
+                message: format!(
+                    "native fallback link failed: {}",
+                    String::from_utf8_lossy(&fb.stderr)
+                ),
+            });
+        }
+        return Ok(());
+    }
+
+    let link = Command::new("clang")
+        .args([
+            opt_flag,
+            shim_path.to_str().unwrap(),
+            obj_path.to_str().unwrap(),
+            "-o",
+            out_bin.to_str().unwrap(),
+        ])
+        .output()
+        .map_err(|e| LlvmError {
+            message: format!("failed invoking `clang` linker: {e}"),
+        })?;
+    if !link.status.success() {
+        return Err(LlvmError {
+            message: format!(
+                "native link failed: {}",
+                String::from_utf8_lossy(&link.stderr)
+            ),
+        });
+    }
+    Ok(())
 }

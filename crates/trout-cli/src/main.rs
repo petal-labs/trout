@@ -12,11 +12,17 @@ use trout_check::{
 };
 use trout_cranelift::compile_mir_to_object;
 use trout_db::TroutDb;
-use trout_kernel::{JsonVal, ProofStatus};
-use trout_llvm::{compile_mir_to_o3_object, emit_llvm_ir};
+use trout_kernel::{JsonVal, ProofStatus, sha256_prefixed};
+use trout_llvm::{
+    LtoMode, compile_mir_to_o3_object, compile_mir_to_o3_object_with_lto, emit_llvm_ir,
+    link_native_executable,
+};
 use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_tests};
 use trout_runtime::run_canonical_planner_sim;
-use trout_syntax::{ast::TopItemKind, format_file, parse_source};
+use trout_syntax::{
+    ast::{ImplMemberKind, TopItemKind},
+    format_file, parse_source,
+};
 use trout_verify::{VerificationReport, verify_workspace};
 
 fn main() -> ExitCode {
@@ -27,6 +33,8 @@ fn main() -> ExitCode {
     }
 
     match args[0].as_str() {
+        "new" => cmd_new(&args[1..]),
+        "init" => cmd_init(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -51,10 +59,12 @@ fn print_usage() {
     println!(
         "trout 0.1.0 — Trout Agentic-First Systems Language Toolchain\n\n\
          USAGE:\n\
+         \x20 trout new <name> [--json]\n\
+         \x20 trout init [dir] [--json]\n\
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] [--manifest trout.toml | <files...>]\n\
-         \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
-         \x20 trout build [--backend cranelift|llvm] [--emit-ir] [--allow-unverified] [-o OUT.o] [--manifest trout.toml | <files...>]\n\
+         \x20 trout verify [--json] [--strict] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
+         \x20 trout build [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout test [--backend cranelift|llvm] [--release] [--seed U64] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
@@ -204,11 +214,246 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
+fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
+    let files = db.files();
+    if db.disk_cache_dir().is_some() {
+        let ws_fp = db.workspace_fingerprint();
+        let lock = compute_spec_lock(&files, &db.trust_modules, &db.policy);
+        let mut expected_syms: Vec<(String, String)> = Vec::new();
+        for f in &files {
+            for item in &f.items {
+                if item
+                    .attrs
+                    .iter()
+                    .any(|a| a.name == "unverified" || a.name == "sim_test" || a.name == "test")
+                {
+                    continue;
+                }
+                match &item.kind {
+                    TopItemKind::Fn(decl) => {
+                        expected_syms.push((decl.sig.name.clone(), lock.manifest_hash.clone()));
+                    }
+                    TopItemKind::Impl(imp) => {
+                        let sp = imp.path.display_str();
+                        let sh = lock
+                            .spec_closures
+                            .get(&sp)
+                            .cloned()
+                            .unwrap_or_else(|| lock.manifest_hash.clone());
+                        for m in &imp.members {
+                            if m.attrs.iter().any(|a| a.name == "unverified") {
+                                continue;
+                            }
+                            if let ImplMemberKind::Fn(decl) = &m.kind {
+                                expected_syms
+                                    .push((format!("{sp}::{}", decl.sig.name), sh.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !expected_syms.is_empty() {
+            let mut cached_reports = Vec::with_capacity(expected_syms.len());
+            let mut all_hit = true;
+            for (sym, shash) in &expected_syms {
+                if let Some(status) = db.load_cached_verified_symbol(sym, shash, &ws_fp) {
+                    cached_reports.push(VerificationReport {
+                        symbol: sym.clone(),
+                        spec_closure_hash: shash.clone(),
+                        obligations: Vec::new(),
+                        overall: status,
+                    });
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+            if all_hit {
+                return cached_reports;
+            }
+        }
+        let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+        for r in &reports {
+            db.store_cached_verified_symbol(&r.symbol, &r.spec_closure_hash, &ws_fp, &r.overall);
+        }
+        return reports;
+    }
+    verify_workspace(&files, &db.trust_modules, &db.policy)
+}
+
+fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: bool) -> ExitCode {
+    let manifest_path = dir.join("trout.toml");
+    let src_dir = dir.join("src");
+    let main_path = src_dir.join("main.tr");
+    let gitignore_path = dir.join(".gitignore");
+
+    if require_new_dir {
+        if dir.exists() && fs::read_dir(dir).is_ok_and(|mut it| it.next().is_some()) {
+            eprintln!(
+                "error: target directory `{}` already exists and is not empty",
+                dir.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    } else if manifest_path.exists() || main_path.exists() {
+        eprintln!(
+            "error: `{}` already contains a Trout project (`trout.toml` or `src/main.tr`)",
+            dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let manifest_text = format!(
+        "[package]\n\
+         name = \"{pkg_name}\"\n\
+         version = \"0.1.0\"\n\
+         entry = \"src/main.tr\"\n\n\
+         [verifier]\n\
+         rlimit = 100000\n\
+         timeout_ms = 5000\n\n\
+         [trust]\n\
+         modules = []\n"
+    );
+
+    let raw_main = format!(
+        "// {pkg_name} — scaffolded with `trout` v0.1.0\n\
+         pub fn clamp_score(x: i64, lo: i64, hi: i64) -> i64\n\
+           req lo <= hi\n\
+           ens ret >= lo && ret <= hi\n\
+         {{\n\
+             if x < lo {{\n\
+                 lo\n\
+             }} else if x > hi {{\n\
+                 hi\n\
+             }} else {{\n\
+                 x\n\
+             }}\n\
+         }}\n\n\
+         @test\n\
+         fn test_clamp_score() {{\n\
+             assert_eq(clamp_score(120, 0, 100), 100)\n\
+             assert_eq(clamp_score(-5, 0, 100), 0)\n\
+             assert_eq(clamp_score(42, 0, 100), 42)\n\
+         }}\n\n\
+         @sim_test\n\
+         fn sim_smoke() {{\n\
+             assert(true)\n\
+         }}\n\n\
+         pub fn main() -> i64 ! IO {{\n\
+             pool p = StackPool::fixed(4096)\n\
+             let score = clamp_score(120, 0, 100)\n\
+             let msg = match fmt::concat_u64(mut p, \"{pkg_name}:\", score) {{\n\
+                 Ok(s) => s,\n\
+                 Err(_) => \"err\",\n\
+             }}\n\
+             println(msg)\n\
+             0\n\
+         }}\n"
+    );
+    let formatted_main = match parse_source(&raw_main) {
+        Ok(ast) => format_file(&ast),
+        Err(e) => {
+            eprintln!("internal scaffold format error: {}", e.message);
+            return ExitCode::FAILURE;
+        }
+    };
+    let gitignore_text = ".trout-cache/\ntarget/\n*.o\n";
+
+    if let Err(e) = fs::create_dir_all(&src_dir)
+        .and_then(|_| fs::write(&manifest_path, manifest_text))
+        .and_then(|_| fs::write(&main_path, formatted_main))
+        .and_then(|_| fs::write(&gitignore_path, gitignore_text))
+    {
+        eprintln!(
+            "error scaffolding Trout project in `{}`: {e}",
+            dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if json {
+        let mut obj = BTreeMap::new();
+        obj.insert("name".into(), JsonVal::Str(pkg_name.to_string()));
+        obj.insert("root".into(), JsonVal::Str(dir.display().to_string()));
+        obj.insert(
+            "files".into(),
+            JsonVal::Array(vec![
+                JsonVal::Str(manifest_path.display().to_string()),
+                JsonVal::Str(main_path.display().to_string()),
+                JsonVal::Str(gitignore_path.display().to_string()),
+            ]),
+        );
+        println!("{}", JsonVal::Object(obj).to_pretty_string());
+    } else {
+        println!("created Trout project `{pkg_name}` in {}", dir.display());
+        println!(
+            "  next: trout verify --manifest {}",
+            manifest_path.display()
+        );
+        println!("  next: trout test --manifest {}", manifest_path.display());
+        println!("  next: trout run --manifest {}", manifest_path.display());
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_new(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut target: Option<String> = None;
+    for a in args {
+        if a == "--json" {
+            json = true;
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error: unexpected argument `{a}` for `trout new`");
+            return ExitCode::FAILURE;
+        }
+    }
+    let Some(t) = target else {
+        eprintln!("usage: trout new <name> [--json]");
+        return ExitCode::FAILURE;
+    };
+    let dir = PathBuf::from(&t);
+    let pkg_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("trout_app");
+    scaffold_project(&dir, pkg_name, true, json)
+}
+
+fn cmd_init(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut target: Option<String> = None;
+    for a in args {
+        if a == "--json" {
+            json = true;
+        } else if target.is_none() {
+            target = Some(a.clone());
+        } else {
+            eprintln!("error: unexpected argument `{a}` for `trout init`");
+            return ExitCode::FAILURE;
+        }
+    }
+    let dir = target
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let pkg_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("trout_app");
+    scaffold_project(&dir, pkg_name, false, json)
+}
+
 fn cmd_verify(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut strict = true;
     let mut rlimit_override: Option<u64> = None;
     let mut lock_baseline: Option<String> = None;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut paths = Vec::new();
 
     let mut i = 0;
@@ -223,6 +468,15 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                     rlimit_override = Some(v);
                 } else {
                     eprintln!("error: `--rlimit` requires an integer");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--cache-dir" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    cache_dir = Some(PathBuf::from(d));
+                } else {
+                    eprintln!("error: `--cache-dir` requires a directory path");
                     return ExitCode::FAILURE;
                 }
             }
@@ -254,6 +508,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     if let Some(rl) = rlimit_override {
         db.policy.rlimit = rl;
     }
+    if let Some(cd) = cache_dir {
+        db.set_disk_cache(Some(cd));
+    }
     let policy = db.policy.clone();
     let files = db.files();
 
@@ -283,8 +540,8 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         strict_verify: strict,
     });
 
-    // 3. Formal verification
-    let reports = verify_workspace(&files, &db.trust_modules, &policy);
+    // 3. Formal verification (with persistent disk proof cache when `--cache-dir` is enabled)
+    let reports = verify_with_cache(&mut db);
 
     let all_ok = lock_violations.is_empty()
         && checked.diagnostics.is_empty()
@@ -293,6 +550,14 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     if json {
         let mut root = BTreeMap::new();
         root.insert("verified".into(), JsonVal::Bool(all_ok));
+        root.insert(
+            "disk_proof_hits".into(),
+            JsonVal::Int(db.metrics.disk_proof_hits as i128),
+        );
+        root.insert(
+            "disk_proof_writes".into(),
+            JsonVal::Int(db.metrics.disk_proof_writes as i128),
+        );
         root.insert(
             "lock_violations".into(),
             JsonVal::Array(
@@ -359,8 +624,12 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut backend = "cranelift".to_string();
+    let mut lto = LtoMode::None;
+    let mut build_bin = false;
     let mut emit_ir = false;
     let mut allow_unverified = false;
+    let mut json = false;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut paths = Vec::new();
 
@@ -377,8 +646,38 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 }
             }
             "--release" => backend = "llvm".to_string(),
+            "--bin" => build_bin = true,
+            "--lto=thin" => {
+                lto = LtoMode::Thin;
+                backend = "llvm".to_string();
+            }
+            "--lto=off" | "--lto=none" => lto = LtoMode::None,
+            "--lto" => {
+                i += 1;
+                match args.get(i).map(String::as_str) {
+                    Some("thin") => {
+                        lto = LtoMode::Thin;
+                        backend = "llvm".to_string();
+                    }
+                    Some("off" | "none") => lto = LtoMode::None,
+                    _ => {
+                        eprintln!("error: `--lto` requires `thin` or `off`");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--cache-dir" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    cache_dir = Some(PathBuf::from(d));
+                } else {
+                    eprintln!("error: `--cache-dir` requires a directory path");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--emit-ir" => emit_ir = true,
             "--allow-unverified" => allow_unverified = true,
+            "--json" => json = true,
             "--manifest" => {
                 i += 1;
                 if let Some(m) = args.get(i) {
@@ -397,15 +696,20 @@ fn cmd_build(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let db = match load_db(&paths) {
+    let mut db = match load_db(&paths) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
+    if let Some(cd) = cache_dir {
+        db.set_disk_cache(Some(cd));
+    }
     let files = db.files();
-    let checked = db.check(CheckOptions::default());
+    let checked = db.check(CheckOptions {
+        strict_verify: !allow_unverified,
+    });
     if !checked.diagnostics.is_empty() {
         for d in &checked.diagnostics {
             eprintln!("error [{}] {}: {}", d.code, d.symbol, d.message);
@@ -413,7 +717,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let reports = verify_with_cache(&mut db);
     let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
@@ -435,84 +739,144 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
 
-    match backend.as_str() {
-        "cranelift" => match compile_mir_to_object(&mir) {
-            Ok(art) => {
-                if emit_ir {
-                    println!("{}", art.clif_ir);
-                }
-                if let Some(p) = out_path {
-                    if let Err(e) = fs::write(&p, &art.object_bytes) {
-                        eprintln!("error writing `{}`: {e}", p.display());
-                        return ExitCode::FAILURE;
-                    }
-                    eprintln!(
-                        "built Cranelift object `{}` ({} bytes, {:?})",
-                        p.display(),
-                        art.object_bytes.len(),
-                        art.compile_time
-                    );
-                } else if !emit_ir {
-                    println!(
-                        "compiled {} fn(s) via cranelift ({} bytes, {:?})",
-                        mir.functions.len(),
-                        art.object_bytes.len(),
-                        art.compile_time
-                    );
-                }
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        },
-        "llvm" => {
-            if emit_ir && out_path.is_none() {
-                println!("{}", emit_llvm_ir(&mir));
-                return ExitCode::SUCCESS;
-            }
-            let tmp = env::temp_dir().join(format!("trout_llvm_build_{}", std::process::id()));
-            let _ = fs::create_dir_all(&tmp);
-            let res = compile_mir_to_o3_object(&mir, &tmp);
-            let _ = fs::remove_dir_all(&tmp);
+    if emit_ir && !build_bin && out_path.is_none() && backend == "llvm" {
+        println!("{}", emit_llvm_ir(&mir));
+        return ExitCode::SUCCESS;
+    }
+
+    let mir_fp = sha256_prefixed(format!("{mir:?}").as_bytes());
+    let compile_start = Instant::now();
+    let unique = format!(
+        "trout_build_{}_{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    );
+    let tmp = env::temp_dir().join(unique);
+    let _ = fs::create_dir_all(&tmp);
+
+    let mut emitted_ir = String::new();
+    let (obj_bytes, object_cache_hit) = match backend.as_str() {
+        "cranelift" => {
+            let res = db.query_object("cranelift", "off", &mir_fp, || {
+                compile_mir_to_object(&mir).map(|art| {
+                    emitted_ir = art.clif_ir;
+                    art.object_bytes
+                })
+            });
             match res {
-                Ok(art) => {
-                    if emit_ir {
-                        println!("{}", art.llvm_ir);
-                    }
-                    if let Some(p) = out_path {
-                        if let Err(e) = fs::write(&p, &art.object_bytes) {
-                            eprintln!("error writing `{}`: {e}", p.display());
-                            return ExitCode::FAILURE;
-                        }
-                        eprintln!(
-                            "built LLVM O3 object `{}` ({} bytes, {:?})",
-                            p.display(),
-                            art.object_bytes.len(),
-                            art.compile_time
-                        );
-                    } else if !emit_ir {
-                        println!(
-                            "compiled {} fn(s) via llvm-o3 ({} bytes, {:?})",
-                            mir.functions.len(),
-                            art.object_bytes.len(),
-                            art.compile_time
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
+                Ok(pair) => pair,
                 Err(e) => {
                     eprintln!("{e}");
-                    ExitCode::FAILURE
+                    let _ = fs::remove_dir_all(&tmp);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        "llvm" => {
+            let res = db.query_object("llvm", lto.as_str(), &mir_fp, || {
+                compile_mir_to_o3_object_with_lto(&mir, &tmp, lto).map(|art| {
+                    emitted_ir = art.llvm_ir;
+                    art.object_bytes
+                })
+            });
+            match res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("{e}");
+                    let _ = fs::remove_dir_all(&tmp);
+                    return ExitCode::FAILURE;
                 }
             }
         }
         other => {
             eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
-            ExitCode::FAILURE
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
         }
+    };
+
+    if emit_ir {
+        if emitted_ir.is_empty() && backend == "llvm" {
+            emitted_ir = emit_llvm_ir(&mir);
+        }
+        println!("{emitted_ir}");
     }
+
+    let (artifact_kind, final_path_str, final_size) = if build_bin {
+        let Some(main_fn) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {
+            eprintln!("error: `trout build --bin` requires a `fn main()` entry point");
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        };
+        let rt_helpers = runtime_shim_helpers();
+        let shim_c = match main_fn.ret_ty {
+            MirType::Unit => format!(
+                "{rt_helpers}\nextern void trout_main(void);\nint main(void) {{ trout_main(); return 0; }}\n"
+            ),
+            MirType::I64 | MirType::Bool => format!(
+                "{rt_helpers}\nextern int64_t trout_main(void);\nint main(void) {{ int64_t r = trout_main(); return (int)(r & 0xFF); }}\n"
+            ),
+            _ => {
+                eprintln!("error: `main` must return unit or integer exit code");
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+        };
+        let bin_out = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
+        let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
+        if let Err(e) = link_native_executable(&shim_c, &obj_bytes, lto, opt_flag, &bin_out, &tmp) {
+            eprintln!("{e}");
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        }
+        let sz = fs::metadata(&bin_out)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        ("binary", bin_out.display().to_string(), sz)
+    } else if let Some(p) = out_path {
+        if let Err(e) = fs::write(&p, &obj_bytes) {
+            eprintln!("error writing `{}`: {e}", p.display());
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        }
+        ("object", p.display().to_string(), obj_bytes.len())
+    } else {
+        ("object", String::new(), obj_bytes.len())
+    };
+    let _ = fs::remove_dir_all(&tmp);
+    let compile_us = compile_start.elapsed().as_micros() as i128;
+
+    if json {
+        let mut obj = BTreeMap::new();
+        obj.insert("backend".into(), JsonVal::Str(backend));
+        obj.insert("lto".into(), JsonVal::Str(lto.as_str().into()));
+        obj.insert("artifact_kind".into(), JsonVal::Str(artifact_kind.into()));
+        obj.insert("output_path".into(), JsonVal::Str(final_path_str));
+        obj.insert("size_bytes".into(), JsonVal::Int(final_size as i128));
+        obj.insert(
+            "functions".into(),
+            JsonVal::Int(mir.functions.len() as i128),
+        );
+        obj.insert("compile_us".into(), JsonVal::Int(compile_us));
+        obj.insert("object_cache_hit".into(), JsonVal::Bool(object_cache_hit));
+        obj.insert(
+            "disk_proof_hits".into(),
+            JsonVal::Int(db.metrics.disk_proof_hits as i128),
+        );
+        println!("{}", JsonVal::Object(obj).to_pretty_string());
+    } else if !final_path_str.is_empty() {
+        eprintln!(
+            "built {backend} (lto={}) {artifact_kind} `{final_path_str}` ({final_size} bytes, {compile_us}us, cache_hit={object_cache_hit})",
+            lto.as_str()
+        );
+    } else if !emit_ir {
+        println!(
+            "compiled {} fn(s) via {backend} (lto={}, {final_size} bytes, {compile_us}us, cache_hit={object_cache_hit})",
+            mir.functions.len(),
+            lto.as_str()
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
@@ -1192,6 +1556,15 @@ fn cmd_bench(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            "--manifest" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    paths.push(m.clone());
+                } else {
+                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
+                    return ExitCode::FAILURE;
+                }
+            }
             other => paths.push(other.to_string()),
         }
         i += 1;
@@ -1220,12 +1593,21 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
     let mut cl_us = Vec::with_capacity(iters);
     let mut ll_us = Vec::with_capacity(iters);
-    let tmp = env::temp_dir().join(format!("trout_bench_{}", std::process::id()));
+    let mut last_cl_obj = Vec::new();
+    let mut last_ll_obj = Vec::new();
+    let tmp = env::temp_dir().join(format!(
+        "trout_bench_{}_{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
     let _ = fs::create_dir_all(&tmp);
 
     for _ in 0..iters {
         match compile_mir_to_object(&mir) {
-            Ok(a) => cl_us.push(a.compile_time.as_micros() as i128),
+            Ok(a) => {
+                cl_us.push(a.compile_time.as_micros() as i128);
+                last_cl_obj = a.object_bytes;
+            }
             Err(e) => {
                 eprintln!("{e}");
                 let _ = fs::remove_dir_all(&tmp);
@@ -1233,11 +1615,89 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             }
         }
         match compile_mir_to_o3_object(&mir, &tmp) {
-            Ok(a) => ll_us.push(a.compile_time.as_micros() as i128),
+            Ok(a) => {
+                ll_us.push(a.compile_time.as_micros() as i128);
+                last_ll_obj = a.object_bytes;
+            }
             Err(e) => {
                 eprintln!("{e}");
                 let _ = fs::remove_dir_all(&tmp);
                 return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // If `trout_main` exists, also benchmark native execution throughput & verify backend parity!
+    let mut runtime_bench: Option<(i128, i128, bool)> = None;
+    if let Some(main_fn) = mir.functions.iter().find(|f| f.export_name == "trout_main") {
+        let rt_helpers = runtime_shim_helpers();
+        let shim_c = match main_fn.ret_ty {
+            MirType::Unit => Some(format!(
+                "{rt_helpers}\nextern void trout_main(void);\nint main(void) {{ trout_main(); return 0; }}\n"
+            )),
+            MirType::I64 | MirType::Bool => Some(format!(
+                "{rt_helpers}\nextern int64_t trout_main(void);\nint main(void) {{ int64_t r = trout_main(); return (int)(r & 0xFF); }}\n"
+            )),
+            _ => None,
+        };
+        if let Some(shim) = shim_c {
+            let cl_bin = tmp.join("bench_cl");
+            let ll_bin = tmp.join("bench_ll");
+            if link_native_executable(
+                &shim,
+                &last_cl_obj,
+                LtoMode::None,
+                "-O0",
+                &cl_bin,
+                &tmp.join("cl"),
+            )
+            .is_ok()
+                && link_native_executable(
+                    &shim,
+                    &last_ll_obj,
+                    LtoMode::None,
+                    "-O3",
+                    &ll_bin,
+                    &tmp.join("ll"),
+                )
+                .is_ok()
+            {
+                let mut cl_run_us = Vec::with_capacity(iters);
+                let mut ll_run_us = Vec::with_capacity(iters);
+                let mut parity_ok = true;
+                let mut ref_out: Option<(Option<i32>, Vec<u8>)> = None;
+                for _ in 0..iters {
+                    let t0 = Instant::now();
+                    let co = Command::new(&cl_bin).output();
+                    cl_run_us.push(t0.elapsed().as_micros() as i128);
+                    let t1 = Instant::now();
+                    let lo = Command::new(&ll_bin).output();
+                    ll_run_us.push(t1.elapsed().as_micros() as i128);
+                    match (co, lo) {
+                        (Ok(c), Ok(l)) => {
+                            let c_pair = (c.status.code(), c.stdout);
+                            let l_pair = (l.status.code(), l.stdout);
+                            if c_pair != l_pair {
+                                parity_ok = false;
+                            }
+                            if let Some(ref prev) = ref_out {
+                                if prev != &c_pair {
+                                    parity_ok = false;
+                                }
+                            } else {
+                                ref_out = Some(c_pair);
+                            }
+                        }
+                        _ => parity_ok = false,
+                    }
+                }
+                cl_run_us.sort();
+                ll_run_us.sort();
+                runtime_bench = Some((
+                    cl_run_us[cl_run_us.len() / 2],
+                    ll_run_us[ll_run_us.len() / 2],
+                    parity_ok,
+                ));
             }
         }
     }
@@ -1261,7 +1721,24 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         root.insert("cranelift_p50_us".into(), JsonVal::Int(cl_p50));
         root.insert("llvm_o3_cold_us".into(), JsonVal::Int(ll_cold));
         root.insert("llvm_o3_p50_us".into(), JsonVal::Int(ll_p50));
+        if let Some((cl_run, ll_run, parity_ok)) = runtime_bench {
+            root.insert("cranelift_run_p50_us".into(), JsonVal::Int(cl_run));
+            root.insert("llvm_o3_run_p50_us".into(), JsonVal::Int(ll_run));
+            root.insert("parity_ok".into(), JsonVal::Bool(parity_ok));
+        }
         println!("{}", JsonVal::Object(root).to_pretty_string());
+    } else if let Some((cl_run, ll_run, parity_ok)) = runtime_bench {
+        println!(
+            "bench ({} fn, {} iters): compile cranelift cold={}us p50={}us | llvm-o3 cold={}us p50={}us || run p50 cranelift={}us | llvm-o3={}us (parity={parity_ok})",
+            mir.functions.len(),
+            iters,
+            cl_cold,
+            cl_p50,
+            ll_cold,
+            ll_p50,
+            cl_run,
+            ll_run
+        );
     } else {
         println!(
             "bench ({} fn, {} iters): cranelift cold={}us p50={}us | llvm-o3 cold={}us p50={}us",
@@ -1273,7 +1750,11 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             ll_p50
         );
     }
-    ExitCode::SUCCESS
+    if let Some((_, _, false)) = runtime_bench {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn cmd_lsp() -> ExitCode {

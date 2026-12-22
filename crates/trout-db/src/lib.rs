@@ -7,17 +7,23 @@
 //!    rebuilds caller layouts WITHOUT invalidating valid caller proofs!
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use trout_check::{
     AsyncFrameLayout, CheckOptions, CheckOutput, TARGET_ARITH_PROFILE, VerifierPolicy,
     check_workspace, compute_spec_lock,
 };
-use trout_kernel::{KERNEL_VERSION, ProofStatus, Sha256, sha256_prefixed};
+use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier, Sha256, sha256_prefixed};
 use trout_syntax::{SourceFile, format_file, parse_source};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DbMetrics {
     pub proof_cache_hits: usize,
     pub proof_cache_misses: usize,
+    pub disk_proof_hits: usize,
+    pub disk_proof_writes: usize,
+    pub disk_object_hits: usize,
+    pub disk_object_misses: usize,
     pub layout_rebuilds: usize,
     pub layout_cache_hits: usize,
 }
@@ -28,6 +34,7 @@ pub struct TroutDb {
     parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
     proof_cache: BTreeMap<String, ProofStatus>,     // proof_key -> status
     layout_cache: BTreeMap<String, (String, AsyncFrameLayout)>, // fn_name -> (layout_dep_hash, layout)
+    disk_cache_dir: Option<PathBuf>,
     pub policy: VerifierPolicy,
     pub trust_modules: Vec<String>,
     pub metrics: DbMetrics,
@@ -36,6 +43,20 @@ pub struct TroutDb {
 impl TroutDb {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Enables persistent content-addressed disk caching of verified proofs and compiled objects.
+    pub fn with_disk_cache(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.disk_cache_dir = Some(dir.into());
+        self
+    }
+
+    pub fn set_disk_cache(&mut self, dir: Option<PathBuf>) {
+        self.disk_cache_dir = dir;
+    }
+
+    pub fn disk_cache_dir(&self) -> Option<&Path> {
+        self.disk_cache_dir.as_deref()
     }
 
     pub fn set_file(
@@ -111,7 +132,7 @@ impl TroutDb {
         format!("sha256:{}", h.finalize_hex())
     }
 
-    /// Memoized proof query using the Proof Graph.
+    /// Memoized proof query using the Proof Graph (in-memory + optional tamper-checked disk cache).
     pub fn query_proof<F>(
         &mut self,
         fn_symbol: &str,
@@ -127,10 +148,274 @@ impl TroutDb {
             self.metrics.proof_cache_hits += 1;
             return cached.clone();
         }
+        if let Some(disk_status) = self.load_disk_proof(&key) {
+            self.metrics.proof_cache_hits += 1;
+            self.metrics.disk_proof_hits += 1;
+            self.proof_cache.insert(key, disk_status.clone());
+            return disk_status;
+        }
         self.metrics.proof_cache_misses += 1;
         let status = compute();
+        if status.is_proven() && self.store_disk_proof(&key, &status) {
+            self.metrics.disk_proof_writes += 1;
+        }
         self.proof_cache.insert(key, status.clone());
         status
+    }
+
+    /// Computes a deterministic content-addressed key for caching a compiled native object.
+    pub fn object_cache_key(&self, backend: &str, lto_mode: &str, mir_fingerprint: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(b"trout-object-cache-v1\0");
+        h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0");
+        h.update(std::env::consts::ARCH.as_bytes());
+        h.update(b"-");
+        h.update(std::env::consts::OS.as_bytes());
+        h.update(b"\0");
+        h.update(backend.as_bytes());
+        h.update(b"\0");
+        h.update(lto_mode.as_bytes());
+        h.update(b"\0");
+        h.update(mir_fingerprint.as_bytes());
+        format!("sha256:{}", h.finalize_hex())
+    }
+
+    /// Queries or computes a content-addressed compiled native object (`.o` or ThinLTO bitcode).
+    /// Verifies a SHA-256 sidecar integrity hash before accepting any cached object from disk.
+    pub fn query_object<E, F>(
+        &mut self,
+        backend: &str,
+        lto_mode: &str,
+        mir_fingerprint: &str,
+        compute: F,
+    ) -> Result<(Vec<u8>, bool), E>
+    where
+        F: FnOnce() -> Result<Vec<u8>, E>,
+    {
+        let key = self.object_cache_key(backend, lto_mode, mir_fingerprint);
+        if let Some(bytes) = self.load_disk_object(&key) {
+            self.metrics.disk_object_hits += 1;
+            return Ok((bytes, true));
+        }
+        self.metrics.disk_object_misses += 1;
+        let bytes = compute()?;
+        let _ = self.store_disk_object(&key, &bytes);
+        Ok((bytes, false))
+    }
+
+    /// Computes a deterministic SHA-256 fingerprint over all loaded sources, trust modules, and policy
+    /// suitable for workspace-level verification or build artifact caching.
+    pub fn workspace_fingerprint(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"trout-workspace-v1\0");
+        h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0");
+        h.update(self.policy.canonical_str().as_bytes());
+        h.update(b"\0");
+        for tm in &self.trust_modules {
+            h.update(tm.as_bytes());
+            h.update(b"\0");
+        }
+        for (path, (src_hash, _)) in &self.parsed {
+            h.update(path.as_bytes());
+            h.update(b"=");
+            h.update(src_hash.as_bytes());
+            h.update(b"\0");
+        }
+        format!("sha256:{}", h.finalize_hex())
+    }
+
+    /// Loads a cached `Proven` verdict for `(symbol, spec_closure_hash, workspace_fingerprint)` if present and authentic.
+    pub fn load_cached_verified_symbol(
+        &mut self,
+        symbol: &str,
+        spec_closure_hash: &str,
+        workspace_fp: &str,
+    ) -> Option<ProofStatus> {
+        let key = Self::symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
+        if let Some(cached) = self.proof_cache.get(&key) {
+            self.metrics.proof_cache_hits += 1;
+            return Some(cached.clone());
+        }
+        if let Some(disk_status) = self.load_disk_proof(&key) {
+            self.metrics.proof_cache_hits += 1;
+            self.metrics.disk_proof_hits += 1;
+            self.proof_cache.insert(key, disk_status.clone());
+            return Some(disk_status);
+        }
+        None
+    }
+
+    /// Persists a verified `ProofStatus::Proven` verdict for `(symbol, spec_closure_hash, workspace_fingerprint)`.
+    pub fn store_cached_verified_symbol(
+        &mut self,
+        symbol: &str,
+        spec_closure_hash: &str,
+        workspace_fp: &str,
+        status: &ProofStatus,
+    ) {
+        if !status.is_proven() {
+            return;
+        }
+        let key = Self::symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
+        self.metrics.proof_cache_misses += 1;
+        if self.store_disk_proof(&key, status) {
+            self.metrics.disk_proof_writes += 1;
+        }
+        self.proof_cache.insert(key, status.clone());
+    }
+
+    fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(b"trout-sym-proof-v1\0");
+        h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0");
+        h.update(symbol.as_bytes());
+        h.update(b"\0");
+        h.update(spec_closure_hash.as_bytes());
+        h.update(b"\0");
+        h.update(workspace_fp.as_bytes());
+        format!("sha256:{}", h.finalize_hex())
+    }
+
+    fn proof_entry_mac(key: &str, tier: &str, cert_hash: &str, cache_key: &str) -> String {
+        let mut h = Sha256::new();
+        h.update(b"trout-proof-entry-mac-v1\0");
+        h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0");
+        h.update(key.as_bytes());
+        h.update(b"\0");
+        h.update(tier.as_bytes());
+        h.update(b"\0");
+        h.update(cert_hash.as_bytes());
+        h.update(b"\0");
+        h.update(cache_key.as_bytes());
+        format!("sha256:{}", h.finalize_hex())
+    }
+
+    fn load_disk_proof(&self, key: &str) -> Option<ProofStatus> {
+        let dir = self.disk_cache_dir.as_ref()?;
+        let hex = key.strip_prefix("sha256:").unwrap_or(key);
+        let path = dir.join("proofs").join(format!("{hex}.proof"));
+        let text = fs::read_to_string(path).ok()?;
+
+        let mut kernel = None;
+        let mut tier_str = None;
+        let mut cert_hash = None;
+        let mut cache_key = None;
+        let mut mac = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "kernel_version" => kernel = Some(v.trim().to_string()),
+                    "tier" => tier_str = Some(v.trim().to_string()),
+                    "cert_hash" => cert_hash = Some(v.trim().to_string()),
+                    "cache_key" => cache_key = Some(v.trim().to_string()),
+                    "entry_mac" => mac = Some(v.trim().to_string()),
+                    _ => {}
+                }
+            }
+        }
+        if kernel.as_deref() != Some(KERNEL_VERSION) {
+            return None;
+        }
+        let tier_s = tier_str?;
+        let cert_h = cert_hash?;
+        let ck = cache_key?;
+        let expected_mac = Self::proof_entry_mac(key, &tier_s, &cert_h, &ck);
+        if mac.as_deref() != Some(expected_mac.as_str()) {
+            return None;
+        }
+        let tier = match tier_s.as_str() {
+            "tier0_builtin" => ProofTier::Tier0Builtin,
+            "tier1_alethe_kernel" => ProofTier::Tier1AletheKernel,
+            _ => return None,
+        };
+        Some(ProofStatus::Proven {
+            cert_hash: cert_h,
+            tier,
+            cache_key: ck,
+        })
+    }
+
+    fn store_disk_proof(&self, key: &str, status: &ProofStatus) -> bool {
+        let Some(dir) = self.disk_cache_dir.as_ref() else {
+            return false;
+        };
+        let ProofStatus::Proven {
+            cert_hash,
+            tier,
+            cache_key,
+        } = status
+        else {
+            return false;
+        };
+        let proofs_dir = dir.join("proofs");
+        if fs::create_dir_all(&proofs_dir).is_err() {
+            return false;
+        }
+        let hex = key.strip_prefix("sha256:").unwrap_or(key);
+        let mac = Self::proof_entry_mac(key, tier.as_str(), cert_hash, cache_key);
+        let body = format!(
+            "kernel_version={KERNEL_VERSION}\n\
+             tier={}\n\
+             cert_hash={cert_hash}\n\
+             cache_key={cache_key}\n\
+             entry_mac={mac}\n",
+            tier.as_str()
+        );
+        let final_path = proofs_dir.join(format!("{hex}.proof"));
+        let tmp_path = proofs_dir.join(format!("{hex}.proof.tmp.{}", std::process::id()));
+        if fs::write(&tmp_path, body).is_err() {
+            return false;
+        }
+        fs::rename(&tmp_path, &final_path).is_ok()
+    }
+
+    fn object_entry_mac(key: &str, bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(b"trout-object-entry-mac-v1\0");
+        h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0");
+        h.update(key.as_bytes());
+        h.update(b"\0");
+        h.update(bytes);
+        format!("sha256:{}", h.finalize_hex())
+    }
+
+    fn load_disk_object(&self, key: &str) -> Option<Vec<u8>> {
+        let dir = self.disk_cache_dir.as_ref()?;
+        let hex = key.strip_prefix("sha256:").unwrap_or(key);
+        let obj_dir = dir.join("objects");
+        let bytes = fs::read(obj_dir.join(format!("{hex}.o"))).ok()?;
+        let mac_text = fs::read_to_string(obj_dir.join(format!("{hex}.mac"))).ok()?;
+        let expected = Self::object_entry_mac(key, &bytes);
+        if mac_text.trim() == expected {
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
+    fn store_disk_object(&self, key: &str, bytes: &[u8]) -> bool {
+        let Some(dir) = self.disk_cache_dir.as_ref() else {
+            return false;
+        };
+        let obj_dir = dir.join("objects");
+        if fs::create_dir_all(&obj_dir).is_err() {
+            return false;
+        }
+        let hex = key.strip_prefix("sha256:").unwrap_or(key);
+        let mac = Self::object_entry_mac(key, bytes);
+        let pid = std::process::id();
+        let tmp_o = obj_dir.join(format!("{hex}.o.tmp.{pid}"));
+        let tmp_m = obj_dir.join(format!("{hex}.mac.tmp.{pid}"));
+        if fs::write(&tmp_o, bytes).is_err() || fs::write(&tmp_m, format!("{mac}\n")).is_err() {
+            return false;
+        }
+        fs::rename(&tmp_o, obj_dir.join(format!("{hex}.o"))).is_ok()
+            && fs::rename(&tmp_m, obj_dir.join(format!("{hex}.mac"))).is_ok()
     }
 
     /// Queries the Layout / Codegen Graph for an `! Async` function's `FutureFrame` layout.
@@ -251,5 +536,107 @@ mod tests {
             l2.total_size
         );
         assert_eq!(db.metrics.layout_rebuilds, 2);
+    }
+
+    #[test]
+    fn persistent_disk_cache_reuses_proofs_and_objects_and_rejects_tampered_entries() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("trout_db_disk_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let src = r#"
+            pub fn clamp(x: i64, lo: i64, hi: i64) -> i64
+              req lo <= hi
+              ens ret >= lo && ret <= hi
+            {
+                if x < lo { lo } else if x > hi { hi } else { x }
+            }
+        "#;
+
+        // Cold session: writes proof and object to disk
+        let proof_v1 = {
+            let mut db1 = TroutDb::new().with_disk_cache(&cache_dir);
+            db1.set_file("clamp.tr", src).unwrap();
+            let p = db1.query_proof("clamp", src, &[], || ProofStatus::Proven {
+                cert_hash: "sha256:abc123".into(),
+                tier: ProofTier::Tier1AletheKernel,
+                cache_key: "sha256:ck1".into(),
+            });
+            assert_eq!(db1.metrics.proof_cache_misses, 1);
+            assert_eq!(db1.metrics.disk_proof_writes, 1);
+
+            let (obj, hit) = db1
+                .query_object::<String, _>("llvm", "thin", "mir_fp_1", || {
+                    Ok(b"BC\xc0\xdeFAKE_THINLTO_OBJECT".to_vec())
+                })
+                .unwrap();
+            assert!(!hit);
+            assert_eq!(obj, b"BC\xc0\xdeFAKE_THINLTO_OBJECT");
+            assert_eq!(db1.metrics.disk_object_misses, 1);
+            p
+        };
+
+        // Warm session (brand new TroutDb instance): MUST hit disk cache with ZERO recomputation!
+        {
+            let mut db2 = TroutDb::new().with_disk_cache(&cache_dir);
+            db2.set_file("clamp.tr", src).unwrap();
+            let p2 = db2.query_proof("clamp", src, &[], || {
+                panic!("warm disk proof cache MUST hit without recomputing!");
+            });
+            assert_eq!(p2, proof_v1);
+            assert_eq!(db2.metrics.disk_proof_hits, 1);
+            assert_eq!(db2.metrics.proof_cache_misses, 0);
+
+            let (obj2, hit2) = db2
+                .query_object::<String, _>("llvm", "thin", "mir_fp_1", || {
+                    panic!("warm disk object cache MUST hit without recompiling!");
+                })
+                .unwrap();
+            assert!(hit2);
+            assert_eq!(obj2, b"BC\xc0\xdeFAKE_THINLTO_OBJECT");
+            assert_eq!(db2.metrics.disk_object_hits, 1);
+        }
+
+        // Tamper with cached proof & object files -> integrity MAC MUST reject & recompute!
+        for entry in fs::read_dir(cache_dir.join("proofs")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("proof") {
+                let s = fs::read_to_string(&p).unwrap().replace("abc123", "FORGED");
+                fs::write(&p, s).unwrap();
+            }
+        }
+        for entry in fs::read_dir(cache_dir.join("objects")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.extension().and_then(|e| e.to_str()) == Some("o") {
+                fs::write(&p, b"CORRUPTED_BYTES").unwrap();
+            }
+        }
+
+        {
+            let mut db3 = TroutDb::new().with_disk_cache(&cache_dir);
+            db3.set_file("clamp.tr", src).unwrap();
+            let mut recomputed_proof = false;
+            let p3 = db3.query_proof("clamp", src, &[], || {
+                recomputed_proof = true;
+                ProofStatus::Proven {
+                    cert_hash: "sha256:fresh".into(),
+                    tier: ProofTier::Tier1AletheKernel,
+                    cache_key: "sha256:ck2".into(),
+                }
+            });
+            assert!(recomputed_proof, "tampered proof cache MUST be rejected!");
+            assert_eq!(db3.metrics.disk_proof_hits, 0);
+            assert!(p3.is_proven());
+
+            let (obj3, hit3) = db3
+                .query_object::<String, _>("llvm", "thin", "mir_fp_1", || {
+                    Ok(b"REBUILT_VALID_OBJ".to_vec())
+                })
+                .unwrap();
+            assert!(!hit3, "tampered object cache MUST be rejected!");
+            assert_eq!(obj3, b"REBUILT_VALID_OBJ");
+        }
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }
