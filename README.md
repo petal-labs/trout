@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="docs/assets/leaping-trout.png" alt="Leaping Trout logo" width="240">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/leaping-trout-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/leaping-trout.png">
+    <img src="docs/assets/leaping-trout.png" alt="Leaping Trout logo" width="240">
+  </picture>
 </p>
 
 # Trout
