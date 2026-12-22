@@ -508,6 +508,9 @@ dependencies = [
 [[package]]
 name = "trout-syntax"
 version = "0.1.0"
+dependencies = [
+ "trout-runtime",
+]
 
 [[package]]
 name = "trout-verify"

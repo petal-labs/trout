@@ -1,0 +1,43 @@
+name: Nightly verification
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    # Exercise changes to the nightly harness before they reach the scheduler.
+    paths:
+      - '.github/workflows/nightly.yml'
+      - 'ci/nightly.py'
+      - 'ci/generative/**'
+      - 'crates/trout-syntax/src/parser_properties.rs'
+      - 'crates/trout-cli/tests/generative.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  deep-verification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TROUT_FUZZ_SEED: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fuzz lexer, parser and formatter round trips
+        run: TROUT_FUZZ_CASES=2048 cargo test --locked -p trout-syntax fuzz_parser_and_formatter
+      - name: Fuzz proof checking with a satisfiability oracle
+        run: TROUT_FUZZ_CASES=4096 cargo test --locked -p trout-cli --test generative fuzz_alethe_certificates
+      - name: Compare generated programs across MIR, Cranelift and LLVM O3
+        run: TROUT_FUZZ_CASES=64 cargo test --locked -p trout-cli --test generative fuzz_differential_backends
+      - run: cargo build --release --locked -p trout-cli
+      - name: Replay seeded DST soak
+        run: python3 ci/nightly.py soak "$TROUT_FUZZ_SEED"
+      - name: Measure compile latency and runtime parity
+        run: python3 ci/nightly.py bench bench.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('bench.json') != '' }}
+        with:
+          name: trout-bench
+          path: bench.json

@@ -1701,3 +1701,7 @@ pub fn is_primitive_type(s: &str) -> bool {
             | "unit"
     )
 }
+
+#[cfg(test)]
+#[path = "parser_properties.rs"]
+mod properties;

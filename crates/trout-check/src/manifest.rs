@@ -42,61 +42,72 @@ impl TroutManifest {
     }
 
     pub fn parse_toml(src: &str) -> Result<Self, ManifestError> {
-        let mut m = Self::default();
-        let mut section = String::new();
-
-        for (lineno, raw_line) in src.lines().enumerate() {
-            let line = strip_toml_comment(raw_line).trim();
+        let mut manifest = Self::default();
+        let mut section = "";
+        for (index, raw) in src.lines().enumerate() {
+            let line = strip_toml_comment(raw).trim();
+            let number = index + 1;
             if line.is_empty() {
                 continue;
             }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim().to_string();
+            if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = header.trim();
+                if !matches!(section, "package" | "verify" | "trust") {
+                    return Err(manifest_error(
+                        number,
+                        format!("unknown section [{section}]"),
+                    ));
+                }
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else {
-                return Err(ManifestError {
-                    code: "E0149",
-                    message: format!("trout.toml:{}: expected `key = value`", lineno + 1),
-                });
-            };
-            let key = k.trim();
-            let val = v.trim();
-            match (section.as_str(), key) {
-                ("package", "name") => m.package_name = parse_toml_string(val, lineno + 1)?,
-                ("package", "version") => m.version = parse_toml_string(val, lineno + 1)?,
-                ("package", "entry") => m.entry = parse_toml_string(val, lineno + 1)?,
-                ("verify", "rlimit") => {
-                    m.rlimit = val
-                        .replace('_', "")
-                        .parse::<u64>()
-                        .map_err(|_| ManifestError {
-                            code: "E0149",
-                            message: format!("trout.toml:{}: invalid integer `rlimit`", lineno + 1),
-                        })?;
-                }
-                ("verify", "strict") => {
-                    m.strict = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(ManifestError {
-                                code: "E0149",
-                                message: format!(
-                                    "trout.toml:{}: `strict` must be `true` or `false`",
-                                    lineno + 1
-                                ),
-                            });
-                        }
-                    };
-                }
-                ("trust", "modules") => {
-                    m.trust_modules = parse_toml_string_array(val, lineno + 1)?;
-                }
-                _ => {}
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| manifest_error(number, "expected `key = value`"))?;
+            manifest.set_key(section, key.trim(), value.trim(), number)?;
+        }
+        Ok(manifest)
+    }
+
+    fn set_key(
+        &mut self,
+        section: &str,
+        key: &str,
+        value: &str,
+        line: usize,
+    ) -> Result<(), ManifestError> {
+        match (section, key) {
+            ("package", "name") => self.package_name = parse_toml_string(value, line)?,
+            ("package", "version") => self.version = parse_toml_string(value, line)?,
+            ("package", "entry") => self.entry = parse_toml_string(value, line)?,
+            ("verify", "rlimit") => {
+                self.rlimit = value
+                    .replace('_', "")
+                    .parse()
+                    .map_err(|_| manifest_error(line, "invalid integer `rlimit`"))?;
+            }
+            ("verify", "strict") => {
+                self.strict = value
+                    .parse()
+                    .map_err(|_| manifest_error(line, "`strict` must be `true` or `false`"))?;
+            }
+            ("trust", "modules") => self.trust_modules = parse_toml_string_array(value, line)?,
+            _ => {
+                let name = if section.is_empty() {
+                    key.into()
+                } else {
+                    format!("{section}.{key}")
+                };
+                return Err(manifest_error(line, format!("unknown key `{name}`")));
             }
         }
-        Ok(m)
+        Ok(())
+    }
+}
+
+fn manifest_error(line: usize, message: impl std::fmt::Display) -> ManifestError {
+    ManifestError {
+        code: "E0149",
+        message: format!("trout.toml:{line}: {message}"),
     }
 }
 
@@ -326,6 +337,27 @@ fn parse_toml_string_array(val: &str, line: usize) -> Result<Vec<String>, Manife
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unknown_manifest_sections_and_keys_at_their_source_line() {
+        for (toml, name, line) in [
+            ("# header\n[verifier]\n", "[verifier]", 2),
+            (
+                "[verify]\nstrict = true\ntimeout_ms = 5000",
+                "verify.timeout_ms",
+                3,
+            ),
+            ("[package]\nrlimit = 3", "package.rlimit", 2),
+            ("[trust]\nmodule = []", "trust.module", 2),
+            ("\nstrict = true", "strict", 2),
+            ("[]\n", "[]", 1),
+        ] {
+            let error = TroutManifest::parse_toml(toml).unwrap_err();
+            assert_eq!(error.code, "E0149");
+            assert!(error.message.contains(&format!("trout.toml:{line}:")));
+            assert!(error.message.contains(name), "{error}");
+        }
+    }
 
     #[test]
     fn parses_trout_toml_manifest_and_detects_cycles_and_missing_imports() {

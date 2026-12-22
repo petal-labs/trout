@@ -14,6 +14,13 @@ fn trout_bin() -> &'static str {
     env!("CARGO_BIN_EXE_trout")
 }
 
+fn assert_scaffold_policy(manifest: &std::path::Path) {
+    let text = std::fs::read_to_string(manifest).unwrap();
+    let policy = trout_check::TroutManifest::parse_toml(&text).unwrap();
+    assert!(text.lines().any(|line| line == "[verify]"));
+    assert_eq!(policy.rlimit, 100_000);
+}
+
 #[test]
 fn cli_new_scaffold_verify_cache_test_and_build_standalone_thinlto_binary() {
     let base = std::env::temp_dir().join(format!("trout_p8_new_{}", std::process::id()));
@@ -38,7 +45,7 @@ fn cli_new_scaffold_verify_cache_test_and_build_standalone_thinlto_binary() {
     );
     let new_json = String::from_utf8(new_out.stdout).unwrap();
     assert!(new_json.contains("\"name\": \"demo_app\""));
-    assert!(manifest.exists());
+    assert_scaffold_policy(&manifest);
     assert!(main_tr.exists());
 
     // 2. Scaffolded code MUST already be canonically formatted
@@ -181,7 +188,7 @@ fn cli_init_and_general_pipeline_bench_report_compile_and_runtime_parity() {
         "`trout init` failed: {}",
         String::from_utf8_lossy(&init_out.stderr)
     );
-    assert!(init_dir.join("trout.toml").exists());
+    assert_scaffold_policy(&init_dir.join("trout.toml"));
     assert!(init_dir.join("src/main.tr").exists());
 
     // Re-running `trout init` must refuse to overwrite existing project

@@ -1,0 +1,3 @@
+[package]
+name = "prefix_sums"
+entry = "prefix.tr"

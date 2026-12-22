@@ -1,0 +1,15 @@
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "Zlib"]
+
+[bans]
+multiple-versions = "deny"
+# Workspace crates use local path dependencies without registry versions.
+wildcards = "warn"
+# gimli uses 0.16 alongside Cranelift's 0.17.
+skip = [{ crate = "hashbrown@0.16.1", reason = "gimli and cranelift-codegen use different minor versions" }]

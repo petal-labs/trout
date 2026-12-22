@@ -1,0 +1,86 @@
+use std::{collections::BTreeMap, fs, process::Command};
+use trout_kernel::check_alethe_proof;
+use trout_mir::{interp::run_mir_main, lower_to_mir};
+use trout_runtime::SimRng;
+use trout_syntax::parse_source;
+
+#[path = "../../../ci/generative/cases.rs"]
+mod cases;
+#[path = "../../../ci/generative/program.rs"]
+mod grammar;
+
+// Try resolving an implication with two unit assumptions. Enumerating the
+// four Boolean valuations gives an independent satisfiability check.
+fn propositional_case(rng: &mut SimRng) {
+    let positive_p = rng.range_u64(0, 2) == 1;
+    let positive_q = rng.range_u64(0, 2) == 1;
+    let p = if positive_p { "p" } else { "(not p)" };
+    let q = if positive_q { "q" } else { "(not q)" };
+    let cert = format!(
+        "(assume imp (=> p q)) (assume a {p}) (assume b {q})
+        (step c (cl (not p) q) :rule implies :premises (imp))
+        (step done (cl) :rule resolution :premises (c a b))"
+    );
+    let satisfiable = [false, true].iter().any(|&p| {
+        [false, true]
+            .iter()
+            .any(|&q| (!p || q) && p == positive_p && q == positive_q)
+    });
+    assert_eq!(check_alethe_proof(&cert).is_ok(), !satisfiable, "{cert}");
+}
+
+#[test]
+fn fuzz_alethe_certificates() {
+    cases::cases(128, |rng| {
+        propositional_case(rng);
+        let upper = rng.range_u64(0, 32);
+        let lower = rng.range_u64(0, 32);
+        let weight = rng.range_u64(1, 16);
+        let cert = format!(
+            "(assume a (<= x {upper})) (assume b (>= x {lower}))
+            (step s (cl) :rule la_generic :premises (a b) :args ({weight} {weight}))"
+        );
+        // Independent finite-domain oracle for this family of certificates.
+        let satisfiable = (0..32).any(|x| x >= lower && x <= upper);
+        assert_eq!(check_alethe_proof(&cert).is_ok(), !satisfiable, "{cert}");
+
+        let mut damaged = cert.into_bytes();
+        for _ in 0..rng.range_u64(1, 6) {
+            let at = rng.range_u64(0, damaged.len() as u64) as usize;
+            damaged[at] = rng.next_u64() as u8;
+        }
+        let _ = check_alethe_proof(&String::from_utf8_lossy(&damaged));
+    });
+}
+
+#[test]
+fn fuzz_differential_backends() {
+    let path = std::env::temp_dir().join(format!("trout_diff_fuzz_{}.tr", std::process::id()));
+    cases::cases(4, |rng| {
+        let source = grammar::program(rng);
+        let ast = parse_source(&source).unwrap();
+        let mir = lower_to_mir("generated", &[ast], &BTreeMap::new()).unwrap();
+        let reference = run_mir_main(&mir, 100_000).unwrap();
+        let expected = format!("{}\n", reference.stdout.join("\n"));
+        fs::write(&path, &source).unwrap();
+        for backend in ["cranelift", "llvm"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+                .args(["run", "--backend", backend])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.stderr.is_empty(),
+                "{source}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.status.code(),
+                Some((reference.ret_i64 & 255) as i32),
+                "{backend}: {source}"
+            );
+            assert_eq!(out.stdout, expected.as_bytes(), "{backend}: {source}");
+        }
+    });
+    fs::remove_file(path).unwrap();
+}
