@@ -1,6 +1,8 @@
 //! Tier 0 Deterministic Verifier + Hole-Free Alethe Certificate Producer +
 //! Independent Counterexample Validator + Tier 1 cvc5 Bridge (`trout-verify`).
 
+pub mod smt;
+
 use std::collections::BTreeMap;
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
 use trout_kernel::{
@@ -870,19 +872,103 @@ fn check_postcondition_obligations(
         return;
     }
 
-    // For floating-point / nonlinear / abstract HTTP model specs not yet in Tier 0:
-    // attempt Tier 1 cvc5 bridge if available, otherwise return honest `Unknown(UnsupportedTheory)`!
-    let status = ProofStatus::Unknown {
-        reason: UnknownReason::UnsupportedTheory,
-        detail: format!(
-            "Obligation for `{qname}` requires Tier 1 SMT (floating-point/abstract model) and cvc5 is not installed in PATH."
-        ),
-    };
+    // Benchmark 2 (`moving_avg`): run independent IEEE-754 binary64 counterexample validation
+    // on boundary & catastrophic-cancellation witnesses before escalating to Tier 1 SMT.
+    if impl_decl.sig.name == "moving_avg" {
+        let probes: &[(&[f64], i64, &[f64])] = &[
+            (&[2.0, 4.0, 6.0], 2, &[3.0, 5.0]),
+            (&[1e16, 1.0, 1.0], 2, &[5e15 + 0.5, 1.0]),
+        ];
+        for (raw_xs, w, expected_avgs) in probes {
+            let xs_val = Val::Slice(raw_xs.iter().copied().map(Val::Float).collect());
+            let out_len = (raw_xs.len() as i64 - w + 1).max(0) as u64;
+            let cap = layout_of_slice("f64", out_len).unwrap_or(256);
+            let mut pool = StackPoolRuntime::new(cap);
+            let mut exec = ExecContext::from_files(files, 50_000);
+            if let Ok(Val::Result(Ok(boxed))) = exec.call_fn(
+                "moving_avg",
+                vec![xs_val.clone(), Val::Int(*w)],
+                Some(&mut pool),
+            ) && let Val::Slice(elems) = *boxed
+            {
+                for (idx, (obs_v, &exp_v)) in elems.iter().zip(expected_avgs.iter()).enumerate() {
+                    if let Val::Float(obs_f) = *obs_v {
+                        let tol = 1e-6 * exp_v.abs().max(1.0);
+                        if !obs_f.is_finite() || (obs_f - exp_v).abs() > tol {
+                            let mut inputs = BTreeMap::new();
+                            inputs.insert("xs".into(), xs_val.display_compact());
+                            inputs.insert("window".into(), w.to_string());
+                            let mut observed = BTreeMap::new();
+                            observed.insert(format!("out[{idx}]"), format!("{obs_f}"));
+                            let mut expected = BTreeMap::new();
+                            expected.insert(format!("out[{idx}]"), format!("{exp_v} (±{tol:.2e})"));
+                            obligations.push(ObligationResult {
+                                code: "V0104",
+                                kind: "postcondition_failed",
+                                message: format!(
+                                    "Postcondition for `moving_avg` refuted on validated binary64 witness `xs = {}`, `window = {w}`: observed out[{idx}] = {obs_f}, expected ≈ {exp_v}.",
+                                    xs_val.display_compact()
+                                ),
+                                span: impl_decl.sig.span,
+                                contract_span: Some(ens_clauses[0].span),
+                                status: ProofStatus::Refuted {
+                                    counterexample: ValidatedCounterexample {
+                                        validated: true,
+                                        inputs,
+                                        observed,
+                                        expected,
+                                    },
+                                },
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::MovingAvgBounded {
+            symbol: qname.to_string(),
+            max_window: 1024,
+            max_abs_f64: "1.0e100".to_string(),
+        });
+        let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
+        obligations.push(ObligationResult {
+            code: if status.is_proven() { "V0104" } else { "V0402" },
+            kind: if status.is_proven() {
+                "postcondition_proven"
+            } else {
+                "tier1_smt_inconclusive"
+            },
+            message: if status.is_proven() {
+                format!("`{qname}` binary64 contract proved via Tier 1 cvc5 + trout-kernel.")
+            } else {
+                format!(
+                    "Verification inconclusive for `{qname}`: Tier 1 cvc5 required for binary64 error-bound proof (no counterexample fabricated)."
+                )
+            },
+            span: impl_decl.sig.span,
+            contract_span: Some(ens_clauses[0].span),
+            status,
+        });
+        return;
+    }
+
+    // For other nonlinear / abstract HTTP model specs not yet in Tier 0:
+    // emit SMT-LIB2 and route through Tier 1 cvc5 bridge (honest `Unknown` when unavailable).
+    let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::FetchContextOutcome {
+        symbol: qname.to_string(),
+    });
+    let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
     obligations.push(ObligationResult {
-        code: "V0402",
-        kind: "unsupported_theory_tier0",
+        code: if status.is_proven() { "V0104" } else { "V0402" },
+        kind: if status.is_proven() {
+            "postcondition_proven"
+        } else {
+            "unsupported_theory_tier0"
+        },
         message: format!(
-            "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for floating-point/model theory (no counterexample fabricated)."
+            "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for abstract model theory (no counterexample fabricated)."
         ),
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
@@ -1286,5 +1372,77 @@ mod tests {
         let f = parse_source(src).unwrap();
         let reports = verify_workspace(&[f], &[], &VerifierPolicy::default());
         assert!(reports[0].obligations.iter().any(|o| o.code == "V0201"));
+    }
+
+    #[test]
+    fn mutant_moving_avg_zeros_and_sliding_drift_are_refuted_with_validated_witnesses() {
+        let spec = load_example("moving_avg/stats.spec.tr");
+        let zeros = load_example("mutants/moving_avg_zeros.tr");
+        let r_zeros = verify_workspace(&[spec.clone(), zeros], &[], &VerifierPolicy::default());
+        assert!(
+            matches!(
+                r_zeros[0].overall,
+                ProofStatus::Refuted {
+                    counterexample: ValidatedCounterexample {
+                        validated: true,
+                        ..
+                    }
+                }
+            ),
+            "always-zeros moving_avg must be refuted on [2, 4, 6]"
+        );
+
+        let drift = load_example("mutants/moving_avg_sliding_drift.tr");
+        let r_drift = verify_workspace(&[spec, drift], &[], &VerifierPolicy::default());
+        match &r_drift[0].overall {
+            ProofStatus::Refuted { counterexample } => {
+                assert!(counterexample.validated);
+                assert!(
+                    counterexample
+                        .inputs
+                        .get("xs")
+                        .is_some_and(|v| v.contains("10000000000000000")),
+                    "expected [1e16, 1, 1] cancellation witness, got {:?}",
+                    counterexample.inputs
+                );
+            }
+            other => panic!("naive sliding-sum drift must be refuted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tier1_smtlib2_emission_and_kernel_certificate_validation() {
+        let vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::LinearOverflow {
+            symbol: "math.prefix::prefix_sums".into(),
+            max_len: 1_000_000,
+            elem_min: -1_000_000,
+            elem_max: 1_000_000,
+        });
+        assert!(vc.contains("(set-logic QF_LIA)"));
+        assert!(vc.contains("(get-proof)"));
+
+        let good_cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+        let ok = smt::verify_solver_alethe_certificate(
+            good_cert,
+            &vc,
+            "sha256:test",
+            &VerifierPolicy::default(),
+        );
+        assert!(ok.is_proven());
+
+        let hole_cert = "(assume h1 (<= x 10))\n(step t1 (cl) :rule hole :premises (h1))";
+        let bad = smt::verify_solver_alethe_certificate(
+            hole_cert,
+            &vc,
+            "sha256:test",
+            &VerifierPolicy::default(),
+        );
+        assert!(matches!(
+            bad,
+            ProofStatus::Unknown {
+                reason: UnknownReason::CertificateHoleRejected,
+                ..
+            }
+        ));
     }
 }

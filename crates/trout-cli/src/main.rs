@@ -3,12 +3,17 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use trout_check::{
     CheckOptions, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,
 };
+use trout_cranelift::compile_mir_to_object;
 use trout_db::TroutDb;
 use trout_kernel::{JsonVal, ProofStatus};
+use trout_llvm::{compile_mir_to_o3_object, emit_llvm_ir};
+use trout_mir::lower_to_mir;
 use trout_syntax::{format_file, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
 
@@ -23,8 +28,11 @@ fn main() -> ExitCode {
         "fmt" => cmd_fmt(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
+        "build" => cmd_build(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
         "query" => cmd_query(&args[1..]),
+        "lsp" => cmd_lsp(),
+        "mcp" => cmd_mcp(),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -40,8 +48,11 @@ fn print_usage() {
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] <files...>\n\
          \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] <files...>\n\
+         \x20 trout build [--backend cranelift|llvm] [--emit-ir] [-o OUT.o] <files...>\n\
          \x20 trout spec lock <files...> [-o trout.lock.spec]\n\
-         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] <files...>"
+         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] <files...>\n\
+         \x20 trout lsp\n\
+         \x20 trout mcp"
     );
 }
 
@@ -298,6 +309,177 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn cmd_build(args: &[String]) -> ExitCode {
+    let mut backend = "cranelift".to_string();
+    let mut emit_ir = false;
+    let mut out_path: Option<PathBuf> = None;
+    let mut paths = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" => {
+                i += 1;
+                if let Some(b) = args.get(i) {
+                    backend = b.clone();
+                } else {
+                    eprintln!("error: `--backend` requires `cranelift` or `llvm`");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--release" => backend = "llvm".to_string(),
+            "--emit-ir" => emit_ir = true,
+            "-o" => {
+                i += 1;
+                out_path = args.get(i).map(PathBuf::from);
+            }
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = db.files();
+    let checked = db.check(CheckOptions::default());
+    if !checked.diagnostics.is_empty() {
+        for d in &checked.diagnostics {
+            eprintln!("error [{}] {}: {}", d.code, d.symbol, d.message);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    let mut proven = BTreeMap::new();
+    for r in &reports {
+        if !r.overall.is_proven() {
+            eprintln!(
+                "error: refusing to emit verified build — `{}` is `{}`",
+                r.symbol,
+                r.overall.tag()
+            );
+            return ExitCode::FAILURE;
+        }
+        proven.insert(r.symbol.clone(), true);
+    }
+
+    let mir = match lower_to_mir("trout_module", &files, &proven) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("MIR lowering error: {}", e.message);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match backend.as_str() {
+        "cranelift" => match compile_mir_to_object(&mir) {
+            Ok(art) => {
+                if emit_ir {
+                    println!("{}", art.clif_ir);
+                }
+                if let Some(p) = out_path {
+                    if let Err(e) = fs::write(&p, &art.object_bytes) {
+                        eprintln!("error writing `{}`: {e}", p.display());
+                        return ExitCode::FAILURE;
+                    }
+                    eprintln!(
+                        "built Cranelift object `{}` ({} bytes, {:?})",
+                        p.display(),
+                        art.object_bytes.len(),
+                        art.compile_time
+                    );
+                } else if !emit_ir {
+                    println!(
+                        "compiled {} fn(s) via cranelift ({} bytes, {:?})",
+                        mir.functions.len(),
+                        art.object_bytes.len(),
+                        art.compile_time
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        "llvm" => {
+            if emit_ir && out_path.is_none() {
+                println!("{}", emit_llvm_ir(&mir));
+                return ExitCode::SUCCESS;
+            }
+            let tmp = env::temp_dir().join(format!("trout_llvm_build_{}", std::process::id()));
+            let _ = fs::create_dir_all(&tmp);
+            let res = compile_mir_to_o3_object(&mir, &tmp);
+            let _ = fs::remove_dir_all(&tmp);
+            match res {
+                Ok(art) => {
+                    if emit_ir {
+                        println!("{}", art.llvm_ir);
+                    }
+                    if let Some(p) = out_path {
+                        if let Err(e) = fs::write(&p, &art.object_bytes) {
+                            eprintln!("error writing `{}`: {e}", p.display());
+                            return ExitCode::FAILURE;
+                        }
+                        eprintln!(
+                            "built LLVM O3 object `{}` ({} bytes, {:?})",
+                            p.display(),
+                            art.object_bytes.len(),
+                            art.compile_time
+                        );
+                    } else if !emit_ir {
+                        println!(
+                            "compiled {} fn(s) via llvm-o3 ({} bytes, {:?})",
+                            mir.functions.len(),
+                            art.object_bytes.len(),
+                            art.compile_time
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        other => {
+            eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_lsp() -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    if let Err(e) = trout_lsp::run_lsp(&mut reader, &mut writer) {
+        eprintln!("trout-lsp error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_mcp() -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    if let Err(e) = trout_lsp::run_mcp(&mut reader, &mut writer) {
+        eprintln!("trout-mcp error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_spec(args: &[String]) -> ExitCode {

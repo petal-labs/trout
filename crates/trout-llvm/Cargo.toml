@@ -1,0 +1,18 @@
+[package]
+name = "trout-llvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trout-mir = { path = "../trout-mir" }
+
+[dev-dependencies]
+trout-check = { path = "../trout-check" }
+trout-cranelift = { path = "../trout-cranelift" }
+trout-lir = { path = "../trout-lir" }
+trout-syntax = { path = "../trout-syntax" }
+trout-verify = { path = "../trout-verify" }
+
+[lints]
+workspace = true
