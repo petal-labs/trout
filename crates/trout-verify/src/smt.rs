@@ -49,9 +49,10 @@ fn smt_int(v: i128) -> String {
 
 /// Generates a deterministic, self-contained SMT-LIB2 verification condition script.
 ///
-/// Linear arithmetic VCs (`QF_LIA`) are emitted in canonical `(>= <linear-vars> <const>)`
-/// normal form so `cvc5 1.3.2`'s Alethe proof generator produces strictly hole-free
-/// certificates (avoiding internal `ARITH_POLY_NORM_REL` preprocessing holes).
+/// Linear arithmetic VCs (`QF_LIA`) are emitted in `cvc5`'s canonical positive-leading-coefficient
+/// `(>= <linear-vars> <const>)` / `(not (>= ...))` / `(= <linear-vars> <const>)` normal form
+/// (variables ordered by declaration order) so `cvc5 1.3.2`'s Alethe proof generator emits
+/// strictly hole-free certificates (zero `ARITH_POLY_NORM_REL` preprocessing holes).
 pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
     match vc {
         SmtVcKind::LinearOverflow {
@@ -62,7 +63,9 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
         } => {
             let neg_min_coeff = smt_int(-elem_min);
             let max_coeff = smt_int(*elem_max);
-            let min_bound_gt = -(i64::MIN as i128) + 1;
+            let max_len_plus_1 = smt_int(max_len + 1);
+            let elem_max_plus_1 = smt_int(elem_max + 1);
+            let min_i64 = smt_int(i64::MIN as i128);
             let max_bound_gt = (i64::MAX as i128) + 1;
             format!(
                 "; Trout Tier 1 VC: LinearOverflow ({symbol})\n\
@@ -71,18 +74,16 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (declare-const acc Int)\n\
                  (declare-const x Int)\n\
                  (assert (>= n 0))\n\
-                 (assert (>= (* (- 1) n) {}))\n\
+                 (assert (not (>= n {max_len_plus_1})))\n\
                  (assert (>= x {}))\n\
-                 (assert (>= (* (- 1) x) {}))\n\
+                 (assert (not (>= x {elem_max_plus_1})))\n\
                  (assert (>= (+ (* {neg_min_coeff} n) acc) 0))\n\
                  (assert (>= (+ (* {max_coeff} n) (* (- 1) acc)) 0))\n\
                  ; Negated safety obligation: acc + x overflows signed 64-bit integer\n\
-                 (assert (or (>= (+ (* (- 1) acc) (* (- 1) x)) {min_bound_gt}) (>= (+ acc x) {max_bound_gt})))\n\
+                 (assert (or (not (>= (+ acc x) {min_i64})) (>= (+ acc x) {max_bound_gt})))\n\
                  (check-sat)\n\
                  (get-proof)\n",
-                smt_int(-max_len),
                 smt_int(*elem_min),
-                smt_int(-elem_max),
             )
         }
         SmtVcKind::PoolCapacity {
@@ -94,12 +95,13 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             format!(
                 "; Trout Tier 1 VC: PoolCapacity ({symbol})\n\
                  (set-logic QF_LIA)\n\
-                 (declare-const n Int)\n\
                  (declare-const p_rem Int)\n\
+                 (declare-const n Int)\n\
+                 (assert (>= p_rem 0))\n\
                  (assert (>= n 0))\n\
-                 (assert (>= (+ (* (- {elem_size}) n) p_rem) {overhead}))\n\
+                 (assert (>= (+ p_rem (* (- {elem_size}) n)) {overhead}))\n\
                  ; Negated allocation safety: p_rem < layout_bytes(n)\n\
-                 (assert (not (>= (+ (* (- {elem_size}) n) p_rem) {overhead})))\n\
+                 (assert (not (>= (+ p_rem (* (- {elem_size}) n)) {overhead})))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -114,10 +116,9 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (assert (>= avail 0))\n\
                  (assert (>= qty 1))\n\
                  (assert (>= (+ avail (* (- 1) qty)) 0))\n\
-                 (assert (>= (+ avail (* (- 1) qty) (* (- 1) after)) 0))\n\
-                 (assert (>= (+ (* (- 1) avail) qty after) 0))\n\
-                 ; Negated postcondition: after <= -1 (i.e. -after >= 1)\n\
-                 (assert (>= (* (- 1) after) 1))\n\
+                 (assert (= (+ avail (* (- 1) qty) (* (- 1) after)) 0))\n\
+                 ; Negated postcondition: after < 0\n\
+                 (assert (not (>= after 0)))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
