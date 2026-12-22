@@ -1,5 +1,6 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
+mod native;
 mod spec_lock;
 
 use std::collections::BTreeMap;
@@ -9,13 +10,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
-use trout_check::{CheckOptions, compute_spec_lock, resolve_project, verify_against_baseline};
-use trout_cranelift::compile_mir_to_object;
+use trout_check::{
+    CheckOptions, TargetProfile, compute_spec_lock, resolve_project, verify_against_baseline,
+};
+use trout_cranelift::{compile_mir_to_object, compile_mir_to_object_for_target};
 use trout_db::TroutDb;
 use trout_kernel::{JsonVal, ProofStatus, sha256_prefixed};
 use trout_llvm::{
-    LtoMode, compile_mir_to_o3_object, compile_mir_to_o3_object_with_lto, emit_llvm_ir,
-    link_native_executable,
+    LtoMode, NativeEntry, compile_mir_to_o3_object,
+    compile_mir_to_object_for_target as compile_llvm_for_target, emit_llvm_ir_for_target,
 };
 use trout_mir::{MirType, lower_to_mir, lower_to_mir_with_tests};
 use trout_runtime::run_canonical_planner_sim;
@@ -64,7 +67,7 @@ fn print_usage() {
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
-         \x20 trout build [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
+         \x20 trout build [--target TRIPLE] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout test [--backend cranelift|llvm] [--release] [--seed U64] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
@@ -630,6 +633,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut backend = "cranelift".to_string();
     let mut lto = LtoMode::None;
     let mut build_bin = false;
+    let mut requested_target = None;
     let mut emit_ir = false;
     let mut allow_unverified = false;
     let mut json = false;
@@ -640,6 +644,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--target" => {
+                i += 1;
+                let Some(triple) = args.get(i) else {
+                    eprintln!("error: `--target` requires a target triple");
+                    return ExitCode::FAILURE;
+                };
+                requested_target = Some(triple.as_str());
+            }
             "--backend" => {
                 i += 1;
                 if let Some(b) = args.get(i) {
@@ -700,6 +712,21 @@ fn cmd_build(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let target = match requested_target.map_or_else(TargetProfile::host, TargetProfile::for_triple)
+    {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if build_bin && TargetProfile::host().ok() != Some(target) {
+        eprintln!(
+            "error: binary linking requires the native host; emit an object for {}",
+            target.triple
+        );
+        return ExitCode::FAILURE;
+    }
     let mut db = match load_db(&paths) {
         Ok(db) => db,
         Err(e) => {
@@ -744,25 +771,25 @@ fn cmd_build(args: &[String]) -> ExitCode {
     };
 
     if emit_ir && !build_bin && out_path.is_none() && backend == "llvm" {
-        println!("{}", emit_llvm_ir(&mir));
+        println!("{}", emit_llvm_ir_for_target(&mir, target));
         return ExitCode::SUCCESS;
     }
 
     let mir_fp = sha256_prefixed(format!("{mir:?}").as_bytes());
     let compile_start = Instant::now();
-    let unique = format!(
-        "trout_build_{}_{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    );
-    let tmp = env::temp_dir().join(unique);
-    let _ = fs::create_dir_all(&tmp);
+    let tmp = match trout_llvm::NativeScratch::create() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("error creating native scratch directory: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let mut emitted_ir = String::new();
     let (obj_bytes, object_cache_hit) = match backend.as_str() {
         "cranelift" => {
-            let res = db.query_object("cranelift", "off", &mir_fp, || {
-                compile_mir_to_object(&mir).map(|art| {
+            let res = db.query_object_for_target(target, "cranelift", "off", &mir_fp, || {
+                compile_mir_to_object_for_target(&mir, target).map(|art| {
                     emitted_ir = art.clif_ir;
                     art.object_bytes
                 })
@@ -771,14 +798,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 Ok(pair) => pair,
                 Err(e) => {
                     eprintln!("{e}");
-                    let _ = fs::remove_dir_all(&tmp);
                     return ExitCode::FAILURE;
                 }
             }
         }
         "llvm" => {
-            let res = db.query_object("llvm", lto.as_str(), &mir_fp, || {
-                compile_mir_to_o3_object_with_lto(&mir, &tmp, lto).map(|art| {
+            let res = db.query_object_for_target(target, "llvm", lto.as_str(), &mir_fp, || {
+                compile_llvm_for_target(&mir, &tmp, lto, target).map(|art| {
                     emitted_ir = art.llvm_ir;
                     art.object_bytes
                 })
@@ -787,21 +813,28 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 Ok(pair) => pair,
                 Err(e) => {
                     eprintln!("{e}");
-                    let _ = fs::remove_dir_all(&tmp);
                     return ExitCode::FAILURE;
                 }
             }
         }
         other => {
             eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
-            let _ = fs::remove_dir_all(&tmp);
             return ExitCode::FAILURE;
         }
     };
 
     if emit_ir {
         if emitted_ir.is_empty() && backend == "llvm" {
-            emitted_ir = emit_llvm_ir(&mir);
+            emitted_ir = emit_llvm_ir_for_target(&mir, target);
+        }
+        if emitted_ir.is_empty() && backend == "cranelift" {
+            match compile_mir_to_object_for_target(&mir, target) {
+                Ok(art) => emitted_ir = art.clif_ir,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
         println!("{emitted_ir}");
     }
@@ -809,28 +842,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let (artifact_kind, final_path_str, final_size) = if build_bin {
         let Some(main_fn) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {
             eprintln!("error: `trout build --bin` requires a `fn main()` entry point");
-            let _ = fs::remove_dir_all(&tmp);
             return ExitCode::FAILURE;
-        };
-        let rt_helpers = runtime_shim_helpers();
-        let shim_c = match main_fn.ret_ty {
-            MirType::Unit => format!(
-                "{rt_helpers}\nextern void trout_main(void);\nint main(void) {{ trout_main(); return 0; }}\n"
-            ),
-            MirType::I64 | MirType::Bool => format!(
-                "{rt_helpers}\nextern int64_t trout_main(void);\nint main(void) {{ int64_t r = trout_main(); return (int)(r & 0xFF); }}\n"
-            ),
-            _ => {
-                eprintln!("error: `main` must return unit or integer exit code");
-                let _ = fs::remove_dir_all(&tmp);
-                return ExitCode::FAILURE;
-            }
         };
         let bin_out = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
         let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
-        if let Err(e) = link_native_executable(&shim_c, &obj_bytes, lto, opt_flag, &bin_out, &tmp) {
+        if let Err(e) =
+            native::link_program(main_fn.ret_ty, &obj_bytes, lto, opt_flag, &bin_out, &tmp)
+        {
             eprintln!("{e}");
-            let _ = fs::remove_dir_all(&tmp);
             return ExitCode::FAILURE;
         }
         let sz = fs::metadata(&bin_out)
@@ -840,14 +859,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
     } else if let Some(p) = out_path {
         if let Err(e) = fs::write(&p, &obj_bytes) {
             eprintln!("error writing `{}`: {e}", p.display());
-            let _ = fs::remove_dir_all(&tmp);
             return ExitCode::FAILURE;
         }
         ("object", p.display().to_string(), obj_bytes.len())
     } else {
         ("object", String::new(), obj_bytes.len())
     };
-    let _ = fs::remove_dir_all(&tmp);
     let compile_us = compile_start.elapsed().as_micros() as i128;
 
     if json {
@@ -964,17 +981,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let main_ret_ty = main_fn.ret_ty;
 
-    let unique = format!(
-        "trout_run_{}_{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    );
-    let tmp = env::temp_dir().join(unique);
-    let _ = fs::remove_dir_all(&tmp);
-    if let Err(e) = fs::create_dir_all(&tmp) {
-        eprintln!("error creating temp dir: {e}");
-        return ExitCode::FAILURE;
-    }
+    let tmp = match trout_llvm::NativeScratch::create() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("error creating native scratch directory: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let compile_start = Instant::now();
     let obj_bytes = match backend.as_str() {
@@ -982,7 +995,6 @@ fn cmd_run(args: &[String]) -> ExitCode {
             Ok(a) => a.object_bytes,
             Err(e) => {
                 eprintln!("{e}");
-                let _ = fs::remove_dir_all(&tmp);
                 return ExitCode::FAILURE;
             }
         },
@@ -990,65 +1002,26 @@ fn cmd_run(args: &[String]) -> ExitCode {
             Ok(a) => a.object_bytes,
             Err(e) => {
                 eprintln!("{e}");
-                let _ = fs::remove_dir_all(&tmp);
                 return ExitCode::FAILURE;
             }
         },
         other => {
             eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
-            let _ = fs::remove_dir_all(&tmp);
             return ExitCode::FAILURE;
         }
     };
 
-    let rt_helpers = runtime_shim_helpers();
-    let shim_c = match main_ret_ty {
-        MirType::Unit => format!(
-            "{rt_helpers}\nextern void trout_main(void);\nint main(void) {{ trout_main(); return 0; }}\n"
-        ),
-        MirType::I64 | MirType::Bool => format!(
-            "{rt_helpers}\nextern int64_t trout_main(void);\nint main(void) {{ int64_t r = trout_main(); return (int)(r & 0xFF); }}\n"
-        ),
-        _ => {
-            eprintln!("error: `main` must return unit or integer exit code");
-            let _ = fs::remove_dir_all(&tmp);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let obj_path = tmp.join("program.o");
-    let shim_path = tmp.join("shim.c");
     let bin_path = tmp.join("program");
-    if let Err(e) = fs::write(&obj_path, &obj_bytes).and_then(|_| fs::write(&shim_path, shim_c)) {
-        eprintln!("error staging native build artifacts: {e}");
-        let _ = fs::remove_dir_all(&tmp);
-        return ExitCode::FAILURE;
-    }
-
     let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
-    let link = Command::new("clang")
-        .args([
-            opt_flag,
-            shim_path.to_str().unwrap(),
-            obj_path.to_str().unwrap(),
-            "-o",
-            bin_path.to_str().unwrap(),
-        ])
-        .output();
-    let link = match link {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("error invoking native linker `clang`: {e}");
-            let _ = fs::remove_dir_all(&tmp);
-            return ExitCode::FAILURE;
-        }
-    };
-    if !link.status.success() {
-        eprintln!(
-            "native link failed: {}",
-            String::from_utf8_lossy(&link.stderr)
-        );
-        let _ = fs::remove_dir_all(&tmp);
+    if let Err(e) = native::link_program(
+        main_ret_ty,
+        &obj_bytes,
+        LtoMode::None,
+        opt_flag,
+        &bin_path,
+        &tmp,
+    ) {
+        eprintln!("{e}");
         return ExitCode::FAILURE;
     }
     let compile_us = compile_start.elapsed().as_micros() as i128;
@@ -1056,7 +1029,6 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let run_start = Instant::now();
     let exec = Command::new(&bin_path).output();
     let run_us = run_start.elapsed().as_micros() as i128;
-    let _ = fs::remove_dir_all(&tmp);
 
     let exec = match exec {
         Ok(o) => o,
@@ -1086,30 +1058,6 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     ExitCode::from((exit_code & 0xFF) as u8)
-}
-
-fn runtime_shim_helpers() -> &'static str {
-    "#include <stdint.h>\n\
-     #include <stdio.h>\n\
-     #include <stdlib.h>\n\
-     void trout_rt_print_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n\
-     void trout_rt_print_f64(double v) { printf(\"%.6g\\n\", v); }\n\
-     void trout_rt_print_str(const char *s) { printf(\"%s\\n\", s); }\n\
-     void trout_rt_print_bytes(const int64_t *p, int64_t n) {\n\
-       for (int64_t i = 0; i < n; ++i) { putchar((int)(p[i] & 0xFF)); }\n\
-       putchar('\\n');\n\
-     }\n\
-     void trout_rt_trap(int64_t code) {\n\
-       const char *reason = \"runtime trap\";\n\
-       if (code == 100) reason = \"assertion failed\";\n\
-       else if (code == 101) reason = \"FFI precondition (req) violated\";\n\
-       else if (code == 102) reason = \"FFI postcondition (ens) violated\";\n\
-       else if (code == 103) reason = \"invalid dyn Spec tag\";\n\
-       else if (code == 104) reason = \"stack pool exhausted (Box allocation)\";\n\
-       fprintf(stderr, \"trout trap (%lld): %s\\n\", (long long)code, reason);\n\
-       fflush(stderr);\n\
-       exit((int)(code & 0xFF));\n\
-     }\n"
 }
 
 fn parse_seed_u64(raw: &str) -> Result<u64, String> {
@@ -1248,17 +1196,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
             test_entries.push((name.clone(), export, mfn.ret_ty));
         }
 
-        let unique = format!(
-            "trout_test_{}_{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        );
-        let tmp = env::temp_dir().join(unique);
-        let _ = fs::remove_dir_all(&tmp);
-        if let Err(e) = fs::create_dir_all(&tmp) {
-            eprintln!("error creating temp dir: {e}");
-            return ExitCode::FAILURE;
-        }
+        let tmp = match trout_llvm::NativeScratch::create() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("error creating native scratch directory: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
 
         let compile_start = Instant::now();
         let obj_bytes = match backend.as_str() {
@@ -1266,7 +1210,6 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 Ok(a) => a.object_bytes,
                 Err(e) => {
                     eprintln!("{e}");
-                    let _ = fs::remove_dir_all(&tmp);
                     return ExitCode::FAILURE;
                 }
             },
@@ -1274,19 +1217,17 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 Ok(a) => a.object_bytes,
                 Err(e) => {
                     eprintln!("{e}");
-                    let _ = fs::remove_dir_all(&tmp);
                     return ExitCode::FAILURE;
                 }
             },
             other => {
                 eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
-                let _ = fs::remove_dir_all(&tmp);
                 return ExitCode::FAILURE;
             }
         };
 
         // Generate a single C test dispatcher invoking `test_entries[idx]` via argv[1].
-        let mut runner_c = String::from(runtime_shim_helpers());
+        let mut runner_c = String::from("#include <stdint.h>\n#include <stdlib.h>\n");
         for (_, export, rty) in &test_entries {
             match rty {
                 MirType::Unit => runner_c.push_str(&format!("extern void {export}(void);\n")),
@@ -1295,7 +1236,6 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 }
                 _ => {
                     eprintln!("error: `@test` function `{export}` must return unit or integer");
-                    let _ = fs::remove_dir_all(&tmp);
                     return ExitCode::FAILURE;
                 }
             }
@@ -1320,41 +1260,18 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
         runner_c.push_str("    default: return 3;\n  }\n}\n");
 
-        let obj_path = tmp.join("tests.o");
-        let c_path = tmp.join("test_runner.c");
         let bin_path = tmp.join("test_runner");
-        if let Err(e) = fs::write(&obj_path, &obj_bytes).and_then(|_| fs::write(&c_path, &runner_c))
-        {
-            eprintln!("error staging native test artifacts: {e}");
-            let _ = fs::remove_dir_all(&tmp);
-            return ExitCode::FAILURE;
-        }
-
         let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
-        let link = Command::new("clang")
-            .args([
-                opt_flag,
-                c_path.to_str().unwrap(),
-                obj_path.to_str().unwrap(),
-                "-o",
-                bin_path.to_str().unwrap(),
-            ])
-            .output();
-        match link {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => {
-                eprintln!(
-                    "native test link failed: {}",
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                let _ = fs::remove_dir_all(&tmp);
-                return ExitCode::FAILURE;
-            }
-            Err(e) => {
-                eprintln!("error invoking native linker `clang`: {e}");
-                let _ = fs::remove_dir_all(&tmp);
-                return ExitCode::FAILURE;
-            }
+        if let Err(e) = native::link(
+            NativeEntry::C(&runner_c),
+            &obj_bytes,
+            LtoMode::None,
+            opt_flag,
+            &bin_path,
+            &tmp,
+        ) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
         }
         compile_us = compile_start.elapsed().as_micros() as i128;
 
@@ -1409,7 +1326,6 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 }
             }
         }
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     // Run deterministic `@sim_test` cases via `SimRuntime::seeded(seed)` (twice to prove determinism)
@@ -1599,12 +1515,13 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let mut ll_us = Vec::with_capacity(iters);
     let mut last_cl_obj = Vec::new();
     let mut last_ll_obj = Vec::new();
-    let tmp = env::temp_dir().join(format!(
-        "trout_bench_{}_{}",
-        std::process::id(),
-        Instant::now().elapsed().as_nanos()
-    ));
-    let _ = fs::create_dir_all(&tmp);
+    let tmp = match trout_llvm::NativeScratch::create() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("error creating native scratch directory: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     for _ in 0..iters {
         match compile_mir_to_object(&mir) {
@@ -1614,7 +1531,6 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             }
             Err(e) => {
                 eprintln!("{e}");
-                let _ = fs::remove_dir_all(&tmp);
                 return ExitCode::FAILURE;
             }
         }
@@ -1625,7 +1541,6 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             }
             Err(e) => {
                 eprintln!("{e}");
-                let _ = fs::remove_dir_all(&tmp);
                 return ExitCode::FAILURE;
             }
         }
@@ -1634,78 +1549,55 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     // If `trout_main` exists, also benchmark native execution throughput & verify backend parity!
     let mut runtime_bench: Option<(i128, i128, bool)> = None;
     if let Some(main_fn) = mir.functions.iter().find(|f| f.export_name == "trout_main") {
-        let rt_helpers = runtime_shim_helpers();
-        let shim_c = match main_fn.ret_ty {
-            MirType::Unit => Some(format!(
-                "{rt_helpers}\nextern void trout_main(void);\nint main(void) {{ trout_main(); return 0; }}\n"
-            )),
-            MirType::I64 | MirType::Bool => Some(format!(
-                "{rt_helpers}\nextern int64_t trout_main(void);\nint main(void) {{ int64_t r = trout_main(); return (int)(r & 0xFF); }}\n"
-            )),
-            _ => None,
-        };
-        if let Some(shim) = shim_c {
-            let cl_bin = tmp.join("bench_cl");
-            let ll_bin = tmp.join("bench_ll");
-            if link_native_executable(
-                &shim,
-                &last_cl_obj,
-                LtoMode::None,
-                "-O0",
-                &cl_bin,
-                &tmp.join("cl"),
-            )
-            .is_ok()
-                && link_native_executable(
-                    &shim,
-                    &last_ll_obj,
-                    LtoMode::None,
-                    "-O3",
-                    &ll_bin,
-                    &tmp.join("ll"),
-                )
-                .is_ok()
+        let cl_bin = tmp.join("bench_cl");
+        let ll_bin = tmp.join("bench_ll");
+        for (obj, opt, bin) in [
+            (&last_cl_obj, "-O0", &cl_bin),
+            (&last_ll_obj, "-O3", &ll_bin),
+        ] {
+            if let Err(e) = native::link_program(main_fn.ret_ty, obj, LtoMode::None, opt, bin, &tmp)
             {
-                let mut cl_run_us = Vec::with_capacity(iters);
-                let mut ll_run_us = Vec::with_capacity(iters);
-                let mut parity_ok = true;
-                let mut ref_out: Option<(Option<i32>, Vec<u8>)> = None;
-                for _ in 0..iters {
-                    let t0 = Instant::now();
-                    let co = Command::new(&cl_bin).output();
-                    cl_run_us.push(t0.elapsed().as_micros() as i128);
-                    let t1 = Instant::now();
-                    let lo = Command::new(&ll_bin).output();
-                    ll_run_us.push(t1.elapsed().as_micros() as i128);
-                    match (co, lo) {
-                        (Ok(c), Ok(l)) => {
-                            let c_pair = (c.status.code(), c.stdout);
-                            let l_pair = (l.status.code(), l.stdout);
-                            if c_pair != l_pair {
-                                parity_ok = false;
-                            }
-                            if let Some(ref prev) = ref_out {
-                                if prev != &c_pair {
-                                    parity_ok = false;
-                                }
-                            } else {
-                                ref_out = Some(c_pair);
-                            }
-                        }
-                        _ => parity_ok = false,
-                    }
-                }
-                cl_run_us.sort();
-                ll_run_us.sort();
-                runtime_bench = Some((
-                    cl_run_us[cl_run_us.len() / 2],
-                    ll_run_us[ll_run_us.len() / 2],
-                    parity_ok,
-                ));
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
             }
         }
+        let mut cl_run_us = Vec::with_capacity(iters);
+        let mut ll_run_us = Vec::with_capacity(iters);
+        let mut parity_ok = true;
+        let mut ref_out: Option<(Option<i32>, Vec<u8>)> = None;
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            let co = Command::new(&cl_bin).output();
+            cl_run_us.push(t0.elapsed().as_micros() as i128);
+            let t1 = Instant::now();
+            let lo = Command::new(&ll_bin).output();
+            ll_run_us.push(t1.elapsed().as_micros() as i128);
+            match (co, lo) {
+                (Ok(c), Ok(l)) => {
+                    let c_pair = (c.status.code(), c.stdout);
+                    let l_pair = (l.status.code(), l.stdout);
+                    if c_pair != l_pair {
+                        parity_ok = false;
+                    }
+                    if let Some(ref prev) = ref_out {
+                        if prev != &c_pair {
+                            parity_ok = false;
+                        }
+                    } else {
+                        ref_out = Some(c_pair);
+                    }
+                }
+                _ => parity_ok = false,
+            }
+        }
+        cl_run_us.sort();
+        ll_run_us.sort();
+        runtime_bench = Some((
+            cl_run_us[cl_run_us.len() / 2],
+            ll_run_us[ll_run_us.len() / 2],
+            parity_ok,
+        ));
     }
-    let _ = fs::remove_dir_all(&tmp);
 
     let cl_cold = cl_us[0];
     let ll_cold = ll_us[0];

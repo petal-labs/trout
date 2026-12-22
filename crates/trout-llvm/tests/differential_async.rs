@@ -132,18 +132,7 @@ p2|tag=1|op=0|val=182|state=-1
     );
 }
 
-const SCOPED_ASYNC_SRC: &str = r#"
-fn fetch_pair(user_id: i64, mut p: @stack) -> i64 ! Async {
-    let half = p.remaining() / 2
-    let (mut p_a, mut p_b) = p.try_split(half, half)?
-    let (a, b) = async scope(mut tasks) |s| {
-        let fa = s.spawn(fetch_profile(user_id + 1, mut p_a))
-        let fb = s.spawn(fetch_memory(user_id + 2, mut p_b))
-        s.try_join(fa, fb).await
-    }?
-    a * 10 + b
-}
-"#;
+const SCOPED_ASYNC_SRC: &str = include_str!("fixtures/fetch_pair.tr");
 
 const SCOPED_DRIVER_C: &str = r#"
 #include <stdint.h>

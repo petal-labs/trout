@@ -150,12 +150,19 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 | `trout verify [--cache-dir DIR] [--lock-baseline FILE] [--json]` | Formally verify contracts and check transitive spec locks. |
 | `trout test [--release] [--seed U64] [--json]` | Run native `@test` unit tests and deterministic `@sim_test` suites. |
 | `trout run [--backend cranelift\|llvm] [--release] [--json]` | Compile and execute `fn main()`. |
-| `trout build [--bin] [--release] [--lto=thin] [--cache-dir DIR] [-o OUT]` | Emit native object files, LLVM/Cranelift IR (`--emit-ir`), or standalone executables (`--bin`). |
+| `trout build [--target TRIPLE] [--bin] [--release] [--lto=thin] [--cache-dir DIR] [-o OUT]` | Emit native object files, LLVM/Cranelift IR (`--emit-ir`), or standalone executables (`--bin`). |
 | `trout sim [--seed U64] [--json]` | Run deterministic virtual-time async simulation checks. |
 | `trout bench [--iters N] [--json]` | Benchmark Cranelift vs. LLVM `-O3` compile latency and runtime throughput with parity verification. |
 | `trout spec lock [-o trout.lock.spec]` | Generate a transitive Merkle lockfile of all specs, ghost helpers, and trust policy. |
 | `trout query <surface\|proof\|effects\|layout\|trust-audit> [--json]` | Machine-readable semantic introspection queries. |
 | `trout lsp` / `trout mcp` | Start the multi-file Language Server (LSP) or Model Context Protocol (MCP) server over stdio. |
+
+Both backends emit objects for `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` from either host. Pass `--target` to select an object format. LLVM IR includes the target triple and data layout. Standalone binary linking uses the host toolchain.
+
+```bash
+trout build --target aarch64-apple-darwin -o app.o --manifest trout.toml
+trout build --release --target x86_64-unknown-linux-gnu --emit-ir --manifest trout.toml > app.ll
+```
 
 All workspace commands accept either explicit `.tr` files or `--manifest trout.toml`. The manifest accepts `[package]` (`name`, `version`, `entry`), `[verify]` (`rlimit`, `strict`), and `[trust]` (`modules`). An unknown section or key produces `E0149` with the source line. For projects created by the v0.1 scaffold, rename `[verifier]` to `[verify]` and remove `timeout_ms`. The verifier measures its budget in `rlimit` units.
 
@@ -187,7 +194,7 @@ cargo run -p trout-cli -- bench --iters 3 examples/runnable/bench_matrix_pool.tr
 
 ## Architecture
 
-The entire toolchain is written in safe Rust (`#![forbid(unsafe_code)]` across all 12 crates):
+The 12 compiler and runtime crates inherit the workspace `forbid(unsafe_code)` lint. Native C entry points live in `trout-rt-abi`, which CI caps at 350 lines of Rust, C, headers, and assembly.
 
 ```text
 Source (.tr / trout.toml)
@@ -214,6 +221,7 @@ trout-syntax ──▶ trout-check ──▶ trout-verify ──▶ trout-kernel
 | `trout-mir` | Shared mid-level IR, general AST lowering, stackless async `FutureFrame` lowering, and reference interpreter. |
 | `trout-lir` | Low-level IR and bounded stack-pool executor used for independent counterexample validation. |
 | `trout-runtime` | Zero-GC pools, `TaskPool`, deterministic `SimRuntime`, non-blocking loopback TCP `OsRuntime`, and FFI guards. |
+| `trout-rt-abi` | Static C ABI for output, traps, and compiled poll callbacks into the OS and simulation runtimes. |
 | `trout-cranelift` | Fast development AOT compiler backend powered by Cranelift. |
 | `trout-llvm` | Release LLVM `-O3` / ThinLTO backend and standalone executable linker. |
 | `trout-lsp` | Multi-file Language Server (`trout lsp`) and Agent MCP server (`trout mcp`). |
@@ -238,6 +246,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+The CLI bundles its matching prebuilt runtime when installed with Cargo. To link a C host against compiled Trout objects, build the standalone archive with `cargo build --release -p trout-rt-abi` and use `target/release/libtrout_rt.a` with the declarations in [trout_rt.h](crates/trout-rt-abi/include/trout_rt.h). Run `cargo rustc --release -p trout-rt-abi -- --print native-static-libs` for the system libraries required by that target.
 
 PR CI runs the CLI contracts on Linux x86_64 and macOS ARM64 with cvc5 1.3.2. To reproduce the CI gates locally, install Python 3.11+, `cargo-deny`, `cargo-llvm-cov`, and the Rust `llvm-tools-preview` component. Use cvc5 1.3.2 on `PATH` for the coverage run.
 

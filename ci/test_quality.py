@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from quality import CORE, ROOT, check_coverage, check_tcb
+from quality import CORE, ROOT, check_abi, check_coverage, check_tcb
 
 
 class QualityGates(unittest.TestCase):
@@ -16,6 +16,22 @@ class QualityGates(unittest.TestCase):
         self.assertTrue(check_coverage(files[1:]))
         # A high-coverage sibling cannot hide one below the floor.
         self.assertTrue(check_coverage([row(CORE[0], 84), row(CORE[1], 100), *files[2:]]))
+
+    def test_abi_exception_is_limited_to_the_reviewed_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            abi = root / "crates/trout-rt-abi"
+            abi.mkdir(parents=True)
+            manifest = {"lib": {"name": "trout_rt", "crate-type": ["staticlib"]},
+                        "lints": {"rust": {"unsafe_op_in_unsafe_fn": "deny"},
+                                  "clippy": {"undocumented_unsafe_blocks": "deny"}}}
+            package = {"dependencies": [{"name": "trout-runtime", "path": str(root / "crates/trout-runtime")}]}
+            self.assertEqual(check_abi(abi, manifest, package), [])
+            (abi / "extra.c").write_text("// padding\n" * 351)
+            self.assertTrue(check_abi(abi, manifest, package))
+            (abi / "extra.c").unlink()
+            self.assertTrue(check_abi(abi, {**manifest, "lints": {}}, package))
+            self.assertTrue(check_abi(abi, manifest, {"dependencies": []}))
 
     def test_dependency_loc_and_lint_regressions(self):
         with tempfile.TemporaryDirectory() as temp:

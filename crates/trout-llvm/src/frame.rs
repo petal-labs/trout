@@ -1,0 +1,40 @@
+//! Emit a Darwin probe before entering the fixed-frame function. Both Apple
+//! Clang and upstream LLVM can lower this ordinary C ABI call and inline page
+//! probes; the Darwin-specific x9 convention stays inside libtrout_rt.a.
+use super::mir_ty_to_llvm;
+use std::fmt::Write;
+use trout_check::{TargetProfile, target::DARWIN_LARGE_FRAME_BYTES};
+use trout_mir::{MirFn, MirType};
+
+pub(super) fn header(out: &mut String, f: &MirFn, params: &str, bytes: u64, target: TargetProfile) {
+    let ret = mir_ty_to_llvm(f.ret_ty);
+    let name = &f.export_name;
+    let probes = r#""probe-stack"="inline-asm""#;
+    if target != TargetProfile::MACOS_ARM64 || bytes < DARWIN_LARGE_FRAME_BYTES {
+        let _ = writeln!(
+            out,
+            "define {ret} @{name}({params}) local_unnamed_addr {probes} {{"
+        );
+        return;
+    }
+    let _ = writeln!(out, "define {ret} @{name}({params}) {probes} {{");
+    let _ = writeln!(out, "  call void @trout_rt_probe_stack(i64 {bytes})");
+    let args = f
+        .params
+        .iter()
+        .map(|p| format!("{} %{}", mir_ty_to_llvm(p.ty), p.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if f.ret_ty == MirType::Unit {
+        let _ = writeln!(out, "  call void @{name}.stack_body({args})\n  ret void");
+    } else {
+        let _ = writeln!(
+            out,
+            "  %stack.result = call {ret} @{name}.stack_body({args})\n  ret {ret} %stack.result"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "}}\n\ndefine internal {ret} @{name}.stack_body({params}) noinline {probes} {{"
+    );
+}

@@ -1,0 +1,221 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use trout_mir::{interp::run_mir_main, lower_to_mir};
+use trout_syntax::parse_source;
+
+const LINUX: &str = "x86_64-unknown-linux-gnu";
+const MAC: &str = "aarch64-apple-darwin";
+
+fn trout() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_trout"))
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("trout_{name}_{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    path
+}
+
+#[test]
+fn builds_both_object_formats_and_keeps_target_caches_separate() {
+    let dir = scratch("target_objects");
+    let src = dir.join("main.tr");
+    let obj = dir.join("out.o");
+    fs::write(&src, "fn main() -> i64 { 7 }\n").unwrap();
+    for backend in ["cranelift", "llvm"] {
+        for (target, warm) in [(LINUX, false), (MAC, false), (LINUX, true)] {
+            let report = success(
+                trout()
+                    .args([
+                        "build",
+                        "--json",
+                        "--backend",
+                        backend,
+                        "--target",
+                        target,
+                        "--cache-dir",
+                    ])
+                    .arg(&dir)
+                    .arg("-o")
+                    .arg(&obj)
+                    .arg(&src)
+                    .output()
+                    .unwrap(),
+            );
+            assert!(
+                report.contains(&format!("\"object_cache_hit\": {warm}")),
+                "{report}"
+            );
+            let bytes = fs::read(&obj).unwrap();
+            if target == MAC {
+                assert_eq!(&bytes[..8], &[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1]);
+            } else {
+                assert_eq!(&bytes[..6], b"\x7fELF\x02\x01");
+                assert_eq!(&bytes[18..20], &62u16.to_le_bytes());
+            }
+            let ir = success(
+                trout()
+                    .args([
+                        "build",
+                        "--target",
+                        target,
+                        "--backend",
+                        backend,
+                        "--emit-ir",
+                        "--cache-dir",
+                    ])
+                    .arg(&dir)
+                    .arg(&src)
+                    .output()
+                    .unwrap(),
+            );
+            assert!(ir.contains("trout_main"), "{ir}");
+            if backend == "llvm" {
+                assert!(
+                    ir.contains(&format!("target triple = \"{target}\"")),
+                    "{ir}"
+                );
+                let mangling = if target == MAC { "o" } else { "e" };
+                assert!(
+                    ir.contains(&format!("target datalayout = \"e-m:{mangling}-")),
+                    "{ir}"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rejects_unknown_targets_and_foreign_binary_links_before_emission() {
+    let foreign = if cfg!(target_os = "macos") {
+        LINUX
+    } else {
+        MAC
+    };
+    for (args, expected) in [
+        (vec!["--target"], "requires"),
+        (
+            vec!["--target", "some-unknown-target"],
+            "unsupported target",
+        ),
+        (
+            vec!["--target", "x86_64-pc-windows-msvc"],
+            "unsupported target",
+        ),
+        (vec!["--target", foreign, "--bin"], "link"),
+    ] {
+        let out = trout().arg("build").args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn large_native_stack_pool_matches_interpreter_including_thin_lto() {
+    let dir = scratch("large_frame");
+    let src = dir.join("pool.tr");
+    let program = include_str!("fixtures/large_pool.tr");
+    fs::write(&src, program).unwrap();
+    let ast = parse_source(program).unwrap();
+    let mir = lower_to_mir("pool", &[ast], &BTreeMap::new()).unwrap();
+    let reference = run_mir_main(&mir, 500_000).unwrap();
+    assert_eq!(reference.stdout, ["234", "ok"]);
+    let bin = dir.join("large");
+    for flags in [vec![], vec!["--release"], vec!["--release", "--lto=thin"]] {
+        success(
+            trout()
+                .args(["build", "--bin"])
+                .args(flags)
+                .arg("-o")
+                .arg(&bin)
+                .arg(&src)
+                .output()
+                .unwrap(),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let symbols = success(Command::new("nm").arg("-u").arg(&bin).output().unwrap());
+            assert!(
+                symbols
+                    .lines()
+                    .any(|line| line.trim() == "___chkstk_darwin"),
+                "{symbols}"
+            );
+        }
+        let native = Command::new(&bin).output().unwrap();
+        assert_eq!(native.status.code(), Some(reference.ret_i64 as i32));
+        assert_eq!(native.stdout, b"234\nok\n");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn arm64_large_frame_objects_call_the_darwin_probe() {
+    let dir = scratch("darwin_probe");
+    let obj = dir.join("large.o");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/large_pool.tr");
+    let symbol = "_trout_rt_probe_stack";
+    for backend in ["llvm", "cranelift"] {
+        success(
+            trout()
+                .args(["build", "--target", MAC, "--backend", backend, "-o"])
+                .arg(&obj)
+                .arg(&src)
+                .output()
+                .unwrap(),
+        );
+        let object = fs::read(&obj).unwrap();
+        assert!(
+            object.windows(symbol.len()).any(|w| w == symbol.as_bytes()),
+            "{backend} omitted {symbol}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parallel_llvm_compilations_can_share_a_scratch_directory() {
+    let dir = scratch("parallel_targets");
+    let ast = parse_source("fn main() -> i64 { 7 }\n").unwrap();
+    let mir = lower_to_mir("shared", &[ast], &BTreeMap::new()).unwrap();
+    std::thread::scope(|scope| {
+        let handles = [LINUX, MAC, LINUX, MAC].map(|triple| {
+            let (mir, dir) = (&mir, &dir);
+            scope.spawn(move || {
+                let profile = trout_check::TargetProfile::for_triple(triple).unwrap();
+                let art = trout_llvm::compile_mir_to_object_for_target(
+                    mir,
+                    dir,
+                    trout_llvm::LtoMode::None,
+                    profile,
+                )
+                .unwrap();
+                let magic: &[u8] = if triple == LINUX {
+                    b"\x7fELF"
+                } else {
+                    &[0xcf, 0xfa, 0xed, 0xfe]
+                };
+                assert!(
+                    art.object_bytes.starts_with(magic),
+                    "wrong object for {triple}"
+                );
+            })
+        });
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    fs::remove_dir_all(dir).unwrap();
+}

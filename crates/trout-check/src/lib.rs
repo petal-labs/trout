@@ -4,6 +4,10 @@ pub mod checker;
 pub mod layout;
 pub mod lock;
 pub mod manifest;
+pub mod paths;
+pub mod target;
+
+pub use target::TargetProfile;
 
 pub use checker::{
     CheckDiagnostic, CheckOptions, CheckOutput, SurfaceFn, TrustAuditEntry, check_workspace,

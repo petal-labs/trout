@@ -77,20 +77,25 @@ mod tests {
 
     #[test]
     fn lsp_multi_file_trout_toml_workspace_definition_hover_completion_and_symbols() {
-        let proj_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap()
             .join("examples/project_demo");
+        let proj_dir = std::env::temp_dir().join(format!("trout LSP #{}", std::process::id()));
+        std::fs::create_dir_all(proj_dir.join("src")).unwrap();
+        for rel in ["trout.toml", "src/main.tr", "src/ledger.tr", "src/math.tr"] {
+            std::fs::copy(fixture.join(rel), proj_dir.join(rel)).unwrap();
+        }
         let main_path = proj_dir.join("src/main.tr");
         let main_src = std::fs::read_to_string(&main_path).unwrap();
         let main_escaped = main_src
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
             .replace('\n', "\\n");
-        let root_uri = format!("file://{}", proj_dir.display());
-        let main_uri = format!("file://{}", main_path.display());
+        let root_uri = trout_check::paths::file_uri(&proj_dir);
+        let main_uri = trout_check::paths::file_uri(&main_path);
 
         // In examples/project_demo/src/main.tr:
         // Line 0:  `use ledger`
@@ -142,6 +147,8 @@ mod tests {
         run_lsp(&mut reader, &mut out).unwrap();
         let out_str = String::from_utf8(out).unwrap();
 
+        assert!(out_str.contains(&format!("{root_uri}/src/math.tr")));
+        std::fs::remove_dir_all(proj_dir).unwrap();
         assert!(out_str.contains("\"definitionProvider\":true"));
         assert!(out_str.contains("\"workspaceSymbolProvider\":true"));
         assert!(

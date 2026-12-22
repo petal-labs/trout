@@ -75,7 +75,7 @@ impl LspState {
                     self.workspace_root = Some(proj.root_dir.clone());
                     self.manifest_loaded = Some(candidate);
                     for (fpath, src, _) in proj.files {
-                        let uri = path_to_uri(&fpath);
+                        let uri = trout_check::paths::file_uri(&fpath);
                         if !self.raw_docs.contains_key(&uri) {
                             let _ = self.db.set_file(&uri, &src);
                             self.raw_docs.insert(uri, src);
@@ -272,8 +272,13 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                                 None
                             }
                         });
-                    if let Some(rs) = root_str {
-                        let p = uri_to_path(rs);
+                    if let Some(p) = root_str.and_then(|rs| {
+                        if rs.contains("://") {
+                            trout_check::paths::path_from_uri(rs)
+                        } else {
+                            Some(PathBuf::from(rs))
+                        }
+                    }) {
                         state.workspace_root = Some(p.clone());
                         state.maybe_load_manifest_for_path(&p);
                     }
@@ -315,8 +320,9 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                         json_obj_get(td, "text").and_then(json_str),
                     )
                 {
-                    let p = uri_to_path(uri);
-                    state.maybe_load_manifest_for_path(&p);
+                    if let Some(path) = trout_check::paths::path_from_uri(uri) {
+                        state.maybe_load_manifest_for_path(&path);
+                    }
                     let norm_uri = canonicalize_uri(uri);
                     state.raw_docs.insert(norm_uri.clone(), text.to_string());
                     let diags = update_and_diagnose(&mut state.db, &norm_uri, text);
@@ -434,24 +440,9 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn path_to_uri(p: &Path) -> String {
-    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    format!("file://{}", abs.display())
-}
-
-pub(crate) fn uri_to_path(uri: &str) -> PathBuf {
-    let raw = uri.strip_prefix("file://").unwrap_or(uri);
-    PathBuf::from(raw)
-}
-
 fn canonicalize_uri(uri: &str) -> String {
-    if let Some(raw) = uri.strip_prefix("file://") {
-        let p = Path::new(raw);
-        if let Ok(canon) = std::fs::canonicalize(p) {
-            return format!("file://{}", canon.display());
-        }
-    }
-    uri.to_string()
+    trout_check::paths::path_from_uri(uri)
+        .map_or_else(|| uri.to_owned(), |p| trout_check::paths::file_uri(&p))
 }
 
 fn extract_position(params: Option<&JsonVal>) -> (usize, usize) {

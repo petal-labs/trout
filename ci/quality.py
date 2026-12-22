@@ -10,6 +10,27 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE = ("trout-kernel", "trout-check", "trout-verify", "trout-mir")
 MIN_PERCENT = 85
 KERNEL_LIMIT = 5_000
+ABI_LIMIT = 350
+
+
+def check_abi(directory, manifest, package):
+    errors = []
+    lints = manifest.get("lints", {})
+    if (lints.get("rust", {}).get("unsafe_op_in_unsafe_fn") != "deny"
+            or lints.get("clippy", {}).get("undocumented_unsafe_blocks") != "deny"):
+        errors.append("ABI unsafe operations require explicit, documented blocks")
+    lib = manifest.get("lib", {})
+    if lib.get("name") != "trout_rt" or lib.get("crate-type") != ["staticlib"]:
+        errors.append("the reviewed ABI must produce libtrout_rt.a")
+    deps = [(d["name"], d.get("path")) for d in package["dependencies"]]
+    if deps != [("trout-runtime", str(directory.parent / "trout-runtime"))]:
+        errors.append("the ABI may depend only on the workspace trout-runtime")
+    lines = sum(len(p.read_bytes().splitlines()) for p in directory.rglob("*")
+                if p.suffix.lower() in {".rs", ".c", ".h", ".s"} and p.is_file())
+    print(f"trout-rt-abi: {lines} native source lines (limit {ABI_LIMIT})")
+    if lines > ABI_LIMIT:
+        errors.append(f"trout-rt-abi exceeds {ABI_LIMIT} native source lines")
+    return errors
 
 
 def check_tcb(root, packages):
@@ -20,8 +41,11 @@ def check_tcb(root, packages):
     if level != "forbid":
         errors.append("workspace must forbid unsafe_code")
     for package in packages:
-        manifest = tomllib.loads(Path(package["manifest_path"]).read_text())
-        if manifest.get("lints", {}).get("workspace") is not True:
+        path = Path(package["manifest_path"])
+        manifest = tomllib.loads(path.read_text())
+        if package["name"] == "trout-rt-abi" and path == root / "crates/trout-rt-abi/Cargo.toml":
+            errors.extend(check_abi(path.parent, manifest, package))
+        elif manifest.get("lints", {}).get("workspace") is not True:
             errors.append(f"{package['name']} must inherit the workspace unsafe_code forbid lint")
 
     kernel = next(p for p in packages if p["name"] == "trout-kernel")
