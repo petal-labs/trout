@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/leaping-trout.png" alt="Leaping Trout logo" width="240">
+</p>
+
 # Trout
 
 [![CI](https://github.com/petal-labs/trout/actions/workflows/ci.yml/badge.svg)](https://github.com/petal-labs/trout/actions/workflows/ci.yml)
