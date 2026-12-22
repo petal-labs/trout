@@ -107,6 +107,78 @@ pub fn run_mir_fn(
     })
 }
 
+/// Initializes a stackless compiled `FutureFrame` buffer (`frame: &mut [i64]`) via MIR `init`.
+pub fn run_mir_frame_init(
+    mir: &MirModule,
+    init_export: &str,
+    frame: &mut [i64],
+    scalar_args: &[i64],
+    max_steps: usize,
+) -> Result<(), InterpError> {
+    let mut fns = BTreeMap::new();
+    for f in &mir.functions {
+        fns.insert(f.export_name.clone(), f);
+    }
+    let mut m = Machine {
+        fns,
+        mem: vec![frame.iter().copied().map(MVal::I64).collect()],
+        pool_slice_overhead: mir.pool_slice_overhead,
+        stdout: Vec::new(),
+        steps: 0,
+        max_steps,
+    };
+    let mut margs = Vec::with_capacity(1 + scalar_args.len());
+    margs.push(MVal::Ptr(0));
+    for &v in scalar_args {
+        margs.push(MVal::I64(v));
+    }
+    let _ = m.exec_fn(init_export, &margs)?;
+    for (dst, src) in frame.iter_mut().zip(m.mem[0].iter()) {
+        *dst = src.as_i64()?;
+    }
+    Ok(())
+}
+
+/// Polls a stackless compiled `FutureFrame` buffer (`frame`, `out_poll`) via MIR `poll`.
+pub fn run_mir_frame_poll(
+    mir: &MirModule,
+    poll_export: &str,
+    frame: &mut [i64],
+    scalar_args: &[i64],
+    out_poll: &mut [i64],
+    max_steps: usize,
+) -> Result<(), InterpError> {
+    let mut fns = BTreeMap::new();
+    for f in &mir.functions {
+        fns.insert(f.export_name.clone(), f);
+    }
+    let mut m = Machine {
+        fns,
+        mem: vec![
+            frame.iter().copied().map(MVal::I64).collect(),
+            out_poll.iter().copied().map(MVal::I64).collect(),
+        ],
+        pool_slice_overhead: mir.pool_slice_overhead,
+        stdout: Vec::new(),
+        steps: 0,
+        max_steps,
+    };
+    let mut margs = Vec::with_capacity(2 + scalar_args.len());
+    margs.push(MVal::Ptr(0));
+    for &v in scalar_args {
+        margs.push(MVal::I64(v));
+    }
+    margs.push(MVal::Ptr(1));
+    let _ = m.exec_fn(poll_export, &margs)?;
+    for (dst, src) in frame.iter_mut().zip(m.mem[0].iter()) {
+        *dst = src.as_i64()?;
+    }
+    for (dst, src) in out_poll.iter_mut().zip(m.mem[1].iter()) {
+        *dst = src.as_i64()?;
+    }
+    Ok(())
+}
+
 impl<'a> Machine<'a> {
     fn exec_fn(&mut self, export_name: &str, args: &[MVal]) -> Result<MVal, InterpError> {
         let mfn = *self

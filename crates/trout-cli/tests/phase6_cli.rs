@@ -1,0 +1,94 @@
+use std::path::PathBuf;
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn trout_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_trout")
+}
+
+#[test]
+fn cli_verifies_and_runs_general_contracts_and_refutes_mutant() {
+    let path = repo_root().join("examples/runnable/verified_contracts.tr");
+
+    // 1. Canonical format check
+    let fmt = Command::new(trout_bin())
+        .args(["fmt", "--check", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        fmt.status.success(),
+        "verified_contracts.tr must pass `trout fmt --check`: {}",
+        String::from_utf8_lossy(&fmt.stderr)
+    );
+
+    // 2. Formal verification via general AST-to-SMT Farkas + trout-kernel
+    let verify = Command::new(trout_bin())
+        .args(["verify", "--json", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "verified_contracts.tr must formally verify: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let v_json = String::from_utf8(verify.stdout).unwrap();
+    assert!(v_json.contains("\"verified\": true"));
+    assert!(v_json.contains("\"Vault::credit\""));
+    assert!(v_json.contains("\"clamp\""));
+    assert!(v_json.contains("\"reserve_units\""));
+    assert!(v_json.contains("\"abs_i64\""));
+
+    // 3. Compile & execute identically across Cranelift dev and LLVM O3 release
+    let cl = Command::new(trout_bin())
+        .args(["run", "--backend", "cranelift", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(cl.status.success());
+
+    let ll = Command::new(trout_bin())
+        .args(["run", "--release", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ll.status.success());
+
+    let expected = "75\n100\n45\n19\n";
+    assert_eq!(String::from_utf8(cl.stdout).unwrap(), expected);
+    assert_eq!(String::from_utf8(ll.stdout).unwrap(), expected);
+
+    // 4. Mutant refutation gate: corrupt `clamp` so upper bound fails -> MUST exit non-zero with V0104 + validated counterexample!
+    let tmp = std::env::temp_dir().join(format!("trout_p6_mutant_{}.tr", std::process::id()));
+    let mutant = r#"
+pub fn clamp(x: i64, lo: i64, hi: i64) -> i64
+  req lo <= hi
+  ens ret >= lo && ret <= hi
+{
+    if x < lo {
+        lo
+    } else {
+        x
+    }
+}
+"#;
+    std::fs::write(&tmp, mutant).unwrap();
+    let bad = Command::new(trout_bin())
+        .args(["verify", "--json", tmp.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        !bad.status.success(),
+        "corrupted clamp MUST fail `trout verify`"
+    );
+    let bad_out = String::from_utf8(bad.stdout).unwrap();
+    assert!(bad_out.contains("\"verified\": false"));
+    assert!(bad_out.contains("\"V0104\""));
+    assert!(bad_out.contains("\"validated\": true"));
+}

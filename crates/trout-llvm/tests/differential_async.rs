@@ -12,7 +12,8 @@
 use std::process::Command;
 use trout_cranelift::compile_mir_to_object;
 use trout_llvm::compile_mir_to_o3_object;
-use trout_mir::lower_async_to_mir;
+use trout_mir::{ERR_POOL_FULL, lower_async_to_mir, run_mir_frame_init, run_mir_frame_poll};
+use trout_runtime::{SimRuntime, StackPool, TaskPool};
 use trout_syntax::parse_source;
 
 const ASYNC_SRC: &str = r#"
@@ -129,4 +130,240 @@ p2|tag=1|op=0|val=182|state=-1
         "Compiled stackless Async FutureFrame pass! ({} bytes, {} await pts) Cranelift={:?}, LLVM O3={:?}",
         spec.frame_bytes, spec.await_points, cl_art.compile_time, ll_art.compile_time
     );
+}
+
+const SCOPED_ASYNC_SRC: &str = r#"
+fn fetch_pair(user_id: i64, mut p: @stack) -> i64 ! Async {
+    let half = p.remaining() / 2
+    let (mut p_a, mut p_b) = p.try_split(half, half)?
+    let (a, b) = async scope(mut tasks) |s| {
+        let fa = s.spawn(fetch_profile(user_id + 1, mut p_a))
+        let fb = s.spawn(fetch_memory(user_id + 2, mut p_b))
+        s.try_join(fa, fb).await
+    }?
+    a * 10 + b
+}
+"#;
+
+const SCOPED_DRIVER_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+
+extern void trout_fetch_pair_init(int64_t *frame, int64_t user_id, int64_t p_rem);
+extern void trout_fetch_pair_poll(int64_t *frame, int64_t ev_kind, int64_t ev_child, int64_t ev_val, int64_t *out_poll);
+
+int main(void) {
+    int64_t frame[24] = {0};
+    int64_t out[5] = {0};
+
+    // Case 1: Happy path (user_id=40, p_rem=2048 -> half=1024, arg0=41, arg1=42, ok(7), ok(5) => 75)
+    trout_fetch_pair_init(frame, 40, 2048);
+    trout_fetch_pair_poll(frame, 0, 0, 0, out);
+    printf("ok_start|tag=%lld|a0=%lld|a1=%lld|b0=%lld|b1=%lld|st=%lld\n",
+           (long long)out[0], (long long)out[1], (long long)out[2],
+           (long long)out[3], (long long)out[4], (long long)frame[0]);
+    trout_fetch_pair_poll(frame, 1, 0, 7, out);
+    printf("ok_c0|tag=%lld|st=%lld\n", (long long)out[0], (long long)frame[0]);
+    trout_fetch_pair_poll(frame, 1, 1, 5, out);
+    printf("ok_c1|tag=%lld|val=%lld|st=%lld\n", (long long)out[0], (long long)out[1], (long long)frame[0]);
+
+    // Case 2: Eager sibling cancel + completion-before-reclaim (child1 fails -503 -> cancels child0 -> waits for cancel ack -> returns -503)
+    trout_fetch_pair_init(frame, 10, 1024);
+    trout_fetch_pair_poll(frame, 0, 0, 0, out);
+    trout_fetch_pair_poll(frame, 2, 1, -503, out);
+    printf("cancel_req|tag=%lld|target=%lld|err=%lld|st=%lld|io0=%lld|io1=%lld\n",
+           (long long)out[0], (long long)out[1], (long long)out[2],
+           (long long)frame[0], (long long)frame[3], (long long)frame[4]);
+    trout_fetch_pair_poll(frame, 3, 0, 0, out);
+    printf("cancel_ack|tag=%lld|err=%lld|st=%lld|io0=%lld|io1=%lld\n",
+           (long long)out[0], (long long)out[1], (long long)frame[0],
+           (long long)frame[3], (long long)frame[4]);
+
+    // Case 3: PoolFull via negative budget (p_rem = -10 -> half = -5 < 0 -> ERR_POOL_FULL = -101)
+    trout_fetch_pair_init(frame, 10, -10);
+    trout_fetch_pair_poll(frame, 0, 0, 0, out);
+    printf("pool_full|tag=%lld|err=%lld|st=%lld\n",
+           (long long)out[0], (long long)out[1], (long long)frame[0]);
+
+    return 0;
+}
+"#;
+
+#[test]
+fn three_way_compiled_async_scope_try_split_try_join_and_sim_runtime_bridge() {
+    let file = parse_source(SCOPED_ASYNC_SRC).expect("parse scoped async Trout fn");
+    let lowered = lower_async_to_mir("fetch_pair_mod", &[file]).expect("scoped async MIR failed");
+    assert_eq!(lowered.frames.len(), 1);
+    let spec = &lowered.frames[0];
+    assert!(spec.is_scoped);
+    assert_eq!(spec.child_count, 2);
+    assert_eq!(spec.poll_out_words, 5);
+
+    // 1. Drive the compiled MIR FutureFrame directly through SimRuntime::drive_compiled_scope!
+    // (a) Happy path
+    let mut sim_ok = SimRuntime::seeded(0xC0FFEE);
+    let mut tasks = TaskPool::fixed(4);
+    let mut pool = StackPool::new(2048);
+    let mut frame_ok = vec![0i64; spec.frame_words as usize];
+    run_mir_frame_init(
+        &lowered.mir,
+        &spec.init_export,
+        &mut frame_ok,
+        &[40, 2048],
+        10_000,
+    )
+    .unwrap();
+    let res_ok = sim_ok.drive_compiled_scope(
+        &mut tasks,
+        &mut pool,
+        [(20, Ok(7), 5), (35, Ok(5), 5)],
+        |ev_k, ev_c, ev_v| {
+            let mut out = [0i64; 5];
+            run_mir_frame_poll(
+                &lowered.mir,
+                &spec.poll_export,
+                &mut frame_ok,
+                &[ev_k, ev_c, ev_v],
+                &mut out,
+                10_000,
+            )
+            .unwrap();
+            out
+        },
+    );
+    assert_eq!(res_ok.value, Ok(75)); // 7 * 10 + 5
+    assert_eq!(res_ok.subpool_budgets, (1024, 1024));
+    assert!(res_ok.reclaim_after_ack);
+    assert_eq!(res_ok.cancelled_acked, 0);
+
+    // (b) Eager cancellation + completion-before-reclaim under SimRuntime (child 1 fails early at 15ms; child 0 takes 80ms -> cancelled + acked before reclaim!)
+    let mut sim_cancel = SimRuntime::seeded(0xA1B2_C3D4);
+    let mut tasks_c = TaskPool::fixed(4);
+    let mut pool_c = StackPool::new(1024);
+    let mut frame_c = vec![0i64; spec.frame_words as usize];
+    run_mir_frame_init(
+        &lowered.mir,
+        &spec.init_export,
+        &mut frame_c,
+        &[10, 1024],
+        10_000,
+    )
+    .unwrap();
+    let res_c = sim_cancel.drive_compiled_scope(
+        &mut tasks_c,
+        &mut pool_c,
+        [(80, Ok(7), 9), (15, Err(-503), 5)],
+        |ev_k, ev_c, ev_v| {
+            let mut out = [0i64; 5];
+            run_mir_frame_poll(
+                &lowered.mir,
+                &spec.poll_export,
+                &mut frame_c,
+                &[ev_k, ev_c, ev_v],
+                &mut out,
+                10_000,
+            )
+            .unwrap();
+            out
+        },
+    );
+    assert_eq!(res_c.value, Err(-503));
+    assert_eq!(res_c.cancelled_child, Some(0));
+    assert_eq!(res_c.cancelled_acked, 1);
+    assert!(
+        res_c.premature_reclaim_rejected,
+        "TaskPool MUST refuse premature reclaim while cancelled sibling I/O is unacked"
+    );
+    assert!(res_c.reclaim_after_ack);
+    assert_eq!(tasks_c.remaining(), 4);
+
+    // (c) PoolFull split rejection directly in compiled frame
+    let mut sim_pf = SimRuntime::seeded(1);
+    let mut tasks_pf = TaskPool::fixed(4);
+    let mut pool_pf = StackPool::new(1024);
+    let mut frame_pf = vec![0i64; spec.frame_words as usize];
+    run_mir_frame_init(
+        &lowered.mir,
+        &spec.init_export,
+        &mut frame_pf,
+        &[10, -10],
+        10_000,
+    )
+    .unwrap();
+    let res_pf = sim_pf.drive_compiled_scope(
+        &mut tasks_pf,
+        &mut pool_pf,
+        [(10, Ok(1), 5), (10, Ok(2), 5)],
+        |ev_k, ev_c, ev_v| {
+            let mut out = [0i64; 5];
+            run_mir_frame_poll(
+                &lowered.mir,
+                &spec.poll_export,
+                &mut frame_pf,
+                &[ev_k, ev_c, ev_v],
+                &mut out,
+                10_000,
+            )
+            .unwrap();
+            out
+        },
+    );
+    assert_eq!(res_pf.value, Err(ERR_POOL_FULL));
+    assert!(res_pf.reclaim_after_ack);
+
+    // 2. Compile the exact same scoped MIR to BOTH Cranelift (.o) AND LLVM -O3 (.o) and verify bit-identical execution!
+    let tmp = std::env::temp_dir().join(format!("trout_diff_scoped_async_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let cl_art = compile_mir_to_object(&lowered.mir).expect("Cranelift scoped async compile");
+    let ll_art =
+        compile_mir_to_o3_object(&lowered.mir, &tmp).expect("LLVM O3 scoped async compile");
+    assert!(ll_art.llvm_ir.contains("ptr noalias %frame"));
+    assert!(ll_art.llvm_ir.contains("ptr noalias %out_poll"));
+
+    let driver_c = tmp.join("scoped_driver.c");
+    let cl_o = tmp.join("scoped_cl.o");
+    let ll_o = tmp.join("scoped_ll.o");
+    let cl_bin = tmp.join("run_scoped_cl");
+    let ll_bin = tmp.join("run_scoped_ll");
+    std::fs::write(&driver_c, SCOPED_DRIVER_C).unwrap();
+    std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
+    std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
+
+    for (opt, obj, bin, label) in [
+        ("-O0", &cl_o, &cl_bin, "Cranelift"),
+        ("-O3", &ll_o, &ll_bin, "LLVM O3"),
+    ] {
+        let link = Command::new("clang")
+            .args([
+                opt,
+                driver_c.to_str().unwrap(),
+                obj.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("clang link failed");
+        assert!(
+            link.status.success(),
+            "{label} scoped async link failed: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+    }
+
+    let cl_out = String::from_utf8(Command::new(&cl_bin).output().unwrap().stdout).unwrap();
+    let ll_out = String::from_utf8(Command::new(&ll_bin).output().unwrap().stdout).unwrap();
+    let expected = "\
+ok_start|tag=3|a0=41|a1=42|b0=1024|b1=1024|st=1
+ok_c0|tag=0|st=1
+ok_c1|tag=1|val=75|st=-1
+cancel_req|tag=4|target=0|err=-503|st=2|io0=1|io1=0
+cancel_ack|tag=2|err=-503|st=-1|io0=0|io1=0
+pool_full|tag=2|err=-101|st=-1
+";
+    assert_eq!(cl_out, expected);
+    assert_eq!(cl_out, ll_out);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

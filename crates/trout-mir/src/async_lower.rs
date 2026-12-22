@@ -22,12 +22,32 @@ use std::collections::BTreeMap;
 use trout_check::POOL_SLICE_OVERHEAD;
 use trout_syntax::ast::*;
 
+/// Event tags passed into compiled scoped `async scope` `poll` state machines.
+pub const EV_START: i64 = 0;
+pub const EV_CHILD_OK: i64 = 1;
+pub const EV_CHILD_ERR: i64 = 2;
+pub const EV_CANCEL_ACK: i64 = 3;
+
+/// Output command tags written to `out_poll[0]` by compiled scoped `async scope` `poll` machines.
+pub const POLL_PENDING: i64 = 0;
+pub const POLL_READY_OK: i64 = 1;
+pub const POLL_READY_ERR: i64 = 2;
+pub const POLL_SPAWN_PAIR: i64 = 3;
+pub const POLL_CANCEL_CHILD: i64 = 4;
+
+/// Deterministic error codes emitted by compiled `async scope` / `p.try_split` state machines.
+pub const ERR_POOL_FULL: i64 = -101;
+pub const ERR_ALREADY_DONE: i64 = -102;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsyncFrameSpec {
     pub fn_name: String,
     pub init_export: String,
     pub poll_export: String,
     pub await_points: usize,
+    pub is_scoped: bool,
+    pub child_count: usize,
+    pub poll_out_words: usize,
     pub frame_words: u64,
     pub frame_bytes: u64,
     pub slot_map: BTreeMap<String, u64>,
@@ -88,6 +108,1014 @@ enum AsyncStep<'a> {
 }
 
 fn lower_single_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn), LowerError> {
+    if has_async_scope(&decl.body) {
+        return lower_scoped_async_fn(decl);
+    }
+    lower_sequential_async_fn(decl)
+}
+
+fn unwrap_try(expr: &Expr) -> &Expr {
+    match &expr.kind {
+        ExprKind::Try(inner) | ExprKind::Grouped(inner) => unwrap_try(inner),
+        _ => expr,
+    }
+}
+
+fn has_async_scope(body: &Block) -> bool {
+    body.stmts.iter().any(|st| match &st.kind {
+        StmtKind::Let { value, .. } => {
+            matches!(unwrap_try(value).kind, ExprKind::AsyncScope { .. })
+        }
+        StmtKind::Expr(e) => matches!(unwrap_try(e).kind, ExprKind::AsyncScope { .. }),
+        _ => false,
+    }) || body
+        .tail
+        .as_ref()
+        .is_some_and(|e| matches!(unwrap_try(e).kind, ExprKind::AsyncScope { .. }))
+}
+
+fn is_try_split_call(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    if let ExprKind::Call { callee, args } = &unwrap_try(expr).kind
+        && let ExprKind::Field { target, name } = &callee.kind
+        && name == "try_split"
+        && args.len() == 2
+    {
+        return Some((target.as_ref(), &args[0].expr, &args[1].expr));
+    }
+    None
+}
+
+fn extract_spawn_arg(expr: &Expr) -> Option<&Expr> {
+    if let ExprKind::Call { callee, args } = &unwrap_try(expr).kind
+        && let ExprKind::Field { name, .. } = &callee.kind
+        && name == "spawn"
+        && let Some(first_arg) = args.first()
+    {
+        // `s.spawn(fetch_x(arg0, ...))` -> extract inner call's first argument if call, else arg expr
+        return match &first_arg.expr.kind {
+            ExprKind::Call {
+                args: inner_args, ..
+            } => inner_args.first().map(|a| &a.expr),
+            _ => Some(&first_arg.expr),
+        };
+    }
+    None
+}
+
+/// Lowers a structured `! Async` function containing `p.try_split(a, b)?` and
+/// `async scope(mut tasks) |s| { s.spawn(...); s.spawn(...); s.try_join(f0, f1).await }`
+/// into a fixed-size stackless `AsyncScopeFrame` (`init` + `poll`) enforcing:
+/// - Disjoint subpool capacity checks (`sz_a >= 0 && sz_b >= 0 && sz_a + sz_b <= p_rem`)
+/// - Eager sibling cancellation (`POLL_CANCEL_CHILD`) on first `EV_CHILD_ERR`
+/// - Completion-before-reclaim (`POLL_READY_ERR` emitted ONLY after both `child*_io == 0`)
+/// - Deterministic root-cause error preservation (`saved_err` never overwritten by `Cancelled`)
+fn lower_scoped_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn), LowerError> {
+    let fn_name = decl.sig.name.clone();
+    let init_export = format!("trout_{fn_name}_init");
+    let poll_export = format!("trout_{fn_name}_poll");
+
+    // Reserved fixed header words in AsyncScopeFrame:
+    // 0: state (0=Start, 1=Joining, 2=DrainingCancel, -1=Done)
+    // 1: child0_done (0=pending, 1=Ok, 2=Err, 3=CancelAck)
+    // 2: child1_done
+    // 3: child0_io   (1=in-flight, 0=acked)
+    // 4: child1_io   (1=in-flight, 0=acked)
+    // 5: err_seen    (0=no, 1=yes)
+    // 6: saved_err   (first root error code)
+    // 7: subpool_a_rem
+    // 8: subpool_b_rem
+    const HDR_WORDS: u64 = 9;
+    let mut slot_map: BTreeMap<String, u64> = BTreeMap::new();
+    let mut param_names: Vec<String> = Vec::new();
+    let mut next_word = HDR_WORDS;
+
+    for p in &decl.sig.params {
+        if let Param::Named { name, .. } = p {
+            slot_map.insert(name.clone(), next_word);
+            param_names.push(name.clone());
+            next_word += 1;
+        }
+    }
+
+    // Partition function body around the `async scope` expression.
+    let mut pre_lets: Vec<(String, &Expr)> = Vec::new();
+    let mut split_info: Option<(&Expr, &Expr, &Expr)> = None;
+    let mut scope_block: Option<&Block> = None;
+    let mut scope_bind_a = String::from("_scope_a");
+    let mut scope_bind_b = String::from("_scope_b");
+    let mut post_lets: Vec<(String, &Expr)> = Vec::new();
+
+    for st in &decl.body.stmts {
+        if scope_block.is_none() {
+            match &st.kind {
+                StmtKind::Let { pattern, value, .. } => {
+                    if let ExprKind::AsyncScope { body, .. } = &unwrap_try(value).kind {
+                        scope_block = Some(body);
+                        if let Pattern::Tuple(pats, _) = pattern
+                            && pats.len() == 2
+                        {
+                            if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = &pats[0] {
+                                scope_bind_a = n.clone();
+                            }
+                            if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = &pats[1] {
+                                scope_bind_b = n.clone();
+                            }
+                        }
+                    } else if let Some((pool_target, sz_a, sz_b)) = is_try_split_call(value) {
+                        split_info = Some((pool_target, sz_a, sz_b));
+                        if let Pattern::Tuple(pats, _) = pattern
+                            && pats.len() == 2
+                        {
+                            if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = &pats[0] {
+                                slot_map.insert(n.clone(), 7);
+                            }
+                            if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = &pats[1] {
+                                slot_map.insert(n.clone(), 8);
+                            }
+                        }
+                    } else if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = pattern {
+                        if !slot_map.contains_key(n) {
+                            slot_map.insert(n.clone(), next_word);
+                            next_word += 1;
+                        }
+                        pre_lets.push((n.clone(), value));
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    if let ExprKind::AsyncScope { body, .. } = &unwrap_try(e).kind {
+                        scope_block = Some(body);
+                    }
+                }
+                _ => {}
+            }
+        } else if let StmtKind::Let { pattern, value, .. } = &st.kind
+            && let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = pattern
+        {
+            if !slot_map.contains_key(n) {
+                slot_map.insert(n.clone(), next_word);
+                next_word += 1;
+            }
+            post_lets.push((n.clone(), value));
+        }
+    }
+
+    if scope_block.is_none()
+        && let Some(tail) = &decl.body.tail
+        && let ExprKind::AsyncScope { body, .. } = &unwrap_try(tail).kind
+    {
+        scope_block = Some(body);
+    }
+
+    let scope_body = scope_block.ok_or_else(|| LowerError {
+        message: "expected `async scope` block in scoped async function".into(),
+    })?;
+
+    // Extract the 2 sibling `s.spawn(...)` expressions (plus any pre-spawn lets inside the scope).
+    let mut spawn_args: Vec<Option<&Expr>> = Vec::new();
+    for st in &scope_body.stmts {
+        if let StmtKind::Let { pattern, value, .. } = &st.kind {
+            if let Some(arg) = extract_spawn_arg(value) {
+                spawn_args.push(Some(arg));
+            } else if let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = pattern {
+                if !slot_map.contains_key(n) {
+                    slot_map.insert(n.clone(), next_word);
+                    next_word += 1;
+                }
+                pre_lets.push((n.clone(), value));
+            }
+        }
+    }
+    if spawn_args.len() != 2 {
+        return Err(LowerError {
+            message: format!(
+                "`async scope` lowering requires 2 `s.spawn(...)` siblings, found {}",
+                spawn_args.len()
+            ),
+        });
+    }
+
+    let slot_a = *slot_map.entry(scope_bind_a.clone()).or_insert_with(|| {
+        let w = next_word;
+        next_word += 1;
+        w
+    });
+    let slot_b = *slot_map.entry(scope_bind_b.clone()).or_insert_with(|| {
+        let w = next_word;
+        next_word += 1;
+        w
+    });
+
+    let frame_words = next_word;
+    let frame_bytes = frame_words * 8;
+
+    // 1. Emit `trout_{fn}_init(frame: ptr noalias, p0: i64, ...)`
+    let mut init_params = vec![MirParam {
+        name: "frame".into(),
+        ty: MirType::PtrI64,
+        readonly: false,
+        noalias: NoAliasJustification::MvsExclusiveMut,
+    }];
+    let mut init_stmts = Vec::new();
+    for w in 0..HDR_WORDS {
+        init_stmts.push(MirStmt::StoreI64 {
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(w as i64),
+            val: MirOperand::ConstI64(0),
+            bounds_proven: true,
+        });
+    }
+    for pname in &param_names {
+        init_params.push(MirParam {
+            name: pname.clone(),
+            ty: MirType::I64,
+            readonly: true,
+            noalias: NoAliasJustification::None,
+        });
+        let slot = slot_map[pname];
+        init_stmts.push(MirStmt::StoreI64 {
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(slot as i64),
+            val: MirOperand::Local(pname.clone()),
+            bounds_proven: true,
+        });
+    }
+    let init_fn = MirFn {
+        name: format!("{fn_name}::init"),
+        export_name: init_export.clone(),
+        params: init_params,
+        ret_ty: MirType::Unit,
+        locals: BTreeMap::new(),
+        blocks: vec![MirBlock {
+            label: "entry".into(),
+            stmts: init_stmts,
+            term: MirTerminator::Return,
+        }],
+        proven_verified: true,
+    };
+
+    // 2. Emit `trout_{fn}_poll(frame: ptr noalias, ev_kind: i64, ev_child: i64, ev_val: i64, out_poll: ptr noalias)`
+    let poll_params = vec![
+        MirParam {
+            name: "frame".into(),
+            ty: MirType::PtrI64,
+            readonly: false,
+            noalias: NoAliasJustification::MvsExclusiveMut,
+        },
+        MirParam {
+            name: "ev_kind".into(),
+            ty: MirType::I64,
+            readonly: true,
+            noalias: NoAliasJustification::None,
+        },
+        MirParam {
+            name: "ev_child".into(),
+            ty: MirType::I64,
+            readonly: true,
+            noalias: NoAliasJustification::None,
+        },
+        MirParam {
+            name: "ev_val".into(),
+            ty: MirType::I64,
+            readonly: true,
+            noalias: NoAliasJustification::None,
+        },
+        MirParam {
+            name: "out_poll".into(),
+            ty: MirType::PtrI64,
+            readonly: false,
+            noalias: NoAliasJustification::FreshCallerOutSlot,
+        },
+    ];
+
+    let mut poll_locals: BTreeMap<String, MirType> = BTreeMap::new();
+    poll_locals.insert("state".into(), MirType::I64);
+    poll_locals.insert("io0".into(), MirType::I64);
+    poll_locals.insert("io1".into(), MirType::I64);
+    poll_locals.insert("io_tot".into(), MirType::I64);
+    poll_locals.insert("err_seen".into(), MirType::I64);
+    poll_locals.insert("saved_err".into(), MirType::I64);
+    let mut tmp_id = 0usize;
+    let mut blocks: Vec<MirBlock> = Vec::new();
+
+    let emit_out = |stmts: &mut Vec<MirStmt>,
+                    w0: MirOperand,
+                    w1: MirOperand,
+                    w2: MirOperand,
+                    w3: MirOperand,
+                    w4: MirOperand| {
+        for (i, v) in [w0, w1, w2, w3, w4].into_iter().enumerate() {
+            stmts.push(MirStmt::StoreI64 {
+                base: "out_poll".into(),
+                idx: MirOperand::ConstI64(i as i64),
+                val: v,
+                bounds_proven: true,
+            });
+        }
+    };
+
+    // entry -> dispatch_start -> dispatch_active
+    blocks.push(MirBlock {
+        label: "entry".into(),
+        stmts: vec![MirStmt::LoadI64 {
+            dst: "state".into(),
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(0),
+            bounds_proven: true,
+        }],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("state".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "st_start".into(),
+            else_bb: "dispatch_active".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "dispatch_active".into(),
+        stmts: vec![],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("state".into()),
+            cmp: MirCmp::Gt,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "st_active".into(),
+            else_bb: "st_done".into(),
+        },
+    });
+
+    // st_start: evaluate pre_lets + optional p.try_split check
+    let mut start_stmts = Vec::new();
+    for (name, expr) in &pre_lets {
+        let val = eval_frame_expr(
+            expr,
+            &slot_map,
+            &mut poll_locals,
+            &mut start_stmts,
+            &mut tmp_id,
+        )?;
+        let slot = slot_map[name];
+        start_stmts.push(MirStmt::StoreI64 {
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(slot as i64),
+            val,
+            bounds_proven: true,
+        });
+    }
+    if let Some((pool_target, sz_a_expr, sz_b_expr)) = split_info {
+        let pool_rem_op = eval_frame_expr(
+            pool_target,
+            &slot_map,
+            &mut poll_locals,
+            &mut start_stmts,
+            &mut tmp_id,
+        )?;
+        let sz_a_op = eval_frame_expr(
+            sz_a_expr,
+            &slot_map,
+            &mut poll_locals,
+            &mut start_stmts,
+            &mut tmp_id,
+        )?;
+        let sz_b_op = eval_frame_expr(
+            sz_b_expr,
+            &slot_map,
+            &mut poll_locals,
+            &mut start_stmts,
+            &mut tmp_id,
+        )?;
+        start_stmts.push(MirStmt::StoreI64 {
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(7),
+            val: sz_a_op.clone(),
+            bounds_proven: true,
+        });
+        start_stmts.push(MirStmt::StoreI64 {
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(8),
+            val: sz_b_op.clone(),
+            bounds_proven: true,
+        });
+        let need_var = fresh_i64("split_need", &mut poll_locals, &mut tmp_id);
+        start_stmts.push(MirStmt::BinOp {
+            dst: need_var.clone(),
+            op: MirBinOp::Add,
+            lhs: sz_a_op.clone(),
+            rhs: sz_b_op.clone(),
+            nsw: false,
+        });
+        blocks.push(MirBlock {
+            label: "st_start".into(),
+            stmts: start_stmts,
+            term: MirTerminator::BranchCmp {
+                lhs: sz_a_op,
+                cmp: MirCmp::Lt,
+                rhs: MirOperand::ConstI64(0),
+                then_bb: "st_pool_full".into(),
+                else_bb: "check_split_b".into(),
+            },
+        });
+        blocks.push(MirBlock {
+            label: "check_split_b".into(),
+            stmts: vec![],
+            term: MirTerminator::BranchCmp {
+                lhs: sz_b_op,
+                cmp: MirCmp::Lt,
+                rhs: MirOperand::ConstI64(0),
+                then_bb: "st_pool_full".into(),
+                else_bb: "check_split_sum".into(),
+            },
+        });
+        blocks.push(MirBlock {
+            label: "check_split_sum".into(),
+            stmts: vec![],
+            term: MirTerminator::BranchCmp {
+                lhs: MirOperand::Local(need_var),
+                cmp: MirCmp::Gt,
+                rhs: pool_rem_op,
+                then_bb: "st_pool_full".into(),
+                else_bb: "st_spawn".into(),
+            },
+        });
+    } else {
+        blocks.push(MirBlock {
+            label: "st_start".into(),
+            stmts: start_stmts,
+            term: MirTerminator::Jump("st_spawn".into()),
+        });
+    }
+
+    // st_pool_full
+    let mut pf_stmts = vec![MirStmt::StoreI64 {
+        base: "frame".into(),
+        idx: MirOperand::ConstI64(0),
+        val: MirOperand::ConstI64(-1),
+        bounds_proven: true,
+    }];
+    emit_out(
+        &mut pf_stmts,
+        MirOperand::ConstI64(POLL_READY_ERR),
+        MirOperand::ConstI64(ERR_POOL_FULL),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+    );
+    blocks.push(MirBlock {
+        label: "st_pool_full".into(),
+        stmts: pf_stmts,
+        term: MirTerminator::Return,
+    });
+
+    // st_spawn: evaluate child0 & child1 spawn arguments, mark both I/Os active, emit POLL_SPAWN_PAIR
+    let mut sp_stmts = Vec::new();
+    let arg0 = if let Some(ae) = spawn_args[0] {
+        eval_frame_expr(ae, &slot_map, &mut poll_locals, &mut sp_stmts, &mut tmp_id)?
+    } else {
+        MirOperand::ConstI64(0)
+    };
+    let arg1 = if let Some(ae) = spawn_args[1] {
+        eval_frame_expr(ae, &slot_map, &mut poll_locals, &mut sp_stmts, &mut tmp_id)?
+    } else {
+        MirOperand::ConstI64(0)
+    };
+    let bud0 = fresh_i64("bud0", &mut poll_locals, &mut tmp_id);
+    let bud1 = fresh_i64("bud1", &mut poll_locals, &mut tmp_id);
+    sp_stmts.push(MirStmt::LoadI64 {
+        dst: bud0.clone(),
+        base: "frame".into(),
+        idx: MirOperand::ConstI64(7),
+        bounds_proven: true,
+    });
+    sp_stmts.push(MirStmt::LoadI64 {
+        dst: bud1.clone(),
+        base: "frame".into(),
+        idx: MirOperand::ConstI64(8),
+        bounds_proven: true,
+    });
+    sp_stmts.push(MirStmt::StoreI64 {
+        base: "frame".into(),
+        idx: MirOperand::ConstI64(0),
+        val: MirOperand::ConstI64(1), // STATE_JOINING
+        bounds_proven: true,
+    });
+    sp_stmts.push(MirStmt::StoreI64 {
+        base: "frame".into(),
+        idx: MirOperand::ConstI64(3),
+        val: MirOperand::ConstI64(1), // child0_io = 1
+        bounds_proven: true,
+    });
+    sp_stmts.push(MirStmt::StoreI64 {
+        base: "frame".into(),
+        idx: MirOperand::ConstI64(4),
+        val: MirOperand::ConstI64(1), // child1_io = 1
+        bounds_proven: true,
+    });
+    emit_out(
+        &mut sp_stmts,
+        MirOperand::ConstI64(POLL_SPAWN_PAIR),
+        arg0,
+        arg1,
+        MirOperand::Local(bud0),
+        MirOperand::Local(bud1),
+    );
+    blocks.push(MirBlock {
+        label: "st_spawn".into(),
+        stmts: sp_stmts,
+        term: MirTerminator::Return,
+    });
+
+    // st_active: dispatch on ev_kind (1=CHILD_OK, 2=CHILD_ERR, 3=CANCEL_ACK)
+    blocks.push(MirBlock {
+        label: "st_active".into(),
+        stmts: vec![],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("ev_kind".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(EV_CHILD_OK),
+            then_bb: "ev_ok".into(),
+            else_bb: "ev_check_err".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "ev_check_err".into(),
+        stmts: vec![],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("ev_kind".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(EV_CHILD_ERR),
+            then_bb: "ev_err".into(),
+            else_bb: "ev_check_ack".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "ev_check_ack".into(),
+        stmts: vec![],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("ev_kind".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(EV_CANCEL_ACK),
+            then_bb: "ev_ack".into(),
+            else_bb: "ret_pending".into(),
+        },
+    });
+
+    // EV_CHILD_OK
+    blocks.push(MirBlock {
+        label: "ev_ok".into(),
+        stmts: vec![],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("ev_child".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "ev_ok_0".into(),
+            else_bb: "ev_ok_1".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "ev_ok_0".into(),
+        stmts: vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(slot_a as i64),
+                val: MirOperand::Local("ev_val".into()),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(1),
+                val: MirOperand::ConstI64(1),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(3),
+                val: MirOperand::ConstI64(0),
+                bounds_proven: true,
+            },
+        ],
+        term: MirTerminator::Jump("check_finish".into()),
+    });
+    blocks.push(MirBlock {
+        label: "ev_ok_1".into(),
+        stmts: vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(slot_b as i64),
+                val: MirOperand::Local("ev_val".into()),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(2),
+                val: MirOperand::ConstI64(1),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(4),
+                val: MirOperand::ConstI64(0),
+                bounds_proven: true,
+            },
+        ],
+        term: MirTerminator::Jump("check_finish".into()),
+    });
+
+    // EV_CHILD_ERR: preserve first root error, mark failing child idle, eagerly cancel active sibling!
+    blocks.push(MirBlock {
+        label: "ev_err".into(),
+        stmts: vec![MirStmt::LoadI64 {
+            dst: "err_seen".into(),
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(5),
+            bounds_proven: true,
+        }],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("err_seen".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "ev_err_record".into(),
+            else_bb: "ev_err_dispatch".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "ev_err_record".into(),
+        stmts: vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(5),
+                val: MirOperand::ConstI64(1),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(6),
+                val: MirOperand::Local("ev_val".into()),
+                bounds_proven: true,
+            },
+        ],
+        term: MirTerminator::Jump("ev_err_dispatch".into()),
+    });
+    blocks.push(MirBlock {
+        label: "ev_err_dispatch".into(),
+        stmts: vec![],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("ev_child".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "ev_err_0".into(),
+            else_bb: "ev_err_1".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "ev_err_0".into(),
+        stmts: vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(1),
+                val: MirOperand::ConstI64(2),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(3),
+                val: MirOperand::ConstI64(0),
+                bounds_proven: true,
+            },
+            MirStmt::LoadI64 {
+                dst: "io1".into(),
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(4),
+                bounds_proven: true,
+            },
+        ],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("io1".into()),
+            cmp: MirCmp::Ne,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "emit_cancel_1".into(),
+            else_bb: "check_finish".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "ev_err_1".into(),
+        stmts: vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(2),
+                val: MirOperand::ConstI64(2),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(4),
+                val: MirOperand::ConstI64(0),
+                bounds_proven: true,
+            },
+            MirStmt::LoadI64 {
+                dst: "io0".into(),
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(3),
+                bounds_proven: true,
+            },
+        ],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("io0".into()),
+            cmp: MirCmp::Ne,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "emit_cancel_0".into(),
+            else_bb: "check_finish".into(),
+        },
+    });
+
+    for (target_idx, bb_name) in [(0i64, "emit_cancel_0"), (1i64, "emit_cancel_1")] {
+        let mut cstmts = vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(0),
+                val: MirOperand::ConstI64(2), // STATE_DRAINING_CANCEL
+                bounds_proven: true,
+            },
+            MirStmt::LoadI64 {
+                dst: "saved_err".into(),
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(6),
+                bounds_proven: true,
+            },
+        ];
+        emit_out(
+            &mut cstmts,
+            MirOperand::ConstI64(POLL_CANCEL_CHILD),
+            MirOperand::ConstI64(target_idx),
+            MirOperand::Local("saved_err".into()),
+            MirOperand::ConstI64(0),
+            MirOperand::ConstI64(0),
+        );
+        blocks.push(MirBlock {
+            label: bb_name.into(),
+            stmts: cstmts,
+            term: MirTerminator::Return,
+        });
+    }
+
+    // EV_CANCEL_ACK: mark cancelled child's I/O acknowledged (0) and recheck completion!
+    blocks.push(MirBlock {
+        label: "ev_ack".into(),
+        stmts: vec![],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("ev_child".into()),
+            cmp: MirCmp::Eq,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "ev_ack_0".into(),
+            else_bb: "ev_ack_1".into(),
+        },
+    });
+    blocks.push(MirBlock {
+        label: "ev_ack_0".into(),
+        stmts: vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(1),
+                val: MirOperand::ConstI64(3),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(3),
+                val: MirOperand::ConstI64(0),
+                bounds_proven: true,
+            },
+        ],
+        term: MirTerminator::Jump("check_finish".into()),
+    });
+    blocks.push(MirBlock {
+        label: "ev_ack_1".into(),
+        stmts: vec![
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(2),
+                val: MirOperand::ConstI64(3),
+                bounds_proven: true,
+            },
+            MirStmt::StoreI64 {
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(4),
+                val: MirOperand::ConstI64(0),
+                bounds_proven: true,
+            },
+        ],
+        term: MirTerminator::Jump("check_finish".into()),
+    });
+
+    // check_finish: ONLY complete once `child0_io + child1_io == 0` (completion-before-reclaim!)
+    blocks.push(MirBlock {
+        label: "check_finish".into(),
+        stmts: vec![
+            MirStmt::LoadI64 {
+                dst: "io0".into(),
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(3),
+                bounds_proven: true,
+            },
+            MirStmt::LoadI64 {
+                dst: "io1".into(),
+                base: "frame".into(),
+                idx: MirOperand::ConstI64(4),
+                bounds_proven: true,
+            },
+            MirStmt::BinOp {
+                dst: "io_tot".into(),
+                op: MirBinOp::Add,
+                lhs: MirOperand::Local("io0".into()),
+                rhs: MirOperand::Local("io1".into()),
+                nsw: false,
+            },
+        ],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("io_tot".into()),
+            cmp: MirCmp::Ne,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "ret_pending".into(),
+            else_bb: "finish_decide".into(),
+        },
+    });
+
+    // ret_pending
+    let mut pend_stmts = Vec::new();
+    emit_out(
+        &mut pend_stmts,
+        MirOperand::ConstI64(POLL_PENDING),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+    );
+    blocks.push(MirBlock {
+        label: "ret_pending".into(),
+        stmts: pend_stmts,
+        term: MirTerminator::Return,
+    });
+
+    // finish_decide: if err_seen != 0 -> finish_err, else -> finish_ok
+    blocks.push(MirBlock {
+        label: "finish_decide".into(),
+        stmts: vec![MirStmt::LoadI64 {
+            dst: "err_seen".into(),
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(5),
+            bounds_proven: true,
+        }],
+        term: MirTerminator::BranchCmp {
+            lhs: MirOperand::Local("err_seen".into()),
+            cmp: MirCmp::Ne,
+            rhs: MirOperand::ConstI64(0),
+            then_bb: "finish_err".into(),
+            else_bb: "finish_ok".into(),
+        },
+    });
+
+    // finish_err
+    let mut ferr_stmts = vec![
+        MirStmt::StoreI64 {
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(0),
+            val: MirOperand::ConstI64(-1),
+            bounds_proven: true,
+        },
+        MirStmt::LoadI64 {
+            dst: "saved_err".into(),
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(6),
+            bounds_proven: true,
+        },
+    ];
+    emit_out(
+        &mut ferr_stmts,
+        MirOperand::ConstI64(POLL_READY_ERR),
+        MirOperand::Local("saved_err".into()),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+    );
+    blocks.push(MirBlock {
+        label: "finish_err".into(),
+        stmts: ferr_stmts,
+        term: MirTerminator::Return,
+    });
+
+    // finish_ok: execute post_lets + tail expression, mark state = -1, emit POLL_READY_OK
+    let mut fok_stmts = Vec::new();
+    for (name, expr) in &post_lets {
+        let val = eval_frame_expr(
+            expr,
+            &slot_map,
+            &mut poll_locals,
+            &mut fok_stmts,
+            &mut tmp_id,
+        )?;
+        let slot = slot_map[name];
+        fok_stmts.push(MirStmt::StoreI64 {
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(slot as i64),
+            val,
+            bounds_proven: true,
+        });
+    }
+    let ret_val = if let Some(tail) = &decl.body.tail
+        && !matches!(unwrap_try(tail).kind, ExprKind::AsyncScope { .. })
+    {
+        eval_frame_expr(
+            tail,
+            &slot_map,
+            &mut poll_locals,
+            &mut fok_stmts,
+            &mut tmp_id,
+        )?
+    } else {
+        let la = fresh_i64("ra", &mut poll_locals, &mut tmp_id);
+        let lb = fresh_i64("rb", &mut poll_locals, &mut tmp_id);
+        let sum = fresh_i64("rsum", &mut poll_locals, &mut tmp_id);
+        fok_stmts.push(MirStmt::LoadI64 {
+            dst: la.clone(),
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(slot_a as i64),
+            bounds_proven: true,
+        });
+        fok_stmts.push(MirStmt::LoadI64 {
+            dst: lb.clone(),
+            base: "frame".into(),
+            idx: MirOperand::ConstI64(slot_b as i64),
+            bounds_proven: true,
+        });
+        fok_stmts.push(MirStmt::BinOp {
+            dst: sum.clone(),
+            op: MirBinOp::Add,
+            lhs: MirOperand::Local(la),
+            rhs: MirOperand::Local(lb),
+            nsw: false,
+        });
+        MirOperand::Local(sum)
+    };
+    fok_stmts.push(MirStmt::StoreI64 {
+        base: "frame".into(),
+        idx: MirOperand::ConstI64(0),
+        val: MirOperand::ConstI64(-1),
+        bounds_proven: true,
+    });
+    emit_out(
+        &mut fok_stmts,
+        MirOperand::ConstI64(POLL_READY_OK),
+        ret_val,
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+    );
+    blocks.push(MirBlock {
+        label: "finish_ok".into(),
+        stmts: fok_stmts,
+        term: MirTerminator::Return,
+    });
+
+    // st_done: already completed guard
+    let mut done_stmts = Vec::new();
+    emit_out(
+        &mut done_stmts,
+        MirOperand::ConstI64(POLL_READY_ERR),
+        MirOperand::ConstI64(ERR_ALREADY_DONE),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+        MirOperand::ConstI64(0),
+    );
+    blocks.push(MirBlock {
+        label: "st_done".into(),
+        stmts: done_stmts,
+        term: MirTerminator::Return,
+    });
+
+    let poll_fn = MirFn {
+        name: format!("{fn_name}::poll"),
+        export_name: poll_export.clone(),
+        params: poll_params,
+        ret_ty: MirType::Unit,
+        locals: poll_locals,
+        blocks,
+        proven_verified: true,
+    };
+
+    let spec = AsyncFrameSpec {
+        fn_name,
+        init_export,
+        poll_export,
+        await_points: 1,
+        is_scoped: true,
+        child_count: 2,
+        poll_out_words: 5,
+        frame_words,
+        frame_bytes,
+        slot_map,
+    };
+
+    Ok((spec, init_fn, poll_fn))
+}
+
+fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn), LowerError> {
     let fn_name = decl.sig.name.clone();
     let init_export = format!("trout_{fn_name}_init");
     let poll_export = format!("trout_{fn_name}_poll");
@@ -490,6 +1518,9 @@ fn lower_single_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn)
         init_export,
         poll_export,
         await_points: await_count,
+        is_scoped: false,
+        child_count: 0,
+        poll_out_words: 3,
         frame_words,
         frame_bytes,
         slot_map,
@@ -532,6 +1563,18 @@ fn eval_frame_expr(
                 bounds_proven: true,
             });
             Ok(MirOperand::Local(dst))
+        }
+        ExprKind::Call { callee, args } => {
+            // Support `p.remaining()` reading pool budget stored in `p`'s frame slot
+            if args.is_empty()
+                && let ExprKind::Field { target, name } = &callee.kind
+                && name == "remaining"
+            {
+                return eval_frame_expr(target, slot_map, locals, stmts, tmp_id);
+            }
+            Err(LowerError {
+                message: format!("unsupported call in async state machine: {:?}", expr.kind),
+            })
         }
         ExprKind::Unary {
             op: UnaryOp::Neg,

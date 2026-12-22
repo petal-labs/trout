@@ -12,7 +12,12 @@ pub mod async_lower;
 pub mod interp;
 pub mod lower;
 
-pub use async_lower::{AsyncFrameSpec, LoweredAsyncModule, lower_async_to_mir};
+pub use async_lower::{
+    AsyncFrameSpec, ERR_ALREADY_DONE, ERR_POOL_FULL, EV_CANCEL_ACK, EV_CHILD_ERR, EV_CHILD_OK,
+    EV_START, LoweredAsyncModule, POLL_CANCEL_CHILD, POLL_PENDING, POLL_READY_ERR, POLL_READY_OK,
+    POLL_SPAWN_PAIR, lower_async_to_mir,
+};
+pub use interp::{run_mir_frame_init, run_mir_frame_poll};
 
 use std::collections::BTreeMap;
 use trout_check::{POOL_SLICE_OVERHEAD, layout_of_slice};

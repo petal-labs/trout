@@ -474,6 +474,7 @@ dependencies = [
  "trout-cranelift",
  "trout-lir",
  "trout-mir",
+ "trout-runtime",
  "trout-syntax",
  "trout-verify",
 ]
