@@ -428,6 +428,7 @@ dependencies = [
  "trout-llvm",
  "trout-lsp",
  "trout-mir",
+ "trout-runtime",
  "trout-syntax",
  "trout-verify",
 ]
@@ -494,6 +495,13 @@ version = "0.1.0"
 dependencies = [
  "trout-check",
  "trout-syntax",
+]
+
+[[package]]
+name = "trout-runtime"
+version = "0.1.0"
+dependencies = [
+ "trout-kernel",
 ]
 
 [[package]]

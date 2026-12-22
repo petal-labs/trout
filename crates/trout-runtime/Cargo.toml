@@ -1,0 +1,11 @@
+[package]
+name = "trout-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trout-kernel = { path = "../trout-kernel" }
+
+[lints]
+workspace = true
