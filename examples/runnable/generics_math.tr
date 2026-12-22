@@ -1,0 +1,42 @@
+struct Pair[A, B] {
+    first: A,
+    second: B,
+}
+
+fn clamp[T](x: T, lo: T, hi: T) -> T {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+fn main() -> i64 ! IO {
+    let ci = clamp[i64](42, 0, 25)
+    let cf = clamp[f64](3.5, 0.0, 2.5)
+    let pair: Pair[i64, f64] = Pair { first: fib(10), second: cf }
+    let g = gcd(48, 18)
+    println(ci)
+    println(pair.first)
+    println(pair.second)
+    println(g)
+    0
+}

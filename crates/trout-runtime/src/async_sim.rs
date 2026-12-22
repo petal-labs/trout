@@ -301,6 +301,12 @@ impl SimRuntime {
                             fetched_at_ms: self.now_ms,
                         });
                     }
+                    (Some(Err(e)), _) if !matches!(e, FetchErr::Cancelled) => {
+                        break Err(e.clone());
+                    }
+                    (_, Some(Err(e))) if !matches!(e, FetchErr::Cancelled) => {
+                        break Err(e.clone());
+                    }
                     (Some(Err(e)), _) => break Err(e.clone()),
                     (_, Some(Err(e))) => break Err(e.clone()),
                     _ => break Err(FetchErr::Cancelled),

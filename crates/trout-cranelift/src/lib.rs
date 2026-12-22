@@ -1,12 +1,14 @@
-//! Fast Development Backend (`trout-cranelift`): lowers shared `trout-mir` (both `i64` and
-//! strict IEEE-754 `f64` kernels with arbitrary signatures) to native host machine code (`.o`)
-//! via Cranelift with zero `unsafe` code.
+//! Fast Development Backend (`trout-cranelift`): lowers shared `trout-mir` (specialized
+//! slice+pool kernels AND general structs, enums, `match`, `?`, loops, recursion, `f64`,
+//! and monomorphized generics) to native host machine code (`.o`) via Cranelift with zero `unsafe`.
 
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, types};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, types,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -40,6 +42,13 @@ fn mir_ty_to_clif(ty: MirType, ptr_ty: types::Type) -> types::Type {
     }
 }
 
+struct RuntimeHelpers {
+    print_i64: Option<FuncId>,
+    print_f64: Option<FuncId>,
+    print_str: Option<FuncId>,
+    str_data: BTreeMap<String, DataId>,
+}
+
 /// Compiles a shared `MirModule` into a native host `.o` object file via Cranelift.
 pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, CraneliftError> {
     let start = Instant::now();
@@ -70,11 +79,15 @@ pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, Crane
     let ptr_ty = target_cfg.pointer_type();
     let mut func_ids: BTreeMap<String, FuncId> = BTreeMap::new();
 
-    // Pass 1: Declare all functions with their exact MirParam signatures.
+    // Pass 1: Declare all functions with their exact MirParam & MirType return signatures.
     for mfn in &mir.functions {
         let mut sig = module.make_signature();
         for p in &mfn.params {
             sig.params.push(AbiParam::new(mir_ty_to_clif(p.ty, ptr_ty)));
+        }
+        if mfn.ret_ty != MirType::Unit {
+            sig.returns
+                .push(AbiParam::new(mir_ty_to_clif(mfn.ret_ty, ptr_ty)));
         }
         let id = module
             .declare_function(&mfn.export_name, Linkage::Export, &sig)
@@ -85,6 +98,63 @@ pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, Crane
                 ))
             })?;
         func_ids.insert(mfn.export_name.clone(), id);
+    }
+
+    // Declare host print runtime helpers ONLY if referenced by the module
+    let mut helpers = RuntimeHelpers {
+        print_i64: None,
+        print_f64: None,
+        print_str: None,
+        str_data: BTreeMap::new(),
+    };
+    if mir.uses_print_i64() {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        let id = module
+            .declare_function("trout_rt_print_i64", Linkage::Import, &sig)
+            .map_err(|e| err(format!("declare print_i64 failed: {e}")))?;
+        helpers.print_i64 = Some(id);
+    }
+    if mir.uses_print_f64() {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::F64));
+        let id = module
+            .declare_function("trout_rt_print_f64", Linkage::Import, &sig)
+            .map_err(|e| err(format!("declare print_f64 failed: {e}")))?;
+        helpers.print_f64 = Some(id);
+    }
+    if mir.uses_print_str() {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(ptr_ty));
+        let id = module
+            .declare_function("trout_rt_print_str", Linkage::Import, &sig)
+            .map_err(|e| err(format!("declare print_str failed: {e}")))?;
+        helpers.print_str = Some(id);
+
+        let mut str_idx = 0usize;
+        for mfn in &mir.functions {
+            for blk in &mfn.blocks {
+                for stmt in &blk.stmts {
+                    if let MirStmt::PrintStr { text } = stmt
+                        && !helpers.str_data.contains_key(text)
+                    {
+                        let sym = format!("trout_str_{str_idx}");
+                        str_idx += 1;
+                        let did = module
+                            .declare_data(&sym, Linkage::Local, false, false)
+                            .map_err(|e| err(format!("declare_data failed: {e}")))?;
+                        let mut dd = DataDescription::new();
+                        let mut bytes = text.as_bytes().to_vec();
+                        bytes.push(0);
+                        dd.define(bytes.into_boxed_slice());
+                        module
+                            .define_data(did, &dd)
+                            .map_err(|e| err(format!("define_data failed: {e}")))?;
+                        helpers.str_data.insert(text.clone(), did);
+                    }
+                }
+            }
+        }
     }
 
     let mut ctx = module.make_context();
@@ -102,21 +172,31 @@ pub fn compile_mir_to_object(mir: &MirModule) -> Result<CraneliftArtifact, Crane
                 .params
                 .push(AbiParam::new(mir_ty_to_clif(p.ty, ptr_ty)));
         }
+        if mfn.ret_ty != MirType::Unit {
+            ctx.func
+                .signature
+                .returns
+                .push(AbiParam::new(mir_ty_to_clif(mfn.ret_ty, ptr_ty)));
+        }
 
         lower_fn_to_clif(
             mfn,
             mir.pool_slice_overhead,
             target_cfg,
             &func_ids,
+            &helpers,
             &mut module,
             &mut ctx,
             &mut fb_ctx,
         )?;
         clif_ir.push_str(&format!("; --- {} ---\n{}\n", mfn.export_name, ctx.func));
 
-        module
-            .define_function(id, &mut ctx)
-            .map_err(|e| err(format!("define_function `{}` failed: {e}", mfn.export_name)))?;
+        module.define_function(id, &mut ctx).map_err(|e| {
+            err(format!(
+                "define_function `{}` failed: {e:?}\nCLIF:\n{}",
+                mfn.export_name, ctx.func
+            ))
+        })?;
     }
 
     let product = module.finish();
@@ -137,6 +217,7 @@ fn lower_fn_to_clif(
     pool_overhead: u64,
     target_cfg: cranelift_codegen::isa::TargetFrontendConfig,
     func_ids: &BTreeMap<String, FuncId>,
+    helpers: &RuntimeHelpers,
     module: &mut ObjectModule,
     ctx: &mut cranelift_codegen::Context,
     fb_ctx: &mut FunctionBuilderContext,
@@ -171,6 +252,18 @@ fn lower_fn_to_clif(
         builder.def_var(v, val);
     }
 
+    // Zero-initialize all locals in entry so every SSA merge across branches is always well-defined.
+    for (lname, lty) in &mfn.locals {
+        let zero = match lty {
+            MirType::F64 => builder.ins().f64const(0.0),
+            MirType::PtrI64 | MirType::PtrF64 | MirType::PoolPtr | MirType::SliceResPtr => {
+                builder.ins().iconst(ptr_ty, 0)
+            }
+            MirType::I64 | MirType::Bool | MirType::Unit => builder.ins().iconst(types::I64, 0),
+        };
+        builder.def_var(vars[lname], zero);
+    }
+
     for (idx, blk) in mfn.blocks.iter().enumerate() {
         if idx > 0 {
             builder.switch_to_block(block_map[&blk.label]);
@@ -193,6 +286,12 @@ fn lower_fn_to_clif(
                         MirBinOp::Sub => builder.ins().isub(l, r),
                         MirBinOp::Mul => builder.ins().imul(l, r),
                         MirBinOp::Div => builder.ins().sdiv(l, r),
+                        MirBinOp::Rem => builder.ins().srem(l, r),
+                        MirBinOp::Shl => builder.ins().ishl(l, r),
+                        MirBinOp::Shr => builder.ins().sshr(l, r),
+                        MirBinOp::BitAnd => builder.ins().band(l, r),
+                        MirBinOp::BitOr => builder.ins().bor(l, r),
+                        MirBinOp::BitXor => builder.ins().bxor(l, r),
                     };
                     builder.def_var(vars[dst], res);
                 }
@@ -204,6 +303,7 @@ fn lower_fn_to_clif(
                         MirBinOp::Sub => builder.ins().fsub(l, r),
                         MirBinOp::Mul => builder.ins().fmul(l, r),
                         MirBinOp::Div => builder.ins().fdiv(l, r),
+                        other => return Err(err(format!("unsupported f64 binop `{other:?}`"))),
                     };
                     builder.def_var(vars[dst], res);
                 }
@@ -211,6 +311,104 @@ fn lower_fn_to_clif(
                     let i = eval_operand(val, &vars, &mut builder)?;
                     let f = builder.ins().fcvt_from_sint(types::F64, i);
                     builder.def_var(vars[dst], f);
+                }
+                MirStmt::F64ToInt { dst, val } => {
+                    let f = eval_operand(val, &vars, &mut builder)?;
+                    let i = builder.ins().fcvt_to_sint(types::I64, f);
+                    builder.def_var(vars[dst], i);
+                }
+                MirStmt::BitcastF64ToI64 { dst, val } => {
+                    let f = eval_operand(val, &vars, &mut builder)?;
+                    let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), f);
+                    builder.def_var(vars[dst], bits);
+                }
+                MirStmt::BitcastI64ToF64 { dst, val } => {
+                    let i = eval_operand(val, &vars, &mut builder)?;
+                    let f = builder.ins().bitcast(types::F64, MemFlagsData::new(), i);
+                    builder.def_var(vars[dst], f);
+                }
+                MirStmt::Cmp { dst, lhs, cmp, rhs } => {
+                    let l = eval_operand(lhs, &vars, &mut builder)?;
+                    let r = eval_operand(rhs, &vars, &mut builder)?;
+                    let cc = to_int_cc(*cmp);
+                    let b = builder.ins().icmp(cc, l, r);
+                    let ext = builder.ins().uextend(types::I64, b);
+                    builder.def_var(vars[dst], ext);
+                }
+                MirStmt::FCmp { dst, lhs, cmp, rhs } => {
+                    let l = eval_operand(lhs, &vars, &mut builder)?;
+                    let r = eval_operand(rhs, &vars, &mut builder)?;
+                    let cc = match cmp {
+                        MirCmp::Eq => FloatCC::Equal,
+                        MirCmp::Ne => FloatCC::NotEqual,
+                        MirCmp::Lt => FloatCC::LessThan,
+                        MirCmp::Le => FloatCC::LessThanOrEqual,
+                        MirCmp::Gt => FloatCC::GreaterThan,
+                        MirCmp::Ge => FloatCC::GreaterThanOrEqual,
+                    };
+                    let b = builder.ins().fcmp(cc, l, r);
+                    let ext = builder.ins().uextend(types::I64, b);
+                    builder.def_var(vars[dst], ext);
+                }
+                MirStmt::StackAllocWords { dst, words } => {
+                    let byte_size = ((*words).max(1) * 8) as u32;
+                    let ss = builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        byte_size,
+                        3,
+                    ));
+                    let addr = builder.ins().stack_addr(ptr_ty, ss, 0);
+                    builder.def_var(vars[dst], addr);
+                }
+                MirStmt::Call { dst, callee, args } => {
+                    let callee_id = *func_ids
+                        .get(callee)
+                        .ok_or_else(|| err(format!("unknown callee `{callee}`")))?;
+                    let fref = module.declare_func_in_func(callee_id, builder.func);
+                    let mut val_args = Vec::with_capacity(args.len());
+                    for (op, ty) in args {
+                        let v = match ty {
+                            MirType::PtrI64
+                            | MirType::PtrF64
+                            | MirType::PoolPtr
+                            | MirType::SliceResPtr => {
+                                eval_operand_ptr(op, ptr_ty, &vars, &mut builder)?
+                            }
+                            _ => eval_operand(op, &vars, &mut builder)?,
+                        };
+                        val_args.push(v);
+                    }
+                    let inst = builder.ins().call(fref, &val_args);
+                    if let Some(d) = dst {
+                        let res = builder.inst_results(inst)[0];
+                        builder.def_var(vars[d], res);
+                    }
+                }
+                MirStmt::PrintI64 { val } => {
+                    let fid = helpers
+                        .print_i64
+                        .ok_or_else(|| err("print_i64 helper not declared".into()))?;
+                    let fref = module.declare_func_in_func(fid, builder.func);
+                    let v = eval_operand(val, &vars, &mut builder)?;
+                    builder.ins().call(fref, &[v]);
+                }
+                MirStmt::PrintF64 { val } => {
+                    let fid = helpers
+                        .print_f64
+                        .ok_or_else(|| err("print_f64 helper not declared".into()))?;
+                    let fref = module.declare_func_in_func(fid, builder.func);
+                    let v = eval_operand(val, &vars, &mut builder)?;
+                    builder.ins().call(fref, &[v]);
+                }
+                MirStmt::PrintStr { text } => {
+                    let fid = helpers
+                        .print_str
+                        .ok_or_else(|| err("print_str helper not declared".into()))?;
+                    let did = helpers.str_data[text];
+                    let gv = module.declare_data_in_func(did, builder.func);
+                    let ptr = builder.ins().symbol_value(ptr_ty, gv);
+                    let fref = module.declare_func_in_func(fid, builder.func);
+                    builder.ins().call(fref, &[ptr]);
                 }
                 MirStmt::LayoutOfI64 { dst, len } => {
                     let n = eval_operand(len, &vars, &mut builder)?;
@@ -358,15 +556,7 @@ fn lower_fn_to_clif(
             } => {
                 let l = eval_operand(lhs, &vars, &mut builder)?;
                 let r = eval_operand(rhs, &vars, &mut builder)?;
-                let cc = match cmp {
-                    MirCmp::Eq => IntCC::Equal,
-                    MirCmp::Ne => IntCC::NotEqual,
-                    MirCmp::Lt => IntCC::SignedLessThan,
-                    MirCmp::Le => IntCC::SignedLessThanOrEqual,
-                    MirCmp::Gt => IntCC::SignedGreaterThan,
-                    MirCmp::Ge => IntCC::SignedGreaterThanOrEqual,
-                };
-                let cond = builder.ins().icmp(cc, l, r);
+                let cond = builder.ins().icmp(to_int_cc(*cmp), l, r);
                 builder
                     .ins()
                     .brif(cond, block_map[then_bb], &[], block_map[else_bb], &[]);
@@ -374,12 +564,27 @@ fn lower_fn_to_clif(
             MirTerminator::Return => {
                 builder.ins().return_(&[]);
             }
+            MirTerminator::ReturnVal(op) => {
+                let v = eval_operand(op, &vars, &mut builder)?;
+                builder.ins().return_(&[v]);
+            }
         }
     }
 
     builder.seal_all_blocks();
     builder.finalize(target_cfg);
     Ok(())
+}
+
+fn to_int_cc(cmp: MirCmp) -> IntCC {
+    match cmp {
+        MirCmp::Eq => IntCC::Equal,
+        MirCmp::Ne => IntCC::NotEqual,
+        MirCmp::Lt => IntCC::SignedLessThan,
+        MirCmp::Le => IntCC::SignedLessThanOrEqual,
+        MirCmp::Gt => IntCC::SignedGreaterThan,
+        MirCmp::Ge => IntCC::SignedGreaterThanOrEqual,
+    }
 }
 
 fn eval_operand(

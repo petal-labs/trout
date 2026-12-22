@@ -343,6 +343,8 @@ pub enum Pattern {
     Ident(String, Span),
     MutIdent(String, Span),
     Wildcard(Span),
+    IntLit(String, Span),
+    BoolLit(bool, Span),
     Tuple(Vec<Pattern>, Span),
     Variant {
         path: Path,

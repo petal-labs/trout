@@ -5,7 +5,8 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::time::Instant;
 use trout_check::{
     CheckOptions, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,
 };
@@ -13,7 +14,7 @@ use trout_cranelift::compile_mir_to_object;
 use trout_db::TroutDb;
 use trout_kernel::{JsonVal, ProofStatus};
 use trout_llvm::{compile_mir_to_o3_object, emit_llvm_ir};
-use trout_mir::lower_to_mir;
+use trout_mir::{MirType, lower_to_mir};
 use trout_runtime::run_canonical_planner_sim;
 use trout_syntax::{format_file, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "run" => cmd_run(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
@@ -52,6 +54,7 @@ fn print_usage() {
          \x20 trout check [--json] [--strict] <files...>\n\
          \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] <files...>\n\
          \x20 trout build [--backend cranelift|llvm] [--emit-ir] [--allow-unverified] [-o OUT.o] <files...>\n\
+         \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] <files...>\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] <files...>\n\
          \x20 trout spec lock <files...> [-o trout.lock.spec]\n\
@@ -463,6 +466,211 @@ fn cmd_build(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_run(args: &[String]) -> ExitCode {
+    let mut backend = "cranelift".to_string();
+    let mut allow_unverified = false;
+    let mut json = false;
+    let mut paths = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" => {
+                i += 1;
+                if let Some(b) = args.get(i) {
+                    backend = b.clone();
+                } else {
+                    eprintln!("error: `--backend` requires `cranelift` or `llvm`");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--release" => backend = "llvm".to_string(),
+            "--allow-unverified" => allow_unverified = true,
+            "--json" => json = true,
+            other => paths.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let db = match load_db(&paths) {
+        Ok(db) => db,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = db.files();
+    let checked = db.check(CheckOptions {
+        strict_verify: !allow_unverified,
+    });
+    if !checked.diagnostics.is_empty() {
+        for d in &checked.diagnostics {
+            eprintln!("error [{}] {}: {}", d.code, d.symbol, d.message);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    let mut proven = BTreeMap::new();
+    for r in &reports {
+        if !r.overall.is_proven() && !allow_unverified {
+            eprintln!(
+                "error: refusing to run unverified program — `{}` is `{}`",
+                r.symbol,
+                r.overall.tag()
+            );
+            return ExitCode::FAILURE;
+        }
+        proven.insert(r.symbol.clone(), r.overall.is_proven());
+    }
+
+    let mir = match lower_to_mir("trout_run_mod", &files, &proven) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("MIR lowering error: {}", e.message);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let Some(main_fn) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {
+        eprintln!("error: `trout run` requires a `fn main()` entry point");
+        return ExitCode::FAILURE;
+    };
+    let main_ret_ty = main_fn.ret_ty;
+
+    let unique = format!(
+        "trout_run_{}_{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    );
+    let tmp = env::temp_dir().join(unique);
+    let _ = fs::remove_dir_all(&tmp);
+    if let Err(e) = fs::create_dir_all(&tmp) {
+        eprintln!("error creating temp dir: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let compile_start = Instant::now();
+    let obj_bytes = match backend.as_str() {
+        "cranelift" => match compile_mir_to_object(&mir) {
+            Ok(a) => a.object_bytes,
+            Err(e) => {
+                eprintln!("{e}");
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+        },
+        "llvm" => match compile_mir_to_o3_object(&mir, &tmp) {
+            Ok(a) => a.object_bytes,
+            Err(e) => {
+                eprintln!("{e}");
+                let _ = fs::remove_dir_all(&tmp);
+                return ExitCode::FAILURE;
+            }
+        },
+        other => {
+            eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let shim_c = match main_ret_ty {
+        MirType::Unit => {
+            "#include <stdint.h>\n#include <stdio.h>\n\
+             extern void trout_main(void);\n\
+             void trout_rt_print_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n\
+             void trout_rt_print_f64(double v) { printf(\"%.6g\\n\", v); }\n\
+             void trout_rt_print_str(const char *s) { printf(\"%s\\n\", s); }\n\
+             int main(void) { trout_main(); return 0; }\n"
+        }
+        MirType::I64 | MirType::Bool => {
+            "#include <stdint.h>\n#include <stdio.h>\n\
+             extern int64_t trout_main(void);\n\
+             void trout_rt_print_i64(int64_t v) { printf(\"%lld\\n\", (long long)v); }\n\
+             void trout_rt_print_f64(double v) { printf(\"%.6g\\n\", v); }\n\
+             void trout_rt_print_str(const char *s) { printf(\"%s\\n\", s); }\n\
+             int main(void) { int64_t r = trout_main(); return (int)(r & 0xFF); }\n"
+        }
+        _ => {
+            eprintln!("error: `main` must return unit or integer exit code");
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let obj_path = tmp.join("program.o");
+    let shim_path = tmp.join("shim.c");
+    let bin_path = tmp.join("program");
+    if let Err(e) = fs::write(&obj_path, &obj_bytes).and_then(|_| fs::write(&shim_path, shim_c)) {
+        eprintln!("error staging native build artifacts: {e}");
+        let _ = fs::remove_dir_all(&tmp);
+        return ExitCode::FAILURE;
+    }
+
+    let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
+    let link = Command::new("clang")
+        .args([
+            opt_flag,
+            shim_path.to_str().unwrap(),
+            obj_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output();
+    let link = match link {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error invoking native linker `clang`: {e}");
+            let _ = fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        }
+    };
+    if !link.status.success() {
+        eprintln!(
+            "native link failed: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        return ExitCode::FAILURE;
+    }
+    let compile_us = compile_start.elapsed().as_micros() as i128;
+
+    let run_start = Instant::now();
+    let exec = Command::new(&bin_path).output();
+    let run_us = run_start.elapsed().as_micros() as i128;
+    let _ = fs::remove_dir_all(&tmp);
+
+    let exec = match exec {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error executing compiled Trout binary: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let exit_code = exec.status.code().unwrap_or(1);
+    let stdout_str = String::from_utf8_lossy(&exec.stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&exec.stderr).to_string();
+
+    if json {
+        let mut obj = BTreeMap::new();
+        obj.insert("backend".into(), JsonVal::Str(backend));
+        obj.insert("exit_code".into(), JsonVal::Int(exit_code as i128));
+        obj.insert("compile_us".into(), JsonVal::Int(compile_us));
+        obj.insert("run_us".into(), JsonVal::Int(run_us));
+        obj.insert("stdout".into(), JsonVal::Str(stdout_str));
+        obj.insert("stderr".into(), JsonVal::Str(stderr_str));
+        println!("{}", JsonVal::Object(obj).to_pretty_string());
+    } else {
+        print!("{stdout_str}");
+        if !stderr_str.is_empty() {
+            eprint!("{stderr_str}");
+        }
+    }
+
+    ExitCode::from((exit_code & 0xFF) as u8)
 }
 
 fn cmd_sim(args: &[String]) -> ExitCode {

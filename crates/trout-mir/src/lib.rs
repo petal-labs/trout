@@ -1,8 +1,15 @@
-//! Shared Typed Mid-Level IR (`trout-mir`) lowered to both Cranelift (dev) and LLVM O3 (release).
+//! Shared Typed Mid-Level IR (`trout-mir`) lowered to both Cranelift (dev) and LLVM O3 (release),
+//! plus a deterministic pure-Rust MIR reference interpreter (`interp`) for 3-way differential testing.
 //!
-//! Supports both integer (`i64`) and strict IEEE-754 binary64 (`f64`) kernels,
-//! arbitrary parameter lists, nested loops, explicit per-parameter `noalias`
-//! justifications (Spec v0.1 §4.1), proven `nsw` flags, and `@llvm.assume` invariants.
+//! Supports:
+//! - Specialized zero-GC slice+pool kernels (`prefix_sums`, `try_prefix_sums`, `moving_avg`) with
+//!   explicit per-parameter `noalias` justifications (Spec v0.1 §4.1), proven `nsw`, and `@llvm.assume`.
+//! - General AST-to-MIR lowering (`lower`) for arbitrary user functions, structs, enums,
+//!   `Option[T]`, `Result[T, E]`, `match`, `?` propagation, loops, recursion, checked/saturating/wrapping
+//!   arithmetic, strict IEEE-754 binary64, and statically monomorphized generics.
+
+pub mod interp;
+pub mod lower;
 
 use std::collections::BTreeMap;
 use trout_check::{POOL_SLICE_OVERHEAD, layout_of_slice};
@@ -53,6 +60,12 @@ pub enum MirBinOp {
     Sub,
     Mul,
     Div,
+    Rem,
+    Shl,
+    Shr,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +114,56 @@ pub enum MirStmt {
     IntToF64 {
         dst: String,
         val: MirOperand,
+    },
+    /// Truncate IEEE-754 `f64` toward zero to signed `i64`.
+    F64ToInt {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Lossless 64-bit bitwise reinterpretation `f64 -> i64` for heterogeneous aggregate slots.
+    BitcastF64ToI64 {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Lossless 64-bit bitwise reinterpretation `i64 -> f64`.
+    BitcastI64ToF64 {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Signed 64-bit comparison producing `0` or `1` in `dst` (`MirType::I64`).
+    Cmp {
+        dst: String,
+        lhs: MirOperand,
+        cmp: MirCmp,
+        rhs: MirOperand,
+    },
+    /// Strict IEEE-754 binary64 comparison producing `0` or `1` in `dst` (`MirType::I64`).
+    FCmp {
+        dst: String,
+        lhs: MirOperand,
+        cmp: MirCmp,
+        rhs: MirOperand,
+    },
+    /// Fixed-size stack-frame allocation (`words * 8` bytes, 8-byte aligned) for zero-GC aggregates.
+    StackAllocWords {
+        dst: String,
+        words: u64,
+    },
+    /// General direct function call supporting scalars, aggregates (via `PtrI64`), and recursion.
+    Call {
+        dst: Option<String>,
+        callee: String,
+        args: Vec<(MirOperand, MirType)>,
+    },
+    /// Host stdout helpers used by `trout run` and differential execution tests.
+    PrintI64 {
+        val: MirOperand,
+    },
+    PrintF64 {
+        val: MirOperand,
+    },
+    PrintStr {
+        text: String,
     },
     LayoutOfI64 {
         dst: String,
@@ -174,6 +237,7 @@ pub enum MirTerminator {
         else_bb: String,
     },
     Return,
+    ReturnVal(MirOperand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +252,7 @@ pub struct MirFn {
     pub name: String,
     pub export_name: String,
     pub params: Vec<MirParam>,
+    pub ret_ty: MirType,
     pub locals: BTreeMap<String, MirType>,
     pub blocks: Vec<MirBlock>,
     pub proven_verified: bool,
@@ -200,29 +265,75 @@ pub struct MirModule {
     pub pool_slice_overhead: u64,
 }
 
+impl MirModule {
+    pub fn uses_print_i64(&self) -> bool {
+        self.functions.iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::PrintI64 { .. }))
+            })
+        })
+    }
+
+    pub fn uses_print_f64(&self) -> bool {
+        self.functions.iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::PrintF64 { .. }))
+            })
+        })
+    }
+
+    pub fn uses_print_str(&self) -> bool {
+        self.functions.iter().any(|f| {
+            f.blocks.iter().any(|b| {
+                b.stmts
+                    .iter()
+                    .any(|s| matches!(s, MirStmt::PrintStr { .. }))
+            })
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LowerError {
     pub message: String,
 }
 
-/// Lowers Trout slice+pool functions (`prefix_sums`, `try_prefix_sums`, `moving_avg`, etc.)
-/// into a shared `MirModule` consumable by both Cranelift and LLVM O3.
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MIR lowering error: {}", self.message)
+    }
+}
+
+impl std::error::Error for LowerError {}
+
+/// Lowers Trout source files into a shared `MirModule` consumable by `interp`,
+/// `trout-cranelift`, and `trout-llvm` (`-O3`).
+///
+/// Combines specialized zero-GC slice+pool kernels (`prefix_sums`, `try_prefix_sums`,
+/// `moving_avg`) with general AST-to-MIR lowering (arbitrary user functions, structs,
+/// enums, `Option`, `Result`, `match`, `?`, loops, recursion, and monomorphized generics).
 pub fn lower_to_mir(
     module_name: impl Into<String>,
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
 ) -> Result<MirModule, LowerError> {
     let mut functions = Vec::new();
+    let mut specialized_exports = std::collections::BTreeSet::new();
 
     for f in files {
         for item in &f.items {
             match &item.kind {
                 TopItemKind::Fn(decl) => {
-                    if let Some(mfn) = try_lower_fn(
+                    if let Some(mfn) = try_lower_slice_kernel(
                         &decl.sig.name,
                         decl,
                         *proven_symbols.get(&decl.sig.name).unwrap_or(&false),
                     )? {
+                        specialized_exports.insert(mfn.export_name.clone());
                         functions.push(mfn);
                     }
                 }
@@ -235,7 +346,8 @@ pub fn lower_to_mir(
                                 .get(&qname)
                                 .or_else(|| proven_symbols.get(&decl.sig.name))
                                 .unwrap_or(&false);
-                            if let Some(mfn) = try_lower_fn(&qname, decl, proven)? {
+                            if let Some(mfn) = try_lower_slice_kernel(&qname, decl, proven)? {
+                                specialized_exports.insert(mfn.export_name.clone());
                                 functions.push(mfn);
                             }
                         }
@@ -246,6 +358,9 @@ pub fn lower_to_mir(
         }
     }
 
+    let general_fns = lower::lower_general_functions(files, proven_symbols, &specialized_exports)?;
+    functions.extend(general_fns);
+
     Ok(MirModule {
         name: module_name.into(),
         functions,
@@ -253,7 +368,11 @@ pub fn lower_to_mir(
     })
 }
 
-fn try_lower_fn(qname: &str, decl: &FnDecl, proven: bool) -> Result<Option<MirFn>, LowerError> {
+fn try_lower_slice_kernel(
+    qname: &str,
+    decl: &FnDecl,
+    proven: bool,
+) -> Result<Option<MirFn>, LowerError> {
     let mut slice_elem: Option<&str> = None;
     let mut has_window_param = false;
     let mut has_pool_param = false;
@@ -607,6 +726,7 @@ fn build_moving_avg_mir(qname: &str, export_name: &str, proven: bool) -> MirFn {
         name: qname.to_string(),
         export_name: export_name.to_string(),
         params,
+        ret_ty: MirType::Unit,
         locals,
         blocks,
         proven_verified: proven,
@@ -779,6 +899,7 @@ fn build_prefix_sums_mir(
         name: qname.to_string(),
         export_name: export_name.to_string(),
         params,
+        ret_ty: MirType::Unit,
         locals,
         blocks,
         proven_verified: proven,
@@ -843,6 +964,7 @@ fn build_try_prefix_sums_mir(
         name: qname.to_string(),
         export_name: export_name.to_string(),
         params,
+        ret_ty: MirType::Unit,
         locals,
         blocks,
         proven_verified: proven,
@@ -907,5 +1029,85 @@ mod tests {
         assert_eq!(ma.params.len(), 5);
         assert_eq!(ma.params[0].ty, MirType::PtrF64);
         assert_eq!(mir_layout_of_i64(4), Some(4 * 8 + 7 + 16));
+    }
+
+    #[test]
+    fn lowers_and_interprets_general_structs_enums_generics_match_and_try() {
+        let src = r#"
+enum ReserveErr {
+    InvalidQty,
+    Insufficient(i64),
+}
+
+struct Inventory {
+    available: i64,
+    reserved: i64,
+}
+
+fn clamp[T](x: T, lo: T, hi: T) -> T {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+fn reserve(mut stock: Inventory, qty: i64) -> Result[i64, ReserveErr] {
+    if qty <= 0 {
+        return Err(ReserveErr::InvalidQty)
+    }
+    if qty > stock.available {
+        return Err(ReserveErr::Insufficient(stock.available))
+    }
+    stock.available -= qty
+    stock.reserved += qty
+    Ok(stock.available)
+}
+
+fn reserve_pair(mut stock: Inventory, a: i64, b: i64) -> Result[i64, ReserveErr] {
+    let _first = reserve(mut stock, a)?
+    let left = reserve(mut stock, b)?
+    Ok(left)
+}
+
+fn main() -> i64 ! IO {
+    let mut stock = Inventory { available: 10, reserved: 0 }
+    let r1 = reserve_pair(mut stock, 3, 4)
+    let left = match r1 {
+        Ok(v) => v,
+        Err(ReserveErr::InvalidQty) => -1,
+        Err(ReserveErr::Insufficient(avail)) => -avail,
+    }
+    let c_int = clamp[i64](left * 10, 0, 25)
+    let c_flt = clamp[f64](3.5, 0.0, 2.5)
+    let g = gcd(48, 18)
+    let u: u8 = 250
+    let sat = u +| 20
+    let chk = match u +? 20 {
+        Some(v) => v as i64,
+        None => 99,
+    }
+    println("ok")
+    println(c_int)
+    println(c_flt)
+    c_int + g + (sat as i64) + chk + stock.reserved
+}
+"#;
+        let file = parse_source(src).expect("parse failed");
+        let mir = lower_to_mir("general_test", &[file], &BTreeMap::new()).expect("MIR lower");
+        let res = interp::run_mir_main(&mir, 100_000).expect("MIR interp failed");
+        // left = 3 -> c_int = clamp(30, 0, 25) = 25; g = 6; sat = 255; chk = 99 (overflow); inv.reserved = 7
+        assert_eq!(res.ret_i64, 25 + 6 + 255 + 99 + 7);
+        assert_eq!(res.stdout, vec!["ok", "25", "2.5"]);
     }
 }

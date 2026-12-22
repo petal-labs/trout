@@ -102,4 +102,70 @@ mod tests {
             UnknownReason::CertificateInvalid
         );
     }
+
+    #[test]
+    fn alethe_kernel_verifies_cvc5_style_named_sharing_clause_farkas_resolution_and_cong() {
+        // Real cvc5-style wrapped proof with `(! ... :named @p_1)` DAG sharing,
+        // rational clause-form `la_generic`, `not_and`, and explicit-pivot `resolution`.
+        let cvc5_lia = r#"
+        (
+          (assume a0 (>= p_rem (! (+ (* n 8) 23) :named @p_1)))
+          (assume a1 (< p_rem @p_1))
+          (step t1 (cl (not (>= p_rem @p_1)) (not (< p_rem @p_1))) :rule la_generic :args ((- (/ 1 2)) (/ 1 2)))
+          (step t2 (cl) :rule resolution :premises (t1 a0 a1) :args ((>= p_rem @p_1) false (< p_rem @p_1) false))
+        )
+        "#;
+        let checked = check_alethe_proof(cvc5_lia).expect("cvc5-style LIA proof must verify");
+        assert_eq!(checked.assumption_count, 2);
+        assert_eq!(checked.step_count, 2);
+
+        // Congruence + transitivity + `not_and` + multi-clause resolution (`QF_UF`)
+        let cvc5_uf = r#"
+        (
+          (assume a0 (= x y))
+          (assume a1 (= (f y) z))
+          (assume a2 (not (= (f x) z)))
+          (step t1 (cl (= (f x) (f y))) :rule cong :premises (a0))
+          (step t2 (cl (= (f x) z)) :rule trans :premises (t1 a1))
+          (step t3 (cl) :rule resolution :premises (t2 a2))
+        )
+        "#;
+        let checked_uf = check_alethe_proof(cvc5_uf).expect("cvc5-style UF proof must verify");
+        assert_eq!(checked_uf.step_count, 3);
+
+        // Negative check: `trust_f` and invalid rational Farkas weights MUST be rejected!
+        let bad_trust = "(assume a0 (<= x 5))\n(step t1 (cl) :rule trust_f :premises (a0))";
+        assert_eq!(
+            check_alethe_proof(bad_trust).unwrap_err().reason,
+            UnknownReason::CertificateHoleRejected
+        );
+        let bad_farkas = r#"
+        (
+          (assume a0 (<= x 10))
+          (assume a1 (>= x 5))
+          (step t1 (cl (not (<= x 10)) (not (>= x 5))) :rule la_generic :args ((/ 1 2) (- (/ 1 2))))
+          (step t2 (cl) :rule resolution :premises (t1 a0 a1))
+        )
+        "#;
+        assert_eq!(
+            check_alethe_proof(bad_farkas).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+    }
+
+    #[test]
+    fn alethe_kernel_verifies_anchor_subproof_discharge() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h_sub q)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h_sub))
+        (assume a2 q)
+        (step t3 (cl) :rule resolution :premises (t2 a2))
+        "#;
+        let checked = check_alethe_proof(cert).expect("anchor subproof must verify");
+        assert_eq!(checked.step_count, 3);
+    }
 }
