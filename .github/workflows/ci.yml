@@ -38,16 +38,21 @@ jobs:
         run: cargo test --workspace -- --nocapture
 
       - name: Milestone 1 format round-trip gate
-        run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr
+        run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
 
       - name: Milestone 1 formal verification gate
-        run: cargo run -p trout-cli -- verify --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
+        run: |
+          cargo run -p trout-cli -- verify --json examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr
+          cargo run -p trout-cli -- verify --json --manifest examples/project_demo/trout.toml
 
-      - name: Native trout run gate (Cranelift dev + LLVM O3 release)
+      - name: Native trout run gate (Cranelift dev + LLVM O3 release + multi-file manifest)
         run: |
           cargo run -p trout-cli -- run --backend cranelift --json examples/runnable/fizzbuzz.tr
           cargo run -p trout-cli -- run --release --json examples/runnable/inventory.tr
           cargo run -p trout-cli -- run --release --json examples/runnable/generics_math.tr
+          cargo run -p trout-cli -- run --release --json examples/runnable/pool_image_invert.tr
+          cargo run -p trout-cli -- run --release --json examples/runnable/methods_and_pools.tr
+          cargo run -p trout-cli -- run --release --json --manifest examples/project_demo/trout.toml
 
       - name: Deterministic simulation gate (fetch_context retry + cancel ack)
         run: cargo run -p trout-cli -- sim --seed 0xA1B2C3D4 --json

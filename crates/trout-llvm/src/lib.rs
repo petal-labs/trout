@@ -168,15 +168,29 @@ fn emit_fn(
         param_list.join(", ")
     );
 
-    // Collect fixed-size aggregate buffers (`StackAllocWords`) so ALL `alloca`s live in entry!
+    // Collect fixed-size aggregate buffers (`StackAllocWords`) and local pools (`PoolInit`) in entry!
     let mut stack_bufs: BTreeMap<String, u64> = BTreeMap::new();
+    let mut pool_bufs: BTreeMap<String, u64> = BTreeMap::new();
     for blk in &mfn.blocks {
         for stmt in &blk.stmts {
-            if let MirStmt::StackAllocWords { dst, words } = stmt {
-                stack_bufs
-                    .entry(dst.clone())
-                    .and_modify(|cur| *cur = (*cur).max(*words))
-                    .or_insert((*words).max(1));
+            match stmt {
+                MirStmt::StackAllocWords { dst, words } => {
+                    stack_bufs
+                        .entry(dst.clone())
+                        .and_modify(|cur| *cur = (*cur).max(*words))
+                        .or_insert((*words).max(1));
+                }
+                MirStmt::PoolInit {
+                    pool_dst,
+                    buf_words,
+                    ..
+                } => {
+                    pool_bufs
+                        .entry(pool_dst.clone())
+                        .and_modify(|cur| *cur = (*cur).max(*buf_words))
+                        .or_insert((*buf_words).max(1));
+                }
+                _ => {}
             }
         }
     }
@@ -208,6 +222,13 @@ fn emit_fn(
             }
             for (bname, words) in &stack_bufs {
                 let _ = writeln!(out, "  %{bname}.buf = alloca [{words} x i64], align 8");
+            }
+            for (pname, words) in &pool_bufs {
+                let _ = writeln!(
+                    out,
+                    "  %{pname}.hdr = alloca %struct.TroutStackPool, align 8"
+                );
+                let _ = writeln!(out, "  %{pname}.arena = alloca [{words} x i64], align 8");
             }
         }
 
@@ -325,6 +346,61 @@ fn emit_fn(
                 MirStmt::StackAllocWords { dst, .. } => {
                     let _ = writeln!(out, "  store ptr %{dst}.buf, ptr %{dst}.slot, align 8");
                 }
+                MirStmt::PoolInit {
+                    pool_dst,
+                    cap_bytes,
+                    ..
+                } => {
+                    let p0 = next_tmp();
+                    let p1 = next_tmp();
+                    let p2 = next_tmp();
+                    let _ = writeln!(
+                        out,
+                        "  {p0} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool_dst}.hdr, i32 0, i32 0"
+                    );
+                    let _ = writeln!(out, "  store ptr %{pool_dst}.arena, ptr {p0}, align 8");
+                    let _ = writeln!(
+                        out,
+                        "  {p1} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool_dst}.hdr, i32 0, i32 1"
+                    );
+                    let _ = writeln!(out, "  store i64 {cap_bytes}, ptr {p1}, align 8");
+                    let _ = writeln!(
+                        out,
+                        "  {p2} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool_dst}.hdr, i32 0, i32 2"
+                    );
+                    let _ = writeln!(out, "  store i64 0, ptr {p2}, align 8");
+                    let _ = writeln!(
+                        out,
+                        "  store ptr %{pool_dst}.hdr, ptr %{pool_dst}.slot, align 8"
+                    );
+                }
+                MirStmt::LoadPtr { dst, base, idx } => {
+                    let bptr = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let gep = next_tmp();
+                    let val = next_tmp();
+                    let _ = writeln!(
+                        out,
+                        "  {gep} = getelementptr inbounds ptr, ptr {bptr}, i64 {i}"
+                    );
+                    let _ = writeln!(out, "  {val} = load ptr, ptr {gep}, align 8");
+                    let _ = writeln!(out, "  store ptr {val}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::StorePtr { base, idx, val } => {
+                    let bptr = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let v = match val {
+                        MirOperand::ConstI64(0) => "null".to_string(),
+                        MirOperand::Local(n) => load_ptr(out, n, &mfn.locals, &mut next_tmp),
+                        _ => "null".to_string(),
+                    };
+                    let gep = next_tmp();
+                    let _ = writeln!(
+                        out,
+                        "  {gep} = getelementptr inbounds ptr, ptr {bptr}, i64 {i}"
+                    );
+                    let _ = writeln!(out, "  store ptr {v}, ptr {gep}, align 8");
+                }
                 MirStmt::Call { dst, callee, args } => {
                     let mut rendered_args = Vec::with_capacity(args.len());
                     for (op, ty) in args {
@@ -380,6 +456,7 @@ fn emit_fn(
                     let _ = writeln!(out, "  store i64 {tot}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::PoolRemaining { dst, pool } => {
+                    let p_ptr = load_ptr(out, pool, &mfn.locals, &mut next_tmp);
                     let cap_p = next_tmp();
                     let cap = next_tmp();
                     let used_p = next_tmp();
@@ -387,12 +464,12 @@ fn emit_fn(
                     let rem = next_tmp();
                     let _ = writeln!(
                         out,
-                        "  {cap_p} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool}, i32 0, i32 1"
+                        "  {cap_p} = getelementptr inbounds %struct.TroutStackPool, ptr {p_ptr}, i32 0, i32 1"
                     );
                     let _ = writeln!(out, "  {cap} = load i64, ptr {cap_p}, align 8");
                     let _ = writeln!(
                         out,
-                        "  {used_p} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool}, i32 0, i32 2"
+                        "  {used_p} = getelementptr inbounds %struct.TroutStackPool, ptr {p_ptr}, i32 0, i32 2"
                     );
                     let _ = writeln!(out, "  {used} = load i64, ptr {used_p}, align 8");
                     let _ = writeln!(out, "  {rem} = sub i64 {cap}, {used}");
@@ -412,6 +489,7 @@ fn emit_fn(
                     dst_ptr,
                     ..
                 } => {
+                    let p_ptr = load_ptr(out, pool, &mfn.locals, &mut next_tmp);
                     let n = load_operand(out, len, &mfn.locals, &mut next_tmp);
                     let b = next_tmp();
                     let needed = next_tmp();
@@ -432,17 +510,17 @@ fn emit_fn(
                     let _ = writeln!(out, "  {needed} = add i64 {b}, {}", 7 + pool_overhead);
                     let _ = writeln!(
                         out,
-                        "  {base_p} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool}, i32 0, i32 0"
+                        "  {base_p} = getelementptr inbounds %struct.TroutStackPool, ptr {p_ptr}, i32 0, i32 0"
                     );
                     let _ = writeln!(out, "  {base} = load ptr, ptr {base_p}, align 8");
                     let _ = writeln!(
                         out,
-                        "  {cap_p} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool}, i32 0, i32 1"
+                        "  {cap_p} = getelementptr inbounds %struct.TroutStackPool, ptr {p_ptr}, i32 0, i32 1"
                     );
                     let _ = writeln!(out, "  {cap} = load i64, ptr {cap_p}, align 8");
                     let _ = writeln!(
                         out,
-                        "  {used_p} = getelementptr inbounds %struct.TroutStackPool, ptr %{pool}, i32 0, i32 2"
+                        "  {used_p} = getelementptr inbounds %struct.TroutStackPool, ptr {p_ptr}, i32 0, i32 2"
                     );
                     let _ = writeln!(out, "  {used} = load i64, ptr {used_p}, align 8");
                     let _ = writeln!(out, "  {rem} = sub i64 {cap}, {used}");

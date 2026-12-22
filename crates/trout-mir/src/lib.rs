@@ -8,8 +8,11 @@
 //!   `Option[T]`, `Result[T, E]`, `match`, `?` propagation, loops, recursion, checked/saturating/wrapping
 //!   arithmetic, strict IEEE-754 binary64, and statically monomorphized generics.
 
+pub mod async_lower;
 pub mod interp;
 pub mod lower;
+
+pub use async_lower::{AsyncFrameSpec, LoweredAsyncModule, lower_async_to_mir};
 
 use std::collections::BTreeMap;
 use trout_check::{POOL_SLICE_OVERHEAD, layout_of_slice};
@@ -148,6 +151,23 @@ pub enum MirStmt {
     StackAllocWords {
         dst: String,
         words: u64,
+    },
+    /// Initializes a local stack-backed bump pool (`TroutStackPool` header + backing stack arena).
+    PoolInit {
+        pool_dst: String,
+        buf_words: u64,
+        cap_bytes: u64,
+    },
+    /// Pointer-preserving word load/store for zero-GC `Slice[T]` data pointers inside aggregates.
+    LoadPtr {
+        dst: String,
+        base: String,
+        idx: MirOperand,
+    },
+    StorePtr {
+        base: String,
+        idx: MirOperand,
+        val: MirOperand,
     },
     /// General direct function call supporting scalars, aggregates (via `PtrI64`), and recursion.
     Call {
@@ -373,6 +393,12 @@ fn try_lower_slice_kernel(
     decl: &FnDecl,
     proven: bool,
 ) -> Result<Option<MirFn>, LowerError> {
+    if !matches!(
+        decl.sig.name.as_str(),
+        "prefix_sums" | "try_prefix_sums" | "moving_avg"
+    ) {
+        return Ok(None);
+    }
     let mut slice_elem: Option<&str> = None;
     let mut has_window_param = false;
     let mut has_pool_param = false;

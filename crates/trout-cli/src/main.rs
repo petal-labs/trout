@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 use trout_check::{
-    CheckOptions, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,
+    CheckOptions, SpecLockManifest, compute_spec_lock, resolve_project, verify_against_baseline,
 };
 use trout_cranelift::compile_mir_to_object;
 use trout_db::TroutDb;
@@ -51,14 +51,14 @@ fn print_usage() {
         "trout 0.1.0 — Trout Agentic-First Systems Language Toolchain\n\n\
          USAGE:\n\
          \x20 trout fmt [--check] <files...>\n\
-         \x20 trout check [--json] [--strict] <files...>\n\
-         \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] <files...>\n\
-         \x20 trout build [--backend cranelift|llvm] [--emit-ir] [--allow-unverified] [-o OUT.o] <files...>\n\
-         \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] <files...>\n\
+         \x20 trout check [--json] [--strict] [--manifest trout.toml | <files...>]\n\
+         \x20 trout verify [--json] [--strict] [--rlimit N] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
+         \x20 trout build [--backend cranelift|llvm] [--emit-ir] [--allow-unverified] [-o OUT.o] [--manifest trout.toml | <files...>]\n\
+         \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
-         \x20 trout bench [--iters N] [--json] <files...>\n\
-         \x20 trout spec lock <files...> [-o trout.lock.spec]\n\
-         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] <files...>\n\
+         \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout spec lock [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
+         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
          \x20 trout mcp"
     );
@@ -66,7 +66,20 @@ fn print_usage() {
 
 fn load_db(paths: &[String]) -> Result<TroutDb, String> {
     if paths.is_empty() {
-        return Err("no input `.tr` files provided".to_string());
+        return Err("no input `.tr` files or `trout.toml` manifest provided".to_string());
+    }
+    if paths.len() == 1 {
+        let p = Path::new(&paths[0]);
+        if p.is_dir() || p.file_name().and_then(|n| n.to_str()) == Some("trout.toml") {
+            let proj = resolve_project(p).map_err(|e| e.to_string())?;
+            let mut db = TroutDb::new();
+            db.policy = proj.manifest.verifier_policy();
+            db.trust_modules = proj.manifest.trust_modules;
+            for (fp, src, _) in proj.files {
+                db.set_file(fp.display().to_string(), src)?;
+            }
+            return Ok(db);
+        }
     }
     let mut db = TroutDb::new();
     for p in paths {
@@ -130,13 +143,24 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut strict = true;
     let mut paths = Vec::new();
-    for a in args {
-        match a.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--json" => json = true,
             "--no-strict" => strict = false,
             "--strict" => strict = true,
-            _ => paths.push(a.clone()),
+            "--manifest" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    paths.push(m.clone());
+                } else {
+                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
+                    return ExitCode::FAILURE;
+                }
+            }
+            other => paths.push(other.to_string()),
         }
+        i += 1;
     }
     let db = match load_db(&paths) {
         Ok(db) => db,
@@ -181,7 +205,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
 fn cmd_verify(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut strict = true;
-    let mut policy = VerifierPolicy::default();
+    let mut rlimit_override: Option<u64> = None;
     let mut lock_baseline: Option<String> = None;
     let mut paths = Vec::new();
 
@@ -194,9 +218,18 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             "--rlimit" => {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse::<u64>().ok()) {
-                    policy.rlimit = v;
+                    rlimit_override = Some(v);
                 } else {
                     eprintln!("error: `--rlimit` requires an integer");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--manifest" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    paths.push(m.clone());
+                } else {
+                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
                     return ExitCode::FAILURE;
                 }
             }
@@ -216,7 +249,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    db.policy = policy.clone();
+    if let Some(rl) = rlimit_override {
+        db.policy.rlimit = rl;
+    }
+    let policy = db.policy.clone();
     let files = db.files();
 
     // 1. Transitive spec-lock check against CI baseline if supplied
@@ -236,7 +272,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let computed = compute_spec_lock(&files, &[], &policy);
+        let computed = compute_spec_lock(&files, &db.trust_modules, &policy);
         lock_violations = verify_against_baseline(&computed, &baseline, None);
     }
 
@@ -246,7 +282,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     });
 
     // 3. Formal verification
-    let reports = verify_workspace(&files, &[], &policy);
+    let reports = verify_workspace(&files, &db.trust_modules, &policy);
 
     let all_ok = lock_violations.is_empty()
         && checked.diagnostics.is_empty()
@@ -341,6 +377,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
             "--release" => backend = "llvm".to_string(),
             "--emit-ir" => emit_ir = true,
             "--allow-unverified" => allow_unverified = true,
+            "--manifest" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    paths.push(m.clone());
+                } else {
+                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
+                    return ExitCode::FAILURE;
+                }
+            }
             "-o" => {
                 i += 1;
                 out_path = args.get(i).map(PathBuf::from);
@@ -366,7 +411,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
     let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
@@ -489,6 +534,15 @@ fn cmd_run(args: &[String]) -> ExitCode {
             "--release" => backend = "llvm".to_string(),
             "--allow-unverified" => allow_unverified = true,
             "--json" => json = true,
+            "--manifest" => {
+                i += 1;
+                if let Some(m) = args.get(i) {
+                    paths.push(m.clone());
+                } else {
+                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
+                    return ExitCode::FAILURE;
+                }
+            }
             other => paths.push(other.to_string()),
         }
         i += 1;
@@ -512,7 +566,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
     let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
@@ -768,7 +822,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
         }
     };
     let files = db.files();
-    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
     let mut proven = BTreeMap::new();
     for r in &reports {
         proven.insert(r.symbol.clone(), r.overall.is_proven());
@@ -875,6 +929,11 @@ fn cmd_spec(args: &[String]) -> ExitCode {
         if args[i] == "-o" {
             i += 1;
             out_path = args.get(i).cloned();
+        } else if args[i] == "--manifest" {
+            i += 1;
+            if let Some(m) = args.get(i) {
+                paths.push(m.clone());
+            }
         } else {
             paths.push(args[i].clone());
         }
@@ -889,7 +948,7 @@ fn cmd_spec(args: &[String]) -> ExitCode {
         }
     };
     let files = db.files();
-    let manifest = compute_spec_lock(&files, &[], &VerifierPolicy::default());
+    let manifest = compute_spec_lock(&files, &db.trust_modules, &db.policy);
     let text = manifest.to_lockfile_text();
     if let Some(p) = out_path {
         if let Err(e) = fs::write(&p, text) {
@@ -915,12 +974,19 @@ fn cmd_query(args: &[String]) -> ExitCode {
     };
     let mut json = false;
     let mut paths = Vec::new();
-    for a in &args[1..] {
-        if a == "--json" {
+    let mut qi = 1;
+    while qi < args.len() {
+        if args[qi] == "--json" {
             json = true;
+        } else if args[qi] == "--manifest" {
+            qi += 1;
+            if let Some(m) = args.get(qi) {
+                paths.push(m.clone());
+            }
         } else {
-            paths.push(a.clone());
+            paths.push(args[qi].clone());
         }
+        qi += 1;
     }
     let db = match load_db(&paths) {
         Ok(db) => db,
@@ -974,7 +1040,7 @@ fn cmd_query(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "proof" => {
-            let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+            let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
             if json {
                 let arr: Vec<JsonVal> = reports.iter().map(report_to_json).collect();
                 println!("{}", JsonVal::Array(arr).to_pretty_string());

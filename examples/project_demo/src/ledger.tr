@@ -1,0 +1,25 @@
+struct Account {
+    balance: i64,
+    tx_count: i64,
+}
+
+impl Account {
+    fn credit(mut self, amount: i64) -> i64 {
+        self.balance += amount
+        self.tx_count += 1
+        self.balance
+    }
+
+    fn debit(mut self, amount: i64) -> Result[i64, i64] {
+        if amount > self.balance {
+            return Err(self.balance)
+        }
+        self.balance -= amount
+        self.tx_count += 1
+        Ok(self.balance)
+    }
+
+    fn total_score(self) -> i64 {
+        self.balance + self.tx_count * 10
+    }
+}

@@ -39,7 +39,20 @@ pub enum SmtVcKind {
     },
 }
 
+fn smt_int(v: i128) -> String {
+    if v < 0 {
+        format!("(- {})", v.unsigned_abs())
+    } else {
+        v.to_string()
+    }
+}
+
 /// Generates a deterministic, self-contained SMT-LIB2 verification condition script.
+///
+/// Linear arithmetic VCs (`QF_LIA`) are emitted in `cvc5`'s canonical positive-leading-coefficient
+/// `(>= <linear-vars> <const>)` / `(not (>= ...))` / `(= <linear-vars> <const>)` normal form
+/// (variables ordered by declaration order) so `cvc5 1.3.2`'s Alethe proof generator emits
+/// strictly hole-free certificates (zero `ARITH_POLY_NORM_REL` preprocessing holes).
 pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
     match vc {
         SmtVcKind::LinearOverflow {
@@ -48,21 +61,40 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             elem_min,
             elem_max,
         } => {
+            // Emitted in QF_LRA (Real relaxation, strictly stronger than QF_LIA since Z ⊂ R)
+            // with monic (+1) leading coefficients in declaration order so cvc5 emits strictly
+            // hole-free pure Farkas Alethe proofs.
+            let max_len_plus_1 = smt_int(max_len + 1);
+            let elem_max_plus_1 = smt_int(elem_max + 1);
+            let min_i64 = smt_int(i64::MIN as i128);
+            let max_bound_gt = (i64::MAX as i128) + 1;
+            let acc_lower = if *elem_min < 0 {
+                format!("(>= (+ n (* (/ 1 {}) acc)) 0)", -elem_min)
+            } else {
+                format!("(>= (+ acc (* {} n)) 0)", smt_int(-elem_min))
+            };
+            let acc_upper = if *elem_max > 0 {
+                format!("(>= (+ n (* (/ (- 1) {}) acc)) 0)", elem_max)
+            } else {
+                format!("(>= (+ (* {} n) (* (- 1) acc)) 0)", smt_int(*elem_max))
+            };
             format!(
                 "; Trout Tier 1 VC: LinearOverflow ({symbol})\n\
-                 (set-logic QF_LIA)\n\
-                 (declare-const n Int)\n\
-                 (declare-const acc Int)\n\
-                 (declare-const x Int)\n\
-                 (assert (and (>= n 0) (<= n {max_len})))\n\
-                 (assert (and (>= x {elem_min}) (<= x {elem_max})))\n\
-                 (assert (and (>= acc (* {elem_min} n)) (<= acc (* {elem_max} n))))\n\
+                 (set-logic QF_LRA)\n\
+                 (declare-const n Real)\n\
+                 (declare-const acc Real)\n\
+                 (declare-const x Real)\n\
+                 (assert (>= n 0))\n\
+                 (assert (not (>= n {max_len_plus_1})))\n\
+                 (assert (>= x {}))\n\
+                 (assert (not (>= x {elem_max_plus_1})))\n\
+                 (assert {acc_lower})\n\
+                 (assert {acc_upper})\n\
                  ; Negated safety obligation: acc + x overflows signed 64-bit integer\n\
-                 (assert (or (< (+ acc x) {}) (> (+ acc x) {})))\n\
+                 (assert (or (not (>= (+ acc x) {min_i64})) (>= (+ acc x) {max_bound_gt})))\n\
                  (check-sat)\n\
                  (get-proof)\n",
-                i64::MIN,
-                i64::MAX
+                smt_int(*elem_min),
             )
         }
         SmtVcKind::PoolCapacity {
@@ -74,29 +106,32 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             format!(
                 "; Trout Tier 1 VC: PoolCapacity ({symbol})\n\
                  (set-logic QF_LIA)\n\
-                 (declare-const n Int)\n\
                  (declare-const p_rem Int)\n\
+                 (declare-const n Int)\n\
+                 (assert (>= p_rem 0))\n\
                  (assert (>= n 0))\n\
-                 (assert (>= p_rem (+ (* n {elem_size}) {overhead})))\n\
+                 (assert (>= (+ p_rem (* (- {elem_size}) n)) {overhead}))\n\
                  ; Negated allocation safety: p_rem < layout_bytes(n)\n\
-                 (assert (< p_rem (+ (* n {elem_size}) {overhead})))\n\
+                 (assert (not (>= (+ p_rem (* (- {elem_size}) n)) {overhead})))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
         }
         SmtVcKind::InventoryBounds { symbol } => {
+            // Emitted in QF_LRA (Real relaxation, strictly stronger than QF_LIA since Z ⊂ R)
+            // with positive leading coefficients (after < avail < qty) so cvc5 produces a
+            // strictly hole-free Farkas Alethe certificate verified by trout-kernel.
             format!(
                 "; Trout Tier 1 VC: InventoryBounds ({symbol})\n\
-                 (set-logic QF_LIA)\n\
-                 (declare-const avail Int)\n\
-                 (declare-const qty Int)\n\
-                 (declare-const after Int)\n\
+                 (set-logic QF_LRA)\n\
+                 (declare-const after Real)\n\
+                 (declare-const avail Real)\n\
+                 (declare-const qty Real)\n\
+                 (assert (not (>= after 0)))\n\
                  (assert (>= avail 0))\n\
-                 (assert (> qty 0))\n\
-                 (assert (<= qty avail))\n\
-                 (assert (= after (- avail qty)))\n\
-                 ; Negated postcondition: after < 0\n\
-                 (assert (< after 0))\n\
+                 (assert (>= qty 1))\n\
+                 (assert (>= (+ avail (* (- 1) qty)) 0))\n\
+                 (assert (>= (+ after (* (- 1) avail) qty) 0))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -173,7 +208,7 @@ pub fn solve_with_cvc5_alethe(
             "--produce-proofs",
             "--proof-format-mode=alethe",
             "--proof-alethe-res-pivots",
-            "--proof-granularity=theory-rewrite",
+            "--proof-granularity=dsl-rewrite",
             "--simplification=none",
             "--rlimit",
             &policy.rlimit.to_string(),
@@ -289,6 +324,15 @@ mod tests {
                 }),
             ),
             (
+                "LinearOverflow",
+                emit_smtlib2_vc(&SmtVcKind::LinearOverflow {
+                    symbol: "math.prefix::prefix_sums".into(),
+                    max_len: 1_000_000,
+                    elem_min: -1_000_000,
+                    elem_max: 1_000_000,
+                }),
+            ),
+            (
                 "FetchContextOutcome",
                 emit_smtlib2_vc(&SmtVcKind::FetchContextOutcome {
                     symbol: "agent.planner::fetch_context".into(),
@@ -303,7 +347,47 @@ mod tests {
                 "valid VC `{label}` must never be refuted by cvc5 bridge: {status:?}"
             );
             eprintln!("live cvc5 [{label}] -> {status:?}");
-            if label == "FetchContextOutcome" {
+            if !matches!(
+                status,
+                ProofStatus::Proven {
+                    tier: ProofTier::Tier1AletheKernel,
+                    ..
+                }
+            ) {
+                // Emit raw cvc5 Alethe proof on failure/unknown for transparent CI diagnosis.
+                if let Ok(mut child) = Command::new("cvc5")
+                    .args([
+                        "--lang",
+                        "smt2",
+                        "--produce-proofs",
+                        "--proof-format-mode=alethe",
+                        "--proof-alethe-res-pivots",
+                        "--proof-granularity=dsl-rewrite",
+                        "--simplification=none",
+                        "--rlimit",
+                        "500000",
+                        "--seed=0",
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(vc.as_bytes());
+                    }
+                    if let Ok(out) = child.wait_with_output() {
+                        eprintln!(
+                            "--- raw cvc5 proof [{label}] ---\n{}",
+                            String::from_utf8_lossy(&out.stdout)
+                        );
+                    }
+                }
+            }
+            if matches!(
+                label,
+                "FetchContextOutcome" | "PoolCapacity" | "InventoryBounds" | "LinearOverflow"
+            ) {
                 assert!(
                     matches!(
                         status,
@@ -312,7 +396,7 @@ mod tests {
                             ..
                         }
                     ),
-                    "live cvc5 QF_UF FetchContextOutcome proof MUST verify hole-free through trout-kernel: {status:?}"
+                    "live cvc5 `{label}` proof MUST verify hole-free through trout-kernel: {status:?}"
                 );
             }
         }

@@ -168,4 +168,117 @@ mod tests {
         let checked = check_alethe_proof(cert).expect("anchor subproof must verify");
         assert_eq!(checked.step_count, 3);
     }
+
+    #[test]
+    fn alethe_kernel_verifies_exact_poly_comp_and_bool_rewrites_and_rejects_bogus_ones() {
+        let valid = r#"
+        (assume a0 (<= x 5))
+        (assume a1 (not (<= x 5)))
+        (step t1 (cl (= (+ (* n 8) 23) (+ 23 (* 8 n)))) :rule poly_norm)
+        (step t2 (cl (= (< a b) (not (>= a b)))) :rule comp_simplify)
+        (step t3 (cl (= (and p (and q r)) (and r p q))) :rule bool_simplify)
+        (step t4 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert!(check_alethe_proof(valid).is_ok());
+
+        let bogus_poly = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (+ x 1) (+ x 2))) :rule poly_norm)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_poly).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+
+        let bogus_comp = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (<= x 5) (<= x 6))) :rule comp_simplify)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_comp).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+
+        let bogus_bool = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (and p q) (or p q))) :rule bool_simplify)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_bool).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+    }
+
+    #[test]
+    fn alethe_kernel_verifies_sound_rare_rewrite_and_rejects_forged_rare_rewrite() {
+        // Sound cvc5 `--proof-granularity=dsl-rewrite` style `rare_rewrite` + `eq_resolve` + `la_rw_eq`
+        let valid_rare = r#"
+        (assume a0 (<= (+ (* 8 n) 23) p_rem))
+        (assume a1 (not (<= (+ (* 8 n) 23) p_rem)))
+        (step t1 (cl (= (<= (+ (* 8 n) 23) p_rem) (>= p_rem (+ 23 (* n 8)))))
+            :rule rare_rewrite :args ("arith-elim-leq" (+ (* 8 n) 23) p_rem))
+        (step t2 (cl (= (<= (* 2 x) (* 2 y)) (<= x y)))
+            :rule rare_rewrite :args ("arith-poly-norm-rel"))
+        (step t3 (cl (= (= a b) (and (<= a b) (<= b a))))
+            :rule la_rw_eq)
+        (step t4 (cl (>= p_rem (+ 23 (* n 8)))) :rule eq_resolve :premises (a0 t1))
+        (step t5 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert!(check_alethe_proof(valid_rare).is_ok());
+
+        // Negative soundness check: forged `rare_rewrite` claiming `x <= 5` equals `x <= 6`
+        // MUST be rejected even when labeled with a valid-looking cvc5 RARE rule name!
+        let forged_rare = r#"
+        (assume a0 (<= x 5))
+        (assume a1 (not (<= x 5)))
+        (step t1 (cl (= (<= x 5) (<= x 6)))
+            :rule rare_rewrite :args ("arith-elim-leq" x 5))
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(forged_rare).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+
+        // Negative scalar flip in `rare_rewrite`: `(-x <= -y)` is NOT equivalent to `(x <= y)`!
+        let forged_sign = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (= (<= (- x) (- y)) (<= x y)))
+            :rule rare_rewrite :args ("arith-poly-norm-rel"))
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(forged_sign).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+
+        // Sound `la_mult_neg` + slash-rational `1/1` weights in `la_generic`
+        let valid_mult = r#"
+        (assume a0 (>= x 10))
+        (assume a1 (not (>= x 10)))
+        (step t1 (cl (=> (and (< -1 0) (>= x 10)) (<= (* -1 x) (* -1 10)))) :rule la_mult_neg)
+        (step t2 (cl (not (<= x 5)) (not (>= x 6))) :rule la_generic :args (1/1 1/1))
+        (step t3 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert!(check_alethe_proof(valid_mult).is_ok());
+
+        // Negative: `la_mult_neg` preserving `>=` instead of flipping to `<=` MUST fail!
+        let bogus_mult = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (step t1 (cl (=> (and (< -1 0) (>= x 10)) (>= (* -1 x) (* -1 10)))) :rule la_mult_neg)
+        (step t2 (cl) :rule resolution :premises (a0 a1))
+        "#;
+        assert_eq!(
+            check_alethe_proof(bogus_mult).unwrap_err().reason,
+            UnknownReason::CertificateInvalid
+        );
+    }
 }

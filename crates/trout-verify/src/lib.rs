@@ -1418,8 +1418,14 @@ mod tests {
             elem_min: -1_000_000,
             elem_max: 1_000_000,
         });
-        assert!(vc.contains("(set-logic QF_LIA)"));
+        assert!(vc.contains("(set-logic QF_LRA)"));
         assert!(vc.contains("(get-proof)"));
+        let pool_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::PoolCapacity {
+            symbol: "math.prefix::prefix_sums".into(),
+            elem_size: 8,
+            elem_align: 8,
+        });
+        assert!(pool_vc.contains("(set-logic QF_LIA)"));
 
         let good_cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
         let ok = smt::verify_solver_alethe_certificate(
