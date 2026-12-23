@@ -1,0 +1,256 @@
+//! Persistent client state: highest trusted root, metadata generations, seen releases,
+//! verified file copies and per-origin cache validators.
+
+use crate::error::{ErrorKind, Result, err};
+use crate::json::{Value, int, obj, parse_document, s};
+use crate::model::Fields;
+use crate::transport::{Validators, validate_path};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocState {
+    pub generation: u64,
+    /// SHA-256 of the exact bytes accepted at this generation.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageState {
+    pub doc: DocState,
+    /// Every version ever seen, with its release record digest.
+    pub versions: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientState {
+    pub root_version: u64,
+    pub registry: Option<DocState>,
+    pub packages: BTreeMap<String, PackageState>,
+}
+
+fn doc_value(d: &DocState) -> Value {
+    obj([
+        ("generation", int(d.generation)),
+        ("sha256", s(d.sha256.as_str())),
+    ])
+}
+
+fn parse_doc(f: &Fields<'_>) -> Result<DocState> {
+    Ok(DocState {
+        generation: f.uint("generation")?,
+        sha256: f.sha256("sha256")?,
+    })
+}
+
+impl ClientState {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let packages = self
+            .packages
+            .iter()
+            .map(|(n, p)| {
+                (
+                    n.clone(),
+                    obj([
+                        ("doc", doc_value(&p.doc)),
+                        (
+                            "versions",
+                            Value::Object(
+                                p.versions
+                                    .iter()
+                                    .map(|(v, h)| (v.clone(), s(h.as_str())))
+                                    .collect(),
+                            ),
+                        ),
+                    ]),
+                )
+            })
+            .collect();
+        obj([
+            ("root_version", int(self.root_version)),
+            (
+                "registry",
+                self.registry.as_ref().map_or(Value::Null, doc_value),
+            ),
+            ("packages", Value::Object(packages)),
+        ])
+        .to_document_bytes()
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let v = parse_document(bytes)?;
+        let f = Fields::new("client state", &v)?;
+        let registry = match f.get("registry") {
+            Some(Value::Null) | None => None,
+            Some(r) => Some(parse_doc(&Fields::new("registry", r)?)?),
+        };
+        let mut packages = BTreeMap::new();
+        if let Some(Value::Object(m)) = f.get("packages") {
+            for (name, p) in m {
+                let pf = Fields::new("package state", p)?;
+                let mut versions = BTreeMap::new();
+                if let Some(Value::Object(vm)) = pf.get("versions") {
+                    for (ver, h) in vm {
+                        let Some(h) = h.as_str() else {
+                            return err(ErrorKind::State, "client state: bad version digest");
+                        };
+                        versions.insert(ver.clone(), h.to_string());
+                    }
+                }
+                packages.insert(
+                    name.clone(),
+                    PackageState {
+                        doc: parse_doc(&pf.object("doc")?)?,
+                        versions,
+                    },
+                );
+            }
+        }
+        Ok(Self {
+            root_version: f.uint("root_version")?,
+            registry,
+            packages,
+        })
+    }
+}
+
+/// On-disk layout of a client state directory for one registry.
+#[derive(Debug, Clone)]
+pub struct StateDir {
+    root: PathBuf,
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let io = |e: std::io::Error| {
+        crate::error::RegistryError::new(ErrorKind::State, format!("{}: {e}", path.display()))
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)
+}
+
+fn origin_key(origin: &str) -> String {
+    trout_kernel::sha256_hex(origin.as_bytes())[..16].to_string()
+}
+
+impl StateDir {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn load(&self) -> Result<ClientState> {
+        match std::fs::read(self.root.join("state.json")) {
+            Ok(b) => ClientState::parse(&b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ClientState::default()),
+            Err(e) => err(ErrorKind::State, format!("cannot read client state: {e}")),
+        }
+    }
+
+    pub fn save(&self, state: &ClientState) -> Result<()> {
+        write_atomic(&self.root.join("state.json"), &state.to_bytes())
+    }
+
+    /// The last verified copy of a registry file.
+    pub fn read_verified(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        validate_path(path)?;
+        match std::fs::read(self.root.join("verified").join(path)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => err(
+                ErrorKind::State,
+                format!("cannot read cached `{path}`: {e}"),
+            ),
+        }
+    }
+
+    pub fn write_verified(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        validate_path(path)?;
+        write_atomic(&self.root.join("verified").join(path), bytes)
+    }
+
+    fn validators_path(&self, origin: &str, path: &str) -> PathBuf {
+        self.root
+            .join("validators")
+            .join(origin_key(origin))
+            .join(format!("{path}.v"))
+    }
+
+    pub fn read_validators(&self, origin: &str, path: &str) -> Option<Validators> {
+        let text = std::fs::read_to_string(self.validators_path(origin, path)).ok()?;
+        let mut lines = text.lines();
+        let etag = lines.next().filter(|l| !l.is_empty()).map(str::to_string);
+        let last_modified = lines.next().filter(|l| !l.is_empty()).map(str::to_string);
+        Some(Validators {
+            etag,
+            last_modified,
+        })
+    }
+
+    pub fn write_validators(&self, origin: &str, path: &str, v: &Validators) -> Result<()> {
+        validate_path(path)?;
+        let text = format!(
+            "{}\n{}\n",
+            v.etag.as_deref().unwrap_or(""),
+            v.last_modified.as_deref().unwrap_or("")
+        );
+        write_atomic(&self.validators_path(origin, path), text.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_round_trip_and_files() {
+        let mut st = ClientState {
+            root_version: 3,
+            registry: Some(DocState {
+                generation: 7,
+                sha256: "a".repeat(64),
+            }),
+            ..Default::default()
+        };
+        st.packages.insert(
+            "trout-http".into(),
+            PackageState {
+                doc: DocState {
+                    generation: 2,
+                    sha256: "b".repeat(64),
+                },
+                versions: [("0.3.0".to_string(), "c".repeat(64))].into(),
+            },
+        );
+        assert_eq!(ClientState::parse(&st.to_bytes()).unwrap(), st);
+        assert!(ClientState::parse(b"{}\n").is_err());
+
+        let dir = std::env::temp_dir().join(format!("trout-reg-state-{}", std::process::id()));
+        let sd = StateDir::new(&dir);
+        assert_eq!(sd.load().unwrap(), ClientState::default());
+        sd.save(&st).unwrap();
+        assert_eq!(sd.load().unwrap(), st);
+        assert_eq!(sd.path(), dir.as_path());
+        assert_eq!(sd.read_verified("registry.json").unwrap(), None);
+        sd.write_verified("index/2/ab.json", b"x").unwrap();
+        assert_eq!(sd.read_verified("index/2/ab.json").unwrap().unwrap(), b"x");
+        assert!(sd.write_verified("../escape", b"x").is_err());
+        assert!(sd.read_validators("o", "registry.json").is_none());
+        let v = Validators {
+            etag: Some("\"e\"".into()),
+            last_modified: None,
+        };
+        sd.write_validators("o", "registry.json", &v).unwrap();
+        assert_eq!(sd.read_validators("o", "registry.json").unwrap(), v);
+        assert!(sd.read_validators("other", "registry.json").is_none());
+        std::fs::write(dir.join("state.json"), b"garbage").unwrap();
+        assert!(sd.load().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

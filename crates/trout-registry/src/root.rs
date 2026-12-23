@@ -1,0 +1,170 @@
+//! Root chain: rotation, rollback protection and publisher authorization.
+
+use crate::encoding::UnixTime;
+use crate::error::{ErrorKind, Result, err};
+use crate::model::{IdentityKind, RootDoc};
+use crate::sig::{SigFile, verify_threshold};
+use crate::sigstore::SigstoreEvidence;
+
+pub fn root_path(version: u64) -> String {
+    format!("root/{version}.root.json")
+}
+
+/// Verifies a root the client already trusts out of band (the cold-start anchor):
+/// it must be self-signed by a threshold of its own root keys.
+pub fn verify_anchor(bytes: &[u8], sig: &[u8], registry_id: &str) -> Result<RootDoc> {
+    let root = RootDoc::parse(bytes)?;
+    if root.registry_id != registry_id {
+        return err(
+            ErrorKind::Substitution,
+            format!(
+                "root is for registry `{}`, expected `{registry_id}`",
+                root.registry_id
+            ),
+        );
+    }
+    verify_threshold("root", bytes, &SigFile::parse(sig)?, &root.root_keys)?;
+    Ok(root)
+}
+
+/// Verifies that `next` is the direct successor of `current`: same registry,
+/// version + 1, signed by a threshold of both the current and the new root keys.
+pub fn verify_successor(current: &RootDoc, bytes: &[u8], sig: &[u8]) -> Result<RootDoc> {
+    let next = RootDoc::parse(bytes)?;
+    if next.registry_id != current.registry_id {
+        return err(
+            ErrorKind::Substitution,
+            format!(
+                "root {} is for registry `{}`, expected `{}`",
+                next.version, next.registry_id, current.registry_id
+            ),
+        );
+    }
+    if next.version != current.version + 1 {
+        return err(
+            ErrorKind::Root,
+            format!(
+                "expected root version {}, found {} (root rollback or skip)",
+                current.version + 1,
+                next.version
+            ),
+        );
+    }
+    let sigs = SigFile::parse(sig)?;
+    verify_threshold("root (previous keys)", bytes, &sigs, &current.root_keys)?;
+    verify_threshold("root (new keys)", bytes, &sigs, &next.root_keys)?;
+    Ok(next)
+}
+
+/// Rejects an expired root.
+pub fn check_fresh(root: &RootDoc, now: UnixTime) -> Result<()> {
+    if now >= root.expires {
+        return err(
+            ErrorKind::Expired,
+            format!(
+                "root version {} expired; the registry must publish a new root",
+                root.version
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Matches a Fulcio SAN URI against an authorization pattern. A single `*` is allowed
+/// only after the last `@`, so the repository and workflow path always match exactly.
+pub fn identity_matches(pattern: &str, san: &str) -> bool {
+    match pattern.find('*') {
+        None => pattern == san,
+        Some(star) => {
+            let at = pattern.rfind('@');
+            if pattern.matches('*').count() != 1 || at.is_none_or(|a| star < a) {
+                return false;
+            }
+            let (prefix, suffix) = (&pattern[..star], &pattern[star + 1..]);
+            san.len() >= prefix.len() + suffix.len()
+                && san.starts_with(prefix)
+                && san.ends_with(suffix)
+                && !san[prefix.len()..san.len() - suffix.len()].contains('@')
+        }
+    }
+}
+
+/// Checks that the verified signer was authorized to publish `name` at its signing time:
+/// identity kind, identity pattern and OIDC issuer must all match one authorization.
+pub fn check_authorized(root: &RootDoc, name: &str, signer: &SigstoreEvidence) -> Result<()> {
+    let (san, signed_at) = (signer.identity.as_str(), signer.signed_at);
+    if crate::name::BUILTIN_RESERVED.contains(&name) || root.reserved.iter().any(|r| r == name) {
+        return err(
+            ErrorKind::Name,
+            format!("package name `{name}` is reserved"),
+        );
+    }
+    let Some(auths) = root.owners.get(name) else {
+        return err(
+            ErrorKind::Unauthorized,
+            format!("package `{name}` has no authorized publisher in the registry root"),
+        );
+    };
+    let ok = auths.iter().any(|a| {
+        let identity_ok = match a.kind {
+            IdentityKind::Uri => identity_matches(&a.identity, san),
+            IdentityKind::Email => a.identity == san,
+        };
+        a.kind == signer.identity_kind
+            && identity_ok
+            && a.issuer == signer.issuer
+            && signed_at >= a.not_before
+            && a.not_after.is_none_or(|na| signed_at < na)
+    });
+    if ok {
+        Ok(())
+    } else {
+        err(
+            ErrorKind::Unauthorized,
+            format!(
+                "signer `{san}` (issuer `{}`) was not authorized to publish `{name}` at the logged signing time",
+                signer.issuer
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_patterns() {
+        let p =
+            "https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags/v*";
+        assert!(identity_matches(
+            p,
+            "https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags/v0.3.0"
+        ));
+        assert!(!identity_matches(
+            p,
+            "https://github.com/evil/trout-http/.github/workflows/publish.yml@refs/tags/v0.3.0"
+        ));
+        assert!(!identity_matches(
+            p,
+            "https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/heads/main"
+        ));
+        assert!(!identity_matches(
+            p,
+            "https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags/v1@x"
+        ));
+        // Wildcards before the ref are refused.
+        assert!(!identity_matches(
+            "https://github.com/*/x@refs/tags/v1",
+            "https://github.com/a/x@refs/tags/v1"
+        ));
+        assert!(!identity_matches("a@*@*", "a@b@c"));
+        assert!(identity_matches("exact@refs/tags/v1", "exact@refs/tags/v1"));
+        assert!(!identity_matches(
+            "exact@refs/tags/v1",
+            "exact@refs/tags/v2"
+        ));
+        assert!(!identity_matches("ab@c*cd", "ab@cd"));
+        assert_eq!(root_path(3), "root/3.root.json");
+    }
+}

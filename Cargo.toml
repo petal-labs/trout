@@ -13,6 +13,7 @@ members = [
     "crates/trout-cranelift",
     "crates/trout-llvm",
     "crates/trout-lsp",
+    "crates/trout-registry",
     "crates/trout-cli",
 ]
 

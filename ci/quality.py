@@ -7,7 +7,7 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ("trout-kernel", "trout-check", "trout-verify", "trout-mir")
+CORE = ("trout-kernel", "trout-check", "trout-verify", "trout-mir", "trout-registry")
 MIN_PERCENT = 85
 KERNEL_LIMIT = 5_000
 ABI_LIMIT = 350
