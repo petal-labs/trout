@@ -895,6 +895,115 @@ fn closing_owner_window_allowed() {
 }
 
 #[test]
+fn override_keeps_remembered_owners() {
+    // While an override is active, index owners do not replace the remembered owners.
+    let mut f = Fixture::example();
+    let original = f.owners["trout-http"].clone();
+    let m = memory(&f);
+    let state = temp_dir("override-keep");
+    let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    c.resolve("trout-http").unwrap();
+    let keep = original.clone();
+    f.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), keep);
+    });
+    f.set_owners("trout-http", vec![other_owner()]);
+    f.write_registry(BTreeMap::new());
+    sync(&f, &m);
+    let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    c.resolve("trout-http").unwrap();
+    let st = StateDir::new(&state).load().unwrap();
+    assert_eq!(st.packages["trout-http"].owners, original);
+
+    // If the override later disappears, the planted owners are not accepted.
+    f.rotate_root(None, |r| {
+        r.owners.remove("trout-http");
+    });
+    f.set_owners("trout-http", vec![other_owner()]);
+    f.write_registry(BTreeMap::new());
+    sync(&f, &m);
+    let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+}
+
+#[test]
+fn takedown_seen_blocks_later_first_claim() {
+    // A client that first sees a package under an empty override (a takedown) remembers
+    // that, so index owners after the override disappears are not a first claim.
+    let mut f = Fixture::example();
+    f.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), vec![]);
+    });
+    f.write_registry(BTreeMap::new());
+    let m = memory(&f);
+    let state = temp_dir("takedown");
+    let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    c.resolve("trout-http").unwrap();
+    let st = StateDir::new(&state).load().unwrap();
+    assert!(st.packages["trout-http"].owners.is_empty());
+    assert!(st.packages["trout-http"].override_seen);
+
+    f.rotate_root(None, |r| {
+        r.owners.remove("trout-http");
+    });
+    f.set_owners("trout-http", vec![other_owner()]);
+    f.write_registry(BTreeMap::new());
+    sync(&f, &m);
+    let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+}
+
+#[test]
+fn backdated_window_close_rejected() {
+    // 0.3.0 is signed at 2026-06-01T12:00:00Z.
+    let signed = t("2026-06-01T12:00:00Z");
+    let close = |f: &mut Fixture, at: i64| {
+        let mut closed = f.owners["trout-http"].clone();
+        closed[0].not_after = Some(at);
+        f.set_owners("trout-http", closed);
+    };
+
+    // Closing before an accepted release's signing time is a backdated revocation.
+    let mut f = Fixture::example();
+    let (mut c, m, state) = mem_client(&f);
+    c.release("trout-http", "0.3.0").unwrap();
+    let st = StateDir::new(&state).load().unwrap();
+    assert_eq!(st.packages["trout-http"].last_signed_at, Some(signed));
+    close(&mut f, signed - 86_400);
+    sync(&f, &m);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+
+    // Closing at exactly the signing time would also invalidate it.
+    let mut f = Fixture::example();
+    let (mut c, m, _) = mem_client(&f);
+    c.release("trout-http", "0.3.0").unwrap();
+    close(&mut f, signed);
+    sync(&f, &m);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+
+    // Closing after it is allowed, and the release keeps verifying.
+    let mut f = Fixture::example();
+    let (mut c, m, _) = mem_client(&f);
+    c.release("trout-http", "0.3.0").unwrap();
+    close(&mut f, signed + 86_400);
+    sync(&f, &m);
+    assert!(c.resolve("trout-http").is_ok());
+    assert!(c.release("trout-http", "0.3.0").is_ok());
+
+    // verify_locked records the signing time too.
+    let mut f = Fixture::example();
+    let (mut c, m, _) = mem_client(&f);
+    let lock = c.release("trout-http", "0.3.0").unwrap().lock_input();
+    let (mut c2, _, state2) = mem_client(&f);
+    c2.verify_locked(&lock).unwrap();
+    let st = StateDir::new(&state2).load().unwrap();
+    assert_eq!(st.packages["trout-http"].last_signed_at, Some(signed));
+    close(&mut f, signed - 86_400);
+    sync(&f, &m);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+}
+
+#[test]
 fn fresh_client_accepts_changed_owners() {
     // Documented limitation: a client that never saw the package cannot detect an
     // owner change made with the index key alone.

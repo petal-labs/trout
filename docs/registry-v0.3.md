@@ -111,7 +111,7 @@ Digests are lowercase hex SHA-256.
 | Role | Keys | Signs | Compromise impact |
 | --- | --- | --- | --- |
 | Root | Ed25519, threshold *t* of *n*, kept offline | `root/<N>.root.json` | Full control; recovered out of band. |
-| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists (with owners), yanks | Can withhold, delay or yank, and can claim unclaimed names (§8), but cannot override root owners, change owners a client has already accepted, forge a release or undo a revocation. |
+| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists (with owners), yanks | Can withhold, delay or yank, and can claim unclaimed names (§8), but cannot override root owners, change owners a client has already accepted, forge a release or undo a revocation. It may close an owner's window only after every release a client has accepted from that owner; it cannot backdate a closure. |
 | Publisher | Sigstore keyless (Fulcio certificate + Rekor) | Release records | Limited to the names and time windows its owner authorizations grant. |
 
 ## 5. Documents
@@ -235,7 +235,9 @@ Rekor v2 entries and timestamp-authority signing times are not accepted by proto
 
 Each client keeps, per registry, the highest verified root version, the last accepted
 `registry.json` generation and digest, and for each package the last accepted generation,
-digest, the full map of seen versions to record digests, and the owners it last accepted.
+digest, the full map of seen versions to record digests, the owners it last accepted,
+whether it has seen a root override for the package, and the latest signing time of any
+release of the package it has verified.
 A client rejects:
 
 - a lower generation than it has seen, or the same generation with different bytes;
@@ -287,9 +289,17 @@ version list's owners as `Tampered`, because they still remember the owners from
 otherwise against the version list's owners, and keeps the owners it has accepted for each
 package. A version list whose owners differ from the remembered owners, with no root
 override for the package, is rejected (`Tampered`). The only allowed change is closing an
-open window: an authorization whose `not_after` is `null` may gain a `not_after`. Adding,
-removing, replacing or reordering owners, or changing any other field, is rejected. A
-client that remembers no owners for a package accepts the signed owners as they are.
+open window: an authorization whose `not_after` is `null` may gain a `not_after`, and the
+new `not_after` must be later than the latest signing time of any release of the package
+the client has verified. A closure at or before that time would de-authorize a release the
+client already accepted, which is a revocation and only the root may do it (through an
+override or `revoked`). Adding, removing, replacing or reordering owners, or changing any
+other field, is rejected. While a root override for the package is in effect, the client
+does not adopt the version list's owners: it keeps the owners it remembered before the
+override and records that it has seen an override. A client that remembers no owners and
+has never seen an override for the package accepts the signed owners as they are; one that
+has seen an override (for example a takedown) applies the continuity rule to its
+remembered owners, even if that list is empty.
 Locked builds use the same owners: a locked build verifies the package's version list for
 its owners but does not require the locked version to be listed.
 

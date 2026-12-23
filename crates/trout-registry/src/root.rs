@@ -100,15 +100,27 @@ pub fn effective_owners<'a>(
 }
 
 /// True when `next` continues a remembered owner list `prev`: the same authorizations in
-/// the same order, except that an open window (`not_after == None`) may be closed.
-pub fn owners_continue(prev: &[Authorization], next: &[Authorization]) -> bool {
+/// the same order, except that an open window (`not_after == None`) may be closed. A newly
+/// set `not_after` must be later than `latest_signed_at`, the latest signing time of any
+/// release the client has accepted for the package, so the index key cannot backdate a
+/// closure and de-authorize accepted releases (only the root may, through an override).
+pub fn owners_continue(
+    prev: &[Authorization],
+    next: &[Authorization],
+    latest_signed_at: Option<UnixTime>,
+) -> bool {
     prev.len() == next.len()
         && prev.iter().zip(next).all(|(p, n)| {
+            let window_ok = match (p.not_after, n.not_after) {
+                (a, b) if a == b => true,
+                (None, Some(closed)) => latest_signed_at.is_none_or(|t| closed > t),
+                _ => false,
+            };
             p.kind == n.kind
                 && p.identity == n.identity
                 && p.issuer == n.issuer
                 && p.not_before == n.not_before
-                && (p.not_after == n.not_after || (p.not_after.is_none() && n.not_after.is_some()))
+                && window_ok
         })
 }
 
@@ -216,35 +228,39 @@ mod tests {
             ..a.clone()
         };
         let one = std::slice::from_ref(&a);
-        assert!(owners_continue(one, one));
-        assert!(owners_continue(one, std::slice::from_ref(&closed)));
-        assert!(owners_continue(
-            std::slice::from_ref(&closed),
-            std::slice::from_ref(&closed)
-        ));
+        let closed1 = std::slice::from_ref(&closed);
+        assert!(owners_continue(one, one, None));
+        assert!(owners_continue(one, closed1, None));
+        assert!(owners_continue(closed1, closed1, None));
         // Reopening, moving or re-closing a window is a change.
-        assert!(!owners_continue(std::slice::from_ref(&closed), one));
+        assert!(!owners_continue(closed1, one, None));
         let reclosed = Authorization {
             not_after: Some(300),
             ..a.clone()
         };
         assert!(!owners_continue(
-            std::slice::from_ref(&closed),
-            std::slice::from_ref(&reclosed)
+            closed1,
+            std::slice::from_ref(&reclosed),
+            None
         ));
         let moved = Authorization {
             not_before: 50,
             ..a.clone()
         };
-        assert!(!owners_continue(one, std::slice::from_ref(&moved)));
+        assert!(!owners_continue(one, std::slice::from_ref(&moved), None));
         // Adding, removing, replacing or reordering owners is a change.
-        assert!(!owners_continue(one, &[a.clone(), other.clone()]));
-        assert!(!owners_continue(&[a.clone(), other.clone()], one));
-        assert!(!owners_continue(one, std::slice::from_ref(&other)));
-        assert!(!owners_continue(
-            &[a.clone(), other.clone()],
-            &[other.clone(), a.clone()]
-        ));
-        assert!(owners_continue(&[], &[]));
+        let both = [a.clone(), other.clone()];
+        let swapped = [other.clone(), a.clone()];
+        assert!(!owners_continue(one, &both, None));
+        assert!(!owners_continue(&both, one, None));
+        assert!(!owners_continue(one, std::slice::from_ref(&other), None));
+        assert!(!owners_continue(&both, &swapped, None));
+        assert!(owners_continue(&[], &[], None));
+        // A newly set `not_after` must be after the latest accepted signing time.
+        assert!(owners_continue(one, closed1, Some(199)));
+        assert!(!owners_continue(one, closed1, Some(200)));
+        assert!(!owners_continue(one, closed1, Some(250)));
+        // An unchanged closed window is not re-checked.
+        assert!(owners_continue(closed1, closed1, Some(250)));
     }
 }

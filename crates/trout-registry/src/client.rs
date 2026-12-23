@@ -407,17 +407,27 @@ impl<C: Clock> RegistryClient<C> {
                 }
             }
         }
-        // Owner continuity: without a root override, the index key may only close an
-        // owner's window. A fresh client (nothing remembered) accepts the signed owners.
-        if !self.root.owners.contains_key(name)
-            && let Some(p) = prev.as_ref()
-            && !p.owners.is_empty()
-            && !owners_continue(&p.owners, &idx.owners)
-        {
-            return err(
-                ErrorKind::Tampered,
-                format!("`{name}`: owners changed without a root override"),
-            );
+        // Owner continuity. While a root override is in effect the index owners are not
+        // trusted and never become the remembered baseline. Without one, the index key may
+        // only close an open window, forward of every release this client accepted. A
+        // client with nothing remembered (and no override seen) accepts the signed owners.
+        let overridden = self.root.owners.contains_key(name);
+        let (mut owners, mut override_seen, last_signed_at) = prev
+            .as_ref()
+            .map(|p| (p.owners.clone(), p.override_seen, p.last_signed_at))
+            .unwrap_or_default();
+        if overridden {
+            override_seen = true;
+        } else {
+            if (!owners.is_empty() || override_seen)
+                && !owners_continue(&owners, &idx.owners, last_signed_at)
+            {
+                return err(
+                    ErrorKind::Tampered,
+                    format!("`{name}`: owners changed without a root override"),
+                );
+            }
+            owners = idx.owners.clone();
         }
         for e in &idx.versions {
             versions.insert(e.version.clone(), e.record_sha256.clone());
@@ -429,7 +439,9 @@ impl<C: Clock> RegistryClient<C> {
             PackageState {
                 doc: ds,
                 versions,
-                owners: idx.owners.clone(),
+                owners,
+                override_seen,
+                last_signed_at,
             },
         );
         self.state_dir.save(&self.state)?;
@@ -459,7 +471,7 @@ impl<C: Clock> RegistryClient<C> {
 
     /// Fetches and verifies a release record and its Sigstore bundle.
     fn verify_record(
-        &self,
+        &mut self,
         name: &PackageName,
         version: &str,
         expected_sha: &str,
@@ -498,6 +510,14 @@ impl<C: Clock> RegistryClient<C> {
         check_authorized(&self.root, name.as_str(), owners, &evidence)?;
         self.commit(&rec_doc)?;
         self.commit(&bundle)?;
+        // Remember the latest accepted signing time so later owner-window closures by
+        // the index key cannot de-authorize this release.
+        if let Some(pkg) = self.state.packages.get_mut(name.as_str())
+            && pkg.last_signed_at.is_none_or(|t| evidence.signed_at > t)
+        {
+            pkg.last_signed_at = Some(evidence.signed_at);
+            self.state_dir.save(&self.state)?;
+        }
         Ok(VerifiedRelease {
             record,
             record_sha256: sha,

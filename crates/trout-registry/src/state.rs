@@ -1,6 +1,7 @@
 //! Persistent client state: highest trusted root, metadata generations, seen releases,
 //! accepted owners, verified file copies and per-origin cache validators.
 
+use crate::encoding::{UnixTime, format_time, parse_time};
 use crate::error::{ErrorKind, Result, err};
 use crate::json::{Value, int, obj, parse_document, s};
 use crate::model::{Authorization, Fields, authorizations_value, parse_authorizations};
@@ -20,8 +21,14 @@ pub struct PackageState {
     pub doc: DocState,
     /// Every version ever seen, with its release record digest.
     pub versions: BTreeMap<String, String>,
-    /// The index-signed owners last accepted for this package (owner continuity).
+    /// The index-signed owners last accepted for this package (owner continuity). Not
+    /// replaced while a root override for the package is in effect.
     pub owners: Vec<Authorization>,
+    /// True once this client has seen a root override for the package. Afterwards an
+    /// empty `owners` is not an unclaimed name: index owners must still continue it.
+    pub override_seen: bool,
+    /// Latest Sigstore signing time of any release of this package the client verified.
+    pub last_signed_at: Option<UnixTime>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -65,6 +72,11 @@ impl ClientState {
                             ),
                         ),
                         ("owners", authorizations_value(&p.owners)),
+                        ("override_seen", Value::Bool(p.override_seen)),
+                        (
+                            "last_signed_at",
+                            p.last_signed_at.map_or(Value::Null, |t| s(format_time(t))),
+                        ),
                     ]),
                 )
             })
@@ -107,12 +119,23 @@ impl ClientState {
                     }
                     Some(_) => return err(ErrorKind::State, "client state: bad owners"),
                 };
+                let override_seen = match pf.get("override_seen") {
+                    None => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return err(ErrorKind::State, "client state: bad override_seen"),
+                };
+                let last_signed_at = match pf.opt_str("last_signed_at")? {
+                    None => None,
+                    Some(t) => Some(parse_time(t)?),
+                };
                 packages.insert(
                     name.clone(),
                     PackageState {
                         doc: parse_doc(&pf.object("doc")?)?,
                         versions,
                         owners,
+                        override_seen,
+                        last_signed_at,
                     },
                 );
             }
@@ -245,9 +268,16 @@ mod tests {
                     not_before: 100,
                     not_after: Some(200),
                 }],
+                override_seen: true,
+                last_signed_at: Some(150),
             },
         );
         assert_eq!(ClientState::parse(&st.to_bytes()).unwrap(), st);
+        // Older state files without the newer per-package fields load with defaults.
+        let old = br#"{"packages":{"p":{"doc":{"generation":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}},"registry":null,"root_version":1}
+"#;
+        let p = &ClientState::parse(old).unwrap().packages["p"];
+        assert!(p.owners.is_empty() && !p.override_seen && p.last_signed_at.is_none());
         assert!(ClientState::parse(b"{}\n").is_err());
 
         let dir = std::env::temp_dir().join(format!("trout-reg-state-{}", std::process::id()));
