@@ -12,9 +12,9 @@
 use std::cmp::Ordering;
 
 use trout_check::pkg::semver::SemVer;
-use trout_registry::RegistryError;
-use trout_registry::error::{ErrorKind, Result};
-use trout_registry::name::validate_version;
+
+use crate::error::{ErrorKind, RegistryError, Result};
+use crate::name::validate_version;
 
 /// Where the yank requests live, relative to the package root.
 pub const YANKS_PATH: &str = ".trout/yanks.toml";
@@ -39,14 +39,27 @@ fn schema<T>(message: impl Into<String>) -> Result<T> {
     Err(RegistryError::new(ErrorKind::Schema, message))
 }
 
-/// A yank reason must be non-empty, one line, free of control characters and at most
-/// [`MAX_REASON_CHARS`] characters.
+/// U+2028/U+2029 (line and paragraph separators) and the bidirectional embedding,
+/// override and isolate controls (U+202A–U+202E, U+2066–U+2069), which can make a
+/// reason display differently from its bytes.
+fn is_separator_or_bidi(c: char) -> bool {
+    matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A yank reason must be non-empty, one line, free of control, line-separator and
+/// bidirectional-override characters, and at most [`MAX_REASON_CHARS`] characters.
 pub fn validate_reason(reason: &str) -> Result<()> {
     if reason.trim().is_empty() {
         return schema("the yank reason is empty");
     }
-    if reason.chars().any(char::is_control) {
-        return schema("the yank reason must be a single line without control characters");
+    if reason
+        .chars()
+        .any(|c| c.is_control() || is_separator_or_bidi(c))
+    {
+        return schema(
+            "the yank reason must be a single line without control, line-separator or \
+             bidirectional-override characters",
+        );
     }
     let len = reason.chars().count();
     if len > MAX_REASON_CHARS {
@@ -114,10 +127,11 @@ fn parse_string(value: &str, line: usize) -> Result<String> {
                     Some(u @ ('u' | 'U')) => {
                         let width = if u == 'u' { 4 } else { 8 };
                         let hex: String = chars.by_ref().take(width).collect();
-                        let code = (hex.len() == width)
-                            .then(|| u32::from_str_radix(&hex, 16).ok())
-                            .flatten()
-                            .and_then(char::from_u32);
+                        let code = (hex.len() == width
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(&hex, 16).ok())
+                        .flatten()
+                        .and_then(char::from_u32);
                         match code {
                             Some(ch) => ch,
                             None => return bad("invalid unicode escape"),
@@ -361,5 +375,27 @@ mod tests {
             "é".repeat(200)
         );
         assert!(YankFile::parse(&max).is_ok());
+        // `\u` takes exactly four ASCII hex digits; `from_str_radix` alone would accept `+`.
+        assert!(
+            YankFile::parse("[[yanked]]\nversion = \"0.1.0\"\nreason = \"\\u+0e9\"\n").is_err()
+        );
+        assert!(
+            YankFile::parse("[[yanked]]\nversion = \"0.1.0\"\nreason = \"\\U+00000e9\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn reasons_reject_line_separators_and_bidi_controls() {
+        for c in [
+            '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ] {
+            assert!(
+                validate_reason(&format!("bad {c} reason")).is_err(),
+                "{:x}",
+                c as u32
+            );
+        }
+        assert!(validate_reason("caf\u{e9} \u{2014} fine").is_ok());
     }
 }

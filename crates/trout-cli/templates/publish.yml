@@ -9,9 +9,10 @@
 #
 # gate: runs the publish gates (fmt, check, verify, test) with read-only access. It runs
 #       package code, so nothing it produces is trusted beyond plain data.
-# sign: runs no package code and executes nothing from gate. It builds the pinned trout
-#       itself, checks the archive against the record, signs the record with Sigstore
-#       and attaches the files to the GitHub Release.
+# sign: runs no package code and executes nothing from gate or from any cache. It builds
+#       the pinned trout fresh, re-stages the archive from the tagged sources, checks it
+#       against gate's archive and the record, signs the record with Sigstore and
+#       attaches the files to the GitHub Release.
 name: Publish
 
 on:
@@ -77,7 +78,8 @@ jobs:
           path: trout-src
           persist-credentials: false
 
-      # Restore only: this job runs package code, so it never saves the cache.
+      # Only gate uses this cache, and gate's output is never trusted: sign builds trout
+      # fresh. The entry is saved right after the build, before any package code runs.
       - name: Restore the pinned trout
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -89,9 +91,22 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: trout-src
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          cargo +stable build --locked --release -p trout-cli
+          # The pinned commit's own toolchain file wins; otherwise build with stable.
+          if [[ -f rust-toolchain.toml || -f rust-toolchain ]]; then
+            rustup toolchain install --profile minimal --no-self-update
+            cargo build --locked --release -p trout-cli
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            cargo +stable build --locked --release -p trout-cli
+          fi
           install -D -m 0755 target/release/trout "$HOME/.trout-pinned/bin/trout"
+
+      - name: Save the pinned trout
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.trout-pinned/bin
+          key: trout-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.commit }}
 
       - name: Put trout on the path
         env:
@@ -187,16 +202,9 @@ jobs:
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
-      # This job builds or restores trout itself; it never runs anything from gate.
-      - name: Restore the pinned trout
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.trout-pinned/bin
-          key: trout-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.commit }}
-
+      # Built fresh on every run, never restored from a cache: a cache entry can be written
+      # by code that gate runs. Built before any package file is on disk.
       - name: Check out the pinned trout
-        if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: petal-labs/trout
@@ -205,23 +213,28 @@ jobs:
           persist-credentials: false
 
       - name: Build the pinned trout
-        if: steps.cache.outputs.cache-hit != 'true'
         working-directory: trout-src
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          cargo +stable build --locked --release -p trout-cli
-          install -D -m 0755 target/release/trout "$HOME/.trout-pinned/bin/trout"
+          # The pinned commit's own toolchain file wins; otherwise build with stable.
+          if [[ -f rust-toolchain.toml || -f rust-toolchain ]]; then
+            rustup toolchain install --profile minimal --no-self-update
+            cargo build --locked --release -p trout-cli
+          else
+            rustup toolchain install stable --profile minimal --no-self-update
+            cargo +stable build --locked --release -p trout-cli
+          fi
+          install -D -m 0755 target/release/trout "$RUNNER_TEMP/trout-bin/trout"
 
       - name: Put trout on the path
         env:
           COMMIT: ${{ steps.pin.outputs.commit }}
         run: |
-          version=$("$HOME/.trout-pinned/bin/trout" --version)
+          version=$("$RUNNER_TEMP/trout-bin/trout" --version)
           if [[ "$version" != *"+$COMMIT" ]]; then
             echo "::error::the trout binary was not built from the pinned commit"
             exit 1
           fi
-          echo "$HOME/.trout-pinned/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/trout-bin" >> "$GITHUB_PATH"
 
       # dist/ comes from a job that ran package code: it is read as data only.
       - name: Download the release files
@@ -262,6 +275,32 @@ jobs:
           [[ "$got_sha" == "$want_sha" ]] || fail "the archive SHA-256 does not match the record"
           [[ "$got_size" == "$want_size" ]] || fail "the archive size does not match the record"
           echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      # The tagged sources, read as data: only the freshly built trout reads them, and
+      # --stage-only runs no gates and no package code.
+      - name: Check out the tagged package as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: package-data
+          persist-credentials: false
+
+      - name: Re-stage the archive from the tagged sources
+        working-directory: package-data
+        env:
+          NAME: ${{ steps.files.outputs.name }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          trout publish --stage-only --json --out "$RUNNER_TEMP/restaged" > "$RUNNER_TEMP/restaged.json"
+          restaged="$RUNNER_TEMP/restaged/$NAME-$VERSION.tar"
+          [[ -f "$restaged" ]] || fail "re-staging did not produce the tagged package's archive"
+          restaged_sha=$(sha256sum "$restaged" | cut -d ' ' -f 1)
+          reported_sha=$(jq -r '.archive.sha256' "$RUNNER_TEMP/restaged.json")
+          dist_sha=$(sha256sum "$GITHUB_WORKSPACE/dist/$NAME-$VERSION.tar" | cut -d ' ' -f 1)
+          record_sha=$(jq -r '.archive.sha256' "$GITHUB_WORKSPACE/dist/$NAME-$VERSION.record.json")
+          [[ "$restaged_sha" == "$reported_sha" ]] || fail "re-staging reported a different digest"
+          [[ "$restaged_sha" == "$dist_sha" ]] || fail "the gate archive differs from the tagged sources"
+          [[ "$restaged_sha" == "$record_sha" ]] || fail "the record does not describe the tagged sources"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

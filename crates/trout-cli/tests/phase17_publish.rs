@@ -1102,3 +1102,82 @@ fn yank_rejects_unknown_version_format() {
     let out = publish(&dir, &["--yank", "0.1.0-rc.1", "--reason", &ok]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
+
+#[test]
+fn init_workflow_never_prints_the_remote_url() {
+    let dir = package("init-workflow-secret");
+    git(&dir, &["init", "-q"]);
+    git(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://user:secret@gitlab.com/o/r.git",
+        ],
+    );
+    let out = publish(&dir, &["--init-workflow"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let all = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(!all.contains("secret"), "{all}");
+    assert!(!all.contains("gitlab.com"), "{all}");
+    assert!(all.contains("<owner>/<repo>"), "{all}");
+}
+
+#[test]
+fn stage_only_matches_dry_run_archive() {
+    let dir = package("stage-only");
+    // A failing test proves no gate (and no package code) runs.
+    fs::write(
+        dir.join("src/lib.tr"),
+        format!(
+            "{}\n@test\nfn always_fails() {{\n    assert(1 == 2)\n}}\n",
+            fs::read_to_string(dir.join("src/lib.tr")).unwrap()
+        ),
+    )
+    .unwrap();
+    let staged = dir.parent().unwrap().join("staged");
+    let out = publish(
+        &dir,
+        &["--stage-only", "--json", "--out", staged.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report = json_of(&out);
+    let archive = json_obj_get(&report, "archive").expect("archive");
+    let sha = json_obj_get(archive, "sha256")
+        .and_then(json_str)
+        .unwrap()
+        .to_string();
+    let names: Vec<String> = fs::read_dir(&staged)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["pub-demo-0.1.0.tar".to_string()]);
+    let text = publish(&dir, &["--stage-only", "--out", staged.to_str().unwrap()]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert!(stdout(&text).contains(&sha), "{}", stdout(&text));
+
+    let dist = dir.parent().unwrap().join("dist");
+    let _ = publish(
+        &dir,
+        &["--dry-run", "--json", "--out", dist.to_str().unwrap()],
+    );
+    let a = fs::read(staged.join("pub-demo-0.1.0.tar")).unwrap();
+    let b = fs::read(dist.join("pub-demo-0.1.0.tar")).unwrap();
+    assert!(a == b, "--stage-only and --dry-run archives differ");
+    let dry = json_of(&publish(&dir, &["--dry-run", "--json"]));
+    let dry_sha = json_obj_get(&dry, "archive")
+        .and_then(|a| json_obj_get(a, "sha256"))
+        .and_then(json_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(sha, dry_sha);
+
+    for args in [
+        vec!["--stage-only"],
+        vec!["--stage-only", "--dry-run", "--out", "x"],
+    ] {
+        let out = publish(&dir, &args);
+        assert!(!out.status.success(), "{args:?}");
+    }
+}

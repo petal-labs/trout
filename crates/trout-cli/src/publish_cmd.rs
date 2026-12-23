@@ -27,7 +27,7 @@ use trout_syntax::{
 };
 use trout_verify::smt::discover_cvc5;
 
-use crate::intake::{YANKS_PATH, YankFile};
+use trout_registry::intake::{YANKS_PATH, YankFile};
 
 /// The commit this binary was built from, or `unknown`.
 const BUILD_COMMIT: &str = env!("TROUT_BUILD_COMMIT");
@@ -654,6 +654,7 @@ impl Drop for TempDir {
 
 struct Options {
     dry_run: bool,
+    stage_only: bool,
     init_workflow: bool,
     yank: Option<String>,
     unyank: Option<String>,
@@ -669,6 +670,10 @@ enum Mode {
     /// No mode flag: explain that publishing happens in CI.
     Explain,
     DryRun,
+    /// Stage the archive only: no gates, no package code.
+    StageOnly {
+        out: PathBuf,
+    },
     InitWorkflow,
     Yank {
         version: String,
@@ -683,6 +688,7 @@ impl Options {
     fn mode(&self) -> Result<Mode, String> {
         let chosen = [
             self.dry_run,
+            self.stage_only,
             self.init_workflow,
             self.yank.is_some(),
             self.unyank.is_some(),
@@ -692,14 +698,18 @@ impl Options {
         .count();
         if chosen > 1 {
             return Err(
-                "choose one of `--dry-run`, `--init-workflow`, `--yank` and `--unyank`".into(),
+                "choose one of `--dry-run`, `--stage-only`, `--init-workflow`, `--yank` and \
+                 `--unyank`"
+                    .into(),
             );
         }
         if self.reason.is_some() && self.yank.is_none() {
             return Err("`--reason` is only used with `--yank`".into());
         }
-        if (self.json || self.out.is_some()) && chosen == 1 && !self.dry_run {
-            return Err("`--json` and `--out` are only used with `--dry-run`".into());
+        if (self.json || self.out.is_some()) && chosen == 1 && !self.dry_run && !self.stage_only {
+            return Err(
+                "`--json` and `--out` are only used with `--dry-run` and `--stage-only`".into(),
+            );
         }
         if self.init_workflow && self.package.is_some() {
             return Err(
@@ -710,6 +720,11 @@ impl Options {
         }
         Ok(if self.dry_run {
             Mode::DryRun
+        } else if self.stage_only {
+            let Some(out) = &self.out else {
+                return Err("`--stage-only` requires `--out DIR`".into());
+            };
+            Mode::StageOnly { out: out.clone() }
         } else if self.init_workflow {
             Mode::InitWorkflow
         } else if let Some(version) = &self.yank {
@@ -733,6 +748,7 @@ impl Options {
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut opts = Options {
         dry_run: false,
+        stage_only: false,
         init_workflow: false,
         yank: None,
         unyank: None,
@@ -746,6 +762,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--dry-run" => opts.dry_run = true,
+            "--stage-only" => opts.stage_only = true,
             "--init-workflow" => opts.init_workflow = true,
             "--yank" => {
                 i += 1;
@@ -1185,17 +1202,13 @@ fn origin_repo(dir: &Path) -> Result<String, String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run `git remote get-url origin`: {e}"))?;
+    // Neither the URL nor git's message is printed: a remote URL can carry credentials.
     if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "`git remote get-url origin` failed: {}",
-            why.lines().next().unwrap_or("").trim()
-        ));
+        return Err("`git remote get-url origin` found no origin remote".into());
     }
     let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    parse_github_remote(&url).ok_or_else(|| {
-        format!("`git remote get-url origin` is `{url}`, which is not a GitHub repository")
-    })
+    parse_github_remote(&url)
+        .ok_or_else(|| "`git remote get-url origin` does not name a GitHub repository".to_string())
 }
 
 /// `path` relative to the package directory as the user would type it.
@@ -1249,6 +1262,38 @@ fn init_workflow(pkg_dir: &Path) -> Result<(), String> {
         "next: commit the workflow, then push the tag v{} to publish",
         manifest.version
     );
+    Ok(())
+}
+
+/// Stages the package and writes only `<name>-<version>.tar` to `out`. Runs no gates and
+/// no package code, so the signing job can rebuild the archive from the tagged sources.
+fn stage_only(pkg_dir: &Path, out: &Path, json: bool) -> Result<(), String> {
+    let staged = stage(pkg_dir).map_err(|e| e.to_string())?;
+    let file = format!("{}-{}.tar", staged.name, staged.version);
+    fs::create_dir_all(out).map_err(|e| format!("cannot create `{}`: {e}", out.display()))?;
+    let path = out.join(&file);
+    fs::write(&path, &staged.archive)
+        .map_err(|e| format!("cannot write `{}`: {e}", path.display()))?;
+    if json {
+        let mut archive = BTreeMap::new();
+        archive.insert("file".into(), JsonVal::Str(file));
+        archive.insert("sha256".into(), JsonVal::Str(staged.archive_sha256.clone()));
+        archive.insert("size".into(), JsonVal::Int(staged.archive.len() as i128));
+        let mut o = BTreeMap::new();
+        o.insert("package".into(), JsonVal::Str(staged.name.clone()));
+        o.insert("version".into(), JsonVal::Str(staged.version.clone()));
+        o.insert("archive".into(), JsonVal::Object(archive));
+        println!("{}", JsonVal::Object(o).to_pretty_string());
+    } else {
+        println!(
+            "staged {} {} → {} ({})",
+            staged.name,
+            staged.version,
+            path.display(),
+            human_size(staged.archive.len() as u64)
+        );
+        println!("sha256:{}", staged.archive_sha256);
+    }
     Ok(())
 }
 
@@ -1315,6 +1360,7 @@ fn unyank(pkg_dir: &Path, version: &str) -> Result<(), String> {
 }
 
 /// `trout publish --dry-run [--json] [--out DIR] [--manifest PATH] [-p PKG]`,
+/// `trout publish --stage-only [--json] --out DIR [--manifest PATH] [-p PKG]`,
 /// `trout publish --init-workflow [--manifest PATH]`,
 /// `trout publish --yank VERSION --reason TEXT | --unyank VERSION [--manifest PATH] [-p PKG]`.
 pub fn cmd_publish(args: &[String]) -> ExitCode {
@@ -1327,6 +1373,9 @@ pub fn cmd_publish(args: &[String]) -> ExitCode {
         }
     };
     let side_command = match &mode {
+        Mode::StageOnly { out } => {
+            Some(package_dir(&opts).and_then(|d| stage_only(&d, out, opts.json)))
+        }
         Mode::InitWorkflow => Some(package_dir(&opts).and_then(|d| init_workflow(&d))),
         Mode::Yank { version, reason } => {
             Some(package_dir(&opts).and_then(|d| yank(&d, version, reason)))
@@ -1616,8 +1665,16 @@ mod tests {
             .expect("sign job");
         assert!(sign.contains("id-token: write"));
         assert!(
-            !sign.contains("path: package"),
-            "sign must not check out the package"
+            !sign.contains("path: package\n") && !sign.contains("--dry-run"),
+            "sign must not run the gates on package code"
+        );
+        assert!(
+            !sign.contains("actions/cache"),
+            "sign must build trout itself, never restore it from a cache"
+        );
+        assert!(
+            sign.contains("--stage-only"),
+            "sign must re-stage the archive"
         );
         assert!(WORKFLOW_TEMPLATE.contains("cosign-release: v3."));
         for line in WORKFLOW_TEMPLATE.lines() {
