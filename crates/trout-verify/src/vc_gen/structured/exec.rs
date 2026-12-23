@@ -119,15 +119,78 @@ pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &BTreeMap<String, &Fn
         || index && sig.params.iter().any(|p|matches!(p,Param::Named{ty:ParamType::Type(t),..} if matches!(&t.kind,TypeKind::Array{..}) || matches!(&t.kind,TypeKind::Named{path,..} if path.last_ident()=="Slice"||path.last_ident()=="MutSlice")))
 }
 
+/// Find the last top-level statement with a precondition to check. A caller
+/// with no other obligations need not model unrelated code after that point.
+pub(crate) fn call_prefix<'a>(
+    body: &'a Block,
+    callees: &BTreeMap<String, &FnDecl>,
+) -> Option<(&'a [Stmt], Option<&'a Expr>)> {
+    let needs = |e: &Expr| contains_required_call(e, callees);
+    if body.tail.as_deref().is_some_and(needs) {
+        return Some((&body.stmts, body.tail.as_deref()));
+    }
+    body.stmts
+        .iter()
+        .rposition(|st| match &st.kind {
+            StmtKind::Assign { target, value, .. } => needs(target) || needs(value),
+            StmtKind::Expr(value) | StmtKind::Let { value, .. } | StmtKind::Pool { value, .. } => {
+                needs(value)
+            }
+        })
+        .map(|i| (&body.stmts[..=i], None))
+}
+
+fn has_precondition(f: &FnDecl) -> bool {
+    f.sig.contracts.iter().any(|c| {
+        if c.kind != ContractKind::Req {
+            return false;
+        }
+        // Capacity requirements have a separate proof pass.
+        !matches!(&c.expr.kind,
+            ExprKind::Binary { op: BinOp::Ge | BinOp::Gt, lhs, .. }
+                if crate::is_pool_remaining_call(lhs))
+    })
+}
+
+fn contains_required_call(expr: &Expr, callees: &BTreeMap<String, &FnDecl>) -> bool {
+    let mut found = false;
+    // Use the full syntax walker: an ordinary call can be nested in a cast,
+    // an output argument, a match arm, or any other executable expression.
+    trout_syntax::visit::expr(expr, &mut |e| {
+        let ExprKind::Call { callee, .. } = &e.kind else {
+            return;
+        };
+        let (target, _) = super::specialize::call_target(callee);
+        found |= match &target.kind {
+            ExprKind::Ident(n) => callees.get(n).copied().is_some_and(has_precondition),
+            ExprKind::Field { name, .. } => callees
+                .values()
+                .any(|f| f.sig.name == *name && has_precondition(f)),
+            _ => false,
+        };
+    });
+    found
+}
+
 impl Engine<'_> {
     pub(super) fn block(
         &mut self,
         b: &Block,
+        paths: Vec<State>,
+        returns: bool,
+    ) -> Option<Vec<State>> {
+        self.execute(&b.stmts, b.tail.as_deref(), paths, returns)
+    }
+
+    pub(super) fn execute(
+        &mut self,
+        stmts: &[Stmt],
+        tail: Option<&Expr>,
         mut paths: Vec<State>,
         returns: bool,
     ) -> Option<Vec<State>> {
         let mut locals = BTreeSet::new();
-        for st in &b.stmts {
+        for st in stmts {
             let mut out = vec![];
             for mut s in paths {
                 if !matches!(s.control, Control::Next) {
@@ -136,6 +199,19 @@ impl Engine<'_> {
                 }
                 match &st.kind {
                     StmtKind::Expr(e) => out.extend(self.step(s, e, false)?),
+                    StmtKind::Pool { value, .. } if self.calls_only => {
+                        let ExprKind::Call { callee, args } = &value.kind else {
+                            return None;
+                        };
+                        if !matches!(&callee.kind, ExprKind::Path(p) if matches!(p.display_str().as_str(), "StackPool::fixed" | "StackPool::virtual"))
+                        {
+                            return None;
+                        }
+                        for arg in args {
+                            self.eval(&mut s, &arg.expr)?;
+                        }
+                        out.push(s);
+                    }
                     StmtKind::Let {
                         pattern, value, ty, ..
                     } => {
@@ -201,7 +277,7 @@ impl Engine<'_> {
             }
             paths = out;
         }
-        if let Some(t) = &b.tail {
+        if let Some(t) = tail {
             let mut out = vec![];
             for s in paths {
                 out.extend(self.step(s, t, returns)?);
@@ -214,19 +290,32 @@ impl Engine<'_> {
                 s.types.remove(n);
                 s.arrays.remove(n);
                 s.types.remove(&format!("{n}[]"));
-                s.env.remove(&format!("{n}__len"));
+                let prefix = format!("{n}__");
+                s.env.retain(|k, _| !k.starts_with(&prefix));
             }
         }
         Some(paths)
     }
 
     fn binding(&mut self, s: &mut State, name: &str, value: &Expr) -> Option<LinExpr> {
+        if let ExprKind::StructLit { path, fields } = &value.kind {
+            s.types.insert(name.into(), path.last_ident().into());
+            for field in fields {
+                let v = self.eval(s, &field.value)?;
+                s.env.insert(format!("{name}__{}", field.name), v);
+            }
+            return Some(self.fresh());
+        }
         let inner = if let ExprKind::Try(e) = &value.kind {
             e.as_ref()
         } else {
             value
         };
-        if let ExprKind::Closure { .. } = &inner.kind {
+        if let ExprKind::Closure { body, .. } = &inner.kind {
+            // The closure's invocation environment is not modeled here.
+            if contains_required_call(body, &self.callees) {
+                return None;
+            }
             s.types.insert(name.into(), "closure".into());
             return Some(self.fresh());
         }
@@ -333,7 +422,7 @@ impl Engine<'_> {
         }
     }
 
-    fn havoc_arrays(&mut self, s: &mut State) {
+    pub(super) fn havoc_arrays(&mut self, s: &mut State) {
         for version in s.arrays.values_mut() {
             self.serial += 1;
             *version = self.serial;
@@ -367,6 +456,23 @@ impl Engine<'_> {
         }
         let mut modified = BTreeSet::new();
         modifications(body, &mut modified)?;
+        // A method can update its receiver without an assignment in the caller.
+        // Forget fields that may have changed on an earlier iteration.
+        if self.calls_only {
+            let mut receiver = |e: &Expr| {
+                if let ExprKind::Call { callee, .. } = &e.kind
+                    && let ExprKind::Field { target, .. } =
+                        &super::specialize::call_target(callee).0.kind
+                    && let Some(key) = expr_place_key(target)
+                {
+                    modified.insert(key);
+                }
+            };
+            trout_syntax::visit::block(body, &mut receiver);
+            if let Some(cond) = cond {
+                trout_syntax::visit::expr(cond, &mut receiver);
+            }
+        }
         if modified.iter().any(|k| s.arrays.contains_key(k)) {
             self.havoc_arrays(&mut s);
         }
@@ -398,13 +504,22 @@ impl Engine<'_> {
         let mut exit = s.clone();
         assume(&mut exit, &negate(&test)?)?;
         assume(&mut s, &test)?;
-        let before = self.metric(&mut s, dec, interval.as_ref())?;
-        self.prove(
-            &s,
-            &le(&LinExpr::from_const(0), &before)?,
-            "loop_nonnegative",
-            span,
-        )?;
+        // A call inside an unannotated while loop must hold on an arbitrary
+        // iteration. Modified places were forgotten above. No termination
+        // claim is needed to check just the preconditions.
+        let before =
+            if self.calls_only && self.depth == 0 && interval.is_none() && contracts.is_empty() {
+                None
+            } else {
+                let metric = self.metric(&mut s, dec, interval.as_ref())?;
+                self.prove(
+                    &s,
+                    &le(&LinExpr::from_const(0), &metric)?,
+                    "loop_nonnegative",
+                    span,
+                )?;
+                Some(metric)
+            };
         let mut exits = vec![exit];
         for mut path in self.block(body, vec![s], false)? {
             match path.control {
@@ -426,8 +541,10 @@ impl Engine<'_> {
             for c in &inv {
                 self.check_clause(&mut path, &c.expr, "loop_preservation")?;
             }
-            let after = self.metric(&mut path, dec, interval.as_ref())?;
-            self.prove(&path, &lt(&after, &before)?, "loop_decrease", span)?;
+            if let Some(before) = &before {
+                let after = self.metric(&mut path, dec, interval.as_ref())?;
+                self.prove(&path, &lt(&after, before)?, "loop_decrease", span)?;
+            }
         }
         Some(exits)
     }

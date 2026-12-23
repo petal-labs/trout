@@ -43,6 +43,15 @@ pub fn verify_workspace(
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
+    verify_workspace_filtered(files, trust_modules, policy, |_| true)
+}
+
+fn verify_workspace_filtered(
+    files: &[SourceFile],
+    trust_modules: &[String],
+    policy: &VerifierPolicy,
+    mut verify_local: impl FnMut(&FnDecl) -> bool,
+) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
     // Index spec signatures by (spec_path, fn_name) and bare fn_name
@@ -81,7 +90,7 @@ pub fn verify_workspace(
                 continue;
             }
             match &item.kind {
-                TopItemKind::Fn(decl) => {
+                TopItemKind::Fn(decl) if verify_local(decl) => {
                     let eff_policy = effective_policy(&item.attrs, policy);
                     let rep = verify_fn(
                         &decl.sig.name,

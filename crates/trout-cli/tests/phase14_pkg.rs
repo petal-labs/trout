@@ -110,7 +110,7 @@ fn workspace_mvs_cli_commands_update_and_offline_vendor_build() {
              [dependencies]\nscale_git = {{ git = \"{git_url}\", tag = \"v1.1.0\" }}\n"
         ),
         "lib.tr",
-        "use scale_git\npub fn part_a(x: i64) -> i64 { scale_git::scale(x) }\n",
+        "use scale_git\npub fn part_a(x: i64) -> i64 req x >= 0 && x <= 1000 { scale_git::scale(x) }\n",
     );
     write_pkg(
         &ws.join("core_b"),
@@ -119,7 +119,7 @@ fn workspace_mvs_cli_commands_update_and_offline_vendor_build() {
              [dependencies]\nscale_git = {{ git = \"{git_url}\", tag = \"v1.2.0\" }}\n"
         ),
         "lib.tr",
-        "use scale_git\npub fn part_b(x: i64) -> i64 { scale_git::scale(x) + 1 }\n",
+        "use scale_git\npub fn part_b(x: i64) -> i64 req x >= 0 && x <= 1000 { scale_git::scale(x) + 1 }\n",
     );
     write_pkg(
         &ws.join("app"),
