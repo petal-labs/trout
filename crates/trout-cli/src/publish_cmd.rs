@@ -8,16 +8,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use trout_check::checker::TrustAuditEntry;
 use trout_check::lock::VerifierPolicy;
 use trout_check::manifest::{DependencySource, TroutManifest};
 use trout_check::pkg::compute_package_spec_closure;
 use trout_check::pkg::source::compute_tree_merkle_hash;
+use trout_check::{CheckOptions, ResolveOptions};
 use trout_kernel::JsonVal;
 use trout_lsp::json_rpc::{json_obj_get, json_str, parse_json};
 use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::model::ProofCounts;
 use trout_registry::publish::{DerivedSummary, PUBLIC_REGISTRY_ID, Staged, build_record, stage};
-use trout_syntax::{ast::TopItemKind, parse_source};
+use trout_syntax::{
+    ast::{SourceFile, TopItemKind},
+    parse_source,
+};
 use trout_verify::smt::discover_cvc5;
 
 /// The commit this binary was built from, or `unknown`.
@@ -221,56 +226,101 @@ fn proof_counts(verify_json: &str, trusted_exemptions: u64) -> Result<ProofCount
     Ok(counts)
 }
 
-/// Names of the `@test` and `@sim_test` functions in the extracted package. They ship as
+fn is_test_fn(attrs: &[trout_syntax::ast::Attr]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.name == "test" || a.name == "sim_test")
+}
+
+/// Names of the `@test` and `@sim_test` functions in `files`, the modules the checker
+/// loaded for `own` (standard library and dependency modules are skipped). They ship as
 /// source but are not part of what consumers call.
-fn test_fn_names(extracted: &Path) -> Result<BTreeSet<String>, String> {
-    let mut files = Vec::new();
-    tr_files(extracted, "", &mut files)?;
+fn loaded_test_fns(files: &[SourceFile], own: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for rel in &files {
-        let path = extracted.join(rel);
-        let src = fs::read_to_string(&path).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-        let ast = parse_source(&src)
-            .map_err(|e| format!("parse error in `{rel}` ({}): {}", e.code, e.message))?;
-        for item in &ast.items {
+    for file in files {
+        if file.std_module.is_some() || file.package_id.as_deref().is_some_and(|p| p != own) {
+            continue;
+        }
+        for item in &file.items {
             if let TopItemKind::Fn(f) = &item.kind
-                && item
-                    .attrs
-                    .iter()
-                    .any(|a| a.name == "test" || a.name == "sim_test")
+                && is_test_fn(&item.attrs)
             {
                 names.insert(f.sig.name.clone());
             }
         }
     }
-    Ok(names)
+    names
 }
 
-/// Effect names (without pool arguments) from `trout query effects --json`, leaving out the
+/// Refuses test-function names that could hide a shipped function: a test name declared by
+/// any other top-level function in the shipped sources, or declared by two tests.
+fn check_test_names(sources: &[(String, SourceFile)]) -> Result<(), String> {
+    let mut declared: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
+    for (rel, file) in sources {
+        for item in &file.items {
+            if let TopItemKind::Fn(f) = &item.kind {
+                declared
+                    .entry(f.sig.name.as_str())
+                    .or_default()
+                    .push((rel.as_str(), is_test_fn(&item.attrs)));
+            }
+        }
+    }
+    let mut problems = Vec::new();
+    for (name, decls) in &declared {
+        if decls.len() > 1 && decls.iter().any(|(_, test)| *test) {
+            let mut places: Vec<String> = decls
+                .iter()
+                .map(|(rel, test)| format!("{rel}{}", if *test { " (@test)" } else { "" }))
+                .collect();
+            places.sort();
+            problems.push(format!("`{name}` in {}", places.join(", ")));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a test function shares its name with another function, so its effects cannot be told apart; rename it: {}",
+            problems.join("; ")
+        ))
+    }
+}
+
+/// Every shipped `.tr` file of the extracted package, parsed, keyed by relative path.
+fn parse_shipped(extracted: &Path) -> Result<Vec<(String, SourceFile)>, String> {
+    let mut files = Vec::new();
+    tr_files(extracted, "", &mut files)?;
+    files
+        .into_iter()
+        .map(|rel| {
+            let src = fs::read_to_string(extracted.join(&rel))
+                .map_err(|e| format!("cannot read `{rel}`: {e}"))?;
+            let ast = parse_source(&src)
+                .map_err(|e| format!("parse error in `{rel}` ({}): {}", e.code, e.message))?;
+            Ok((rel, ast))
+        })
+        .collect()
+}
+
+/// Effect names (without pool arguments) from the checker's effect map, leaving out the
 /// functions in `tests`. Every test function must appear in the map, so a change in how
 /// symbols are named cannot silently publish test-only effects.
-fn effect_names(effects_json: &str, tests: &BTreeSet<String>) -> Result<Vec<String>, String> {
-    let doc = parse_json(effects_json).map_err(|e| format!("effects output is not JSON: {e}"))?;
-    let JsonVal::Object(map) = doc else {
-        return Err("effects output is not an object".to_string());
-    };
+fn effect_names(
+    map: &BTreeMap<String, Vec<String>>,
+    tests: &BTreeSet<String>,
+) -> Result<Vec<String>, String> {
     if let Some(missing) = tests.iter().find(|t| !map.contains_key(*t)) {
         return Err(format!(
-            "test function `{missing}` is missing from the effects query"
+            "test function `{missing}` is missing from the checker's effect map"
         ));
     }
     let mut names = BTreeSet::new();
-    for (symbol, effs) in &map {
-        let JsonVal::Array(effs) = effs else {
-            return Err("effects output has a non-array entry".to_string());
-        };
+    for (symbol, effs) in map {
         if tests.contains(symbol) {
             continue;
         }
-        for e in effs {
-            let Some(text) = json_str(e) else {
-                return Err("effects output has a non-string effect".to_string());
-            };
+        for text in effs {
             let name = text.split(['(', '[', ' ']).next().unwrap_or(text);
             names.insert(name.to_string());
         }
@@ -289,23 +339,54 @@ struct TrustSummary {
     trusted_exemptions: u64,
 }
 
-/// Reads `trout query trust-audit --json`. An entry of a kind this toolchain does not know
-/// is an error: the record must not understate what is trusted.
-fn trust_summary(audit_json: &str) -> Result<TrustSummary, String> {
-    let doc = parse_json(audit_json).map_err(|e| format!("trust-audit output is not JSON: {e}"))?;
-    let JsonVal::Array(entries) = doc else {
-        return Err("trust-audit output is not an array".to_string());
-    };
+/// The package an audit entry belongs to when it is not `own`'s: entries for dependency
+/// code carry a `package `<name>`:` detail, a `pkg__` mangled symbol or a `<name>::ffi::`
+/// library symbol.
+fn foreign_package(entry: &TrustAuditEntry, own: &str) -> Option<String> {
+    if let Some(rest) = entry.detail.strip_prefix("package `")
+        && let Some((pkg, _)) = rest.split_once('`')
+        && pkg != own
+    {
+        return Some(pkg.to_string());
+    }
+    if let Some(rest) = entry.symbol.strip_prefix("pkg__") {
+        let pkg = rest.split("__").next().unwrap_or(rest);
+        if pkg != own {
+            return Some(pkg.to_string());
+        }
+    }
+    if entry.kind == "ffi_lib"
+        && let Some((pkg, _)) = entry.symbol.split_once("::ffi::")
+        && pkg != own
+    {
+        return Some(pkg.to_string());
+    }
+    None
+}
+
+/// Summarises the checker's trust audit for `own`'s code. Entries about dependencies are
+/// left out: the record describes this package only. An entry of a kind this toolchain does
+/// not know is an error, so the record cannot understate what is trusted.
+fn trust_summary(entries: &[TrustAuditEntry], own: &str) -> Result<TrustSummary, String> {
     let mut ffi = BTreeSet::new();
     let mut trusted_externs = BTreeSet::new();
     let mut unverified = BTreeSet::new();
-    for entry in &entries {
-        let kind = json_obj_get(entry, "kind").and_then(json_str);
-        let symbol = json_obj_get(entry, "symbol").and_then(json_str);
-        let (Some(kind), Some(symbol)) = (kind, symbol) else {
-            return Err("trust-audit entry lacks `kind` or `symbol`".to_string());
-        };
-        match kind {
+    for entry in entries {
+        let symbol = entry.symbol.as_str();
+        let known = matches!(
+            entry.kind.as_str(),
+            "ffi_lib" | "trusted_ffi" | "unverified" | "transitively_tainted"
+        );
+        if !known {
+            return Err(format!(
+                "trust audit has an entry of unknown kind `{}` (`{symbol}`)",
+                entry.kind
+            ));
+        }
+        if foreign_package(entry, own).is_some() {
+            continue;
+        }
+        match entry.kind.as_str() {
             "ffi_lib" => {
                 let name = symbol.rsplit_once("::ffi::").map_or(symbol, |(_, n)| n);
                 ffi.insert(name.to_string());
@@ -318,12 +399,7 @@ fn trust_summary(audit_json: &str) -> Result<TrustSummary, String> {
                 unverified.insert(symbol.to_string());
             }
             // A verified caller of an `@unverified` function: the callee is already listed.
-            "transitively_tainted" => {}
-            other => {
-                return Err(format!(
-                    "trust audit has an entry of unknown kind `{other}` (`{symbol}`)"
-                ));
-            }
+            _ => {}
         }
     }
     Ok(TrustSummary {
@@ -489,7 +565,13 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
         if let (Some(profile), Some(true), Some(true), Some(true)) =
             (profile, report.fmt, report.check, report.verify)
         {
-            match derive_summary(&exe, extracted, &policy, &verify_stdout, &mut report.log) {
+            match derive_summary(
+                extracted,
+                &manifest.package_name,
+                &policy,
+                &verify_stdout,
+                &mut report.log,
+            ) {
                 Ok(mut summary) => {
                     summary.toolchain = toolchain;
                     summary.verifier_profile = profile;
@@ -526,11 +608,13 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
     report
 }
 
-/// Hashes, effects, trust lists and proof counts of the extracted package. The toolchain
-/// and verifier profile are filled in by the caller.
+/// Hashes, effects, trust lists and proof counts of the extracted package. Effects and
+/// the trust audit come from the same loader and checker as `trout query effects` and
+/// `trout query trust-audit`, so test functions are taken from exactly the modules those
+/// queries see. The toolchain and verifier profile are filled in by the caller.
 fn derive_summary(
-    exe: &Path,
     extracted: &Path,
+    own: &str,
     policy: &VerifierPolicy,
     verify_stdout: &str,
     log: &mut String,
@@ -539,31 +623,26 @@ fn derive_summary(
         .map_err(|e| format!("source tree hash: error[{}]: {}", e.code, e.message))?;
     let spec_closure_hash = compute_package_spec_closure(extracted, policy)
         .map_err(|e| format!("spec closure hash: error[{}]: {}", e.code, e.message))?;
-    let query = ["--json", "--offline", "--manifest", "trout.toml"];
-    let effects_run = run_trout(
-        exe,
-        extracted,
-        &[&["query", "effects"][..], &query[..]].concat(),
-        log,
-    );
-    if !effects_run.ok {
-        return Err("`trout query effects` failed".to_string());
-    }
-    let audit_run = run_trout(
-        exe,
-        extracted,
-        &[&["query", "trust-audit"][..], &query[..]].concat(),
-        log,
-    );
-    if !audit_run.ok {
-        return Err("`trout query trust-audit` failed".to_string());
-    }
-    let trust = trust_summary(&audit_run.stdout)?;
-    let tests = test_fn_names(extracted)?;
+    let manifest = extracted.join("trout.toml");
+    log.push_str("$ (in process) load and check trout.toml for effects and trust audit\n");
+    let db = crate::load_db_with_options(
+        &[manifest.to_string_lossy().into_owned()],
+        &ResolveOptions {
+            offline: true,
+            ..ResolveOptions::default()
+        },
+    )
+    .map_err(|e| format!("cannot load the package for the summary: {e}"))?;
+    let checked = db.check(CheckOptions {
+        strict_verify: false,
+    });
+    check_test_names(&parse_shipped(extracted)?)?;
+    let tests = loaded_test_fns(&db.files(), own);
+    let trust = trust_summary(&checked.trust_audit, own)?;
     Ok(DerivedSummary {
         source_tree_hash,
         spec_closure_hash,
-        effects: effect_names(&effects_run.stdout, &tests)?,
+        effects: effect_names(&checked.effect_map, &tests)?,
         proof_counts: proof_counts(verify_stdout, trust.trusted_exemptions)?,
         ffi: trust.ffi,
         unverified: trust.unverified,
@@ -1087,28 +1166,102 @@ mod tests {
         assert!(counts.proved + counts.trusted_exemptions <= counts.obligations);
     }
 
+    fn effects(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|e| e.to_string()).collect()))
+            .collect()
+    }
+
+    fn audit(symbol: &str, kind: &str, detail: &str) -> TrustAuditEntry {
+        TrustAuditEntry {
+            symbol: symbol.to_string(),
+            kind: kind.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
+    fn parsed(rel: &str, src: &str) -> (String, SourceFile) {
+        (rel.to_string(), parse_source(src).unwrap())
+    }
+
     #[test]
     fn effect_names_drop_pool_arguments_and_tests() {
-        let json = r#"{"a":["Alloc(p)","IO"],"b":["Mem","IO"],"c":[],"t":["Net"]}"#;
+        let map = effects(&[
+            ("a", &["Alloc(p)", "IO"]),
+            ("b", &["Mem", "IO"]),
+            ("c", &[]),
+            ("t", &["Net"]),
+        ]);
         let none = BTreeSet::new();
         assert_eq!(
-            effect_names(json, &none).unwrap(),
+            effect_names(&map, &none).unwrap(),
             vec!["Alloc", "IO", "Mem", "Net"]
         );
         let tests: BTreeSet<String> = ["t".to_string()].into();
         assert_eq!(
-            effect_names(json, &tests).unwrap(),
+            effect_names(&map, &tests).unwrap(),
             vec!["Alloc", "IO", "Mem"]
         );
         let unknown: BTreeSet<String> = ["missing".to_string()].into();
-        assert!(effect_names(json, &unknown).is_err());
+        assert!(effect_names(&map, &unknown).is_err());
+    }
+
+    #[test]
+    fn loaded_test_fns_skip_std_and_dependency_modules() {
+        let src = "@test\nfn t() {\n    assert(1 == 1)\n}\n\nfn helper() -> i64 {\n    1\n}\n";
+        let own = {
+            let mut f = parse_source(src).unwrap();
+            f.package_id = Some("app".into());
+            f
+        };
+        let dep = {
+            let mut f = parse_source("@test\nfn dep_t() {\n    assert(1 == 1)\n}\n").unwrap();
+            f.package_id = Some("dep".into());
+            f
+        };
+        let std = {
+            let mut f = parse_source("@test\nfn std_t() {\n    assert(1 == 1)\n}\n").unwrap();
+            f.std_module = Some("std::x".into());
+            f
+        };
+        let names = loaded_test_fns(&[own, dep, std], "app");
+        assert_eq!(names, ["t".to_string()].into());
+    }
+
+    #[test]
+    fn test_name_collisions_are_refused() {
+        let ok = [
+            parsed("src/lib.tr", "fn add() -> i64 {\n    1\n}\n"),
+            parsed("src/extra.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
+        ];
+        assert!(check_test_names(&ok).is_ok());
+        let clash = [
+            parsed("src/lib.tr", "fn t() -> i64 {\n    1\n}\n"),
+            parsed("src/extra.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
+        ];
+        let err = check_test_names(&clash).unwrap_err();
+        assert!(
+            err.contains("`t` in src/extra.tr (@test), src/lib.tr"),
+            "{err}"
+        );
+        let twice = [
+            parsed("src/a.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
+            parsed("src/b.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
+        ];
+        assert!(check_test_names(&twice).is_err());
     }
 
     #[test]
     fn trust_summary_lists_ffi_and_unverified_and_counts_exemptions() {
-        let json = r#"[{"symbol":"pkg::ffi::zlib","kind":"ffi_lib","detail":""},{"symbol":"native_hook","kind":"trusted_ffi","detail":""},{"symbol":"raw","kind":"unverified","detail":""},{"symbol":"caller","kind":"transitively_tainted","detail":""}]"#;
+        let entries = [
+            audit("app::ffi::zlib", "ffi_lib", ""),
+            audit("native_hook", "trusted_ffi", "trusted extern \"C\""),
+            audit("raw", "unverified", "marked @unverified"),
+            audit("caller", "transitively_tainted", ""),
+        ];
         assert_eq!(
-            trust_summary(json).unwrap(),
+            trust_summary(&entries, "app").unwrap(),
             TrustSummary {
                 ffi: vec!["native_hook".to_string(), "zlib".to_string()],
                 unverified: vec!["raw".to_string()],
@@ -1118,9 +1271,39 @@ mod tests {
     }
 
     #[test]
+    fn trust_summary_leaves_out_dependency_entries() {
+        let entries = [
+            audit("raw", "unverified", "marked @unverified"),
+            audit(
+                "dep::ffi::zlib",
+                "ffi_lib",
+                "package `dep`: declarative C FFI library `z` (dylib)",
+            ),
+            audit(
+                "dep::hook",
+                "trusted_ffi",
+                "package `dep`: trusted extern \"C\"",
+            ),
+            audit(
+                "dep::raw",
+                "unverified",
+                "package `dep`: marked @unverified",
+            ),
+            audit("pkg__dep__other", "unverified", "marked @unverified"),
+        ];
+        assert_eq!(
+            trust_summary(&entries, "app").unwrap(),
+            TrustSummary {
+                ffi: vec![],
+                unverified: vec!["raw".to_string()],
+                trusted_exemptions: 1,
+            }
+        );
+    }
+
+    #[test]
     fn trust_summary_rejects_unknown_kinds() {
-        let json = r#"[{"symbol":"x","kind":"something_new","detail":""}]"#;
-        let err = trust_summary(json).unwrap_err();
+        let err = trust_summary(&[audit("x", "something_new", "")], "app").unwrap_err();
         assert!(err.contains("unknown kind `something_new`"), "{err}");
     }
 }

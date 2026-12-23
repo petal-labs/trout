@@ -107,6 +107,10 @@ fn emit_build_commit() {
     if let Some(reflog) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
         watched.push(reflog);
     }
+    // Repositories using the reftable backend rewrite this list on every ref update.
+    if let Some(tables) = git(&["rev-parse", "--git-path", "reftable/tables.list"]) {
+        watched.push(tables);
+    }
     for path in watched {
         if std::path::Path::new(&path).exists() {
             println!("cargo:rerun-if-changed={path}");

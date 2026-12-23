@@ -469,3 +469,62 @@ fn test_only_effects_are_not_published() {
     );
     assert!(effects.is_empty(), "{}", stdout(&out));
 }
+
+/// `src/extra.tr` ships (every `.tr` file does) but nothing imports it, so the checker
+/// never loads it.
+fn add_unreachable(dir: &Path, src: &str) {
+    fs::write(dir.join("src/extra.tr"), src).unwrap();
+}
+
+#[test]
+fn unreachable_test_file_does_not_refuse() {
+    if skip_without_cvc5("unreachable_test_file_does_not_refuse") {
+        return;
+    }
+    let dir = package_with("unreachable-test", "", UNVERIFIED_LIB);
+    add_unreachable(&dir, "@test\nfn orphan() ! Net {\n    assert(1 == 1)\n}\n");
+    let out = publish(&dir, &["--dry-run", "--json"]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let report = json_of(&out);
+    let Some(JsonVal::Array(files)) = json_obj_get(&report, "files") else {
+        panic!("no files list")
+    };
+    assert!(
+        files
+            .iter()
+            .any(|f| json_obj_get(f, "path").and_then(json_str) == Some("src/extra.tr")),
+        "the unreachable file still ships: {}",
+        stdout(&out)
+    );
+    let Some(JsonVal::Array(effects)) = json_obj_get(&report, "effects") else {
+        panic!("no effects list: {}", stdout(&out))
+    };
+    assert!(effects.is_empty(), "{}", stdout(&out));
+}
+
+#[test]
+fn test_name_collision_fails_summary() {
+    if skip_without_cvc5("test_name_collision_fails_summary") {
+        return;
+    }
+    let dir = package_with(
+        "test-collision",
+        "",
+        &format!("{UNVERIFIED_LIB}\npub fn probe() -> i64 ! IO {{\n    1\n}}\n"),
+    );
+    add_unreachable(&dir, "@test\nfn probe() {\n    assert(1 == 1)\n}\n");
+    let out = publish(&dir, &["--dry-run", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let report = json_of(&out);
+    assert_eq!(gate(&report, "verify"), Some(false));
+    assert!(matches!(
+        json_obj_get(&report, "record"),
+        Some(JsonVal::Null)
+    ));
+    let text = stdout(&out);
+    assert!(
+        text.contains("a test function shares its name with another function")
+            && text.contains("`probe` in src/extra.tr (@test), src/lib.tr"),
+        "{text}"
+    );
+}
