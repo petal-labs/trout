@@ -13,11 +13,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
+use trout_check::pkg::qualified_pkg_symbol;
 use trout_check::pkg::source::compute_tree_merkle_hash;
 use trout_check::{ResolveOptions, resolve_workspace};
+use trout_lsp::json_rpc::{json_bool, json_obj_get, parse_json};
 use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
 use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
-use trout_registry::model::RegistryDoc;
+use trout_registry::model::{ProofCounts, RegistryDoc, ReleaseRecord};
 use trout_registry::testkit::{BundleSpec, Fixture, sign_doc, t, workflow_identity};
 use trout_registry::transport::{DirTransport, Transport};
 
@@ -29,6 +31,11 @@ const DEAD_ORIGIN: &str = "https://127.0.0.1:9/";
 
 const PLAIN_SRC: &str = "pub fn f() -> i64 {\n    1\n}\n";
 const NET_SRC: &str = "pub fn f() -> i64 ! Net {\n    1\n}\n";
+/// A contract the local verifier refutes in Tier 0 (a validated counterexample).
+const REFUTED_SRC: &str = "pub fn f() -> i64\n  ens ret >= 2\n{\n    1\n}\n";
+/// A nonlinear contract Tier 0 cannot decide: it needs Tier 1 (cvc5).
+const NONLINEAR_SRC: &str =
+    "pub fn f(x: i64) -> i64\n  req x >= 0 && x <= 100\n  ens ret >= 0\n{\n    x * x\n}\n";
 
 fn trout_bin() -> &'static str {
     env!("CARGO_BIN_EXE_trout")
@@ -136,12 +143,26 @@ fn publish_with_deps(
     src: &str,
     effects: &[&str],
 ) -> (String, String) {
+    publish_record(f, name, version, deps, src, effects, |_| {})
+}
+
+/// [`publish_with_deps`], letting `edit` change the record before it is signed.
+fn publish_record(
+    f: &mut Fixture,
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    src: &str,
+    effects: &[&str],
+    edit: impl FnOnce(&mut ReleaseRecord),
+) -> (String, String) {
     let (archive, tree) = package_archive(name, version, deps, src);
     let mut record = f.record(name, version, deps, &archive);
     record.source_tree_hash = tree;
     record.effects = effects.iter().map(|e| e.to_string()).collect();
     record.ffi = vec![];
     record.unverified = vec![];
+    edit(&mut record);
     let archive_sha = record.archive.sha256.clone();
     let spec = BundleSpec::new(
         &workflow_identity(&format!("petal-labs/{name}"), &format!("v{version}")),
@@ -191,8 +212,20 @@ fn write_app(base: &Path, req: &str) -> PathBuf {
 }
 
 fn trout(args: &[&str], origin: &str, anchor: Option<&Path>, cache: &Path) -> Output {
+    trout_env(args, origin, anchor, cache, &[])
+}
+
+/// [`trout`] with extra environment variables.
+fn trout_env(
+    args: &[&str],
+    origin: &str,
+    anchor: Option<&Path>,
+    cache: &Path,
+    envs: &[(&str, &Path)],
+) -> Output {
     let mut cmd = Command::new(trout_bin());
     cmd.args(args)
+        .envs(envs.iter().copied())
         .env("TROUT_REGISTRY_ORIGIN", origin)
         .env("TROUT_CACHE_DIR", cache)
         .env_remove("TROUT_REGISTRY_ANCHOR_DIR");
@@ -675,4 +708,394 @@ fn nested_surface_resolve_materializes_only_root_selections() {
         entries[1].starts_with("trout-json-extra-1.1.0-"),
         "{entries:?}"
     );
+}
+
+/// An application with no dependencies yet.
+fn write_plain_app(base: &Path) -> PathBuf {
+    let app = base.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("trout.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src").join("lib.tr"),
+        "pub fn g() -> i64 {\n    7\n}\n",
+    )
+    .unwrap();
+    app.join("trout.toml")
+}
+
+/// The contents of `path`, or `None` when it does not exist.
+fn snapshot(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok()
+}
+
+/// No file other than `keep` is left in the application directory (no temp files).
+fn assert_app_dir_clean(manifest: &Path, keep: &[&str]) {
+    let mut names: Vec<String> = fs::read_dir(manifest.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "src")
+        .collect();
+    names.sort();
+    let mut want: Vec<String> = keep.iter().map(|k| k.to_string()).collect();
+    want.sort();
+    assert_eq!(names, want, "unexpected files in the application directory");
+}
+
+/// `trout add trout-http --version 0.3.0 --allow-effect Net` for `manifest`.
+fn add_args(manifest: &str) -> Vec<&str> {
+    vec![
+        "add",
+        "trout-http",
+        "--version",
+        "0.3.0",
+        "--allow-effect",
+        "Net",
+        "--manifest",
+        manifest,
+    ]
+}
+
+/// The obligation failure names the package, module, symbol and obligation.
+fn assert_names_refuted_obligation(err: &str) {
+    assert!(err.contains("E0177"), "{err}");
+    assert!(err.contains("registry package `trout-http`"), "{err}");
+    assert!(err.contains("module `trout-http`"), "{err}");
+    assert!(err.contains("symbol `f`"), "{err}");
+    assert!(err.contains("obligation V0104"), "{err}");
+    assert!(err.contains("refuted"), "{err}");
+}
+
+#[test]
+fn add_refuted_obligation_changes_nothing() {
+    if skip_in_release("add_refuted_obligation_changes_nothing") {
+        return;
+    }
+    let base = fresh_dir("add-refuted");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", REFUTED_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+
+    // Without a previous lock, and then with one.
+    for with_lock in [false, true] {
+        if with_lock {
+            run_ok(&["fetch", "--manifest", m], &reg, &origin, &base.join("c0"));
+        }
+        let toml = snapshot(&manifest);
+        let lock = snapshot(&lock_path(&manifest));
+        assert_eq!(lock.is_some(), with_lock);
+        let out = trout(
+            &add_args(m),
+            &origin,
+            Some(&reg.anchor),
+            &base.join("cache"),
+        );
+        assert!(!out.status.success(), "refuted registry package accepted");
+        assert_names_refuted_obligation(&stderr(&out));
+        assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+        assert_eq!(snapshot(&lock_path(&manifest)), lock, "trout.lock changed");
+        let keep: &[&str] = if with_lock {
+            &["trout.toml", "trout.lock"]
+        } else {
+            &["trout.toml"]
+        };
+        assert_app_dir_clean(&manifest, keep);
+    }
+}
+
+#[test]
+fn add_verified_package_writes_manifest_and_lock() {
+    if skip_in_release("add_verified_package_writes_manifest_and_lock") {
+        return;
+    }
+    let base = fresh_dir("add-ok");
+    let mut f = fixture();
+    let (record_sha, _) = publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    run_ok(&add_args(m), &reg, &origin, &base.join("cache"));
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(toml.contains("trout-http"), "{toml}");
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains(&record_sha), "{lock}");
+    assert_app_dir_clean(&manifest, &["trout.toml", "trout.lock"]);
+    // The lock matches the manifest now on disk: a locked build accepts it.
+    run_ok(
+        &["build", "--locked", m],
+        &reg,
+        &origin,
+        &base.join("cache"),
+    );
+}
+
+/// Whether the `trout` binary finds a cvc5 under `envs`.
+fn cvc5_found(envs: &[(&str, &Path)]) -> bool {
+    let out = Command::new(trout_bin())
+        .args(["doctor", "--json"])
+        .envs(envs.iter().copied())
+        .output()
+        .expect("run trout doctor");
+    let doc = parse_json(&String::from_utf8_lossy(&out.stdout)).expect("doctor JSON");
+    json_obj_get(&doc, "cvc5")
+        .and_then(|c| json_obj_get(c, "available"))
+        .and_then(json_bool)
+        .expect("doctor reports cvc5.available")
+}
+
+#[test]
+fn add_without_cvc5_when_needed_fails() {
+    if skip_in_release("add_without_cvc5_when_needed_fails") {
+        return;
+    }
+    let base = fresh_dir("add-nocvc5");
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let envs: [(&str, &Path); 2] = [("TROUT_CVC5", Path::new("/nonexistent")), ("HOME", &home)];
+    if cvc5_found(&envs) {
+        eprintln!(
+            "SKIPPED add_without_cvc5_when_needed_fails: a cvc5 is installed on PATH, so no obligation can be made to need a missing cvc5"
+        );
+        return;
+    }
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", NONLINEAR_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let toml = snapshot(&manifest);
+
+    let out = trout_env(
+        &add_args(m),
+        &origin,
+        Some(&reg.anchor),
+        &base.join("cache"),
+        &envs,
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "accepted without cvc5");
+    assert!(err.contains("E0178"), "{err}");
+    assert!(
+        err.contains("cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`"),
+        "{err}"
+    );
+    assert!(
+        err.contains("required to verify registry package `trout-http`"),
+        "{err}"
+    );
+    assert!(!err.contains("warning"), "{err}");
+    assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+    assert!(!lock_path(&manifest).exists(), "trout.lock written");
+}
+
+#[test]
+fn fetch_verifies_then_writes_lock() {
+    if skip_in_release("fetch_verifies_then_writes_lock") {
+        return;
+    }
+    // A refuted obligation: no lock is written.
+    let base = fresh_dir("fetch-verify");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", REFUTED_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let out = trout(
+        &["fetch", "--manifest", m],
+        &origin,
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    assert!(!out.status.success(), "refuted registry package fetched");
+    assert_names_refuted_obligation(&stderr(&out));
+    assert!(!lock_path(&manifest).exists(), "trout.lock written");
+    assert_app_dir_clean(&manifest, &["trout.toml"]);
+
+    // A verified package: the lock is written, and `fetch --locked` never rewrites it.
+    let base = fresh_dir("fetch-verify-ok");
+    let mut f = fixture();
+    let (record_sha, _) = publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    run_ok(
+        &["fetch", "--manifest", m],
+        &reg,
+        &origin,
+        &base.join("cache"),
+    );
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains(&record_sha), "{lock}");
+    assert_app_dir_clean(&manifest, &["trout.toml", "trout.lock"]);
+    run_ok(
+        &["fetch", "--locked", "--manifest", m],
+        &reg,
+        &origin,
+        &base.join("cache-locked"),
+    );
+    assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
+}
+
+#[test]
+fn update_failure_keeps_old_lock() {
+    if skip_in_release("update_failure_keeps_old_lock") {
+        return;
+    }
+    let base = fresh_dir("update-fail");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    run_ok(
+        &["fetch", "--manifest", m],
+        &reg,
+        &origin,
+        &base.join("cache"),
+    );
+    let lock = snapshot(&lock_path(&manifest));
+
+    // A newer release whose code holds a refuted obligation.
+    publish(&mut f, "trout-http", "0.3.1", REFUTED_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let out = trout(
+        &["update", "--manifest", m],
+        &origin,
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    assert!(!out.status.success(), "refuted update accepted");
+    assert_names_refuted_obligation(&stderr(&out));
+    assert_eq!(snapshot(&lock_path(&manifest)), lock, "trout.lock changed");
+    assert_app_dir_clean(&manifest, &["trout.toml", "trout.lock"]);
+}
+
+#[test]
+fn record_mismatch_changes_nothing_in_add_update_fetch() {
+    if skip_in_release("record_mismatch_changes_nothing_in_add_update_fetch") {
+        return;
+    }
+    let base = fresh_dir("e0176-nowrite");
+    let mut f = fixture();
+    // The record declares no effects; the code declares `Net`.
+    publish(&mut f, "trout-http", "0.3.0", NET_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let cache = base.join("cache");
+    // A lock for the application without the dependency.
+    run_ok(&["fetch", "--manifest", m], &reg, &origin, &cache);
+    let lock = snapshot(&lock_path(&manifest));
+    assert!(lock.is_some());
+
+    let toml = snapshot(&manifest);
+    let out = trout(&add_args(m), &origin, Some(&reg.anchor), &cache);
+    assert!(!out.status.success(), "add: under-declared record accepted");
+    assert!(stderr(&out).contains("E0176"), "add: {}", stderr(&out));
+    assert_eq!(snapshot(&manifest), toml, "add: trout.toml changed");
+    assert_eq!(
+        snapshot(&lock_path(&manifest)),
+        lock,
+        "add: trout.lock changed"
+    );
+
+    // The manifest requires the package; the lock predates it.
+    write_app(&base, "^0.3.0");
+    for cmd in ["update", "fetch"] {
+        let out = trout(&[cmd, "--manifest", m], &origin, Some(&reg.anchor), &cache);
+        assert!(
+            !out.status.success(),
+            "{cmd}: under-declared record accepted"
+        );
+        assert!(stderr(&out).contains("E0176"), "{cmd}: {}", stderr(&out));
+        assert_eq!(
+            snapshot(&lock_path(&manifest)),
+            lock,
+            "{cmd}: trout.lock changed"
+        );
+    }
+    assert_app_dir_clean(&manifest, &["trout.toml", "trout.lock"]);
+}
+
+#[test]
+fn verify_locked_verifies_registry_obligations_locally() {
+    if skip_in_release("verify_locked_verifies_registry_obligations_locally") {
+        return;
+    }
+    let symbol = qualified_pkg_symbol("trout-http", "f");
+    let claim_proved = |r: &mut ReleaseRecord| {
+        r.proof_counts = ProofCounts {
+            obligations: 1,
+            proved: 1,
+            trusted_exemptions: 0,
+        };
+    };
+
+    // Every registry obligation is verified locally and reported.
+    let base = fresh_dir("verify-locked");
+    let mut f = fixture();
+    publish_record(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[],
+        PLAIN_SRC,
+        &[],
+        claim_proved,
+    );
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    run_ok(&["fetch", "--manifest", m], &reg, &origin, &base.join("c"));
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    let out = run_ok(&["verify", "--locked", m], &reg, &origin, &base.join("c2"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("{symbol} -> proven")), "{stdout}");
+    assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
+
+    // The record claims every obligation proved; the code holds a refuted one.
+    let base = fresh_dir("verify-locked-liar");
+    let mut f = fixture();
+    publish_record(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[],
+        REFUTED_SRC,
+        &[],
+        claim_proved,
+    );
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    seed_lock(&f, &reg, &manifest, &base.join("seed-cache"));
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    let out = trout(
+        &["verify", "--locked", m],
+        &origin,
+        Some(&reg.anchor),
+        &base.join("c"),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "refuted obligation verified:\n{stdout}"
+    );
+    assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
+    assert!(stderr(&out).contains("V0104"), "{}", stderr(&out));
+    assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
 }

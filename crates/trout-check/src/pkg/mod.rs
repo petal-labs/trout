@@ -1,5 +1,6 @@
 //! Capability-gated, deterministic package management (`trout.toml` + `trout.lock`).
 
+pub mod atomic;
 pub mod bind;
 pub mod edit;
 pub mod lockfile;
@@ -9,6 +10,7 @@ pub mod semver;
 pub mod source;
 pub mod workspace;
 
+pub use atomic::write_atomic;
 pub use bind::{display_pkg_symbol, qualified_pkg_symbol};
 pub use edit::{format_dep_entry, remove_dependency_from_toml, upsert_dependency_in_toml};
 pub use lockfile::{LOCKFILE_RESOLVER, LOCKFILE_VERSION, LockedPackage, Lockfile};

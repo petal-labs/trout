@@ -60,6 +60,15 @@ pub fn global_cache_dir(fallback_root: Option<&Path>) -> PathBuf {
 ///
 /// Rejects symlinks escaping the package root (`E0164`).
 pub fn compute_tree_merkle_hash(pkg_dir: &Path) -> Result<String, ManifestError> {
+    compute_tree_merkle_hash_with_manifest(pkg_dir, None)
+}
+
+/// [`compute_tree_merkle_hash`] as if the package's own `trout.toml` held `manifest`
+/// (when given): the hash a pending manifest edit will have once it is written.
+pub fn compute_tree_merkle_hash_with_manifest(
+    pkg_dir: &Path,
+    manifest: Option<&[u8]>,
+) -> Result<String, ManifestError> {
     let root = pkg_dir.canonicalize().map_err(|e| ManifestError {
         code: "E0150",
         message: format!(
@@ -69,6 +78,12 @@ pub fn compute_tree_merkle_hash(pkg_dir: &Path) -> Result<String, ManifestError>
     })?;
     let mut leaves: BTreeMap<String, String> = BTreeMap::new();
     collect_source_files(&root, &root, &mut leaves)?;
+    if let Some(bytes) = manifest {
+        leaves.insert(
+            "trout.toml".to_string(),
+            file_leaf_hash("trout.toml", bytes),
+        );
+    }
 
     let mut merkle = Sha256::new();
     merkle.update(b"trout-tree-merkle-v1\0");
@@ -169,16 +184,22 @@ fn collect_source_files(
                 code: "E0150",
                 message: format!("failed reading `{}`: {e}", path.display()),
             })?;
-            let mut fh = Sha256::new();
-            fh.update(b"trout-file-v1\0");
-            fh.update(rel.as_bytes());
-            fh.update(b"\0");
-            fh.update(&(bytes.len() as u64).to_le_bytes());
-            fh.update(&bytes);
-            leaves.insert(rel, format!("sha256:{}", fh.finalize_hex()));
+            let leaf = file_leaf_hash(&rel, &bytes);
+            leaves.insert(rel, leaf);
         }
     }
     Ok(())
+}
+
+/// The Merkle leaf of the file at package-relative path `rel` holding `bytes`.
+fn file_leaf_hash(rel: &str, bytes: &[u8]) -> String {
+    let mut fh = Sha256::new();
+    fh.update(b"trout-file-v1\0");
+    fh.update(rel.as_bytes());
+    fh.update(b"\0");
+    fh.update(&(bytes.len() as u64).to_le_bytes());
+    fh.update(bytes);
+    format!("sha256:{}", fh.finalize_hex())
 }
 
 fn collect_proof_files(

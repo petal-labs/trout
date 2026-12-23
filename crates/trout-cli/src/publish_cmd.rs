@@ -105,12 +105,14 @@ fn parse_cvc5_version(output: &str) -> Option<String> {
         .then(|| version.to_string())
 }
 
+/// The diagnostic for a missing cvc5.
+pub(crate) const CVC5_MISSING: &str =
+    "cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`";
+
 /// The version of the cvc5 the verifier itself would use, from `cvc5 --version`.
 fn cvc5_version() -> Result<String, String> {
     let Some(cvc5) = discover_cvc5() else {
-        return Err(
-            "cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`".to_string(),
-        );
+        return Err(CVC5_MISSING.to_string());
     };
     let out = Command::new(&cvc5)
         .arg("--version")

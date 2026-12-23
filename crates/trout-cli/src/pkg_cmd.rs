@@ -6,11 +6,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use trout_check::pkg::{
-    Lockfile, MvsMode, ResolveOptions, ResolvedPackage, ResolvedWorkspace,
+    Lockfile, MvsMode, ResolveOptions, ResolvedPackage, ResolvedWorkspace, display_pkg_symbol,
     remove_dependency_from_toml, resolve_workspace, upsert_dependency_in_toml, vendor_workspace,
+    write_atomic,
 };
-use trout_check::{AMBIENT_EFFECTS, DependencySource, DependencySpec, TroutManifest};
-use trout_kernel::JsonVal;
+use trout_check::{
+    AMBIENT_EFFECTS, CheckOptions, DependencySource, DependencySpec, ManifestError, TroutManifest,
+};
+use trout_db::TroutDb;
+use trout_kernel::{JsonVal, ProofStatus};
+use trout_syntax::ast::{ImplMemberKind, TopItemKind};
+use trout_verify::smt::cvc5_available;
+use trout_verify::{ObligationResult, VerificationReport};
 
 fn default_manifest(explicit: Option<PathBuf>) -> PathBuf {
     let p = explicit.unwrap_or_else(|| PathBuf::from("trout.toml"));
@@ -31,6 +38,217 @@ fn resolve_with_registry(
             .map_err(|e| e.to_string())?;
     }
     Ok(ws)
+}
+
+/// Resolves for a new lock and accepts the result only after every check passes, in order:
+/// resolution and materialization (without writing `trout.lock`), the checker, the record
+/// comparison, and local verification of every obligation of every registry package that
+/// is new or changed compared with the existing `trout.lock`. The caller writes the lock
+/// afterwards.
+fn resolve_and_accept(
+    manifest_path: &Path,
+    mut opts: ResolveOptions,
+) -> Result<ResolvedWorkspace, String> {
+    opts.write_lock = false;
+    opts.relock = true;
+    crate::registry_backend::with_registry(&mut opts);
+    let ws = resolve_workspace(manifest_path, &opts).map_err(|e| e.to_string())?;
+    let prev_lock = match fs::read_to_string(&ws.lockfile_path) {
+        Ok(text) => Some(Lockfile::parse_toml(&text).map_err(|e| e.to_string())?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "failed reading `{}`: {e}",
+                ws.lockfile_path.display()
+            ));
+        }
+    };
+    let registry_pkgs: BTreeSet<&str> = ws
+        .packages
+        .values()
+        .filter(|p| p.registry.is_some())
+        .map(|p| p.name.as_str())
+        .collect();
+    if registry_pkgs.is_empty() {
+        return Ok(ws);
+    }
+    let mut dbs = Vec::new();
+    for member in &ws.member_names {
+        let proj = ws.project_for_member(member).map_err(|e| e.to_string())?;
+        let mut db = TroutDb::new();
+        db.set_resolved_project(proj);
+        let checked = db.check(CheckOptions::default());
+        if !checked.diagnostics.is_empty() {
+            return Err(checked
+                .diagnostics
+                .iter()
+                .map(|d| format!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message))
+                .collect::<Vec<_>>()
+                .join("\n"));
+        }
+        dbs.push(db);
+    }
+    crate::registry_backend::compare_registry_packages(&ws.packages, opts.registry.as_ref())
+        .map_err(|e| e.to_string())?;
+
+    let mut pending: BTreeSet<&str> = registry_pkgs
+        .into_iter()
+        .filter(|name| registry_selection_changed(&ws.packages[*name], prev_lock.as_ref()))
+        .collect();
+    for db in &mut dbs {
+        let in_db: BTreeSet<&str> = db
+            .files()
+            .iter()
+            .filter_map(|f| f.package_id.as_deref())
+            .filter_map(|id| pending.get(id).copied())
+            .collect();
+        if in_db.is_empty() {
+            continue;
+        }
+        verify_registry_packages(db, &in_db).map_err(|e| e.to_string())?;
+        pending.retain(|name| !in_db.contains(name));
+    }
+    Ok(ws)
+}
+
+/// Whether `pkg`, a registry package, is selected at a release `prev_lock` does not pin.
+fn registry_selection_changed(pkg: &ResolvedPackage, prev_lock: Option<&Lockfile>) -> bool {
+    match prev_lock.and_then(|l| l.find_package(&pkg.name)) {
+        None => true,
+        Some(locked) => {
+            locked.version != pkg.version.to_string() || locked.registry != pkg.registry
+        }
+    }
+}
+
+/// Runs the local verifier over `db` and fails unless every obligation of the registry
+/// packages `pkgs` is proven. An obligation Tier 0 cannot decide fails with the
+/// cvc5-missing diagnostic (E0178) when no cvc5 is installed; any other `unknown` or
+/// `refuted` obligation fails with E0177. Both name the package, module, symbol and
+/// obligation.
+fn verify_registry_packages(db: &mut TroutDb, pkgs: &BTreeSet<&str>) -> Result<(), ManifestError> {
+    let owners = registry_symbol_owners(db, pkgs);
+    let reports = crate::verify_with_cache(db);
+    let mut failures: Vec<(SymbolOwner, &VerificationReport)> = reports
+        .iter()
+        .filter(|r| !r.overall.is_proven())
+        .filter_map(|r| Some((owner_of(&owners, pkgs, &r.symbol)?, r)))
+        .collect();
+    failures.sort_by(|a, b| a.0.cmp(&b.0));
+    let Some((owner, report)) = failures.first() else {
+        return Ok(());
+    };
+    let obligation = report.obligations.iter().find(|o| !o.status.is_proven());
+    let (code, kind, message, status) = match obligation {
+        Some(ob) => (ob.code, ob.kind, ob.message.as_str(), &ob.status),
+        None => ("-", "cached verdict", "", &report.overall),
+    };
+    let SymbolOwner {
+        package,
+        module,
+        symbol,
+    } = owner;
+    if obligation.is_some_and(needs_tier1) && !cvc5_available() {
+        return Err(ManifestError {
+            code: "E0178",
+            message: format!(
+                "{}: required to verify registry package `{package}` (module `{module}`, symbol `{symbol}`, obligation {code} ({kind}))",
+                crate::publish_cmd::CVC5_MISSING
+            ),
+        });
+    }
+    let detail = if message.is_empty() {
+        String::new()
+    } else {
+        format!(": {message}")
+    };
+    Err(ManifestError {
+        code: "E0177",
+        message: format!(
+            "registry package `{package}` failed local verification: module `{module}`, symbol `{symbol}`, obligation {code} ({kind}) is {}{detail}",
+            status.tag()
+        ),
+    })
+}
+
+/// An obligation that Tier 0 left undecided and only Tier 1 (cvc5) can decide.
+fn needs_tier1(ob: &ObligationResult) -> bool {
+    ob.code == "V0402" && matches!(ob.status, ProofStatus::Unknown { .. })
+}
+
+/// Where a verified symbol comes from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SymbolOwner {
+    package: String,
+    module: String,
+    symbol: String,
+}
+
+/// The verifier's symbol names for the functions of packages `pkgs` in `db`, with the
+/// package, module and readable symbol each belongs to.
+fn registry_symbol_owners(db: &TroutDb, pkgs: &BTreeSet<&str>) -> BTreeMap<String, SymbolOwner> {
+    let mut owners = BTreeMap::new();
+    for file in db.files() {
+        let Some(pkg) = file.package_id.as_deref().filter(|p| pkgs.contains(p)) else {
+            continue;
+        };
+        for item in &file.items {
+            let names: Vec<String> = match &item.kind {
+                TopItemKind::Fn(decl) => vec![decl.sig.name.clone()],
+                TopItemKind::Impl(imp) => imp
+                    .members
+                    .iter()
+                    .filter_map(|m| match &m.kind {
+                        ImplMemberKind::Fn(decl) => {
+                            Some(format!("{}::{}", imp.path.display_str(), decl.sig.name))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => continue,
+            };
+            for name in names {
+                let shown = display_pkg_symbol(&name, Some(pkg));
+                let (module, symbol) = shown
+                    .rsplit_once("::")
+                    .map(|(m, s)| (m.to_string(), s.to_string()))
+                    .unwrap_or_else(|| (pkg.to_string(), shown.clone()));
+                owners.insert(
+                    name,
+                    SymbolOwner {
+                        package: pkg.to_string(),
+                        module,
+                        symbol,
+                    },
+                );
+            }
+        }
+    }
+    owners
+}
+
+/// The owner of the report for `symbol`: a function of one of `pkgs`, or a bundled proof
+/// rejection reported as `<package>::<item>`.
+fn owner_of(
+    owners: &BTreeMap<String, SymbolOwner>,
+    pkgs: &BTreeSet<&str>,
+    symbol: &str,
+) -> Option<SymbolOwner> {
+    if let Some(owner) = owners.get(symbol) {
+        return Some(owner.clone());
+    }
+    let (pkg, item) = symbol.split_once("::")?;
+    pkgs.contains(pkg).then(|| SymbolOwner {
+        package: pkg.to_string(),
+        module: pkg.to_string(),
+        symbol: item.to_string(),
+    })
+}
+
+/// Writes `trout.lock` by atomic replace.
+fn write_lock(ws: &ResolvedWorkspace) -> Result<(), String> {
+    write_atomic(&ws.lockfile_path, ws.lockfile.to_toml().as_bytes())
+        .map_err(|e| format!("failed writing `{}`: {e}", ws.lockfile_path.display()))
 }
 
 fn pkg_to_json(pkg: &ResolvedPackage) -> JsonVal {
@@ -278,28 +496,48 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
-    if let Err(e) = fs::write(&manifest_path, &updated_toml) {
-        eprintln!("error writing `{}`: {e}", manifest_path.display());
-        return ExitCode::FAILURE;
-    }
-
+    // The edit is resolved in memory; `trout.toml` and `trout.lock` are written together
+    // only once every check has passed.
+    let override_path = match manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+    {
+        Ok(dir) => dir.join("trout.toml"),
+        Err(e) => {
+            eprintln!("error locating `{}`: {e}", manifest_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
     let opts = ResolveOptions {
         offline,
         include_dev_deps: dev,
         cache_dir,
         force_fetch: !offline,
-        write_lock: true,
+        manifest_override: Some((override_path, updated_toml.clone())),
         ..ResolveOptions::default()
     };
-    let ws = match resolve_with_registry(&manifest_path, opts, true) {
+    let ws = match resolve_and_accept(&manifest_path, opts) {
         Ok(ws) => ws,
         Err(e) => {
-            // Roll back trout.toml so failed `trout add` never leaves a broken manifest.
-            let _ = fs::write(&manifest_path, orig_toml);
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
+    if let Err(e) = write_atomic(&manifest_path, updated_toml.as_bytes()) {
+        eprintln!("error writing `{}`: {e}", manifest_path.display());
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = write_lock(&ws) {
+        // Restore trout.toml so a failed `trout add` changes nothing.
+        let restored = write_atomic(&manifest_path, orig_toml.as_bytes());
+        eprintln!("error: {e}");
+        if let Err(r) = restored {
+            eprintln!("error restoring `{}`: {r}", manifest_path.display());
+        }
+        return ExitCode::FAILURE;
+    }
 
     let target_pkg = spec.target_package_name();
     let resolved_pkg = ws.packages.get(target_pkg).or_else(|| {
@@ -539,17 +777,20 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
         mode,
         upgrade_targets: targets,
         force_fetch: !offline,
-        write_lock: true,
         ..ResolveOptions::default()
     };
 
-    let ws = match resolve_with_registry(&manifest_path, opts, true) {
+    let ws = match resolve_and_accept(&manifest_path, opts) {
         Ok(ws) => ws,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
+    if let Err(e) = write_lock(&ws) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
 
     let mut changes: Vec<JsonVal> = Vec::new();
     for pkg in ws.packages.values() {
@@ -654,10 +895,15 @@ pub(crate) fn cmd_fetch(args: &[String]) -> ExitCode {
         locked,
         cache_dir,
         force_fetch: !offline && !locked,
-        write_lock: !locked,
         ..ResolveOptions::default()
     };
-    let ws = match resolve_with_registry(&manifest_path, opts, true) {
+    // `--locked` authenticates and materializes exactly the lock and never writes it.
+    let resolved = if locked {
+        resolve_with_registry(&manifest_path, opts, true)
+    } else {
+        resolve_and_accept(&manifest_path, opts).and_then(|ws| write_lock(&ws).map(|()| ws))
+    };
+    let ws = match resolved {
         Ok(ws) => ws,
         Err(e) => {
             eprintln!("error: {e}");

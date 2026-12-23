@@ -6,6 +6,7 @@ use crate::manifest::{
     DependencySource, DependencySpec, FfiLibDescriptor, ManifestError, ResolvedProject,
     TroutManifest, visit_local_module,
 };
+use crate::pkg::atomic::write_atomic;
 use crate::pkg::bind::{BoundUnit, link_packages};
 use crate::pkg::lockfile::{LockedPackage, Lockfile};
 use crate::pkg::mvs::{
@@ -15,8 +16,9 @@ use crate::pkg::mvs::{
 use crate::pkg::registry::{DeclaredSurface, RegistryBackend, RegistryVersion};
 use crate::pkg::semver::{SemVer, VersionReq};
 use crate::pkg::source::{
-    GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash, copy_package_tree,
-    global_cache_dir, validate_no_build_scripts,
+    GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash,
+    compute_tree_merkle_hash_with_manifest, copy_package_tree, global_cache_dir,
+    validate_no_build_scripts,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,7 +37,15 @@ pub struct ResolveOptions {
     pub mode: MvsMode,
     pub upgrade_targets: BTreeSet<String>,
     pub force_fetch: bool,
+    /// Writes `trout.lock` (by atomic replace) at the end of a successful resolution.
     pub write_lock: bool,
+    /// Resolves for a new lock without writing it: the existing lock still pins releases
+    /// for selection, but the result is not required to match it. The caller writes
+    /// `ResolvedWorkspace::lockfile` once its own checks pass.
+    pub relock: bool,
+    /// Replaces one `trout.toml` with this text for the resolution: `(canonical path,
+    /// text)`. Lets a pending manifest edit be resolved before it is written.
+    pub manifest_override: Option<(PathBuf, String)>,
     pub target_package: Option<String>,
     /// Serves registry dependencies; without one they resolve only from `vendor/`.
     pub registry: Option<Arc<dyn RegistryBackend>>,
@@ -57,6 +67,11 @@ impl std::fmt::Debug for ResolveOptions {
             .field("upgrade_targets", &self.upgrade_targets)
             .field("force_fetch", &self.force_fetch)
             .field("write_lock", &self.write_lock)
+            .field("relock", &self.relock)
+            .field(
+                "manifest_override",
+                &self.manifest_override.as_ref().map(|(p, _)| p),
+            )
             .field("target_package", &self.target_package)
             .field(
                 "registry",
@@ -78,6 +93,8 @@ impl Default for ResolveOptions {
             upgrade_targets: BTreeSet::new(),
             force_fetch: false,
             write_lock: false,
+            relock: false,
+            manifest_override: None,
             target_package: None,
             registry: None,
             registry_pins: BTreeMap::new(),
@@ -303,6 +320,22 @@ pub fn find_enclosing_workspace(pkg_dir: &Path) -> Result<Option<PathBuf>, Manif
     Ok(None)
 }
 
+/// The text of the manifest at `path`: `opts.manifest_override` when it names `path`,
+/// otherwise the file on disk.
+fn read_manifest_src(path: &Path, opts: &ResolveOptions) -> std::io::Result<String> {
+    manifest_src_with(path, opts.manifest_override.as_ref())
+}
+
+fn manifest_src_with(
+    path: &Path,
+    manifest_override: Option<&(PathBuf, String)>,
+) -> std::io::Result<String> {
+    match manifest_override {
+        Some((over, text)) if over == path => Ok(text.clone()),
+        _ => fs::read_to_string(path),
+    }
+}
+
 /// Resolves an entire Trout workspace or standalone package with dependencies.
 pub fn resolve_workspace(
     manifest_or_dir: &Path,
@@ -338,7 +371,7 @@ pub fn resolve_workspace(
             (input_canon_dir.join("trout.toml"), input_canon_dir.clone())
         };
 
-    let root_src = fs::read_to_string(&ws_manifest_path).map_err(|e| ManifestError {
+    let root_src = read_manifest_src(&ws_manifest_path, opts).map_err(|e| ManifestError {
         code: "E0148",
         message: format!("failed reading `{}`: {e}", ws_manifest_path.display()),
     })?;
@@ -384,10 +417,11 @@ pub fn resolve_workspace(
                     code: "E0148",
                     message: format!("workspace member `{rel}` not found: {e}"),
                 })?;
-            let msrc = fs::read_to_string(mdir.join("trout.toml")).map_err(|e| ManifestError {
-                code: "E0148",
-                message: format!("failed reading member `{rel}/trout.toml`: {e}"),
-            })?;
+            let msrc =
+                read_manifest_src(&mdir.join("trout.toml"), opts).map_err(|e| ManifestError {
+                    code: "E0148",
+                    message: format!("failed reading member `{rel}/trout.toml`: {e}"),
+                })?;
             let m = TroutManifest::parse_toml(&msrc)?;
             validate_no_build_scripts(&mdir, &m.package_name)?;
             if member_dirs.contains_key(&m.package_name) {
@@ -439,6 +473,7 @@ pub fn resolve_workspace(
         registry: opts.registry.clone(),
         registry_pins: opts.registry_pins.clone(),
         registry_declared: BTreeMap::new(),
+        manifest_override: opts.manifest_override.clone(),
     };
 
     // Build root MVS edges from all workspace members (and root dependencies)
@@ -621,7 +656,12 @@ pub fn resolve_workspace(
             },
         );
 
-        let source_hash = compute_tree_merkle_hash(&pkg_dir)?;
+        let pending_manifest = opts
+            .manifest_override
+            .as_ref()
+            .filter(|(path, _)| *path == pkg_dir.join("trout.toml"))
+            .map(|(_, text)| text.as_bytes());
+        let source_hash = compute_tree_merkle_hash_with_manifest(&pkg_dir, pending_manifest)?;
         let proof_bundle_hash = compute_proof_bundle_hash(&pkg_dir)?;
         let spec_closure_hash = compute_package_spec_closure(&pkg_dir, &verifier_policy)?;
 
@@ -723,17 +763,21 @@ pub fn resolve_workspace(
     let computed_lock = Lockfile::from_packages(locked_entries);
 
     // Verify existing trout.lock when not explicitly writing/updating it
-    let updating =
-        opts.write_lock || opts.mode == MvsMode::UpgradeAll || !opts.upgrade_targets.is_empty();
+    let updating = opts.write_lock
+        || opts.relock
+        || opts.mode == MvsMode::UpgradeAll
+        || !opts.upgrade_targets.is_empty();
     if let Some(prev_lock) = &existing_lock
         && !updating
     {
         verify_resolved_against_lock(&resolved_packages, prev_lock, opts.locked)?;
     }
     if opts.write_lock {
-        fs::write(&lockfile_path, computed_lock.to_toml()).map_err(|e| ManifestError {
-            code: "L0201",
-            message: format!("failed writing `{}`: {e}", lockfile_path.display()),
+        write_atomic(&lockfile_path, computed_lock.to_toml().as_bytes()).map_err(|e| {
+            ManifestError {
+                code: "L0201",
+                message: format!("failed writing `{}`: {e}", lockfile_path.display()),
+            }
         })?;
     }
 
@@ -1290,9 +1334,16 @@ struct FsGitProvider {
     registry: Option<Arc<dyn RegistryBackend>>,
     registry_pins: BTreeMap<String, (SemVer, RegistryPin)>,
     registry_declared: BTreeMap<(String, SemVer), DeclaredSurface>,
+    /// `ResolveOptions::manifest_override`.
+    manifest_override: Option<(PathBuf, String)>,
 }
 
 impl FsGitProvider {
+    /// The text of the manifest at `path`, honoring the manifest override.
+    fn manifest_src(&self, path: &Path) -> std::io::Result<String> {
+        manifest_src_with(path, self.manifest_override.as_ref())
+    }
+
     /// The version and digests a registry package is pinned to: by its `trout.lock` entry,
     /// or, when the lock has no registry entry for it, by `ResolveOptions.registry_pins`.
     fn registry_pin(&self, package: &str, registry_id: &str) -> Option<(SemVer, RegistryPin)> {
@@ -1318,10 +1369,12 @@ impl FsGitProvider {
         if let Some(m) = self.loaded_manifests.get(&canon) {
             return Ok(m.clone());
         }
-        let src = fs::read_to_string(canon.join("trout.toml")).map_err(|e| ManifestError {
-            code: "E0148",
-            message: format!("failed reading `{}/trout.toml`: {e}", canon.display()),
-        })?;
+        let src = self
+            .manifest_src(&canon.join("trout.toml"))
+            .map_err(|e| ManifestError {
+                code: "E0148",
+                message: format!("failed reading `{}/trout.toml`: {e}", canon.display()),
+            })?;
         let m = TroutManifest::parse_toml(&src)?;
         validate_no_build_scripts(&canon, &m.package_name)?;
         self.loaded_manifests.insert(canon, m.clone());
