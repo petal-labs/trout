@@ -45,6 +45,15 @@ impl VirtualFs {
             .filter(move |p| p.parent() == Some(path))
     }
 
+    fn create_dir_all(&mut self, path: &Path) -> Option<()> {
+        if path.ancestors().any(|p| self.files.contains_key(p)) {
+            return None;
+        }
+        self.directories
+            .extend(path.ancestors().map(Path::to_owned));
+        Some(())
+    }
+
     fn unlink(&mut self, path: &Path, handles: &mut Handles) -> Option<()> {
         let data = self.files.remove(path)?;
         let mut inode = None;
@@ -73,11 +82,7 @@ impl VirtualFs {
                 self.directories.insert(path.to_owned());
                 Some(0)
             }
-            Op::FileMkdirAll if !path.ancestors().any(|p| self.files.contains_key(p)) => {
-                self.directories
-                    .extend(path.ancestors().map(Path::to_owned));
-                Some(0)
-            }
+            Op::FileMkdirAll => self.create_dir_all(path).map(|()| 0),
             Op::FileRemoveFile => self.unlink(path, handles).map(|()| 0),
             Op::FileRemoveDir if parent_exists && dir && self.children(path).next().is_none() => {
                 self.directories.remove(path);
@@ -208,8 +213,17 @@ impl FileTable {
                 return None;
             }
             let path = Self::virtual_path(path);
-            if !fs.directories.contains(path.parent()?) || fs.directories.contains(&path) {
+            if fs.directories.contains(&path) {
                 return None;
+            }
+            let parent = path.parent()?;
+            if !fs.directories.contains(parent) {
+                // The original simulated fs::create accepted nested paths. Make
+                // those implicit directories visible to metadata and listings.
+                if mode != Op::FileCreate {
+                    return None;
+                }
+                fs.create_dir_all(parent)?;
             }
             match mode {
                 Op::FileOpen if !fs.files.contains_key(&path) => return None,
@@ -854,6 +868,24 @@ mod tests {
         assert_eq!(files.active(), 1);
         assert_eq!(files.read(reader, &mut buf), None);
         assert!(files.close(other));
+    }
+
+    #[test]
+    fn simulated_create_materializes_nested_parents() {
+        let mut files = FileTable::simulated();
+        let file = files.open(b"/work/session/state", true, 1).unwrap();
+        assert_eq!(files.write(file, b"ready"), Some(5));
+        assert!(files.close(file));
+        for path in [b"/work".as_slice(), b"/work/session".as_slice()] {
+            assert_eq!(files.input(Op::FileIsDir as i64, path, 0, 0), 1);
+        }
+        let reader = files.open(b"/work/session/state", false, 1).unwrap();
+        let mut buf = [0; 5];
+        assert_eq!(files.read(reader, &mut buf), Some(5));
+        assert_eq!(&buf, b"ready");
+        assert!(files.close(reader));
+        assert!(files.open(b"/work/session/state/child", true, 1).is_none());
+        assert_eq!(files.active(), 0);
     }
 
     #[test]
