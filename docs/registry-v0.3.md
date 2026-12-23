@@ -192,10 +192,10 @@ version or changing its `record_sha256` is rejected. Owners may change only as �
 | `spec_closure_hash` | `sha256:<hex>` transitive spec closure, as in `trout.lock`. |
 | `proof_manifest` | `{sha256, size}` of bundled proof certificates, or `null` for explicit absence. |
 | `toolchain`, `verifier_profile` | Toolchain and verifier profile that produced the release. |
-| `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...). |
-| `ffi` | Sorted native libraries; requires the `FFI` effect. |
-| `unverified` | Sorted `@unverified` module paths. |
-| `proof_counts` | `{obligations, proved, trusted_exemptions}`. Exemptions are never counted as proved; `proved + trusted_exemptions ≤ obligations`. |
+| `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...), excluding `@test` and `@sim_test` functions. |
+| `ffi` | Sorted FFI surface: `[ffi.<name>]` table names plus `trusted extern` function symbols; requires the `FFI` effect. |
+| `unverified` | Sorted qualified names of `@unverified` functions. |
+| `proof_counts` | `{obligations, proved, trusted_exemptions}`. `trusted_exemptions` counts `@unverified` functions and `trusted extern` functions, whose contracts are assumed; each is also counted in `obligations` and never as proved, so `proved + trusted_exemptions ≤ obligations`. |
 
 Publisher proof counts are statements, not proof: consumers check bundled certificates
 locally and run `trout-verify` for anything uncovered (see #30).

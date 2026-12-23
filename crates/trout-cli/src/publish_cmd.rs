@@ -17,6 +17,7 @@ use trout_lsp::json_rpc::{json_obj_get, json_str, parse_json};
 use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::model::ProofCounts;
 use trout_registry::publish::{DerivedSummary, PUBLIC_REGISTRY_ID, Staged, build_record, stage};
+use trout_syntax::{ast::TopItemKind, parse_source};
 use trout_verify::smt::discover_cvc5;
 
 /// The commit this binary was built from, or `unknown`.
@@ -193,16 +194,18 @@ fn run_trout(exe: &Path, dir: &Path, args: &[&str], log: &mut String) -> Run {
     }
 }
 
-/// Proof counts from `trout verify --json`: every obligation, and those proven.
-fn proof_counts(verify_json: &str) -> Result<ProofCounts, String> {
+/// Proof counts from `trout verify --json` plus the trusted exemptions from the trust
+/// audit. Exemptions are counted as obligations but never as proved, so
+/// `proved + trusted_exemptions <= obligations`.
+fn proof_counts(verify_json: &str, trusted_exemptions: u64) -> Result<ProofCounts, String> {
     let doc = parse_json(verify_json).map_err(|e| format!("verify output is not JSON: {e}"))?;
     let Some(JsonVal::Array(reports)) = json_obj_get(&doc, "reports") else {
         return Err("verify output has no `reports`".to_string());
     };
     let mut counts = ProofCounts {
-        obligations: 0,
+        obligations: trusted_exemptions,
         proved: 0,
-        trusted_exemptions: 0,
+        trusted_exemptions,
     };
     for report in reports {
         let Some(JsonVal::Array(obligations)) = json_obj_get(report, "obligations") else {
@@ -218,17 +221,52 @@ fn proof_counts(verify_json: &str) -> Result<ProofCounts, String> {
     Ok(counts)
 }
 
-/// Effect names (without pool arguments) from `trout query effects --json`.
-fn effect_names(effects_json: &str) -> Result<Vec<String>, String> {
+/// Names of the `@test` and `@sim_test` functions in the extracted package. They ship as
+/// source but are not part of what consumers call.
+fn test_fn_names(extracted: &Path) -> Result<BTreeSet<String>, String> {
+    let mut files = Vec::new();
+    tr_files(extracted, "", &mut files)?;
+    let mut names = BTreeSet::new();
+    for rel in &files {
+        let path = extracted.join(rel);
+        let src = fs::read_to_string(&path).map_err(|e| format!("cannot read `{rel}`: {e}"))?;
+        let ast = parse_source(&src)
+            .map_err(|e| format!("parse error in `{rel}` ({}): {}", e.code, e.message))?;
+        for item in &ast.items {
+            if let TopItemKind::Fn(f) = &item.kind
+                && item
+                    .attrs
+                    .iter()
+                    .any(|a| a.name == "test" || a.name == "sim_test")
+            {
+                names.insert(f.sig.name.clone());
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Effect names (without pool arguments) from `trout query effects --json`, leaving out the
+/// functions in `tests`. Every test function must appear in the map, so a change in how
+/// symbols are named cannot silently publish test-only effects.
+fn effect_names(effects_json: &str, tests: &BTreeSet<String>) -> Result<Vec<String>, String> {
     let doc = parse_json(effects_json).map_err(|e| format!("effects output is not JSON: {e}"))?;
     let JsonVal::Object(map) = doc else {
         return Err("effects output is not an object".to_string());
     };
+    if let Some(missing) = tests.iter().find(|t| !map.contains_key(*t)) {
+        return Err(format!(
+            "test function `{missing}` is missing from the effects query"
+        ));
+    }
     let mut names = BTreeSet::new();
-    for effs in map.values() {
+    for (symbol, effs) in &map {
         let JsonVal::Array(effs) = effs else {
             return Err("effects output has a non-array entry".to_string());
         };
+        if tests.contains(symbol) {
+            continue;
+        }
         for e in effs {
             let Some(text) = json_str(e) else {
                 return Err("effects output has a non-string effect".to_string());
@@ -240,13 +278,26 @@ fn effect_names(effects_json: &str) -> Result<Vec<String>, String> {
     Ok(names.into_iter().collect())
 }
 
-/// FFI library names and `@unverified` symbols from `trout query trust-audit --json`.
-fn trust_lists(audit_json: &str) -> Result<(Vec<String>, Vec<String>), String> {
+/// What the trust audit says a release trusts rather than proves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrustSummary {
+    /// `[ffi.<name>]` table names and trusted extern symbols.
+    ffi: Vec<String>,
+    /// Qualified names of `@unverified` functions.
+    unverified: Vec<String>,
+    /// `@unverified` functions plus trusted extern functions: contracts assumed, not proved.
+    trusted_exemptions: u64,
+}
+
+/// Reads `trout query trust-audit --json`. An entry of a kind this toolchain does not know
+/// is an error: the record must not understate what is trusted.
+fn trust_summary(audit_json: &str) -> Result<TrustSummary, String> {
     let doc = parse_json(audit_json).map_err(|e| format!("trust-audit output is not JSON: {e}"))?;
     let JsonVal::Array(entries) = doc else {
         return Err("trust-audit output is not an array".to_string());
     };
     let mut ffi = BTreeSet::new();
+    let mut trusted_externs = BTreeSet::new();
     let mut unverified = BTreeSet::new();
     for entry in &entries {
         let kind = json_obj_get(entry, "kind").and_then(json_str);
@@ -259,13 +310,27 @@ fn trust_lists(audit_json: &str) -> Result<(Vec<String>, Vec<String>), String> {
                 let name = symbol.rsplit_once("::ffi::").map_or(symbol, |(_, n)| n);
                 ffi.insert(name.to_string());
             }
+            "trusted_ffi" => {
+                ffi.insert(symbol.to_string());
+                trusted_externs.insert(symbol.to_string());
+            }
             "unverified" => {
                 unverified.insert(symbol.to_string());
             }
-            _ => {}
+            // A verified caller of an `@unverified` function: the callee is already listed.
+            "transitively_tainted" => {}
+            other => {
+                return Err(format!(
+                    "trust audit has an entry of unknown kind `{other}` (`{symbol}`)"
+                ));
+            }
         }
     }
-    Ok((ffi.into_iter().collect(), unverified.into_iter().collect()))
+    Ok(TrustSummary {
+        trusted_exemptions: (trusted_externs.len() + unverified.len()) as u64,
+        ffi: ffi.into_iter().collect(),
+        unverified: unverified.into_iter().collect(),
+    })
 }
 
 /// Names of dependencies that need the registry resolver (#33), from the extracted manifest.
@@ -493,14 +558,15 @@ fn derive_summary(
     if !audit_run.ok {
         return Err("`trout query trust-audit` failed".to_string());
     }
-    let (ffi, unverified) = trust_lists(&audit_run.stdout)?;
+    let trust = trust_summary(&audit_run.stdout)?;
+    let tests = test_fn_names(extracted)?;
     Ok(DerivedSummary {
         source_tree_hash,
         spec_closure_hash,
-        effects: effect_names(&effects_run.stdout)?,
-        ffi,
-        unverified,
-        proof_counts: proof_counts(verify_stdout)?,
+        effects: effect_names(&effects_run.stdout, &tests)?,
+        proof_counts: proof_counts(verify_stdout, trust.trusted_exemptions)?,
+        ffi: trust.ffi,
+        unverified: trust.unverified,
         toolchain: String::new(),
         verifier_profile: String::new(),
     })
@@ -999,30 +1065,62 @@ mod tests {
     }
 
     #[test]
-    fn proof_counts_sum_obligations() {
+    fn proof_counts_sum_obligations_and_exemptions() {
         let json = r#"{"reports":[{"obligations":[{"status":"proven"},{"status":"unknown"}]},{"obligations":[]},{"obligations":[{"status":"proven"}]}]}"#;
         assert_eq!(
-            proof_counts(json).unwrap(),
+            proof_counts(json, 0).unwrap(),
             ProofCounts {
                 obligations: 3,
                 proved: 2,
                 trusted_exemptions: 0
             }
         );
-    }
-
-    #[test]
-    fn effect_names_drop_pool_arguments() {
-        let json = r#"{"a":["Alloc(p)","IO"],"b":["Mem","IO"],"c":[]}"#;
-        assert_eq!(effect_names(json).unwrap(), vec!["Alloc", "IO", "Mem"]);
-    }
-
-    #[test]
-    fn trust_lists_pick_ffi_libraries_and_unverified_symbols() {
-        let json = r#"[{"symbol":"pkg::ffi::zlib","kind":"ffi_lib","detail":""},{"symbol":"raw","kind":"unverified","detail":""},{"symbol":"caller","kind":"transitively_tainted","detail":""}]"#;
+        let counts = proof_counts(json, 2).unwrap();
         assert_eq!(
-            trust_lists(json).unwrap(),
-            (vec!["zlib".to_string()], vec!["raw".to_string()])
+            counts,
+            ProofCounts {
+                obligations: 5,
+                proved: 2,
+                trusted_exemptions: 2
+            }
         );
+        assert!(counts.proved + counts.trusted_exemptions <= counts.obligations);
+    }
+
+    #[test]
+    fn effect_names_drop_pool_arguments_and_tests() {
+        let json = r#"{"a":["Alloc(p)","IO"],"b":["Mem","IO"],"c":[],"t":["Net"]}"#;
+        let none = BTreeSet::new();
+        assert_eq!(
+            effect_names(json, &none).unwrap(),
+            vec!["Alloc", "IO", "Mem", "Net"]
+        );
+        let tests: BTreeSet<String> = ["t".to_string()].into();
+        assert_eq!(
+            effect_names(json, &tests).unwrap(),
+            vec!["Alloc", "IO", "Mem"]
+        );
+        let unknown: BTreeSet<String> = ["missing".to_string()].into();
+        assert!(effect_names(json, &unknown).is_err());
+    }
+
+    #[test]
+    fn trust_summary_lists_ffi_and_unverified_and_counts_exemptions() {
+        let json = r#"[{"symbol":"pkg::ffi::zlib","kind":"ffi_lib","detail":""},{"symbol":"native_hook","kind":"trusted_ffi","detail":""},{"symbol":"raw","kind":"unverified","detail":""},{"symbol":"caller","kind":"transitively_tainted","detail":""}]"#;
+        assert_eq!(
+            trust_summary(json).unwrap(),
+            TrustSummary {
+                ffi: vec!["native_hook".to_string(), "zlib".to_string()],
+                unverified: vec!["raw".to_string()],
+                trusted_exemptions: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn trust_summary_rejects_unknown_kinds() {
+        let json = r#"[{"symbol":"x","kind":"something_new","detail":""}]"#;
+        let err = trust_summary(json).unwrap_err();
+        assert!(err.contains("unknown kind `something_new`"), "{err}");
     }
 }

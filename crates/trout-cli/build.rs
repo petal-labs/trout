@@ -102,6 +102,11 @@ fn emit_build_commit() {
     if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
         watched.push(packed);
     }
+    // The HEAD reflog is appended on every commit, checkout and reset, including when the
+    // branch ref lives only in packed-refs or a reftable and no loose ref file exists yet.
+    if let Some(reflog) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
+        watched.push(reflog);
+    }
     for path in watched {
         if std::path::Path::new(&path).exists() {
             println!("cargo:rerun-if-changed={path}");

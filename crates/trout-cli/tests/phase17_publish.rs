@@ -355,3 +355,117 @@ fn version_prints_toolchain_string() {
     let expected = format!("trout {}+", env!("CARGO_PKG_VERSION"));
     assert!(text.trim().starts_with(&expected), "{text}");
 }
+
+/// A standalone package in a fresh directory with the given manifest tail and `src/lib.tr`.
+fn package_with(label: &str, manifest_tail: &str, lib: &str) -> PathBuf {
+    let dir = scratch(label).join("trust-demo");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("trout.toml"),
+        format!(
+            "[package]\nname = \"trust-demo\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n{manifest_tail}"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.tr"), lib).unwrap();
+    dir
+}
+
+const UNVERIFIED_LIB: &str = "@unverified
+pub fn raw(x: i64) -> i64 {
+    x
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@test
+fn noisy() ! IO {
+    assert(add(1, 2) == 3)
+}
+";
+
+fn int_field(v: &JsonVal, key: &str) -> i128 {
+    match json_obj_get(v, key) {
+        Some(JsonVal::Int(n)) => *n,
+        other => panic!("`{key}` is not an integer: {other:?}"),
+    }
+}
+
+#[test]
+fn trusted_extern_is_listed_as_ffi() {
+    if skip_without_cvc5("trusted_extern_is_listed_as_ffi") {
+        return;
+    }
+    let dir = package_with(
+        "trusted-extern",
+        "\n[trust]\npackages = [\"trust-demo\"]\n",
+        "trusted extern \"C\" {
+    fn native_hook(x: i64) -> i64 ! FFI
+      req x >= 0
+      ens ret >= 0
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+",
+    );
+    let out = publish(&dir, &["--dry-run", "--json"]);
+    let report = json_of(&out);
+    assert_eq!(gate(&report, "fmt"), Some(true), "{}", stdout(&out));
+    assert_eq!(gate(&report, "check"), Some(true), "{}", stdout(&out));
+    assert_eq!(gate(&report, "verify"), Some(true), "{}", stdout(&out));
+    let Some(JsonVal::Array(ffi)) = json_obj_get(&report, "ffi") else {
+        panic!("no ffi list: {}", stdout(&out))
+    };
+    assert!(
+        ffi.iter().any(|f| json_str(f) == Some("native_hook")),
+        "{}",
+        stdout(&out)
+    );
+    let counts = json_obj_get(&report, "proof_counts").unwrap();
+    assert!(int_field(counts, "trusted_exemptions") >= 1);
+    assert!(
+        int_field(counts, "proved") + int_field(counts, "trusted_exemptions")
+            <= int_field(counts, "obligations")
+    );
+}
+
+#[test]
+fn unverified_function_counts_as_trusted_exemption() {
+    if skip_without_cvc5("unverified_function_counts_as_trusted_exemption") {
+        return;
+    }
+    let dir = package_with("unverified", "", UNVERIFIED_LIB);
+    let dist = dir.parent().unwrap().join("dist");
+    let out = publish(&dir, &["--dry-run", "--out", dist.to_str().unwrap()]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let bytes = fs::read(dist.join("trust-demo-0.1.0.record.json")).unwrap();
+    let record = trout_registry::model::ReleaseRecord::parse(&bytes).expect("record parses");
+    let c = &record.proof_counts;
+    assert!(c.trusted_exemptions >= 1, "{c:?}");
+    assert!(c.proved + c.trusted_exemptions <= c.obligations, "{c:?}");
+    assert_eq!(record.unverified, vec!["raw".to_string()]);
+}
+
+#[test]
+fn test_only_effects_are_not_published() {
+    if skip_without_cvc5("test_only_effects_are_not_published") {
+        return;
+    }
+    let dir = package_with("test-effects", "", UNVERIFIED_LIB);
+    let out = publish(&dir, &["--dry-run", "--json"]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let report = json_of(&out);
+    let Some(JsonVal::Array(effects)) = json_obj_get(&report, "effects") else {
+        panic!("no effects list: {}", stdout(&out))
+    };
+    assert!(
+        !effects.iter().any(|e| json_str(e) == Some("IO")),
+        "`IO` is used only by a @test function: {}",
+        stdout(&out)
+    );
+    assert!(effects.is_empty(), "{}", stdout(&out));
+}
