@@ -479,6 +479,7 @@ dependencies = [
  "trout-check",
  "trout-db",
  "trout-kernel",
+ "trout-runtime",
  "trout-syntax",
  "trout-verify",
 ]

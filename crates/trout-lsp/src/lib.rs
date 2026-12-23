@@ -2,6 +2,7 @@
 
 pub mod json_rpc;
 pub mod lsp;
+mod lsp_features;
 pub mod mcp;
 
 pub use lsp::run_lsp;

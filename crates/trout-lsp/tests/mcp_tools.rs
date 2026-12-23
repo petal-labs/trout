@@ -1,0 +1,198 @@
+use std::collections::BTreeSet;
+use std::io::Cursor;
+use std::path::PathBuf;
+use trout_kernel::JsonVal;
+use trout_lsp::json_rpc::{
+    json_bool, json_int, json_obj_get, json_str, parse_json, read_mcp_message,
+};
+use trout_lsp::run_mcp;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn call_mcp_lines(lines: &[String]) -> Vec<JsonVal> {
+    let joined = lines.join("\n") + "\n";
+    let mut reader = Cursor::new(joined.as_bytes());
+    let mut out = Vec::new();
+    run_mcp(&mut reader, &mut out).expect("run_mcp must succeed");
+
+    let mut out_reader = Cursor::new(out);
+    let mut msgs = Vec::new();
+    while let Some(m) = read_mcp_message(&mut out_reader).expect("valid MCP response") {
+        msgs.push(m);
+    }
+    msgs
+}
+
+fn tool_payload(msgs: &[JsonVal], id: i128) -> JsonVal {
+    let resp = msgs
+        .iter()
+        .find(|m| json_obj_get(m, "id").and_then(json_int) == Some(id))
+        .unwrap_or_else(|| panic!("missing MCP response {id}: {msgs:?}"));
+    let result = json_obj_get(resp, "result")
+        .unwrap_or_else(|| panic!("expected result for id {id}, got {resp:?}"));
+    let JsonVal::Array(content) = json_obj_get(result, "content").unwrap() else {
+        panic!("expected content array");
+    };
+    let txt = json_obj_get(&content[0], "text")
+        .and_then(json_str)
+        .expect("expected text block");
+    parse_json(txt).expect("tool payload must be valid JSON")
+}
+
+#[test]
+fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
+    let root = repo_root();
+    let project_manifest = root.join("examples/project_demo/trout.toml");
+    let prefix_spec = root.join("examples/prefix_sums/prefix.spec.tr");
+    let prefix_impl = root.join("examples/prefix_sums/prefix.tr");
+    let prefix_baseline = root.join("examples/prefix_sums/trout.lock.spec");
+
+    let tmp_dir = std::env::temp_dir().join(format!("trout_mcp_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let fmt_file = tmp_dir.join("unformatted.tr");
+    std::fs::write(&fmt_file, "pub fn add(a:i64,b:i64)->i64{a+b}\n").unwrap();
+    let lock_out = tmp_dir.join("generated.lock.spec");
+
+    let requests = vec![
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"trout_check","arguments":{{"manifest":"{}"}}}}}}"#,
+            project_manifest.display()
+        ),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"trout_sim","arguments":{"seed":"0xA1B2_C3D4"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"trout_fmt","arguments":{"source":"pub fn f(x:i64)->i64{x+1}"}}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"trout_fmt","arguments":{{"files":["{}"],"check":true}}}}}}"#,
+            fmt_file.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"trout_fmt","arguments":{{"files":["{}"],"check":false,"write":true}}}}}}"#,
+            fmt_file.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"trout_spec_lock","arguments":{{"files":["{}","{}"],"baseline":"{}","output":"{}"}}}}}}"#,
+            prefix_spec.display(),
+            prefix_impl.display(),
+            prefix_baseline.display(),
+            lock_out.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"trout_effects","arguments":{{"manifest":"{}"}}}}}}"#,
+            project_manifest.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"trout_layout","arguments":{{"manifest":"{}"}}}}}}"#,
+            project_manifest.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"trout_trust_audit","arguments":{{"manifest":"{}"}}}}}}"#,
+            project_manifest.display()
+        ),
+    ];
+
+    let msgs = call_mcp_lines(&requests);
+
+    // 1. Verify exact 12 MCP tools listed
+    let list_res = json_obj_get(&msgs[1], "result").unwrap();
+    let JsonVal::Array(tools) = json_obj_get(list_res, "tools").unwrap() else {
+        panic!("expected tools array");
+    };
+    assert_eq!(tools.len(), 12, "expected exactly 12 MCP tools");
+    let names: BTreeSet<&str> = tools
+        .iter()
+        .filter_map(|t| json_obj_get(t, "name").and_then(json_str))
+        .collect();
+    for expected in [
+        "trout_surface",
+        "trout_verify",
+        "trout_effects",
+        "trout_layout",
+        "trout_trust_audit",
+        "trout_definition",
+        "trout_check",
+        "trout_test",
+        "trout_run",
+        "trout_sim",
+        "trout_fmt",
+        "trout_spec_lock",
+    ] {
+        assert!(names.contains(expected), "missing MCP tool `{expected}`");
+    }
+
+    // 2. trout_check
+    let check_val = tool_payload(&msgs, 3);
+    assert_eq!(
+        json_obj_get(&check_val, "ok").and_then(json_bool),
+        Some(true)
+    );
+    assert_eq!(
+        json_obj_get(&check_val, "diagnostic_count").and_then(json_int),
+        Some(0)
+    );
+
+    // 3. trout_sim
+    let sim_val = tool_payload(&msgs, 4);
+    assert_eq!(
+        json_obj_get(&sim_val, "deterministic").and_then(json_bool),
+        Some(true)
+    );
+    assert_eq!(json_obj_get(&sim_val, "ok").and_then(json_bool), Some(true));
+    assert!(json_obj_get(&sim_val, "trace").is_some());
+
+    // 4. trout_fmt (inline source + check + write)
+    let fmt_inline = tool_payload(&msgs, 5);
+    assert_eq!(
+        json_obj_get(&fmt_inline, "changed").and_then(json_bool),
+        Some(true)
+    );
+    let formatted_src = json_obj_get(&fmt_inline, "formatted")
+        .and_then(json_str)
+        .unwrap();
+    assert!(formatted_src.contains("pub fn f(x: i64) -> i64"));
+
+    let fmt_check = tool_payload(&msgs, 6);
+    assert_eq!(
+        json_obj_get(&fmt_check, "formatted_ok").and_then(json_bool),
+        Some(false)
+    );
+
+    let fmt_write = tool_payload(&msgs, 7);
+    assert_eq!(
+        json_obj_get(&fmt_write, "formatted_ok").and_then(json_bool),
+        Some(true)
+    );
+    let written = std::fs::read_to_string(&fmt_file).unwrap();
+    assert!(written.contains("pub fn add(a: i64, b: i64) -> i64"));
+
+    // 5. trout_spec_lock (baseline + output file)
+    let lock_val = tool_payload(&msgs, 8);
+    assert_eq!(
+        json_obj_get(&lock_val, "ok").and_then(json_bool),
+        Some(true)
+    );
+    assert!(
+        json_obj_get(&lock_val, "manifest_hash")
+            .and_then(json_str)
+            .is_some_and(|h| h.starts_with("sha256:"))
+    );
+    assert!(lock_out.is_file());
+
+    // 6. trout_effects, trout_layout, trout_trust_audit
+    let effs = tool_payload(&msgs, 9);
+    assert!(json_obj_get(&effs, "double_slice").is_some());
+    let layout = tool_payload(&msgs, 10);
+    assert!(json_obj_get(&layout, "Account").is_some());
+    let audit = tool_payload(&msgs, 11);
+    assert!(matches!(audit, JsonVal::Array(_)));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

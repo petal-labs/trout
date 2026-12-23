@@ -94,8 +94,9 @@ The toolchain ships Trout modules for text, numeric formatting, slices, collecti
 - **Incremental, tamper-checked disk cache:** `trout-db` separates proof invalidation from layout/`FutureFrame` invalidation and persists SHA-256-authenticated proof and object artifacts via `--cache-dir`.
 
 ### Built for Humans and Coding Agents
-- **One canonical syntax:** Exact 40 reserved keywords, zero-config `trout fmt`, and unambiguous bracket syntax.
-- **Machine-native introspection:** Every CLI command supports structured `--json` output, `trout query` exposes `surface`, `proof`, `effects`, `layout`, and `trust-audit`, and the toolchain includes both a multi-file **Language Server** (`trout lsp`) and a native **MCP server** (`trout mcp`).
+- **One canonical syntax:** Exact 40 reserved keywords, zero-config `trout fmt`, unambiguous bracket syntax, and an official Tree-sitter grammar ([`editors/tree-sitter-trout/`](editors/tree-sitter-trout/)).
+- **Rich IDE intelligence (`trout lsp` & VS Code / Cursor):** Multi-file `trout.toml` Language Server with semantic tokens, inlay hints (inferred types, `@p` regions, `FutureFrame` sizes, inline `proven`/`refuted`/`unknown` badges), go-to-definition, find references, workspace rename, quick-fix code actions, and a packaged VS Code / Cursor extension ([`editors/vscode/`](editors/vscode/)).
+- **12-tool Agent MCP Server (`trout mcp`) & Official Skill:** Every CLI command supports structured `--json` output, `trout mcp` exposes 12 introspection and edit-verify-test tools (`trout_surface`, `trout_verify`, `trout_effects`, `trout_layout`, `trout_trust_audit`, `trout_definition`, `trout_check`, `trout_test`, `trout_run`, `trout_sim`, `trout_fmt`, `trout_spec_lock`), and [`skills/trout/SKILL.md`](skills/trout/SKILL.md) teaches coding agents idiomatic MVS, `@stack` pools, provable contracts, and capability-safe packages.
 
 ---
 

@@ -1,0 +1,327 @@
+==================
+Imports and Aliases
+==================
+
+use std::str as text
+use auth.ghost_helpers::valid_signature
+
+---
+
+(source_file
+  (use_declaration
+    path: (path
+      (identifier)
+      (identifier))
+    alias: (identifier))
+  (use_declaration
+    path: (path
+      (identifier)
+      (identifier)
+      (identifier))))
+
+==================
+Spec and Impl Blocks with Generics and Attributes
+==================
+
+spec Scorer[T]: Clone {
+    type Output = i64
+    const LIMIT: i64 = 100
+    pub fn score(self, x: T) -> i64
+    @unverified
+    pub fn fast_score(mut self, move item: T) -> i64 ! IO
+}
+
+impl Scorer for LinearScorer {
+    pub fn score(self, x: i64) -> i64 {
+        self.weight * x + self.bias
+    }
+}
+
+---
+
+(source_file
+  (spec_declaration
+    name: (path
+      (identifier))
+    generics: (generic_parameters
+      (generic_parameter
+        name: (identifier)))
+    (path
+      (identifier))
+    body: (spec_body
+      (spec_member
+        (type_alias_declaration
+          name: (identifier)
+          target: (named_type
+            path: (type_identifier))))
+      (spec_member
+        (const_declaration
+          name: (identifier)
+          type: (named_type
+            path: (type_identifier))
+          value: (integer_literal)))
+      (spec_member
+        (function_signature_item
+          (visibility)
+          (function_signature
+            name: (identifier)
+            parameters: (parameter_list
+              (parameter
+                (self_parameter))
+              (parameter
+                (named_parameter
+                  name: (identifier)
+                  type: (named_type
+                    path: (type_identifier)))))
+            return_type: (named_type
+              path: (type_identifier)))))
+      (spec_member
+        (function_signature_item
+          (attribute
+            name: (identifier))
+          (visibility)
+          (function_signature
+            name: (identifier)
+            parameters: (parameter_list
+              (parameter
+                (self_parameter
+                  mode: (param_mode)))
+              (parameter
+                (named_parameter
+                  mode: (param_mode)
+                  name: (identifier)
+                  type: (named_type
+                    path: (type_identifier)))))
+            return_type: (named_type
+              path: (type_identifier))
+            effects: (effect_clause
+              (effect_spec
+                name: (identifier))))))))
+  (impl_declaration
+    target: (path
+      (identifier))
+    for_type: (named_type
+      path: (type_identifier))
+    body: (impl_body
+      (function_declaration
+        (visibility)
+        (function_signature
+          name: (identifier)
+          parameters: (parameter_list
+            (parameter
+              (self_parameter))
+            (parameter
+              (named_parameter
+                name: (identifier)
+                type: (named_type
+                  path: (type_identifier)))))
+          return_type: (named_type
+            path: (type_identifier)))
+        body: (block
+          (expression_statement
+            (binary_expression
+              left: (binary_expression
+                left: (field_expression
+                  target: (self)
+                  field: (identifier))
+                right: (identifier))
+              right: (field_expression
+                target: (self)
+                field: (identifier)))))))))
+
+==================
+Structs, Enums, Regions, and Invariants
+==================
+
+pub struct BoundedVec[T] @p {
+    pub slots: Slice[Option[T]],
+    len: usize,
+    inv self.len <= self.slots.len
+}
+
+pub enum Value @p {
+    Null,
+    Int(i64),
+    Pair(i64, Str @p),
+}
+
+---
+
+(source_file
+  (struct_declaration
+    (visibility)
+    name: (identifier)
+    generics: (generic_parameters
+      (generic_parameter
+        name: (identifier)))
+    region: (region_annotation
+      region: (identifier))
+    (field_declaration
+      (visibility)
+      name: (identifier)
+      type: (named_type
+        path: (type_identifier)
+        arguments: (type_arguments
+          (type_argument
+            (named_type
+              path: (type_identifier)
+              arguments: (type_arguments
+                (type_argument
+                  (named_type
+                    path: (type_identifier)))))))))
+    (field_declaration
+      name: (identifier)
+      type: (named_type
+        path: (type_identifier)))
+    (struct_invariant
+      expr: (binary_expression
+        left: (field_expression
+          target: (self)
+          field: (identifier))
+        right: (field_expression
+          target: (field_expression
+            target: (self)
+            field: (identifier))
+          field: (identifier)))))
+  (enum_declaration
+    (visibility)
+    name: (identifier)
+    region: (region_annotation
+      region: (identifier))
+    (enum_variant
+      name: (identifier))
+    (enum_variant
+      name: (identifier)
+      (named_type
+        path: (type_identifier)))
+    (enum_variant
+      name: (identifier)
+      (named_type
+        path: (type_identifier))
+      (named_type
+        path: (type_identifier)
+        region: (inline_region_annotation
+          region: (identifier))))))
+
+==================
+Trusted Extern FFI and Effect Polymorphism
+==================
+
+trusted extern "C" {
+    pub fn c_hash(ptr: usize, len: usize) -> u64 ! FFI
+}
+
+pub fn apply[!E](f: fn(i64) -> i64 ! E, x: i64) -> i64 ! E {
+    f(x)
+}
+
+pub fn box_dyn(mut p: @stack) -> Result[Box[dyn Scorer] @p, PoolFull] ! Alloc(p) {
+    p.try_alloc_box[dyn Scorer](QuadScorer { scale: 3 })
+}
+
+---
+
+(source_file
+  (extern_block
+    abi: (string_literal)
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier))))
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)))))
+      return_type: (named_type
+        path: (type_identifier))
+      effects: (effect_clause
+        (effect_spec
+          name: (identifier)))))
+  (function_declaration
+    (visibility)
+    (function_signature
+      name: (identifier)
+      generics: (generic_parameters
+        (generic_parameter
+          name: (identifier)))
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (function_type
+              (named_type
+                path: (type_identifier))
+              return_type: (named_type
+                path: (type_identifier))
+              effects: (effect_clause
+                (effect_spec
+                  name: (identifier))))))
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)))))
+      return_type: (named_type
+        path: (type_identifier))
+      effects: (effect_clause
+        (effect_spec
+          name: (identifier))))
+    body: (block
+      (expression_statement
+        (call_expression
+          callee: (identifier)
+          (call_argument
+            value: (identifier))))))
+  (function_declaration
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            mode: (param_mode)
+            name: (identifier)
+            type: (stack_pool_type))))
+      return_type: (named_type
+        path: (type_identifier)
+        arguments: (type_arguments
+          (type_argument
+            (named_type
+              path: (type_identifier)
+              arguments: (type_arguments
+                (type_argument
+                  (dyn_type
+                    spec: (path
+                      (identifier)))))
+              region: (inline_region_annotation
+                region: (identifier))))
+          (type_argument
+            (named_type
+              path: (type_identifier)))))
+      effects: (effect_clause
+        (effect_spec
+          name: (identifier)
+          arg: (identifier))))
+    body: (block
+      (expression_statement
+        (call_expression
+          callee: (bracket_expression
+            target: (field_expression
+              target: (identifier)
+              field: (identifier))
+            (bracket_item
+              (dyn_type
+                spec: (path
+                  (identifier)))))
+          (call_argument
+            value: (struct_literal
+              type: (identifier)
+              (struct_literal_field
+                name: (identifier)
+                value: (integer_literal)))))))))

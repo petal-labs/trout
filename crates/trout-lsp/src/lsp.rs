@@ -9,11 +9,20 @@
 //! - `textDocument/definition` (cross-file go-to-definition for `use`, functions, structs, enums, methods)
 //! - `textDocument/completion` (workspace symbols, `.` member/pool methods, `::` paths, keywords)
 //! - `textDocument/documentSymbol` & `workspace/symbol`
+//! - `textDocument/semanticTokens/full` (lexical + AST semantic highlighting)
+//! - `textDocument/inlayHint` (inferred types, `@p` regions, `FutureFrame` sizes, proof badges)
+//! - `textDocument/references`, `textDocument/prepareRename`, `textDocument/rename`
+//! - `textDocument/codeAction` (quick-fixes for missing `! Effect` / `mut @stack` and formatting)
+//! - `trout/proofStatus` (structured proof badge metadata for editor decorations)
 //! - `textDocument/formatting` (`trout fmt`), `shutdown`, and `exit`.
 
 use crate::json_rpc::{
     json_int, json_obj_get, json_str, read_lsp_message, rpc_error, rpc_notification, rpc_result,
     write_lsp_message,
+};
+use crate::lsp_features::{
+    build_code_actions, build_inlay_hints, build_prepare_rename, build_proof_status,
+    build_references, build_rename, build_semantic_tokens_full, semantic_tokens_capability,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -27,23 +36,23 @@ use trout_syntax::{SourceFileMap, Span, format_file, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
 
 #[derive(Debug, Clone)]
-struct IndexedSymbol {
-    name: String,
-    qualified_name: String,
-    container: Option<String>,
-    lsp_kind: i128,
-    uri: String,
-    span: Span,
-    signature: String,
-    effects: Vec<String>,
-    contracts: Vec<String>,
+pub(crate) struct IndexedSymbol {
+    pub(crate) name: String,
+    pub(crate) qualified_name: String,
+    pub(crate) container: Option<String>,
+    pub(crate) lsp_kind: i128,
+    pub(crate) uri: String,
+    pub(crate) span: Span,
+    pub(crate) signature: String,
+    pub(crate) effects: Vec<String>,
+    pub(crate) contracts: Vec<String>,
 }
 
-struct LspState {
-    db: TroutDb,
-    raw_docs: BTreeMap<String, String>,
-    workspace_root: Option<PathBuf>,
-    manifest_loaded: Option<PathBuf>,
+pub(crate) struct LspState {
+    pub(crate) db: TroutDb,
+    pub(crate) raw_docs: BTreeMap<String, String>,
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) manifest_loaded: Option<PathBuf>,
 }
 
 impl LspState {
@@ -89,7 +98,7 @@ impl LspState {
         }
     }
 
-    fn index_symbols(&self) -> Vec<IndexedSymbol> {
+    pub(crate) fn index_symbols(&self) -> Vec<IndexedSymbol> {
         let mut out = Vec::new();
         for (uri, src, ast) in self.db.parsed_entries() {
             for item in &ast.items {
@@ -291,10 +300,33 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                     JsonVal::Array(vec![JsonVal::Str(".".into()), JsonVal::Str(":".into())]),
                 );
 
+                let mut rename_opts = BTreeMap::new();
+                rename_opts.insert("prepareProvider".into(), JsonVal::Bool(true));
+
+                let mut code_action_opts = BTreeMap::new();
+                code_action_opts.insert(
+                    "codeActionKinds".into(),
+                    JsonVal::Array(vec![
+                        JsonVal::Str("quickfix".into()),
+                        JsonVal::Str("source.format".into()),
+                    ]),
+                );
+
                 let mut caps = BTreeMap::new();
                 caps.insert("textDocumentSync".into(), JsonVal::Int(1)); // Full sync
                 caps.insert("hoverProvider".into(), JsonVal::Bool(true));
                 caps.insert("definitionProvider".into(), JsonVal::Bool(true));
+                caps.insert("referencesProvider".into(), JsonVal::Bool(true));
+                caps.insert("renameProvider".into(), JsonVal::Object(rename_opts));
+                caps.insert(
+                    "codeActionProvider".into(),
+                    JsonVal::Object(code_action_opts),
+                );
+                caps.insert("inlayHintProvider".into(), JsonVal::Bool(true));
+                caps.insert(
+                    "semanticTokensProvider".into(),
+                    semantic_tokens_capability(),
+                );
                 caps.insert("completionProvider".into(), JsonVal::Object(comp_opts));
                 caps.insert("documentSymbolProvider".into(), JsonVal::Bool(true));
                 caps.insert("workspaceSymbolProvider".into(), JsonVal::Bool(true));
@@ -302,7 +334,7 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
 
                 let mut info = BTreeMap::new();
                 info.insert("name".into(), JsonVal::Str("trout-lsp".into()));
-                info.insert("version".into(), JsonVal::Str("0.1.0".into()));
+                info.insert("version".into(), JsonVal::Str("0.2.0".into()));
 
                 let mut res = BTreeMap::new();
                 res.insert("capabilities".into(), JsonVal::Object(caps));
@@ -416,6 +448,97 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                     write_lsp_message(writer, &rpc_result(req_id, edits))?;
                 }
             }
+            "textDocument/semanticTokens/full" => {
+                if let Some(req_id) = id {
+                    let uri = json_obj_get(&msg, "params")
+                        .and_then(|p| json_obj_get(p, "textDocument"))
+                        .and_then(|t| json_obj_get(t, "uri"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    let tokens = build_semantic_tokens_full(&state, &canonicalize_uri(uri));
+                    write_lsp_message(writer, &rpc_result(req_id, tokens))?;
+                }
+            }
+            "textDocument/inlayHint" => {
+                if let Some(req_id) = id {
+                    let params = json_obj_get(&msg, "params");
+                    let uri = params
+                        .and_then(|p| json_obj_get(p, "textDocument"))
+                        .and_then(|t| json_obj_get(t, "uri"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    let hints = build_inlay_hints(&state, &canonicalize_uri(uri), params);
+                    write_lsp_message(writer, &rpc_result(req_id, hints))?;
+                }
+            }
+            "textDocument/references" => {
+                if let Some(req_id) = id {
+                    let params = json_obj_get(&msg, "params");
+                    let uri = params
+                        .and_then(|p| json_obj_get(p, "textDocument"))
+                        .and_then(|t| json_obj_get(t, "uri"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    let pos = extract_position(params);
+                    let refs = build_references(&state, &canonicalize_uri(uri), pos, params);
+                    write_lsp_message(writer, &rpc_result(req_id, refs))?;
+                }
+            }
+            "textDocument/prepareRename" => {
+                if let Some(req_id) = id {
+                    let params = json_obj_get(&msg, "params");
+                    let uri = params
+                        .and_then(|p| json_obj_get(p, "textDocument"))
+                        .and_then(|t| json_obj_get(t, "uri"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    let pos = extract_position(params);
+                    let prep = build_prepare_rename(&state, &canonicalize_uri(uri), pos);
+                    write_lsp_message(writer, &rpc_result(req_id, prep))?;
+                }
+            }
+            "textDocument/rename" => {
+                if let Some(req_id) = id {
+                    let params = json_obj_get(&msg, "params");
+                    let uri = params
+                        .and_then(|p| json_obj_get(p, "textDocument"))
+                        .and_then(|t| json_obj_get(t, "uri"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    let pos = extract_position(params);
+                    let new_name = params
+                        .and_then(|p| json_obj_get(p, "newName"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    match build_rename(&state, &canonicalize_uri(uri), pos, new_name) {
+                        Ok(edit) => write_lsp_message(writer, &rpc_result(req_id, edit))?,
+                        Err(e) => write_lsp_message(writer, &rpc_error(req_id, -32602, e))?,
+                    }
+                }
+            }
+            "textDocument/codeAction" => {
+                if let Some(req_id) = id {
+                    let params = json_obj_get(&msg, "params");
+                    let uri = params
+                        .and_then(|p| json_obj_get(p, "textDocument"))
+                        .and_then(|t| json_obj_get(t, "uri"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    let actions = build_code_actions(&state, &canonicalize_uri(uri), uri, params);
+                    write_lsp_message(writer, &rpc_result(req_id, actions))?;
+                }
+            }
+            "trout/proofStatus" => {
+                if let Some(req_id) = id {
+                    let uri = json_obj_get(&msg, "params")
+                        .and_then(|p| json_obj_get(p, "textDocument"))
+                        .and_then(|t| json_obj_get(t, "uri"))
+                        .and_then(json_str)
+                        .unwrap_or("");
+                    let status = build_proof_status(&state, &canonicalize_uri(uri));
+                    write_lsp_message(writer, &rpc_result(req_id, status))?;
+                }
+            }
             "shutdown" => {
                 shutdown_requested = true;
                 if let Some(req_id) = id {
@@ -517,7 +640,7 @@ fn update_and_diagnose(db: &mut TroutDb, uri: &str, text: &str) -> Vec<JsonVal> 
     diags
 }
 
-fn span_to_lsp_range(span: Span, map: &SourceFileMap) -> JsonVal {
+pub(crate) fn span_to_lsp_range(span: Span, map: &SourceFileMap) -> JsonVal {
     let start = map.line_col(span.start);
     let end = map.line_col(span.end);
 
@@ -684,7 +807,7 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
     JsonVal::Null
 }
 
-fn make_location(uri: &str, span: Span, map: &SourceFileMap) -> JsonVal {
+pub(crate) fn make_location(uri: &str, span: Span, map: &SourceFileMap) -> JsonVal {
     let mut loc = BTreeMap::new();
     loc.insert("uri".into(), JsonVal::Str(uri.into()));
     loc.insert("range".into(), span_to_lsp_range(span, map));
@@ -832,7 +955,7 @@ fn make_symbol_info(sym: &IndexedSymbol, map: &SourceFileMap) -> JsonVal {
     JsonVal::Object(o)
 }
 
-fn build_formatting_edits(raw_docs: &BTreeMap<String, String>, uri: &str) -> JsonVal {
+pub(crate) fn build_formatting_edits(raw_docs: &BTreeMap<String, String>, uri: &str) -> JsonVal {
     let Some(src) = raw_docs.get(uri) else {
         return JsonVal::Array(vec![]);
     };
@@ -899,7 +1022,7 @@ fn fmt_sig_one_line(sig: &FnSig) -> String {
     format!("fn {}({}){ret}{eff}", sig.name, params.join(", "))
 }
 
-fn fmt_type(ty: &TypeExpr) -> String {
+pub(crate) fn fmt_type(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeKind::Named {
             path, args, region, ..

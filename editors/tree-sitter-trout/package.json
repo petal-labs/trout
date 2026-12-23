@@ -1,0 +1,37 @@
+{
+  "name": "tree-sitter-trout",
+  "version": "0.2.0",
+  "description": "Tree-sitter grammar for the Trout systems language (Spec v0.2)",
+  "keywords": [
+    "incremental",
+    "parsing",
+    "tree-sitter",
+    "trout"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/petal-labs/trout",
+    "directory": "editors/tree-sitter-trout"
+  },
+  "license": "Apache-2.0",
+  "main": "bindings/node",
+  "scripts": {
+    "generate": "tree-sitter generate",
+    "test": "tree-sitter test",
+    "parse": "tree-sitter parse"
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "^0.25.3"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.trout",
+      "file-types": [
+        "tr"
+      ],
+      "highlights": "queries/highlights.scm",
+      "indents": "queries/indents.scm",
+      "locals": "queries/locals.scm"
+    }
+  ]
+}
