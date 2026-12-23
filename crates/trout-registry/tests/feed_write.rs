@@ -17,7 +17,9 @@ use trout_registry::intake::{Candidate, DEFAULT_WORKFLOW, GITHUB_ISSUER, Registr
 use trout_registry::model::{Authorization, IdentityKind, IndexDoc, RegistryDoc};
 use trout_registry::name::PackageName;
 use trout_registry::state::StateDir;
-use trout_registry::testkit::{BundleSpec, Fixture, REGISTRY_ID, ed_key, t, workflow_identity};
+use trout_registry::testkit::{
+    BundleSpec, Fixture, REGISTRY_ID, ed_key, ed_pub, sign_doc, t, workflow_identity,
+};
 use trout_registry::transport::DirTransport;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -754,4 +756,232 @@ fn every_crash_point_leaves_a_verifying_feed() {
             .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
         client.fetch_blob(&rel.record.archive).unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ruling AG: index key rotation
+// ---------------------------------------------------------------------------
+
+/// Publishes root N+1 naming `key` as the only index key, and writes only the new root
+/// files into the feed: every signed document is still the previous key's.
+fn rotate_index_key(env: &mut Env, key: &ed25519_dalek::SigningKey) {
+    env.fixture
+        .rotate_root(None, |r| r.index_keys.keys = vec![ed_pub(key)]);
+    let rel = format!("root/{}.root.json", env.fixture.root.version);
+    for rel in [rel.clone(), format!("{rel}.sig")] {
+        fs::write(env.feed.join(&rel), &env.fixture.files[&rel]).unwrap();
+    }
+}
+
+/// Every version list in the feed, by package name.
+fn all_lists(env: &Env) -> BTreeMap<String, IndexDoc> {
+    ["trout-http", "trout-json-extra"]
+        .into_iter()
+        .map(|n| (n.to_string(), env.index(n)))
+        .collect()
+}
+
+#[test]
+fn index_key_rotation_resigns_the_whole_feed() {
+    let mut env = Env::new("rotate-index");
+    // A returning client has verified the documents signed by the old key.
+    let returning = scratch("rotate-returning");
+    {
+        let mut client = env.client_with(now(), &returning);
+        client.release("trout-http", "0.3.0").unwrap();
+        client.resolve("trout-json-extra").unwrap();
+    }
+    let lists_before = all_lists(&env);
+    let new_key = ed_key(11);
+    rotate_index_key(&mut env, &new_key);
+    // The operator can still read the generation to refresh from.
+    assert_eq!(current_generation(&env.feed).unwrap(), 1);
+
+    // apply refuses until the feed is re-signed, and says what to run.
+    let before = env.snapshot();
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    let e = apply(&env.feed, &changes, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert!(e.message.contains("refresh"), "{e}");
+    // The old key is no longer an index key.
+    let e = refresh(&env.feed, &index_key(), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+
+    // refresh with the new key re-signs every document, due or not, in one write.
+    assert!(refresh(&env.feed, &new_key, 1, now()).unwrap());
+    let registry = env.registry();
+    assert_eq!((registry.generation, registry.root_version), (2, 2));
+    for (name, old) in &lists_before {
+        let new = env.index(name);
+        assert_eq!(new.generation, old.generation + 1, "{name}");
+        assert_eq!(new.expires, now() + 30 * DAY, "{name}");
+        assert_eq!((&new.owners, &new.versions), (&old.owners, &old.versions));
+    }
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+
+    // A fresh client and the returning client both verify the re-signed feed.
+    for mut client in [env.client(now()), env.client_with(now(), &returning)] {
+        client.refresh_registry().unwrap();
+        assert_eq!(client.root().version, 2);
+        client.release("trout-http", "0.3.0").unwrap();
+        client.resolve("trout-json-extra").unwrap();
+    }
+
+    // Nothing is due afterwards, and the next apply works under the new key.
+    assert!(!refresh(&env.feed, &new_key, 2, now()).unwrap());
+    let report = apply(&env.feed, &changes, &new_key, 2, now()).unwrap();
+    assert_eq!(report.generation, 3);
+    let mut client = env.client_with(now(), &returning);
+    let rel = client.release("trout-http", "0.4.0").unwrap();
+    client.fetch_blob(&rel.record.archive).unwrap();
+}
+
+#[test]
+fn rotation_refuses_keys_of_neither_root() {
+    let mut env = Env::new("rotate-stranger");
+    let new_key = ed_key(11);
+    rotate_index_key(&mut env, &new_key);
+    let before = env.snapshot();
+    // Signing with a key that neither root names.
+    let e = refresh(&env.feed, &ed_key(12), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    // Documents signed by a key that neither root names are refused.
+    let stranger = ed_key(12);
+    let bytes = fs::read(env.feed.join("registry.json")).unwrap();
+    fs::write(
+        env.feed.join("registry.json.sig"),
+        sign_doc(&bytes, &[&stranger]),
+    )
+    .unwrap();
+    let before = env.snapshot();
+    let e = refresh(&env.feed, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    let e = current_generation(&env.feed).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    // A version list signed by a stranger is refused too, with registry.json intact.
+    let mut env = Env::new("rotate-stranger-list");
+    rotate_index_key(&mut env, &new_key);
+    let path = PackageName::parse("trout-json-extra").unwrap().index_path();
+    let bytes = fs::read(env.feed.join(&path)).unwrap();
+    fs::write(
+        env.feed.join(format!("{path}.sig")),
+        sign_doc(&bytes, &[&stranger]),
+    )
+    .unwrap();
+    let before = env.snapshot();
+    let e = refresh(&env.feed, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+}
+
+#[test]
+fn rotation_accepts_only_the_verified_predecessor() {
+    let new_key = ed_key(11);
+
+    // 1. A forged root 1 naming the documents' signer: root 2 is not its successor.
+    let mut env = Env::new("forged-anchor");
+    rotate_index_key(&mut env, &new_key);
+    let forger = ed_key(13);
+    let forged_keys = [ed_key(50), ed_key(51)];
+    let mut forged = env.fixture.root.clone();
+    forged.version = 1;
+    forged.root_keys.keys = forged_keys.iter().map(ed_pub).collect();
+    forged.index_keys.keys = vec![ed_pub(&forger)];
+    let forged_bytes = forged.to_bytes();
+    fs::write(env.feed.join("root/1.root.json"), &forged_bytes).unwrap();
+    fs::write(
+        env.feed.join("root/1.root.json.sig"),
+        sign_doc(&forged_bytes, &[&forged_keys[0], &forged_keys[1]]),
+    )
+    .unwrap();
+    for rel in [
+        "registry.json".to_string(),
+        PackageName::parse("trout-http").unwrap().index_path(),
+        PackageName::parse("trout-json-extra").unwrap().index_path(),
+    ] {
+        let bytes = fs::read(env.feed.join(&rel)).unwrap();
+        fs::write(
+            env.feed.join(format!("{rel}.sig")),
+            sign_doc(&bytes, &[&forger]),
+        )
+        .unwrap();
+    }
+    let before = env.snapshot();
+    let e = refresh(&env.feed, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    // 2. A "successor" root 2 that root 1's keys never signed.
+    let mut env = Env::new("forged-successor");
+    env.fixture
+        .rotate_root(Some(vec![ed_key(60), ed_key(61)]), |r| {
+            r.index_keys.keys = vec![ed_pub(&new_key)]
+        });
+    env.fixture.write_root(); // re-signed by the new root keys alone
+    for rel in ["root/2.root.json", "root/2.root.json.sig"] {
+        fs::write(env.feed.join(rel), &env.fixture.files[rel]).unwrap();
+    }
+    let before = env.snapshot();
+    let e = refresh(&env.feed, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    // 3. Documents signed by root 1's key when the chain ends at root 3: only the
+    //    immediately previous root (2) may have signed them.
+    let mut env = Env::new("two-back");
+    rotate_index_key(&mut env, &ed_key(14));
+    rotate_index_key(&mut env, &new_key);
+    let before = env.snapshot();
+    let e = refresh(&env.feed, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    // 4. A document signed by the previous key cannot name the current root.
+    let mut env = Env::new("old-key-names-new-root");
+    rotate_index_key(&mut env, &new_key);
+    let mut registry = env.registry();
+    registry.root_version = 2;
+    let bytes = registry.to_bytes();
+    fs::write(env.feed.join("registry.json"), &bytes).unwrap();
+    fs::write(
+        env.feed.join("registry.json.sig"),
+        sign_doc(&bytes, &[&index_key()]),
+    )
+    .unwrap();
+    let before = env.snapshot();
+    let e = refresh(&env.feed, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn rotation_resign_resumes_after_a_crash() {
+    // A re-sign that crashed after one version list leaves lists under both keys and
+    // registry.json under the old one; the next refresh completes it.
+    let mut env = Env::new("rotate-resume");
+    let new_key = ed_key(11);
+    rotate_index_key(&mut env, &new_key);
+    let mut http = env.index("trout-http");
+    http.generation += 1;
+    let path = PackageName::parse("trout-http").unwrap().index_path();
+    let bytes = http.to_bytes();
+    fs::write(env.feed.join(&path), &bytes).unwrap();
+    fs::write(
+        env.feed.join(format!("{path}.sig")),
+        sign_doc(&bytes, &[&new_key]),
+    )
+    .unwrap();
+    assert_eq!(current_generation(&env.feed).unwrap(), 1);
+    assert!(refresh(&env.feed, &new_key, 1, now()).unwrap());
+    assert_eq!(env.index("trout-http").generation, http.generation + 1);
+    let mut client = env.client(now());
+    client.release("trout-http", "0.3.0").unwrap();
+    client.resolve("trout-json-extra").unwrap();
 }

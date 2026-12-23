@@ -25,6 +25,11 @@
 //! generation again) completes or supersedes them. New blobs and release files are not
 //! selectable until a version list names them, and the next run reuses them when their
 //! bytes are identical.
+//!
+//! After a root that changes the index keys, the feed's documents verify only under the
+//! previous root's keys. [`refresh`] accepts them from that root alone (the one the current
+//! root directly succeeds in the verified chain) and re-signs every document with the new
+//! key in one write; [`apply`] refuses until then.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -37,7 +42,7 @@ use crate::client::{BlobLocation, REGISTRY_PATH, RegistryClient, blob_rel_path};
 use crate::encoding::{FixedClock, UnixTime, format_time};
 use crate::error::{ErrorKind, RegistryError, Result, err};
 use crate::intake::{
-    AdmitOutcome, Candidate, Registration, admit_signed, listed_names, load_feed_root, load_index,
+    AdmitOutcome, Candidate, Registration, admit_signed, listed_names, load_feed_roots, load_index,
     load_registration, read_feed_file, require_feed_file, validate_reason,
 };
 use crate::json::{Value, parse_document};
@@ -211,18 +216,41 @@ impl Drop for FeedLock {
     }
 }
 
-/// The feed's verified `registry.json` with its exact bytes and `.sig`: the index
-/// signature is checked against `root`; expiry is not, so an expired feed can still be
-/// refreshed.
-fn load_registry(feed: &Path, root: &RootDoc) -> Result<(RegistryDoc, Vec<u8>, Vec<u8>)> {
+/// Which root's index keys the feed's `registry.json` verifies under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Signer {
+    /// The current root's: the normal state.
+    Current,
+    /// Only the previous root's: the current root changed the index keys and the feed has
+    /// not been re-signed since. [`refresh`] re-signs everything; [`apply`] refuses.
+    Previous,
+}
+
+/// The feed's verified `registry.json` with its exact bytes and `.sig`, and which root's
+/// index keys signed it. The signature must verify under `root`'s index keys or, failing
+/// that, under the index keys of `previous`, the root that `root` directly succeeds in the
+/// verified chain; any other signer is refused (`Signature`). A document only the
+/// previous keys signed must name an older root than `root`, since `root` took those keys
+/// out of service. Expiry is not checked, so an expired feed can still be refreshed.
+fn load_registry(
+    feed: &Path,
+    root: &RootDoc,
+    previous: Option<&RootDoc>,
+) -> Result<(RegistryDoc, Vec<u8>, Vec<u8>, Signer)> {
     let bytes = require_feed_file(feed, REGISTRY_PATH)?;
     let sig = require_feed_file(feed, &format!("{REGISTRY_PATH}.sig"))?;
-    verify_threshold(
-        REGISTRY_PATH,
-        &bytes,
-        &SigFile::parse(&sig)?,
-        &root.index_keys,
-    )?;
+    let sigs = SigFile::parse(&sig)?;
+    let signer = match verify_threshold(REGISTRY_PATH, &bytes, &sigs, &root.index_keys) {
+        Ok(()) => Signer::Current,
+        Err(e) => match previous {
+            Some(prev)
+                if verify_threshold(REGISTRY_PATH, &bytes, &sigs, &prev.index_keys).is_ok() =>
+            {
+                Signer::Previous
+            }
+            _ => return Err(e),
+        },
+    };
     let doc = RegistryDoc::parse(&bytes)?;
     if doc.registry_id != root.registry_id {
         return err(
@@ -233,14 +261,26 @@ fn load_registry(feed: &Path, root: &RootDoc) -> Result<(RegistryDoc, Vec<u8>, V
             ),
         );
     }
-    Ok((doc, bytes, sig))
+    if signer == Signer::Previous && doc.root_version >= root.version {
+        return err(
+            ErrorKind::Signature,
+            format!(
+                "registry.json names root version {}, but only the index keys of root \
+                 version {} signed it",
+                doc.root_version,
+                root.version - 1
+            ),
+        );
+    }
+    Ok((doc, bytes, sig, signer))
 }
 
 /// The generation of the feed's `registry.json`, after verifying the root chain and the
-/// document's index signature (not its expiry).
+/// document's index signature (not its expiry). Right after an index key rotation the
+/// signature may be the previous root's (see [`refresh`]).
 pub fn current_generation(feed: &Path) -> Result<u64> {
-    let root = load_feed_root(feed)?;
-    Ok(load_registry(feed, &root)?.0.generation)
+    let (previous, root) = load_feed_roots(feed)?;
+    Ok(load_registry(feed, &root, previous.as_ref())?.0.generation)
 }
 
 /// The key must be one of the current root's index keys, and one key must be enough.
@@ -273,15 +313,20 @@ struct Base {
     /// The canonical feed directory.
     feed: PathBuf,
     root: RootDoc,
+    /// The root `root` directly succeeds, if any.
+    previous: Option<RootDoc>,
+    /// Whose index keys signed `registry`.
+    signer: Signer,
     registry: RegistryDoc,
     registry_bytes: Vec<u8>,
     registry_sig: Vec<u8>,
     _lock: FeedLock,
 }
 
-/// Takes the feed lock, then loads the verified root and `registry.json`, and refuses
-/// unless the feed is at `expected_generation` and names no root newer than its own, the
-/// root is fresh at `now`, and `key` is its index key.
+/// Takes the feed lock, then loads the verified root chain and `registry.json`, and
+/// refuses unless the feed is at `expected_generation` and names no root newer than its
+/// own, the root is fresh at `now`, and `key` is its index key. `registry.json` may be
+/// signed by the previous root's index keys (see [`load_registry`]).
 fn open(feed: &Path, key: &SigningKey, expected_generation: u64, now: UnixTime) -> Result<Base> {
     let feed = fs::canonicalize(feed).map_err(|e| io_err("resolve", feed, e))?;
     let Some(parent) = feed.parent() else {
@@ -291,8 +336,9 @@ fn open(feed: &Path, key: &SigningKey, expected_generation: u64, now: UnixTime) 
         );
     };
     let lock = FeedLock::take(parent)?;
-    let root = load_feed_root(&feed)?;
-    let (registry, registry_bytes, registry_sig) = load_registry(&feed, &root)?;
+    let (previous, root) = load_feed_roots(&feed)?;
+    let (registry, registry_bytes, registry_sig, signer) =
+        load_registry(&feed, &root, previous.as_ref())?;
     if registry.generation != expected_generation {
         return err(
             ErrorKind::Rollback,
@@ -317,11 +363,27 @@ fn open(feed: &Path, key: &SigningKey, expected_generation: u64, now: UnixTime) 
     Ok(Base {
         feed,
         root,
+        previous,
+        signer,
         registry,
         registry_bytes,
         registry_sig,
         _lock: lock,
     })
+}
+
+/// A version list from the base feed, verified against the current root's index keys or,
+/// while `registry.json` is still signed by the previous root's keys, against either:
+/// a re-sign that crashed part-way leaves some lists under each.
+fn load_list(base: &Base, name: &str) -> Result<Option<IndexDoc>> {
+    match (load_index(&base.feed, &base.root, name), &base.previous) {
+        (Err(e), Some(prev))
+            if e.kind == ErrorKind::Signature && base.signer == Signer::Previous =>
+        {
+            load_index(&base.feed, prev, name)
+        }
+        (result, _) => result,
+    }
 }
 
 fn sign(key: &SigningKey, bytes: &[u8]) -> Vec<u8> {
@@ -525,6 +587,10 @@ fn check_window(name: &str, owner: &Authorization, now: UnixTime) -> Result<()> 
 /// `now` + 30 days, and `registry.json` gets `expected_generation + 1`, expires at
 /// `now` + 7 days and names the current root version. If any change fails, nothing is
 /// written; if nothing changed, nothing is written and the generation stays.
+///
+/// After an index key rotation, while the feed is still signed by the previous root's
+/// index key, `apply` refuses (`Signature`) and changes nothing: run [`refresh`] with the
+/// new key first, which re-signs every document, then apply from the generation it wrote.
 pub fn apply(
     feed: &Path,
     changes: &[Change],
@@ -571,6 +637,18 @@ fn apply_hooked(
     hooks: Hooks,
 ) -> Result<ApplyReport> {
     let base = open(feed, key, expected_generation, now)?;
+    if base.signer == Signer::Previous {
+        return err(
+            ErrorKind::Signature,
+            format!(
+                "the feed is still signed by the index key of root version {}, which root \
+                 version {} replaced; run `trout registry refresh` with the new index key \
+                 first, then apply from the generation it writes",
+                base.root.version - 1,
+                base.root.version
+            ),
+        );
+    }
     let (feed, root) = (base.feed.as_path(), &base.root);
     let mut report = ApplyReport {
         generation: expected_generation,
@@ -732,6 +810,13 @@ fn apply_hooked(
 /// older root than the feed's. It then gets `expected_generation + 1`, expires at
 /// `now` + 7 days and names the current root version. Nothing else in any document
 /// changes. Returns whether anything was written.
+///
+/// Index key rotation: when the current root names new index keys and `registry.json`
+/// still verifies only under the previous root's (the root the current one directly
+/// succeeds in the verified chain), every signed document is due. All version lists and
+/// `registry.json` are re-signed with `key` (an index key of the current root) in this one
+/// write, each with generation + 1, so clients that saw the old signatures accept the new
+/// ones. Documents signed by any other key are refused.
 pub fn refresh(
     feed: &Path,
     key: &SigningKey,
@@ -739,21 +824,23 @@ pub fn refresh(
     now: UnixTime,
 ) -> Result<bool> {
     let base = open(feed, key, expected_generation, now)?;
+    let rotated = base.signer == Signer::Previous;
     let mut lists = Vec::new();
     for name in listed_names(&base.feed)? {
-        let Some(mut idx) = load_index(&base.feed, &base.root, &name)? else {
+        let Some(mut idx) = load_list(&base, &name)? else {
             return err(
                 ErrorKind::Transport,
                 format!("the version list of `{name}` disappeared while refreshing"),
             );
         };
-        if due(idx.expires, now, INDEX_LIFETIME) {
+        if rotated || due(idx.expires, now, INDEX_LIFETIME) {
             idx.generation = next_generation(&idx.name, idx.generation)?;
             idx.expires = expiry(now, INDEX_LIFETIME)?;
             lists.push(idx);
         }
     }
-    let registry_due = due(base.registry.expires, now, REGISTRY_LIFETIME)
+    let registry_due = rotated
+        || due(base.registry.expires, now, REGISTRY_LIFETIME)
         || base.registry.root_version < base.root.version;
     if lists.is_empty() && !registry_due {
         return Ok(false);

@@ -337,7 +337,9 @@ release the old owner should not have published. While the override is in effect
 do not apply continuity to the version list's owners and remember them as published.
 
 **Key rotation.** Index keys and Sigstore trust material change through a new root. Root
-keys change through a new root signed by both the old and new keys.
+keys change through a new root signed by both the old and new keys. After a new index key,
+the feed is re-signed with `trout registry refresh` (see "Index key rotation" under
+[Writing the feed](#writing-the-feed)).
 
 ### Writing the feed
 
@@ -393,6 +395,39 @@ trout registry refresh --feed DIR --expected-generation N
 - **Claims.** After a successful `apply`, the CLI deletes `registrations/<name>.json` for
   each name the apply listed for the first time. It deletes the file only if it is a
   regular file inside `--registrations`.
+- **Index key rotation.** `apply` and `refresh` walk the feed's root chain the way a
+  client does: `root/1.root.json` as the anchor, then each successor. The feed's signed
+  documents normally verify under the current root's index keys. Right after a root that
+  changes the index key, they verify only under the previous root's keys. They are
+  accepted that way only when the previous root is the one the current root directly
+  succeeds in the verified chain, and when `registry.json` names an older root than the
+  current one. Documents signed by any other key are refused (`Signature`). In this state:
+  - `generation` still reports the generation, so the operator can refresh from it.
+  - `refresh` treats every signed document as due. It re-signs `registry.json` and every
+    version list with the new key in one write, each with its generation up by one.
+    Clients that cached the old signatures accept the new documents because the
+    generations went up.
+  - `apply` refuses (`Signature`) and changes nothing. Its message says to run `refresh`
+    with the new key first. After the re-sign, apply from the generation `refresh` wrote.
+
+  Between publishing the new root and the re-sign, clients refuse the feed, because its
+  documents do not verify under the new root. So both go out together:
+
+  1. Generate the new index key (`trout registry keygen`). Write root `N + 1` naming it,
+     and sign it with a threshold of both the old and the new root keys
+     (`trout registry root new | sign | check`).
+  2. In the feed's working copy, add `root/<N+1>.root.json` and its `.sig`. Do not
+     publish yet.
+  3. Run `trout registry generation --feed DIR` to read the current generation `G`.
+  4. Run `TROUT_INDEX_KEY=<new key> trout registry refresh --feed DIR
+     --expected-generation G`. The old key is refused, because it is not an index key of
+     root `N + 1`.
+  5. Publish the new root and the re-signed documents in one change.
+  6. Retire the old index key.
+
+  Rotate one root at a time. If two roots that each change the index key are published
+  before a re-sign, the feed is still signed by root `N`'s key and root `N + 2` does not
+  directly succeed root `N`, so the feed is refused.
 
 `--changes FILE` is a canonical JSON array (§3) of change objects. Each object has exactly
 these fields; unknown and missing fields are refused:

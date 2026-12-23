@@ -741,18 +741,26 @@ pub(crate) fn require_feed_file(feed: &Path, rel: &str) -> Result<Vec<u8>> {
 /// threshold of its root keys), then each `root/<n>.root.json` that follows, verified as
 /// a successor.
 pub fn load_feed_root(feed: &Path) -> Result<RootDoc> {
+    load_feed_roots(feed).map(|(_, root)| root)
+}
+
+/// [`load_feed_root`], also returning the root the current one directly succeeds (verified
+/// in the same chain walk), if the chain has more than one root.
+pub fn load_feed_roots(feed: &Path) -> Result<(Option<RootDoc>, RootDoc)> {
     let first = root_path(1);
     let bytes = require_feed_file(feed, &first)?;
     let sig = require_feed_file(feed, &format!("{first}.sig"))?;
     let registry_id = RootDoc::parse(&bytes)?.registry_id;
     let mut root = verify_anchor(&bytes, &sig, &registry_id)?;
+    let mut previous = None;
     loop {
         let next = root_path(root.version + 1);
         let Some(bytes) = read_feed_file(feed, &next)? else {
-            return Ok(root);
+            return Ok((previous, root));
         };
         let sig = require_feed_file(feed, &format!("{next}.sig"))?;
-        root = verify_successor(&root, &bytes, &sig)?;
+        let successor = verify_successor(&root, &bytes, &sig)?;
+        previous = Some(std::mem::replace(&mut root, successor));
     }
 }
 
