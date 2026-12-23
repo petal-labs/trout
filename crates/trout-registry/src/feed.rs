@@ -1,5 +1,6 @@
-//! Feed writing for `trout-index`: [`apply`] lists admitted releases and yank changes,
-//! [`refresh`] re-signs documents before they expire (`trout registry apply | refresh`).
+//! Feed writing for `trout-index`: [`init`] writes a new feed's first `registry.json`,
+//! [`apply`] lists admitted releases and yank changes, [`refresh`] re-signs documents
+//! before they expire (`trout registry init | apply | refresh`).
 //!
 //! Every write is exclusive, conditional and all-or-nothing:
 //!
@@ -48,7 +49,9 @@ use crate::intake::{
     load_registration, read_feed_file, require_feed_file, validate_reason, verify_index,
 };
 use crate::json::{Value, parse_document};
-use crate::model::{Authorization, Blob, IndexDoc, RegistryDoc, ReleaseRecord, RootDoc};
+use crate::model::{
+    Authorization, Blob, IndexDoc, PROTOCOL_V1, RegistryDoc, ReleaseRecord, RootDoc,
+};
 use crate::name::{PackageName, validate_version};
 use crate::root::{check_fresh, root_path};
 use crate::sig::{SigEntry, SigFile, key_id, verify_threshold};
@@ -202,8 +205,8 @@ impl FeedLock {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => err(
                 ErrorKind::Transport,
                 format!(
-                    "`{}` exists: another apply or refresh holds the feed lock; if no run is \
-                     active, a crashed run left it and it must be removed by hand",
+                    "`{}` exists: another init, apply or refresh holds the feed lock; if no \
+                     run is active, a crashed run left it and it must be removed by hand",
                     path.display()
                 ),
             ),
@@ -374,6 +377,29 @@ fn open(feed: &Path, key: &SigningKey, expected_generation: u64, now: UnixTime) 
         registry_sig,
         _lock: lock,
     })
+}
+
+impl Base {
+    /// What [`commit`] needs: the feed, the current root, and the live `registry.json`
+    /// bytes and `.sig` that were verified.
+    fn target(&self) -> Target<'_> {
+        Target {
+            feed: &self.feed,
+            root: &self.root,
+            live: Some((&self.registry_bytes, &self.registry_sig)),
+        }
+    }
+}
+
+/// The feed a [`commit`] writes to.
+struct Target<'a> {
+    /// The canonical feed directory; the caller holds its lock.
+    feed: &'a Path,
+    root: &'a RootDoc,
+    /// The verified `registry.json` bytes and `.sig` that must still be live just before
+    /// the first signed document is replaced; `None` when both must still be absent
+    /// ([`init`]).
+    live: Option<(&'a [u8], &'a [u8])>,
 }
 
 /// A version list's bytes read from `path`, verified against the current root's index
@@ -854,9 +880,77 @@ fn apply_hooked(
     }
     plan.releases = releases;
     plan.registry(&doc, key);
-    commit(&base, &plan, now, &hooks)?;
+    commit(&base.target(), &plan, now, &hooks)?;
     report.generation = doc.generation;
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------
+
+/// Writes the first `registry.json` of a new feed, signed with the index `key`, and
+/// returns its generation (1).
+///
+/// The feed must already hold its root chain (`root/1.root.json` and its `.sig`, and any
+/// successors), which is verified as [`apply`] verifies it; the current root must be fresh
+/// at `now` and `key` must be its index key, with threshold 1. The feed must hold no
+/// `registry.json`, no `registry.json.sig` and no version list: a feed that was written
+/// before is refused (`Publish`) and left untouched, since `apply` and `refresh` continue
+/// it. The document has generation 1, no blob routes, the current root version, and
+/// expires at `now` + 7 days. It is written under the feed lock through the same staged,
+/// client-verified move as [`apply`]: the `.sig` first, then the document.
+pub fn init(feed: &Path, key: &SigningKey, now: UnixTime) -> Result<u64> {
+    let feed = fs::canonicalize(feed).map_err(|e| io_err("resolve", feed, e))?;
+    let Some(parent) = feed.parent() else {
+        return err(
+            ErrorKind::Transport,
+            format!("the feed `{}` has no parent directory", feed.display()),
+        );
+    };
+    let _lock = FeedLock::take(parent)?;
+    let (_, root) = load_feed_roots(&feed)?;
+    for rel in [REGISTRY_PATH.to_string(), format!("{REGISTRY_PATH}.sig")] {
+        if existing(&feed, &rel)?.is_some() {
+            return err(
+                ErrorKind::Publish,
+                format!(
+                    "the feed already has `{rel}`; init writes only a new feed's first \
+                     registry.json, so continue this feed with `trout registry apply` or \
+                     `trout registry refresh`"
+                ),
+            );
+        }
+    }
+    if let Some(name) = listed_names(&feed)?.into_iter().next() {
+        return err(
+            ErrorKind::Publish,
+            format!(
+                "the feed already has a version list (`{name}`); init writes only a new \
+                 feed's first registry.json, so continue this feed with `trout registry \
+                 apply` or `trout registry refresh`"
+            ),
+        );
+    }
+    check_fresh(&root, now)?;
+    check_key(&root, key)?;
+    let doc = RegistryDoc {
+        registry_id: root.registry_id.clone(),
+        generation: 1,
+        expires: expiry(now, REGISTRY_LIFETIME)?,
+        protocol: PROTOCOL_V1 as u64,
+        root_version: root.version,
+        blob_routes: BTreeMap::new(),
+    };
+    let mut plan = Plan::new(doc.generation);
+    plan.registry(&doc, key);
+    let target = Target {
+        feed: &feed,
+        root: &root,
+        live: None,
+    };
+    commit(&target, &plan, now, &Hooks::default())?;
+    Ok(doc.generation)
 }
 
 // ---------------------------------------------------------------------------
@@ -998,7 +1092,7 @@ pub fn refresh_with_digest(
         plan.list(idx, key)?;
     }
     plan.registry(&doc, key);
-    commit(&base, &plan, now, &Hooks::default())?;
+    commit(&base.target(), &plan, now, &Hooks::default())?;
     let rotation = rotated.then(|| RotationSummary {
         previous_root: base.root.version - 1,
         root: base.root.version,
@@ -1229,13 +1323,14 @@ fn transition_sig(old_sig: &[u8], new_sig: &[u8]) -> Result<Vec<u8>> {
 /// Builds the new tree in the staging directory, verifies it, and moves it into the feed.
 ///
 /// Write-once files are linked in first. Then, after checking that the live
-/// `registry.json` and its `.sig` are still the bytes `open` verified, each signed
+/// `registry.json` and its `.sig` are still the bytes `open` verified (or, for [`init`],
+/// still absent), each signed
 /// document (version lists, then `registry.json`) is replaced in three steps: a
 /// transition `.sig` valid for the old and the new bytes, the document, then the final
 /// `.sig`. A new document gets its `.sig` first, then the document. The feed verifies
 /// after every single step.
-fn commit(base: &Base, plan: &Plan, now: UnixTime, hooks: &Hooks) -> Result<()> {
-    let feed = base.feed.as_path();
+fn commit(target: &Target<'_>, plan: &Plan, now: UnixTime, hooks: &Hooks) -> Result<()> {
+    let feed = target.feed;
     for rel in plan
         .write_once
         .iter()
@@ -1255,9 +1350,9 @@ fn commit(base: &Base, plan: &Plan, now: UnixTime, hooks: &Hooks) -> Result<()> 
     fs::create_dir(&path).map_err(|e| io_err("create", &path, e))?;
     let staging = Staging { path };
     // Moves rely on hard links between the feed and the staging directory; refuse before
-    // staging anything if this file system has none.
+    // staging anything if this file system has none. The anchor root is in every feed.
     let probe = staging.path.join("link-probe");
-    fs::hard_link(feed.join(REGISTRY_PATH), &probe).map_err(|e| {
+    fs::hard_link(feed.join(root_path(1)), &probe).map_err(|e| {
         RegistryError::new(
             ErrorKind::Transport,
             format!(
@@ -1299,7 +1394,7 @@ fn commit(base: &Base, plan: &Plan, now: UnixTime, hooks: &Hooks) -> Result<()> 
         };
         steps.push((rel.as_str(), sig_rel, transition));
     }
-    verify_staged(&tree, &state, &base.root, plan, now)?;
+    verify_staged(&tree, &state, target.root, plan, now)?;
 
     for (rel, _) in &plan.write_once {
         link_write_once(&tree, feed, rel)?;
@@ -1308,8 +1403,8 @@ fn commit(base: &Base, plan: &Plan, now: UnixTime, hooks: &Hooks) -> Result<()> 
     hooks.before_replace(feed)?;
     let now_bytes = existing(feed, REGISTRY_PATH)?;
     let now_sig = existing(feed, &format!("{REGISTRY_PATH}.sig"))?;
-    if now_bytes.as_deref() != Some(base.registry_bytes.as_slice())
-        || now_sig.as_deref() != Some(base.registry_sig.as_slice())
+    if now_bytes.as_deref() != target.live.map(|(bytes, _)| bytes)
+        || now_sig.as_deref() != target.live.map(|(_, sig)| sig)
     {
         return err(
             ErrorKind::Rollback,

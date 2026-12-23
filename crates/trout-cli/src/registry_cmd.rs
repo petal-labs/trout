@@ -1,10 +1,10 @@
 //! `trout registry`: operator key and root tooling (`keygen`, `root new | sign | check`),
 //! release admission (`verify-release`, `register-check`, `admit`) and feed writing
-//! (`apply`, `refresh`, `generation`).
+//! (`init`, `apply`, `refresh`, `generation`).
 //!
-//! Private keys are read only from key files or, for feed writing, from the
-//! `TROUT_INDEX_KEY` environment variable; never from arguments, and they are never
-//! printed.
+//! Private keys are read only from key files (`root sign`, `init`) or, for `apply` and
+//! `refresh`, from the `TROUT_INDEX_KEY` environment variable; never from arguments, and
+//! they are never printed.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,6 +38,7 @@ const USAGE: &str = "usage:\n\
     \x20 trout registry verify-release --record R --bundle B --root ROOT\n\
     \x20 trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]\n\
     \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]\n\
+    \x20 trout registry init --feed DIR --key FILE   (writes a new feed's first registry.json)\n\
     \x20 trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N\n\
     \x20 trout registry refresh --feed DIR --expected-generation N [--expected-feed-digest D]\n\
     \x20 trout registry generation --feed DIR   (prints the generation, then `feed-digest D`)\n\
@@ -125,6 +126,7 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
         (Some("verify-release"), _) => verify_release(&args[1..]),
         (Some("register-check"), _) => register_check_cmd(&args[1..]),
         (Some("admit"), _) => admit(&args[1..]),
+        (Some("init"), _) => init_cmd(&args[1..]),
         (Some("apply"), _) => apply_cmd(&args[1..]),
         (Some("refresh"), _) => refresh_cmd(&args[1..]),
         (Some("generation"), _) => generation_cmd(&args[1..]),
@@ -815,6 +817,18 @@ fn remove_claim(registrations: &Path, name: &str) -> Result<bool, String> {
     }
     fs::remove_file(&resolved).map_err(|e| format!("cannot remove `{}`: {e}", path.display()))?;
     Ok(true)
+}
+
+/// Writes a new feed's first `registry.json` (generation 1, no packages) with the index
+/// key in `--key`, then prints what `generation` prints for the result.
+fn init_cmd(args: &[String]) -> Result<(), Failure> {
+    let cmd = "init";
+    let f = flags(args, cmd, &["--feed", "--key"])?;
+    let feed_dir = Path::new(require(&f, "--feed", cmd)?);
+    let key = admin::load_signing_key(Path::new(require(&f, "--key", cmd)?))?;
+    println!("{}", feed::init(feed_dir, &key, SystemClock.now())?);
+    println!("feed-digest {}", feed::feed_digest(feed_dir)?);
+    Ok(())
 }
 
 /// Applies a changes file to the feed (see `trout_registry::feed::load_changes` for the

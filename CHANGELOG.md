@@ -16,6 +16,7 @@
   - `trout registry admit` reports a `status` of `admitted`, `already_listed`, `rejected` or `error`; consumers must branch on `status`, not `ok`. It exits 0, 1 (rejected) or 3 (`error`: could not decide, for example a stale root, unreadable inputs or an unsatisfiable toolchain pin; retry later).
   - `trout publish` refuses an archive over 64 MiB, and `--init-workflow`, `--yank` and `--unyank` refuse a package that is not at its git repository's root.
   - Index key rotation re-signs the feed only against an operator-supplied feed digest.
+  - Added `trout registry init --feed DIR --key FILE`, which writes a new feed's first signed `registry.json` (generation 1, no packages) from its root chain and the index key file, so `apply` and `refresh` have a feed to continue. It refuses a feed that already has `registry.json` or version lists.
   - New diagnostic codes: `E0519` (Archive: a malformed, non-canonical or oversized archive, or a disallowed entry), `E0520` (Publish: a package that cannot be published as-is, or a signed record that disagrees with the local build) and `E0521` (Key: a missing, malformed or group/world-readable private key).
   - Releases are admitted and written by the separate [`trout-index`](https://github.com/petal-labs/trout-index) repository; see its [PUBLISHING.md](https://github.com/petal-labs/trout-index/blob/main/PUBLISHING.md) and [POLICY.md](https://github.com/petal-labs/trout-index/blob/main/POLICY.md).
 

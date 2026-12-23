@@ -908,6 +908,117 @@ fn root_sign_drops_stale_signatures() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The whole bootstrap of a new feed through the binary: keys, a signed root, the root
+/// copied into the feed, then `registry init` writes the first `registry.json`.
+#[test]
+fn registry_init_bootstraps_a_feed() {
+    let dir = scratch("registry-init");
+    let pubs: Vec<String> = ["r1.key", "r2.key", "r3.key"]
+        .iter()
+        .map(|f| keygen(&dir, f))
+        .collect();
+    let index = keygen(&dir, "index.key");
+    let refs: Vec<&str> = pubs.iter().map(String::as_str).collect();
+    fs::write(dir.join("policy.json"), root_policy(1, &refs, &index)).unwrap();
+    let ok = |out: Output, what: &str| {
+        assert!(out.status.success(), "{what}: {}", stderr(&out));
+        out
+    };
+    ok(
+        registry(
+            &dir,
+            &[
+                "root",
+                "new",
+                "--policy",
+                "policy.json",
+                "--out",
+                "1.root.json",
+            ],
+        ),
+        "root new",
+    );
+    for key in ["r1.key", "r3.key"] {
+        ok(
+            registry(
+                &dir,
+                &["root", "sign", "--root", "1.root.json", "--key", key],
+            ),
+            "root sign",
+        );
+    }
+    ok(
+        registry(&dir, &["root", "check", "--root", "1.root.json"]),
+        "root check",
+    );
+    fs::create_dir_all(dir.join("feed/root")).unwrap();
+    for name in ["1.root.json", "1.root.json.sig"] {
+        fs::copy(dir.join(name), dir.join("feed/root").join(name)).unwrap();
+    }
+    let init = |key: &str| registry(&dir, &["init", "--feed", "feed", "--key", key]);
+    let no_registry = |what: &str| {
+        assert!(!dir.join("feed/registry.json").exists(), "{what}");
+        assert!(!dir.join("feed/registry.json.sig").exists(), "{what}");
+    };
+
+    // A key file readable by others is refused, without printing the key.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join("index.key"), fs::Permissions::from_mode(0o644)).unwrap();
+        let open = init("index.key");
+        assert!(!open.status.success());
+        assert!(stderr(&open).contains("chmod 600"), "{}", stderr(&open));
+        no_registry("key mode");
+        fs::set_permissions(dir.join("index.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // A root key is not the index key.
+    let wrong = init("r1.key");
+    assert!(!wrong.status.success());
+    assert!(stderr(&wrong).contains("E0521"), "{}", stderr(&wrong));
+    no_registry("wrong key");
+
+    let out = ok(init("index.key"), "registry init");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], "1", "{text}");
+    let digest = lines[1].strip_prefix("feed-digest sha256:").expect(&text);
+    assert!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{text}"
+    );
+    let seed = fs::read_to_string(dir.join("index.key")).unwrap();
+    let seed = seed.trim_end().trim_start_matches("trout-ed25519-seed:");
+    assert!(!text.contains(seed) && !stderr(&out).contains(seed));
+    assert!(!dir.join(".feed-lock").exists());
+
+    // `registry generation` reads back exactly what init printed.
+    let generation = ok(
+        registry(&dir, &["generation", "--feed", "feed"]),
+        "registry generation",
+    );
+    assert_eq!(stdout(&generation), text);
+
+    // A second init is refused and leaves the feed alone.
+    let before = fs::read(dir.join("feed/registry.json")).unwrap();
+    let again = init("index.key");
+    assert!(!again.status.success());
+    assert!(stderr(&again).contains("E0520"), "{}", stderr(&again));
+    assert!(stderr(&again).contains("apply"), "{}", stderr(&again));
+    assert_eq!(fs::read(dir.join("feed/registry.json")).unwrap(), before);
+
+    // Usage errors.
+    let missing = registry(&dir, &["init", "--feed", "feed"]);
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("requires `--key`"),
+        "{}",
+        stderr(&missing)
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args(args)
