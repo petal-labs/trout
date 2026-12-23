@@ -1563,7 +1563,7 @@ fn collect_dep_edges(
                 }
             }
             DependencySource::Registry { .. } => {
-                // Check if vendored or locked; otherwise diagnose v0.3 registry placeholder
+                // Registry deps resolve only from the vendor index for now; otherwise E0161
                 if let Some(vend) = provider.vendor_index.get(&target_name).cloned() {
                     edges.push(MvsEdge {
                         package: vend.name,

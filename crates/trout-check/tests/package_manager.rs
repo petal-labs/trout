@@ -960,8 +960,14 @@ fn registry_key_with_path_refused() {
     for line in [
         "foo = { registry = \"trout:public\", path = \"../foo\" }",
         "foo = { registry = \"trout:public\", git = \"https://example.com/foo\", tag = \"v1\" }",
+        "foo = { registry = \"trout:public\", workspace = true }",
     ] {
-        assert!(parse_dep(line).is_err(), "{line}");
+        let err = parse_dep(line).unwrap_err();
+        assert!(
+            err.message.contains("cannot combine `registry`"),
+            "{line}: {}",
+            err.message
+        );
     }
 }
 
