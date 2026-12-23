@@ -53,7 +53,25 @@ pub fn verify_successor(current: &RootDoc, bytes: &[u8], sig: &[u8]) -> Result<R
     let sigs = SigFile::parse(sig)?;
     verify_threshold("root (previous keys)", bytes, &sigs, &current.root_keys)?;
     verify_threshold("root (new keys)", bytes, &sigs, &next.root_keys)?;
+    check_overrides_kept(current, &next)?;
     Ok(next)
+}
+
+/// Owner overrides are permanent: every package the previous root overrides must still be
+/// overridden by its successor (its list may change). Otherwise a client that never
+/// resolved the package while the override was in effect would accept the index owners
+/// as a first claim.
+pub fn check_overrides_kept(prev: &RootDoc, next: &RootDoc) -> Result<()> {
+    match prev.owners.keys().find(|n| !next.owners.contains_key(*n)) {
+        None => Ok(()),
+        Some(name) => err(
+            ErrorKind::Root,
+            format!(
+                "root {} drops the owner override for `{name}`; overrides are permanent",
+                next.version
+            ),
+        ),
+    }
 }
 
 /// Rejects an expired root.
@@ -208,6 +226,62 @@ mod tests {
         ));
         assert!(!identity_matches("ab@c*cd", "ab@cd"));
         assert_eq!(root_path(3), "root/3.root.json");
+    }
+
+    fn root_with(owners: &[(&str, Vec<Authorization>)]) -> RootDoc {
+        RootDoc {
+            registry_id: "trout:test".into(),
+            version: 1,
+            expires: 1000,
+            root_keys: crate::model::KeySet {
+                threshold: 1,
+                keys: vec![[1; 32]],
+            },
+            index_keys: crate::model::KeySet {
+                threshold: 1,
+                keys: vec![[2; 32]],
+            },
+            sigstore: crate::model::SigstoreTrust {
+                fulcio_certs: vec![],
+                rekor_logs: vec![],
+                oidc_issuers: vec![],
+            },
+            owners: owners
+                .iter()
+                .map(|(n, a)| (n.to_string(), a.clone()))
+                .collect(),
+            reserved: vec![],
+            revoked: vec![],
+        }
+    }
+
+    #[test]
+    fn owner_overrides_are_permanent() {
+        let a = Authorization {
+            kind: IdentityKind::Uri,
+            identity: "https://github.com/o/r/.github/workflows/publish.yml@refs/tags/v*".into(),
+            issuer: "https://token.actions.githubusercontent.com".into(),
+            not_before: 100,
+            not_after: None,
+        };
+        let none = root_with(&[]);
+        let x = root_with(&[("x", vec![a.clone()])]);
+        let x_empty = root_with(&[("x", vec![])]);
+        let xy = root_with(&[("x", vec![a.clone()]), ("y", vec![])]);
+        // Adding overrides and changing an override's list are allowed.
+        assert!(check_overrides_kept(&none, &x).is_ok());
+        assert!(check_overrides_kept(&x, &x_empty).is_ok());
+        assert!(check_overrides_kept(&x_empty, &x).is_ok());
+        assert!(check_overrides_kept(&x, &xy).is_ok());
+        // Dropping any overridden name is refused.
+        assert_eq!(
+            check_overrides_kept(&x, &none).unwrap_err().kind,
+            ErrorKind::Root
+        );
+        assert_eq!(
+            check_overrides_kept(&xy, &x).unwrap_err().kind,
+            ErrorKind::Root
+        );
     }
 
     #[test]

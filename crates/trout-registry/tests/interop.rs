@@ -915,15 +915,17 @@ fn override_keeps_remembered_owners() {
     let st = StateDir::new(&state).load().unwrap();
     assert_eq!(st.packages["trout-http"].owners, original);
 
-    // If the override later disappears, the planted owners are not accepted.
+    // The override cannot later disappear and expose the planted owners.
     f.rotate_root(None, |r| {
         r.owners.remove("trout-http");
     });
     f.set_owners("trout-http", vec![other_owner()]);
     f.write_registry(BTreeMap::new());
     sync(&f, &m);
+    // A root that drops the override is itself refused (overrides are permanent), so the
+    // planted owners are never consulted.
     let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
-    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Root);
 }
 
 #[test]
@@ -949,8 +951,10 @@ fn takedown_seen_blocks_later_first_claim() {
     f.set_owners("trout-http", vec![other_owner()]);
     f.write_registry(BTreeMap::new());
     sync(&f, &m);
+    // A root that drops the override is itself refused (overrides are permanent), so the
+    // planted owners are never consulted.
     let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
-    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Root);
 }
 
 #[test]
@@ -1001,6 +1005,39 @@ fn backdated_window_close_rejected() {
     close(&mut f, signed - 86_400);
     sync(&f, &m);
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+}
+
+#[test]
+fn root_dropping_override_is_rejected() {
+    // A client that walked a root with an override, without resolving the package,
+    // still refuses a later root that drops it.
+    let mut f = Fixture::example();
+    f.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), vec![other_owner()]);
+    });
+    let (mut c, m, state) = mem_client(&f);
+    c.update_root().unwrap();
+    assert_eq!(c.root().version, 2);
+    f.rotate_root(None, |r| {
+        r.owners.remove("trout-http");
+    });
+    f.write_registry(BTreeMap::new());
+    sync(&f, &m);
+    assert_eq!(kind(c.update_root()), ErrorKind::Root);
+    assert_eq!(c.root().version, 2);
+    let mut fresh = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    assert_eq!(kind(fresh.resolve("trout-http")), ErrorKind::Root);
+    // A transfer that keeps the name (changing its list) is accepted.
+    let mut g = Fixture::example();
+    g.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), vec![]);
+    });
+    g.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), vec![other_owner()]);
+    });
+    let (mut c, _, _) = mem_client(&g);
+    c.update_root().unwrap();
+    assert_eq!(c.root().version, 3);
 }
 
 #[test]

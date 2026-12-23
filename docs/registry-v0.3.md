@@ -111,7 +111,7 @@ Digests are lowercase hex SHA-256.
 | Role | Keys | Signs | Compromise impact |
 | --- | --- | --- | --- |
 | Root | Ed25519, threshold *t* of *n*, kept offline | `root/<N>.root.json` | Full control; recovered out of band. |
-| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists (with owners), yanks | Can withhold, delay or yank, and can claim unclaimed names (§8), but cannot override root owners, change owners a client has already accepted, forge a release or undo a revocation. It may close an owner's window only after every release a client has accepted from that owner; it cannot backdate a closure. |
+| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists (with owners), yanks | Can withhold, delay or yank, and can claim unclaimed names (§8), but cannot override root owners, change owners a client has already accepted, forge a release or undo a revocation. It may close an owner's window only after the latest signing time of any release of the package a client has accepted; it cannot backdate a closure. |
 | Publisher | Sigstore keyless (Fulcio certificate + Rekor) | Release records | Limited to the names and time windows its owner authorizations grant. |
 
 ## 5. Documents
@@ -131,7 +131,8 @@ Digests are lowercase hex SHA-256.
 | `revoked` | [`{name, version, record_sha256, reason}`] | Emergency revocations. |
 
 **Rotation.** Root `N+1` must be signed by a threshold of root `N`'s root keys **and** a
-threshold of its own root keys, and must name the same registry. Clients walk
+threshold of its own root keys, must name the same registry, and must keep every owner
+override of root `N` (§8). Clients walk
 `root/<N+1>.root.json` forward until it is not found, never skip a version and never go
 backwards.
 
@@ -281,7 +282,9 @@ owners and no versions.
 version list's owners are ignored. The root uses overrides for transfers, disputes and
 takedowns (an empty list authorizes nobody). The root keeps `reserved` and `revoked`.
 Overrides are permanent: once the root names owners for a package it never removes that
-entry, and a later transfer updates the override list instead. Removing an override would
+entry, and a later transfer updates the override list instead. Clients enforce this: a
+root whose predecessor overrides a package that it does not override is rejected (`Root`),
+like any other invalid successor, including cached roots re-verified at startup. Removing an override would
 make clients that never resolved the package while the override was in effect reject the
 version list's owners as `Tampered`, because they still remember the owners from before it.
 
