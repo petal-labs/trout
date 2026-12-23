@@ -907,3 +907,198 @@ fn root_sign_drops_stale_signatures() {
     assert!(check.status.success(), "root check: {}", stderr(&check));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+}
+
+fn template() -> String {
+    fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("templates/publish.yml"))
+        .expect("read the workflow template")
+}
+
+const ISSUER_LINE: &str = "https://token.actions.githubusercontent.com";
+
+#[test]
+fn init_workflow_writes_template_once() {
+    let dir = package("init-workflow");
+    git(&dir, &["init", "-q"]);
+    git(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:petal-labs/pub-demo.git",
+        ],
+    );
+    let out = publish(&dir, &["--init-workflow"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}\n{}", stderr(&out));
+    let workflow = dir.join(".github/workflows/publish.yml");
+    assert_eq!(fs::read_to_string(&workflow).unwrap(), template());
+    assert!(
+        text.contains(
+            "https://github.com/petal-labs/pub-demo/.github/workflows/publish.yml@refs/tags/v*"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(ISSUER_LINE), "{text}");
+    assert!(!text.contains("<owner>"), "{text}");
+
+    // A second run refuses to overwrite, even an edited file.
+    fs::write(&workflow, "edited\n").unwrap();
+    let again = publish(&dir, &["--init-workflow"]);
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("already exists"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(fs::read_to_string(&workflow).unwrap(), "edited\n");
+
+    // An https remote gives the same identity.
+    let https = package("init-workflow-https");
+    git(&https, &["init", "-q"]);
+    git(
+        &https,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/petal-labs/pub-demo.git",
+        ],
+    );
+    let out = publish(&https, &["--init-workflow"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains(
+            "https://github.com/petal-labs/pub-demo/.github/workflows/publish.yml@refs/tags/v*"
+        ),
+        "{}",
+        stdout(&out)
+    );
+
+    // Without a GitHub remote the file is still written; the identity has placeholders.
+    let bare = package("init-workflow-bare");
+    let out = publish(&bare, &["--init-workflow"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}\n{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(bare.join(".github/workflows/publish.yml")).unwrap(),
+        template()
+    );
+    assert!(
+        text.contains(
+            "https://github.com/<owner>/<repo>/.github/workflows/publish.yml@refs/tags/v*"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(ISSUER_LINE), "{text}");
+    assert!(
+        format!("{text}{}", stderr(&out)).contains("git remote get-url origin"),
+        "{text}"
+    );
+}
+
+fn yanks(dir: &Path) -> String {
+    fs::read_to_string(dir.join(".trout/yanks.toml")).unwrap()
+}
+
+#[test]
+fn yank_file_roundtrip_and_unyank() {
+    let dir = package("yank");
+    let out = publish(
+        &dir,
+        &["--yank", "0.10.0", "--reason", "says \"hi\" \\ bye"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("git add .trout/yanks.toml"), "{text}");
+    assert!(text.contains("git push"), "{text}");
+    let out = publish(&dir, &["--yank", "0.9.0", "--reason", "broken build"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        yanks(&dir),
+        "[[yanked]]\nversion = \"0.9.0\"\nreason = \"broken build\"\n\n\
+         [[yanked]]\nversion = \"0.10.0\"\nreason = \"says \\\"hi\\\" \\\\ bye\"\n"
+    );
+    // Yanking again replaces the reason; the file keeps one entry per version.
+    let out = publish(&dir, &["--yank", "0.9.0", "--reason", "wrong output"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(yanks(&dir).contains("reason = \"wrong output\""));
+    assert_eq!(yanks(&dir).matches("[[yanked]]").count(), 2);
+
+    let out = publish(&dir, &["--unyank", "0.10.0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("git add .trout/yanks.toml"));
+    assert_eq!(
+        yanks(&dir),
+        "[[yanked]]\nversion = \"0.9.0\"\nreason = \"wrong output\"\n"
+    );
+    let missing = publish(&dir, &["--unyank", "0.10.0"]);
+    assert!(!missing.status.success());
+    assert!(stderr(&missing).contains("0.10.0"), "{}", stderr(&missing));
+    assert_eq!(
+        yanks(&dir),
+        "[[yanked]]\nversion = \"0.9.0\"\nreason = \"wrong output\"\n"
+    );
+    let out = publish(&dir, &["--unyank", "0.9.0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(yanks(&dir), "");
+
+    // A hand-edited file with comments is read; a malformed one is refused untouched.
+    fs::write(
+        dir.join(".trout/yanks.toml"),
+        "# yanks\n[[yanked]]\nreason = 'literal'  # why\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let out = publish(&dir, &["--yank", "0.1.0", "--reason", "r"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        yanks(&dir),
+        "[[yanked]]\nversion = \"0.1.0\"\nreason = \"r\"\n\n\
+         [[yanked]]\nversion = \"1.0.0\"\nreason = \"literal\"\n"
+    );
+    fs::write(dir.join(".trout/yanks.toml"), "[[yanked]]\nversion = 1\n").unwrap();
+    let out = publish(&dir, &["--unyank", "0.1.0"]);
+    assert!(!out.status.success());
+    assert_eq!(yanks(&dir), "[[yanked]]\nversion = 1\n");
+}
+
+#[test]
+fn yank_rejects_unknown_version_format() {
+    let dir = package("yank-bad");
+    let long = "x".repeat(201);
+    for args in [
+        vec!["--yank", "v0.1.0", "--reason", "r"],
+        vec!["--yank", "0.1", "--reason", "r"],
+        vec!["--yank", "01.0.0", "--reason", "r"],
+        vec!["--yank", "0.1.0+build", "--reason", "r"],
+        vec!["--yank", "0.1.0"],
+        vec!["--yank", "0.1.0", "--reason", ""],
+        vec!["--yank", "0.1.0", "--reason", "  "],
+        vec!["--yank", "0.1.0", "--reason", "two\nlines"],
+        vec!["--yank", "0.1.0", "--reason", &long],
+        vec!["--unyank", "latest"],
+        vec!["--unyank", "0.1.0", "--reason", "r"],
+        vec!["--yank", "0.1.0", "--reason", "r", "--unyank", "0.1.0"],
+        vec!["--yank", "0.1.0", "--reason", "r", "--dry-run"],
+        vec!["--init-workflow", "--dry-run"],
+    ] {
+        let out = publish(&dir, &args);
+        assert!(!out.status.success(), "{args:?} succeeded");
+        assert!(!stderr(&out).is_empty(), "{args:?}");
+        assert!(!dir.join(".trout").exists(), "{args:?} wrote a file");
+        assert!(!dir.join(".github").exists(), "{args:?} wrote a file");
+    }
+    // Exactly 200 characters is accepted.
+    let ok = "y".repeat(200);
+    let out = publish(&dir, &["--yank", "0.1.0-rc.1", "--reason", &ok]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}

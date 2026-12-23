@@ -1,9 +1,11 @@
 //! `trout publish`: stage a package, run the publish gates on the extracted archive, and
 //! build the unsigned release record. Publishing itself happens in CI; locally only
-//! `--dry-run` is available.
+//! `--dry-run` is available, plus `--init-workflow` to write the CI workflow and
+//! `--yank` / `--unyank` to edit the owner's yank requests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,6 +26,8 @@ use trout_syntax::{
     parse_source,
 };
 use trout_verify::smt::discover_cvc5;
+
+use crate::intake::{YANKS_PATH, YankFile};
 
 /// The commit this binary was built from, or `unknown`.
 const BUILD_COMMIT: &str = env!("TROUT_BUILD_COMMIT");
@@ -650,15 +654,89 @@ impl Drop for TempDir {
 
 struct Options {
     dry_run: bool,
+    init_workflow: bool,
+    yank: Option<String>,
+    unyank: Option<String>,
+    reason: Option<String>,
     json: bool,
     out: Option<PathBuf>,
     manifest: PathBuf,
     package: Option<String>,
 }
 
+/// What `trout publish` was asked to do.
+enum Mode {
+    /// No mode flag: explain that publishing happens in CI.
+    Explain,
+    DryRun,
+    InitWorkflow,
+    Yank {
+        version: String,
+        reason: String,
+    },
+    Unyank {
+        version: String,
+    },
+}
+
+impl Options {
+    fn mode(&self) -> Result<Mode, String> {
+        let chosen = [
+            self.dry_run,
+            self.init_workflow,
+            self.yank.is_some(),
+            self.unyank.is_some(),
+        ]
+        .iter()
+        .filter(|m| **m)
+        .count();
+        if chosen > 1 {
+            return Err(
+                "choose one of `--dry-run`, `--init-workflow`, `--yank` and `--unyank`".into(),
+            );
+        }
+        if self.reason.is_some() && self.yank.is_none() {
+            return Err("`--reason` is only used with `--yank`".into());
+        }
+        if (self.json || self.out.is_some()) && chosen == 1 && !self.dry_run {
+            return Err("`--json` and `--out` are only used with `--dry-run`".into());
+        }
+        if self.init_workflow && self.package.is_some() {
+            return Err(
+                "`--init-workflow` writes the workflow for a single-package repository; run it \
+                 in the package directory without `-p`"
+                    .into(),
+            );
+        }
+        Ok(if self.dry_run {
+            Mode::DryRun
+        } else if self.init_workflow {
+            Mode::InitWorkflow
+        } else if let Some(version) = &self.yank {
+            let Some(reason) = &self.reason else {
+                return Err("`--yank` requires `--reason TEXT`".into());
+            };
+            Mode::Yank {
+                version: version.clone(),
+                reason: reason.clone(),
+            }
+        } else if let Some(version) = &self.unyank {
+            Mode::Unyank {
+                version: version.clone(),
+            }
+        } else {
+            Mode::Explain
+        })
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut opts = Options {
         dry_run: false,
+        init_workflow: false,
+        yank: None,
+        unyank: None,
+        reason: None,
         json: false,
         out: None,
         manifest: PathBuf::from("trout.toml"),
@@ -668,6 +746,22 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--dry-run" => opts.dry_run = true,
+            "--init-workflow" => opts.init_workflow = true,
+            "--yank" => {
+                i += 1;
+                let v = args.get(i).ok_or("`--yank` requires a VERSION")?;
+                opts.yank = Some(v.clone());
+            }
+            "--unyank" => {
+                i += 1;
+                let v = args.get(i).ok_or("`--unyank` requires a VERSION")?;
+                opts.unyank = Some(v.clone());
+            }
+            "--reason" => {
+                i += 1;
+                let r = args.get(i).ok_or("`--reason` requires TEXT")?;
+                opts.reason = Some(r.clone());
+            }
             "--json" => opts.json = true,
             "--out" => {
                 i += 1;
@@ -1034,16 +1128,222 @@ fn write_out(dir: &Path, outcome: &Outcome, report: &str) -> Result<(), String> 
     write("report.json", report.as_bytes())
 }
 
-/// `trout publish --dry-run [--json] [--out DIR] [--manifest PATH] [-p PKG]`.
+/// The package workflow `--init-workflow` writes.
+pub const WORKFLOW_TEMPLATE: &str = include_str!("../templates/publish.yml");
+
+/// Where `--init-workflow` writes the template, relative to the package directory. The
+/// owner identity names this path, so it is fixed.
+pub const WORKFLOW_PATH: &str = ".github/workflows/publish.yml";
+
+/// The OIDC issuer of GitHub Actions tokens, as the registry matches it.
+pub const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+/// The owner identity of releases signed by `owner_repo`'s publish workflow.
+pub fn owner_identity(owner_repo: &str) -> String {
+    format!("https://github.com/{owner_repo}/{WORKFLOW_PATH}@refs/tags/v*")
+}
+
+/// `OWNER/REPO` from a GitHub remote URL: `https://github.com/O/R(.git)`,
+/// `git@github.com:O/R(.git)` or `ssh://git@github.com/O/R(.git)`.
+pub fn parse_github_remote(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = if let Some(rest) = url.strip_prefix("git@github.com:") {
+        rest
+    } else {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("ssh://"))?;
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = host.strip_suffix(":22").unwrap_or(host);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path
+    };
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    let owner_ok = !owner.is_empty()
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let repo_ok = !repo.is_empty()
+        && repo != "."
+        && repo != ".."
+        && repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    (owner_ok && repo_ok).then(|| format!("{owner}/{repo}"))
+}
+
+/// `OWNER/REPO` of the `origin` remote of the repository containing `dir`.
+fn origin_repo(dir: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run `git remote get-url origin`: {e}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "`git remote get-url origin` failed: {}",
+            why.lines().next().unwrap_or("").trim()
+        ));
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    parse_github_remote(&url).ok_or_else(|| {
+        format!("`git remote get-url origin` is `{url}`, which is not a GitHub repository")
+    })
+}
+
+/// `path` relative to the package directory as the user would type it.
+fn shown(pkg_dir: &Path, rel: &str) -> String {
+    if pkg_dir == Path::new(".") {
+        rel.to_string()
+    } else {
+        pkg_dir.join(rel).display().to_string()
+    }
+}
+
+/// Writes the workflow template (never overwriting) and prints the owner identity.
+fn init_workflow(pkg_dir: &Path) -> Result<(), String> {
+    let manifest = read_manifest(&pkg_dir.join("trout.toml"))?;
+    let path = pkg_dir.join(WORKFLOW_PATH);
+    let shown_path = shown(pkg_dir, WORKFLOW_PATH);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+    }
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "`{shown_path}` already exists; remove it first to write a fresh template"
+            ));
+        }
+        Err(e) => return Err(format!("cannot create `{shown_path}`: {e}")),
+    };
+    file.write_all(WORKFLOW_TEMPLATE.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("cannot write `{shown_path}`: {e}"))?;
+    let repo = origin_repo(pkg_dir);
+    let owner_repo = repo.as_deref().unwrap_or("<owner>/<repo>");
+    println!("wrote {shown_path}");
+    println!(
+        "owner identity for {} (register it with trout-index):",
+        manifest.package_name
+    );
+    println!("  identity  {}", owner_identity(owner_repo));
+    println!("  issuer    {GITHUB_ISSUER}");
+    if let Err(why) = &repo {
+        eprintln!(
+            "note: {why}; replace <owner>/<repo> with the GitHub repository that runs this workflow"
+        );
+    }
+    println!(
+        "next: commit the workflow, then push the tag v{} to publish",
+        manifest.version
+    );
+    Ok(())
+}
+
+/// Applies `edit` to `.trout/yanks.toml` (an absent file is empty) and writes it back.
+fn edit_yanks(
+    pkg_dir: &Path,
+    edit: impl FnOnce(&mut YankFile) -> Result<(), String>,
+) -> Result<(), String> {
+    let path = pkg_dir.join(YANKS_PATH);
+    let shown_path = shown(pkg_dir, YANKS_PATH);
+    let mut file = match fs::read_to_string(&path) {
+        Ok(src) => YankFile::parse(&src).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => YankFile::default(),
+        Err(e) => return Err(format!("cannot read `{shown_path}`: {e}")),
+    };
+    edit(&mut file)?;
+    let dir = path.parent().unwrap_or(pkg_dir);
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+    let tmp = dir.join(format!(".yanks.toml.tmp-{}", std::process::id()));
+    fs::write(&tmp, file.to_toml())
+        .map_err(|e| format!("cannot write `{}`: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot write `{shown_path}`: {e}")
+    })
+}
+
+fn print_yank_commit(pkg_dir: &Path, what: &str) {
+    let shown_path = shown(pkg_dir, YANKS_PATH);
+    println!("Commit and push it to the default branch; trout-index intake applies it:");
+    println!("  git add {shown_path}");
+    println!("  git commit -m \"{what}\"");
+    println!("  git push");
+}
+
+fn yank(pkg_dir: &Path, version: &str, reason: &str) -> Result<(), String> {
+    let name = read_manifest(&pkg_dir.join("trout.toml"))?.package_name;
+    let mut replaced = false;
+    edit_yanks(pkg_dir, |file| {
+        replaced = file.yank(version, reason).map_err(|e| e.to_string())?;
+        Ok(())
+    })?;
+    let verb = if replaced {
+        "updated the yank reason for"
+    } else {
+        "requested a yank of"
+    };
+    println!("{verb} {name} {version} in {}", shown(pkg_dir, YANKS_PATH));
+    print_yank_commit(pkg_dir, &format!("Yank {name} {version}"));
+    Ok(())
+}
+
+fn unyank(pkg_dir: &Path, version: &str) -> Result<(), String> {
+    let name = read_manifest(&pkg_dir.join("trout.toml"))?.package_name;
+    edit_yanks(pkg_dir, |file| {
+        file.unyank(version).map_err(|e| e.to_string())
+    })?;
+    println!(
+        "withdrew the yank request for {name} {version} in {}",
+        shown(pkg_dir, YANKS_PATH)
+    );
+    print_yank_commit(pkg_dir, &format!("Unyank {name} {version}"));
+    Ok(())
+}
+
+/// `trout publish --dry-run [--json] [--out DIR] [--manifest PATH] [-p PKG]`,
+/// `trout publish --init-workflow [--manifest PATH]`,
+/// `trout publish --yank VERSION --reason TEXT | --unyank VERSION [--manifest PATH] [-p PKG]`.
 pub fn cmd_publish(args: &[String]) -> ExitCode {
-    let opts = match parse_args(args) {
-        Ok(o) => o,
+    let parsed = parse_args(args).and_then(|o| o.mode().map(|m| (o, m)));
+    let (opts, mode) = match parsed {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    if !opts.dry_run {
+    let side_command = match &mode {
+        Mode::InitWorkflow => Some(package_dir(&opts).and_then(|d| init_workflow(&d))),
+        Mode::Yank { version, reason } => {
+            Some(package_dir(&opts).and_then(|d| yank(&d, version, reason)))
+        }
+        Mode::Unyank { version } => Some(package_dir(&opts).and_then(|d| unyank(&d, version))),
+        Mode::Explain | Mode::DryRun => None,
+    };
+    if let Some(result) = side_command {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if matches!(mode, Mode::Explain) {
         let version = package_dir(&opts)
             .and_then(|dir| read_manifest(&dir.join("trout.toml")))
             .map_or_else(|_| "<version>".to_string(), |m| m.version);
@@ -1241,5 +1541,94 @@ mod tests {
     fn trust_summary_rejects_unknown_kinds() {
         let err = trust_summary(&[audit("x", "something_new", None)], "app").unwrap_err();
         assert!(err.contains("unknown kind `something_new`"), "{err}");
+    }
+
+    #[test]
+    fn github_remotes_give_owner_and_repo() {
+        for url in [
+            "https://github.com/petal-labs/trout-http.git",
+            "https://github.com/petal-labs/trout-http",
+            "https://github.com/petal-labs/trout-http/",
+            "https://token@github.com/petal-labs/trout-http.git",
+            "git@github.com:petal-labs/trout-http.git",
+            "git@github.com:petal-labs/trout-http",
+            "ssh://git@github.com/petal-labs/trout-http.git",
+            "ssh://git@github.com:22/petal-labs/trout-http.git\n",
+        ] {
+            assert_eq!(
+                parse_github_remote(url).as_deref(),
+                Some("petal-labs/trout-http"),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://gitlab.com/petal-labs/trout-http.git",
+            "https://github.com.evil.example/petal-labs/trout-http",
+            "https://github.com/petal-labs",
+            "https://github.com/petal-labs/trout-http/tree/main",
+            "https://github.com/petal_labs/trout-http",
+            "git@github.com:petal-labs/..",
+            "/srv/git/trout-http.git",
+            "",
+        ] {
+            assert_eq!(parse_github_remote(url), None, "{url}");
+        }
+        assert_eq!(
+            owner_identity("petal-labs/trout-http"),
+            "https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags/v*"
+        );
+    }
+
+    /// Ruling W/X guards: every action is pinned to a full commit SHA with its version, the
+    /// workflow grants nothing by default, and only `sign` may mint OIDC tokens.
+    #[test]
+    fn workflow_template_pins_actions_and_scopes_permissions() {
+        let mut uses = 0;
+        for line in WORKFLOW_TEMPLATE.lines() {
+            let Some(spec) = line
+                .trim_start()
+                .trim_start_matches("- ")
+                .strip_prefix("uses: ")
+            else {
+                continue;
+            };
+            uses += 1;
+            let (action, rest) = spec.split_once('@').expect("pinned action");
+            let (sha, comment) = rest.split_once(" # v").expect("version comment");
+            assert!(!action.is_empty(), "{line}");
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{line}"
+            );
+            assert!(
+                comment.split('.').count() == 3
+                    && comment.split('.').all(|p| p.parse::<u32>().is_ok()),
+                "{line}"
+            );
+        }
+        assert!(uses >= 8, "{uses}");
+        assert!(WORKFLOW_TEMPLATE.contains("\npermissions: {}\n"));
+        assert!(WORKFLOW_TEMPLATE.contains("tags: ['v*']"));
+        assert_eq!(WORKFLOW_TEMPLATE.matches("id-token: write").count(), 1);
+        let sign = WORKFLOW_TEMPLATE
+            .split("\n  sign:\n")
+            .nth(1)
+            .expect("sign job");
+        assert!(sign.contains("id-token: write"));
+        assert!(
+            !sign.contains("path: package"),
+            "sign must not check out the package"
+        );
+        assert!(WORKFLOW_TEMPLATE.contains("cosign-release: v3."));
+        for line in WORKFLOW_TEMPLATE.lines() {
+            if line.contains("${{") {
+                assert!(
+                    !line.trim_start().starts_with("run:")
+                        && !line.contains("github.ref_name }}\"")
+                        && !line.contains("github.event"),
+                    "untrusted expression in a script: {line}"
+                );
+            }
+        }
     }
 }
