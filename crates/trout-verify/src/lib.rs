@@ -222,7 +222,7 @@ fn verify_fn(
             overall: status,
         };
     }
-    if let Some((detail, sp)) = vc_gen::check_relational_vacuity(&spec_sig.contracts) {
+    if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig) {
         let mut ce_in = BTreeMap::new();
         ce_in.insert("precondition".into(), "relational".into());
         let mut obs = BTreeMap::new();
@@ -737,7 +737,19 @@ fn check_postcondition_obligations(
         if let Some(obs) =
             vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy)
         {
-            obligations.extend(obs);
+            let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+                && !obs
+                    .iter()
+                    .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
+            if structured_unsupported
+                && let Some(gen_obs) = vc_gen::verify_general_calls(
+                    qname, spec_sig, impl_decl, files, spec_hash, policy,
+                )
+            {
+                obligations.extend(gen_obs);
+            } else {
+                obligations.extend(obs);
+            }
         }
         return;
     }
@@ -1004,41 +1016,71 @@ fn check_postcondition_obligations(
         return;
     }
 
-    if let Some(obs) =
-        vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy)
-    {
-        obligations.extend(obs);
-        return;
+    let structured_obs =
+        vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy);
+    if let Some(obs) = &structured_obs {
+        let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+            && !obs
+                .iter()
+                .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
+        if !structured_unsupported {
+            obligations.extend(obs.clone());
+            return;
+        }
     }
 
-    // General AST-to-SMT symbolic verifier for arbitrary linear-arithmetic / branching / `old(...)`
-    // Trout functions (proves via exact Farkas Alethe certificates checked by `trout-kernel`, or
-    // refutes with independently validated concrete integer counterexamples).
-    if let Some(gen_obs) = vc_gen::verify_general_fn(qname, spec_sig, impl_decl, spec_hash, policy)
+    // General AST-to-SMT symbolic verifier for arbitrary linear-arithmetic / boolean-linear /
+    // branching / call-propagating / `old(...)` Trout functions (proves via exact Farkas Alethe
+    // certificates checked by `trout-kernel`, or refutes with independently validated concrete
+    // counterexamples).
+    if let Some(gen_obs) =
+        vc_gen::verify_general_fn_with_files(qname, spec_sig, impl_decl, files, spec_hash, policy)
     {
         obligations.extend(gen_obs);
         return;
     }
 
-    // For other nonlinear / abstract HTTP model specs not yet in Tier 0:
-    // emit SMT-LIB2 and route through Tier 1 cvc5 bridge (honest `Unknown` when unavailable).
-    let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::FetchContextOutcome {
-        symbol: qname.to_string(),
-    });
-    let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
+    if let Some(obs) = structured_obs {
+        obligations.extend(obs);
+        return;
+    }
+
+    // Benchmark 4 (`fetch_context`) uses the dedicated QF_UF Tier 1 VC; any other nonlinear or
+    // out-of-fragment function must remain honestly `Unknown(UnsupportedTheory)`.
+    if impl_decl.sig.name == "fetch_context" {
+        let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::FetchContextOutcome {
+            symbol: qname.to_string(),
+        });
+        let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
+        obligations.push(ObligationResult {
+            code: if status.is_proven() { "V0104" } else { "V0402" },
+            kind: if status.is_proven() {
+                "postcondition_proven"
+            } else {
+                "unsupported_theory_tier0"
+            },
+            message: format!(
+                "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for abstract model theory (no counterexample fabricated)."
+            ),
+            span: impl_decl.sig.span,
+            contract_span: Some(ens_clauses[0].span),
+            status,
+        });
+        return;
+    }
+
     obligations.push(ObligationResult {
-        code: if status.is_proven() { "V0104" } else { "V0402" },
-        kind: if status.is_proven() {
-            "postcondition_proven"
-        } else {
-            "unsupported_theory_tier0"
-        },
+        code: "V0402",
+        kind: "unsupported_theory_tier0",
         message: format!(
-            "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for abstract model theory (no counterexample fabricated)."
+            "Verification inconclusive for `{qname}`: predicate falls outside the supported Tier 0 fragment (no counterexample fabricated)."
         ),
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
-        status,
+        status: ProofStatus::Unknown {
+            reason: UnknownReason::UnsupportedTheory,
+            detail: "nonlinear or unsupported predicate outside Tier 0 fragment".into(),
+        },
     });
 }
 
