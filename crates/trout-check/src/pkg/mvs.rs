@@ -569,7 +569,8 @@ fn pick_release<P: PackageProvider>(
 /// Picks a registry version from the published list, then loads only that release.
 ///
 /// Selectable versions are the non-yanked ones plus the version a registry lock entry pins,
-/// even when yanked. A path or git lock entry of the same name never counts.
+/// even when yanked. A path or git lock entry of the same name never counts. Outside an
+/// upgrade, a pinned version that satisfies `req` is loaded without listing versions.
 fn pick_registry_release<P: PackageProvider>(
     package: &str,
     registry_id: &str,
@@ -578,6 +579,12 @@ fn pick_registry_release<P: PackageProvider>(
     provider: &mut P,
 ) -> Result<CandidateRelease, ManifestError> {
     let locked = provider.locked_registry_version(package, registry_id);
+    // A lock pin that satisfies the requirement is kept without reading the version list:
+    // the backend authenticates it against its locked digests, and a locked build then
+    // needs no fresh mutable metadata.
+    if !upgrade && let Some(pinned) = locked.as_ref().filter(|v| req.matches(v)) {
+        return provider.resolve_registry(package, registry_id, pinned);
+    }
     let locked = locked.as_ref();
     let mut matching: Vec<RegistryVersion> = provider
         .registry_versions(package, registry_id)?

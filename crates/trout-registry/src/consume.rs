@@ -50,6 +50,8 @@ pub struct ConsumeConfig {
 
 struct Inner<C: Clock> {
     client: RegistryClient<C>,
+    /// Configured offline: the client never uses the network.
+    offline: bool,
     /// Releases authenticated by `release`, reused by `materialize` when the pin matches.
     releases: HashMap<(String, String), VerifiedRelease>,
 }
@@ -103,6 +105,7 @@ impl<C: Clock + Send> RegistryConsumer<C> {
         Ok(Self {
             inner: Mutex::new(Inner {
                 client,
+                offline: cfg.offline,
                 releases: HashMap::new(),
             }),
             registry_id,
@@ -246,7 +249,7 @@ impl<C: Clock> Inner<C> {
             record_sha256: pin.record_sha256.clone(),
             archive_sha256: pin.archive_sha256.clone(),
         };
-        self.client.verify_locked(&lock).map_err(|e| {
+        self.verify_locked_or_cached(&lock).map_err(|e| {
             if e.kind == ErrorKind::Digest {
                 RegistryError::new(
                     e.kind,
@@ -259,6 +262,22 @@ impl<C: Clock> Inner<C> {
                 e
             }
         })
+    }
+
+    /// `verify_locked`, falling back to the verified local state when every origin is
+    /// unreachable, so a locked build from a warm cache survives a dead origin. Only a
+    /// transport failure falls back; integrity errors (digest, signature, revocation) never
+    /// do. If the local state cannot verify the pin either, the transport error is reported.
+    fn verify_locked_or_cached(&mut self, lock: &RegistryLockInput) -> Result<VerifiedRelease> {
+        match self.client.verify_locked(lock) {
+            Err(e) if e.kind == ErrorKind::Transport && !self.offline => {
+                self.client.set_offline(true);
+                let cached = self.client.verify_locked(lock);
+                self.client.set_offline(false);
+                cached.map_err(|c| if c.kind == ErrorKind::NotFound { e } else { c })
+            }
+            other => other,
+        }
     }
 
     /// A blob from the store, or downloaded, checked and stored.

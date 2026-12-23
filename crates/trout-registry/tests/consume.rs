@@ -885,3 +885,68 @@ fn import_skips_older_document_signed_by_rotated_key() {
             .contains(&"releases/trout-json-extra/1.0.0.json".to_string())
     );
 }
+
+/// An origin that is down: every request fails with a transport error.
+struct Down;
+
+impl Transport for Down {
+    fn origin(&self) -> String {
+        "https://down.example/".into()
+    }
+    fn get(&self, path: &str, _: Option<&Validators>) -> trout_registry::Result<Fetched> {
+        Err(trout_registry::RegistryError::new(
+            trout_registry::ErrorKind::Transport,
+            format!("GET {path}: connection refused"),
+        ))
+    }
+    fn get_url(&self, url: &str) -> trout_registry::Result<Fetched> {
+        self.get(url, None)
+    }
+}
+
+fn down(f: &Fixture, cache: &Path) -> RegistryConsumer<FixedClock> {
+    consumer_cfg(
+        f,
+        ConsumeConfig {
+            cache_dir: cache.to_path_buf(),
+            origins: vec![Box::new(Down)],
+            offline: false,
+            vendor_feed: None,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn locked_release_with_dead_origin_uses_verified_state() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let v = semver("1.0.0");
+    let cache = temp_dir("cache");
+    let pin = {
+        let feed = write_feed(&f);
+        let c = online(&f, &feed, &cache);
+        let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+        c.materialize("trout-json-extra", &v, &pin).unwrap();
+        pin
+    };
+
+    // Warm cache: the pin verifies from verified state and the source is reused.
+    let c = down(&f, &cache);
+    let rel = c.release(ID, "trout-json-extra", &v, Some(&pin)).unwrap();
+    assert_eq!(rel.pin, pin);
+    let dir = c.materialize("trout-json-extra", &v, &pin).unwrap();
+    assert!(dir.join("trout.toml").is_file());
+
+    // Integrity errors never fall back to an unreachable-origin answer.
+    let mut wrong = pin.clone();
+    wrong.archive_sha256 = "a".repeat(64);
+    let e = expect_err(c.release(ID, "trout-json-extra", &v, Some(&wrong)));
+    assert_eq!(e.code, "E0510", "{e}");
+
+    // Cold cache: nothing verified to fall back to, so the transport error is reported.
+    let e =
+        expect_err(down(&f, &temp_dir("cache")).release(ID, "trout-json-extra", &v, Some(&pin)));
+    assert_eq!(e.code, "E0517", "{e}");
+    assert!(e.message.contains("connection refused"), "{e}");
+}

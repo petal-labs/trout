@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use trout_check::pkg::{
-    Lockfile, MvsMode, ResolveOptions, ResolvedPackage, remove_dependency_from_toml,
-    resolve_workspace, upsert_dependency_in_toml, vendor_workspace,
+    Lockfile, MvsMode, ResolveOptions, ResolvedPackage, ResolvedWorkspace,
+    remove_dependency_from_toml, resolve_workspace, upsert_dependency_in_toml, vendor_workspace,
 };
 use trout_check::{AMBIENT_EFFECTS, DependencySource, DependencySpec, TroutManifest};
 use trout_kernel::JsonVal;
@@ -15,6 +15,22 @@ use trout_kernel::JsonVal;
 fn default_manifest(explicit: Option<PathBuf>) -> PathBuf {
     let p = explicit.unwrap_or_else(|| PathBuf::from("trout.toml"));
     if p.is_dir() { p.join("trout.toml") } else { p }
+}
+
+/// Resolves with the `trout:public` registry backend. With `compare`, every registry
+/// package is then compared with its signed release record.
+fn resolve_with_registry(
+    manifest_path: &Path,
+    mut opts: ResolveOptions,
+    compare: bool,
+) -> Result<ResolvedWorkspace, String> {
+    crate::registry_backend::with_registry(&mut opts)?;
+    let ws = resolve_workspace(manifest_path, &opts).map_err(|e| e.to_string())?;
+    if compare {
+        crate::registry_backend::compare_registry_packages(&ws.packages)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(ws)
 }
 
 fn pkg_to_json(pkg: &ResolvedPackage) -> JsonVal {
@@ -275,7 +291,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
         write_lock: true,
         ..ResolveOptions::default()
     };
-    let ws = match resolve_workspace(&manifest_path, &opts) {
+    let ws = match resolve_with_registry(&manifest_path, opts, true) {
         Ok(ws) => ws,
         Err(e) => {
             // Roll back trout.toml so failed `trout add` never leaves a broken manifest.
@@ -431,7 +447,7 @@ pub(crate) fn cmd_remove(args: &[String]) -> ExitCode {
         write_lock: true,
         ..ResolveOptions::default()
     };
-    let ws = match resolve_workspace(&manifest_path, &opts) {
+    let ws = match resolve_with_registry(&manifest_path, opts, false) {
         Ok(ws) => ws,
         Err(e) => {
             let _ = fs::write(&manifest_path, orig_toml);
@@ -527,7 +543,7 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
         ..ResolveOptions::default()
     };
 
-    let ws = match resolve_workspace(&manifest_path, &opts) {
+    let ws = match resolve_with_registry(&manifest_path, opts, true) {
         Ok(ws) => ws,
         Err(e) => {
             eprintln!("error: {e}");
@@ -641,7 +657,7 @@ pub(crate) fn cmd_fetch(args: &[String]) -> ExitCode {
         write_lock: !locked,
         ..ResolveOptions::default()
     };
-    let ws = match resolve_workspace(&manifest_path, &opts) {
+    let ws = match resolve_with_registry(&manifest_path, opts, true) {
         Ok(ws) => ws,
         Err(e) => {
             eprintln!("error: {e}");
@@ -730,7 +746,7 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
     }
 
     let manifest_path = default_manifest(manifest_arg);
-    let opts = ResolveOptions {
+    let mut opts = ResolveOptions {
         offline,
         locked,
         cache_dir,
@@ -738,6 +754,10 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
         write_lock: !locked,
         ..ResolveOptions::default()
     };
+    if let Err(e) = crate::registry_backend::with_registry(&mut opts) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     let res = match vendor_workspace(&manifest_path, out_dir.as_deref(), &opts) {
         Ok(v) => v,
         Err(e) => {

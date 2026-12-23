@@ -4,6 +4,7 @@ mod doc_cmd;
 mod native;
 mod pkg_cmd;
 mod publish_cmd;
+mod registry_backend;
 mod registry_cmd;
 mod setup_cmd;
 mod spec_lock;
@@ -152,7 +153,11 @@ pub(crate) fn load_db_with_options(
         return Err("no input `.tr` files or `trout.toml` manifest provided".to_string());
     }
     if let Some(manifest) = input_manifest(paths) {
+        let mut opts = opts.clone();
+        registry_backend::with_registry(&mut opts)?;
+        let opts = &opts;
         let proj = resolve_project_with_options(&manifest, opts).map_err(|e| e.to_string())?;
+        registry_backend::compare_registry_packages(&proj.packages).map_err(|e| e.to_string())?;
         let has_deps = proj
             .package_policy
             .packages
