@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// the old file or the new one, never a partial write. The temporary file is removed on
 /// failure.
 ///
-/// - An existing file keeps its permissions.
-/// - When `path` is a symlink, the file it points to is replaced and the link is kept.
-/// - On unix the directory is flushed after the rename, so the rename itself is durable.
+/// - An existing file keeps its permissions: the temporary file is created with them.
+/// - When `path` is a symlink, the file it points to is replaced and the link is kept. A
+///   dangling link is written through to the path it names.
+/// - On unix the directory is then flushed so the rename is durable. A failure of that
+///   flush is ignored: the rename has already taken effect, so the write did happen.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let target = write_target(path)?;
     let existing = match fs::metadata(&target) {
@@ -22,14 +24,8 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     };
     let tmp = temp_path(&target)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut file = create_temp(&tmp, existing.as_ref())?;
         file.write_all(contents)?;
-        if let Some(perms) = existing {
-            file.set_permissions(perms)?;
-        }
         file.sync_all()?;
         fs::rename(&tmp, &target)
     })();
@@ -37,15 +33,48 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return result;
     }
-    sync_parent(&target)
+    let _ = sync_parent(&target);
+    Ok(())
 }
 
-/// The file to replace: `path`, or the file a symlink at `path` resolves to.
-fn write_target(path: &Path) -> io::Result<PathBuf> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path),
-        _ => Ok(path.to_path_buf()),
+/// Creates the temporary file, with the replaced file's permissions when there is one.
+fn create_temp(tmp: &Path, perms: Option<&fs::Permissions>) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(perms) = perms {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(perms.mode());
     }
+    let file = opts.open(tmp)?;
+    // The creation mode is narrowed by the umask; set it exactly before any byte is written.
+    if let Some(perms) = perms {
+        file.set_permissions(perms.clone())?;
+    }
+    Ok(file)
+}
+
+/// The file to replace: `path`, or the path a symlink at `path` finally names (followed
+/// link by link, each relative target resolved against its link's directory).
+fn write_target(path: &Path) -> io::Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let next = fs::read_link(&cur)?;
+                cur = if next.is_absolute() {
+                    next
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(next)
+                };
+            }
+            _ => return Ok(cur),
+        }
+    }
+    Err(io::Error::other(format!(
+        "too many levels of symbolic links at `{}`",
+        path.display()
+    )))
 }
 
 #[cfg(unix)]
@@ -144,6 +173,19 @@ mod tests {
             names(&dir),
             vec!["real.toml".to_string(), "trout.toml".to_string()]
         );
+
+        // A dangling relative link is written through to the path it names.
+        let dangling = dir.join("trout.lock");
+        symlink("sub/../made.lock", &dangling).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        write_atomic(&dangling, b"lock").unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(dir.join("made.lock")).unwrap(), b"lock");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

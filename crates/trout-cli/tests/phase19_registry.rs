@@ -1297,3 +1297,61 @@ fn add_verifies_only_new_registry_packages() {
     assert!(lock.contains("name = \"trout-json-extra\""), "{lock}");
     assert!(lock.contains("name = \"trout-http\""), "{lock}");
 }
+
+#[test]
+fn dependents_of_a_changed_package_are_reverified() {
+    if skip_in_release("dependents_of_a_changed_package_are_reverified") {
+        return;
+    }
+    let base = fresh_dir("dependents");
+    let mut f = fixture();
+    let mut owners = f.owners["trout-http"].clone();
+    owners[0].identity = workflow_identity("petal-labs/jsonx", "v*");
+    f.owners.insert("jsonx".into(), owners);
+    // `trout-http` calls `jsonx::g(1)`, which meets `g`'s precondition in 1.0.0 only.
+    publish(
+        &mut f,
+        "jsonx",
+        "1.0.0",
+        "pub fn g(x: i64) -> i64\n  req x >= 0\n{\n    x\n}\n",
+        &[],
+    );
+    publish_with_deps(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[("jsonx", "^1.0.0")],
+        "use jsonx\npub fn f() -> i64 {\n    jsonx::g(1)\n}\n",
+        &[],
+    );
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let cache = base.join("cache");
+    run_ok(&["fetch", "--manifest", m], &reg, &origin, &cache);
+    let lock = snapshot(&lock_path(&manifest));
+
+    publish(
+        &mut f,
+        "jsonx",
+        "1.1.0",
+        "pub fn g(x: i64) -> i64\n  req x >= 5\n{\n    x\n}\n",
+        &[],
+    );
+    let reg = write_registry(&f, &base);
+    // Only `jsonx` is selected anew; `trout-http`'s own pin is unchanged.
+    let out = trout(
+        &["update", "jsonx", "--manifest", m],
+        &origin,
+        Some(&reg.anchor),
+        &cache,
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "stale dependent accepted");
+    assert!(err.contains("E0177"), "{err}");
+    assert!(err.contains("registry package `trout-http`"), "{err}");
+    assert!(err.contains("symbol `f`"), "{err}");
+    assert!(err.contains("V0101"), "{err}");
+    assert_eq!(snapshot(&lock_path(&manifest)), lock, "trout.lock changed");
+}

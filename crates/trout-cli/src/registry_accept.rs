@@ -76,11 +76,7 @@ pub(crate) fn resolve_and_accept(
     crate::registry_backend::compare_registry_packages(&ws.packages, opts.registry.as_ref())
         .map_err(|e| e.to_string())?;
 
-    let mut pending: BTreeSet<&str> = registry_pkgs
-        .iter()
-        .copied()
-        .filter(|name| registry_selection_changed(&ws.packages[*name], prev_lock.as_ref()))
-        .collect();
+    let mut pending = needs_verification(&ws.packages, &registry_pkgs, prev_lock.as_ref());
     for db in &mut dbs {
         let in_db: BTreeSet<&str> = db
             .files()
@@ -99,14 +95,60 @@ pub(crate) fn resolve_and_accept(
     Ok(Accepted { ws, prev_lock })
 }
 
-/// Whether `pkg`, a registry package, is selected at a release `prev_lock` does not pin.
-fn registry_selection_changed(pkg: &ResolvedPackage, prev_lock: Option<&Lockfile>) -> bool {
-    match prev_lock.and_then(|l| l.find_package(&pkg.name)) {
-        None => true,
-        Some(locked) => {
-            locked.version != pkg.version.to_string() || locked.registry != pkg.registry
+/// The registry packages to verify: every registry package that changed compared with
+/// `prev_lock`, or whose resolved dependency edges differ from those the lock recorded,
+/// and every registry package that transitively depends on any changed package (path and
+/// git packages included). A caller's proofs rest on its callees' specs, so a dependent is
+/// re-verified whenever anything below it changed.
+fn needs_verification<'a>(
+    packages: &'a BTreeMap<String, ResolvedPackage>,
+    registry_pkgs: &BTreeSet<&'a str>,
+    prev_lock: Option<&Lockfile>,
+) -> BTreeSet<&'a str> {
+    let mut changed: BTreeSet<&str> = packages
+        .values()
+        .filter(|p| package_changed(p, prev_lock))
+        .map(|p| p.name.as_str())
+        .collect();
+    let mut dependents: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for pkg in packages.values() {
+        for dep in pkg.dep_aliases.values() {
+            dependents
+                .entry(dep.as_str())
+                .or_default()
+                .insert(pkg.name.as_str());
         }
     }
+    let mut stack: Vec<&str> = changed.iter().copied().collect();
+    while let Some(name) = stack.pop() {
+        for up in dependents.get(name).into_iter().flatten() {
+            if changed.insert(up) {
+                stack.push(up);
+            }
+        }
+    }
+    changed
+        .into_iter()
+        .filter(|name| registry_pkgs.contains(name))
+        .collect()
+}
+
+/// Whether `pkg` differs from its `prev_lock` entry: no entry, another version, revision,
+/// registry pin, source or spec closure, or (for a registry package) other dependency edges.
+fn package_changed(pkg: &ResolvedPackage, prev_lock: Option<&Lockfile>) -> bool {
+    let Some(locked) = prev_lock.and_then(|l| l.find_package(&pkg.name)) else {
+        return true;
+    };
+    let mut locked_deps = locked.dependencies.clone();
+    locked_deps.sort();
+    let mut deps = pkg.dependencies.clone();
+    deps.sort();
+    locked.version != pkg.version.to_string()
+        || locked.rev != pkg.rev
+        || locked.registry != pkg.registry
+        || locked.source_hash != pkg.source_hash
+        || locked.spec_closure_hash != pkg.spec_closure_hash
+        || (pkg.registry.is_some() && locked_deps != deps)
 }
 
 /// E0177 for a registry package that needed verification but whose sources no member
@@ -175,6 +217,8 @@ struct SymbolOwner {
 #[derive(Debug, Default)]
 struct Obligations {
     owned: BTreeMap<String, SymbolOwner>,
+    /// The owned symbols that are `@test` / `@sim_test` code.
+    tests: BTreeSet<String>,
     others: BTreeSet<String>,
 }
 
@@ -182,8 +226,10 @@ struct Obligations {
 /// names them. Functions the verifier skips must be accounted for:
 /// - an `@unverified` function needs the root's `[trust].unverified` for its package and
 ///   must be listed in the record's `unverified`;
-/// - an `@test` or `@sim_test` function must be private and not referenced from any
-///   non-test function, or it is refused (it would run unverified in non-test code).
+/// - an `@test` or `@sim_test` function (or member of such an impl) is owned like any other
+///   function and needs a proven report. The checker does not stop non-test code from
+///   calling test code, so registry test code is never exempt; since the verifier skips
+///   test functions, a registry package that ships them is refused.
 fn registry_obligations(
     files: &[SourceFile],
     pkgs: &BTreeSet<&str>,
@@ -191,7 +237,6 @@ fn registry_obligations(
     declared_unverified: &BTreeMap<&str, Vec<String>>,
 ) -> Result<Obligations, ManifestError> {
     let mut obligations = Obligations::default();
-    let mut non_test_bodies: Option<String> = None;
     for file in files {
         let pkg = file.package_id.as_deref().filter(|p| pkgs.contains(p));
         for item in &file.items {
@@ -237,14 +282,8 @@ fn registry_obligations(
                         }
                     }
                     Some(_) => {
-                        let bodies =
-                            non_test_bodies.get_or_insert_with(|| non_test_fn_bodies(files));
-                        if item.is_pub || bodies.contains(&format!("{name:?}")) {
-                            return Err(not_verified(
-                                &owner,
-                                "is a test function reachable from non-test code",
-                            ));
-                        }
+                        obligations.tests.insert(name.clone());
+                        obligations.owned.insert(name, owner);
                     }
                 }
             }
@@ -267,31 +306,6 @@ fn skip_kind(attrs: &[Attr]) -> Option<&'static str> {
     }
 }
 
-/// The debug form of every non-test function body in `files`: any reference to a function
-/// by name appears in it as a quoted string.
-fn non_test_fn_bodies(files: &[SourceFile]) -> String {
-    let mut out = String::new();
-    for file in files {
-        for item in &file.items {
-            if skip_kind(&item.attrs) == Some("test") {
-                continue;
-            }
-            match &item.kind {
-                TopItemKind::Fn(decl) => out.push_str(&format!("{:?}", decl.body)),
-                TopItemKind::Impl(imp) => {
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(decl) = &m.kind {
-                            out.push_str(&format!("{:?}", decl.body));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    out
-}
-
 /// The package, module and readable symbol of the verifier symbol `name` in `pkg`.
 fn owner(pkg: &str, name: &str) -> SymbolOwner {
     let shown = display_pkg_symbol(name, Some(pkg));
@@ -306,14 +320,15 @@ fn owner(pkg: &str, name: &str) -> SymbolOwner {
     }
 }
 
-/// Whether the record's `unverified` entry `declared` (named as in the package's own
-/// build) names `owner`'s function.
+/// Whether the record's `unverified` entry `declared` names `owner`'s function exactly.
+/// Records name functions as the package's own build does: module-qualified relative to
+/// the package (`raw` in its root module, `Counter::bump` for an impl member).
 fn unverified_name_matches(declared: &str, owner: &SymbolOwner) -> bool {
     let full = format!("{}::{}", owner.module, owner.symbol);
     let local = full
         .strip_prefix(&format!("{}::", owner.package))
         .unwrap_or(&full);
-    declared == owner.symbol || declared == local || declared == full
+    declared == local
 }
 
 /// Fails unless every owned symbol has a report and every report for an owned symbol is
@@ -346,12 +361,17 @@ fn check_coverage(
     if let Some((owner, report)) = failures.first() {
         return Err(obligation_failure(owner, report));
     }
-    if let Some((_, owner)) = obligations
+    if let Some((name, owner)) = obligations
         .owned
         .iter()
         .find(|(name, _)| !reported.contains(name.as_str()))
     {
-        return Err(not_verified(owner, "has no verification report"));
+        let why = if obligations.tests.contains(name) {
+            "is `@test` / `@sim_test` code, which non-test code may call but the verifier does not verify, so it has no proven report"
+        } else {
+            "has no verification report"
+        };
+        return Err(not_verified(owner, why));
     }
     Ok(())
 }
@@ -477,6 +497,7 @@ fn commit_two(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trout_check::pkg::qualified_pkg_symbol;
     use trout_kernel::{ProofTier, ValidatedCounterexample};
     use trout_syntax::parse_source;
 
@@ -592,17 +613,63 @@ mod tests {
     }
 
     #[test]
-    fn reachable_or_public_test_functions_are_refused() {
-        let private_unused = "@test\nfn t() -> i64 {\n    1\n}\n";
-        assert!(obligations(&[file(Some("dep"), private_unused)]).is_ok());
+    fn registry_test_code_needs_a_proven_report() {
+        // A private, unreferenced test function is not exempt either.
+        let private = "@test\nfn t() -> i64 {\n    1\n}\n";
+        let files = [file(Some("dep"), private)];
+        let obl = obligations(&files).unwrap();
+        let err = check_coverage(&obl, &[]).unwrap_err();
+        assert!(err.message.contains("symbol `t` is `@test`"), "{err}");
 
-        let public = "@test\npub fn t() -> i64 {\n    1\n}\n";
-        let err = obligations(&[file(Some("dep"), public)]).unwrap_err();
-        assert!(err.message.contains("test function reachable"), "{err}");
+        // A mangled dependency name, as the linker leaves it in a package file.
+        let mangled = format!(
+            "@sim_test\nfn {}() -> i64 {{\n    1\n}}\n",
+            qualified_pkg_symbol("trout-http", "t")
+        );
+        let files = [file(Some("trout-http"), &mangled)];
+        let obl = registry_obligations(
+            &files,
+            &BTreeSet::from(["trout-http"]),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let err = check_coverage(&obl, &[]).unwrap_err();
+        assert!(
+            err.message
+                .contains("registry package `trout-http` failed local verification: module `trout-http`, symbol `t` is `@test`"),
+            "{err}"
+        );
 
-        let called = "@test\nfn t() -> i64 {\n    1\n}\n\npub fn f() -> i64 {\n    t()\n}\n";
-        let err = obligations(&[file(Some("dep"), called)]).unwrap_err();
-        assert!(err.message.contains("symbol `t`"), "{err}");
+        // Every member of a test impl is owned.
+        let test_impl = "struct S {\n    v: i64,\n}\n\n@test\nimpl S {\n    fn get(self) -> i64 {\n        self.v\n    }\n}\n";
+        let files = [file(Some("dep"), test_impl)];
+        let obl = obligations(&files).unwrap();
+        assert_eq!(obl.owned.keys().collect::<Vec<_>>(), vec!["S::get"]);
+        let err = check_coverage(&obl, &[]).unwrap_err();
+        assert!(err.message.contains("symbol `get` is `@test`"), "{err}");
+        check_coverage(&obl, &[report("S::get", proven())]).unwrap();
+    }
+
+    /// The premise of `registry_test_code_needs_a_proven_report`: the checker does not
+    /// stop non-test code from calling test code.
+    #[test]
+    fn checker_lets_non_test_code_call_test_code() {
+        let mut db = TroutDb::new();
+        db.set_file(
+            "t.tr",
+            "@test\nfn t() -> i64 {\n    1\n}\n\npub fn f() -> i64 {\n    t()\n}\n",
+        )
+        .unwrap();
+        assert!(db.check(CheckOptions::default()).diagnostics.is_empty());
+    }
+
+    #[test]
+    fn unverified_names_must_match_the_record_exactly() {
+        let owner = owner("dep", &qualified_pkg_symbol("dep::net", "raw"));
+        assert!(unverified_name_matches("net::raw", &owner));
+        assert!(!unverified_name_matches("raw", &owner));
+        assert!(!unverified_name_matches("dep::net::raw", &owner));
     }
 
     #[test]
