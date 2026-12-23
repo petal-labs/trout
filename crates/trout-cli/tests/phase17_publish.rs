@@ -1757,4 +1757,142 @@ mod admission {
         }
         fs::remove_dir_all(&s.base).unwrap();
     }
+
+    /// Runs `trout registry` with `TROUT_INDEX_KEY` set to `key` (or unset).
+    fn registry_with_key(dir: &Path, key: Option<&str>, args: &[&str]) -> Output {
+        let mut cmd = Command::new(trout_bin());
+        cmd.arg("registry").args(args).current_dir(dir);
+        match key {
+            Some(k) => cmd.env("TROUT_INDEX_KEY", k),
+            None => cmd.env_remove("TROUT_INDEX_KEY"),
+        };
+        cmd.output().expect("run trout registry")
+    }
+
+    fn seed_var(seed: u8) -> String {
+        format!(
+            "trout-ed25519-seed:{}",
+            trout_registry::encoding::b64_encode(&[seed; 32])
+        )
+    }
+
+    #[test]
+    fn apply_refresh_and_generation_cli() {
+        let mut s = Setup::new("apply-cli");
+        s.register("pub-demo", REPO);
+        let (record, archive) = synthetic(&s.fixture, "pub-demo", "0.1.0");
+        let work = s.base.join("work");
+        s.sign(&work.join("rel"), &record, &archive, "v0.1.0");
+        let changes = work.join("changes.json");
+        fs::write(
+            &changes,
+            "[{\"archive\":\"rel/release.tar\",\"bundle\":\"rel/release.sigstore.json\",\
+             \"kind\":\"release\",\"record\":\"rel/release.record.json\",\
+             \"registration\":\"pub-demo\",\"tag\":\"v0.1.0\"}]\n",
+        )
+        .unwrap();
+        let feed = s.feed.to_str().unwrap().to_string();
+        let regs = s.regs.to_str().unwrap().to_string();
+        let apply = |key: Option<&str>, generation: &str| {
+            registry_with_key(
+                &s.base,
+                key,
+                &[
+                    "apply",
+                    "--feed",
+                    &feed,
+                    "--registrations",
+                    &regs,
+                    "--changes",
+                    changes.to_str().unwrap(),
+                    "--expected-generation",
+                    generation,
+                ],
+            )
+        };
+        let generation = || {
+            let out = registry(&s.base, &["generation", "--feed", &feed]);
+            assert!(out.status.success(), "{}", stderr(&out));
+            stdout(&out)
+        };
+        assert_eq!(generation(), "1\n");
+        let index_path = s.feed.join("index/pu/b-/pub-demo.json");
+
+        // The key comes only from the environment and must be the root's index key.
+        let out = apply(None, "1");
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("TROUT_INDEX_KEY"), "{}", stderr(&out));
+        let wrong = seed_var(99);
+        let out = apply(Some(&wrong), "1");
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("E0521"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains(&wrong[20..]));
+        assert!(!index_path.exists());
+        let out = apply(Some(&seed_var(10)), "x");
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("--expected-generation"));
+
+        let key = seed_var(10);
+        let out = apply(Some(&key), "1");
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("listed pub-demo 0.1.0\n"), "{text}");
+        assert!(text.contains("generation 2\n"), "{text}");
+        assert!(
+            text.contains("removed registration pub-demo.json"),
+            "{text}"
+        );
+        assert!(!text.contains(&key[20..]) && !stderr(&out).contains(&key[20..]));
+        assert!(index_path.exists());
+        assert!(!s.regs.join("pub-demo.json").exists());
+        assert!(s.regs.join(".gitkeep").exists());
+        assert_eq!(generation(), "2\n");
+
+        // A retry from the old generation is refused; from the new one it is a no-op,
+        // even though the claim file is gone.
+        let out = apply(Some(&key), "1");
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("E0508"), "{}", stderr(&out));
+        let out = apply(Some(&key), "2");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("unchanged pub-demo 0.1.0"));
+        fs::write(
+            s.regs.join("pub-demo.json"),
+            Registration {
+                name: "pub-demo".into(),
+                repository: REPO.into(),
+                workflow: DEFAULT_WORKFLOW.into(),
+                registered_at: registered_at(),
+            }
+            .to_bytes(),
+        )
+        .unwrap();
+        let out = apply(Some(&key), "2");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("unchanged pub-demo 0.1.0"));
+        assert!(stdout(&out).contains("generation 2\n"));
+        // Only names first listed by an apply lose their claim file.
+        assert!(s.regs.join("pub-demo.json").exists());
+
+        let refresh = |generation: &str| {
+            registry_with_key(
+                &s.base,
+                Some(&key),
+                &[
+                    "refresh",
+                    "--feed",
+                    &feed,
+                    "--expected-generation",
+                    generation,
+                ],
+            )
+        };
+        let out = refresh("1");
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("E0508"), "{}", stderr(&out));
+        let out = refresh("2");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), "nothing to refresh; generation 2\n");
+        fs::remove_dir_all(&s.base).unwrap();
+    }
 }

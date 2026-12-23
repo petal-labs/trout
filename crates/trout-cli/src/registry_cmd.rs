@@ -1,7 +1,10 @@
-//! `trout registry`: operator key and root tooling (`keygen`, `root new | sign | check`)
-//! and release admission (`verify-release`, `register-check`, `admit`).
+//! `trout registry`: operator key and root tooling (`keygen`, `root new | sign | check`),
+//! release admission (`verify-release`, `register-check`, `admit`) and feed writing
+//! (`apply`, `refresh`, `generation`).
 //!
-//! Private keys are read only from key files, never from arguments, and are never printed.
+//! Private keys are read only from key files or, for feed writing, from the
+//! `TROUT_INDEX_KEY` environment variable; never from arguments, and they are never
+//! printed.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,11 +16,13 @@ use trout_registry::admin;
 use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::encoding::{Clock, SystemClock, b64_encode, format_time};
 use trout_registry::error::ErrorKind;
+use trout_registry::feed;
 use trout_registry::intake::{
-    AdmitOutcome, Candidate, DEFAULT_WORKFLOW, Registration, admit_signed, load_feed_root,
-    load_index, load_registration, register_check,
+    AdmitOutcome, Candidate, DEFAULT_WORKFLOW, Registration, admit_signed, listed_names,
+    load_feed_root, load_index, load_registration, register_check,
 };
 use trout_registry::model::{KeySet, ReleaseRecord, RootDoc};
+use trout_registry::name::PackageName;
 use trout_registry::publish::{compare_record, stage};
 use trout_registry::root::check_fresh;
 use trout_registry::sig::{SigFile, count_valid, key_id};
@@ -32,7 +37,14 @@ const USAGE: &str = "usage:\n\
     \x20 trout registry root check --root N.root.json [--prev M.root.json]\n\
     \x20 trout registry verify-release --record R --bundle B --root ROOT\n\
     \x20 trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]\n\
-    \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]";
+    \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]\n\
+    \x20 trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N\n\
+    \x20 trout registry refresh --feed DIR --expected-generation N\n\
+    \x20 trout registry generation --feed DIR\n\
+    (apply and refresh sign with the index key in the TROUT_INDEX_KEY environment variable)";
+
+/// The environment variable holding the index key for `apply` and `refresh`.
+const INDEX_KEY_VAR: &str = "TROUT_INDEX_KEY";
 
 /// An error line ready to print.
 struct Failure(String);
@@ -57,6 +69,9 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
         (Some("verify-release"), _) => verify_release(&args[1..]),
         (Some("register-check"), _) => register_check_cmd(&args[1..]),
         (Some("admit"), _) => admit(&args[1..]),
+        (Some("apply"), _) => apply_cmd(&args[1..]),
+        (Some("refresh"), _) => refresh_cmd(&args[1..]),
+        (Some("generation"), _) => generation_cmd(&args[1..]),
         (Some("root"), Some(other)) => fail(format!(
             "unknown subcommand `trout registry root {other}`\n{USAGE}"
         )),
@@ -581,5 +596,120 @@ fn admit(args: &[String]) -> Result<(), Failure> {
             verdict.errors.join("; ")
         ));
     }
+    Ok(())
+}
+
+fn expected_generation(f: &[(&str, &str)], command: &str) -> Result<u64, Failure> {
+    let text = require(f, "--expected-generation", command)?;
+    match text.parse::<u64>() {
+        Ok(n) if text.bytes().all(|b| b.is_ascii_digit()) => Ok(n),
+        _ => fail(format!(
+            "`--expected-generation` must be a non-negative integer, not `{text}`"
+        )),
+    }
+}
+
+/// Removes `<registrations>/<name>.json` once the name is listed: only a regular file
+/// (never a symlink) whose resolved directory is the registrations directory.
+fn remove_claim(registrations: &Path, name: &str) -> Result<bool, String> {
+    let name = PackageName::parse(name).map_err(|e| e.to_string())?;
+    let path = registrations.join(format!("{name}.json"));
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot inspect `{}`: {e}", path.display())),
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "`{}` is not a regular file; left in place",
+            path.display()
+        ));
+    }
+    let dir = fs::canonicalize(registrations)
+        .map_err(|e| format!("cannot resolve `{}`: {e}", registrations.display()))?;
+    let resolved =
+        fs::canonicalize(&path).map_err(|e| format!("cannot resolve `{}`: {e}", path.display()))?;
+    if resolved.parent() != Some(dir.as_path()) {
+        return Err(format!(
+            "`{}` is outside `{}`; left in place",
+            path.display(),
+            registrations.display()
+        ));
+    }
+    fs::remove_file(&resolved).map_err(|e| format!("cannot remove `{}`: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// Applies a changes file to the feed (see `trout_registry::feed::load_changes` for the
+/// format), then removes the pending claims of names this apply listed for the first time.
+fn apply_cmd(args: &[String]) -> Result<(), Failure> {
+    let cmd = "apply";
+    let f = flags(
+        args,
+        cmd,
+        &[
+            "--feed",
+            "--registrations",
+            "--changes",
+            "--expected-generation",
+        ],
+    )?;
+    let feed_dir = Path::new(require(&f, "--feed", cmd)?);
+    let registrations = Path::new(require(&f, "--registrations", cmd)?);
+    let changes_path = Path::new(require(&f, "--changes", cmd)?);
+    let expected = expected_generation(&f, cmd)?;
+    let key = admin::signing_key_from_env(INDEX_KEY_VAR)?;
+    let changes = feed::load_changes(changes_path, registrations)?;
+    let before = listed_names(feed_dir)?;
+    let report = feed::apply(feed_dir, &changes, &key, expected, SystemClock.now())?;
+    for (name, version) in &report.listed {
+        println!("listed {name} {version}");
+    }
+    for (name, version) in &report.yanks {
+        println!("updated yank of {name} {version}");
+    }
+    for (name, version) in &report.noops {
+        println!("unchanged {name} {version}");
+    }
+    println!("generation {}", report.generation);
+    let first: std::collections::BTreeSet<&str> = report
+        .listed
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !before.contains(*n))
+        .collect();
+    for name in first {
+        match remove_claim(registrations, name) {
+            Ok(true) => println!("removed registration {name}.json (now listed)"),
+            Ok(false) => {}
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
+    Ok(())
+}
+
+/// Re-signs feed documents that are within half their lifetime of expiry.
+fn refresh_cmd(args: &[String]) -> Result<(), Failure> {
+    let cmd = "refresh";
+    let f = flags(args, cmd, &["--feed", "--expected-generation"])?;
+    let feed_dir = Path::new(require(&f, "--feed", cmd)?);
+    let expected = expected_generation(&f, cmd)?;
+    let key = admin::signing_key_from_env(INDEX_KEY_VAR)?;
+    if feed::refresh(feed_dir, &key, expected, SystemClock.now())? {
+        println!(
+            "refreshed; generation {}",
+            feed::current_generation(feed_dir)?
+        );
+    } else {
+        println!("nothing to refresh; generation {expected}");
+    }
+    Ok(())
+}
+
+/// Prints the generation of the feed's verified `registry.json`.
+fn generation_cmd(args: &[String]) -> Result<(), Failure> {
+    let f = flags(args, "generation", &["--feed"])?;
+    let feed_dir = Path::new(require(&f, "--feed", "generation")?);
+    println!("{}", feed::current_generation(feed_dir)?);
     Ok(())
 }

@@ -1,0 +1,606 @@
+//! Feed writing (`trout registry apply | refresh`): admitted releases and owner yanks are
+//! listed all-or-nothing, guarded by the expected `registry.json` generation, and every
+//! result is checked with the registry client over the directory feed.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use trout_registry::ErrorKind;
+use trout_registry::client::RegistryClient;
+use trout_registry::encoding::{FixedClock, UnixTime};
+use trout_registry::feed::{
+    ApplyFault, Change, apply, apply_with_fault, current_generation, load_changes, refresh,
+};
+use trout_registry::intake::{Candidate, DEFAULT_WORKFLOW, GITHUB_ISSUER, Registration};
+use trout_registry::model::{Authorization, IdentityKind, IndexDoc, RegistryDoc};
+use trout_registry::name::PackageName;
+use trout_registry::state::StateDir;
+use trout_registry::testkit::{BundleSpec, Fixture, REGISTRY_ID, ed_key, t, workflow_identity};
+use trout_registry::transport::DirTransport;
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+const DAY: UnixTime = 86_400;
+const NEW_REPO: &str = "petal-labs/trout-new";
+const HTTP_REPO: &str = "petal-labs/trout-http";
+
+fn now() -> UnixTime {
+    t("2026-12-22T00:00:00Z")
+}
+
+fn scratch(label: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "trout-feed-write-{}-{label}-{n}",
+        std::process::id()
+    ));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A scratch directory holding the example feed at `<dir>/feed`.
+struct Env {
+    dir: PathBuf,
+    feed: PathBuf,
+    fixture: Fixture,
+}
+
+impl Env {
+    fn new(label: &str) -> Self {
+        let dir = scratch(label);
+        let feed = dir.join("feed");
+        let fixture = Fixture::example();
+        fixture.write_to(&feed).unwrap();
+        Self { dir, feed, fixture }
+    }
+
+    fn release(&mut self, name: &str, version: &str, repo: &str) -> Candidate {
+        self.release_with(name, version, repo, b"")
+    }
+
+    /// A candidate signed by `repo`'s publish workflow on `v<version>` a day before now.
+    fn release_with(&mut self, name: &str, version: &str, repo: &str, salt: &[u8]) -> Candidate {
+        let archive = [format!("{name}-{version} archive").as_bytes(), salt].concat();
+        let record = self.fixture.record(name, version, &[], &archive).to_bytes();
+        let spec = BundleSpec::new(
+            &workflow_identity(repo, &format!("v{version}")),
+            now() - DAY,
+        );
+        let bundle = self.fixture.bundle(&record, &spec);
+        Candidate {
+            record,
+            bundle,
+            archive,
+            tag: format!("v{version}"),
+        }
+    }
+
+    fn client(&self, at: UnixTime) -> RegistryClient<FixedClock> {
+        let state = scratch("client-state");
+        self.client_with(at, &state)
+    }
+
+    fn client_with(&self, at: UnixTime, state: &Path) -> RegistryClient<FixedClock> {
+        let (root, sig) = self.fixture.root_bytes(1);
+        RegistryClient::new(
+            REGISTRY_ID,
+            &root,
+            &sig,
+            vec![Box::new(DirTransport::new(&self.feed))],
+            StateDir::new(state),
+            FixedClock(at),
+        )
+        .unwrap()
+    }
+
+    fn index(&self, name: &str) -> IndexDoc {
+        let path = PackageName::parse(name).unwrap().index_path();
+        IndexDoc::parse(&fs::read(self.feed.join(path)).unwrap()).unwrap()
+    }
+
+    fn registry(&self) -> RegistryDoc {
+        RegistryDoc::parse(&fs::read(self.feed.join("registry.json")).unwrap()).unwrap()
+    }
+
+    /// Every file in the feed and its bytes.
+    fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, base, out);
+                } else {
+                    let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.feed, &self.feed, &mut out);
+        out
+    }
+
+    /// Names in the feed's parent directory other than the feed itself.
+    fn leftovers(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "feed")
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn registration(name: &str, repo: &str) -> Registration {
+    Registration {
+        name: name.into(),
+        repository: repo.into(),
+        workflow: DEFAULT_WORKFLOW.into(),
+        registered_at: now() - 2 * DAY,
+    }
+}
+
+fn first_release(env: &mut Env, name: &str, version: &str) -> Change {
+    Change::Release {
+        candidate: env.release(name, version, NEW_REPO),
+        registration: Some(registration(name, NEW_REPO)),
+    }
+}
+
+fn http_release(env: &mut Env, version: &str) -> Change {
+    Change::Release {
+        candidate: env.release("trout-http", version, HTTP_REPO),
+        registration: None,
+    }
+}
+
+fn pair(name: &str, version: &str) -> (String, String) {
+    (name.to_string(), version.to_string())
+}
+
+fn index_key() -> ed25519_dalek::SigningKey {
+    Fixture::new().index_key
+}
+
+#[test]
+fn apply_lists_release_and_client_resolves() {
+    let mut env = Env::new("lists");
+    let before_http = env.index("trout-http");
+    let changes = vec![
+        first_release(&mut env, "trout-new", "0.1.0"),
+        http_release(&mut env, "0.4.0"),
+    ];
+    assert_eq!(current_generation(&env.feed).unwrap(), 1);
+    let report = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    assert_eq!(report.generation, 2);
+    assert_eq!(
+        report.listed,
+        vec![pair("trout-new", "0.1.0"), pair("trout-http", "0.4.0")]
+    );
+    assert!(report.noops.is_empty() && report.yanks.is_empty());
+    assert_eq!(current_generation(&env.feed).unwrap(), 2);
+
+    let registry = env.registry();
+    assert_eq!(registry.generation, 2);
+    assert_eq!(registry.expires, now() + 7 * DAY);
+
+    // A first release takes its owner from the pending claim.
+    let new = env.index("trout-new");
+    assert_eq!(new.generation, 1);
+    assert_eq!(new.expires, now() + 30 * DAY);
+    assert_eq!(
+        new.owners,
+        vec![registration("trout-new", NEW_REPO).owner()]
+    );
+    // An existing package keeps its owners exactly and gains a generation.
+    let http = env.index("trout-http");
+    assert_eq!(http.owners, before_http.owners);
+    assert_eq!(http.generation, before_http.generation + 1);
+    assert_eq!(http.versions[..2], before_http.versions[..]);
+
+    let mut client = env.client(now());
+    let list = client.resolve("trout-new").unwrap();
+    assert_eq!(list.entries.len(), 1);
+    let rel = client.release("trout-new", "0.1.0").unwrap();
+    let archive = client.fetch_blob(&rel.record.archive).unwrap();
+    assert_eq!(archive, b"trout-new-0.1.0 archive");
+    let rel = client.release("trout-http", "0.4.0").unwrap();
+    client.fetch_blob(&rel.record.archive).unwrap();
+    // The old releases are still there.
+    client.release("trout-http", "0.3.0").unwrap();
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+}
+
+#[test]
+fn apply_identical_retry_is_noop() {
+    let mut env = Env::new("retry");
+    let changes = vec![first_release(&mut env, "trout-new", "0.1.0")];
+    apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    let before = env.snapshot();
+    // The same files again, even from a later job, change nothing.
+    let report = apply(&env.feed, &changes, &index_key(), 2, now() + DAY).unwrap();
+    assert_eq!(report.generation, 2);
+    assert!(report.listed.is_empty());
+    assert_eq!(report.noops, vec![pair("trout-new", "0.1.0")]);
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty());
+}
+
+#[test]
+fn apply_refuses_overwrite() {
+    let mut env = Env::new("overwrite");
+    let before = env.snapshot();
+    // A listed version with another record is refused, never re-listed.
+    let other = env.release_with("trout-http", "0.3.0", HTTP_REPO, b"other");
+    let changes = vec![Change::Release {
+        candidate: other,
+        registration: None,
+    }];
+    let e = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Tampered, "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    // Write-once files: a release file that exists with other bytes is never replaced.
+    let path = env.feed.join(
+        PackageName::parse("trout-http")
+            .unwrap()
+            .release_path("0.5.0"),
+    );
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"{}\n").unwrap();
+    let before = env.snapshot();
+    let changes = vec![http_release(&mut env, "0.5.0")];
+    let e = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Tampered, "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty());
+}
+
+#[test]
+fn apply_stale_generation_rejected() {
+    let mut env = Env::new("stale");
+    let a = vec![http_release(&mut env, "0.4.0")];
+    let b = vec![first_release(&mut env, "trout-new", "0.1.0")];
+    // Two applies from the same base: the first wins, the second aborts cleanly.
+    apply(&env.feed, &a, &index_key(), 1, now()).unwrap();
+    let before = env.snapshot();
+    let e = apply(&env.feed, &b, &index_key(), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Rollback, "{e}");
+    assert_eq!(env.snapshot(), before);
+    let e = refresh(&env.feed, &index_key(), 1, now() + 8 * DAY).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Rollback, "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty());
+}
+
+#[test]
+fn interrupted_apply_leaves_nothing_selectable() {
+    let mut env = Env::new("interrupted");
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    let Change::Release { candidate, .. } = &changes[0] else {
+        unreachable!()
+    };
+    let record = trout_registry::model::ReleaseRecord::parse(&candidate.record).unwrap();
+    let blob = env.feed.join(format!(
+        "blobs/{}",
+        trout_registry::client::blob_rel_path(&record.archive.sha256)
+    ));
+    let e = apply_with_fault(
+        &env.feed,
+        &changes,
+        &index_key(),
+        1,
+        now(),
+        ApplyFault::AfterBlobs,
+    )
+    .unwrap_err();
+    assert!(e.message.contains("injected"), "{e}");
+    // The fault hit after the write-once files moved: the blob is there, unlisted.
+    assert_eq!(fs::read(&blob).unwrap(), candidate.archive);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+    // The blob and release files may be there, but no version list names them.
+    assert_eq!(current_generation(&env.feed).unwrap(), 1);
+    let mut client = env.client(now());
+    client.refresh_registry().unwrap();
+    let list = client.resolve("trout-http").unwrap();
+    assert!(list.entries.iter().all(|e| e.version != "0.4.0"));
+    client.release("trout-http", "0.3.0").unwrap();
+
+    // The next apply succeeds and lists the release.
+    let report = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    assert_eq!(report.listed, vec![pair("trout-http", "0.4.0")]);
+    let mut client = env.client(now());
+    let rel = client.release("trout-http", "0.4.0").unwrap();
+    client.fetch_blob(&rel.record.archive).unwrap();
+}
+
+#[test]
+fn yank_and_unyank_apply() {
+    let mut env = Env::new("yank");
+    // Two owners in a non-sorted order: apply keeps them exactly.
+    let owners = vec![
+        Authorization {
+            kind: IdentityKind::Uri,
+            identity: workflow_identity("petal-labs/zz-http", "v*"),
+            issuer: GITHUB_ISSUER.into(),
+            not_before: t("2026-01-01T00:00:00Z"),
+            not_after: None,
+        },
+        Authorization {
+            kind: IdentityKind::Uri,
+            identity: workflow_identity(HTTP_REPO, "v*"),
+            issuer: GITHUB_ISSUER.into(),
+            not_before: t("2026-01-01T00:00:00Z"),
+            not_after: None,
+        },
+    ];
+    env.fixture.set_owners("trout-http", owners.clone());
+    env.fixture.write_to(&env.feed).unwrap();
+    let state = scratch("yank-state");
+    env.client_with(now(), &state)
+        .resolve("trout-http")
+        .unwrap();
+
+    let yank = |reason: &str| Change::Yank {
+        name: "trout-http".into(),
+        version: "0.3.0".into(),
+        reason: reason.into(),
+    };
+    let unyank = Change::Unyank {
+        name: "trout-http".into(),
+        version: "0.3.0".into(),
+    };
+    let report = apply(&env.feed, &[yank("broken")], &index_key(), 1, now()).unwrap();
+    assert_eq!(report.yanks, vec![pair("trout-http", "0.3.0")]);
+    assert_eq!(report.generation, 2);
+    let idx = env.index("trout-http");
+    assert_eq!(idx.owners, owners);
+    let mut client = env.client_with(now(), &state);
+    let list = client.resolve("trout-http").unwrap();
+    let entry = list.entries.iter().find(|e| e.version == "0.3.0").unwrap();
+    assert!(entry.yanked);
+    assert_eq!(entry.yank_reason.as_deref(), Some("broken"));
+    assert!(list.selectable().is_empty());
+
+    // The same yank again changes nothing; another reason replaces the reason.
+    let before = env.snapshot();
+    let report = apply(&env.feed, &[yank("broken")], &index_key(), 2, now()).unwrap();
+    assert_eq!(report.noops, vec![pair("trout-http", "0.3.0")]);
+    assert_eq!(report.generation, 2);
+    assert_eq!(env.snapshot(), before);
+    apply(&env.feed, &[yank("very broken")], &index_key(), 2, now()).unwrap();
+    let entry = env.index("trout-http").versions[1].clone();
+    assert_eq!(entry.yank_reason.as_deref(), Some("very broken"));
+
+    let report = apply(
+        &env.feed,
+        std::slice::from_ref(&unyank),
+        &index_key(),
+        3,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(report.yanks, vec![pair("trout-http", "0.3.0")]);
+    let mut client = env.client_with(now(), &state);
+    let list = client.resolve("trout-http").unwrap();
+    assert_eq!(list.selectable().len(), 1);
+    assert_eq!(env.index("trout-http").owners, owners);
+
+    // Unyanking a version that is not yanked, or yanking an unlisted one, is an error.
+    let before = env.snapshot();
+    let e = apply(&env.feed, &[unyank], &index_key(), 4, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound, "{e}");
+    let missing = Change::Yank {
+        name: "trout-http".into(),
+        version: "9.9.9".into(),
+        reason: "nope".into(),
+    };
+    let e = apply(&env.feed, &[missing], &index_key(), 4, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound, "{e}");
+    let bad_reason = Change::Yank {
+        name: "trout-http".into(),
+        version: "0.2.0".into(),
+        reason: "line\nbreak".into(),
+    };
+    assert!(apply(&env.feed, &[bad_reason], &index_key(), 4, now()).is_err());
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn refresh_restores_expired_feed() {
+    let mut env = Env::new("refresh");
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    let later = now() + 8 * DAY;
+    let e = env.client(later).resolve("trout-http").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Expired, "{e}");
+
+    let versions = env.index("trout-http").versions;
+    assert!(refresh(&env.feed, &index_key(), 2, later).unwrap());
+    assert_eq!(current_generation(&env.feed).unwrap(), 3);
+    assert_eq!(env.registry().expires, later + 7 * DAY);
+    let list = env.client(later).resolve("trout-http").unwrap();
+    assert_eq!(list.entries, versions);
+    assert!(env.leftovers().is_empty());
+
+    // Nothing is due right after a refresh.
+    let before = env.snapshot();
+    assert!(!refresh(&env.feed, &index_key(), 3, later).unwrap());
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn refresh_changes_only_expiry_signature_and_generation() {
+    let mut env = Env::new("refresh-lists");
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    let state = scratch("refresh-lists-state");
+    env.client_with(now(), &state)
+        .resolve("trout-http")
+        .unwrap();
+    let http = env.index("trout-http");
+    let json = env.index("trout-json-extra");
+    // 20 days on, trout-http (30-day lifetime, 10 left) is due; trout-json-extra, which
+    // expires on 2027-01-31, is not.
+    let later = now() + 20 * DAY;
+    assert!(refresh(&env.feed, &index_key(), 2, later).unwrap());
+    let fresh = env.index("trout-http");
+    assert_eq!(fresh.generation, http.generation + 1);
+    assert_eq!(fresh.expires, later + 30 * DAY);
+    assert_eq!(
+        (fresh.owners, fresh.versions, fresh.registry_id, fresh.name),
+        (http.owners, http.versions, http.registry_id, http.name)
+    );
+    assert_eq!(env.index("trout-json-extra"), json);
+    let registry = env.registry();
+    assert_eq!(registry.generation, 3);
+    // A returning client accepts the re-signed list.
+    env.client_with(later, &state)
+        .resolve("trout-http")
+        .unwrap();
+}
+
+#[test]
+fn first_release_needs_a_live_registration() {
+    let mut env = Env::new("unregistered");
+    let before = env.snapshot();
+    let candidate = env.release("trout-new", "0.1.0", NEW_REPO);
+    let changes = vec![Change::Release {
+        candidate: candidate.clone(),
+        registration: None,
+    }];
+    let e = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
+    let mut expired = registration("trout-new", NEW_REPO);
+    expired.registered_at = now() - 31 * DAY;
+    let changes = vec![Change::Release {
+        candidate,
+        registration: Some(expired),
+    }];
+    let e = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn apply_is_all_or_nothing() {
+    let mut env = Env::new("atomic");
+    let before = env.snapshot();
+    let changes = vec![
+        first_release(&mut env, "trout-new", "0.1.0"),
+        Change::Unyank {
+            name: "trout-json-extra".into(),
+            version: "1.0.0".into(),
+        },
+    ];
+    assert!(apply(&env.feed, &changes, &index_key(), 1, now()).is_err());
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty());
+}
+
+#[test]
+fn apply_refuses_a_key_the_root_does_not_name() {
+    let mut env = Env::new("wrong-key");
+    let before = env.snapshot();
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    let e = apply(&env.feed, &changes, &ed_key(99), 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    let e = refresh(&env.feed, &ed_key(99), 1, now() + 8 * DAY).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    assert_eq!(env.snapshot(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_staging_directories_are_removed_without_following_links() {
+    let mut env = Env::new("stale-staging");
+    let stale = env.dir.join(".feed-staging-99999999");
+    fs::create_dir_all(stale.join("tree")).unwrap();
+    fs::write(stale.join("tree/registry.json"), b"old").unwrap();
+    let outside = scratch("stale-target");
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    std::os::unix::fs::symlink(&outside, env.dir.join(".feed-staging-1234")).unwrap();
+    fs::create_dir(env.dir.join(".feed-staging-x1")).unwrap();
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    assert_eq!(env.leftovers(), vec![".feed-staging-x1".to_string()]);
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[test]
+fn changes_file_paths_stay_inside_its_directory() {
+    let mut env = Env::new("changes-file");
+    let dir = env.dir.join("work");
+    let regs = env.dir.join("registrations");
+    fs::create_dir_all(dir.join("rel")).unwrap();
+    fs::create_dir_all(&regs).unwrap();
+    let c = env.release("trout-new", "0.1.0", NEW_REPO);
+    fs::write(dir.join("rel/r.json"), &c.record).unwrap();
+    fs::write(dir.join("rel/b.json"), &c.bundle).unwrap();
+    fs::write(dir.join("rel/a.tar"), &c.archive).unwrap();
+    let reg = registration("trout-new", NEW_REPO);
+    fs::write(regs.join("trout-new.json"), reg.to_bytes()).unwrap();
+    let file = dir.join("changes.json");
+    let release = |record: &str| {
+        format!(
+            "{{\"archive\":\"rel/a.tar\",\"bundle\":\"rel/b.json\",\"kind\":\"release\",\
+             \"record\":\"{record}\",\"registration\":\"trout-new\",\"tag\":\"v0.1.0\"}}"
+        )
+    };
+    let write = |body: &str| fs::write(&file, format!("[{body}]\n")).unwrap();
+
+    write(&format!(
+        "{},{{\"kind\":\"yank\",\"name\":\"trout-http\",\"reason\":\"bad\",\"version\":\"0.3.0\"}},\
+         {{\"kind\":\"unyank\",\"name\":\"trout-http\",\"version\":\"0.2.0\"}}",
+        release("rel/r.json")
+    ));
+    let changes = load_changes(&file, &regs).unwrap();
+    assert_eq!(
+        changes,
+        vec![
+            Change::Release {
+                candidate: c.clone(),
+                registration: Some(reg),
+            },
+            Change::Yank {
+                name: "trout-http".into(),
+                version: "0.3.0".into(),
+                reason: "bad".into(),
+            },
+            Change::Unyank {
+                name: "trout-http".into(),
+                version: "0.2.0".into(),
+            },
+        ]
+    );
+    let report = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    assert_eq!(report.listed, vec![pair("trout-new", "0.1.0")]);
+
+    std::os::unix::fs::symlink(dir.join("rel/r.json"), dir.join("link.json")).unwrap();
+    let outside = env.dir.join("outside.json");
+    fs::write(&outside, &c.record).unwrap();
+    for bad in [
+        release("../outside.json"),
+        release(outside.to_str().unwrap()),
+        release("link.json"),
+        release("./rel/r.json"),
+        release("rel/missing.json"),
+        // Unknown fields and missing fields are refused.
+        "{\"kind\":\"unyank\",\"name\":\"trout-http\",\"version\":\"0.2.0\",\"x\":1}".into(),
+        "{\"kind\":\"yank\",\"name\":\"trout-http\",\"version\":\"0.2.0\"}".into(),
+        "{\"kind\":\"delete\",\"name\":\"trout-http\",\"version\":\"0.2.0\"}".into(),
+    ] {
+        write(&bad);
+        assert!(load_changes(&file, &regs).is_err(), "accepted {bad}");
+    }
+    // Not canonical JSON.
+    fs::write(&file, b"[ ]\n").unwrap();
+    assert!(load_changes(&file, &regs).is_err());
+}

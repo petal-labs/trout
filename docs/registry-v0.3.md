@@ -339,6 +339,56 @@ do not apply continuity to the version list's owners and remember them as publis
 **Key rotation.** Index keys and Sigstore trust material change through a new root. Root
 keys change through a new root signed by both the old and new keys.
 
+### Writing the feed
+
+The index operator writes the feed with `trout registry apply`, `refresh` and
+`generation`. `apply` and `refresh` sign with the index key from the `TROUT_INDEX_KEY`
+environment variable (never an argument). It must be the one index key of the current
+root (threshold 1).
+
+```text
+trout registry generation --feed DIR
+trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N
+trout registry refresh --feed DIR --expected-generation N
+```
+
+- **Conditional.** Both refuse with `Rollback` and leave the feed untouched unless
+  `registry.json` is at generation `N`. A write sets it to `N + 1`.
+- **Re-admission.** `apply` runs the full admission check again for every release. It
+  trusts no earlier job. A version already listed with the same record bytes is a no-op.
+  A version listed with other bytes makes the whole apply fail (`Tampered`). A first
+  release needs a pending, unexpired registration, and its version list gets
+  `owners = [registration owner]`. Existing owners are kept exactly, in order. Yank and
+  unyank requests are applied as given, because intake authorizes them from the owner's
+  repository. Yanking an unlisted version or unyanking a version that is not yanked is
+  `NotFound`. Repeating a yank with the same reason is a no-op.
+- **All or nothing.** Every change is validated before anything is written. The new tree
+  is built in `<feed>/../.feed-staging-<pid>` and checked with the client. Then files move
+  into place: `blobs/` and `releases/` (write-once; other existing bytes are `Tampered`),
+  then version lists, then `registry.json.sig` and `registry.json`. After a crash, the
+  old `registry.json` still describes a valid feed. Unlisted blobs and records are not
+  selectable, and the next run reuses them.
+- **Expiry.** Writes set `registry.json` to expire after 7 days and version lists after
+  30 days. `refresh` re-signs each document that is within half its lifetime of expiry,
+  or already expired. A re-signed document's generation goes up by one, and its expiry
+  and signature change. Nothing else in it changes.
+- **Claims.** After a successful `apply`, the CLI deletes `registrations/<name>.json` for
+  each name the apply listed for the first time. It deletes the file only if it is a
+  regular file inside `--registrations`.
+
+`--changes FILE` is a canonical JSON array (§3) of change objects. Each object has exactly
+these fields; unknown and missing fields are refused:
+
+```json
+{"archive":"a.tar","bundle":"b.sigstore.json","kind":"release","record":"r.json","registration":"NAME","tag":"v0.1.0"}
+{"kind":"yank","name":"NAME","reason":"TEXT","version":"0.1.0"}
+{"kind":"unyank","name":"NAME","version":"0.1.0"}
+```
+
+`registration` is optional. It names `<registrations>/<NAME>.json`, and a missing file
+means no claim. `record`, `bundle` and `archive` are paths relative to the changes file's
+directory. Absolute paths, `.` and `..` segments, and symlinks are refused.
+
 ## 9. Conformance tests
 
 `cargo test -p trout-registry` exercises the example feed and these cases: resolution from

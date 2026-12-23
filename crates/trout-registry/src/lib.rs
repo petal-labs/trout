@@ -13,6 +13,7 @@ pub mod archive;
 pub mod client;
 pub mod encoding;
 pub mod error;
+pub mod feed;
 pub mod intake;
 pub mod json;
 pub mod model;

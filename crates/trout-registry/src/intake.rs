@@ -715,7 +715,7 @@ pub fn expired_claims(feed: &Path, registrations: &Path, now: UnixTime) -> Resul
 // Feed access for admission
 // ---------------------------------------------------------------------------
 
-fn read_feed_file(feed: &Path, rel: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_feed_file(feed: &Path, rel: &str) -> Result<Option<Vec<u8>>> {
     let path = feed.join(rel);
     match fs::read(&path) {
         Ok(b) => Ok(Some(b)),
@@ -727,7 +727,7 @@ fn read_feed_file(feed: &Path, rel: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-fn require_feed_file(feed: &Path, rel: &str) -> Result<Vec<u8>> {
+pub(crate) fn require_feed_file(feed: &Path, rel: &str) -> Result<Vec<u8>> {
     match read_feed_file(feed, rel)? {
         Some(b) => Ok(b),
         None => err(
