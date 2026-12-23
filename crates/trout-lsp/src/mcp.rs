@@ -37,7 +37,7 @@ use trout_kernel::{JsonVal, ProofStatus};
 use trout_runtime::run_canonical_planner_sim;
 use trout_syntax::ast::*;
 use trout_syntax::{SourceFileMap, format_file, parse_source};
-use trout_verify::{verify_workspace, verify_workspace_with_bundles};
+use trout_verify::{VerificationSummary, verify_workspace, verify_workspace_with_bundles};
 
 pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
     while let Some(msg) = read_mcp_message(reader)? {
@@ -872,7 +872,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
             if let Some(rl) = args
                 .and_then(|a| json_obj_get(a, "rlimit"))
                 .and_then(json_int)
-                && rl > 0
+                && rl >= 0
             {
                 db.policy.rlimit = rl as u64;
             }
@@ -888,50 +888,71 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
             } else {
                 verify_workspace(&files, &db.trust_modules, &db.policy)
             };
-            Ok(JsonVal::Array(
-                reports
-                    .iter()
-                    .map(|r| {
-                        let mut o = BTreeMap::new();
-                        o.insert("symbol".into(), JsonVal::Str(r.symbol.clone()));
-                        o.insert("status".into(), JsonVal::Str(r.overall.tag().into()));
-                        o.insert(
-                            "spec_closure_hash".into(),
-                            JsonVal::Str(r.spec_closure_hash.clone()),
-                        );
-                        if let ProofStatus::Proven {
+            let summary = VerificationSummary::from_reports(&reports);
+            let verified = reports.iter().all(|r| r.overall.is_proven());
+            let report_vals: Vec<JsonVal> = reports
+                .iter()
+                .map(|r| {
+                    let mut o = BTreeMap::new();
+                    o.insert("symbol".into(), JsonVal::Str(r.symbol.clone()));
+                    o.insert("status".into(), JsonVal::Str(r.overall.tag().into()));
+                    o.insert(
+                        "obligation_count".into(),
+                        JsonVal::Int(r.total_obligations() as i128),
+                    );
+                    o.insert("has_obligations".into(), JsonVal::Bool(r.has_obligations()));
+                    o.insert(
+                        "spec_closure_hash".into(),
+                        JsonVal::Str(r.spec_closure_hash.clone()),
+                    );
+                    match &r.overall {
+                        ProofStatus::Proven {
                             cert_hash, tier, ..
-                        } = &r.overall
-                        {
+                        } => {
                             o.insert("tier".into(), JsonVal::Str(tier.as_str().into()));
                             o.insert("cert_hash".into(), JsonVal::Str(cert_hash.clone()));
                         }
-                        o.insert(
-                            "obligations".into(),
-                            JsonVal::Array(
-                                r.obligations
-                                    .iter()
-                                    .map(|ob| {
-                                        let mut m = BTreeMap::new();
-                                        m.insert("code".into(), JsonVal::Str(ob.code.into()));
-                                        m.insert("kind".into(), JsonVal::Str(ob.kind.into()));
-                                        m.insert(
-                                            "status".into(),
-                                            JsonVal::Str(ob.status.tag().into()),
-                                        );
-                                        m.insert(
-                                            "message".into(),
-                                            JsonVal::Str(ob.message.clone()),
-                                        );
-                                        JsonVal::Object(m)
-                                    })
-                                    .collect(),
-                            ),
-                        );
-                        JsonVal::Object(o)
-                    })
-                    .collect(),
-            ))
+                        ProofStatus::Unknown { reason, detail } => {
+                            o.insert("reason".into(), JsonVal::Str(reason.as_str().into()));
+                            o.insert("detail".into(), JsonVal::Str(detail.clone()));
+                        }
+                        ProofStatus::Refuted { .. } => {}
+                    }
+                    o.insert(
+                        "obligations".into(),
+                        JsonVal::Array(
+                            r.obligations
+                                .iter()
+                                .map(|ob| {
+                                    let mut m = BTreeMap::new();
+                                    m.insert("code".into(), JsonVal::Str(ob.code.into()));
+                                    m.insert("kind".into(), JsonVal::Str(ob.kind.into()));
+                                    m.insert("status".into(), JsonVal::Str(ob.status.tag().into()));
+                                    m.insert("message".into(), JsonVal::Str(ob.message.clone()));
+                                    JsonVal::Object(m)
+                                })
+                                .collect(),
+                        ),
+                    );
+                    JsonVal::Object(o)
+                })
+                .collect();
+            let mut root = BTreeMap::new();
+            root.insert("verified".into(), JsonVal::Bool(verified));
+            root.insert(
+                "symbols_with_obligations".into(),
+                JsonVal::Int(summary.symbols_with_obligations as i128),
+            );
+            root.insert(
+                "symbols_without_obligations".into(),
+                JsonVal::Int(summary.symbols_without_obligations as i128),
+            );
+            root.insert(
+                "total_obligations".into(),
+                JsonVal::Int(summary.total_obligations as i128),
+            );
+            root.insert("reports".into(), JsonVal::Array(report_vals));
+            Ok(JsonVal::Object(root))
         }
         "trout_effects" => {
             let checked = db.check(CheckOptions {

@@ -27,6 +27,75 @@ pub struct VerificationReport {
     pub overall: ProofStatus,
 }
 
+impl VerificationReport {
+    /// Total number of verification obligations generated for this symbol.
+    pub fn total_obligations(&self) -> usize {
+        self.obligations.len()
+    }
+
+    /// Number of obligations formally proven for this symbol.
+    pub fn proven_obligations(&self) -> usize {
+        self.obligations
+            .iter()
+            .filter(|o| matches!(o.status, ProofStatus::Proven { .. }))
+            .count()
+    }
+
+    /// Number of obligations refuted with a counterexample for this symbol.
+    pub fn refuted_obligations(&self) -> usize {
+        self.obligations
+            .iter()
+            .filter(|o| matches!(o.status, ProofStatus::Refuted { .. }))
+            .count()
+    }
+
+    /// Number of obligations whose verification ended in `Unknown`.
+    pub fn unknown_obligations(&self) -> usize {
+        self.obligations
+            .iter()
+            .filter(|o| matches!(o.status, ProofStatus::Unknown { .. }))
+            .count()
+    }
+
+    /// Returns `true` when at least one verification obligation was generated for this symbol.
+    pub fn has_obligations(&self) -> bool {
+        !self.obligations.is_empty()
+    }
+}
+
+/// Aggregated obligation counts across a set of [`VerificationReport`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerificationSummary {
+    pub symbols_with_obligations: usize,
+    pub symbols_without_obligations: usize,
+    pub proven_symbols: usize,
+    pub refuted_symbols: usize,
+    pub unknown_symbols: usize,
+    pub total_obligations: usize,
+}
+
+impl VerificationSummary {
+    /// Computes symbol and obligation totals while separating 0-obligation symbols
+    /// from symbols with formally discharged, refuted, or unknown obligations.
+    pub fn from_reports(reports: &[VerificationReport]) -> Self {
+        let mut summary = Self::default();
+        for r in reports {
+            summary.total_obligations += r.total_obligations();
+            if r.has_obligations() {
+                summary.symbols_with_obligations += 1;
+                match &r.overall {
+                    ProofStatus::Proven { .. } => summary.proven_symbols += 1,
+                    ProofStatus::Refuted { .. } => summary.refuted_symbols += 1,
+                    ProofStatus::Unknown { .. } => summary.unknown_symbols += 1,
+                }
+            } else {
+                summary.symbols_without_obligations += 1;
+            }
+        }
+        summary
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObligationResult {
     pub code: &'static str,
@@ -1561,5 +1630,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn obligation_count_helpers_and_summary_distinguish_zero_obligation_symbols() {
+        let src = r#"
+            pub fn clamp(x: i64, lo: i64, hi: i64) -> i64
+              req lo <= hi
+              ens ret >= lo && ret <= hi
+            {
+                if x < lo { lo } else if x > hi { hi } else { x }
+            }
+
+            pub fn helper(a: i64, b: i64) -> i64 {
+                a + b
+            }
+
+            pub fn bad_caller() -> i64 {
+                clamp(10, 5, 1)
+            }
+
+            @rlimit(0)
+            pub fn budgeted(x: i64) -> i64
+              req x >= 0
+              ens ret >= 0
+            {
+                x
+            }
+        "#;
+        let f = parse_source(src).unwrap();
+        let reports = verify_workspace(&[f], &[], &VerifierPolicy::default());
+
+        let clamp = reports.iter().find(|r| r.symbol == "clamp").unwrap();
+        assert!(clamp.overall.is_proven());
+        assert!(clamp.has_obligations());
+        assert!(clamp.total_obligations() >= 1);
+        assert_eq!(clamp.proven_obligations(), clamp.total_obligations());
+        assert_eq!(clamp.refuted_obligations(), 0);
+        assert_eq!(clamp.unknown_obligations(), 0);
+
+        let helper = reports.iter().find(|r| r.symbol == "helper").unwrap();
+        assert!(helper.overall.is_proven());
+        assert!(!helper.has_obligations());
+        assert_eq!(helper.total_obligations(), 0);
+        assert_eq!(helper.proven_obligations(), 0);
+        assert_eq!(helper.refuted_obligations(), 0);
+        assert_eq!(helper.unknown_obligations(), 0);
+
+        let bad = reports.iter().find(|r| r.symbol == "bad_caller").unwrap();
+        assert!(matches!(bad.overall, ProofStatus::Refuted { .. }));
+        assert!(bad.has_obligations());
+        assert!(bad.refuted_obligations() >= 1);
+
+        let budgeted = reports.iter().find(|r| r.symbol == "budgeted").unwrap();
+        assert!(matches!(budgeted.overall, ProofStatus::Unknown { .. }));
+        assert!(budgeted.has_obligations());
+        assert_eq!(budgeted.unknown_obligations(), 1);
+
+        let summary = VerificationSummary::from_reports(&reports);
+        assert_eq!(summary.symbols_with_obligations, 3);
+        assert_eq!(summary.symbols_without_obligations, 1);
+        assert_eq!(summary.proven_symbols, 1);
+        assert_eq!(summary.refuted_symbols, 1);
+        assert_eq!(summary.unknown_symbols, 1);
+        assert_eq!(
+            summary.total_obligations,
+            clamp.total_obligations()
+                + helper.total_obligations()
+                + bad.total_obligations()
+                + budgeted.total_obligations()
+        );
     }
 }

@@ -972,18 +972,26 @@ fn seed_fn_env(sig: &FnSig) -> BTreeMap<String, String> {
 }
 
 fn proof_badge_for_report(rep: &VerificationReport) -> (String, String) {
+    let n = rep.total_obligations();
     match &rep.overall {
+        ProofStatus::Proven { .. } if !rep.has_obligations() => (
+            "○ no obligations".into(),
+            format!("Checked (0 obligations, closure {})", rep.spec_closure_hash),
+        ),
         ProofStatus::Proven {
             tier, cert_hash, ..
-        } => (
-            "[✓ proven]".into(),
-            format!(
-                "Verified ({}, cert {}, closure {})",
-                tier.as_str(),
-                cert_hash,
-                rep.spec_closure_hash
-            ),
-        ),
+        } => {
+            let noun = if n == 1 { "obligation" } else { "obligations" };
+            (
+                format!("✓ proven ({n})"),
+                format!(
+                    "Verified {n} {noun} ({}, cert {}, closure {})",
+                    tier.as_str(),
+                    cert_hash,
+                    rep.spec_closure_hash
+                ),
+            )
+        }
         ProofStatus::Refuted { .. } => {
             let msg = rep
                 .obligations
@@ -991,10 +999,10 @@ fn proof_badge_for_report(rep: &VerificationReport) -> (String, String) {
                 .find(|o| !o.status.is_proven())
                 .map(|o| format!("[{}] {}", o.code, o.message))
                 .unwrap_or_else(|| "Contract refuted by verifier".into());
-            ("[✗ refuted]".into(), msg)
+            ("✗ refuted".into(), msg)
         }
         ProofStatus::Unknown { reason, detail } => (
-            "[? unknown]".into(),
+            "? unknown".into(),
             format!("{}: {}", reason.as_str(), detail),
         ),
     }
@@ -1058,7 +1066,7 @@ pub fn build_inlay_hints(state: &LspState, uri: &str, params: Option<&JsonVal>) 
             ));
         }
 
-        // 2. Inline proof badge (`proven` / `refuted` / `unknown`)
+        // 2. Inline proof badge (`✓ proven (N)` / `○ no obligations` / `✗ refuted` / `? unknown`)
         if !is_unverified
             && let Some(rep) = reports
                 .iter()
@@ -1066,7 +1074,14 @@ pub fn build_inlay_hints(state: &LspState, uri: &str, params: Option<&JsonVal>) 
             && pos_in_range(line, col, range)
         {
             let (badge, tooltip) = proof_badge_for_report(rep);
-            hints.push(make_inlay_hint(line, col, badge, None, true, Some(tooltip)));
+            hints.push(make_inlay_hint(
+                line,
+                col,
+                format!("[{badge}]"),
+                None,
+                true,
+                Some(tooltip),
+            ));
         }
 
         // 3. Local `let` inferred types & `@p` regions
@@ -1118,10 +1133,19 @@ pub fn build_proof_status(state: &LspState, uri: &str) -> JsonVal {
             {
                 let start = map.line_col(sig.span.start);
                 let end = map.line_col(sig.span.end);
-                let (_, detail) = proof_badge_for_report(rep);
+                let (badge, detail) = proof_badge_for_report(rep);
                 let mut o = BTreeMap::new();
                 o.insert("symbol".into(), JsonVal::Str(qname.to_string()));
                 o.insert("status".into(), JsonVal::Str(rep.overall.tag().into()));
+                o.insert("badge".into(), JsonVal::Str(badge));
+                o.insert(
+                    "obligationCount".into(),
+                    JsonVal::Int(rep.total_obligations() as i128),
+                );
+                o.insert(
+                    "hasObligations".into(),
+                    JsonVal::Bool(rep.has_obligations()),
+                );
                 o.insert(
                     "line".into(),
                     JsonVal::Int(start.line.saturating_sub(1) as i128),

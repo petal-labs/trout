@@ -144,6 +144,40 @@ class CliContracts(unittest.TestCase):
         diag = invoke("verify", self.taint, status=1)["check_diagnostics"]
         self.assertEqual({d["code"] for d in diag}, {"V0301", "V0302"})
 
+    def test_zero_obligation_reporting(self):
+        mixed = self.tmp / "mixed.tr"
+        mixed.write_text(
+            "pub fn clamp(x: i64, lo: i64, hi: i64) -> i64\n"
+            "  req lo <= hi\n"
+            "  ens ret >= lo && ret <= hi\n"
+            "{\n"
+            "    if x < lo { lo } else if x > hi { hi } else { x }\n"
+            "}\n"
+            "pub fn helper(a: i64, b: i64) -> i64 { a + b }\n"
+        )
+        text = run("verify", mixed)
+        self.assertIn("clamp -> proven (", text)
+        self.assertIn("helper -> checked (0 obligations)", text)
+        self.assertIn("summary: 1 symbol with obligations (1 proven, 0 refuted, 0 unknown), 1 symbol with 0 obligations", text)
+
+        data = invoke("verify", mixed)
+        self.assertTrue(data["verified"])
+        self.assertEqual(data["symbols_with_obligations"], 1)
+        self.assertEqual(data["symbols_without_obligations"], 1)
+        self.assertGreaterEqual(data["total_obligations"], 1)
+        by_sym = {r["symbol"]: r for r in data["reports"]}
+        self.assertTrue(by_sym["clamp"]["has_obligations"])
+        self.assertGreaterEqual(by_sym["clamp"]["obligation_count"], 1)
+        self.assertFalse(by_sym["helper"]["has_obligations"])
+        self.assertEqual(by_sym["helper"]["obligation_count"], 0)
+        self.assertEqual(by_sym["helper"]["status"], "proven")
+
+        qproof = invoke("query", "proof", mixed)
+        q_by_sym = {r["symbol"]: r for r in qproof}
+        self.assertTrue(q_by_sym["clamp"]["has_obligations"])
+        self.assertFalse(q_by_sym["helper"]["has_obligations"])
+        self.assertEqual(q_by_sym["helper"]["obligation_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

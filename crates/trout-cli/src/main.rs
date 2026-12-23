@@ -35,7 +35,8 @@ use trout_syntax::{
     format_file, parse_source,
 };
 use trout_verify::{
-    VerificationReport, export_proof_bundle, verify_workspace, verify_workspace_with_bundles,
+    VerificationReport, VerificationSummary, export_proof_bundle, verify_workspace,
+    verify_workspace_with_bundles,
 };
 
 fn main() -> ExitCode {
@@ -1166,9 +1167,23 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         }
     }
 
+    let summary = VerificationSummary::from_reports(&reports);
+
     if json {
         let mut root = BTreeMap::new();
         root.insert("verified".into(), JsonVal::Bool(all_ok));
+        root.insert(
+            "symbols_with_obligations".into(),
+            JsonVal::Int(summary.symbols_with_obligations as i128),
+        );
+        root.insert(
+            "symbols_without_obligations".into(),
+            JsonVal::Int(summary.symbols_without_obligations as i128),
+        );
+        root.insert(
+            "total_obligations".into(),
+            JsonVal::Int(summary.total_obligations as i128),
+        );
         root.insert(
             "disk_proof_hits".into(),
             JsonVal::Int(db.metrics.disk_proof_hits as i128),
@@ -1223,7 +1238,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             println!(
                 "{} -> {} ({})",
                 r.symbol,
-                r.overall.tag(),
+                format_verify_status(r),
                 r.spec_closure_hash
             );
             for ob in &r.obligations {
@@ -1232,6 +1247,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                 }
             }
         }
+        println!("{}", format_verify_summary(&summary));
         if reports
             .iter()
             .any(|r| matches!(r.overall, ProofStatus::Unknown { .. }))
@@ -2551,8 +2567,10 @@ fn cmd_query(args: &[String]) -> ExitCode {
                 println!("{}", JsonVal::Array(arr).to_pretty_string());
             } else {
                 for r in &reports {
-                    println!("{} -> {}", r.symbol, r.overall.tag());
+                    println!("{} -> {}", r.symbol, format_verify_status(r));
                 }
+                let summary = VerificationSummary::from_reports(&reports);
+                println!("{}", format_verify_summary(&summary));
             }
             ExitCode::SUCCESS
         }
@@ -2627,10 +2645,65 @@ fn cmd_query(args: &[String]) -> ExitCode {
     }
 }
 
+fn format_verify_status(r: &VerificationReport) -> String {
+    let total = r.total_obligations();
+    let noun = if total == 1 {
+        "obligation"
+    } else {
+        "obligations"
+    };
+    match &r.overall {
+        ProofStatus::Proven { .. } if !r.has_obligations() => "checked (0 obligations)".to_string(),
+        ProofStatus::Proven { .. } => format!("proven ({total} {noun})"),
+        ProofStatus::Refuted { .. } => {
+            let failed = r.refuted_obligations();
+            if failed == total {
+                format!("refuted ({total} {noun})")
+            } else {
+                format!("refuted ({failed}/{total} {noun})")
+            }
+        }
+        ProofStatus::Unknown { .. } => {
+            let unk = r.unknown_obligations();
+            if unk == total {
+                format!("unknown ({total} {noun})")
+            } else {
+                format!("unknown ({unk}/{total} {noun})")
+            }
+        }
+    }
+}
+
+fn format_verify_summary(summary: &VerificationSummary) -> String {
+    let with_noun = if summary.symbols_with_obligations == 1 {
+        "symbol"
+    } else {
+        "symbols"
+    };
+    let without_noun = if summary.symbols_without_obligations == 1 {
+        "symbol"
+    } else {
+        "symbols"
+    };
+    format!(
+        "summary: {} {with_noun} with obligations ({} proven, {} refuted, {} unknown), {} {without_noun} with 0 obligations",
+        summary.symbols_with_obligations,
+        summary.proven_symbols,
+        summary.refuted_symbols,
+        summary.unknown_symbols,
+        summary.symbols_without_obligations,
+    )
+}
+
 fn report_to_json(r: &VerificationReport) -> JsonVal {
     let mut obj = BTreeMap::new();
     obj.insert("symbol".into(), JsonVal::Str(r.symbol.clone()));
     obj.insert("status".into(), JsonVal::Str(r.overall.tag().into()));
+    obj.insert(
+        "obligation_count".into(),
+        JsonVal::Int(r.total_obligations() as i128),
+    );
+    obj.insert("has_obligations".into(), JsonVal::Bool(r.has_obligations()));
     obj.insert(
         "spec_closure_hash".into(),
         JsonVal::Str(r.spec_closure_hash.clone()),

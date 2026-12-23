@@ -49,6 +49,8 @@ struct DocItem {
     contracts: Vec<String>,
     fields_or_variants: Vec<String>,
     proof_status: String,
+    obligation_count: Option<usize>,
+    has_obligations: Option<bool>,
     proof_detail: Option<String>,
     spec_closure_hash: Option<String>,
 }
@@ -489,26 +491,56 @@ fn format_type(ty: &TypeExpr, std_mod: Option<&str>) -> String {
     }
 }
 
+struct ProofFields {
+    status: String,
+    obligation_count: Option<usize>,
+    has_obligations: Option<bool>,
+    detail: Option<String>,
+    spec_closure_hash: Option<String>,
+}
+
 fn proof_fields_for(
     symbol: &str,
     bare: &str,
     attrs: &[Attr],
     report_map: &BTreeMap<String, &VerificationReport>,
-) -> (String, Option<String>, Option<String>) {
+) -> ProofFields {
     if attrs.iter().any(|a| a.name == "unverified") {
-        return ("unverified".into(), Some("Marked @unverified".into()), None);
+        return ProofFields {
+            status: "unverified".into(),
+            obligation_count: None,
+            has_obligations: None,
+            detail: Some("Marked @unverified".into()),
+            spec_closure_hash: None,
+        };
     }
     if attrs
         .iter()
         .any(|a| a.name == "test" || a.name == "sim_test")
     {
-        return ("test".into(), None, None);
+        return ProofFields {
+            status: "test".into(),
+            obligation_count: None,
+            has_obligations: None,
+            detail: None,
+            spec_closure_hash: None,
+        };
     }
     if let Some(rep) = report_map.get(symbol).or_else(|| report_map.get(bare)) {
+        let count = rep.total_obligations();
+        let has_obs = rep.has_obligations();
         let detail = match &rep.overall {
+            ProofStatus::Proven { .. } if !has_obs => Some("0 obligations (no contracts)".into()),
             ProofStatus::Proven {
                 tier, cert_hash, ..
-            } => Some(format!("{} ({cert_hash})", tier.as_str())),
+            } => {
+                let noun = if count == 1 {
+                    "obligation"
+                } else {
+                    "obligations"
+                };
+                Some(format!("{count} {noun}, {} ({cert_hash})", tier.as_str()))
+            }
             ProofStatus::Refuted { .. } => rep
                 .obligations
                 .iter()
@@ -518,13 +550,21 @@ fn proof_fields_for(
                 Some(format!("{}: {detail}", reason.as_str()))
             }
         };
-        return (
-            rep.overall.tag().to_string(),
+        return ProofFields {
+            status: rep.overall.tag().to_string(),
+            obligation_count: Some(count),
+            has_obligations: Some(has_obs),
             detail,
-            Some(rep.spec_closure_hash.clone()),
-        );
+            spec_closure_hash: Some(rep.spec_closure_hash.clone()),
+        };
     }
-    ("unchecked".into(), None, None)
+    ProofFields {
+        status: "unchecked".into(),
+        obligation_count: None,
+        has_obligations: None,
+        detail: None,
+        spec_closure_hash: None,
+    }
 }
 
 fn module_has_any_pub(ast: &SourceFile) -> bool {
@@ -574,8 +614,7 @@ fn extract_module_items(
                 } else {
                     display_name.clone()
                 };
-                let (proof_status, proof_detail, spec_closure_hash) =
-                    proof_fields_for(&raw_name, &display_name, &top.attrs, report_map);
+                let pf = proof_fields_for(&raw_name, &display_name, &top.attrs, report_map);
                 let mut sig_for_fmt = decl.sig.clone();
                 sig_for_fmt.name = display_name.clone();
                 items.push(DocItem {
@@ -588,9 +627,11 @@ fn extract_module_items(
                     effects: extract_effects(&decl.sig),
                     contracts: extract_contracts(&decl.sig.contracts, src),
                     fields_or_variants: Vec::new(),
-                    proof_status,
-                    proof_detail,
-                    spec_closure_hash,
+                    proof_status: pf.status,
+                    obligation_count: pf.obligation_count,
+                    has_obligations: pf.has_obligations,
+                    proof_detail: pf.detail,
+                    spec_closure_hash: pf.spec_closure_hash,
                 });
             }
             TopItemKind::GhostFn(decl) if top.is_pub || show_all => {
@@ -608,6 +649,8 @@ fn extract_module_items(
                     contracts: extract_contracts(&decl.sig.contracts, src),
                     fields_or_variants: Vec::new(),
                     proof_status: "ghost".into(),
+                    obligation_count: None,
+                    has_obligations: None,
                     proof_detail: Some(
                         "Specification-only mathematical helper (erased at codegen)".into(),
                     ),
@@ -648,6 +691,8 @@ fn extract_module_items(
                     contracts: extract_contracts(&st.invariants, src),
                     fields_or_variants: fields,
                     proof_status: "type".into(),
+                    obligation_count: None,
+                    has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
                 });
@@ -692,6 +737,8 @@ fn extract_module_items(
                     contracts: Vec::new(),
                     fields_or_variants: variants,
                     proof_status: "type".into(),
+                    obligation_count: None,
+                    has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
                 });
@@ -715,6 +762,8 @@ fn extract_module_items(
                     contracts: Vec::new(),
                     fields_or_variants: Vec::new(),
                     proof_status: "type".into(),
+                    obligation_count: None,
+                    has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
                 });
@@ -736,6 +785,8 @@ fn extract_module_items(
                     contracts: Vec::new(),
                     fields_or_variants: Vec::new(),
                     proof_status: "const".into(),
+                    obligation_count: None,
+                    has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
                 });
@@ -753,6 +804,8 @@ fn extract_module_items(
                     contracts: Vec::new(),
                     fields_or_variants: Vec::new(),
                     proof_status: "spec".into(),
+                    obligation_count: None,
+                    has_obligations: None,
                     proof_detail: None,
                     spec_closure_hash: None,
                 });
@@ -761,12 +814,17 @@ fn extract_module_items(
                     match &m.kind {
                         SpecMemberKind::FnSig(sig) => {
                             let qn = format!("{prefix}::{}", sig.name);
-                            let (proof_status, proof_detail, spec_closure_hash) =
-                                if report_map.contains_key(&qn) {
-                                    proof_fields_for(&qn, &sig.name, &m.attrs, report_map)
-                                } else {
-                                    ("spec".into(), None, None)
-                                };
+                            let pf = if report_map.contains_key(&qn) {
+                                proof_fields_for(&qn, &sig.name, &m.attrs, report_map)
+                            } else {
+                                ProofFields {
+                                    status: "spec".into(),
+                                    obligation_count: None,
+                                    has_obligations: None,
+                                    detail: None,
+                                    spec_closure_hash: None,
+                                }
+                            };
                             items.push(DocItem {
                                 kind: "spec_fn",
                                 name: sig.name.clone(),
@@ -777,9 +835,11 @@ fn extract_module_items(
                                 effects: extract_effects(sig),
                                 contracts: extract_contracts(&sig.contracts, src),
                                 fields_or_variants: Vec::new(),
-                                proof_status,
-                                proof_detail,
-                                spec_closure_hash,
+                                proof_status: pf.status,
+                                obligation_count: pf.obligation_count,
+                                has_obligations: pf.has_obligations,
+                                proof_detail: pf.detail,
+                                spec_closure_hash: pf.spec_closure_hash,
                             });
                         }
                         SpecMemberKind::GhostFn(g) => {
@@ -794,6 +854,8 @@ fn extract_module_items(
                                 contracts: extract_contracts(&g.sig.contracts, src),
                                 fields_or_variants: Vec::new(),
                                 proof_status: "ghost".into(),
+                                obligation_count: None,
+                                has_obligations: None,
                                 proof_detail: None,
                                 spec_closure_hash: None,
                             });
@@ -818,8 +880,7 @@ fn extract_module_items(
                         let qn = format!("{prefix}::{}", decl.sig.name);
                         let mut combined_attrs = top.attrs.clone();
                         combined_attrs.extend(m.attrs.clone());
-                        let (proof_status, proof_detail, spec_closure_hash) =
-                            proof_fields_for(&qn, &decl.sig.name, &combined_attrs, report_map);
+                        let pf = proof_fields_for(&qn, &decl.sig.name, &combined_attrs, report_map);
                         let mut contracts = extract_contracts(&decl.sig.contracts, src);
                         if contracts.is_empty()
                             && let Some(sc) = spec_contracts.get(&qn)
@@ -836,9 +897,11 @@ fn extract_module_items(
                             effects: extract_effects(&decl.sig),
                             contracts,
                             fields_or_variants: Vec::new(),
-                            proof_status,
-                            proof_detail,
-                            spec_closure_hash,
+                            proof_status: pf.status,
+                            obligation_count: pf.obligation_count,
+                            has_obligations: pf.has_obligations,
+                            proof_detail: pf.detail,
+                            spec_closure_hash: pf.spec_closure_hash,
                         });
                     }
                 }
@@ -860,6 +923,8 @@ fn extract_module_items(
                         contracts: extract_contracts(&sig.contracts, src),
                         fields_or_variants: Vec::new(),
                         proof_status: "trusted_ffi".into(),
+                        obligation_count: None,
+                        has_obligations: None,
                         proof_detail: Some(format!("Quarantined C ABI ({})", eb.abi)),
                         spec_closure_hash: None,
                     });
@@ -908,6 +973,12 @@ fn module_to_json(m: &DocModule) -> JsonVal {
                         JsonVal::Array(it.contracts.iter().cloned().map(JsonVal::Str).collect()),
                     );
                     io.insert("proof_status".into(), JsonVal::Str(it.proof_status.clone()));
+                    if let Some(cnt) = it.obligation_count {
+                        io.insert("obligation_count".into(), JsonVal::Int(cnt as i128));
+                    }
+                    if let Some(has_obs) = it.has_obligations {
+                        io.insert("has_obligations".into(), JsonVal::Bool(has_obs));
+                    }
                     if let Some(h) = &it.spec_closure_hash {
                         io.insert("spec_closure_hash".into(), JsonVal::Str(h.clone()));
                     }
@@ -919,16 +990,18 @@ fn module_to_json(m: &DocModule) -> JsonVal {
     JsonVal::Object(o)
 }
 
-fn md_badge(status: &str) -> &'static str {
-    match status {
-        "proven" => "`✓ proven`",
-        "refuted" => "`✗ refuted`",
-        "unknown" => "`? unknown`",
-        "unverified" => "`@unverified`",
-        "trusted_ffi" => "`trusted extern`",
-        "ghost" => "`ghost`",
-        "spec" => "`spec`",
-        _ => "",
+fn md_badge(status: &str, obligation_count: Option<usize>) -> String {
+    match (status, obligation_count) {
+        ("proven", Some(0)) => "`○ 0 obligations`".into(),
+        ("proven", Some(n)) => format!("`✓ proven ({n})`"),
+        ("proven", None) => "`✓ proven`".into(),
+        ("refuted", _) => "`✗ refuted`".into(),
+        ("unknown", _) => "`? unknown`".into(),
+        ("unverified", _) => "`@unverified`".into(),
+        ("trusted_ffi", _) => "`trusted extern`".into(),
+        ("ghost", _) => "`ghost`".into(),
+        ("spec", _) => "`spec`".into(),
+        _ => String::new(),
     }
 }
 
@@ -939,7 +1012,7 @@ fn render_markdown_index(modules: &[DocModule]) -> String {
         let proven_cnt = m
             .items
             .iter()
-            .filter(|i| i.proof_status == "proven")
+            .filter(|i| i.proof_status == "proven" && i.has_obligations == Some(true))
             .count();
         let _ = writeln!(
             out,
@@ -964,7 +1037,7 @@ fn render_markdown_module(m: &DocModule) -> String {
     }
 
     for it in &m.items {
-        let badge = md_badge(&it.proof_status);
+        let badge = md_badge(&it.proof_status, it.obligation_count);
         if badge.is_empty() {
             let _ = writeln!(out, "## `{}` ({})\n", it.qualified_name, it.kind);
         } else {
@@ -1053,16 +1126,18 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .meta strong { color: var(--fg); }
 "#;
 
-fn html_badge(status: &str) -> String {
-    let (cls, label) = match status {
-        "proven" => ("badge-proven", "✓ proven"),
-        "refuted" => ("badge-refuted", "✗ refuted"),
-        "unknown" => ("badge-unknown", "? unknown"),
-        "unverified" => ("badge-unverified", "@unverified"),
-        "trusted_ffi" => ("badge-unverified", "trusted extern"),
-        "ghost" => ("badge-other", "ghost"),
-        "spec" => ("badge-other", "spec"),
-        other => ("badge-other", other),
+fn html_badge(status: &str, obligation_count: Option<usize>) -> String {
+    let (cls, label): (&str, String) = match (status, obligation_count) {
+        ("proven", Some(0)) => ("badge-other", "○ 0 obligations".into()),
+        ("proven", Some(n)) => ("badge-proven", format!("✓ proven ({n})")),
+        ("proven", None) => ("badge-proven", "✓ proven".into()),
+        ("refuted", _) => ("badge-refuted", "✗ refuted".into()),
+        ("unknown", _) => ("badge-unknown", "? unknown".into()),
+        ("unverified", _) => ("badge-unverified", "@unverified".into()),
+        ("trusted_ffi", _) => ("badge-unverified", "trusted extern".into()),
+        ("ghost", _) => ("badge-other", "ghost".into()),
+        ("spec", _) => ("badge-other", "spec".into()),
+        (other, _) => ("badge-other", other.to_string()),
     };
     format!(r#"<span class="badge {cls}">{label}</span>"#)
 }
@@ -1100,7 +1175,7 @@ fn render_html_items(m: &DocModule) -> String {
     for it in &m.items {
         out.push_str(r#"<article class="item"><div class="item-head">"#);
         let _ = write!(out, "<h3>{}</h3>", html_escape(&it.qualified_name));
-        out.push_str(&html_badge(&it.proof_status));
+        out.push_str(&html_badge(&it.proof_status, it.obligation_count));
         out.push_str("</div>");
         let _ = write!(
             out,
@@ -1169,7 +1244,7 @@ fn render_html_index(modules: &[DocModule]) -> String {
         let proven_cnt = m
             .items
             .iter()
-            .filter(|i| i.proof_status == "proven")
+            .filter(|i| i.proof_status == "proven" && i.has_obligations == Some(true))
             .count();
         let _ = write!(
             body,
