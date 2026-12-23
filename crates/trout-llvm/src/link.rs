@@ -59,6 +59,44 @@ pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
     None
 }
 
+fn is_elf_target(target: TargetProfile) -> bool {
+    target != TargetProfile::MACOS_ARM64
+}
+
+fn section_compile_args_for_target(target: TargetProfile) -> &'static [&'static str] {
+    if is_elf_target(target) {
+        &["-ffunction-sections", "-fdata-sections"]
+    } else {
+        &[]
+    }
+}
+
+fn dead_strip_linker_args_for_target(target: TargetProfile) -> &'static [&'static str] {
+    if target == TargetProfile::MACOS_ARM64 {
+        &["-Wl,-dead_strip"]
+    } else {
+        &["-Wl,--gc-sections"]
+    }
+}
+
+fn host_section_compile_args() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["-ffunction-sections", "-fdata-sections"]
+    } else {
+        &[]
+    }
+}
+
+fn host_dead_strip_linker_args() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["-Wl,-dead_strip"]
+    } else if cfg!(target_os = "linux") {
+        &["-Wl,--gc-sections"]
+    } else {
+        &[]
+    }
+}
+
 /// Compiles `entry.c` for `target` using freestanding `clang -target <triple> -c`, requiring no
 /// target C system headers on the host.
 pub fn compile_entry_object_for_target(
@@ -78,6 +116,7 @@ pub fn compile_entry_object_for_target(
     if target == TargetProfile::LINUX_X64 {
         cmd.arg("-fPIC");
     }
+    cmd.args(section_compile_args_for_target(target));
     cmd.arg(if unit_main {
         "-DTROUT_UNIT_MAIN"
     } else {
@@ -136,6 +175,7 @@ pub fn link_native(
 ) -> Result<(), LlvmError> {
     fs::create_dir_all(dir).map_err(link_io)?;
     let dir = super::NativeScratch::in_dir(dir).map_err(link_io)?;
+    let is_c_entry = matches!(inputs.entry, NativeEntry::C(_));
     let (name, data) = match inputs.entry {
         NativeEntry::C(src) => ("entry.c", src.as_bytes()),
         NativeEntry::Object(bytes) => ("entry.o", bytes),
@@ -151,7 +191,14 @@ pub fn link_native(
     let cc = clang_binary();
     let link = |object: &Path, flags: &[&str]| {
         let mut cmd = Command::new(&cc);
-        cmd.arg(opt).args(flags).arg(&entry).arg(object);
+        cmd.arg(opt);
+        if is_c_entry {
+            cmd.args(host_section_compile_args());
+        }
+        cmd.args(host_dead_strip_linker_args())
+            .args(flags)
+            .arg(&entry)
+            .arg(object);
         if let Some((_, libs)) = inputs.runtime {
             cmd.arg(&archive).args(libs.split_whitespace());
         }
@@ -175,7 +222,9 @@ pub fn link_native(
     let native = dir.join("lowered.o");
     checked(
         Command::new(&cc)
-            .args(["-O3", "-x", "ir", "-c"])
+            .arg("-O3")
+            .args(host_section_compile_args())
+            .args(["-x", "ir", "-c"])
             .arg(obj)
             .arg("-o")
             .arg(&native)
@@ -215,6 +264,7 @@ pub fn link_native_for_target(
 
     fs::create_dir_all(dir).map_err(link_io)?;
     let work = super::NativeScratch::in_dir(dir).map_err(link_io)?;
+    let is_c_entry = matches!(inputs.entry, NativeEntry::C(_));
     let (entry_name, entry_data) = match inputs.entry {
         NativeEntry::C(src) => ("entry.c", src.as_bytes()),
         NativeEntry::Object(bytes) => ("entry.o", bytes),
@@ -268,7 +318,14 @@ pub fn link_native_for_target(
                 }
             }
         }
-        cmd.arg(opt).args(extra_flags).arg(&entry).arg(object);
+        cmd.arg(opt);
+        if is_c_entry {
+            cmd.args(section_compile_args_for_target(target));
+        }
+        cmd.args(dead_strip_linker_args_for_target(target))
+            .args(extra_flags)
+            .arg(&entry)
+            .arg(object);
         if let Some((_, libs)) = inputs.runtime {
             cmd.arg(&archive).args(libs.split_whitespace());
         }
@@ -291,6 +348,7 @@ pub fn link_native_for_target(
     if target == TargetProfile::LINUX_X64 {
         lower_cmd.arg("-fPIC");
     }
+    lower_cmd.args(section_compile_args_for_target(target));
     checked(
         lower_cmd
             .args(["-x", "ir", "-c"])
@@ -319,5 +377,102 @@ fn checked(out: Output) -> Result<(), LlvmError> {
                 String::from_utf8_lossy(&out.stderr)
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_strip_flags_match_target_object_format() {
+        assert_eq!(
+            dead_strip_linker_args_for_target(TargetProfile::LINUX_X64),
+            &["-Wl,--gc-sections"]
+        );
+        assert_eq!(
+            section_compile_args_for_target(TargetProfile::LINUX_X64),
+            &["-ffunction-sections", "-fdata-sections"]
+        );
+        assert_eq!(
+            dead_strip_linker_args_for_target(TargetProfile::MACOS_ARM64),
+            &["-Wl,-dead_strip"]
+        );
+        assert!(section_compile_args_for_target(TargetProfile::MACOS_ARM64).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_link_forwards_gc_sections_on_elf_and_dead_strip_on_macho() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let work = super::super::NativeScratch::create().unwrap();
+        let entry_c =
+            "extern long long trout_main(void); int main(void) { return (int)trout_main(); }\n";
+
+        for (target, linker_name, expected_flag) in [
+            (TargetProfile::LINUX_X64, "ld.lld", "--gc-sections"),
+            (TargetProfile::MACOS_ARM64, "ld64.lld", "-dead_strip"),
+        ] {
+            let case_dir = work.join(target.triple);
+            fs::create_dir_all(&case_dir).unwrap();
+            let entry_obj =
+                compile_entry_object_for_target(entry_c, false, target, &case_dir).unwrap();
+            if target == TargetProfile::LINUX_X64 {
+                assert!(
+                    entry_obj
+                        .windows(b".text.main".len())
+                        .any(|w| w == b".text.main"),
+                    "expected ELF entry object to be compiled with -ffunction-sections (.text.main)"
+                );
+            }
+
+            let args_log = case_dir.join("ld_args.txt");
+            let mock_ld = case_dir.join(linker_name);
+            let script = format!(
+                "#!/bin/sh\n\
+                 set -e\n\
+                 printf '%s\\n' \"$@\" > \"{}\"\n\
+                 out=\"\"\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 printf 'MOCK_BIN\\n' > \"$out\"\n",
+                args_log.display()
+            );
+            fs::write(&mock_ld, script).unwrap();
+            let mut perms = fs::metadata(&mock_ld).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_ld, perms).unwrap();
+
+            let out_bin = case_dir.join("out_bin");
+            let cross = CrossLinkConfig {
+                sysroot: None,
+                linker: Some(mock_ld),
+            };
+            link_native_for_target(
+                LinkInputs {
+                    entry: NativeEntry::Object(&entry_obj),
+                    object: &entry_obj,
+                    runtime: None,
+                },
+                target,
+                LtoMode::None,
+                "-O3",
+                &out_bin,
+                &case_dir,
+                &cross,
+            )
+            .unwrap();
+
+            let logged = fs::read_to_string(&args_log).unwrap();
+            assert!(
+                logged.lines().any(|line| line.trim() == expected_flag),
+                "expected `{expected_flag}` to be forwarded to {linker_name} for {}, got:\n{logged}",
+                target.triple
+            );
+        }
     }
 }
