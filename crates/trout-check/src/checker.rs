@@ -436,7 +436,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             }
             check_expr(&pool_expr.expr, ctx);
             // Enforce MVS disjointness on concurrent `s.spawn(...)` mutable pool args!
-            let mut spawned_mut_pools: BTreeMap<String, Span> = BTreeMap::new();
+            let mut spawned_mut_pools: BTreeMap<String, (ParamMode, Span)> = BTreeMap::new();
             check_concurrent_spawns(body, scope_var, &mut spawned_mut_pools, ctx);
             check_block(body, ctx);
         }
@@ -709,7 +709,7 @@ fn verify_pool_alloc_access(pool_name: &str, span: Span, ctx: &mut FnCheckCtx<'_
 fn check_concurrent_spawns(
     blk: &Block,
     scope_var: &str,
-    spawned_mut_pools: &mut BTreeMap<String, Span>,
+    spawned_mut_pools: &mut BTreeMap<String, (ParamMode, Span)>,
     ctx: &mut FnCheckCtx<'_>,
 ) {
     for st in &blk.stmts {
@@ -729,7 +729,7 @@ fn check_concurrent_spawns(
 fn scan_spawn_expr(
     expr: &Expr,
     scope_var: &str,
-    spawned_mut_pools: &mut BTreeMap<String, Span>,
+    spawned_mut_pools: &mut BTreeMap<String, (ParamMode, Span)>,
     ctx: &mut FnCheckCtx<'_>,
 ) {
     if let ExprKind::Call { callee, args } = &expr.kind
@@ -745,27 +745,25 @@ fn scan_spawn_expr(
 
 fn collect_mut_pool_args(
     expr: &Expr,
-    spawned_mut_pools: &mut BTreeMap<String, Span>,
+    spawned_mut_pools: &mut BTreeMap<String, (ParamMode, Span)>,
     ctx: &mut FnCheckCtx<'_>,
 ) {
     if let ExprKind::Call { args, .. } = &expr.kind {
         for a in args {
-            if a.mode == ParamMode::Mut
-                && let Some(root) = expr_path_root(&a.expr)
-            {
-                if let Some(prev_span) = spawned_mut_pools.get(&root) {
+            if let Some(root) = expr_path_root(&a.expr) {
+                if let Some((prior, (_, span))) =
+                    spawned_mut_pools.iter().find(|(path, (mode, _))| {
+                        paths_overlap(&root, path)
+                            && (*mode != ParamMode::In || a.mode != ParamMode::In)
+                    })
+                {
                     ctx.diagnostics.push(CheckDiagnostic {
-                        code: "E0305",
-                        severity: "error",
-                        symbol: ctx.qname.to_string(),
-                        message: format!(
-                            "MVS concurrent cursor violation: sibling `spawn` tasks cannot share mutable pool `{root}`; partition with `{root}.try_split(...)`"
-                        ),
-                        span: prev_span.merge(a.span),
+                        code:"E0305",severity:"error",symbol:ctx.qname.to_string(),
+                        message:format!("concurrent sibling tasks require disjoint mutable arguments: `{prior}` overlaps `{root}`"),
+                        span:span.merge(a.span),
                     });
-                } else {
-                    spawned_mut_pools.insert(root, a.span);
                 }
+                spawned_mut_pools.insert(root, (a.mode, a.span));
             }
         }
     }

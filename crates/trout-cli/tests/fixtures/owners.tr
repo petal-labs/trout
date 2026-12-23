@@ -1,0 +1,16 @@
+use std::net
+
+@sim_test
+fn subpool_owners() ! Net {
+    pool p = StackPool::fixed(256)
+    let (mut a, mut b) = match p.try_split(100, 100) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let _ = net::udp_bind(mut a, "127.0.0.1:0")
+    let _ = net::udp_bind(mut b, "127.0.0.1:0")
+    let _ = net::udp_bind(mut p, "127.0.0.1:0")
+}

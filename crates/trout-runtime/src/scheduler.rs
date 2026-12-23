@@ -1,0 +1,219 @@
+//! Guards and readiness for the two children of a native structured join.
+use crate::{TaskPool, reactor::Reactor, services::Services, standard_io::Op};
+use mio::Interest;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Wait {
+    pub deadline: i64,
+    pub op: Op,
+    pub id: i64,
+    pub connecting: Option<i64>,
+}
+impl Wait {
+    fn source(self) -> Option<(i64, bool)> {
+        match self.op {
+            Op::ClockSleep => None,
+            Op::NetConnect => self.connecting.map(|id| (id, true)),
+            _ => Some((self.id, matches!(self.op, Op::NetSend | Op::NetSendTo))),
+        }
+    }
+}
+#[derive(Debug)]
+pub(crate) struct Scope {
+    task: usize,
+    waits: [Option<Wait>; 2],
+    timeouts: [i64; 2],
+    handles: [BTreeSet<i64>; 2],
+    pool: TaskPool,
+}
+impl Scope {
+    pub fn acquired(&mut self, id: i64) {
+        self.handles[self.task].insert(id);
+    }
+    pub fn released(&mut self, id: i64) {
+        for set in &mut self.handles {
+            set.remove(&id);
+        }
+    }
+    pub fn cancelled_handles(&mut self) -> BTreeSet<i64> {
+        std::mem::take(&mut self.handles[self.task])
+    }
+    pub fn set_timeout(&mut self, ms: i64) {
+        self.timeouts[self.task] = ms;
+    }
+    pub fn timeout(&self) -> i64 {
+        self.timeouts[self.task]
+    }
+}
+impl Services {
+    pub(super) fn current_wait(&self) -> Option<Wait> {
+        let s = self.scope.as_ref()?;
+        s.waits[s.task]
+    }
+    pub(super) fn suspend(&mut self, w: Wait) -> bool {
+        let Some(s) = self.scope.as_mut() else {
+            return false;
+        };
+        let task = s.task;
+        let first = s.waits[task].replace(w).is_none();
+        if first {
+            s.pool.begin_io();
+            self.record(|| format!("async.pending {task} {:?}", w.op));
+        }
+        true
+    }
+    pub(super) fn ack(&mut self) {
+        if let Some(s) = self.scope.as_mut()
+            && s.waits[s.task].take().is_some()
+        {
+            s.pool.ack_io_complete();
+            let task = s.task;
+            self.record(|| format!("async.ack {task}"));
+        }
+    }
+    pub(super) fn wait_for(&mut self, waits: &[Wait]) -> io::Result<()> {
+        let Some(deadline) = waits.iter().map(|w| w.deadline).min() else {
+            return Ok(());
+        };
+        if self.is_sim() {
+            if !waits
+                .iter()
+                .filter_map(|w| w.source())
+                .any(|(id, write)| self.net.ready(id, write))
+            {
+                self.now_ms = self.now_ms.max(deadline as u64);
+            }
+            return Ok(());
+        }
+        let mut reactor = Reactor::new()?;
+        let mut interests = BTreeMap::<i64, Interest>::new();
+        for (id, write) in waits.iter().filter_map(|w| w.source()) {
+            let interest = if write {
+                Interest::WRITABLE
+            } else {
+                Interest::READABLE
+            };
+            interests
+                .entry(id)
+                .and_modify(|v| *v = v.add(interest))
+                .or_insert(interest);
+        }
+        for (id, interest) in interests {
+            self.net.register(&reactor, id, interest)?;
+        }
+        let ms = deadline.saturating_sub(self.millis()).max(0) as u64;
+        let end = Instant::now()
+            .checked_add(Duration::from_millis(ms))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        reactor.wait(end)
+    }
+    pub fn schedule(&mut self, op: Op, arg: i64) -> i64 {
+        match op {
+            Op::ScopeBegin => {
+                if self.scope.is_some() {
+                    return -1;
+                }
+                let mut pool = TaskPool::fixed(usize::try_from(arg).unwrap_or(0));
+                if pool.try_spawn_slot().is_err() || pool.try_spawn_slot().is_err() {
+                    return -1;
+                }
+                self.scope = Some(Scope {
+                    timeouts: [0; 2],
+                    handles: Default::default(),
+                    task: 0,
+                    waits: [None; 2],
+                    pool,
+                });
+                self.record(|| "async.begin".into());
+            }
+            Op::ScopeTask | Op::ScopeCancel => {
+                let Some(s) = self.scope.as_mut() else {
+                    return -1;
+                };
+                let task = match arg {
+                    0 => 0,
+                    1 => 1,
+                    _ => return -1,
+                };
+                s.task = task;
+                if op == Op::ScopeCancel {
+                    self.record(|| format!("async.cancel {task}"));
+                    if let Some(id) = self.current_wait().and_then(|w| w.connecting) {
+                        self.close(id);
+                    }
+                    self.ack();
+                }
+            }
+            Op::ScopeWait => {
+                let Some(s) = self.scope.as_ref() else {
+                    return -1;
+                };
+                let result = match s.waits {
+                    [Some(a), Some(b)] => self.wait_for(&[a, b]),
+                    [Some(a), None] | [None, Some(a)] => self.wait_for(&[a]),
+                    [None, None] => return -1,
+                };
+                if result.is_err() {
+                    return -1;
+                }
+            }
+            Op::ScopeEnd => {
+                if !self
+                    .scope
+                    .as_mut()
+                    .is_some_and(|s| s.pool.try_reclaim_scope().is_ok())
+                {
+                    return -1;
+                }
+                self.scope = None;
+                self.record(|| "async.reclaim".into());
+            }
+            _ => return -1,
+        }
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standard_io::{FileTable, IO_PENDING, process, replay};
+
+    #[test]
+    fn a_pending_operation_must_ack_before_reclaim() {
+        let mut s = Services::seeded(8);
+        assert_eq!(s.schedule(Op::ScopeBegin, 1), -1);
+        assert_eq!(s.schedule(Op::ScopeBegin, 2), 0);
+        assert_eq!(s.sleep(6), IO_PENDING);
+        assert_eq!(s.schedule(Op::ScopeEnd, 0), -1);
+        assert_eq!(s.schedule(Op::ScopeCancel, 0), 0);
+        assert_eq!(s.schedule(Op::ScopeEnd, 0), 0);
+        assert_eq!(s.now_ms, 0);
+    }
+
+    #[test]
+    fn replay_rejects_a_leak_and_an_observably_different_second_run() {
+        extern "C" fn leak() -> i64 {
+            process(|p| p.input(Op::NetUdpBind as i64, b"[::1]:0", 0, 8));
+            0
+        }
+        extern "C" fn different() -> i64 {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static SECOND: AtomicBool = AtomicBool::new(false);
+            if SECOND.swap(true, Ordering::Relaxed) {
+                process(|p| p.services.clock_now());
+            }
+            0
+        }
+        let leaked = replay(1, leak);
+        assert_eq!((leaked.deterministic, leaked.passed), (1, 0));
+        let mismatch = replay(1, different);
+        assert_eq!((mismatch.deterministic, mismatch.passed), (0, 0));
+        assert_eq!(process(|p| FileTable::active(p)), 0);
+    }
+}

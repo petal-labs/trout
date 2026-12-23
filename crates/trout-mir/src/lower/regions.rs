@@ -6,10 +6,10 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Regions {
     pub(super) scopes: Vec<Option<String>>,
-    pub(super) file_owners: Vec<Vec<(String, i64)>>,
+    pub(super) file_owners: Vec<Vec<(String, MirOperand)>>,
     origins: BTreeMap<String, usize>,
     pub(super) slots: BTreeMap<String, usize>,
-    expressions: BTreeMap<(usize, usize), usize>,
+    pub(super) expressions: BTreeMap<(usize, usize), usize>,
 }
 
 impl Regions {
@@ -42,7 +42,7 @@ impl WorkspaceIndex {
             | ResolvedTy::StackPool
             | ResolvedTy::Pool { .. }
             | ResolvedTy::DynSpec(_) => true,
-            ResolvedTy::Struct { name, .. } if name == "std__fs__File" => true,
+            ResolvedTy::Struct { name, .. } if trout_check::linear_handle(name) => true,
             ResolvedTy::Struct { name, type_args } => self
                 .struct_fields(name, type_args)
                 .is_ok_and(|fields| fields.iter().any(|(_, t, _)| self.contains_view(t))),
@@ -176,6 +176,7 @@ impl FnLowerer<'_> {
             };
             if !self.index.contains_view(&ty)
                 || matches!(ty, ResolvedTy::StackPool | ResolvedTy::Chunk)
+                || matches!(&ty,ResolvedTy::Struct{name,..} if trout_check::linear_handle(name))
             {
                 continue;
             }
@@ -201,16 +202,37 @@ impl FnLowerer<'_> {
         Ok(())
     }
 
+    pub(super) fn records_resources(&self) -> bool {
+        self.index.structs.contains_key("std__fs__File")
+            || self.index.structs.contains_key("std__net__TcpStream")
+    }
+    pub(super) fn own_stack_resources(&mut self, header: &str, cap: MirOperand) {
+        if self.records_resources() {
+            let base = self.resource_base(header);
+            let extent = match cap {
+                MirOperand::ConstI64(n) => MirOperand::ConstI64(n.max(1)),
+                n => {
+                    let empty = self.compare(n.clone(), MirCmp::Eq, MirOperand::ConstI64(0));
+                    self.math(MirBinOp::Add, n, empty)
+                }
+            };
+            self.regions
+                .file_owners
+                .last_mut()
+                .unwrap()
+                .push((base, extent));
+        }
+    }
     pub(super) fn drop_scopes_from(&mut self, depth: usize) {
         for i in (depth..self.regions.scopes.len()).rev() {
-            if self.index.structs.contains_key("std__fs__File") {
+            if self.records_resources() {
                 for (pool, extent) in self.regions.file_owners[i].clone().into_iter().rev() {
                     self.runtime_call(
                         "trout_rt_release_files",
                         MirType::Unit,
                         vec![
                             (MirOperand::Local(pool), MirType::PtrI64),
-                            (MirOperand::ConstI64(extent), MirType::I64),
+                            (extent, MirType::I64),
                         ],
                     );
                 }

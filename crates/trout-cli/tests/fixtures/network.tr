@@ -1,0 +1,57 @@
+use std::net
+
+use std::clock
+
+fn round_trip() -> Result[i64, net::NetError] ! Async, Net {
+    pool p = StackPool::fixed(512)
+    let mut listener = net::listen(mut p, "127.0.0.1:49812")?
+    let mut client = net::connect(mut p, "127.0.0.1:49812", 100).await?
+    let mut server = net::accept(mut p, mut listener, 100).await?
+    let mut data = match Bytes::try_alloc(mut p, 4, 42) {
+        Ok(x) => x,
+        Err(_) => return Err(net::Failed),
+    }
+    assert_eq(net::send(mut client, data, 100).await?, 4)
+    assert_eq(net::receive(mut server, mut data, 100).await?, 4)
+    assert(net::close_stream(move client))
+    assert_eq(net::receive(mut server, mut data, 100).await?, 0)
+    let mut udp = net::udp_bind(mut p, "127.0.0.1:49813")?
+    let mut sender = net::udp_bind(mut p, "127.0.0.1:0")?
+    assert_eq(net::send_to(mut sender, "127.0.0.1:49813", data, 100).await?, 4)
+    assert_eq(net::recv_from(mut udp, mut data, 100).await?, 4)
+    Ok(core::octet(data, 0))
+}
+
+@sim_test
+fn sockets() ! Async, Net, Clock {
+    assert_eq(match round_trip().await {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 42)
+    pool p = StackPool::fixed(128)
+    let mut udp = match net::udp_bind(mut p, "127.0.0.1:4098") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut data = match Bytes::try_alloc(mut p, 1, 0) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let start = clock::now_ms()
+    assert(match net::recv_from(mut udp, mut data, 13).await {
+        Err(net::TimedOut) => true,
+        _ => false,
+    })
+    assert_eq(clock::now_ms() - start, 13)
+    assert(net::fail_next("127.0.0.1:4099"))
+    assert(match net::udp_bind(mut p, "127.0.0.1:4099") {
+        Err(_) => true,
+        _ => false,
+    })
+}

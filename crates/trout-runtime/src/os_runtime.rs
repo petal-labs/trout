@@ -1,14 +1,16 @@
-//! Real Non-Simulated OS Async Reactor (`OsRuntime`, zero `unsafe`, zero external crates).
+//! Real Non-Simulated OS Async Reactor (`OsRuntime`).
 //!
 //! Shares the exact `TaskPool` completion-before-reclaim I/O guard, disjoint `StackPool::try_split`
 //! subpools, and eager `try_join` sibling cancellation contract as `SimRuntime` (Spec v0.1 §7.2),
 //! driving real non-blocking OS TCP sockets (`std::net::TcpStream`) against real wall-clock deadlines.
 
 use crate::async_sim::{CompiledScopeOutcome, ContextResult, FetchErr, TaskPool};
-use crate::pools::{PoolFull, StackPool, SubPool};
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::thread;
+use crate::pools::{StackPool, SubPool};
+use crate::reactor::Reactor;
+use std::net::SocketAddr;
+mod compiled;
+mod exchange;
+use exchange::Exchange;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +57,28 @@ impl OsRuntime {
         parent_pool: &mut StackPool,
     ) -> (Result<ContextResult, FetchErr>, OsTrace) {
         let started = Instant::now();
-        let deadline_at = started + deadline;
+        let Some(deadline_at) = started.checked_add(deadline) else {
+            return (
+                Err(FetchErr::DeadlineExceeded),
+                self.build_trace(started, 0, 0, 0, false, true),
+            );
+        };
+        let mut reactor = match Reactor::new() {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    Err(FetchErr::NetFault(e.to_string())),
+                    self.build_trace(started, 0, 0, 0, false, true),
+                );
+            }
+        };
 
+        if tasks.remaining() < 2 {
+            return (
+                Err(FetchErr::PoolFull),
+                self.build_trace(started, 0, 0, 0, false, true),
+            );
+        }
         let half = parent_pool.remaining() / 2;
         let Ok((mut p_prof, mut p_mem)) = parent_pool.try_split("os_prof", half, "os_mem", half)
         else {
@@ -66,12 +88,8 @@ impl OsRuntime {
             );
         };
 
-        if tasks.try_spawn_slot().is_err() || tasks.try_spawn_slot().is_err() {
-            let _ = tasks.try_reclaim_scope();
-            return (
-                Err(FetchErr::PoolFull),
-                self.build_trace(started, 0, 0, 0, false, true),
-            );
+        for _ in 0..2 {
+            tasks.try_spawn_slot().expect("two available task slots");
         }
 
         let mut st_prof =
@@ -79,8 +97,8 @@ impl OsRuntime {
         let mut st_mem =
             OsChildMachine::new(1, format!("/memory/{user_id}"), max_retries, deadline_at);
 
-        self.start_attempt(&mut st_prof, started, tasks, &mut p_prof);
-        self.start_attempt(&mut st_mem, started, tasks, &mut p_mem);
+        self.start_attempt(&reactor, &mut st_prof, started, tasks, &mut p_prof);
+        self.start_attempt(&reactor, &mut st_mem, started, tasks, &mut p_mem);
 
         let mut retried_count = 0u32;
         let mut cancelled_requested = 0u32;
@@ -90,6 +108,7 @@ impl OsRuntime {
         let outcome = loop {
             let now = Instant::now();
             self.poll_child(
+                &reactor,
                 &mut st_prof,
                 started,
                 now,
@@ -99,6 +118,7 @@ impl OsRuntime {
                 &mut cancelled_acked,
             );
             self.poll_child(
+                &reactor,
                 &mut st_mem,
                 started,
                 now,
@@ -165,7 +185,15 @@ impl OsRuntime {
                 }
             }
 
-            thread::sleep(Duration::from_millis(2));
+            let wake = st_prof
+                .next_wake(deadline_at)
+                .min(st_mem.next_wake(deadline_at));
+            if let Err(e) = reactor.wait(wake) {
+                for child in [&mut st_prof, &mut st_mem] {
+                    self.finish_io(child, tasks);
+                }
+                break Err(FetchErr::NetFault(e.to_string()));
+            }
         };
 
         let reclaim_ok = tasks.try_reclaim_scope().is_ok();
@@ -186,227 +214,9 @@ impl OsRuntime {
         (outcome, trace)
     }
 
-    /// Drives a compiled Trout stackless `async scope` `FutureFrame` state machine
-    /// (`step(ev_kind, ev_child, ev_val) -> [i64; 5]`) over real non-blocking OS TCP sockets,
-    /// enforcing disjoint `StackPool::try_split`, fixed `TaskPool`, eager sibling cancellation
-    /// (`POLL_CANCEL_CHILD`), and completion-before-reclaim socket shutdown acknowledgement.
-    pub fn drive_compiled_scope_os<F>(
-        &mut self,
-        deadline: Duration,
-        tasks: &mut TaskPool,
-        parent_pool: &mut StackPool,
-        mut step: F,
-    ) -> CompiledScopeOutcome
-    where
-        F: FnMut(i64, i64, i64) -> [i64; 5],
-    {
-        const EV_START: i64 = 0;
-        const EV_CHILD_OK: i64 = 1;
-        const EV_CHILD_ERR: i64 = 2;
-        const EV_CANCEL_ACK: i64 = 3;
-        const POLL_READY_OK: i64 = 1;
-        const POLL_READY_ERR: i64 = 2;
-        const POLL_SPAWN_PAIR: i64 = 3;
-        const POLL_CANCEL_CHILD: i64 = 4;
-
-        let started = Instant::now();
-        let deadline_at = started + deadline;
-        let mut events = Vec::new();
-
-        let cmd = step(EV_START, 0, 0);
-        if cmd[0] == POLL_READY_ERR {
-            return CompiledScopeOutcome {
-                value: Err(cmd[1]),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                premature_reclaim_rejected: false,
-                reclaim_after_ack: true,
-                cancelled_child: None,
-                cancelled_acked: 0,
-                subpool_budgets: (0, 0),
-                events,
-            };
-        }
-        if cmd[0] != POLL_SPAWN_PAIR {
-            return CompiledScopeOutcome {
-                value: if cmd[0] == POLL_READY_OK {
-                    Ok(cmd[1])
-                } else {
-                    Err(-103)
-                },
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                premature_reclaim_rejected: false,
-                reclaim_after_ack: true,
-                cancelled_child: None,
-                cancelled_acked: 0,
-                subpool_budgets: (0, 0),
-                events,
-            };
-        }
-
-        let arg0 = cmd[1];
-        let arg1 = cmd[2];
-        let bud0 = cmd[3].max(0) as usize;
-        let bud1 = cmd[4].max(0) as usize;
-        if parent_pool
-            .try_split("os_scope_a", bud0, "os_scope_b", bud1)
-            .is_err()
-            || tasks.try_spawn_slot().is_err()
-            || tasks.try_spawn_slot().is_err()
-        {
-            let _ = tasks.try_reclaim_scope();
-            return CompiledScopeOutcome {
-                value: Err(-101),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                premature_reclaim_rejected: false,
-                reclaim_after_ack: true,
-                cancelled_child: None,
-                cancelled_acked: 0,
-                subpool_budgets: (bud0, bud1),
-                events,
-            };
-        }
-
-        enum Slot {
-            Reading(TcpStream, Vec<u8>),
-            CancelPending(Option<TcpStream>),
-            Done,
-        }
-
-        let mut open_slot = |idx: usize, arg: i64| -> Slot {
-            match TcpStream::connect_timeout(&self.base_addr, Duration::from_millis(400)) {
-                Ok(mut s) => {
-                    let _ = s.set_nonblocking(true);
-                    let req = format!(
-                        "GET /item/{arg} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = s.write_all(req.as_bytes());
-                    tasks.begin_io();
-                    self.open_sockets += 1;
-                    events.push(format!("os_compiled_spawn child={idx} arg={arg}"));
-                    Slot::Reading(s, Vec::new())
-                }
-                Err(_) => Slot::Done,
-            }
-        };
-
-        let mut slots = [open_slot(0, arg0), open_slot(1, arg1)];
-        let mut premature_reclaim_rejected = false;
-        let mut cancelled_child = None;
-        let mut cancelled_acked = 0u32;
-
-        let final_val = loop {
-            if Instant::now() >= deadline_at {
-                for s in &mut slots {
-                    if let Slot::Reading(stream, _) = s {
-                        let _ = stream.shutdown(Shutdown::Both);
-                        tasks.ack_io_complete();
-                        self.open_sockets = self.open_sockets.saturating_sub(1);
-                        *s = Slot::Done;
-                    }
-                }
-                break Err(-408);
-            }
-            let mut finished: Option<Result<i64, i64>> = None;
-            for i in 0..2 {
-                let mut pending_ev: Option<(i64, i64)> = None;
-                match &mut slots[i] {
-                    Slot::Done => {}
-                    Slot::CancelPending(stream_opt) => {
-                        stream_opt.take();
-                        tasks.ack_io_complete();
-                        self.open_sockets = self.open_sockets.saturating_sub(1);
-                        cancelled_acked += 1;
-                        slots[i] = Slot::Done;
-                        events.push(format!("os_compiled_cancel_acked child={i}"));
-                        pending_ev = Some((EV_CANCEL_ACK, 0));
-                    }
-                    Slot::Reading(stream, buf) => {
-                        let mut tmp = [0u8; 256];
-                        let mut eof = false;
-                        let mut err_hit = false;
-                        loop {
-                            match stream.read(&mut tmp) {
-                                Ok(0) => {
-                                    eof = true;
-                                    break;
-                                }
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
-                                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                                Err(_) => {
-                                    err_hit = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if eof || err_hit {
-                            let text = String::from_utf8_lossy(buf).to_string();
-                            tasks.ack_io_complete();
-                            self.open_sockets = self.open_sockets.saturating_sub(1);
-                            slots[i] = Slot::Done;
-                            if err_hit || !text.starts_with("HTTP/1.1 200") {
-                                pending_ev = Some((EV_CHILD_ERR, -500));
-                            } else {
-                                let body = text
-                                    .split_once("\r\n\r\n")
-                                    .map(|(_, b)| b.trim())
-                                    .unwrap_or("0");
-                                let num = body.parse::<i64>().unwrap_or(0);
-                                pending_ev = Some((EV_CHILD_OK, num));
-                            }
-                        }
-                    }
-                }
-
-                if let Some((ev_k, ev_v)) = pending_ev {
-                    let resp = step(ev_k, i as i64, ev_v);
-                    match resp[0] {
-                        POLL_READY_OK => {
-                            finished = Some(Ok(resp[1]));
-                            break;
-                        }
-                        POLL_READY_ERR => {
-                            finished = Some(Err(resp[1]));
-                            break;
-                        }
-                        POLL_CANCEL_CHILD => {
-                            let tgt = resp[1] as usize;
-                            cancelled_child = Some(tgt);
-                            if tasks.try_reclaim_scope().is_err() {
-                                premature_reclaim_rejected = true;
-                            }
-                            if let Slot::Reading(ref s, _) = slots[tgt] {
-                                let _ = s.shutdown(Shutdown::Both);
-                            }
-                            let taken = std::mem::replace(&mut slots[tgt], Slot::Done);
-                            if let Slot::Reading(s, _) = taken {
-                                slots[tgt] = Slot::CancelPending(Some(s));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if let Some(res) = finished {
-                break res;
-            }
-            thread::sleep(Duration::from_millis(2));
-        };
-
-        let reclaim_after_ack = tasks.try_reclaim_scope().is_ok();
-        CompiledScopeOutcome {
-            value: final_val,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            premature_reclaim_rejected,
-            reclaim_after_ack,
-            cancelled_child,
-            cancelled_acked,
-            subpool_budgets: (bud0, bud1),
-            events,
-        }
-    }
-
     fn start_attempt(
         &mut self,
+        reactor: &Reactor,
         child: &mut OsChildMachine,
         started: Instant,
         tasks: &mut TaskPool,
@@ -417,23 +227,18 @@ impl OsRuntime {
             child.state = OsChildState::Done;
             return;
         }
-        match TcpStream::connect_timeout(&self.base_addr, Duration::from_millis(500)) {
-            Ok(mut stream) => {
-                if stream.set_nonblocking(true).is_err() {
-                    child.result = Some(Err(FetchErr::NetFault("set_nonblocking_failed".into())));
-                    child.state = OsChildState::Done;
-                    return;
-                }
-                let req = format!(
-                    "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    child.path
-                );
-                let _ = stream.write_all(req.as_bytes());
+        match Exchange::start(
+            reactor,
+            self.base_addr,
+            child.spawn_id,
+            &child.path,
+            subpool.remaining(),
+        ) {
+            Ok(exchange) => {
                 self.open_sockets += 1;
                 tasks.begin_io();
                 child.io_in_flight = true;
-                child.buf.clear();
-                child.stream = Some(stream);
+                child.stream = Some(exchange);
                 child.state = OsChildState::ReadingResp;
                 self.events.push(format!(
                     "t={}ms spawn={} os_start_tcp path={} subpool={}",
@@ -465,9 +270,6 @@ impl OsRuntime {
             if tasks.try_reclaim_scope().is_err() {
                 *premature_reclaim_rejected = true;
             }
-            if let Some(ref stream) = child.stream {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
             child.state = OsChildState::WaitingCancelAck;
             self.events.push(format!(
                 "t={}ms spawn={} os_cancel_signaled path={}",
@@ -484,6 +286,7 @@ impl OsRuntime {
     #[allow(clippy::too_many_arguments)]
     fn poll_child(
         &mut self,
+        reactor: &Reactor,
         child: &mut OsChildMachine,
         started: Instant,
         now: Instant,
@@ -496,10 +299,7 @@ impl OsRuntime {
             OsChildState::Done => {}
             OsChildState::WaitingCancelAck => {
                 // Close & release OS socket handle before acknowledging completion to TaskPool.
-                child.stream.take();
-                child.io_in_flight = false;
-                self.open_sockets = self.open_sockets.saturating_sub(1);
-                tasks.ack_io_complete();
+                self.finish_io(child, tasks);
                 *cancelled_acked += 1;
                 if child.result.is_none() {
                     child.result = Some(Err(FetchErr::Cancelled));
@@ -517,7 +317,7 @@ impl OsRuntime {
                     child.result = Some(Err(FetchErr::DeadlineExceeded));
                     child.state = OsChildState::Done;
                 } else if now >= wake_at {
-                    self.start_attempt(child, started, tasks, subpool);
+                    self.start_attempt(reactor, child, started, tasks, subpool);
                 }
             }
             OsChildState::ReadingResp => {
@@ -535,47 +335,28 @@ impl OsRuntime {
                     return;
                 }
 
-                let mut tmp = [0u8; 512];
-                let mut eof = false;
-                let mut io_err: Option<String> = None;
-                if let Some(ref mut stream) = child.stream {
-                    loop {
-                        match stream.read(&mut tmp) {
-                            Ok(0) => {
-                                eof = true;
-                                break;
-                            }
-                            Ok(n) => child.buf.extend_from_slice(&tmp[..n]),
-                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                            Err(e) => {
-                                io_err = Some(e.to_string());
-                                break;
-                            }
-                        }
+                if !reactor.ready(child.spawn_id) {
+                    return;
+                }
+                let response = child
+                    .stream
+                    .as_mut()
+                    .expect("registered exchange")
+                    .advance();
+                if matches!(response, Ok(None)) {
+                    return;
+                }
+                self.finish_io(child, tasks);
+                let buf = match response {
+                    Ok(Some(data)) => data,
+                    Err(e) => {
+                        child.result = Some(Err(FetchErr::NetFault(e.to_string())));
+                        child.state = OsChildState::Done;
+                        return;
                     }
-                }
-
-                if let Some(err_str) = io_err {
-                    child.stream.take();
-                    child.io_in_flight = false;
-                    self.open_sockets = self.open_sockets.saturating_sub(1);
-                    tasks.ack_io_complete();
-                    child.result = Some(Err(FetchErr::NetFault(err_str)));
-                    child.state = OsChildState::Done;
-                    return;
-                }
-
-                if !eof {
-                    return;
-                }
-
-                // Completed OS read: drop socket & ack I/O before processing payload
-                child.stream.take();
-                child.io_in_flight = false;
-                self.open_sockets = self.open_sockets.saturating_sub(1);
-                tasks.ack_io_complete();
-
-                let text = String::from_utf8_lossy(&child.buf).to_string();
+                    Ok(None) => unreachable!(),
+                };
+                let text = String::from_utf8_lossy(&buf);
                 let status_line = text.lines().next().unwrap_or("");
                 let body = text
                     .split_once("\r\n\r\n")
@@ -629,6 +410,14 @@ impl OsRuntime {
         }
     }
 
+    fn finish_io(&mut self, child: &mut OsChildMachine, tasks: &mut TaskPool) {
+        if child.stream.take().is_some() {
+            self.open_sockets -= 1;
+            child.io_in_flight = false;
+            tasks.ack_io_complete();
+        }
+    }
+
     fn build_trace(
         &self,
         started: Instant,
@@ -668,8 +457,7 @@ struct OsChildMachine {
     deadline_at: Instant,
     io_in_flight: bool,
     cancel_requested: bool,
-    stream: Option<TcpStream>,
-    buf: Vec<u8>,
+    stream: Option<Exchange>,
     state: OsChildState,
     result: Option<Result<String, FetchErr>>,
 }
@@ -685,9 +473,16 @@ impl OsChildMachine {
             io_in_flight: false,
             cancel_requested: false,
             stream: None,
-            buf: Vec::new(),
             state: OsChildState::Done,
             result: None,
+        }
+    }
+
+    fn next_wake(&self, deadline: Instant) -> Instant {
+        match self.state {
+            OsChildState::WaitingCancelAck => Instant::now(),
+            OsChildState::WaitingBackoff { wake_at } => deadline.min(wake_at),
+            _ => deadline,
         }
     }
 
@@ -696,6 +491,42 @@ impl OsChildMachine {
     }
 }
 
-/// Ensures `PoolFull` is used cleanly for split/spawn failures.
-#[allow(dead_code)]
-fn _assert_pool_full(_: PoolFull) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unavailable_task_slots_preserve_the_callers_pool_and_active_slots() {
+        let mut tasks = TaskPool::fixed(1);
+        tasks.try_spawn_slot().unwrap();
+        let mut pool = StackPool::new(128);
+        let mut runtime = OsRuntime::new(([127, 0, 0, 1], 0).into());
+        let (result, _) =
+            runtime.run_fetch_context_os(0, 0, Duration::from_millis(1), &mut tasks, &mut pool);
+        assert_eq!(result, Err(FetchErr::PoolFull));
+        assert_eq!(tasks.remaining(), 0);
+        assert_eq!(pool.remaining(), 128);
+    }
+    #[test]
+    fn refused_connections_notify_the_compiled_frame_before_its_deadline() {
+        let port = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut tasks = TaskPool::fixed(2);
+        let mut error_event = false;
+        let result = OsRuntime::new(port).drive_compiled_scope_os(
+            Duration::from_millis(150),
+            &mut tasks,
+            &mut StackPool::new(32),
+            |event, _, value| {
+                if event == 0 {
+                    [3, 1, 2, 16, 16]
+                } else {
+                    error_event = event == 2;
+                    [2, value, 0, 0, 0]
+                }
+            },
+        );
+        assert!(error_event);
+        assert_eq!(result.value, Err(-500));
+        assert!(result.reclaim_after_ack);
+        assert_eq!(tasks.remaining(), 2);
+    }
+}

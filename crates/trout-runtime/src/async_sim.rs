@@ -34,54 +34,7 @@ impl SimRng {
     }
 }
 
-/// Fixed-capacity `TaskPool` backing structured `async scope` coroutine frames (zero `malloc`).
-#[derive(Debug)]
-pub struct TaskPool {
-    capacity_slots: usize,
-    active_slots: usize,
-    in_flight_io: usize,
-}
-
-impl TaskPool {
-    pub fn fixed(capacity_slots: usize) -> Self {
-        Self {
-            capacity_slots,
-            active_slots: 0,
-            in_flight_io: 0,
-        }
-    }
-
-    pub fn remaining(&self) -> usize {
-        self.capacity_slots.saturating_sub(self.active_slots)
-    }
-
-    pub fn try_spawn_slot(&mut self) -> Result<(), PoolFull> {
-        if self.remaining() == 0 {
-            return Err(PoolFull);
-        }
-        self.active_slots += 1;
-        Ok(())
-    }
-
-    pub fn begin_io(&mut self) {
-        self.in_flight_io += 1;
-    }
-
-    pub fn ack_io_complete(&mut self) {
-        assert!(self.in_flight_io > 0, "unbalanced ack_io_complete");
-        self.in_flight_io -= 1;
-    }
-
-    /// Spec v0.1 §7.2 Completion-Before-Reclaim invariant:
-    /// `async scope` CANNOT roll back `TaskPool` or child subpools while any I/O op is in flight!
-    pub fn try_reclaim_scope(&mut self) -> Result<(), &'static str> {
-        if self.in_flight_io > 0 {
-            return Err("E0412: completion-before-reclaim violated — in-flight I/O unacknowledged");
-        }
-        self.active_slots = 0;
-        Ok(())
-    }
-}
+pub use crate::task_pool::TaskPool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchErr {
@@ -182,8 +135,6 @@ impl SimTrace {
 pub struct SimRuntime {
     files: crate::standard_io::FileTable,
     seed: u64,
-    rng: SimRng,
-    now_ms: u64,
     rules: BTreeMap<String, SimEndpointRule>,
     open_sockets: usize,
     events: Vec<String>,
@@ -196,10 +147,8 @@ impl SimRuntime {
 
     pub fn seeded(seed: u64) -> Self {
         Self {
-            files: crate::standard_io::FileTable::simulated(),
+            files: crate::standard_io::FileTable::seeded(seed),
             seed,
-            rng: SimRng::seeded(seed),
-            now_ms: 0,
             rules: BTreeMap::new(),
             open_sockets: 0,
             events: Vec::new(),
@@ -207,7 +156,7 @@ impl SimRuntime {
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.now_ms
+        self.files.services.now_ms
     }
 
     pub fn configure_endpoint(&mut self, path: impl Into<String>, rule: SimEndpointRule) {
@@ -249,8 +198,9 @@ impl SimRuntime {
         let mem_path = format!("/memory/{user_id}");
 
         let mut st_prof =
-            ChildHttpMachine::new(0, prof_path, max_retries, self.now_ms, deadline_ms);
-        let mut st_mem = ChildHttpMachine::new(1, mem_path, max_retries, self.now_ms, deadline_ms);
+            ChildHttpMachine::new(0, prof_path, max_retries, self.now_ms(), deadline_ms);
+        let mut st_mem =
+            ChildHttpMachine::new(1, mem_path, max_retries, self.now_ms(), deadline_ms);
 
         // Start both child HTTP requests concurrently in disjoint subpools
         self.start_attempt(&mut st_prof, tasks, &mut p_prof);
@@ -269,7 +219,7 @@ impl SimRuntime {
             let Some(t) = next_t else {
                 break Err(FetchErr::DeadlineExceeded);
             };
-            self.now_ms = self.now_ms.max(t);
+            self.files.services.now_ms = self.now_ms().max(t);
 
             // Deterministic poll order: lowest spawn_id (0 = prof, 1 = mem) breaks ties!
             self.step_child(
@@ -296,7 +246,7 @@ impl SimRuntime {
                 self.request_cancel(&mut st_mem, &mut cancelled_requested);
                 self.events.push(format!(
                     "t={}ms try_join eager-cancel sibling=1 due_to=0:{err_clone:?}",
-                    self.now_ms
+                    self.now_ms()
                 ));
             }
             if let Some(Err(e)) = &st_mem.result
@@ -307,7 +257,7 @@ impl SimRuntime {
                 self.request_cancel(&mut st_prof, &mut cancelled_requested);
                 self.events.push(format!(
                     "t={}ms try_join eager-cancel sibling=0 due_to=1:{err_clone:?}",
-                    self.now_ms
+                    self.now_ms()
                 ));
             }
 
@@ -317,7 +267,7 @@ impl SimRuntime {
                         break Ok(ContextResult {
                             profile: p_body.clone(),
                             memory: m_body.clone(),
-                            fetched_at_ms: self.now_ms,
+                            fetched_at_ms: self.now_ms(),
                         });
                     }
                     (Some(Err(e)), _) if !matches!(e, FetchErr::Cancelled) => {
@@ -344,7 +294,9 @@ impl SimRuntime {
         };
         self.events.push(format!(
             "t={}ms scope_reclaim ok={} open_sockets={}",
-            self.now_ms, reclaim_ok, self.open_sockets
+            self.now_ms(),
+            reclaim_ok,
+            self.open_sockets
         ));
 
         let trace = self.build_trace(
@@ -386,11 +338,12 @@ impl SimRuntime {
         if cmd[0] == POLL_READY_ERR {
             events.push(format!(
                 "t={}ms compiled_scope_early_err={}",
-                self.now_ms, cmd[1]
+                self.now_ms(),
+                cmd[1]
             ));
             return CompiledScopeOutcome {
                 value: Err(cmd[1]),
-                elapsed_ms: self.now_ms,
+                elapsed_ms: self.now_ms(),
                 premature_reclaim_rejected: false,
                 reclaim_after_ack: true,
                 cancelled_child: None,
@@ -406,7 +359,7 @@ impl SimRuntime {
                 } else {
                     Err(-103)
                 },
-                elapsed_ms: self.now_ms,
+                elapsed_ms: self.now_ms(),
                 premature_reclaim_rejected: false,
                 reclaim_after_ack: true,
                 cancelled_child: None,
@@ -426,7 +379,7 @@ impl SimRuntime {
         {
             return CompiledScopeOutcome {
                 value: Err(-101),
-                elapsed_ms: self.now_ms,
+                elapsed_ms: self.now_ms(),
                 premature_reclaim_rejected: false,
                 reclaim_after_ack: true,
                 cancelled_child: None,
@@ -439,7 +392,7 @@ impl SimRuntime {
             let _ = tasks.try_reclaim_scope();
             return CompiledScopeOutcome {
                 value: Err(-101),
-                elapsed_ms: self.now_ms,
+                elapsed_ms: self.now_ms(),
                 premature_reclaim_rejected: false,
                 reclaim_after_ack: true,
                 cancelled_child: None,
@@ -458,15 +411,15 @@ impl SimRuntime {
 
         tasks.begin_io();
         tasks.begin_io();
-        let j0 = self.rng.range_u64(0, 3);
-        let j1 = self.rng.range_u64(0, 3);
+        let j0 = self.files.services.rng.range_u64(0, 3);
+        let j1 = self.files.services.rng.range_u64(0, 3);
         let mut slots = [
-            SimSlotState::WaitingIo(self.now_ms + child_specs[0].0 + j0),
-            SimSlotState::WaitingIo(self.now_ms + child_specs[1].0 + j1),
+            SimSlotState::WaitingIo(self.now_ms() + child_specs[0].0 + j0),
+            SimSlotState::WaitingIo(self.now_ms() + child_specs[1].0 + j1),
         ];
         events.push(format!(
             "t={}ms compiled_spawn arg0={arg0} arg1={arg1} budgets=({bud0},{bud1})",
-            self.now_ms
+            self.now_ms()
         ));
 
         let mut premature_reclaim_rejected = false;
@@ -484,12 +437,12 @@ impl SimRuntime {
             let Some(t) = next_t else {
                 break Err(-104);
             };
-            self.now_ms = self.now_ms.max(t);
+            self.files.services.now_ms = self.now_ms().max(t);
 
             let mut completed: Option<Result<i64, i64>> = None;
             for i in 0..2 {
                 let ev = match slots[i] {
-                    SimSlotState::WaitingIo(fin) if self.now_ms >= fin => {
+                    SimSlotState::WaitingIo(fin) if self.now_ms() >= fin => {
                         slots[i] = SimSlotState::Done;
                         tasks.ack_io_complete();
                         match child_specs[i].1 {
@@ -497,13 +450,13 @@ impl SimRuntime {
                             Err(e) => Some((EV_CHILD_ERR, e)),
                         }
                     }
-                    SimSlotState::WaitingCancelAck(ack_t) if self.now_ms >= ack_t => {
+                    SimSlotState::WaitingCancelAck(ack_t) if self.now_ms() >= ack_t => {
                         slots[i] = SimSlotState::Done;
                         tasks.ack_io_complete();
                         cancelled_acked += 1;
                         events.push(format!(
                             "t={}ms compiled_cancel_acked child={i}",
-                            self.now_ms
+                            self.now_ms()
                         ));
                         Some((EV_CANCEL_ACK, 0))
                     }
@@ -527,11 +480,11 @@ impl SimRuntime {
                                 premature_reclaim_rejected = true;
                             }
                             if let SimSlotState::WaitingIo(_) = slots[target] {
-                                let ack_at = self.now_ms + child_specs[target].2;
+                                let ack_at = self.now_ms() + child_specs[target].2;
                                 slots[target] = SimSlotState::WaitingCancelAck(ack_at);
                                 events.push(format!(
                                     "t={}ms compiled_eager_cancel target={target} root_err={} ack_at={ack_at}ms",
-                                    self.now_ms, resp[2]
+                                    self.now_ms(), resp[2]
                                 ));
                             }
                         }
@@ -547,11 +500,11 @@ impl SimRuntime {
         let reclaim_after_ack = tasks.try_reclaim_scope().is_ok();
         events.push(format!(
             "t={}ms compiled_scope_reclaim ok={reclaim_after_ack} outcome={final_val:?}",
-            self.now_ms
+            self.now_ms()
         ));
         CompiledScopeOutcome {
             value: final_val,
-            elapsed_ms: self.now_ms,
+            elapsed_ms: self.now_ms(),
             premature_reclaim_rejected,
             reclaim_after_ack,
             cancelled_child,
@@ -572,13 +525,13 @@ impl SimRuntime {
             child.state = ChildState::Done;
             return;
         }
-        let jitter = self.rng.range_u64(0, 5);
+        let jitter = self.files.services.rng.range_u64(0, 5);
         let lat = self
             .rules
             .get(&child.path)
             .map(|r| r.latency_ms)
             .unwrap_or(10);
-        let finish_t = self.now_ms + lat + jitter;
+        let finish_t = self.now_ms() + lat + jitter;
         self.open_sockets += 1;
         tasks.begin_io();
         child.io_in_flight = true;
@@ -587,7 +540,11 @@ impl SimRuntime {
         };
         self.events.push(format!(
             "t={}ms spawn={} start_http path={} subpool={} eta={}ms",
-            self.now_ms, child.spawn_id, child.path, subpool.id, finish_t
+            self.now_ms(),
+            child.spawn_id,
+            child.path,
+            subpool.id,
+            finish_t
         ));
     }
 
@@ -601,7 +558,7 @@ impl SimRuntime {
                 .map(|r| r.cancel_ack_delay_ms)
                 .unwrap_or(5);
             child.state = ChildState::WaitingCancelAck {
-                ack_ms: self.now_ms + ack_delay,
+                ack_ms: self.now_ms() + ack_delay,
             };
         } else {
             child.result = Some(Err(FetchErr::Cancelled));
@@ -620,7 +577,7 @@ impl SimRuntime {
         match child.state {
             ChildState::Done => {}
             ChildState::WaitingCancelAck { ack_ms } => {
-                if self.now_ms >= ack_ms {
+                if self.now_ms() >= ack_ms {
                     child.io_in_flight = false;
                     self.open_sockets = self.open_sockets.saturating_sub(1);
                     tasks.ack_io_complete();
@@ -629,31 +586,35 @@ impl SimRuntime {
                     child.state = ChildState::Done;
                     self.events.push(format!(
                         "t={}ms spawn={} cancel_acked path={}",
-                        self.now_ms, child.spawn_id, child.path
+                        self.now_ms(),
+                        child.spawn_id,
+                        child.path
                     ));
                 }
             }
             ChildState::WaitingBackoff { wake_ms } => {
-                if self.now_ms >= child.deadline_ms {
+                if self.now_ms() >= child.deadline_ms {
                     child.result = Some(Err(FetchErr::DeadlineExceeded));
                     child.state = ChildState::Done;
-                } else if self.now_ms >= wake_ms {
+                } else if self.now_ms() >= wake_ms {
                     self.start_attempt(child, tasks, subpool);
                 }
             }
             ChildState::WaitingIo { finish_ms } => {
-                if self.now_ms >= child.deadline_ms && child.deadline_ms < finish_ms {
+                if self.now_ms() >= child.deadline_ms && child.deadline_ms < finish_ms {
                     // Request cooperative cancel on deadline exceeded
                     let mut dummy = 0;
                     self.request_cancel(child, &mut dummy);
                     child.result = Some(Err(FetchErr::DeadlineExceeded));
                     self.events.push(format!(
                         "t={}ms spawn={} deadline_exceeded path={}",
-                        self.now_ms, child.spawn_id, child.path
+                        self.now_ms(),
+                        child.spawn_id,
+                        child.path
                     ));
                     return;
                 }
-                if self.now_ms >= finish_ms {
+                if self.now_ms() >= finish_ms {
                     child.io_in_flight = false;
                     self.open_sockets = self.open_sockets.saturating_sub(1);
                     tasks.ack_io_complete();
@@ -665,7 +626,10 @@ impl SimRuntime {
                             child.state = ChildState::Done;
                             self.events.push(format!(
                                 "t={}ms spawn={} perm_err={} path={}",
-                                self.now_ms, child.spawn_id, perm, child.path
+                                self.now_ms(),
+                                child.spawn_id,
+                                perm,
+                                child.path
                             ));
                             return;
                         }
@@ -675,11 +639,14 @@ impl SimRuntime {
                                 *retried_count += 1;
                                 let backoff = 25 * (child.attempts_done as u64);
                                 child.state = ChildState::WaitingBackoff {
-                                    wake_ms: self.now_ms + backoff,
+                                    wake_ms: self.now_ms() + backoff,
                                 };
                                 self.events.push(format!(
                                     "t={}ms spawn={} transient_fail retry={} backoff={}ms",
-                                    self.now_ms, child.spawn_id, child.attempts_done, backoff
+                                    self.now_ms(),
+                                    child.spawn_id,
+                                    child.attempts_done,
+                                    backoff
                                 ));
                                 return;
                             }
@@ -697,7 +664,9 @@ impl SimRuntime {
                         child.state = ChildState::Done;
                         self.events.push(format!(
                             "t={}ms spawn={} ok path={}",
-                            self.now_ms, child.spawn_id, child.path
+                            self.now_ms(),
+                            child.spawn_id,
+                            child.path
                         ));
                     } else {
                         child.result = Some(Ok(format!("default:{}", child.path)));
@@ -719,7 +688,7 @@ impl SimRuntime {
         SimTrace {
             seed: self.seed,
             scheduler_version: SIM_SCHEDULER_VERSION.to_string(),
-            elapsed_virtual_ms: self.now_ms,
+            elapsed_virtual_ms: self.now_ms(),
             retried_count,
             cancelled_requested,
             cancelled_acked,

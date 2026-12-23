@@ -15,6 +15,7 @@ mod closures;
 mod memory;
 mod pools;
 mod regions;
+mod scope;
 use closures::Closure;
 mod standard;
 mod standard_build;
@@ -93,6 +94,7 @@ pub enum ResolvedTy {
     Str,
     Bytes,
     StackPool,
+    TaskPool,
     Pool {
         kind: PoolKind,
         elem: Box<ResolvedTy>,
@@ -151,6 +153,7 @@ impl ResolvedTy {
             Self::StrLit | Self::Str => "str".into(),
             Self::Bytes => "bytes".into(),
             Self::StackPool => "pool".into(),
+            Self::TaskPool => "tasks".into(),
             Self::Pool { kind, elem, .. } => format!("{kind:?}_{}", elem.mangle()),
             Self::Span(elem) => format!("span_{}", elem.mangle()),
             Self::PoolKey(kind, elem) => format!("key_{kind:?}_{}", elem.mangle()),
@@ -176,7 +179,7 @@ impl ResolvedTy {
     pub fn scalar_mir_type(&self) -> MirType {
         match self {
             Self::Unit | Self::StrLit | Self::FnClosure => MirType::Unit,
-            Self::Int(_) => MirType::I64,
+            Self::TaskPool | Self::Int(_) => MirType::I64,
             Self::F64 => MirType::F64,
             Self::StackPool => MirType::PoolPtr,
             Self::Str
@@ -548,6 +551,7 @@ impl WorkspaceIndex {
                 }
                 match last {
                     "unit" => Ok(ResolvedTy::Unit),
+                    "TaskPool" => Ok(ResolvedTy::TaskPool),
                     "bool" => Ok(ResolvedTy::Int(IntKind::Bool)),
                     "i8" => Ok(ResolvedTy::Int(IntKind::I8)),
                     "i16" => Ok(ResolvedTy::Int(IntKind::I16)),
@@ -741,9 +745,11 @@ impl WorkspaceIndex {
     fn word_count(&self, ty: &ResolvedTy) -> Result<u64, LowerError> {
         match ty {
             ResolvedTy::Unit | ResolvedTy::StrLit | ResolvedTy::FnClosure => Ok(0),
-            ResolvedTy::Int(_) | ResolvedTy::F64 | ResolvedTy::StackPool | ResolvedTy::Chunk => {
-                Ok(1)
-            }
+            ResolvedTy::TaskPool
+            | ResolvedTy::Int(_)
+            | ResolvedTy::F64
+            | ResolvedTy::StackPool
+            | ResolvedTy::Chunk => Ok(1),
             ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes | ResolvedTy::DynSpec(_) => {
                 Ok(2)
             }
@@ -795,9 +801,6 @@ fn fn_takes_closure_param(decl: &FnDecl) -> bool {
 }
 
 fn is_general_lowerable(decl: &FnDecl) -> bool {
-    if decl.sig.effects.iter().any(|e| e.name == "Async") {
-        return false;
-    }
     for p in &decl.sig.params {
         match p {
             Param::Receiver { .. } => {}
@@ -816,8 +819,7 @@ fn is_general_lowerable(decl: &FnDecl) -> bool {
     {
         return false;
     }
-    let dbg = format!("{:?}", decl.body);
-    !(dbg.contains("TaskPool") || dbg.contains("AsyncScope"))
+    true
 }
 
 fn type_uses_unlowerable_runtime_type(te: &TypeExpr) -> bool {
@@ -825,8 +827,7 @@ fn type_uses_unlowerable_runtime_type(te: &TypeExpr) -> bool {
         TypeKind::Named { path, args, .. } => {
             if matches!(
                 path.last_ident(),
-                "TaskPool"
-                    | "String"
+                "String"
                     | "TaskGraph"
                     | "Context"
                     | "DetachedHandle"
@@ -929,7 +930,9 @@ struct VarBinding {
 
 struct FnLowerer<'a> {
     index: &'a mut WorkspaceIndex,
-    subst: &'a BTreeMap<String, ResolvedTy>,
+    subst: BTreeMap<String, ResolvedTy>,
+    task: Option<scope::Child>,
+    inline: Vec<scope::InlineReturn>,
     ret_ty: ResolvedTy,
     ret_out_ptr: Option<String>,
     locals: BTreeMap<String, MirType>,
@@ -968,10 +971,21 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn terminate(&mut self, term: MirTerminator) {
+    fn terminate(&mut self, mut term: MirTerminator) {
         if !self.terminated {
             if matches!(term, MirTerminator::Return | MirTerminator::ReturnVal(_)) {
-                self.drop_scopes_from(0);
+                if let Some(to) = self.inline.last().cloned() {
+                    self.drop_scopes_from(to.depth);
+                    if let (MirTerminator::ReturnVal(val), Some(dst)) = (&term, to.scalar) {
+                        self.emit(MirStmt::Assign {
+                            dst,
+                            val: val.clone(),
+                        });
+                    }
+                    term = MirTerminator::Jump(to.label);
+                } else {
+                    self.drop_scopes_from(0);
+                }
             }
             let stmts = std::mem::take(&mut self.cur_stmts);
             let label = self.cur_label.clone();
@@ -1329,7 +1343,7 @@ impl<'a> FnLowerer<'a> {
                     return Ok(());
                 }
                 let annot = match ty {
-                    Some(t) => Some(self.index.resolve_type(t, self.subst)?),
+                    Some(t) => Some(self.index.resolve_type(t, &self.subst)?),
                     None => None,
                 };
                 let val = self.lower_expr(value, annot.as_ref())?;
@@ -1357,12 +1371,8 @@ impl<'a> FnLowerer<'a> {
                         dst: ptr_local.clone(),
                         words: 3,
                     });
-                    self.init_stack_header(&ptr_local, base, cap);
-                    self.regions
-                        .file_owners
-                        .last_mut()
-                        .unwrap()
-                        .push((ptr_local.clone(), 1));
+                    self.init_stack_header(&ptr_local, base, cap.clone());
+                    self.own_stack_resources(&ptr_local, cap);
                     self.regions.mark(&ptr_local, self.regions.scopes.len());
                     self.vars.insert(
                         name.clone(),
@@ -1386,11 +1396,7 @@ impl<'a> FnLowerer<'a> {
                     cap_bytes,
                 });
                 self.regions.mark(&pool_dst, self.regions.scopes.len());
-                self.regions
-                    .file_owners
-                    .last_mut()
-                    .unwrap()
-                    .push((pool_dst.clone(), 1));
+                self.own_stack_resources(&pool_dst, MirOperand::ConstI64(cap_bytes as i64));
                 self.vars.insert(
                     name.clone(),
                     VarBinding {
@@ -1793,7 +1799,9 @@ impl<'a> FnLowerer<'a> {
     fn validate_type(ty: &ResolvedTy, actual: &ResolvedTy) -> Result<(), LowerError> {
         fn constrained(t: &ResolvedTy) -> bool {
             match t {
-                ResolvedTy::F64
+                ResolvedTy::Struct { name, .. } if trout_check::linear_handle(name) => true,
+                ResolvedTy::TaskPool
+                | ResolvedTy::F64
                 | ResolvedTy::Str
                 | ResolvedTy::Bytes
                 | ResolvedTy::Pool { .. }
@@ -1871,6 +1879,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Grouped(inner) => self.lower_expr(inner, expected),
+            ExprKind::Await(call) => self.lower_expr(call, expected),
             ExprKind::Block(blk) => self.lower_block(blk, expected),
             ExprKind::SelfRef => {
                 let b = self
@@ -1894,7 +1903,7 @@ impl<'a> FnLowerer<'a> {
                     return self.construct_variant(&ename, name, &[], expected);
                 }
                 if let Some((cty, cexpr)) = self.index.consts.get(name).cloned() {
-                    let rty = self.index.resolve_type(&cty, self.subst)?;
+                    let rty = self.index.resolve_type(&cty, &self.subst)?;
                     return self.lower_expr(&cexpr, Some(&rty));
                 }
                 Err(err(format!("unknown identifier `{name}`")))
@@ -2238,7 +2247,7 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expected),
             ExprKind::Cast { expr: inner, ty } => {
-                let dst_ty = self.index.resolve_type(ty, self.subst)?;
+                let dst_ty = self.index.resolve_type(ty, &self.subst)?;
                 let v = self.lower_expr(inner, None)?;
                 let LoweredVal::Scalar {
                     op: mop,
@@ -2333,6 +2342,11 @@ impl<'a> FnLowerer<'a> {
                 self.emit_return_val(val)?;
                 Ok(LoweredVal::Unit)
             }
+            ExprKind::AsyncScope {
+                pool_expr,
+                scope_var,
+                body,
+            } => self.lower_scope(pool_expr, scope_var, body),
             ExprKind::Try(inner) => self.lower_try(inner),
             ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
             _ => Err(err(format!(
@@ -3631,6 +3645,7 @@ impl<'a> FnLowerer<'a> {
             {
                 let header = self.pool_header(&pb);
                 match method_name.as_str() {
+                    "try_split" => return self.split_stack(&header, args),
                     "remaining" => {
                         let dst = self.fresh_local("p_rem", MirType::I64);
                         self.emit(MirStmt::PoolRemaining {
@@ -4127,6 +4142,17 @@ impl<'a> FnLowerer<'a> {
             None => ResolvedTy::Unit,
         };
 
+        if self.task.is_some() && tmpl.decl.sig.effects.iter().any(|e| e.name == "Async") {
+            let result = self.inline_async(
+                &tmpl.decl,
+                call_subst,
+                mir_args,
+                closure_bindings,
+                callee_ret_ty,
+            )?;
+            self.write_back(mut_scalar_writebacks)?;
+            return Ok(result);
+        }
         let capture_depth = self.pass_captures(
             &mut closure_bindings,
             args,
@@ -4171,6 +4197,19 @@ impl<'a> FnLowerer<'a> {
             }
         };
 
+        self.write_back(mut_scalar_writebacks)?;
+        if let LoweredVal::AggregatePtr { ptr_local, ty } = &result_val
+            && self.index.contains_view(ty)
+        {
+            self.regions.mark(ptr_local, capture_depth);
+        }
+        Ok(result_val)
+    }
+
+    fn write_back(
+        &mut self,
+        mut_scalar_writebacks: Vec<(VarBinding, String)>,
+    ) -> Result<(), LowerError> {
         for (binding, slot) in mut_scalar_writebacks {
             let updated = self.load_val_from_words(&slot, 0, &binding.ty)?;
             if let LoweredVal::Scalar { op, .. } = updated {
@@ -4181,12 +4220,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        if let LoweredVal::AggregatePtr { ptr_local, ty } = &result_val
-            && self.index.contains_view(ty)
-        {
-            self.regions.mark(ptr_local, capture_depth);
-        }
-        Ok(result_val)
+        Ok(())
     }
 
     fn type_arguments(&self, items: &[BracketItem]) -> Result<Vec<ResolvedTy>, LowerError> {
@@ -4194,7 +4228,7 @@ impl<'a> FnLowerer<'a> {
             .iter()
             .filter(|item| !matches!(item, BracketItem::Effect(_)))
             .map(|item| match item {
-                BracketItem::Type(t) => self.index.resolve_type(t, self.subst),
+                BracketItem::Type(t) => self.index.resolve_type(t, &self.subst),
                 BracketItem::Expr(Expr {
                     kind: ExprKind::Ident(name),
                     span,
@@ -4214,7 +4248,7 @@ impl<'a> FnLowerer<'a> {
                         },
                         span: *span,
                     };
-                    self.index.resolve_type(&ty, self.subst)
+                    self.index.resolve_type(&ty, &self.subst)
                 }
                 _ => Err(err("expected a type argument")),
             })
@@ -5086,7 +5120,7 @@ fn synthesize_ffi_wrapper(
 
     let mut lowerer = FnLowerer {
         index,
-        subst: &empty_subst,
+        subst: empty_subst,
         ret_ty: ret_ty.clone(),
         ret_out_ptr: None,
         locals,
@@ -5099,6 +5133,8 @@ fn synthesize_ffi_wrapper(
         tmp_id: 0,
         bb_id: 0,
         regions: Regions::default(),
+        task: None,
+        inline: Vec::new(),
         loop_stack: Vec::new(),
     };
 
@@ -5350,7 +5386,7 @@ fn lower_single_fn(
 
     let mut lowerer = FnLowerer {
         index,
-        subst,
+        subst: subst.clone(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr,
         locals,
@@ -5363,6 +5399,8 @@ fn lower_single_fn(
         tmp_id: 0,
         bb_id: 0,
         regions: Regions::default(),
+        task: None,
+        inline: Vec::new(),
         loop_stack: Vec::new(),
     };
 

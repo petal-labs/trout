@@ -1,0 +1,25 @@
+use std::fs
+
+use std::clock
+
+@sim_test
+fn file_observations() ! Clock, FS {
+    pool p = StackPool::fixed(128)
+    let mut f = match fs::create(mut p, "local") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(fs::write_text(mut f, "abc"), 3)
+    let _ = clock::now_ms()
+    let bytes = match fs::read_file(mut p, "local") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(core::octet(bytes, 2), 99)
+}

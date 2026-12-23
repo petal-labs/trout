@@ -183,24 +183,30 @@ impl FnLowerer<'_> {
         owner
     }
 
+    pub(super) fn return_mapping_owner(&mut self) -> String {
+        if !self.index.owns_pool(&self.ret_ty) {
+            return self.map_owner();
+        }
+        self.inline
+            .last()
+            .and_then(|frame| frame.mapping_owner.clone())
+            .unwrap_or_else(|| "out_owner".into())
+    }
+
     pub(super) fn pass_mapping_owner(
         &mut self,
         ty: &ResolvedTy,
         args: &mut Vec<(MirOperand, MirType)>,
     ) {
         if self.index.owns_pool(ty) {
-            let owner = if self.index.owns_pool(&self.ret_ty) {
-                "out_owner".into()
-            } else {
-                self.map_owner()
-            };
+            let owner = self.return_mapping_owner();
             args.push((MirOperand::Local(owner), MirType::PtrI64));
         }
     }
 
     pub(super) fn vm_map(&mut self, size: MirOperand, owned_result: bool) -> MirOperand {
-        let owner = if owned_result && self.index.owns_pool(&self.ret_ty) {
-            "out_owner".into()
+        let owner = if owned_result {
+            self.return_mapping_owner()
         } else {
             self.map_owner()
         };
