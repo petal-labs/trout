@@ -1189,10 +1189,13 @@ fn stage_only_matches_dry_run_archive() {
 mod admission {
     use super::*;
     use std::collections::BTreeMap;
+    use trout_registry::client::RegistryClient;
     use trout_registry::encoding::{Clock, SystemClock};
     use trout_registry::intake::{DEFAULT_WORKFLOW, Registration};
     use trout_registry::model::{Blob, Dependency, ReleaseRecord};
+    use trout_registry::state::StateDir;
     use trout_registry::testkit::{BundleSpec, Fixture, workflow_identity};
+    use trout_registry::transport::DirTransport;
 
     const REPO: &str = "petal-labs/pub-demo";
 
@@ -1893,6 +1896,231 @@ mod admission {
         let out = refresh("2");
         assert!(out.status.success(), "{}", stderr(&out));
         assert_eq!(stdout(&out), "nothing to refresh; generation 2\n");
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Local end to end: register, dry run, sign, admit, apply, resolve
+    // -----------------------------------------------------------------------
+
+    /// The fixture's index key, as `TROUT_INDEX_KEY` carries it.
+    fn index_key_var() -> String {
+        seed_var(10)
+    }
+
+    /// Writes a `--changes` file in `dir` listing one release whose record, bundle and
+    /// archive are the given file names in `dir`.
+    fn release_changes(
+        dir: &Path,
+        record: &str,
+        bundle: &str,
+        archive: &str,
+        name: &str,
+        tag: &str,
+    ) -> PathBuf {
+        let path = dir.join("changes.json");
+        fs::write(
+            &path,
+            format!(
+                "[{{\"archive\":\"{archive}\",\"bundle\":\"{bundle}\",\"kind\":\"release\",\
+                 \"record\":\"{record}\",\"registration\":\"{name}\",\"tag\":\"{tag}\"}}]\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn apply_changes(s: &Setup, changes: &Path, generation: &str) -> Output {
+        registry_with_key(
+            &s.base,
+            Some(&index_key_var()),
+            &[
+                "apply",
+                "--feed",
+                s.feed.to_str().unwrap(),
+                "--registrations",
+                s.regs.to_str().unwrap(),
+                "--changes",
+                changes.to_str().unwrap(),
+                "--expected-generation",
+                generation,
+            ],
+        )
+    }
+
+    fn feed_generation(s: &Setup) -> String {
+        let out = registry(&s.base, &["generation", "--feed", s.feed.to_str().unwrap()]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    }
+
+    /// A client for the feed with a fresh state directory, anchored at root 1.
+    fn feed_client(s: &Setup) -> RegistryClient<SystemClock> {
+        let (root, sig) = s.fixture.root_bytes(1);
+        RegistryClient::new(
+            "trout:public",
+            &root,
+            &sig,
+            vec![Box::new(DirTransport::new(&s.feed))],
+            StateDir::new(scratch("e2e-client-state")),
+            SystemClock,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn local_publish_end_to_end() {
+        if skip_without_cvc5("local_publish_end_to_end") {
+            return;
+        }
+        let mut s = Setup::new("e2e");
+        let feed = s.feed.to_str().unwrap().to_string();
+        let regs = s.regs.to_str().unwrap().to_string();
+        assert_eq!(feed_generation(&s), "1\n");
+
+        // 1. The name is free: register-check prints the claim, which is committed.
+        let out = registry(
+            &s.base,
+            &[
+                "register-check",
+                "--feed",
+                &feed,
+                "--registrations",
+                &regs,
+                "--name",
+                "pub-demo",
+                "--repository",
+                REPO,
+            ],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        fs::write(s.regs.join("pub-demo.json"), &out.stdout).unwrap();
+
+        // 2. The publisher's dry run writes the record and the archive.
+        let pkg = s.base.join("pkg");
+        copy_tree(&fixture_dir(), &pkg);
+        let dist = s.base.join("dist");
+        let out = publish(
+            &pkg,
+            &["--dry-run", "--json", "--out", dist.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        let dry_sha = json_obj_get(&json_of(&out), "archive")
+            .and_then(|a| json_obj_get(a, "sha256"))
+            .and_then(json_str)
+            .unwrap()
+            .to_string();
+        let record = fs::read(dist.join("pub-demo-0.1.0.record.json")).unwrap();
+
+        // 3. The sign job (the fixture Sigstore here) signs the record.
+        let bundle = s
+            .fixture
+            .sign_record_file(&record, &workflow_identity(REPO, "v0.1.0"));
+        fs::write(dist.join("pub-demo-0.1.0.sigstore.json"), bundle).unwrap();
+        let files = [
+            "pub-demo-0.1.0.record.json",
+            "pub-demo-0.1.0.sigstore.json",
+            "pub-demo-0.1.0.tar",
+        ]
+        .map(|f| dist.join(f).to_str().unwrap().to_string());
+
+        // 4. Intake admits it with both gate sets.
+        for gates in ["static", "test"] {
+            let out = s.admit(&files, "v0.1.0", gates, &[]);
+            assert!(
+                out.status.success(),
+                "{gates}: {}\n{}",
+                stdout(&out),
+                stderr(&out)
+            );
+            assert!(verdict_ok(&out), "{gates}");
+            assert_eq!(verdict_str(&out, "status"), "admitted");
+            assert_eq!(
+                verdict_str(&out, "record_sha256"),
+                trout_kernel::sha256_hex(&record)
+            );
+        }
+
+        // 5. apply lists it from the generation it read.
+        let changes = release_changes(
+            &dist,
+            "pub-demo-0.1.0.record.json",
+            "pub-demo-0.1.0.sigstore.json",
+            "pub-demo-0.1.0.tar",
+            "pub-demo",
+            "v0.1.0",
+        );
+        let out = apply_changes(&s, &changes, "1");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("listed pub-demo 0.1.0\n"));
+        assert_eq!(feed_generation(&s), "2\n");
+        assert!(!s.regs.join("pub-demo.json").exists());
+
+        // 6. A client resolves the version and downloads the dry run's archive.
+        let mut client = feed_client(&s);
+        let list = client.resolve("pub-demo").unwrap();
+        let versions: Vec<&str> = list
+            .selectable()
+            .iter()
+            .map(|e| e.version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["0.1.0"]);
+        let release = client.release("pub-demo", "0.1.0").unwrap();
+        assert_eq!(release.record_sha256, trout_kernel::sha256_hex(&record));
+        assert_eq!(release.evidence.identity, workflow_identity(REPO, "v0.1.0"));
+        let blob = client.fetch_blob(&release.record.archive).unwrap();
+        assert_eq!(trout_kernel::sha256_hex(&blob), dry_sha);
+        assert_eq!(blob, fs::read(dist.join("pub-demo-0.1.0.tar")).unwrap());
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    #[test]
+    fn concurrent_publishers_one_wins() {
+        let mut s = Setup::new("concurrent");
+        let mut changes = Vec::new();
+        for name in ["pub-alpha", "pub-beta"] {
+            let repo = format!("petal-labs/{name}");
+            s.register(name, &repo);
+            let (record, archive) = synthetic(&s.fixture, name, "0.1.0");
+            let dir = s.base.join(name);
+            s.sign_as(&dir, &record, &archive, &workflow_identity(&repo, "v0.1.0"));
+            changes.push(release_changes(
+                &dir,
+                "release.record.json",
+                "release.sigstore.json",
+                "release.tar",
+                name,
+                "v0.1.0",
+            ));
+        }
+        // Both publishers read generation 1.
+        assert_eq!(feed_generation(&s), "1\n");
+        let out = apply_changes(&s, &changes[0], "1");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("listed pub-alpha 0.1.0\n"));
+        assert_eq!(feed_generation(&s), "2\n");
+
+        // The second apply from the same generation loses and changes nothing.
+        let beta_index = s.feed.join("index/pu/b-/pub-beta.json");
+        let out = apply_changes(&s, &changes[1], "1");
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("E0508"), "{}", stderr(&out));
+        assert!(!beta_index.exists());
+        assert!(s.regs.join("pub-beta.json").exists());
+        assert_eq!(feed_generation(&s), "2\n");
+
+        // Re-run from the generation it reads now: it succeeds and both are listed.
+        let out = apply_changes(&s, &changes[1], "2");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("listed pub-beta 0.1.0\n"));
+        assert_eq!(feed_generation(&s), "3\n");
+        let mut client = feed_client(&s);
+        for name in ["pub-alpha", "pub-beta"] {
+            let list = client.resolve(name).unwrap();
+            assert_eq!(list.entries.len(), 1, "{name}");
+            let release = client.release(name, "0.1.0").unwrap();
+            client.fetch_blob(&release.record.archive).unwrap();
+        }
         fs::remove_dir_all(&s.base).unwrap();
     }
 }

@@ -758,6 +758,16 @@ impl Fixture {
         bundle.to_document_bytes()
     }
 
+    /// Signs a release record file as a publish workflow's sign job would: a Sigstore
+    /// bundle over `record_bytes` from the fixture Fulcio CA and log, for `identity`
+    /// (a workflow SAN URI), logged at the current system time. The time is the real
+    /// clock's because `trout registry` admits against it, and a claim registered
+    /// earlier by `register-check` must precede the signature.
+    pub fn sign_record_file(&mut self, record_bytes: &[u8], identity: &str) -> Vec<u8> {
+        use crate::encoding::{Clock as _, SystemClock};
+        self.bundle(record_bytes, &BundleSpec::new(identity, SystemClock.now()))
+    }
+
     /// Publishes a release: archive blob, record, bundle and an updated version list.
     pub fn publish_with(
         &mut self,
