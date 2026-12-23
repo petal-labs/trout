@@ -528,3 +528,106 @@ fn test_name_collision_fails_summary() {
         "{text}"
     );
 }
+
+/// Two types with a method `run` each, only one using `Net`, and an `@unverified` method.
+const IMPLS_LIB: &str = r#"pub struct Quiet {
+    x: i64,
+}
+
+pub struct Loud {
+    x: i64,
+}
+
+impl Quiet {
+    pub fn run(q: Quiet) -> i64 {
+        q.x
+    }
+}
+
+impl Loud {
+    pub fn run(l: Loud) -> i64 ! Net {
+        l.x
+    }
+
+    @unverified
+    pub fn bump(l: Loud) -> i64 {
+        l.x + 1
+    }
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@test
+fn adds() {
+    assert(add(1, 2) == 3)
+}
+"#;
+
+#[test]
+fn methods_sharing_a_name_both_contribute_effects() {
+    if skip_without_cvc5("methods_sharing_a_name_both_contribute_effects") {
+        return;
+    }
+    let dir = package_with("impl-effects", "", IMPLS_LIB);
+    let out = publish(&dir, &["--dry-run", "--json"]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let report = json_of(&out);
+    let Some(JsonVal::Array(effects)) = json_obj_get(&report, "effects") else {
+        panic!("no effects list: {}", stdout(&out))
+    };
+    let effects: Vec<&str> = effects.iter().filter_map(json_str).collect();
+    assert_eq!(effects, vec!["Net"], "{}", stdout(&out));
+}
+
+#[test]
+fn own_unverified_method_is_listed_and_exempted() {
+    if skip_without_cvc5("own_unverified_method_is_listed_and_exempted") {
+        return;
+    }
+    let dir = package_with("impl-unverified", "", IMPLS_LIB);
+    let dist = dir.parent().unwrap().join("dist");
+    let out = publish(&dir, &["--dry-run", "--out", dist.to_str().unwrap()]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let bytes = fs::read(dist.join("trust-demo-0.1.0.record.json")).unwrap();
+    let record = trout_registry::model::ReleaseRecord::parse(&bytes).expect("record parses");
+    assert_eq!(record.unverified, vec!["Loud::bump".to_string()]);
+    assert_eq!(record.proof_counts.trusted_exemptions, 1);
+    assert!(
+        record.proof_counts.proved + record.proof_counts.trusted_exemptions
+            <= record.proof_counts.obligations
+    );
+}
+
+/// A standalone package is resolved without package linking, so a `pkg__`-named extern is
+/// legal there (linked workspaces refuse it in `link_packages`). Its trust entry is still
+/// this package's own and must be counted: ownership comes from the checker, not the name.
+#[test]
+fn own_extern_with_package_like_name_is_counted() {
+    if skip_without_cvc5("own_extern_with_package_like_name_is_counted") {
+        return;
+    }
+    let dir = package_with(
+        "package-like-extern",
+        "\n[trust]\npackages = [\"trust-demo\"]\n",
+        "trusted extern \"C\" {\n    fn pkg__x__y() -> i64 ! FFI\n}\n\npub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n",
+    );
+    let out = publish(&dir, &["--dry-run", "--json"]);
+    let report = json_of(&out);
+    assert_eq!(gate(&report, "verify"), Some(true), "{}", stdout(&out));
+    let Some(JsonVal::Array(ffi)) = json_obj_get(&report, "ffi") else {
+        panic!("no ffi list: {}", stdout(&out))
+    };
+    assert!(
+        ffi.iter().any(|f| json_str(f) == Some("pkg__x__y")),
+        "{}",
+        stdout(&out)
+    );
+    let counts = json_obj_get(&report, "proof_counts").unwrap();
+    assert_eq!(int_field(counts, "trusted_exemptions"), 1);
+    let Some(JsonVal::Array(effects)) = json_obj_get(&report, "effects") else {
+        panic!("no effects list")
+    };
+    assert!(effects.iter().any(|e| json_str(e) == Some("FFI")));
+}

@@ -20,7 +20,7 @@ use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::model::ProofCounts;
 use trout_registry::publish::{DerivedSummary, PUBLIC_REGISTRY_ID, Staged, build_record, stage};
 use trout_syntax::{
-    ast::{SourceFile, TopItemKind},
+    ast::{ImplMemberKind, SourceFile, TopItemKind},
     parse_source,
 };
 use trout_verify::smt::discover_cvc5;
@@ -232,24 +232,42 @@ fn is_test_fn(attrs: &[trout_syntax::ast::Attr]) -> bool {
         .any(|a| a.name == "test" || a.name == "sim_test")
 }
 
-/// Names of the `@test` and `@sim_test` functions in `files`, the modules the checker
-/// loaded for `own` (standard library and dependency modules are skipped). They ship as
-/// source but are not part of what consumers call.
-fn loaded_test_fns(files: &[SourceFile], own: &str) -> BTreeSet<String> {
+/// Whether `file` is one of `own`'s modules: not the standard library, not a dependency.
+fn is_own_module(file: &SourceFile, own: &str) -> bool {
+    file.std_module.is_none() && file.package_id.as_deref().is_none_or(|p| p == own)
+}
+
+/// The effects the package declares: the union of the declared effects of every non-test
+/// function, impl method and trusted extern function in `own`'s loaded modules (`files` is
+/// what the checker loaded, so unreachable shipped files do not count). Each declaration
+/// is read on its own, so functions sharing a name cannot hide each other. `@test` and
+/// `@sim_test` functions ship as source but are not part of what consumers call; standard
+/// library and dependency modules are not this package's code.
+fn own_effects(files: &[SourceFile], own: &str) -> Vec<String> {
     let mut names = BTreeSet::new();
-    for file in files {
-        if file.std_module.is_some() || file.package_id.as_deref().is_some_and(|p| p != own) {
-            continue;
-        }
+    for file in files.iter().filter(|f| is_own_module(f, own)) {
         for item in &file.items {
-            if let TopItemKind::Fn(f) = &item.kind
-                && is_test_fn(&item.attrs)
-            {
-                names.insert(f.sig.name.clone());
+            match &item.kind {
+                TopItemKind::Fn(f) if !is_test_fn(&item.attrs) => {
+                    names.extend(f.sig.effects.iter().map(|e| e.name.clone()));
+                }
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind {
+                            names.extend(f.sig.effects.iter().map(|e| e.name.clone()));
+                        }
+                    }
+                }
+                TopItemKind::ExternBlock(ex) => {
+                    for sig in &ex.fns {
+                        names.extend(sig.effects.iter().map(|e| e.name.clone()));
+                    }
+                }
+                _ => {}
             }
         }
     }
-    names
+    names.into_iter().collect()
 }
 
 /// Refuses test-function names that could hide a shipped function: a test name declared by
@@ -303,31 +321,6 @@ fn parse_shipped(extracted: &Path) -> Result<Vec<(String, SourceFile)>, String> 
         .collect()
 }
 
-/// Effect names (without pool arguments) from the checker's effect map, leaving out the
-/// functions in `tests`. Every test function must appear in the map, so a change in how
-/// symbols are named cannot silently publish test-only effects.
-fn effect_names(
-    map: &BTreeMap<String, Vec<String>>,
-    tests: &BTreeSet<String>,
-) -> Result<Vec<String>, String> {
-    if let Some(missing) = tests.iter().find(|t| !map.contains_key(*t)) {
-        return Err(format!(
-            "test function `{missing}` is missing from the checker's effect map"
-        ));
-    }
-    let mut names = BTreeSet::new();
-    for (symbol, effs) in map {
-        if tests.contains(symbol) {
-            continue;
-        }
-        for text in effs {
-            let name = text.split(['(', '[', ' ']).next().unwrap_or(text);
-            names.insert(name.to_string());
-        }
-    }
-    Ok(names.into_iter().collect())
-}
-
 /// What the trust audit says a release trusts rather than proves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrustSummary {
@@ -337,31 +330,6 @@ struct TrustSummary {
     unverified: Vec<String>,
     /// `@unverified` functions plus trusted extern functions: contracts assumed, not proved.
     trusted_exemptions: u64,
-}
-
-/// The package an audit entry belongs to when it is not `own`'s: entries for dependency
-/// code carry a `package `<name>`:` detail, a `pkg__` mangled symbol or a `<name>::ffi::`
-/// library symbol.
-fn foreign_package(entry: &TrustAuditEntry, own: &str) -> Option<String> {
-    if let Some(rest) = entry.detail.strip_prefix("package `")
-        && let Some((pkg, _)) = rest.split_once('`')
-        && pkg != own
-    {
-        return Some(pkg.to_string());
-    }
-    if let Some(rest) = entry.symbol.strip_prefix("pkg__") {
-        let pkg = rest.split("__").next().unwrap_or(rest);
-        if pkg != own {
-            return Some(pkg.to_string());
-        }
-    }
-    if entry.kind == "ffi_lib"
-        && let Some((pkg, _)) = entry.symbol.split_once("::ffi::")
-        && pkg != own
-    {
-        return Some(pkg.to_string());
-    }
-    None
 }
 
 /// Summarises the checker's trust audit for `own`'s code. Entries about dependencies are
@@ -383,7 +351,8 @@ fn trust_summary(entries: &[TrustAuditEntry], own: &str) -> Result<TrustSummary,
                 entry.kind
             ));
         }
-        if foreign_package(entry, own).is_some() {
+        // The checker marks entries about dependency code with their package.
+        if entry.package.as_deref().is_some_and(|p| p != own) {
             continue;
         }
         match entry.kind.as_str() {
@@ -637,12 +606,11 @@ fn derive_summary(
         strict_verify: false,
     });
     check_test_names(&parse_shipped(extracted)?)?;
-    let tests = loaded_test_fns(&db.files(), own);
     let trust = trust_summary(&checked.trust_audit, own)?;
     Ok(DerivedSummary {
         source_tree_hash,
         spec_closure_hash,
-        effects: effect_names(&checked.effect_map, &tests)?,
+        effects: own_effects(&db.files(), own),
         proof_counts: proof_counts(verify_stdout, trust.trusted_exemptions)?,
         ffi: trust.ffi,
         unverified: trust.unverified,
@@ -1166,19 +1134,22 @@ mod tests {
         assert!(counts.proved + counts.trusted_exemptions <= counts.obligations);
     }
 
-    fn effects(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.iter().map(|e| e.to_string()).collect()))
-            .collect()
-    }
-
-    fn audit(symbol: &str, kind: &str, detail: &str) -> TrustAuditEntry {
+    fn audit(symbol: &str, kind: &str, package: Option<&str>) -> TrustAuditEntry {
         TrustAuditEntry {
             symbol: symbol.to_string(),
             kind: kind.to_string(),
-            detail: detail.to_string(),
+            detail: String::new(),
+            package: package.map(str::to_string),
         }
+    }
+
+    fn module(src: &str, package: Option<&str>, std: bool) -> SourceFile {
+        let mut f = parse_source(src).unwrap();
+        f.package_id = package.map(str::to_string);
+        if std {
+            f.std_module = Some("std::x".into());
+        }
+        f
     }
 
     fn parsed(rel: &str, src: &str) -> (String, SourceFile) {
@@ -1186,47 +1157,15 @@ mod tests {
     }
 
     #[test]
-    fn effect_names_drop_pool_arguments_and_tests() {
-        let map = effects(&[
-            ("a", &["Alloc(p)", "IO"]),
-            ("b", &["Mem", "IO"]),
-            ("c", &[]),
-            ("t", &["Net"]),
-        ]);
-        let none = BTreeSet::new();
-        assert_eq!(
-            effect_names(&map, &none).unwrap(),
-            vec!["Alloc", "IO", "Mem", "Net"]
+    fn own_effects_union_every_declaration() {
+        let own = module(
+            "struct A {}\n\nstruct B {}\n\nimpl A {\n    fn run() -> i64 ! Net {\n        1\n    }\n}\n\nimpl B {\n    fn run() -> i64 {\n        2\n    }\n}\n\nfn alloc(mut p: @stack) -> i64 ! Alloc(p) {\n    0\n}\n\n@test\nfn t() ! IO {\n    assert(1 == 1)\n}\n",
+            Some("app"),
+            false,
         );
-        let tests: BTreeSet<String> = ["t".to_string()].into();
-        assert_eq!(
-            effect_names(&map, &tests).unwrap(),
-            vec!["Alloc", "IO", "Mem"]
-        );
-        let unknown: BTreeSet<String> = ["missing".to_string()].into();
-        assert!(effect_names(&map, &unknown).is_err());
-    }
-
-    #[test]
-    fn loaded_test_fns_skip_std_and_dependency_modules() {
-        let src = "@test\nfn t() {\n    assert(1 == 1)\n}\n\nfn helper() -> i64 {\n    1\n}\n";
-        let own = {
-            let mut f = parse_source(src).unwrap();
-            f.package_id = Some("app".into());
-            f
-        };
-        let dep = {
-            let mut f = parse_source("@test\nfn dep_t() {\n    assert(1 == 1)\n}\n").unwrap();
-            f.package_id = Some("dep".into());
-            f
-        };
-        let std = {
-            let mut f = parse_source("@test\nfn std_t() {\n    assert(1 == 1)\n}\n").unwrap();
-            f.std_module = Some("std::x".into());
-            f
-        };
-        let names = loaded_test_fns(&[own, dep, std], "app");
-        assert_eq!(names, ["t".to_string()].into());
+        let dep = module("fn d() -> i64 ! FS {\n    0\n}\n", Some("dep"), false);
+        let std = module("fn s() -> i64 ! Mem {\n    0\n}\n", None, true);
+        assert_eq!(own_effects(&[own, dep, std], "app"), vec!["Alloc", "Net"]);
     }
 
     #[test]
@@ -1255,55 +1194,47 @@ mod tests {
     #[test]
     fn trust_summary_lists_ffi_and_unverified_and_counts_exemptions() {
         let entries = [
-            audit("app::ffi::zlib", "ffi_lib", ""),
-            audit("native_hook", "trusted_ffi", "trusted extern \"C\""),
-            audit("raw", "unverified", "marked @unverified"),
-            audit("caller", "transitively_tainted", ""),
+            audit("app::ffi::zlib", "ffi_lib", None),
+            audit("native_hook", "trusted_ffi", None),
+            audit("raw", "unverified", None),
+            audit("Counter::bump", "unverified", None),
+            audit("caller", "transitively_tainted", None),
         ];
         assert_eq!(
             trust_summary(&entries, "app").unwrap(),
             TrustSummary {
                 ffi: vec!["native_hook".to_string(), "zlib".to_string()],
-                unverified: vec!["raw".to_string()],
+                unverified: vec!["Counter::bump".to_string(), "raw".to_string()],
+                trusted_exemptions: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn trust_summary_uses_entry_ownership_not_symbol_names() {
+        let entries = [
+            // Own entries whose names look like dependency symbols still count.
+            audit("pkg__x__y", "trusted_ffi", None),
+            audit("dep::raw", "unverified", None),
+            // Entries the checker attributes to a dependency do not.
+            audit("dep::ffi::zlib", "ffi_lib", Some("dep")),
+            audit("dep::hook", "trusted_ffi", Some("dep")),
+            audit("dep::other", "unverified", Some("dep")),
+            audit("dep::caller", "transitively_tainted", Some("dep")),
+        ];
+        assert_eq!(
+            trust_summary(&entries, "app").unwrap(),
+            TrustSummary {
+                ffi: vec!["pkg__x__y".to_string()],
+                unverified: vec!["dep::raw".to_string()],
                 trusted_exemptions: 2,
             }
         );
     }
 
     #[test]
-    fn trust_summary_leaves_out_dependency_entries() {
-        let entries = [
-            audit("raw", "unverified", "marked @unverified"),
-            audit(
-                "dep::ffi::zlib",
-                "ffi_lib",
-                "package `dep`: declarative C FFI library `z` (dylib)",
-            ),
-            audit(
-                "dep::hook",
-                "trusted_ffi",
-                "package `dep`: trusted extern \"C\"",
-            ),
-            audit(
-                "dep::raw",
-                "unverified",
-                "package `dep`: marked @unverified",
-            ),
-            audit("pkg__dep__other", "unverified", "marked @unverified"),
-        ];
-        assert_eq!(
-            trust_summary(&entries, "app").unwrap(),
-            TrustSummary {
-                ffi: vec![],
-                unverified: vec!["raw".to_string()],
-                trusted_exemptions: 1,
-            }
-        );
-    }
-
-    #[test]
     fn trust_summary_rejects_unknown_kinds() {
-        let err = trust_summary(&[audit("x", "something_new", "")], "app").unwrap_err();
+        let err = trust_summary(&[audit("x", "something_new", None)], "app").unwrap_err();
         assert!(err.contains("unknown kind `something_new`"), "{err}");
     }
 }

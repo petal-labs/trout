@@ -192,7 +192,7 @@ version or changing its `record_sha256` is rejected. Owners may change only as Â
 | `spec_closure_hash` | `sha256:<hex>` transitive spec closure, as in `trout.lock`. |
 | `proof_manifest` | `{sha256, size}` of bundled proof certificates, or `null` for explicit absence. |
 | `toolchain`, `verifier_profile` | Toolchain and verifier profile that produced the release. |
-| `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...), excluding `@test` and `@sim_test` functions. |
+| `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...): the union over its own functions, methods and `trusted extern` functions, excluding `@test` and `@sim_test` functions and dependencies. |
 | `ffi` | Sorted FFI surface of the package's own code: `[ffi.<name>]` table names plus `trusted extern` function symbols; requires the `FFI` effect. |
 | `unverified` | Sorted names of the package's own `@unverified` functions: top-level functions by bare name, methods as `Type::method`. Dependencies are not included. |
 | `proof_counts` | `{obligations, proved, trusted_exemptions}`. `trusted_exemptions` counts `@unverified` functions and `trusted extern` functions, whose contracts are assumed; each is also counted in `obligations` and never as proved, so `proved + trusted_exemptions â‰¤ obligations`. |
