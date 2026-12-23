@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use trout_check::manifest::{DependencySource, DependencySpec, TroutManifest};
 use trout_check::pkg::edit::upsert_dependency_in_toml;
-use trout_check::pkg::source::compute_tree_merkle_hash;
+use trout_check::pkg::source::{compute_tree_merkle_hash, validate_no_build_scripts};
 use trout_check::pkg::workspace::{find_enclosing_workspace, resolve_workspace_dep_spec};
 
 use crate::archive::{ArchiveEntry, write_tar};
@@ -255,6 +255,8 @@ pub fn stage(pkg_dir: &Path) -> Result<Staged> {
     let root = pkg_dir
         .canonicalize()
         .or_else(|e| publish_err(format!("cannot open `{}`: {e}", pkg_dir.display())))?;
+    validate_no_build_scripts(&root, &manifest.package_name)
+        .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
     // Runs the tree walk's own checks, including symlinks that escape the package.
     compute_tree_merkle_hash(&root)
         .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
@@ -547,6 +549,18 @@ mod tests {
         );
         fs::remove_dir_all(&ws).unwrap();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stage_rejects_build_scripts() {
+        let dir = scratch("build");
+        populate(&dir);
+        write(&dir.join("build.tr"), "fn build() -> Int { 0 }\n");
+        let e = stage(&dir).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        assert!(e.message.contains("E0163"), "{}", e.message);
+        assert!(e.message.contains("build.tr"), "{}", e.message);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
