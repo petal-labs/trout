@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// failure.
 ///
 /// - An existing file keeps its permissions: the temporary file is created with them.
-/// - When `path` is a symlink, the file it points to is replaced and the link is kept. A
-///   dangling link is written through to the path it names.
+/// - When `path` is a symlink to an existing file inside the link's own directory (or below
+///   it), that file is replaced and the link is kept. A dangling link, or a link to a file
+///   outside that directory, is refused: a project could otherwise ship
+///   `trout.lock -> ~/.bashrc` and have a command overwrite it.
 /// - On unix the directory is then flushed so the rename is durable. A failure of that
 ///   flush is ignored: the rename has already taken effect, so the write did happen.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -54,27 +56,42 @@ fn create_temp(tmp: &Path, perms: Option<&fs::Permissions>) -> io::Result<fs::Fi
     Ok(file)
 }
 
-/// The file to replace: `path`, or the path a symlink at `path` finally names (followed
-/// link by link, each relative target resolved against its link's directory).
+/// The file to replace: `path`, or the existing file a symlink at `path` resolves to when
+/// that file's directory is inside the directory holding the link.
 fn write_target(path: &Path) -> io::Result<PathBuf> {
-    let mut cur = path.to_path_buf();
-    for _ in 0..40 {
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let next = fs::read_link(&cur)?;
-                cur = if next.is_absolute() {
-                    next
-                } else {
-                    cur.parent().unwrap_or_else(|| Path::new(".")).join(next)
-                };
-            }
-            _ => return Ok(cur),
-        }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {}
+        _ => return Ok(path.to_path_buf()),
     }
-    Err(io::Error::other(format!(
-        "too many levels of symbolic links at `{}`",
-        path.display()
-    )))
+    let target = fs::canonicalize(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "refusing to write `{}`: it is a symlink whose target does not exist ({e})",
+                path.display()
+            ),
+        )
+    })?;
+    let link_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
+    let inside = target
+        .parent()
+        .is_some_and(|parent| parent.starts_with(&link_dir));
+    if !inside {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write `{}`: it is a symlink to `{}`, outside `{}`",
+                path.display(),
+                target.display(),
+                link_dir.display()
+            ),
+        ));
+    }
+    Ok(target)
 }
 
 #[cfg(unix)]
@@ -174,18 +191,46 @@ mod tests {
             vec!["real.toml".to_string(), "trout.toml".to_string()]
         );
 
-        // A dangling relative link is written through to the path it names.
-        let dangling = dir.join("trout.lock");
-        symlink("sub/../made.lock", &dangling).unwrap();
+        // A link into a subdirectory of the project still works.
         fs::create_dir_all(dir.join("sub")).unwrap();
-        write_atomic(&dangling, b"lock").unwrap();
-        assert!(
-            fs::symlink_metadata(&dangling)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(fs::read(dir.join("made.lock")).unwrap(), b"lock");
+        fs::write(dir.join("sub/inner.lock"), b"old").unwrap();
+        let inner = dir.join("trout.lock");
+        symlink("sub/inner.lock", &inner).unwrap();
+        write_atomic(&inner, b"lock").unwrap();
+        assert_eq!(fs::read(dir.join("sub/inner.lock")).unwrap(), b"lock");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_dangling_links_and_links_outside_the_directory() {
+        use std::os::unix::fs::symlink;
+        let base = fresh("escape");
+        let project = base.join("project");
+        fs::create_dir_all(&project).unwrap();
+
+        // Dangling: the target is not created.
+        let dangling = project.join("trout.lock");
+        symlink("missing.lock", &dangling).unwrap();
+        let err = write_atomic(&dangling, b"x").unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+        assert!(!project.join("missing.lock").exists());
+        fs::remove_file(&dangling).unwrap();
+
+        // Outside the project directory: refused, the outside file is unchanged.
+        let outside = base.join("bashrc");
+        fs::write(&outside, b"precious").unwrap();
+        let escape = project.join("trout.toml");
+        symlink("../bashrc", &escape).unwrap();
+        let err = write_atomic(&escape, b"overwritten").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("outside"), "{msg}");
+        assert!(
+            msg.contains("trout.toml") && msg.contains("bashrc"),
+            "{msg}"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"precious");
+        assert_eq!(names(&project), vec!["trout.toml".to_string()]);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

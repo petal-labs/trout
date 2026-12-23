@@ -5,7 +5,8 @@
 //! The check runs on the linked workspace, where every cross-package reference has been
 //! rewritten to the target's resolved (package-qualified) name, so names compare exactly.
 //! Method calls are resolved by member name, as the checker resolves them elsewhere: a
-//! method call whose name is a test member's is refused.
+//! method call whose name is a test member's in the caller's own package is refused. Test
+//! members of other packages are reachable only through `pub` items and exact paths.
 
 use crate::checker::CheckDiagnostic;
 use std::collections::BTreeSet;
@@ -18,8 +19,8 @@ struct TestItems {
     fns: BTreeSet<String>,
     /// `<impl path>::<member>` for members of test impls and test members.
     paths: BTreeSet<String>,
-    /// Bare member names of those members, for method calls.
-    methods: BTreeSet<String>,
+    /// `(package, member name)` of those members, for method calls; `None` is the root.
+    methods: BTreeSet<(Option<String>, String)>,
 }
 
 fn is_test(attrs: &[Attr]) -> bool {
@@ -53,7 +54,9 @@ fn collect(files: &[SourceFile]) -> TestItems {
                         }
                         if let Some(name) = member_name(m) {
                             items.paths.insert(format!("{path}::{name}"));
-                            items.methods.insert(name.to_string());
+                            items
+                                .methods
+                                .insert((file.package_id.clone(), name.to_string()));
                         }
                     }
                 }
@@ -75,7 +78,8 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
             if is_test(&item.attrs) {
                 continue;
             }
-            let mut scan = |owner: &str, e: &Expr| scan_expr(&tests, owner, e, diagnostics);
+            let pkg = file.package_id.as_deref();
+            let mut scan = |owner: &str, e: &Expr| scan_expr(&tests, pkg, owner, e, diagnostics);
             match &item.kind {
                 TopItemKind::Fn(d) | TopItemKind::GhostFn(d) => fn_decl(d, &d.sig.name, &mut scan),
                 TopItemKind::Impl(imp) => {
@@ -148,7 +152,13 @@ fn contracts(cs: &[ContractClause], owner: &str, scan: &mut impl FnMut(&str, &Ex
 }
 
 /// Checks one expression node (the walk visits every sub-expression).
-fn scan_expr(tests: &TestItems, owner: &str, e: &Expr, diagnostics: &mut Vec<CheckDiagnostic>) {
+fn scan_expr(
+    tests: &TestItems,
+    pkg: Option<&str>,
+    owner: &str,
+    e: &Expr,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
     let target = match &e.kind {
         ExprKind::Ident(n) if tests.fns.contains(n) => Some(n.clone()),
         ExprKind::Path(p) => {
@@ -156,7 +166,11 @@ fn scan_expr(tests: &TestItems, owner: &str, e: &Expr, diagnostics: &mut Vec<Che
             (tests.fns.contains(&d) || tests.paths.contains(&d)).then_some(d)
         }
         ExprKind::Call { callee, .. } => match &callee.kind {
-            ExprKind::Field { name, .. } if tests.methods.contains(name) => {
+            ExprKind::Field { name, .. }
+                if tests
+                    .methods
+                    .contains(&(pkg.map(str::to_string), name.clone())) =>
+            {
                 Some(format!(".{name}()"))
             }
             _ => None,
@@ -215,6 +229,36 @@ mod tests {
         let errs = e0318(member);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].contains("`S::get`"), "{errs:?}");
+    }
+
+    #[test]
+    fn test_methods_of_another_package_do_not_match_by_name() {
+        let mut dep = parse_source(
+            "struct S {\n    v: i64,\n}\n\n@test\nimpl S {\n    fn get(self) -> i64 {\n        self.v\n    }\n}\n",
+        )
+        .unwrap();
+        dep.package_id = Some("a".into());
+        let app = parse_source(
+            "struct T {\n    v: i64,\n}\n\nimpl T {\n    fn get(self) -> i64 {\n        self.v\n    }\n}\n\n\
+             pub fn f(x: T) -> i64 {\n    x.get()\n}\n",
+        )
+        .unwrap();
+        let errs: Vec<_> = check_workspace(&[dep.clone(), app], &[], CheckOptions::default())
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "E0318")
+            .collect();
+        assert!(errs.is_empty(), "{errs:?}");
+
+        // In the defining package the same call is refused.
+        let mut own = parse_source("pub fn f(x: S) -> i64 {\n    x.get()\n}\n").unwrap();
+        own.package_id = Some("a".into());
+        let errs: Vec<_> = check_workspace(&[dep, own], &[], CheckOptions::default())
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "E0318")
+            .collect();
+        assert_eq!(errs.len(), 1, "{errs:?}");
     }
 
     #[test]

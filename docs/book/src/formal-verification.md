@@ -90,7 +90,7 @@ fn test_verified_contracts() {
 }
 ```
 
-`@test` and `@sim_test` code is not verified, so only test code may use it: a call, path or method call from any other code (a function body, a `req`/`ens` contract, a `const` initializer or an impl member) to an `@test`/`@sim_test` function or a member of a test impl is rejected with `E0318`. Test code may call any code.
+`@test` and `@sim_test` code is not verified, so only test code may use it: a call, path or method call from any other code (a function body, a `req`/`ens` contract, a `const` initializer or an impl member) to an `@test`/`@sim_test` function or a member of a test impl is rejected with `E0318`. Method calls match by member name against the test impls of the caller's own package; another package's test members are reachable only through its `pub` items. Test code may call any code.
 
 ## Anti-Vacuity (`V0201`) & Transitive Spec Locks (`trout.lock.spec`)
 
