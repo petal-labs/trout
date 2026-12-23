@@ -51,8 +51,49 @@ struct Failure(String);
 
 impl From<RegistryError> for Failure {
     fn from(e: RegistryError) -> Self {
-        Self(e.to_string())
+        // Registry errors quote document and bundle text.
+        Self(shown(&e.to_string()))
     }
+}
+
+/// Whether `c` must not reach a terminal raw: control characters (C0, DEL, C1, which
+/// includes line breaks and ANSI escapes), the Unicode line and paragraph separators, and
+/// bidirectional marks, embeddings, overrides and isolates.
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{061c}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// `text` (from a feed document, a release record or bundle, or an error quoting them)
+/// made safe to print: every character [`unsafe_char`] names becomes a visible `\u{..}`
+/// escape (lowercase hex), so it cannot move the cursor, clear the screen, start a new
+/// line or reorder what the operator reads. The output contains no such character, so
+/// applying it twice changes nothing.
+fn shown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unsafe_char(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// [`shown`] per line: for our own multi-line messages (usage text), whose line breaks are
+/// meant, with any quoted text already escaped.
+fn shown_lines(text: &str) -> String {
+    text.split('\n').map(shown).collect::<Vec<_>>().join("\n")
 }
 
 fn fail<T>(message: impl Into<String>) -> Result<T, Failure> {
@@ -83,7 +124,7 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure(line)) => {
-            eprintln!("{line}");
+            eprintln!("{}", shown_lines(&line));
             ExitCode::FAILURE
         }
     }
@@ -223,7 +264,7 @@ fn root_new(args: &[String]) -> Result<(), Failure> {
     println!(
         "wrote root {} for registry `{}` to {out} (root keys: {} of {}, expires {})",
         root.version,
-        root.registry_id,
+        shown(&root.registry_id),
         root.root_keys.threshold,
         root.root_keys.keys.len(),
         format_time(root.expires)
@@ -283,7 +324,7 @@ fn root_check(args: &[String]) -> Result<(), Failure> {
     println!(
         "ok: root {} for registry `{}` ({how}), expires {}",
         root.version,
-        root.registry_id,
+        shown(&root.registry_id),
         format_time(root.expires)
     );
     Ok(())
@@ -325,15 +366,16 @@ fn verify_release(args: &[String]) -> Result<(), Failure> {
     let ev = verify_bundle(&bundle, &record_bytes, &root.sigstore)?;
     println!(
         "ok: {} {} signature verifies (authorization is checked at admission)",
-        record.name, record.version
+        shown(&record.name),
+        shown(&record.version)
     );
-    println!("  signer   {}", ev.identity);
-    println!("  issuer   {}", ev.issuer);
+    println!("  signer   {}", shown(&ev.identity));
+    println!("  issuer   {}", shown(&ev.issuer));
     println!(
         "  logged   {} (log index {}, {})",
         format_time(ev.signed_at),
         ev.log_index,
-        ev.log_origin
+        shown(&ev.log_origin)
     );
     Ok(())
 }
@@ -389,8 +431,14 @@ impl Verdict {
         self.errors.push(message.into());
     }
 
+    /// The verdict as JSON. Every string from the record, bundle, feed or an error quoting
+    /// them goes through [`shown`]: JSON escapes only C0 controls, and the verdict is read
+    /// on terminals and in CI logs.
     fn to_json(&self) -> String {
-        let text = |v: &Option<String>| v.clone().map_or(JsonVal::Null, JsonVal::Str);
+        let text = |v: &Option<String>| {
+            v.as_deref()
+                .map_or(JsonVal::Null, |t| JsonVal::Str(shown(t)))
+        };
         let mut o = BTreeMap::new();
         o.insert("ok".into(), JsonVal::Bool(self.status != "rejected"));
         o.insert("status".into(), JsonVal::Str(self.status.into()));
@@ -415,11 +463,11 @@ impl Verdict {
             "signer".into(),
             self.signer.as_ref().map_or(JsonVal::Null, |ev| {
                 let mut s = BTreeMap::new();
-                s.insert("identity".into(), JsonVal::Str(ev.identity.clone()));
-                s.insert("issuer".into(), JsonVal::Str(ev.issuer.clone()));
+                s.insert("identity".into(), JsonVal::Str(shown(&ev.identity)));
+                s.insert("issuer".into(), JsonVal::Str(shown(&ev.issuer)));
                 s.insert("signed_at".into(), JsonVal::Str(format_time(ev.signed_at)));
                 s.insert("log_index".into(), JsonVal::Int(i128::from(ev.log_index)));
-                s.insert("log_origin".into(), JsonVal::Str(ev.log_origin.clone()));
+                s.insert("log_origin".into(), JsonVal::Str(shown(&ev.log_origin)));
                 JsonVal::Object(s)
             }),
         );
@@ -437,7 +485,7 @@ impl Verdict {
         );
         o.insert(
             "errors".into(),
-            JsonVal::Array(self.errors.iter().cloned().map(JsonVal::Str).collect()),
+            JsonVal::Array(self.errors.iter().map(|e| JsonVal::Str(shown(e))).collect()),
         );
         format!("{}\n", JsonVal::Object(o).to_pretty_string())
     }
@@ -663,13 +711,13 @@ fn apply_cmd(args: &[String]) -> Result<(), Failure> {
     let before = listed_names(feed_dir)?;
     let report = feed::apply(feed_dir, &changes, &key, expected, SystemClock.now())?;
     for (name, version) in &report.listed {
-        println!("listed {name} {version}");
+        println!("listed {} {}", shown(name), shown(version));
     }
     for (name, version) in &report.yanks {
-        println!("updated yank of {name} {version}");
+        println!("updated yank of {} {}", shown(name), shown(version));
     }
     for (name, version) in &report.noops {
-        println!("unchanged {name} {version}");
+        println!("unchanged {} {}", shown(name), shown(version));
     }
     println!("generation {}", report.generation);
     let first: std::collections::BTreeSet<&str> = report
@@ -680,9 +728,9 @@ fn apply_cmd(args: &[String]) -> Result<(), Failure> {
         .collect();
     for name in first {
         match remove_claim(registrations, name) {
-            Ok(true) => println!("removed registration {name}.json (now listed)"),
+            Ok(true) => println!("removed registration {}.json (now listed)", shown(name)),
             Ok(false) => {}
-            Err(e) => eprintln!("warning: {e}"),
+            Err(e) => eprintln!("warning: {}", shown(&e)),
         }
     }
     Ok(())
@@ -714,7 +762,8 @@ fn refresh_cmd(args: &[String]) -> Result<(), Failure> {
 }
 
 /// The content a rotation re-sign put under the new index key, for review before the feed
-/// is published.
+/// is published. Every document-derived string goes through [`shown`]: whoever held the
+/// old key wrote these documents.
 fn rotation_summary(summary: &feed::RotationSummary) -> String {
     let mut out = format!(
         "re-signed with the index key of root version {} (was root version {}); review \
@@ -722,7 +771,7 @@ fn rotation_summary(summary: &feed::RotationSummary) -> String {
         summary.root, summary.previous_root
     );
     for list in &summary.lists {
-        out.push_str(&format!("package {}\n", list.name));
+        out.push_str(&format!("package {}\n", shown(&list.name)));
         for o in &list.owners {
             let until = o.not_after.map_or("open".to_string(), format_time);
             out.push_str(&format!(
@@ -731,20 +780,21 @@ fn rotation_summary(summary: &feed::RotationSummary) -> String {
                     trout_registry::model::IdentityKind::Uri => "uri",
                     trout_registry::model::IdentityKind::Email => "email",
                 },
-                o.identity,
-                o.issuer,
+                shown(&o.identity),
+                shown(&o.issuer),
                 format_time(o.not_before)
             ));
         }
         for v in &list.versions {
             let yank = match (&v.yanked, &v.yank_reason) {
-                (true, Some(r)) => format!(" yanked: {r}"),
+                (true, Some(r)) => format!(" yanked: {}", shown(r)),
                 (true, None) => " yanked".to_string(),
                 _ => String::new(),
             };
             out.push_str(&format!(
                 "  version {} record sha256:{}{yank}\n",
-                v.version, v.record_sha256
+                shown(&v.version),
+                shown(&v.record_sha256)
             ));
         }
     }
@@ -752,7 +802,7 @@ fn rotation_summary(summary: &feed::RotationSummary) -> String {
         out.push_str("blob_routes: none\n");
     }
     for (prefix, url) in &summary.blob_routes {
-        out.push_str(&format!("blob_route {prefix} -> {url}\n"));
+        out.push_str(&format!("blob_route {} -> {}\n", shown(prefix), shown(url)));
     }
     out
 }
@@ -765,4 +815,34 @@ fn generation_cmd(args: &[String]) -> Result<(), Failure> {
     println!("{}", feed::current_generation(feed_dir)?);
     println!("feed-digest {}", feed::feed_digest(feed_dir)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_escapes_every_terminal_hazard() {
+        let hazards = [
+            '\u{0}', '\u{7}', '\u{8}', '\t', '\n', '\r', '\u{1b}', '\u{7f}', '\u{85}', '\u{9b}',
+            '\u{2028}', '\u{2029}', '\u{200e}', '\u{200f}', '\u{061c}', '\u{202a}', '\u{202b}',
+            '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        ];
+        for c in hazards {
+            let out = shown(&format!("a{c}b"));
+            assert_eq!(out, format!("a\\u{{{:x}}}b", c as u32), "{:x}", c as u32);
+            assert!(!out.chars().any(unsafe_char));
+            assert_eq!(shown(&out), out, "idempotent");
+        }
+        assert_eq!(shown("\u{1b}[2J"), "\\u{1b}[2J");
+        // Ordinary text, including non-ASCII letters and neighbouring code points, is kept.
+        for text in [
+            "https://github.com/o/r/.github/workflows/publish.yml@refs/tags/v*",
+            "caf\u{e9} \u{4e2d}\u{6587}",
+            "\u{2027}\u{202f}\u{2065}\u{206a}\u{200d}",
+        ] {
+            assert_eq!(shown(text), text);
+        }
+        assert_eq!(shown_lines("usage:\n  x\u{1b}"), "usage:\n  x\\u{1b}");
+    }
 }

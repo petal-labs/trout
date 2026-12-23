@@ -2223,4 +2223,62 @@ mod admission {
         client.fetch_blob(&release.record.archive).unwrap();
         fs::remove_dir_all(&s.base).unwrap();
     }
+
+    /// Ruling AI: whoever held the old key wrote the documents the rotation summary shows;
+    /// their text reaches the operator's terminal only escaped.
+    #[test]
+    fn rotation_summary_escapes_document_text() {
+        let mut s = Setup::new("rotate-escape");
+        let hostile =
+            "https://github.com/o/r/.github/workflows/publish.yml@refs/tags/\u{1b}[2Jv\u{202e}*";
+        s.fixture.set_owners(
+            "pub-hostile",
+            vec![trout_registry::model::Authorization {
+                kind: trout_registry::model::IdentityKind::Uri,
+                identity: hostile.into(),
+                issuer: "https://token.actions.githubusercontent.com\r\u{2028}".into(),
+                not_before: 0,
+                not_after: None,
+            }],
+        );
+        s.fixture.write_to(&s.feed).unwrap();
+        let (generation, digest) = generation_output(&s);
+        let new_key = trout_registry::testkit::ed_key(11);
+        s.fixture.rotate_root(None, |r| {
+            r.index_keys.keys = vec![trout_registry::testkit::ed_pub(&new_key)]
+        });
+        for rel in ["root/2.root.json", "root/2.root.json.sig"] {
+            fs::write(s.feed.join(rel), &s.fixture.files[rel]).unwrap();
+        }
+        let out = registry_with_key(
+            &s.base,
+            Some(&seed_var(11)),
+            &[
+                "refresh",
+                "--feed",
+                s.feed.to_str().unwrap(),
+                "--expected-generation",
+                &generation,
+                "--expected-feed-digest",
+                &digest,
+            ],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let summary = stderr(&out);
+        assert!(
+            summary.contains(
+                "  owner uri https://github.com/o/r/.github/workflows/publish.yml@refs/tags/\
+                 \\u{1b}[2Jv\\u{202e}* (issuer https://token.actions.githubusercontent.com\
+                 \\u{d}\\u{2028}, "
+            ),
+            "{summary}"
+        );
+        // No raw hazard reaches the terminal; the only line breaks are the summary's own.
+        assert!(!out.stderr.contains(&0x1b) && !out.stderr.contains(&b'\r'));
+        for c in ['\u{202e}', '\u{2028}'] {
+            assert!(!summary.contains(c), "raw U+{:04X}", c as u32);
+        }
+        assert!(summary.lines().all(|l| !l.is_empty()));
+        fs::remove_dir_all(&s.base).unwrap();
+    }
 }
