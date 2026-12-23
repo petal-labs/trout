@@ -1,10 +1,9 @@
 //! Fixture-based interoperability tests for the signed sparse registry protocol.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use trout_registry::client::{BlobLocation, RegistryClient, RegistryLockInput};
 use trout_registry::encoding::FixedClock;
 use trout_registry::model::{Authorization, IdentityKind, IndexDoc, RootDoc};
@@ -36,14 +35,14 @@ fn feed_dir() -> PathBuf {
 #[derive(Clone)]
 struct Recording {
     inner: DirTransport,
-    log: Rc<RefCell<Vec<(String, &'static str)>>>,
+    log: Arc<Mutex<Vec<(String, &'static str)>>>,
 }
 
 impl Recording {
     fn new(dir: &Path) -> Self {
         Self {
             inner: DirTransport::new(dir),
-            log: Rc::new(RefCell::new(Vec::new())),
+            log: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -59,7 +58,7 @@ impl Transport for Recording {
             Fetched::NotModified => "304",
             Fetched::NotFound => "404",
         };
-        self.log.borrow_mut().push((path.to_string(), kind));
+        self.log.lock().unwrap().push((path.to_string(), kind));
         Ok(r)
     }
     fn get_url(&self, url: &str) -> Result<Fetched> {
@@ -90,14 +89,14 @@ impl Transport for Down {
 
 /// A transport serving files from memory that tests can swap between requests.
 #[derive(Clone)]
-struct Memory(Rc<RefCell<BTreeMap<String, Vec<u8>>>>);
+struct Memory(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
 
 impl Transport for Memory {
     fn origin(&self) -> String {
         "mem://".into()
     }
     fn get(&self, path: &str, _: Option<&Validators>) -> Result<Fetched> {
-        Ok(match self.0.borrow().get(path) {
+        Ok(match self.0.lock().unwrap().get(path) {
             Some(b) => Fetched::Body {
                 bytes: b.clone(),
                 validators: Validators::default(),
@@ -133,7 +132,7 @@ fn client_with(
 }
 
 fn memory(f: &Fixture) -> Memory {
-    Memory(Rc::new(RefCell::new(f.files.clone())))
+    Memory(Arc::new(Mutex::new(f.files.clone())))
 }
 
 fn mem_client(f: &Fixture) -> (Client, Memory, PathBuf) {
@@ -201,7 +200,13 @@ fn resolves_known_package_from_metadata_alone() {
         .map(|e| e.version.clone())
         .collect();
     assert_eq!(selectable, vec!["0.3.0"]);
-    let fetched: Vec<String> = rec.log.borrow().iter().map(|(p, _)| p.clone()).collect();
+    let fetched: Vec<String> = rec
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
     assert!(
         fetched.iter().all(|p| !p.starts_with("blobs/")
             && !p.starts_with("releases/")
@@ -222,7 +227,8 @@ fn resolves_known_package_from_metadata_alone() {
     assert!(!rel.yanked);
     assert!(
         rec.log
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .all(|(p, _)| !p.starts_with("blobs/"))
     );
@@ -233,9 +239,9 @@ fn resolves_known_package_from_metadata_alone() {
 
     // Conditional requests: a second client run reuses cached copies via 304s.
     let mut again = client_with(&f, vec![Box::new(rec.clone())], &state, fixture_now()).unwrap();
-    rec.log.borrow_mut().clear();
+    rec.log.lock().unwrap().clear();
     again.resolve("trout-http").unwrap();
-    assert!(rec.log.borrow().iter().any(|(_, k)| *k == "304"));
+    assert!(rec.log.lock().unwrap().iter().any(|(_, k)| *k == "304"));
 }
 
 #[test]
@@ -250,7 +256,8 @@ fn archive_download_checks_digest_and_size() {
         &rel.record.archive.sha256[..2],
         rel.record.archive.sha256
     );
-    m.0.borrow_mut()
+    m.0.lock()
+        .unwrap()
         .insert(path, b"trout-http-0.3.0 archive bytez".to_vec());
     assert_eq!(kind(c.fetch_blob(&rel.record.archive)), ErrorKind::Digest);
 }
@@ -403,7 +410,7 @@ fn rejects_substituted_registry_package_and_version() {
         "index/tr/ou/trout-http.json",
         "index/tr/ou/trout-http.json.sig",
     ] {
-        m.0.borrow_mut().insert(p.into(), other.files[p].clone());
+        m.0.lock().unwrap().insert(p.into(), other.files[p].clone());
     }
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Substitution);
 
@@ -434,7 +441,7 @@ fn rejects_substituted_registry_package_and_version() {
         ),
     ] {
         let b = f.files[from].clone();
-        m.0.borrow_mut().insert(to.into(), b);
+        m.0.lock().unwrap().insert(to.into(), b);
     }
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Substitution);
 
@@ -451,7 +458,7 @@ fn rejects_substituted_registry_package_and_version() {
         ),
     ] {
         let b = f.files[from].clone();
-        m.0.borrow_mut().insert(to.into(), b);
+        m.0.lock().unwrap().insert(to.into(), b);
     }
     assert_eq!(kind(c.release("trout-http", "0.3.0")), ErrorKind::Digest);
 
@@ -506,7 +513,7 @@ fn rejects_altered_metadata() {
         .unwrap()
         .replace("\"yanked\":true", "\"yanked\":false")
         .replace("\"superseded by 0.3.0\"", "null");
-    m.0.borrow_mut().insert(p.into(), altered.into_bytes());
+    m.0.lock().unwrap().insert(p.into(), altered.into_bytes());
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Signature);
 
     // Non-canonical whitespace is rejected before signatures are considered.
@@ -514,7 +521,8 @@ fn rejects_altered_metadata() {
     let pretty = String::from_utf8(f.files["registry.json"].clone())
         .unwrap()
         .replace(",", ", ");
-    m.0.borrow_mut()
+    m.0.lock()
+        .unwrap()
         .insert("registry.json".into(), pretty.into_bytes());
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Json);
 
@@ -524,7 +532,7 @@ fn rejects_altered_metadata() {
     let rec = String::from_utf8(f.files[rp].clone())
         .unwrap()
         .replace("\"Async\",\"Net\"", "\"Async\"");
-    m.0.borrow_mut().insert(rp.into(), rec.into_bytes());
+    m.0.lock().unwrap().insert(rp.into(), rec.into_bytes());
     assert_eq!(kind(c.release("trout-http", "0.3.0")), ErrorKind::Digest);
 
     // A registry.json signed by a non-index key.
@@ -643,7 +651,8 @@ fn rejects_bundle_for_other_artifact_and_untrusted_log() {
     let f = Fixture::example();
     let (mut c, m, _) = mem_client(&f);
     let b = f.files["releases/trout-http/0.2.0.sigstore.json"].clone();
-    m.0.borrow_mut()
+    m.0.lock()
+        .unwrap()
         .insert("releases/trout-http/0.3.0.sigstore.json".into(), b);
     assert_eq!(kind(c.release("trout-http", "0.3.0")), ErrorKind::Digest);
 
@@ -738,7 +747,7 @@ fn other_owner() -> Authorization {
 /// Copies every fixture file into the served memory origin.
 fn sync(f: &Fixture, m: &Memory) {
     for (p, b) in &f.files {
-        m.0.borrow_mut().insert(p.clone(), b.clone());
+        m.0.lock().unwrap().insert(p.clone(), b.clone());
     }
 }
 
@@ -1130,7 +1139,7 @@ fn rejects_replayed_and_equivocating_metadata() {
         "index/tr/ou/trout-http.json",
         "index/tr/ou/trout-http.json.sig",
     ] {
-        m.0.borrow_mut().insert(p.into(), old[p].clone());
+        m.0.lock().unwrap().insert(p.into(), old[p].clone());
     }
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Rollback);
 
@@ -1144,7 +1153,7 @@ fn rejects_replayed_and_equivocating_metadata() {
         "index/tr/ou/trout-http.json",
         "index/tr/ou/trout-http.json.sig",
     ] {
-        m.0.borrow_mut().insert(p.into(), g.files[p].clone());
+        m.0.lock().unwrap().insert(p.into(), g.files[p].clone());
     }
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Rollback);
 
@@ -1157,8 +1166,11 @@ fn rejects_replayed_and_equivocating_metadata() {
     h.write_registry(BTreeMap::new());
     let (mut c, m, _) = mem_client(&h);
     c.refresh_registry().unwrap();
-    m.0.borrow_mut().insert("registry.json".into(), old_reg.0);
-    m.0.borrow_mut()
+    m.0.lock()
+        .unwrap()
+        .insert("registry.json".into(), old_reg.0);
+    m.0.lock()
+        .unwrap()
         .insert("registry.json.sig".into(), old_reg.1);
     assert_eq!(kind(c.refresh_registry()), ErrorKind::Rollback);
 }
@@ -1179,7 +1191,7 @@ fn version_lists_cannot_drop_or_rewrite_releases() {
         "index/tr/ou/trout-http.json",
         "index/tr/ou/trout-http.json.sig",
     ] {
-        m.0.borrow_mut().insert(p.into(), f.files[p].clone());
+        m.0.lock().unwrap().insert(p.into(), f.files[p].clone());
     }
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
 
@@ -1193,7 +1205,7 @@ fn version_lists_cannot_drop_or_rewrite_releases() {
         "index/tr/ou/trout-http.json",
         "index/tr/ou/trout-http.json.sig",
     ] {
-        m.0.borrow_mut().insert(p.into(), g.files[p].clone());
+        m.0.lock().unwrap().insert(p.into(), g.files[p].clone());
     }
     assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
 }
@@ -1218,7 +1230,7 @@ fn yanked_releases_are_hidden_but_locked_builds_work() {
         "index/tr/ou/trout-http.json",
         "index/tr/ou/trout-http.json.sig",
     ] {
-        m.0.borrow_mut().insert(p.into(), f.files[p].clone());
+        m.0.lock().unwrap().insert(p.into(), f.files[p].clone());
     }
     let list = c.resolve("trout-http").unwrap();
     assert_eq!(list.selectable().len(), 2);
@@ -1239,7 +1251,7 @@ fn revoked_releases_fail_everywhere() {
         "compromised publisher token",
     );
     for (p, b) in &f.files {
-        m.0.borrow_mut().insert(p.clone(), b.clone());
+        m.0.lock().unwrap().insert(p.clone(), b.clone());
     }
     let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
     let list = c.resolve("trout-http").unwrap();
@@ -1253,11 +1265,15 @@ fn revoked_releases_fail_everywhere() {
     // A mirror that withholds the revoking root cannot keep the release verifying:
     // the signed registry.json names root version 2, so the client refuses to proceed.
     let withheld = memory(&f);
-    withheld.0.borrow_mut().remove("root/2.root.json");
-    withheld.0.borrow_mut().remove("root/2.root.json.sig");
+    withheld.0.lock().unwrap().remove("root/2.root.json");
+    withheld.0.lock().unwrap().remove("root/2.root.json.sig");
     f.write_registry(BTreeMap::new());
     for p in ["registry.json", "registry.json.sig"] {
-        withheld.0.borrow_mut().insert(p.into(), f.files[p].clone());
+        withheld
+            .0
+            .lock()
+            .unwrap()
+            .insert(p.into(), f.files[p].clone());
     }
     let mut fresh = client_with(
         &f,

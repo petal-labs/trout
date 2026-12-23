@@ -12,8 +12,10 @@ use crate::root::{
 use crate::sig::{SigFile, verify_threshold};
 use crate::sigstore::{SigstoreEvidence, verify_bundle};
 use crate::state::{ClientState, DocState, PackageState, StateDir};
-use crate::transport::{Fetched, Transport, Validators};
+use crate::transport::{DirTransport, Fetched, Transport, Validators, validate_path};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::Path;
 
 pub const REGISTRY_PATH: &str = "registry.json";
 
@@ -110,7 +112,21 @@ pub struct RegistryClient<C: Clock> {
     state: ClientState,
     clock: C,
     offline: bool,
+    /// Set while [`RegistryClient::import_from_dir`] runs: expiry is not checked and no
+    /// origin validators are recorded for the vendored directory.
+    importing: bool,
     registry: Option<RegistryDoc>,
+}
+
+/// What [`RegistryClient::import_from_dir`] did with each vendored document, by feed path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Verified and stored as the current copy.
+    pub imported: Vec<String>,
+    /// Older than (or the same as) the verified state, so left out. Not an error.
+    pub skipped: Vec<String>,
+    /// Release records the current root revokes; never stored.
+    pub revoked: Vec<String>,
 }
 
 impl<C: Clock> RegistryClient<C> {
@@ -143,6 +159,7 @@ impl<C: Clock> RegistryClient<C> {
             state,
             clock,
             offline: false,
+            importing: false,
             registry: None,
         })
     }
@@ -166,7 +183,7 @@ impl<C: Clock> RegistryClient<C> {
     }
 
     fn check_expiry(&self, what: &str, expires: UnixTime) -> Result<()> {
-        if !self.offline && self.now() >= expires {
+        if !self.offline && !self.importing && self.now() >= expires {
             return err(ErrorKind::Expired, format!("{what} has expired"));
         }
         Ok(())
@@ -244,6 +261,7 @@ impl<C: Clock> RegistryClient<C> {
         self.state_dir.write_verified(&doc.path, &doc.bytes)?;
         if let Some((origin, v)) = &doc.origin
             && !v.is_empty()
+            && !self.importing
         {
             self.state_dir.write_validators(origin, &doc.path, v)?;
         }
@@ -267,6 +285,9 @@ impl<C: Clock> RegistryClient<C> {
             self.root = next;
             self.state.root_version = self.root.version;
             self.state_dir.save(&self.state)?;
+        }
+        if self.importing {
+            return Ok(());
         }
         check_fresh(&self.root, self.now())
     }
@@ -625,15 +646,290 @@ impl<C: Clock> RegistryClient<C> {
                 }
             }
         };
-        if bytes.len() as u64 != blob.size || sha256_hex(&bytes) != blob.sha256 {
-            return err(
-                ErrorKind::Digest,
-                format!(
-                    "blob {} does not match its signed digest and size",
-                    blob.sha256
-                ),
-            );
-        }
+        check_blob(blob, &bytes)?;
         Ok(bytes)
     }
+
+    /// Imports a vendored feed directory (feed layout) into the verified state, so that an
+    /// offline client can read it. Every document is verified as an online fetch would
+    /// verify it: root chain, index signatures, rollback and equivocation, version and
+    /// owner continuity, Sigstore evidence and publisher authorization, blob digests.
+    /// Only expiry is not checked. A document older than the verified state is skipped,
+    /// which is not an error; a tampered or unsigned one is. Revoked release records are
+    /// reported and not stored. The configured origins are never used.
+    pub fn import_from_dir(&mut self, feed_dir: &Path) -> Result<ImportReport> {
+        let feed: Box<dyn Transport> = Box::new(DirTransport::new(feed_dir));
+        let origins = std::mem::replace(&mut self.origins, vec![feed]);
+        let offline = std::mem::replace(&mut self.offline, false);
+        self.importing = true;
+        self.registry = None;
+        let mut report = ImportReport::default();
+        let out = self.import_feed(feed_dir, &mut report);
+        self.origins = origins;
+        self.offline = offline;
+        self.importing = false;
+        // Reloaded on next use from the configured origins or the verified state.
+        self.registry = None;
+        out.map(|()| report)
+    }
+
+    fn import_feed(&mut self, feed: &Path, report: &mut ImportReport) -> Result<()> {
+        // Roots up to the current one are already trusted: skip them, but refuse a copy
+        // that differs from the verified one. Newer roots must chain from the current root.
+        for v in 1..=self.root.version {
+            let path = root_path(v);
+            let Some(bytes) = read_feed(feed, &path)? else {
+                continue;
+            };
+            if let Some(ours) = self.state_dir.read_verified(&path)?
+                && ours != bytes
+            {
+                return err(
+                    ErrorKind::Tampered,
+                    format!("vendored `{path}` differs from the verified copy"),
+                );
+            }
+            report.skipped.push(path);
+        }
+        let before = self.root.version;
+        self.update_root()?;
+        report
+            .imported
+            .extend((before + 1..=self.root.version).map(root_path));
+
+        let (doc, sig) = read_feed_signed(feed, REGISTRY_PATH)?;
+        verify_threshold(
+            "vendored registry.json",
+            &doc,
+            &SigFile::parse(&sig)?,
+            &self.root.index_keys,
+        )?;
+        let reg = RegistryDoc::parse(&doc)?;
+        if is_not_newer(self.state.registry.as_ref(), reg.generation, &doc) {
+            let Some(bytes) = self.state_dir.read_verified(REGISTRY_PATH)? else {
+                return err(ErrorKind::State, "verified registry.json is missing");
+            };
+            self.registry = Some(RegistryDoc::parse(&bytes)?);
+            report.skipped.push(REGISTRY_PATH.to_string());
+        } else {
+            self.refresh_registry()?;
+            report.imported.push(REGISTRY_PATH.to_string());
+        }
+
+        let mut owners_by_pkg: BTreeMap<String, Vec<Authorization>> = BTreeMap::new();
+        for (name, path) in feed_index_files(feed)? {
+            let (doc, sig) = read_feed_signed(feed, &path)?;
+            verify_threshold(
+                &format!("vendored version list for `{name}`"),
+                &doc,
+                &SigFile::parse(&sig)?,
+                &self.root.index_keys,
+            )?;
+            let idx = IndexDoc::parse(&doc)?;
+            let prev = self.state.packages.get(&name).map(|p| &p.doc);
+            if is_not_newer(prev, idx.generation, &doc) {
+                report.skipped.push(path);
+                continue;
+            }
+            let (_, owners) = self.resolve_index(&name)?;
+            owners_by_pkg.insert(name, owners);
+            report.imported.push(path);
+        }
+
+        for name in feed_subdirs(&feed.join("releases"))? {
+            let pname = PackageName::parse(&name)?;
+            let Some(pkg) = self.state.packages.get(&name) else {
+                return err(
+                    ErrorKind::NotFound,
+                    format!("vendored releases of `{name}` have no verified version list"),
+                );
+            };
+            let owners = owners_by_pkg
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| pkg.owners.clone());
+            for version in feed_release_versions(feed, &pname)? {
+                let path = pname.release_path(&version);
+                let Some(expected) = self
+                    .state
+                    .packages
+                    .get(&name)
+                    .and_then(|p| p.versions.get(&version))
+                    .cloned()
+                else {
+                    return err(
+                        ErrorKind::NotFound,
+                        format!(
+                            "vendored `{path}` is not in the verified version list of `{name}`"
+                        ),
+                    );
+                };
+                match self.verify_record(&pname, &version, &expected, false, &owners) {
+                    Ok(rel) => {
+                        report.imported.push(path);
+                        report.imported.push(pname.bundle_path(&version));
+                        self.import_blob(feed, &rel.record.archive, report)?;
+                        if let Some(pm) = &rel.record.proof_manifest {
+                            self.import_blob(feed, pm, report)?;
+                        }
+                    }
+                    Err(e) if e.kind == ErrorKind::Revoked => report.revoked.push(path),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores a vendored blob after checking it against the signed record. A blob the
+    /// feed does not carry is left out.
+    fn import_blob(&self, feed: &Path, blob: &Blob, report: &mut ImportReport) -> Result<()> {
+        let path = format!("blobs/{}", blob_rel_path(&blob.sha256));
+        let Some(bytes) = read_feed(feed, &path)? else {
+            return Ok(());
+        };
+        check_blob(blob, &bytes)?;
+        self.state_dir.write_verified(&path, &bytes)?;
+        report.imported.push(path);
+        Ok(())
+    }
+}
+
+fn check_blob(blob: &Blob, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 != blob.size || sha256_hex(bytes) != blob.sha256 {
+        return err(
+            ErrorKind::Digest,
+            format!(
+                "blob {} does not match its signed digest and size",
+                blob.sha256
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// True if a vendored mutable document is older than, or identical to, the verified state.
+/// The same generation with other content is left to the normal checks, which refuse it.
+fn is_not_newer(prev: Option<&DocState>, generation: u64, bytes: &[u8]) -> bool {
+    prev.is_some_and(|p| {
+        generation < p.generation || (generation == p.generation && sha256_hex(bytes) == p.sha256)
+    })
+}
+
+fn feed_io(path: &Path, e: std::io::Error) -> RegistryError {
+    RegistryError::new(
+        ErrorKind::Transport,
+        format!("vendored feed `{}`: {e}", path.display()),
+    )
+}
+
+/// Reads a vendored feed file, or `None` if the feed does not have it.
+fn read_feed(feed: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    validate_path(path)?;
+    let file = feed.join(path);
+    match std::fs::read(&file) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(feed_io(&file, e)),
+    }
+}
+
+/// Reads a required vendored document and its `.sig`.
+fn read_feed_signed(feed: &Path, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let sig = sig_path(path);
+    match (read_feed(feed, path)?, read_feed(feed, &sig)?) {
+        (Some(d), Some(s)) => Ok((d, s)),
+        (None, _) => err(
+            ErrorKind::NotFound,
+            format!("vendored feed has no `{path}`"),
+        ),
+        (Some(_), None) => err(
+            ErrorKind::Signature,
+            format!("vendored `{path}` is unsigned: `{sig}` is missing"),
+        ),
+    }
+}
+
+/// Sorted names of the subdirectories of `dir` (none if it does not exist).
+fn feed_subdirs(dir: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let listing = match std::fs::read_dir(dir) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(feed_io(dir, e)),
+    };
+    for entry in listing {
+        let entry = entry.map_err(|e| feed_io(dir, e))?;
+        if entry.file_type().map_err(|e| feed_io(dir, e))?.is_dir() {
+            out.push(feed_file_name(&entry.path())?);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn feed_file_name(path: &Path) -> Result<String> {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => Ok(n.to_string()),
+        None => err(
+            ErrorKind::Schema,
+            format!("vendored feed entry `{}` is not UTF-8", path.display()),
+        ),
+    }
+}
+
+/// Every version list in a vendored feed as `(package, feed path)`, sorted. Each must
+/// sit at its package's index path.
+fn feed_index_files(feed: &Path) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![(feed.join("index"), "index".to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let listing = match std::fs::read_dir(&dir) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(feed_io(&dir, e)),
+        };
+        for entry in listing {
+            let entry = entry.map_err(|e| feed_io(&dir, e))?;
+            let name = feed_file_name(&entry.path())?;
+            let child = format!("{rel}/{name}");
+            if entry.file_type().map_err(|e| feed_io(&dir, e))?.is_dir() {
+                stack.push((entry.path(), child));
+                continue;
+            }
+            let Some(pkg) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let pname = PackageName::parse(pkg)?;
+            if pname.index_path() != child {
+                return err(
+                    ErrorKind::Substitution,
+                    format!("vendored version list `{child}` is not at the index path of `{pkg}`"),
+                );
+            }
+            out.push((pkg.to_string(), child));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The versions of `name` whose release records a vendored feed carries, sorted.
+fn feed_release_versions(feed: &Path, name: &PackageName) -> Result<Vec<String>> {
+    let dir = feed.join("releases").join(name.as_str());
+    let listing = std::fs::read_dir(&dir).map_err(|e| feed_io(&dir, e))?;
+    let mut out = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(|e| feed_io(&dir, e))?;
+        let file = feed_file_name(&entry.path())?;
+        if file.ends_with(".sigstore.json") {
+            continue;
+        }
+        if let Some(version) = file.strip_suffix(".json") {
+            crate::name::validate_version(version)?;
+            out.push(version.to_string());
+        }
+    }
+    out.sort();
+    Ok(out)
 }

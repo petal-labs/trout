@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod archive;
 pub mod client;
+pub mod consume;
 pub mod encoding;
 pub mod error;
 pub mod feed;

@@ -32,7 +32,7 @@ pub enum Fetched {
 }
 
 /// A source of registry files. Paths are relative to the registry base.
-pub trait Transport {
+pub trait Transport: Send {
     /// A stable label for this origin, used to key cache validators.
     fn origin(&self) -> String;
     fn get(&self, path: &str, cached: Option<&Validators>) -> Result<Fetched>;

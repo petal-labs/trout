@@ -1,0 +1,681 @@
+//! The registry backend: authenticated releases, blob store, staging and source cache,
+//! over fixture feeds served from directories. No test touches the network.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use trout_check::manifest::ManifestError;
+use trout_check::pkg::mvs::RegistryPin;
+use trout_check::pkg::registry::RegistryBackend;
+use trout_check::pkg::semver::{SemVer, VersionReq};
+use trout_check::pkg::source::compute_tree_merkle_hash;
+use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
+use trout_registry::client::{RegistryClient, blob_rel_path};
+use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
+use trout_registry::encoding::{FixedClock, hex_encode};
+use trout_registry::model::{Blob, ReleaseRecord};
+use trout_registry::state::StateDir;
+use trout_registry::testkit::{
+    BundleSpec, Fixture, REGISTRY_ID, fixture_now, t, workflow_identity,
+};
+use trout_registry::transport::{DirTransport, Fetched, Transport, Validators};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("trout-consume-it-{}-{tag}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn sha(bytes: &[u8]) -> String {
+    trout_kernel::sha256_hex(bytes)
+}
+
+fn semver(v: &str) -> SemVer {
+    SemVer::parse(v).unwrap()
+}
+
+/// A real package archive (`trout.toml` and `src/lib.tr`) and its source-tree hash.
+fn package_archive(name: &str, version: &str, deps: &[(&str, &str)]) -> (Vec<u8>, String) {
+    let mut toml = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n");
+    if !deps.is_empty() {
+        toml.push_str("\n[dependencies]\n");
+        for (n, r) in deps {
+            toml.push_str(&format!("{n} = \"{r}\"\n"));
+        }
+    }
+    let root = format!("{name}-{version}");
+    let archive = write_tar(
+        &root,
+        &[
+            ArchiveEntry {
+                path: "trout.toml".into(),
+                contents: toml.into_bytes(),
+            },
+            ArchiveEntry {
+                path: "src/lib.tr".into(),
+                contents: b"pub fn f() -> i64 {\n    1\n}\n".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+    let dir = temp_dir("tree");
+    extract_tar(&archive, &root, &ArchiveLimits::DEFAULT, &dir).unwrap();
+    let tree = compute_tree_merkle_hash(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (archive, tree)
+}
+
+/// Publishes a real archive signed by the package's authorized workflow. `edit` may change
+/// the record before signing. Returns the archive.
+fn publish(
+    f: &mut Fixture,
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    edit: impl FnOnce(&mut ReleaseRecord),
+) -> Vec<u8> {
+    let repo = format!("petal-labs/{name}");
+    publish_as(f, name, version, deps, &repo, edit)
+}
+
+fn publish_as(
+    f: &mut Fixture,
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    repo: &str,
+    edit: impl FnOnce(&mut ReleaseRecord),
+) -> Vec<u8> {
+    let (archive, tree) = package_archive(name, version, deps);
+    let mut record = f.record(name, version, deps, &archive);
+    record.source_tree_hash = tree;
+    record.effects = vec![];
+    edit(&mut record);
+    let spec = BundleSpec::new(
+        &workflow_identity(repo, &format!("v{version}")),
+        t("2026-06-01T12:00:00Z"),
+    );
+    f.publish_with(record, &archive, &spec);
+    archive
+}
+
+/// Declares a proof bundle in the record; the caller decides what the feed serves.
+fn declare_bundle(record: &mut ReleaseRecord, bundle: &[u8]) {
+    record.proof_manifest = Some(Blob {
+        sha256: sha(bundle),
+        size: bundle.len() as u64,
+    });
+}
+
+fn blob_feed_path(bytes_sha: &str) -> String {
+    format!("blobs/{}", blob_rel_path(bytes_sha))
+}
+
+fn write_feed(f: &Fixture) -> PathBuf {
+    let dir = temp_dir("feed");
+    f.write_to(&dir).unwrap();
+    dir
+}
+
+fn consumer_cfg(
+    f: &Fixture,
+    cfg: ConsumeConfig,
+) -> Result<RegistryConsumer<FixedClock>, trout_registry::RegistryError> {
+    let (root, sig) = f.root_bytes(1);
+    RegistryConsumer::with_clock(&root, &sig, cfg, FixedClock(fixture_now()))
+}
+
+fn online(f: &Fixture, feed: &Path, cache: &Path) -> RegistryConsumer<FixedClock> {
+    let origins: Vec<Box<dyn Transport>> = vec![Box::new(DirTransport::new(feed))];
+    consumer_cfg(
+        f,
+        ConsumeConfig {
+            cache_dir: cache.to_path_buf(),
+            origins,
+            offline: false,
+            vendor_feed: None,
+        },
+    )
+    .unwrap()
+}
+
+/// An origin that fails the test if it is ever used.
+struct Forbidden;
+
+impl Transport for Forbidden {
+    fn origin(&self) -> String {
+        "https://forbidden.example/".into()
+    }
+    fn get(&self, path: &str, _: Option<&Validators>) -> trout_registry::Result<Fetched> {
+        panic!("offline consumer fetched `{path}`")
+    }
+    fn get_url(&self, url: &str) -> trout_registry::Result<Fetched> {
+        panic!("offline consumer fetched `{url}`")
+    }
+}
+
+fn src_dir(cache: &Path) -> PathBuf {
+    cache.join("registry/src")
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    match std::fs::read_dir(dir) {
+        Ok(l) => {
+            let mut v: Vec<String> = l
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        }
+        Err(_) => vec![],
+    }
+}
+
+fn assert_no_staging(cache: &Path) {
+    assert_eq!(
+        entries(&cache.join("registry/staging")),
+        Vec::<String>::new(),
+        "staging must be empty"
+    );
+    assert!(
+        !cache.join("registry/.lock").exists(),
+        "the cache lock must be released"
+    );
+}
+
+fn expect_err<T: std::fmt::Debug>(r: Result<T, ManifestError>) -> ManifestError {
+    match r {
+        Ok(v) => panic!("expected an error, got {v:?}"),
+        Err(e) => e,
+    }
+}
+
+fn release_pin(c: &RegistryConsumer<FixedClock>, name: &str, version: &str) -> RegistryPin {
+    c.release(REGISTRY_ID, name, &semver(version), None)
+        .unwrap()
+        .pin
+}
+
+/// Publishes, resolves, then materializes; returns the materialize result.
+fn materialize_fresh(
+    f: &Fixture,
+    name: &str,
+    version: &str,
+) -> (Result<PathBuf, ManifestError>, PathBuf) {
+    let feed = write_feed(f);
+    let cache = temp_dir("cache");
+    let c = online(f, &feed, &cache);
+    let pin = release_pin(&c, name, version);
+    (c.materialize(name, &semver(version), &pin), cache)
+}
+
+#[test]
+fn materialize_accepts_fixture_release() {
+    let mut f = Fixture::new();
+    let bundle = b"proof bundle bytes".to_vec();
+    let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
+        declare_bundle(r, &bundle)
+    });
+    f.files
+        .insert(blob_feed_path(&sha(&bundle)), bundle.clone());
+    publish(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[("trout-json-extra", "^1.0.0")],
+        |_| {},
+    );
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+
+    let versions = c.versions(REGISTRY_ID, "trout-http").unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].version, semver("0.3.0"));
+    assert!(!versions[0].yanked);
+
+    let rel = c
+        .release(REGISTRY_ID, "trout-http", &semver("0.3.0"), None)
+        .unwrap();
+    assert_eq!(
+        rel.deps,
+        vec![(
+            "trout-json-extra".to_string(),
+            VersionReq::parse("^1.0.0").unwrap()
+        )]
+    );
+    assert_eq!(rel.pin.registry_id, REGISTRY_ID);
+
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    assert_eq!(pin.archive_sha256, sha(&archive));
+    let dir = c
+        .materialize("trout-json-extra", &semver("1.0.0"), &pin)
+        .unwrap();
+    assert_eq!(
+        dir,
+        src_dir(&cache).join(format!(
+            "trout-json-extra-1.0.0-{}",
+            &pin.archive_sha256[..8]
+        ))
+    );
+    assert!(dir.join("trout.toml").is_file());
+    assert!(dir.join("src/lib.tr").is_file());
+    let (_, tree) = package_archive("trout-json-extra", "1.0.0", &[]);
+    assert_eq!(compute_tree_merkle_hash(&dir).unwrap(), tree);
+    // The archive and the declared bundle are in the blob store.
+    let blobs = cache.join("registry");
+    assert_eq!(
+        std::fs::read(blobs.join(blob_feed_path(&pin.archive_sha256))).unwrap(),
+        archive
+    );
+    assert_eq!(
+        std::fs::read(blobs.join(blob_feed_path(&sha(&bundle)))).unwrap(),
+        bundle
+    );
+    let http = c
+        .materialize("trout-http", &semver("0.3.0"), &rel.pin)
+        .unwrap();
+    assert!(http.join("trout.toml").is_file());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn changed_archive_byte_fails_and_leaves_no_staging() {
+    let mut f = Fixture::new();
+    let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let path = blob_feed_path(&sha(&archive));
+    let blob = f.files.get_mut(&path).unwrap();
+    let i = blob.iter().position(|b| *b == b'1').unwrap();
+    blob[i] = b'2';
+    let (r, cache) = materialize_fresh(&f, "trout-json-extra", "1.0.0");
+    let e = expect_err(r);
+    assert_eq!(e.code, "E0510", "{e}");
+    assert!(e.message.contains("trout-json-extra"), "{e}");
+    assert!(e.message.contains("`archive`"), "{e}");
+    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
+    assert!(!cache.join("registry").join(&path).exists());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn stripped_declared_bundle_fails() {
+    let mut f = Fixture::new();
+    let bundle = b"proof bundle bytes".to_vec();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
+        declare_bundle(r, &bundle)
+    });
+    let (r, cache) = materialize_fresh(&f, "trout-json-extra", "1.0.0");
+    let e = expect_err(r);
+    assert_eq!(e.code, "E0516", "{e}");
+    assert!(e.message.contains("`proof_manifest`"), "{e}");
+    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn modified_declared_bundle_fails() {
+    let mut f = Fixture::new();
+    let bundle = b"proof bundle bytes".to_vec();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
+        declare_bundle(r, &bundle)
+    });
+    f.files.insert(
+        blob_feed_path(&sha(&bundle)),
+        b"proof bundle bytez".to_vec(),
+    );
+    let (r, cache) = materialize_fresh(&f, "trout-json-extra", "1.0.0");
+    let e = expect_err(r);
+    assert_eq!(e.code, "E0510", "{e}");
+    assert!(e.message.contains("`proof_manifest`"), "{e}");
+    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
+    assert!(
+        !cache
+            .join("registry")
+            .join(blob_feed_path(&sha(&bundle)))
+            .exists()
+    );
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn wrong_signer_fails() {
+    let mut f = Fixture::new();
+    publish_as(
+        &mut f,
+        "trout-json-extra",
+        "1.0.0",
+        &[],
+        "mallory/trout-json-extra",
+        |_| {},
+    );
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+    let e = expect_err(c.release(REGISTRY_ID, "trout-json-extra", &semver("1.0.0"), None));
+    assert_eq!(e.code, "E0512", "{e}");
+    assert!(e.message.contains("trout-json-extra"), "{e}");
+    assert!(e.message.contains("mallory"), "{e}");
+}
+
+#[test]
+fn modified_dependency_edge_fails() {
+    let mut f = Fixture::new();
+    publish(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[("trout-json-extra", "^1.0.0")],
+        |r| r.dependencies[0].req = "^1.1.0".into(),
+    );
+    let (r, cache) = materialize_fresh(&f, "trout-http", "0.3.0");
+    let e = expect_err(r);
+    assert_eq!(e.code, "E0520", "{e}");
+    assert!(e.message.contains("trout-http"), "{e}");
+    assert!(e.message.contains("`dependencies`"), "{e}");
+    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn tree_hash_mismatch_fails() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
+        r.source_tree_hash = format!("sha256:{}", "0".repeat(64))
+    });
+    let (r, cache) = materialize_fresh(&f, "trout-json-extra", "1.0.0");
+    let e = expect_err(r);
+    assert_eq!(e.code, "E0520", "{e}");
+    assert!(e.message.contains("`source_tree_hash`"), "{e}");
+    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn revoked_locked_version_fails() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let pin = {
+        let feed = write_feed(&f);
+        release_pin(
+            &online(&f, &feed, &temp_dir("cache")),
+            "trout-json-extra",
+            "1.0.0",
+        )
+    };
+    f.revoke(
+        "trout-json-extra",
+        "1.0.0",
+        &pin.record_sha256,
+        "compromised",
+    );
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+    let e = expect_err(c.release(
+        REGISTRY_ID,
+        "trout-json-extra",
+        &semver("1.0.0"),
+        Some(&pin),
+    ));
+    assert_eq!(e.code, "E0514", "{e}");
+    assert!(e.message.contains("compromised"), "{e}");
+    let e = expect_err(c.materialize("trout-json-extra", &semver("1.0.0"), &pin));
+    assert_eq!(e.code, "E0514", "{e}");
+    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn locked_digest_mismatch_names_the_field() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let feed = write_feed(&f);
+    let c = online(&f, &feed, &temp_dir("cache"));
+    let mut pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    pin.archive_sha256 = "a".repeat(64);
+    let e = expect_err(c.release(
+        REGISTRY_ID,
+        "trout-json-extra",
+        &semver("1.0.0"),
+        Some(&pin),
+    ));
+    assert_eq!(e.code, "E0510", "{e}");
+    assert!(e.message.contains("`archive_sha256`"), "{e}");
+}
+
+#[test]
+fn yanked_locked_version_materializes() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let pin = {
+        let feed = write_feed(&f);
+        release_pin(
+            &online(&f, &feed, &temp_dir("cache")),
+            "trout-json-extra",
+            "1.0.0",
+        )
+    };
+    f.yank("trout-json-extra", "1.0.0", Some("superseded"), true);
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+    let versions = c.versions(REGISTRY_ID, "trout-json-extra").unwrap();
+    assert!(versions[0].yanked);
+    let rel = c
+        .release(
+            REGISTRY_ID,
+            "trout-json-extra",
+            &semver("1.0.0"),
+            Some(&pin),
+        )
+        .unwrap();
+    assert_eq!(rel.pin, pin);
+    let dir = c
+        .materialize("trout-json-extra", &semver("1.0.0"), &pin)
+        .unwrap();
+    assert!(dir.join("trout.toml").is_file());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn concurrent_materialize_shares_cache() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let pin = release_pin(&online(&f, &feed, &cache), "trout-json-extra", "1.0.0");
+    let consumers = [online(&f, &feed, &cache), online(&f, &feed, &cache)];
+    let dirs: Vec<PathBuf> = std::thread::scope(|s| {
+        let handles: Vec<_> = consumers
+            .iter()
+            .map(|c| s.spawn(|| c.materialize("trout-json-extra", &semver("1.0.0"), &pin)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect()
+    });
+    assert_eq!(dirs[0], dirs[1]);
+    assert_eq!(entries(&src_dir(&cache)).len(), 1);
+    assert!(dirs[0].join("trout.toml").is_file());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn import_from_dir_offline_then_materialize() {
+    let mut f = Fixture::new();
+    let bundle = b"proof bundle bytes".to_vec();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
+        declare_bundle(r, &bundle)
+    });
+    f.files
+        .insert(blob_feed_path(&sha(&bundle)), bundle.clone());
+    let vendor = write_feed(&f);
+    let cache = temp_dir("cache");
+    let offline = |vendor_feed: Option<PathBuf>| {
+        consumer_cfg(
+            &f,
+            ConsumeConfig {
+                cache_dir: cache.clone(),
+                origins: vec![Box::new(Forbidden)],
+                offline: true,
+                vendor_feed,
+            },
+        )
+        .unwrap()
+    };
+    let c = offline(Some(vendor.clone()));
+    let versions = c.versions(REGISTRY_ID, "trout-json-extra").unwrap();
+    assert_eq!(versions[0].version, semver("1.0.0"));
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    let dir = c
+        .materialize("trout-json-extra", &semver("1.0.0"), &pin)
+        .unwrap();
+    assert!(dir.join("trout.toml").is_file());
+    assert_no_staging(&cache);
+
+    // A later offline run needs only the verified state, even without the vendor feed.
+    std::fs::remove_dir_all(src_dir(&cache)).unwrap();
+    std::fs::remove_dir_all(cache.join("registry/blobs")).unwrap();
+    let c = offline(None);
+    let rel = c
+        .release(
+            REGISTRY_ID,
+            "trout-json-extra",
+            &semver("1.0.0"),
+            Some(&pin),
+        )
+        .unwrap();
+    assert_eq!(rel.pin, pin);
+    assert_eq!(
+        c.materialize("trout-json-extra", &semver("1.0.0"), &pin)
+            .unwrap(),
+        dir
+    );
+}
+
+#[test]
+fn import_refuses_tampered_or_unsigned_documents() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let import = |vendor: &Path| {
+        consumer_cfg(
+            &f,
+            ConsumeConfig {
+                cache_dir: temp_dir("cache"),
+                origins: vec![],
+                offline: true,
+                vendor_feed: Some(vendor.to_path_buf()),
+            },
+        )
+        .map(|_| ())
+    };
+    let index = "index/tr/ou/trout-json-extra.json";
+
+    let tampered = write_feed(&f);
+    let mut bytes = f.files[index].clone();
+    let i = bytes.iter().position(|b| *b == b'1').unwrap();
+    bytes[i] = b'2';
+    std::fs::write(tampered.join(index), bytes).unwrap();
+    let e = import(&tampered).unwrap_err();
+    assert_eq!(e.code(), "E0505", "{e}");
+
+    let unsigned = write_feed(&f);
+    std::fs::remove_file(unsigned.join(format!("{index}.sig"))).unwrap();
+    let e = import(&unsigned).unwrap_err();
+    assert_eq!(e.code(), "E0505", "{e}");
+
+    let record = write_feed(&f);
+    let rp = "releases/trout-json-extra/1.0.0.json";
+    let mut bytes = f.files[rp].clone();
+    bytes.push(b' ');
+    std::fs::write(record.join(rp), bytes).unwrap();
+    assert!(import(&record).is_err());
+}
+
+#[test]
+fn import_skips_older_vendored_root() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let vendor = write_feed(&f);
+    f.rotate_root(None, |_| {});
+    f.write_registry(BTreeMap::new());
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    // An online run moves the verified state to root 2.
+    online(&f, &feed, &cache)
+        .versions(REGISTRY_ID, "trout-json-extra")
+        .unwrap();
+    let state = StateDir::new(cache.join("registry/trout-fixture/state"));
+    assert_eq!(state.load().unwrap().root_version, 2);
+
+    let (root, sig) = f.root_bytes(1);
+    let mut client = RegistryClient::new(
+        REGISTRY_ID,
+        &root,
+        &sig,
+        vec![],
+        state.clone(),
+        FixedClock(fixture_now()),
+    )
+    .unwrap();
+    let report = client.import_from_dir(&vendor).unwrap();
+    assert!(report.skipped.contains(&"root/1.root.json".to_string()));
+    assert!(report.skipped.contains(&"registry.json".to_string()));
+    assert_eq!(client.root().version, 2);
+    assert_eq!(state.load().unwrap().root_version, 2);
+
+    // The consumer's import of the same vendored copy succeeds and works offline.
+    let c = consumer_cfg(
+        &f,
+        ConsumeConfig {
+            cache_dir: cache.clone(),
+            origins: vec![],
+            offline: true,
+            vendor_feed: Some(vendor),
+        },
+    )
+    .unwrap();
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    c.materialize("trout-json-extra", &semver("1.0.0"), &pin)
+        .unwrap();
+    assert_eq!(state.load().unwrap().root_version, 2);
+}
+
+#[test]
+fn cold_and_cached_give_same_result() {
+    let mut f = Fixture::new();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let feed = write_feed(&f);
+    let v = semver("1.0.0");
+
+    let cold = temp_dir("cache");
+    let c = online(&f, &feed, &cold);
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    let first = c.materialize("trout-json-extra", &v, &pin).unwrap();
+    let cached = online(&f, &feed, &cold)
+        .materialize("trout-json-extra", &v, &pin)
+        .unwrap();
+    assert_eq!(first, cached);
+
+    let other = temp_dir("cache");
+    let again = online(&f, &feed, &other)
+        .materialize("trout-json-extra", &v, &pin)
+        .unwrap();
+    assert_eq!(first.file_name(), again.file_name());
+    assert_eq!(
+        compute_tree_merkle_hash(&first).unwrap(),
+        compute_tree_merkle_hash(&again).unwrap()
+    );
+    assert_eq!(
+        hex_encode(&std::fs::read(first.join("trout.toml")).unwrap()),
+        hex_encode(&std::fs::read(again.join("trout.toml")).unwrap())
+    );
+    assert_no_staging(&cold);
+    assert_no_staging(&other);
+}
