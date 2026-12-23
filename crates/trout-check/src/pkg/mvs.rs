@@ -90,6 +90,12 @@ pub trait PackageProvider {
         Err(no_registry(package))
     }
 
+    /// The version `trout.lock` pins for `package` as an entry of registry `registry_id`.
+    /// Only this version stays selectable when yanked.
+    fn locked_registry_version(&mut self, _package: &str, _registry_id: &str) -> Option<SemVer> {
+        None
+    }
+
     /// Loads the authenticated release of one registry package version.
     fn resolve_registry(
         &mut self,
@@ -152,9 +158,10 @@ pub fn resolve_mvs<P: PackageProvider>(
 
     // Seed with root/workspace requirements
     for edge in root_edges {
+        let chain = root_edge_chain(edge, &state);
         apply_edge(
             edge,
-            &[],
+            &chain,
             &mut state,
             provider,
             mode,
@@ -233,6 +240,20 @@ pub fn resolve_mvs<P: PackageProvider>(
         selected,
         topo_order,
     })
+}
+
+/// The path from the root to a seeded root edge: a root edge that is also a dependency of an
+/// already-seeded package (a member's own dependency) hangs under that package.
+fn root_edge_chain(edge: &MvsEdge, state: &BTreeMap<String, ConstraintState>) -> Vec<String> {
+    state
+        .values()
+        .find(|s| s.selected.deps.contains(edge))
+        .map(|s| {
+            let mut chain = s.via.clone();
+            chain.push(s.selected.package.clone());
+            chain
+        })
+        .unwrap_or_default()
 }
 
 fn should_upgrade(pkg: &str, mode: MvsMode, upgrade_targets: &BTreeSet<String>) -> bool {
@@ -511,14 +532,7 @@ fn pick_release<P: PackageProvider>(
     provider: &mut P,
 ) -> Result<CandidateRelease, ManifestError> {
     if let Some(registry_id) = registry_id {
-        return pick_registry_release(
-            package,
-            registry_id,
-            req,
-            upgrade,
-            locked_versions,
-            provider,
-        );
+        return pick_registry_release(package, registry_id, req, upgrade, provider);
     }
     let mut releases = provider.available_releases(package, source_key)?;
     releases.sort_by(|a, b| a.version.cmp(&b.version));
@@ -554,16 +568,17 @@ fn pick_release<P: PackageProvider>(
 
 /// Picks a registry version from the published list, then loads only that release.
 ///
-/// Selectable versions are the non-yanked ones plus the locked version, even when yanked.
+/// Selectable versions are the non-yanked ones plus the version a registry lock entry pins,
+/// even when yanked. A path or git lock entry of the same name never counts.
 fn pick_registry_release<P: PackageProvider>(
     package: &str,
     registry_id: &str,
     req: &VersionReq,
     upgrade: bool,
-    locked_versions: &BTreeMap<String, (SemVer, Option<String>)>,
     provider: &mut P,
 ) -> Result<CandidateRelease, ManifestError> {
-    let locked = locked_versions.get(package).map(|(v, _)| v);
+    let locked = provider.locked_registry_version(package, registry_id);
+    let locked = locked.as_ref();
     let mut matching: Vec<RegistryVersion> = provider
         .registry_versions(package, registry_id)?
         .into_iter()

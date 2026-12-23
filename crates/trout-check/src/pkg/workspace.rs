@@ -1458,6 +1458,15 @@ impl PackageProvider for FsGitProvider {
             .versions(registry_id, package)
     }
 
+    fn locked_registry_version(&mut self, package: &str, registry_id: &str) -> Option<SemVer> {
+        let entry = self.existing_lock.as_ref()?.find_package(package)?;
+        let pin = entry.registry.as_ref()?;
+        if pin.registry_id != registry_id {
+            return None;
+        }
+        SemVer::parse(&entry.version).ok()
+    }
+
     fn resolve_registry(
         &mut self,
         package: &str,

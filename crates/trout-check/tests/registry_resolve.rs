@@ -368,3 +368,46 @@ fn no_backend_keeps_e0161() {
         "dependency `a` has no `path` or `git` source (sparse/OCI registries arrive in v0.3)"
     );
 }
+
+#[test]
+fn conflict_path_starts_at_root_member_sorting_after_dep() {
+    let base = fresh_temp_dir("conflict_zapp");
+    let backend = Arc::new(FakeBackend::new(base.join("registry-src")));
+    backend.publish("a", "1.3.0", &[]);
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "zapp",
+        "0.1.0",
+        "a = \"^1.1.0\"\nb = { path = \"../b\" }\n",
+    );
+    write_pkg(&base.join("b"), "b", "0.1.0", "a = { path = \"../a\" }\n");
+    write_pkg(&base.join("a"), "a", "1.3.0", "");
+    let err = resolve_workspace(&ws, &opts(&base, &backend)).unwrap_err();
+    assert_eq!(err.code, "E0174", "{}", err.message);
+    assert!(err.message.contains("`zapp -> a`"), "{}", err.message);
+    assert!(err.message.contains("`zapp -> b -> a`"), "{}", err.message);
+}
+
+#[test]
+fn non_registry_lock_entry_does_not_keep_yanked_registry_version() {
+    // Lock `a` 1.3.0 as a path dependency first.
+    let (base, ws, backend) = setup("path_lock", "a = { path = \"../a\" }\n");
+    write_pkg(&base.join("a"), "a", "1.3.0", "");
+    let write = ResolveOptions {
+        write_lock: true,
+        ..opts(&base, &backend)
+    };
+    resolve(&ws, &write);
+    assert!(
+        resolve(&ws, &opts(&base, &backend)).packages["a"]
+            .registry
+            .is_none()
+    );
+
+    // Switch `a` to the registry, where 1.3.0 is yanked: the path lock must not keep it.
+    write_pkg(&ws, "app", "0.1.0", "a = \"^1.3.0\"\n");
+    backend.yank("a", "1.3.0");
+    let resolved = resolve(&ws, &write);
+    assert_eq!(resolved.packages["a"].version.to_string(), "1.4.0");
+}
