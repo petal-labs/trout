@@ -1355,3 +1355,59 @@ fn dependents_of_a_changed_package_are_reverified() {
     assert!(err.contains("V0101"), "{err}");
     assert_eq!(snapshot(&lock_path(&manifest)), lock, "trout.lock changed");
 }
+
+/// A package shaped like the live `trout-hello`: public code plus private `@test` functions.
+const WITH_TESTS_SRC: &str = "pub fn greet() -> i64 {\n    1\n}\n\n\
+@test\nfn test_greet() {\n    assert_eq(greet(), 1)\n}\n\n\
+@test\nfn test_greet_twice() {\n    assert_eq(greet() + greet(), 2)\n}\n";
+
+#[test]
+fn add_accepts_a_package_with_private_tests() {
+    if skip_in_release("add_accepts_a_package_with_private_tests") {
+        return;
+    }
+    let base = fresh_dir("add-tests");
+    let mut f = fixture();
+    let (record_sha, _) = publish(&mut f, "trout-http", "0.3.0", WITH_TESTS_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    run_ok(
+        &add_args(m),
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains(&record_sha), "{lock}");
+}
+
+#[test]
+fn add_refuses_a_package_whose_code_calls_its_tests() {
+    if skip_in_release("add_refuses_a_package_whose_code_calls_its_tests") {
+        return;
+    }
+    let base = fresh_dir("add-calls-tests");
+    let mut f = fixture();
+    let src = "pub fn f() -> i64 {\n    t()\n}\n\n@test\nfn t() -> i64 {\n    1\n}\n";
+    publish(&mut f, "trout-http", "0.3.0", src, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    let out = trout(
+        &add_args(m),
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    let err = stderr(&out);
+    assert!(
+        !out.status.success(),
+        "non-test code calling test code accepted"
+    );
+    assert!(err.contains("E0318"), "{err}");
+    assert!(err.contains("references test item"), "{err}");
+    assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+    assert!(!lock_path(&manifest).exists(), "trout.lock written");
+}

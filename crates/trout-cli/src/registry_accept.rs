@@ -217,8 +217,6 @@ struct SymbolOwner {
 #[derive(Debug, Default)]
 struct Obligations {
     owned: BTreeMap<String, SymbolOwner>,
-    /// The owned symbols that are `@test` / `@sim_test` code.
-    tests: BTreeSet<String>,
     others: BTreeSet<String>,
 }
 
@@ -226,10 +224,9 @@ struct Obligations {
 /// names them. Functions the verifier skips must be accounted for:
 /// - an `@unverified` function needs the root's `[trust].unverified` for its package and
 ///   must be listed in the record's `unverified`;
-/// - an `@test` or `@sim_test` function (or member of such an impl) is owned like any other
-///   function and needs a proven report. The checker does not stop non-test code from
-///   calling test code, so registry test code is never exempt; since the verifier skips
-///   test functions, a registry package that ships them is refused.
+/// - an `@test` or `@sim_test` function, or a member of a test impl or a test member, needs
+///   no proven report: the checker (E0318) refuses any reference to it from non-test code.
+///   It must not be `pub`, since that would expose it to dependents' test code.
 fn registry_obligations(
     files: &[SourceFile],
     pkgs: &BTreeSet<&str>,
@@ -241,26 +238,22 @@ fn registry_obligations(
         let pkg = file.package_id.as_deref().filter(|p| pkgs.contains(p));
         for item in &file.items {
             let skipped = skip_kind(&item.attrs);
-            let mut names: Vec<(String, Option<&'static str>)> = Vec::new();
+            // (verifier symbol, why the verifier skips it, whether it is `pub`)
+            let mut names: Vec<(String, Option<&'static str>, bool)> = Vec::new();
             match &item.kind {
-                TopItemKind::Fn(decl) => names.push((decl.sig.name.clone(), skipped)),
+                TopItemKind::Fn(decl) => names.push((decl.sig.name.clone(), skipped, item.is_pub)),
                 TopItemKind::Impl(imp) => {
                     let sp = imp.path.display_str();
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(decl) = &m.kind {
-                            let member_skip = skipped.or_else(|| {
-                                m.attrs
-                                    .iter()
-                                    .any(|a| a.name == "unverified")
-                                    .then_some("unverified")
-                            });
-                            names.push((format!("{sp}::{}", decl.sig.name), member_skip));
+                            let member_skip = skipped.or_else(|| skip_kind(&m.attrs));
+                            names.push((format!("{sp}::{}", decl.sig.name), member_skip, m.is_pub));
                         }
                     }
                 }
                 _ => continue,
             }
-            for (name, skip) in names {
+            for (name, skip, is_pub) in names {
                 let Some(pkg) = pkg else {
                     obligations.others.insert(name);
                     continue;
@@ -282,8 +275,13 @@ fn registry_obligations(
                         }
                     }
                     Some(_) => {
-                        obligations.tests.insert(name.clone());
-                        obligations.owned.insert(name, owner);
+                        if is_pub {
+                            return Err(not_verified(
+                                &owner,
+                                "is a public `@test` / `@sim_test` item, which exposes unverified test code to dependents",
+                            ));
+                        }
+                        obligations.others.insert(name);
                     }
                 }
             }
@@ -361,17 +359,12 @@ fn check_coverage(
     if let Some((owner, report)) = failures.first() {
         return Err(obligation_failure(owner, report));
     }
-    if let Some((name, owner)) = obligations
+    if let Some((_, owner)) = obligations
         .owned
         .iter()
         .find(|(name, _)| !reported.contains(name.as_str()))
     {
-        let why = if obligations.tests.contains(name) {
-            "is `@test` / `@sim_test` code, which non-test code may call but the verifier does not verify, so it has no proven report"
-        } else {
-            "has no verification report"
-        };
-        return Err(not_verified(owner, why));
+        return Err(not_verified(owner, "has no verification report"));
     }
     Ok(())
 }
@@ -613,55 +606,35 @@ mod tests {
     }
 
     #[test]
-    fn registry_test_code_needs_a_proven_report() {
-        // A private, unreferenced test function is not exempt either.
-        let private = "@test\nfn t() -> i64 {\n    1\n}\n";
-        let files = [file(Some("dep"), private)];
-        let obl = obligations(&files).unwrap();
-        let err = check_coverage(&obl, &[]).unwrap_err();
-        assert!(err.message.contains("symbol `t` is `@test`"), "{err}");
-
-        // A mangled dependency name, as the linker leaves it in a package file.
+    fn private_test_code_needs_no_report_and_public_test_code_is_refused() {
+        // A private test function, a mangled one, and the members of a test impl.
         let mangled = format!(
             "@sim_test\nfn {}() -> i64 {{\n    1\n}}\n",
-            qualified_pkg_symbol("trout-http", "t")
+            qualified_pkg_symbol("dep", "s")
         );
-        let files = [file(Some("trout-http"), &mangled)];
-        let obl = registry_obligations(
-            &files,
-            &BTreeSet::from(["trout-http"]),
-            &BTreeSet::new(),
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        let err = check_coverage(&obl, &[]).unwrap_err();
-        assert!(
-            err.message
-                .contains("registry package `trout-http` failed local verification: module `trout-http`, symbol `t` is `@test`"),
-            "{err}"
-        );
-
-        // Every member of a test impl is owned.
-        let test_impl = "struct S {\n    v: i64,\n}\n\n@test\nimpl S {\n    fn get(self) -> i64 {\n        self.v\n    }\n}\n";
-        let files = [file(Some("dep"), test_impl)];
+        let private = "@test\nfn t() -> i64 {\n    1\n}\n\nstruct S {\n    v: i64,\n}\n\n\
+                       @test\nimpl S {\n    fn get(self) -> i64 {\n        self.v\n    }\n}\n\n\
+                       impl S {\n    @test\n    fn probe(self) -> i64 {\n        self.v\n    }\n}\n";
+        let files = [file(Some("dep"), private), file(Some("dep"), &mangled)];
         let obl = obligations(&files).unwrap();
-        assert_eq!(obl.owned.keys().collect::<Vec<_>>(), vec!["S::get"]);
-        let err = check_coverage(&obl, &[]).unwrap_err();
-        assert!(err.message.contains("symbol `get` is `@test`"), "{err}");
-        check_coverage(&obl, &[report("S::get", proven())]).unwrap();
-    }
+        assert!(obl.owned.is_empty(), "{:?}", obl.owned);
+        check_coverage(&obl, &[]).unwrap();
+        // A failing report for test code is not the package's obligation.
+        check_coverage(&obl, &[report("S::probe", refuted())]).unwrap();
 
-    /// The premise of `registry_test_code_needs_a_proven_report`: the checker does not
-    /// stop non-test code from calling test code.
-    #[test]
-    fn checker_lets_non_test_code_call_test_code() {
-        let mut db = TroutDb::new();
-        db.set_file(
-            "t.tr",
-            "@test\nfn t() -> i64 {\n    1\n}\n\npub fn f() -> i64 {\n    t()\n}\n",
-        )
-        .unwrap();
-        assert!(db.check(CheckOptions::default()).diagnostics.is_empty());
+        for public in [
+            "@test\npub fn t() -> i64 {\n    1\n}\n".to_string(),
+            format!(
+                "@sim_test\npub fn {}() -> i64 {{\n    1\n}}\n",
+                qualified_pkg_symbol("dep", "s")
+            ),
+            "struct S {\n    v: i64,\n}\n\n@test\nimpl S {\n    pub fn get(self) -> i64 {\n        self.v\n    }\n}\n".to_string(),
+        ] {
+            let err = obligations(&[file(Some("dep"), &public)]).unwrap_err();
+            assert_eq!(err.code, "E0177");
+            assert!(err.message.contains("public `@test` / `@sim_test` item"), "{err}");
+            assert!(err.message.contains("registry package `dep`"), "{err}");
+        }
     }
 
     #[test]
