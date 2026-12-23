@@ -393,6 +393,8 @@ pub struct Fixture {
     pub registry_generation: u64,
     pub index_generations: BTreeMap<String, u64>,
     pub versions: BTreeMap<String, Vec<VersionEntry>>,
+    /// Index-signed owners per package (the root names none by default).
+    pub owners: BTreeMap<String, Vec<Authorization>>,
     pub files: BTreeMap<String, Vec<u8>>,
     serial: u64,
 }
@@ -471,7 +473,7 @@ impl Fixture {
                 rekor_logs: vec![log.trusted()],
                 oidc_issuers: vec![ISSUER.into()],
             },
-            owners,
+            owners: BTreeMap::new(),
             reserved: vec!["trout-internal".into()],
             revoked: vec![],
         };
@@ -486,6 +488,7 @@ impl Fixture {
             registry_generation: 0,
             index_generations: BTreeMap::new(),
             versions: BTreeMap::new(),
+            owners,
             files: BTreeMap::new(),
             serial: 100,
         };
@@ -547,6 +550,7 @@ impl Fixture {
             name: name.to_string(),
             generation,
             expires,
+            owners: self.owners.get(name).cloned().unwrap_or_default(),
             versions: self.versions.get(name).cloned().unwrap_or_default(),
         };
         let path = PackageName::parse(name).expect("name").index_path();
@@ -554,6 +558,12 @@ impl Fixture {
         self.files
             .insert(format!("{path}.sig"), sign_doc(&bytes, &[&self.index_key]));
         self.files.insert(path, bytes);
+    }
+
+    /// Replaces a package's index-signed owners and writes a new version list generation.
+    pub fn set_owners(&mut self, name: &str, owners: Vec<Authorization>) {
+        self.owners.insert(name.to_string(), owners);
+        self.write_index(name, t("2027-01-31T00:00:00Z"));
     }
 
     /// A release record for a synthetic archive.
@@ -852,7 +862,8 @@ impl Fixture {
     }
 
     /// The standard example feed: `trout-http` 0.2.0 and 0.3.0 (0.3.0 depends on
-    /// `trout-json-extra`), `trout-json-extra` 1.0.0, with 0.2.0 yanked.
+    /// `trout-json-extra`), `trout-json-extra` 1.0.0, with 0.2.0 yanked. Both packages'
+    /// owners are on their index documents; the root names no owners.
     pub fn example() -> Self {
         let mut f = Self::new();
         f.publish(

@@ -111,8 +111,8 @@ Digests are lowercase hex SHA-256.
 | Role | Keys | Signs | Compromise impact |
 | --- | --- | --- | --- |
 | Root | Ed25519, threshold *t* of *n*, kept offline | `root/<N>.root.json` | Full control; recovered out of band. |
-| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists, yanks | Can withhold, delay or yank, but cannot authorize a publisher, forge a release or undo a revocation. |
-| Publisher | Sigstore keyless (Fulcio certificate + Rekor) | Release records | Limited to names and time windows the root authorizes. |
+| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists (with owners), yanks | Can withhold, delay or yank, and can claim unclaimed names (§8), but cannot override root owners, change owners a client has already accepted, forge a release or undo a revocation. |
+| Publisher | Sigstore keyless (Fulcio certificate + Rekor) | Release records | Limited to the names and time windows its owner authorizations grant. |
 
 ## 5. Documents
 
@@ -126,7 +126,7 @@ Digests are lowercase hex SHA-256.
 | `sigstore.fulcio_certs` | [base64 DER] | Fulcio CA certificates (roots and intermediates). |
 | `sigstore.rekor_logs` | [`{origin, public_key}`] | Trusted Rekor logs: checkpoint origin line and PKIX DER key. |
 | `sigstore.oidc_issuers` | [string] | Accepted OIDC issuers. |
-| `owners` | `{name: [{kind, identity, issuer, not_before, not_after}]}` | Publisher authorizations. `kind` is `uri` or `email`; `not_after` may be `null`. |
+| `owners` | `{name: [authorization]}` | Owner overrides (§8). When the root names a package, its list is authoritative (an empty list authorizes nobody) and the version list's `owners` are ignored. Usually empty. |
 | `reserved` | [name] | Names that may never be published. |
 | `revoked` | [`{name, version, record_sha256, reason}`] | Emergency revocations. |
 
@@ -134,6 +134,10 @@ Digests are lowercase hex SHA-256.
 threshold of its own root keys, and must name the same registry. Clients walk
 `root/<N+1>.root.json` forward until it is not found, never skip a version and never go
 backwards.
+
+**Authorizations.** An authorization is `{kind, identity, issuer, not_before, not_after}`:
+`kind` is `uri` or `email`, and `not_after` may be `null`. Owners appear in version lists
+(§5.3) and, as overrides, in the root.
 
 **Owner identities.** For `kind: "uri"`, `identity` is a Fulcio subject-alternative-name
 pattern. A single `*` is allowed only after the last `@`, so the repository and workflow
@@ -145,7 +149,8 @@ https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags
 
 For `kind: "email"`, `identity` is an exact email address and wildcards are refused.
 
-A release is authorized when one authorization for its package matches all of: the
+A release is authorized when one effective authorization for its package (the root's
+override if present, otherwise the version list's `owners`) matches all of: the
 certificate identity's kind, the identity, the certificate's OIDC `issuer` (exactly), and
 an authenticated signing time inside `[not_before, not_after)`. Binding the issuer per
 entry means an identity certified by any other trusted issuer is not authorized.
@@ -169,10 +174,11 @@ against the digest and size in its signed release record.
 | --- | --- |
 | `name` | Canonical package name; must match the path it was served from. |
 | `generation`, `expires` | As for the bootstrap. |
+| `owners` | `[authorization]` (§5.1): the package's publisher authorizations. Required; may be empty only when `versions` is empty. A list with owners and no versions is a claim. |
 | `versions` | `[{version, record_sha256, yanked, yank_reason}]`, every version ever accepted. |
 
 Only `yanked` and `yank_reason` may change between generations. Dropping a previously seen
-version or changing its `record_sha256` is rejected.
+version or changing its `record_sha256` is rejected. Owners may change only as §8 allows.
 
 ### 5.4 Release record (`trout.release.v1`)
 
@@ -229,12 +235,14 @@ Rekor v2 entries and timestamp-authority signing times are not accepted by proto
 
 Each client keeps, per registry, the highest verified root version, the last accepted
 `registry.json` generation and digest, and for each package the last accepted generation,
-digest and the full map of seen versions to record digests. A client rejects:
+digest, the full map of seen versions to record digests, and the owners it last accepted.
+A client rejects:
 
 - a lower generation than it has seen, or the same generation with different bytes;
 - an expired root, bootstrap or version list (online);
 - a root rollback, skip, or a cached newer root that cannot be re-verified;
 - a version list that drops a seen version or changes its record digest;
+- a version list whose owners differ from the accepted owners without a root override (§8);
 - a `registry.json` naming a newer `root_version` than the client could verify.
 
 Online clients refresh `registry.json` before every resolution and every locked-build
@@ -263,10 +271,35 @@ the newest cached root, and report when that root has expired.
 Because the index key can un-yank, **security withdrawals must use revocation, never a
 yank.**
 
-**Ownership transfer and signer rotation.** Close the current authorization by setting
-`not_after`, and add a new authorization with a matching `not_before`, in a new root.
-Releases signed inside the old window keep verifying. Revoke any release the old owner
-should not have published.
+**Ownership claims.** A package's owners are the `owners` of its version list, signed by
+the index key. The index records the first owners when a name is claimed; a list may name
+owners and no versions.
+
+**Root overrides.** If the root names owners for a package, they are authoritative and the
+version list's owners are ignored. The root uses overrides for transfers, disputes and
+takedowns (an empty list authorizes nobody). The root keeps `reserved` and `revoked`.
+
+**Client continuity.** A client authorizes a release against the root override if present,
+otherwise against the version list's owners, and keeps the owners it has accepted for each
+package. A version list whose owners differ from the remembered owners, with no root
+override for the package, is rejected (`Tampered`). The only allowed change is closing an
+open window: an authorization whose `not_after` is `null` may gain a `not_after`. Adding,
+removing, replacing or reordering owners, or changing any other field, is rejected. A
+client that remembers no owners for a package accepts the signed owners as they are.
+Locked builds use the same owners: a locked build verifies the package's version list for
+its owners but does not require the locked version to be listed.
+
+Security consequence, stated plainly: if the online index key leaks, an attacker can
+claim unclaimed names, and can change owners for *fresh* clients that have never seen
+the package. Returning clients detect the change, existing lockfiles pin exact record
+and archive digests (#33), and every release stays visible in the public Rekor log with
+its signer identity. Root keys can revoke, override owners and rotate the index key.
+
+**Ownership transfer and signer rotation.** In a new root, override the package's owners:
+close the current authorization by setting `not_after`, and add a new authorization with a
+matching `not_before`. Releases signed inside the old window keep verifying. Revoke any
+release the old owner should not have published. While the override is in effect, clients
+do not apply continuity to the version list's owners and remember them as published.
 
 **Key rotation.** Index keys and Sigstore trust material change through a new root. Root
 keys change through a new root signed by both the old and new keys.
@@ -279,7 +312,8 @@ failover; substitution of registry, package, version, archive and signer; altere
 metadata; normalization collisions; missing required and unknown critical fields; wrong
 workflow, repository and issuer; untrusted CA; missing inclusion proof or SET; bad
 checkpoint or SET signatures; expired metadata; replayed and equivocating generations;
-yanked and revoked releases; root rotation; and ownership transfer. A real Sigstore staging
+yanked and revoked releases; root rotation; ownership transfer through a root override;
+index-signed owners, owner continuity and closing an owner window. A real Sigstore staging
 bundle checks wire-format compatibility.
 
 The example feed is generated deterministically:

@@ -7,10 +7,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use trout_registry::client::{BlobLocation, RegistryClient, RegistryLockInput};
 use trout_registry::encoding::FixedClock;
-use trout_registry::model::{Authorization, RootDoc};
+use trout_registry::model::{Authorization, IdentityKind, IndexDoc, RootDoc};
 use trout_registry::state::StateDir;
 use trout_registry::testkit::{
-    BundleSpec, Fixture, REGISTRY_ID, ed_key, fixture_now, t, workflow_identity,
+    BundleSpec, Fixture, ISSUER, REGISTRY_ID, ed_key, fixture_now, t, workflow_identity,
 };
 use trout_registry::transport::{DirTransport, Fetched, Transport, Validators};
 use trout_registry::{ErrorKind, Result};
@@ -666,12 +666,22 @@ fn rejects_bundle_for_other_artifact_and_untrusted_log() {
 
 #[test]
 fn reserved_and_unowned_names_cannot_publish() {
-    for (name, expected) in [
-        ("trout-internal", ErrorKind::Name),
-        ("std", ErrorKind::Name),
-        ("unowned-pkg", ErrorKind::Unauthorized),
+    let signer_auth = || Authorization {
+        kind: IdentityKind::Uri,
+        identity: workflow_identity("petal-labs/trout-http", "v*"),
+        issuer: ISSUER.into(),
+        not_before: t("2026-01-01T00:00:00Z"),
+        not_after: None,
+    };
+    // Reserved names refuse even an index-signed claim; an index-signed claim by someone
+    // else does not authorize the signer.
+    for (name, claim, expected) in [
+        ("trout-internal", signer_auth(), ErrorKind::Name),
+        ("std", signer_auth(), ErrorKind::Name),
+        ("unowned-pkg", other_owner(), ErrorKind::Unauthorized),
     ] {
         let mut f = Fixture::example();
+        f.set_owners(name, vec![claim]);
         let rec = f.record(name, "1.0.0", &[], b"z");
         f.publish_with(
             rec,
@@ -684,25 +694,65 @@ fn reserved_and_unowned_names_cannot_publish() {
         let (mut c, _, _) = mem_client(&f);
         assert_eq!(kind(c.release(name, "1.0.0")), expected, "{name}");
     }
+    // A version list with releases but no owners is malformed.
+    let mut f = Fixture::example();
+    let rec = f.record("unowned-pkg", "1.0.0", &[], b"z");
+    f.publish_with(
+        rec,
+        b"z",
+        &BundleSpec::new(
+            &workflow_identity("petal-labs/trout-http", "v1.0.0"),
+            t("2026-06-01T00:00:00Z"),
+        ),
+    );
+    assert_eq!(
+        kind(mem_client(&f).0.resolve("unowned-pkg")),
+        ErrorKind::Schema
+    );
+    // An owners-only claim with no versions is well formed.
+    let mut f = Fixture::example();
+    f.set_owners("claimed-pkg", vec![signer_auth()]);
+    assert!(
+        mem_client(&f)
+            .0
+            .resolve("claimed-pkg")
+            .unwrap()
+            .entries
+            .is_empty()
+    );
     let (mut c, _, _) = mem_client(&Fixture::example());
     assert_eq!(kind(c.resolve("Trout-HTTP")), ErrorKind::Name);
     assert_eq!(kind(c.resolve("trout_http")), ErrorKind::Name);
 }
 
+fn other_owner() -> Authorization {
+    Authorization {
+        kind: IdentityKind::Uri,
+        identity: workflow_identity("new-owner/trout-http", "v*"),
+        issuer: ISSUER.into(),
+        not_before: t("2026-09-01T00:00:00Z"),
+        not_after: None,
+    }
+}
+
+/// Copies every fixture file into the served memory origin.
+fn sync(f: &Fixture, m: &Memory) {
+    for (p, b) in &f.files {
+        m.0.borrow_mut().insert(p.clone(), b.clone());
+    }
+}
+
 #[test]
 fn ownership_transfer_keeps_earlier_releases_valid() {
+    // The root performs a transfer through an override: the old owner's window closes at
+    // the cutover and the new owner's opens.
     let mut f = Fixture::example();
     let cutover = t("2026-09-01T00:00:00Z");
+    let mut closed = f.owners["trout-http"].clone();
+    closed[0].not_after = Some(cutover);
+    let transferred = [closed.clone(), vec![other_owner()]].concat();
     f.rotate_root(None, |r| {
-        let auths = r.owners.get_mut("trout-http").unwrap();
-        auths[0].not_after = Some(cutover);
-        auths.push(Authorization {
-            kind: trout_registry::model::IdentityKind::Uri,
-            identity: workflow_identity("new-owner/trout-http", "v*"),
-            issuer: trout_registry::testkit::ISSUER.into(),
-            not_before: cutover,
-            not_after: None,
-        });
+        r.owners.insert("trout-http".into(), transferred);
     });
     // Released by the old owner before the cutover: still valid.
     let (mut c, _, _) = mem_client(&f);
@@ -712,7 +762,7 @@ fn ownership_transfer_keeps_earlier_releases_valid() {
     // Old owner after the cutover: refused. New owner after the cutover: accepted.
     let mut late_old = Fixture::example();
     late_old.rotate_root(None, |r| {
-        r.owners.get_mut("trout-http").unwrap()[0].not_after = Some(cutover)
+        r.owners.insert("trout-http".into(), closed);
     });
     let rec = late_old.record("trout-http", "0.5.0", &[], b"5");
     late_old.publish_with(
@@ -738,6 +788,149 @@ fn ownership_transfer_keeps_earlier_releases_valid() {
         ),
     );
     assert!(mem_client(&f).0.release("trout-http", "0.5.0").is_ok());
+}
+
+#[test]
+fn owners_come_from_index_doc() {
+    let f = Fixture::example();
+    assert!(f.root.owners.is_empty());
+    let idx =
+        IndexDoc::parse(&std::fs::read(feed_dir().join("index/tr/ou/trout-http.json")).unwrap())
+            .unwrap();
+    assert_eq!(idx.owners, f.owners["trout-http"]);
+    let mut c = client_with(
+        &f,
+        vec![Box::new(DirTransport::new(feed_dir()))],
+        &temp_dir("idx-owners"),
+        fixture_now(),
+    )
+    .unwrap();
+    assert!(c.root().owners.is_empty());
+    assert!(c.release("trout-http", "0.3.0").is_ok());
+    assert!(c.release("trout-json-extra", "1.0.0").is_ok());
+}
+
+#[test]
+fn root_override_wins() {
+    let mut f = Fixture::example();
+    f.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), vec![other_owner()]);
+    });
+    let (mut c, _, _) = mem_client(&f);
+    assert_eq!(
+        kind(c.release("trout-http", "0.3.0")),
+        ErrorKind::Unauthorized
+    );
+    // An empty override is a takedown: nobody is authorized.
+    let mut g = Fixture::example();
+    g.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), vec![]);
+    });
+    assert_eq!(
+        kind(mem_client(&g).0.release("trout-http", "0.3.0")),
+        ErrorKind::Unauthorized
+    );
+}
+
+#[test]
+fn owner_change_without_override_rejected() {
+    let mut f = Fixture::example();
+    let (mut c, m, _) = mem_client(&f);
+    c.resolve("trout-http").unwrap();
+    f.set_owners("trout-http", vec![other_owner()]);
+    sync(&f, &m);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+
+    // Adding an owner is a change too.
+    let mut g = Fixture::example();
+    let (mut c, m, _) = mem_client(&g);
+    c.resolve("trout-http").unwrap();
+    let added = [g.owners["trout-http"].clone(), vec![other_owner()]].concat();
+    g.set_owners("trout-http", added);
+    sync(&g, &m);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+
+    // With a root override for the name, the index owners may change.
+    let mut h = Fixture::example();
+    let (mut c, m, _) = mem_client(&h);
+    c.resolve("trout-http").unwrap();
+    let keep = h.owners["trout-http"].clone();
+    h.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), keep);
+    });
+    h.set_owners("trout-http", vec![other_owner()]);
+    h.write_registry(BTreeMap::new());
+    sync(&h, &m);
+    c.update_root().unwrap();
+    assert!(c.resolve("trout-http").is_ok());
+
+    // A name seen with no owners has nothing to continue: the first claim is accepted.
+    let mut k = Fixture::example();
+    k.set_owners("claimed-pkg", vec![]);
+    let (mut c, m, _) = mem_client(&k);
+    assert!(c.resolve("claimed-pkg").is_ok());
+    k.set_owners("claimed-pkg", vec![other_owner()]);
+    sync(&k, &m);
+    assert!(c.resolve("claimed-pkg").is_ok());
+}
+
+#[test]
+fn closing_owner_window_allowed() {
+    let mut f = Fixture::example();
+    let (mut c, m, state) = mem_client(&f);
+    c.resolve("trout-http").unwrap();
+    let original = f.owners["trout-http"].clone();
+    let mut closed = original.clone();
+    closed[0].not_after = Some(t("2026-09-01T00:00:00Z"));
+    f.set_owners("trout-http", closed.clone());
+    sync(&f, &m);
+    assert!(c.resolve("trout-http").is_ok());
+    assert!(c.release("trout-http", "0.3.0").is_ok());
+    // The remembered owners now include the closed window; reopening it is a change.
+    let reloaded = StateDir::new(&state).load().unwrap();
+    assert_eq!(reloaded.packages["trout-http"].owners, closed);
+    f.set_owners("trout-http", original);
+    sync(&f, &m);
+    assert_eq!(kind(c.resolve("trout-http")), ErrorKind::Tampered);
+}
+
+#[test]
+fn fresh_client_accepts_changed_owners() {
+    // Documented limitation: a client that never saw the package cannot detect an
+    // owner change made with the index key alone.
+    let mut f = Fixture::example();
+    f.set_owners("trout-http", vec![other_owner()]);
+    let (mut c, _, _) = mem_client(&f);
+    assert!(c.resolve("trout-http").is_ok());
+}
+
+#[test]
+fn verify_locked_uses_index_owners() {
+    let mut f = Fixture::example();
+    let m = memory(&f);
+    let state = temp_dir("locked-owners");
+    let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    let lock = c.release("trout-http", "0.3.0").unwrap().lock_input();
+    let mut fresh = client_with(
+        &f,
+        vec![Box::new(m.clone())],
+        &temp_dir("locked-fresh"),
+        fixture_now(),
+    )
+    .unwrap();
+    assert!(fresh.verify_locked(&lock).is_ok());
+
+    // The root overrides the owners and removes the publisher of the locked release.
+    f.rotate_root(None, |r| {
+        r.owners.insert("trout-http".into(), vec![other_owner()]);
+    });
+    f.write_registry(BTreeMap::new());
+    sync(&f, &m);
+    let mut c = client_with(&f, vec![Box::new(m.clone())], &state, fixture_now()).unwrap();
+    assert_eq!(kind(c.verify_locked(&lock)), ErrorKind::Unauthorized);
+    let mut off = client_with(&f, vec![], &state, fixture_now()).unwrap();
+    off.set_offline(true);
+    assert_eq!(kind(off.verify_locked(&lock)), ErrorKind::Unauthorized);
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,21 +1337,22 @@ fn release_record_validation() {
 
 #[test]
 fn authorization_binds_issuer_and_identity_kind() {
-    use trout_registry::model::IdentityKind;
     let other_issuer = "https://issuer.other.example";
     let email = "maintainer@example.com";
     let base = || {
         let mut f = Fixture::example();
         f.rotate_root(None, |r| {
             r.sigstore.oidc_issuers.push(other_issuer.into());
-            r.owners.get_mut("trout-http").unwrap().push(Authorization {
-                kind: IdentityKind::Email,
-                identity: email.into(),
-                issuer: other_issuer.into(),
-                not_before: t("2026-01-01T00:00:00Z"),
-                not_after: None,
-            });
         });
+        let mut owners = f.owners["trout-http"].clone();
+        owners.push(Authorization {
+            kind: IdentityKind::Email,
+            identity: email.into(),
+            issuer: other_issuer.into(),
+            not_before: t("2026-01-01T00:00:00Z"),
+            not_after: None,
+        });
+        f.set_owners("trout-http", owners);
         f
     };
     let publish = |f: &mut Fixture, edit: &dyn Fn(&mut BundleSpec)| {

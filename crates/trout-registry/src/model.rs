@@ -291,6 +291,55 @@ pub struct Authorization {
     pub not_after: Option<UnixTime>,
 }
 
+/// Parses a list of authorizations (`what` names the list in error messages).
+pub(crate) fn parse_authorizations(what: &str, items: &[Value]) -> Result<Vec<Authorization>> {
+    let mut auths = Vec::new();
+    for a in items {
+        let af = Fields::new("owners", a)?;
+        let not_before = af.time("not_before")?;
+        let not_after = match af.opt_str("not_after")? {
+            Some(t) => Some(parse_time(t)?),
+            None => None,
+        };
+        if not_after.is_some_and(|na| na <= not_before) {
+            return err(ErrorKind::Schema, format!("{what}: empty validity window"));
+        }
+        let kind = IdentityKind::parse(af.str("kind")?)?;
+        let identity = af.str("identity")?.to_string();
+        if kind == IdentityKind::Email && identity.contains('*') {
+            return err(
+                ErrorKind::Schema,
+                format!("{what}: email identities cannot use wildcards"),
+            );
+        }
+        auths.push(Authorization {
+            kind,
+            identity,
+            issuer: af.str("issuer")?.to_string(),
+            not_before,
+            not_after,
+        });
+    }
+    Ok(auths)
+}
+
+pub(crate) fn authorizations_value(auths: &[Authorization]) -> Value {
+    Value::Array(
+        auths
+            .iter()
+            .map(|a| {
+                obj([
+                    ("kind", s(a.kind.as_str())),
+                    ("identity", s(a.identity.as_str())),
+                    ("issuer", s(a.issuer.as_str())),
+                    ("not_before", s(format_time(a.not_before))),
+                    ("not_after", opt(&a.not_after.map(format_time))),
+                ])
+            })
+            .collect(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revocation {
     pub name: String,
@@ -356,37 +405,10 @@ impl RootDoc {
             let Some(items) = list.as_array() else {
                 return err(ErrorKind::Schema, format!("owners.{name}: expected array"));
             };
-            let mut auths = Vec::new();
-            for a in items {
-                let af = Fields::new("owners", a)?;
-                let not_before = af.time("not_before")?;
-                let not_after = match af.opt_str("not_after")? {
-                    Some(t) => Some(parse_time(t)?),
-                    None => None,
-                };
-                if not_after.is_some_and(|na| na <= not_before) {
-                    return err(
-                        ErrorKind::Schema,
-                        format!("owners.{name}: empty validity window"),
-                    );
-                }
-                let kind = IdentityKind::parse(af.str("kind")?)?;
-                let identity = af.str("identity")?.to_string();
-                if kind == IdentityKind::Email && identity.contains('*') {
-                    return err(
-                        ErrorKind::Schema,
-                        format!("owners.{name}: email identities cannot use wildcards"),
-                    );
-                }
-                auths.push(Authorization {
-                    kind,
-                    identity,
-                    issuer: af.str("issuer")?.to_string(),
-                    not_before,
-                    not_after,
-                });
-            }
-            owners.insert(name.clone(), auths);
+            owners.insert(
+                name.clone(),
+                parse_authorizations(&format!("owners.{name}"), items)?,
+            );
         }
         let reserved = f.str_list("reserved")?;
         for r in &reserved {
@@ -461,25 +483,7 @@ impl RootDoc {
             Value::Object(
                 self.owners
                     .iter()
-                    .map(|(n, auths)| {
-                        (
-                            n.clone(),
-                            Value::Array(
-                                auths
-                                    .iter()
-                                    .map(|a| {
-                                        obj([
-                                            ("kind", s(a.kind.as_str())),
-                                            ("identity", s(a.identity.as_str())),
-                                            ("issuer", s(a.issuer.as_str())),
-                                            ("not_before", s(format_time(a.not_before))),
-                                            ("not_after", opt(&a.not_after.map(format_time))),
-                                        ])
-                                    })
-                                    .collect(),
-                            ),
-                        )
-                    })
+                    .map(|(n, auths)| (n.clone(), authorizations_value(auths)))
                     .collect(),
             ),
         );
@@ -620,10 +624,13 @@ pub struct IndexDoc {
     pub name: String,
     pub generation: u64,
     pub expires: UnixTime,
+    /// Publisher authorizations claimed for this package, signed by the index key.
+    /// Superseded entirely when the root names owners for the package.
+    pub owners: Vec<Authorization>,
     pub versions: Vec<VersionEntry>,
 }
 
-const INDEX_FIELDS: &[&str] = &["name", "generation", "expires", "versions"];
+const INDEX_FIELDS: &[&str] = &["name", "generation", "expires", "owners", "versions"];
 
 impl IndexDoc {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -657,11 +664,19 @@ impl IndexDoc {
                 yank_reason,
             });
         }
+        let owners = parse_authorizations(&format!("{name}: owners"), f.array("owners")?)?;
+        if owners.is_empty() && !versions.is_empty() {
+            return err(
+                ErrorKind::Schema,
+                format!("{name}: a version list with releases must name owners"),
+            );
+        }
         Ok(Self {
             registry_id,
             name,
             generation: f.uint("generation")?,
             expires: f.time("expires")?,
+            owners,
             versions,
         })
     }
@@ -671,6 +686,7 @@ impl IndexDoc {
         m.insert("name".into(), s(self.name.as_str()));
         m.insert("generation".into(), int(self.generation));
         m.insert("expires".into(), s(format_time(self.expires)));
+        m.insert("owners".into(), authorizations_value(&self.owners));
         m.insert(
             "versions".into(),
             Value::Array(

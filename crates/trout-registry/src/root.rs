@@ -2,7 +2,7 @@
 
 use crate::encoding::UnixTime;
 use crate::error::{ErrorKind, Result, err};
-use crate::model::{IdentityKind, RootDoc};
+use crate::model::{Authorization, IdentityKind, RootDoc};
 use crate::sig::{SigFile, verify_threshold};
 use crate::sigstore::SigstoreEvidence;
 
@@ -89,9 +89,38 @@ pub fn identity_matches(pattern: &str, san: &str) -> bool {
     }
 }
 
+/// The authorizations that govern `name`: the root's owners for the package when it names
+/// any (an override, authoritative even when empty), otherwise the index-signed owners.
+pub fn effective_owners<'a>(
+    root: &'a RootDoc,
+    name: &str,
+    index_owners: &'a [Authorization],
+) -> &'a [Authorization] {
+    root.owners.get(name).map_or(index_owners, |o| o.as_slice())
+}
+
+/// True when `next` continues a remembered owner list `prev`: the same authorizations in
+/// the same order, except that an open window (`not_after == None`) may be closed.
+pub fn owners_continue(prev: &[Authorization], next: &[Authorization]) -> bool {
+    prev.len() == next.len()
+        && prev.iter().zip(next).all(|(p, n)| {
+            p.kind == n.kind
+                && p.identity == n.identity
+                && p.issuer == n.issuer
+                && p.not_before == n.not_before
+                && (p.not_after == n.not_after || (p.not_after.is_none() && n.not_after.is_some()))
+        })
+}
+
 /// Checks that the verified signer was authorized to publish `name` at its signing time:
-/// identity kind, identity pattern and OIDC issuer must all match one authorization.
-pub fn check_authorized(root: &RootDoc, name: &str, signer: &SigstoreEvidence) -> Result<()> {
+/// identity kind, identity pattern and OIDC issuer must all match one effective
+/// authorization (root override, else the index-signed owners).
+pub fn check_authorized(
+    root: &RootDoc,
+    name: &str,
+    index_owners: &[Authorization],
+    signer: &SigstoreEvidence,
+) -> Result<()> {
     let (san, signed_at) = (signer.identity.as_str(), signer.signed_at);
     if crate::name::BUILTIN_RESERVED.contains(&name) || root.reserved.iter().any(|r| r == name) {
         return err(
@@ -99,12 +128,13 @@ pub fn check_authorized(root: &RootDoc, name: &str, signer: &SigstoreEvidence) -
             format!("package name `{name}` is reserved"),
         );
     }
-    let Some(auths) = root.owners.get(name) else {
+    let auths = effective_owners(root, name, index_owners);
+    if auths.is_empty() {
         return err(
             ErrorKind::Unauthorized,
-            format!("package `{name}` has no authorized publisher in the registry root"),
+            format!("package `{name}` has no authorized publisher"),
         );
-    };
+    }
     let ok = auths.iter().any(|a| {
         let identity_ok = match a.kind {
             IdentityKind::Uri => identity_matches(&a.identity, san),
@@ -166,5 +196,55 @@ mod tests {
         ));
         assert!(!identity_matches("ab@c*cd", "ab@cd"));
         assert_eq!(root_path(3), "root/3.root.json");
+    }
+
+    #[test]
+    fn owner_continuity() {
+        let a = Authorization {
+            kind: IdentityKind::Uri,
+            identity: "https://github.com/o/r/.github/workflows/publish.yml@refs/tags/v*".into(),
+            issuer: "https://token.actions.githubusercontent.com".into(),
+            not_before: 100,
+            not_after: None,
+        };
+        let closed = Authorization {
+            not_after: Some(200),
+            ..a.clone()
+        };
+        let other = Authorization {
+            identity: "https://github.com/x/r/.github/workflows/publish.yml@refs/tags/v*".into(),
+            ..a.clone()
+        };
+        let one = std::slice::from_ref(&a);
+        assert!(owners_continue(one, one));
+        assert!(owners_continue(one, std::slice::from_ref(&closed)));
+        assert!(owners_continue(
+            std::slice::from_ref(&closed),
+            std::slice::from_ref(&closed)
+        ));
+        // Reopening, moving or re-closing a window is a change.
+        assert!(!owners_continue(std::slice::from_ref(&closed), one));
+        let reclosed = Authorization {
+            not_after: Some(300),
+            ..a.clone()
+        };
+        assert!(!owners_continue(
+            std::slice::from_ref(&closed),
+            std::slice::from_ref(&reclosed)
+        ));
+        let moved = Authorization {
+            not_before: 50,
+            ..a.clone()
+        };
+        assert!(!owners_continue(one, std::slice::from_ref(&moved)));
+        // Adding, removing, replacing or reordering owners is a change.
+        assert!(!owners_continue(one, &[a.clone(), other.clone()]));
+        assert!(!owners_continue(&[a.clone(), other.clone()], one));
+        assert!(!owners_continue(one, std::slice::from_ref(&other)));
+        assert!(!owners_continue(
+            &[a.clone(), other.clone()],
+            &[other.clone(), a.clone()]
+        ));
+        assert!(owners_continue(&[], &[]));
     }
 }

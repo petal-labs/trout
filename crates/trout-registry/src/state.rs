@@ -1,9 +1,9 @@
 //! Persistent client state: highest trusted root, metadata generations, seen releases,
-//! verified file copies and per-origin cache validators.
+//! accepted owners, verified file copies and per-origin cache validators.
 
 use crate::error::{ErrorKind, Result, err};
 use crate::json::{Value, int, obj, parse_document, s};
-use crate::model::Fields;
+use crate::model::{Authorization, Fields, authorizations_value, parse_authorizations};
 use crate::transport::{Validators, validate_path};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ pub struct PackageState {
     pub doc: DocState,
     /// Every version ever seen, with its release record digest.
     pub versions: BTreeMap<String, String>,
+    /// The index-signed owners last accepted for this package (owner continuity).
+    pub owners: Vec<Authorization>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,6 +64,7 @@ impl ClientState {
                                     .collect(),
                             ),
                         ),
+                        ("owners", authorizations_value(&p.owners)),
                     ]),
                 )
             })
@@ -97,11 +100,19 @@ impl ClientState {
                         versions.insert(ver.clone(), h.to_string());
                     }
                 }
+                let owners = match pf.get("owners") {
+                    None => Vec::new(),
+                    Some(Value::Array(items)) => {
+                        parse_authorizations("client state owners", items)?
+                    }
+                    Some(_) => return err(ErrorKind::State, "client state: bad owners"),
+                };
                 packages.insert(
                     name.clone(),
                     PackageState {
                         doc: parse_doc(&pf.object("doc")?)?,
                         versions,
+                        owners,
                     },
                 );
             }
@@ -226,6 +237,14 @@ mod tests {
                     sha256: "b".repeat(64),
                 },
                 versions: [("0.3.0".to_string(), "c".repeat(64))].into(),
+                owners: vec![Authorization {
+                    kind: crate::model::IdentityKind::Uri,
+                    identity: "https://github.com/o/r/.github/workflows/publish.yml@refs/tags/v*"
+                        .into(),
+                    issuer: "https://token.actions.githubusercontent.com".into(),
+                    not_before: 100,
+                    not_after: Some(200),
+                }],
             },
         );
         assert_eq!(ClientState::parse(&st.to_bytes()).unwrap(), st);
