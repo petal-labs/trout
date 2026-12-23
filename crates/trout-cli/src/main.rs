@@ -4,6 +4,7 @@ mod doc_cmd;
 mod native;
 mod pkg_cmd;
 mod publish_cmd;
+mod registry_accept;
 mod registry_backend;
 mod registry_cmd;
 mod setup_cmd;

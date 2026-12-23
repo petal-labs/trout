@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use trout_check::pkg::qualified_pkg_symbol;
+use trout_check::VerifierPolicy;
 use trout_check::pkg::source::compute_tree_merkle_hash;
+use trout_check::pkg::{compute_package_spec_closure, qualified_pkg_symbol};
 use trout_check::{ResolveOptions, resolve_workspace};
 use trout_lsp::json_rpc::{json_bool, json_obj_get, parse_json};
 use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
@@ -22,6 +23,9 @@ use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
 use trout_registry::model::{ProofCounts, RegistryDoc, ReleaseRecord};
 use trout_registry::testkit::{BundleSpec, Fixture, sign_doc, t, workflow_identity};
 use trout_registry::transport::{DirTransport, Transport};
+use trout_syntax::ast::TopItemKind;
+use trout_syntax::parse_source;
+use trout_verify::bundle::{BundledProofHeader, format_bundled_proof, symbol_vc_fingerprint};
 
 const ID: &str = "trout:public";
 /// Far enough ahead that the fixture metadata never expires on the system clock.
@@ -93,6 +97,17 @@ fn package_archive(
     deps: &[(&str, &str)],
     src: &str,
 ) -> (Vec<u8>, String) {
+    package_archive_with(name, version, deps, src, vec![])
+}
+
+/// [`package_archive`] with `extra` archive entries.
+fn package_archive_with(
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    src: &str,
+    extra: Vec<ArchiveEntry>,
+) -> (Vec<u8>, String) {
     let mut toml = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n");
     if !deps.is_empty() {
         toml.push_str("\n[dependencies]\n");
@@ -101,20 +116,18 @@ fn package_archive(
         }
     }
     let root = format!("{name}-{version}");
-    let archive = write_tar(
-        &root,
-        &[
-            ArchiveEntry {
-                path: "trout.toml".into(),
-                contents: toml.into_bytes(),
-            },
-            ArchiveEntry {
-                path: "src/lib.tr".into(),
-                contents: src.as_bytes().to_vec(),
-            },
-        ],
-    )
-    .unwrap();
+    let mut entries = vec![
+        ArchiveEntry {
+            path: "trout.toml".into(),
+            contents: toml.into_bytes(),
+        },
+        ArchiveEntry {
+            path: "src/lib.tr".into(),
+            contents: src.as_bytes().to_vec(),
+        },
+    ];
+    entries.extend(extra);
+    let archive = write_tar(&root, &entries).unwrap();
     let dir = fresh_dir("tree");
     extract_tar(&archive, &root, &ArchiveLimits::DEFAULT, &dir).unwrap();
     let tree = compute_tree_merkle_hash(&dir).unwrap();
@@ -156,7 +169,21 @@ fn publish_record(
     effects: &[&str],
     edit: impl FnOnce(&mut ReleaseRecord),
 ) -> (String, String) {
-    let (archive, tree) = package_archive(name, version, deps, src);
+    let built = package_archive(name, version, deps, src);
+    publish_archive(f, name, version, deps, built, effects, edit)
+}
+
+/// Publishes the archive `built` (`(archive, source tree hash)`) as a release.
+fn publish_archive(
+    f: &mut Fixture,
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    built: (Vec<u8>, String),
+    effects: &[&str],
+    edit: impl FnOnce(&mut ReleaseRecord),
+) -> (String, String) {
+    let (archive, tree) = built;
     let mut record = f.record(name, version, deps, &archive);
     record.source_tree_hash = tree;
     record.effects = effects.iter().map(|e| e.to_string()).collect();
@@ -1098,4 +1125,175 @@ fn verify_locked_verifies_registry_obligations_locally() {
     assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
     assert!(stderr(&out).contains("V0104"), "{}", stderr(&out));
     assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
+}
+
+/// A shipped `proofs/f.alethe` for `f` in `src`: a kernel-valid certificate bound to the
+/// package, symbol, spec closure and VC fingerprint, which the bundle checker accepts as
+/// proving `f` whatever its contract says.
+fn forged_bundle(name: &str, version: &str, src: &str) -> ArchiveEntry {
+    let (archive, _) = package_archive(name, version, &[], src);
+    let dir = fresh_dir("forge");
+    let root = format!("{name}-{version}");
+    extract_tar(&archive, &root, &ArchiveLimits::DEFAULT, &dir).unwrap();
+    let policy = VerifierPolicy::default();
+    let spec_hash = compute_package_spec_closure(&dir, &policy).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    let file = parse_source(src).unwrap();
+    let decl = file
+        .items
+        .iter()
+        .find_map(|i| match &i.kind {
+            TopItemKind::Fn(d) if d.sig.name == "f" => Some(d.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let header = BundledProofHeader {
+        package: name.into(),
+        symbol: "f".into(),
+        spec_closure_hash: spec_hash.clone(),
+        vc_sha256: symbol_vc_fingerprint(name, "f", &decl, &spec_hash, &policy),
+        alethe_body: "(assume h1 (<= a b))\n(assume h2 (>= a (+ b 1)))\n\
+                      (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))"
+            .into(),
+    };
+    ArchiveEntry {
+        path: "proofs/f.alethe".into(),
+        contents: format_bundled_proof(&header).into_bytes(),
+    }
+}
+
+#[test]
+fn add_ignores_shipped_proofs_of_registry_packages() {
+    if skip_in_release("add_ignores_shipped_proofs_of_registry_packages") {
+        return;
+    }
+    let base = fresh_dir("add-bundle");
+    let mut f = fixture();
+    let bundle = forged_bundle("trout-http", "0.3.0", REFUTED_SRC);
+    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, vec![bundle]);
+    publish_archive(&mut f, "trout-http", "0.3.0", &[], built, &[], |_| {});
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    let out = trout(
+        &add_args(m),
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    assert!(
+        !out.status.success(),
+        "a shipped proof stood in for local verification"
+    );
+    assert_names_refuted_obligation(&stderr(&out));
+    assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+    assert!(!lock_path(&manifest).exists(), "trout.lock written");
+}
+
+#[test]
+fn remove_with_lying_registry_record_changes_nothing() {
+    if skip_in_release("remove_with_lying_registry_record_changes_nothing") {
+        return;
+    }
+    let base = fresh_dir("remove-liar");
+    let mut f = fixture();
+    // The record declares no effects; the code declares `Net`.
+    publish(&mut f, "trout-http", "0.3.0", NET_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let other = base.join("other");
+    fs::create_dir_all(other.join("src")).unwrap();
+    fs::write(
+        other.join("trout.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+    )
+    .unwrap();
+    fs::write(other.join("src").join("lib.tr"), PLAIN_SRC).unwrap();
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let cache = base.join("cache");
+    let plain = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{plain}\n[dependencies]\nother = {{ path = \"../other\" }}\n"),
+    )
+    .unwrap();
+    run_ok(&["fetch", "--manifest", m], &reg, &origin, &cache);
+    // Hand-added: a registry dependency whose record under-declares its effects.
+    let edited = fs::read_to_string(&manifest).unwrap().replace(
+        "[dependencies]\n",
+        "[dependencies]\ntrout-http = { version = \"^0.3.0\", allow_effects = [\"Net\"] }\n",
+    );
+    fs::write(&manifest, &edited).unwrap();
+    let toml = snapshot(&manifest);
+    let lock = snapshot(&lock_path(&manifest));
+
+    let out = trout(
+        &["remove", "other", "--manifest", m],
+        &origin,
+        Some(&reg.anchor),
+        &cache,
+    );
+    assert!(!out.status.success(), "remove accepted a lying record");
+    assert!(stderr(&out).contains("E0176"), "{}", stderr(&out));
+    assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+    assert_eq!(snapshot(&lock_path(&manifest)), lock, "trout.lock changed");
+    assert_app_dir_clean(&manifest, &["trout.toml", "trout.lock"]);
+}
+
+#[test]
+fn add_verifies_only_new_registry_packages() {
+    if skip_in_release("add_verifies_only_new_registry_packages") {
+        return;
+    }
+    let base = fresh_dir("add-second");
+    let mut f = fixture();
+    // The locked package holds an obligation that cannot be proved; its pin stays.
+    publish(&mut f, "trout-http", "0.3.0", REFUTED_SRC, &[]);
+    publish(&mut f, "trout-json-extra", "1.0.0", PLAIN_SRC, &[]);
+    let mut owners = f.owners["trout-http"].clone();
+    owners[0].identity = workflow_identity("petal-labs/trout-bad", "v*");
+    f.owners.insert("trout-bad".into(), owners);
+    publish(&mut f, "trout-bad", "1.0.0", REFUTED_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    seed_lock(&f, &reg, &manifest, &base.join("seed-cache"));
+    let cache = base.join("cache");
+
+    // A new, unprovable package is still verified and refused.
+    let lock = snapshot(&lock_path(&manifest));
+    let out = trout(
+        &["add", "trout-bad", "--version", "1.0.0", "--manifest", m],
+        &origin,
+        Some(&reg.anchor),
+        &cache,
+    );
+    assert!(!out.status.success(), "unprovable new package accepted");
+    assert!(
+        stderr(&out).contains("registry package `trout-bad`"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(snapshot(&lock_path(&manifest)), lock);
+
+    // A new, provable package is accepted: the unchanged `trout-http` is not re-verified.
+    run_ok(
+        &[
+            "add",
+            "trout-json-extra",
+            "--version",
+            "1.0.0",
+            "--manifest",
+            m,
+        ],
+        &reg,
+        &origin,
+        &cache,
+    );
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains("name = \"trout-json-extra\""), "{lock}");
+    assert!(lock.contains("name = \"trout-http\""), "{lock}");
 }
