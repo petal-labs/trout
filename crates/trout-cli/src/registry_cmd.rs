@@ -18,8 +18,8 @@ use trout_registry::encoding::{Clock, SystemClock, b64_encode, format_time};
 use trout_registry::error::ErrorKind;
 use trout_registry::feed;
 use trout_registry::intake::{
-    AdmitOutcome, Candidate, DEFAULT_WORKFLOW, Registration, admit_signed, listed_names,
-    load_feed_root, load_index, load_registration, register_check,
+    AdmitOutcome, Candidate, DEFAULT_WORKFLOW, Registration, YankFile, admit_signed,
+    expired_claims, listed_names, load_feed_root, load_index, load_registration, register_check,
 };
 use trout_registry::model::{KeySet, ReleaseRecord, RootDoc};
 use trout_registry::name::PackageName;
@@ -41,6 +41,8 @@ const USAGE: &str = "usage:\n\
     \x20 trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N\n\
     \x20 trout registry refresh --feed DIR --expected-generation N [--expected-feed-digest D]\n\
     \x20 trout registry generation --feed DIR   (prints the generation, then `feed-digest D`)\n\
+    \x20 trout registry expired-claims --feed DIR --registrations DIR   (prints a JSON list of names)\n\
+    \x20 trout registry yanks --file PATH   (validates a .trout/yanks.toml, prints canonical JSON)\n\
     (apply and refresh sign with the index key in the TROUT_INDEX_KEY environment variable)";
 
 /// The environment variable holding the index key for `apply` and `refresh`.
@@ -134,6 +136,8 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
         (Some("apply"), _) => apply_cmd(&args[1..]),
         (Some("refresh"), _) => refresh_cmd(&args[1..]),
         (Some("generation"), _) => generation_cmd(&args[1..]),
+        (Some("expired-claims"), _) => expired_claims_cmd(&args[1..]),
+        (Some("yanks"), _) => yanks_cmd(&args[1..]),
         (Some("root"), Some(other)) => {
             fail_usage(format!("unknown subcommand `trout registry root {other}`"))
         }
@@ -838,6 +842,69 @@ fn generation_cmd(args: &[String]) -> Result<(), Failure> {
     let feed_dir = Path::new(require(&f, "--feed", "generation")?);
     println!("{}", feed::current_generation(feed_dir)?);
     println!("feed-digest {}", feed::feed_digest(feed_dir)?);
+    Ok(())
+}
+
+/// Prints, as a canonical JSON array, the pending claims in `--registrations` that are
+/// not listed in the feed and are at least 30 days old
+/// (`trout_registry::intake::expired_claims`).
+fn expired_claims_cmd(args: &[String]) -> Result<(), Failure> {
+    let cmd = "expired-claims";
+    let f = flags(args, cmd, &["--feed", "--registrations"])?;
+    let feed_dir = Path::new(require(&f, "--feed", cmd)?);
+    let registrations = Path::new(require(&f, "--registrations", cmd)?);
+    let names = expired_claims(feed_dir, registrations, SystemClock.now())?;
+    let list = trout_registry::json::Value::Array(
+        names.into_iter().map(trout_registry::json::s).collect(),
+    );
+    print!("{}", String::from_utf8_lossy(&list.to_document_bytes()));
+    Ok(())
+}
+
+/// The largest `.trout/yanks.toml` that `trout registry yanks` reads.
+const MAX_YANKS_BYTES: u64 = 64 * 1024;
+
+/// Parses and validates a `.trout/yanks.toml` (`trout_registry::intake::YankFile`) and
+/// prints its entries as a canonical JSON array of `{"reason","version"}` objects, sorted
+/// by version.
+fn yanks_cmd(args: &[String]) -> Result<(), Failure> {
+    use std::io::Read as _;
+    let cmd = "yanks";
+    let f = flags(args, cmd, &["--file"])?;
+    let path = require(&f, "--file", cmd)?;
+    let file = fs::File::open(path).or_else(|e| fail(format!("cannot read `{path}`: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_YANKS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .or_else(|e| fail(format!("cannot read `{path}`: {e}")))?;
+    if bytes.len() as u64 > MAX_YANKS_BYTES {
+        return fail(format!("`{path}` is larger than {MAX_YANKS_BYTES} bytes"));
+    }
+    let Ok(text) = String::from_utf8(bytes) else {
+        return fail(format!("`{path}` is not valid UTF-8"));
+    };
+    let parsed = YankFile::parse(&text)?;
+    let list = trout_registry::json::Value::Array(
+        parsed
+            .yanked
+            .iter()
+            .map(|e| {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "version".to_string(),
+                    trout_registry::json::s(e.version.as_str()),
+                );
+                m.insert(
+                    "reason".to_string(),
+                    trout_registry::json::s(e.reason.as_str()),
+                );
+                trout_registry::json::Value::Object(m)
+            })
+            .collect(),
+    );
+    // Reasons are validated (no control, separator or bidi characters), so the canonical
+    // bytes are safe to print as they are.
+    print!("{}", String::from_utf8_lossy(&list.to_document_bytes()));
     Ok(())
 }
 

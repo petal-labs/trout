@@ -1186,6 +1186,54 @@ fn stage_only_matches_dry_run_archive() {
 // Admission: `trout registry verify-release | register-check | admit`
 // ---------------------------------------------------------------------------
 
+/// `trout registry yanks` validates a `.trout/yanks.toml` with the library parser and
+/// prints its entries as canonical JSON for the index workflows.
+#[test]
+fn registry_yanks_validates_and_prints_json() {
+    let dir = scratch("registry-yanks");
+    let file = dir.join("yanks.toml");
+    let file_arg = file.to_str().unwrap().to_string();
+    let run = |text: &[u8]| {
+        fs::write(&file, text).unwrap();
+        registry(&dir, &["yanks", "--file", &file_arg])
+    };
+
+    let ok = run(
+        "# owner requests\n[[yanked]]\nversion = \"0.10.0\"\nreason = \"says \\\"hi\\\" caf\u{e9}\"\n\n\
+          [[yanked]]\nversion = \"0.2.0\"\nreason = 'broken'\n"
+            .as_bytes(),
+    );
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    assert_eq!(
+        stdout(&ok),
+        "[{\"reason\":\"broken\",\"version\":\"0.2.0\"},\
+         {\"reason\":\"says \\\"hi\\\" caf\u{e9}\",\"version\":\"0.10.0\"}]\n"
+    );
+    let empty = run(b"");
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert_eq!(stdout(&empty), "[]\n");
+
+    let too_large = vec![b'#'; 64 * 1024 + 1];
+    for bad in [
+        b"[other]\nx = 1\n".as_slice(),
+        b"[[yanked]]\nversion = \"0.1.0\"\n",
+        b"[[yanked]]\nversion = \"0.1.0\"\nreason = \"a\"\nextra = \"b\"\n",
+        b"[[yanked]]\nversion = \"v0.1.0\"\nreason = \"a\"\n",
+        b"[[yanked]]\nversion = \"0.1.0\"\nreason = \"a\\u202e\"\n",
+        b"[[yanked]]\nversion = \"0.1.0\"\nreason = \"a\"\n[[yanked]]\nversion = \"0.1.0\"\nreason = \"b\"\n",
+        b"[[yanked]]\nversion = \"0.1.0\"\nreason = \"\xff\"\n",
+        too_large.as_slice(),
+    ] {
+        let out = run(bad);
+        assert!(!out.status.success(), "accepted {:?}", String::from_utf8_lossy(bad));
+        assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+        assert!(stderr(&out).starts_with("error"), "{}", stderr(&out));
+    }
+    let missing = registry(&dir, &["yanks", "--file", "no-such-file.toml"]);
+    assert!(!missing.status.success());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 mod admission {
     use super::*;
     use std::collections::BTreeMap;
@@ -2367,6 +2415,46 @@ mod admission {
             assert!(!raw.contains(c), "raw U+{:04X} in stdout", c as u32);
         }
         assert!(raw.contains("\\u202e") && raw.contains("\\u007f"), "{raw}");
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    /// `trout registry expired-claims` lists the unlisted claims at least 30 days old.
+    #[test]
+    fn expired_claims_cli() {
+        let s = Setup::new("expired-claims");
+        let now = SystemClock.now();
+        s.register_at("stale-one", REPO, now - 31 * 86_400);
+        s.register_at("fresh-one", "petal-labs/fresh-one", now - 86_400);
+        s.register_at("listed-old", "petal-labs/listed-old", now - 40 * 86_400);
+        let listed = s.feed.join("index/li/st/listed-old.json");
+        fs::create_dir_all(listed.parent().unwrap()).unwrap();
+        fs::write(&listed, b"{}\n").unwrap();
+        let run = || {
+            registry(
+                &s.base,
+                &[
+                    "expired-claims",
+                    "--feed",
+                    s.feed.to_str().unwrap(),
+                    "--registrations",
+                    s.regs.to_str().unwrap(),
+                ],
+            )
+        };
+        let out = run();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), "[\"stale-one\"]\n");
+
+        fs::remove_file(s.regs.join("stale-one.json")).unwrap();
+        let out = run();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), "[]\n");
+
+        // A malformed claim fails the command rather than being skipped silently.
+        fs::write(s.regs.join("broken.json"), b"{}\n").unwrap();
+        let out = run();
+        assert!(!out.status.success());
+        assert!(stdout(&out).is_empty(), "{}", stdout(&out));
         fs::remove_dir_all(&s.base).unwrap();
     }
 }
