@@ -908,6 +908,7 @@ dependencies = [
  "trout-llvm",
  "trout-lsp",
  "trout-mir",
+ "trout-registry",
  "trout-runtime",
  "trout-syntax",
  "trout-verify",

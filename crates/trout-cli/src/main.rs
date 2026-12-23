@@ -3,6 +3,7 @@
 mod doc_cmd;
 mod native;
 mod pkg_cmd;
+mod publish_cmd;
 mod setup_cmd;
 mod spec_lock;
 
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args[0] == "-V" || args[0] == "--version" {
-        println!("trout {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", publish_cmd::toolchain_string());
         return ExitCode::SUCCESS;
     }
 
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         "update" => pkg_cmd::cmd_update(&args[1..]),
         "fetch" => pkg_cmd::cmd_fetch(&args[1..]),
         "vendor" => pkg_cmd::cmd_vendor(&args[1..]),
+        "publish" => publish_cmd::cmd_publish(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -89,6 +91,7 @@ fn print_usage() {
          \x20 trout update [pkg...] [--manifest trout.toml] [--offline] [--json]\n\
          \x20 trout fetch [--manifest trout.toml] [--locked] [--offline] [--cache-dir DIR] [--json]\n\
          \x20 trout vendor [--manifest trout.toml] [-o DIR] [--locked] [--offline] [--json]\n\
+         \x20 trout publish --dry-run [--json] [--out DIR] [--manifest trout.toml] [-p PKG]\n\
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\

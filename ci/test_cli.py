@@ -14,6 +14,7 @@ PREFIX = EXAMPLES / "prefix_sums"
 SPEC = PREFIX / "prefix.spec.tr"
 IMPL = PREFIX / "prefix.tr"
 MUTANTS = EXAMPLES / "mutants"
+PUBLISH_DEMO = ROOT / "crates/trout-cli/tests/fixtures/publish/pub-demo"
 
 
 def run(*args, cwd=ROOT, status=0):
@@ -68,6 +69,7 @@ class CliContracts(unittest.TestCase):
             "query_proof": invoke("query", "proof", SPEC, IMPL),
             "query_trust": invoke("query", "trust-audit", self.taint),
             "query_layout": invoke("query", "layout", planner / "planner.spec.tr", planner / "planner.tr"),
+            "publish_dry_run": invoke("publish", "--dry-run", "--manifest", PUBLISH_DEMO / "trout.toml"),
         }
         return schema(cases)
 
