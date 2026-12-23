@@ -576,8 +576,10 @@ trout registry init --feed DIR --key FILE
   be expired, and `FILE` must hold its one index key (threshold 1). The key file is
   loaded like `root sign --key`: a regular file with mode `0600`, never printed.
 - It refuses (`Publish`, `E0520`) and changes nothing when the feed already has
-  `registry.json`, `registry.json.sig` or any version list. Continue such a feed with
-  `apply` or `refresh`.
+  `registry.json` or any version list. Continue such a feed with `apply` or `refresh`.
+- A `registry.json.sig` without `registry.json` (and without version lists) is left over
+  from an interrupted `trout registry init`. `init` refuses (`Publish`) and says so:
+  remove the `.sig` and run `init` again.
 - It writes `registry.json` at generation 1, with no blob routes, naming the current root
   version and expiring 7 days later, signed with the index key. It takes the feed lock and
   uses the same staged, client-verified move as `apply` (the `.sig` first, then the

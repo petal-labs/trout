@@ -13,7 +13,7 @@ use trout_registry::client::RegistryClient;
 use trout_registry::encoding::{FixedClock, UnixTime};
 use trout_registry::feed::{
     ApplyFault, Change, apply, apply_with_fault, current_generation, feed_digest, init,
-    load_changes, refresh, refresh_with_digest,
+    init_with_fault, load_changes, refresh, refresh_with_digest,
 };
 use trout_registry::intake::{Candidate, DEFAULT_WORKFLOW, GITHUB_ISSUER, Registration};
 use trout_registry::model::{Authorization, IdentityKind, IndexDoc, RegistryDoc};
@@ -1256,7 +1256,7 @@ fn init_refuses_a_feed_that_has_a_registry() {
     assert!(e.to_string().contains("apply"), "{e}");
     assert_eq!(env.snapshot(), before);
 
-    // Only one of the two files is enough to refuse.
+    // Either file alone is refused (a lone .sig as an interrupted init).
     for (label, present) in [
         ("init-only-doc", "registry.json"),
         ("init-only-sig", "registry.json.sig"),
@@ -1341,4 +1341,54 @@ fn init_key_file_must_be_private() {
         ErrorKind::Key
     );
     assert!(!env.feed.join("registry.json").exists());
+}
+
+#[test]
+fn an_interrupted_init_is_explained_and_recoverable() {
+    let env = bare_feed("init-interrupted", Fixture::new());
+    let e = init_with_fault(
+        &env.feed,
+        &index_key(),
+        now(),
+        ApplyFault::AfterNewSig("registry.json".into()),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Transport, "{e}");
+    assert!(env.feed.join("registry.json.sig").exists());
+    assert!(!env.feed.join("registry.json").exists());
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+    // Nothing reads the half-written feed.
+    assert!(current_generation(&env.feed).is_err());
+
+    let before = env.snapshot();
+    let e = init(&env.feed, &index_key(), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Publish, "{e}");
+    assert!(
+        e.to_string().contains(
+            "`registry.json.sig` is left over from an interrupted `trout registry init`; \
+             remove it and run init again"
+        ),
+        "{e}"
+    );
+    assert!(!e.to_string().contains("apply"), "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    fs::remove_file(env.feed.join("registry.json.sig")).unwrap();
+    assert_eq!(init(&env.feed, &index_key(), now()).unwrap(), 1);
+    assert_eq!(current_generation(&env.feed).unwrap(), 1);
+    env.client(now()).refresh_registry().unwrap();
+}
+
+#[test]
+fn init_refuses_an_index_threshold_above_one() {
+    let mut fixture = Fixture::new();
+    fixture.root.index_keys.threshold = 2;
+    fixture.root.index_keys.keys.push(ed_pub(&ed_key(11)));
+    fixture.write_root();
+    let env = bare_feed("init-threshold", fixture);
+    let before = env.snapshot();
+    let e = init(&env.feed, &index_key(), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    assert!(e.to_string().contains("requires 2 index signatures"), "{e}");
+    assert_eq!(env.snapshot(), before);
 }

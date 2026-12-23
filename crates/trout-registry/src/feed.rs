@@ -115,6 +115,8 @@ pub enum ApplyFault {
     RegistryChangedBeforeReplace,
     /// Fail after the transition `.sig` of the named document is installed.
     AfterTransitionSig(String),
+    /// Fail after the `.sig` of the named new document is installed, before the document.
+    AfterNewSig(String),
     /// Fail after the named document is renamed into place.
     AfterDoc(String),
     /// Fail after the final `.sig` of the named document is renamed into place.
@@ -125,6 +127,7 @@ pub enum ApplyFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     TransitionSig,
+    NewSig,
     Doc,
     FinalSig,
 }
@@ -156,6 +159,7 @@ impl Hooks {
         #[cfg(feature = "testkit")]
         self.hit(match step {
             Step::TransitionSig => ApplyFault::AfterTransitionSig(rel.into()),
+            Step::NewSig => ApplyFault::AfterNewSig(rel.into()),
             Step::Doc => ApplyFault::AfterDoc(rel.into()),
             Step::FinalSig => ApplyFault::AfterFinalSig(rel.into()),
         })?;
@@ -901,6 +905,21 @@ fn apply_hooked(
 /// expires at `now` + 7 days. It is written under the feed lock through the same staged,
 /// client-verified move as [`apply`]: the `.sig` first, then the document.
 pub fn init(feed: &Path, key: &SigningKey, now: UnixTime) -> Result<u64> {
+    init_hooked(feed, key, now, &Hooks::default())
+}
+
+/// [`init`] with an injected failure, for crash-safety tests.
+#[cfg(feature = "testkit")]
+pub fn init_with_fault(
+    feed: &Path,
+    key: &SigningKey,
+    now: UnixTime,
+    fault: ApplyFault,
+) -> Result<u64> {
+    init_hooked(feed, key, now, &Hooks { fault: Some(fault) })
+}
+
+fn init_hooked(feed: &Path, key: &SigningKey, now: UnixTime, hooks: &Hooks) -> Result<u64> {
     let feed = fs::canonicalize(feed).map_err(|e| io_err("resolve", feed, e))?;
     let Some(parent) = feed.parent() else {
         return err(
@@ -910,17 +929,15 @@ pub fn init(feed: &Path, key: &SigningKey, now: UnixTime) -> Result<u64> {
     };
     let _lock = FeedLock::take(parent)?;
     let (_, root) = load_feed_roots(&feed)?;
-    for rel in [REGISTRY_PATH.to_string(), format!("{REGISTRY_PATH}.sig")] {
-        if existing(&feed, &rel)?.is_some() {
-            return err(
-                ErrorKind::Publish,
-                format!(
-                    "the feed already has `{rel}`; init writes only a new feed's first \
-                     registry.json, so continue this feed with `trout registry apply` or \
-                     `trout registry refresh`"
-                ),
-            );
-        }
+    if existing(&feed, REGISTRY_PATH)?.is_some() {
+        return err(
+            ErrorKind::Publish,
+            format!(
+                "the feed already has `{REGISTRY_PATH}`; init writes only a new feed's first \
+                 registry.json, so continue this feed with `trout registry apply` or \
+                 `trout registry refresh`"
+            ),
+        );
     }
     if let Some(name) = listed_names(&feed)?.into_iter().next() {
         return err(
@@ -929,6 +946,16 @@ pub fn init(feed: &Path, key: &SigningKey, now: UnixTime) -> Result<u64> {
                 "the feed already has a version list (`{name}`); init writes only a new \
                  feed's first registry.json, so continue this feed with `trout registry \
                  apply` or `trout registry refresh`"
+            ),
+        );
+    }
+    // A `.sig` alone is what an init that stopped between its two renames leaves.
+    if existing(&feed, &format!("{REGISTRY_PATH}.sig"))?.is_some() {
+        return err(
+            ErrorKind::Publish,
+            format!(
+                "`{REGISTRY_PATH}.sig` is left over from an interrupted `trout registry \
+                 init`; remove it and run init again"
             ),
         );
     }
@@ -949,7 +976,7 @@ pub fn init(feed: &Path, key: &SigningKey, now: UnixTime) -> Result<u64> {
         root: &root,
         live: None,
     };
-    commit(&target, &plan, now, &Hooks::default())?;
+    commit(&target, &plan, now, hooks)?;
     Ok(doc.generation)
 }
 
@@ -1423,6 +1450,7 @@ fn commit(target: &Target<'_>, plan: &Plan, now: UnixTime, hooks: &Hooks) -> Res
             }
             None => {
                 rename_into(&tree.join(&sig_rel), feed, &sig_rel)?;
+                hooks.after_step(Step::NewSig, rel)?;
                 rename_into(&tree.join(rel), feed, rel)?;
                 hooks.after_step(Step::Doc, rel)?;
             }
