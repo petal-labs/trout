@@ -242,7 +242,9 @@ fn is_own_module(file: &SourceFile, own: &str) -> bool {
 /// what the checker loaded, so unreachable shipped files do not count). Each declaration
 /// is read on its own, so functions sharing a name cannot hide each other. `@test` and
 /// `@sim_test` functions ship as source but are not part of what consumers call; standard
-/// library and dependency modules are not this package's code.
+/// library and dependency modules are not this package's code. Only ambient effects are
+/// kept: `Alloc(pool)` and effect variables of polymorphic signatures are not capabilities
+/// a consumer grants, and the registry rejects any other name in `effects`.
 fn own_effects(files: &[SourceFile], own: &str) -> Vec<String> {
     let mut names = BTreeSet::new();
     for file in files.iter().filter(|f| is_own_module(f, own)) {
@@ -267,7 +269,10 @@ fn own_effects(files: &[SourceFile], own: &str) -> Vec<String> {
             }
         }
     }
-    names.into_iter().collect()
+    names
+        .into_iter()
+        .filter(|n| TroutManifest::is_ambient_effect(n))
+        .collect()
 }
 
 /// Refuses test-function names that could hide a shipped function: a test name declared by
@@ -1157,15 +1162,15 @@ mod tests {
     }
 
     #[test]
-    fn own_effects_union_every_declaration() {
+    fn own_effects_union_every_ambient_declaration() {
         let own = module(
-            "struct A {}\n\nstruct B {}\n\nimpl A {\n    fn run() -> i64 ! Net {\n        1\n    }\n}\n\nimpl B {\n    fn run() -> i64 {\n        2\n    }\n}\n\nfn alloc(mut p: @stack) -> i64 ! Alloc(p) {\n    0\n}\n\n@test\nfn t() ! IO {\n    assert(1 == 1)\n}\n",
+            "struct A {}\n\nstruct B {}\n\nimpl A {\n    fn run() -> i64 ! Net {\n        1\n    }\n}\n\nimpl B {\n    fn run() -> i64 {\n        2\n    }\n}\n\nfn alloc(mut p: @stack) -> i64 ! Alloc(p) {\n    0\n}\n\nfn apply[!E](f: fn() -> i64 ! E) -> i64 ! E {\n    f()\n}\n\n@test\nfn t() ! IO {\n    assert(1 == 1)\n}\n",
             Some("app"),
             false,
         );
         let dep = module("fn d() -> i64 ! FS {\n    0\n}\n", Some("dep"), false);
         let std = module("fn s() -> i64 ! Mem {\n    0\n}\n", None, true);
-        assert_eq!(own_effects(&[own, dep, std], "app"), vec!["Alloc", "Net"]);
+        assert_eq!(own_effects(&[own, dep, std], "app"), vec!["Net"]);
     }
 
     #[test]

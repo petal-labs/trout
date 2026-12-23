@@ -631,3 +631,47 @@ fn own_extern_with_package_like_name_is_counted() {
     };
     assert!(effects.iter().any(|e| json_str(e) == Some("FFI")));
 }
+
+const NON_AMBIENT_LIB: &str = "pub fn fill(mut p: @stack) -> i64 ! Alloc(p) {
+    0
+}
+
+pub fn apply[!E](x: i64, f: fn(i64) -> i64 ! E) -> i64 ! E {
+    f(x)
+}
+
+pub fn ping(x: i64) -> i64 ! Net {
+    x
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@test
+fn adds() {
+    assert(add(1, 2) == 3)
+}
+";
+
+/// `Alloc(p)` and effect variables are declared effects but not ambient ones. The registry
+/// accepts only ambient names in `effects`, so they must not reach the record.
+#[test]
+fn non_ambient_effects_are_not_published() {
+    if skip_without_cvc5("non_ambient_effects_are_not_published") {
+        return;
+    }
+    let dir = package_with("non-ambient-effects", "", NON_AMBIENT_LIB);
+    let dist = dir.parent().unwrap().join("dist");
+    let out = publish(&dir, &["--dry-run", "--out", dist.to_str().unwrap()]);
+    assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+    let bytes = fs::read(dist.join("trust-demo-0.1.0.record.json")).unwrap();
+    let record = trout_registry::model::ReleaseRecord::parse(&bytes).expect("record parses");
+    assert_eq!(record.effects, vec!["Net".to_string()]);
+    assert!(
+        record
+            .effects
+            .iter()
+            .all(|e| trout_check::manifest::TroutManifest::is_ambient_effect(e))
+    );
+}
