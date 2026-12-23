@@ -347,8 +347,19 @@ fn collect_sources(dir: &Path, rel: &str, out: &mut Vec<ArchiveEntry>) -> Result
     Ok(())
 }
 
+/// The largest archive `stage` produces, in bytes of the whole `.tar` (headers and padding
+/// included): 64 MiB, the same cap trout-index intake applies to the release asset and
+/// `trout registry apply` applies when it reads the archive.
+pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Collects the shipped files of `pkg_dir`, builds the archive and the dependency list.
+/// Refuses an archive larger than [`MAX_ARCHIVE_BYTES`].
 pub fn stage(pkg_dir: &Path) -> Result<Staged> {
+    stage_with_limit(pkg_dir, MAX_ARCHIVE_BYTES)
+}
+
+/// [`stage`] with an archive size limit of `max_archive_bytes`.
+pub(crate) fn stage_with_limit(pkg_dir: &Path, max_archive_bytes: u64) -> Result<Staged> {
     let manifest_text = rewrite_manifest(pkg_dir)?;
     let manifest = parse_manifest(&manifest_text, &pkg_dir.join(MANIFEST))?;
     PackageName::parse(&manifest.package_name)
@@ -394,6 +405,13 @@ pub fn stage(pkg_dir: &Path) -> Result<Staged> {
 
     let root_name = format!("{}-{}", manifest.package_name, manifest.version);
     let archive = write_tar(&root_name, &files)?;
+    let size = archive.len() as u64;
+    if size > max_archive_bytes {
+        return publish_err(format!(
+            "the archive of {root_name} is {size} bytes; the registry accepts at most \
+             {max_archive_bytes} bytes (headers and padding included)"
+        ));
+    }
     let archive_sha256 = trout_kernel::sha256_hex(&archive);
 
     let mut dependencies: Vec<Dependency> = manifest
@@ -668,6 +686,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// The whole `.tar` (headers and padding included) is bounded like intake's asset cap.
+    #[test]
+    fn stage_refuses_an_archive_over_the_size_limit() {
+        assert_eq!(MAX_ARCHIVE_BYTES, 64 * 1024 * 1024);
+        let dir = scratch("size-limit");
+        populate(&dir);
+        let len = stage(&dir).unwrap().archive.len() as u64;
+        assert!(stage_with_limit(&dir, len).is_ok());
+        let e = stage_with_limit(&dir, len - 1).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        assert!(e.message.contains(&format!("{len} bytes")), "{}", e.message);
+        assert!(e.message.contains(&format!("{}", len - 1)), "{}", e.message);
+    }
+
     #[test]
     fn stage_rejects_symlinks() {
         use std::os::unix::fs::symlink;

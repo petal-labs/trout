@@ -200,8 +200,9 @@ fn spki_der(cert: &Certificate) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// Checks that `issuer` signed `child_der`.
-fn signed_by(child_der: &[u8], child: &Certificate, issuer: &Certificate) -> bool {
+/// Checks that `issuer` signed `child_der`: the child's issuer name equals the issuer's
+/// subject name and the issuer's key verifies the signature.
+pub(crate) fn signed_by(child_der: &[u8], child: &Certificate, issuer: &Certificate) -> bool {
     let (Some(tbs), Some(key)) = (first_inner_tlv(child_der), spki_der(issuer)) else {
         return false;
     };

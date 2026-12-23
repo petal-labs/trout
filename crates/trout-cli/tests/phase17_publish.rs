@@ -950,6 +950,14 @@ fn init_workflow_writes_template_once() {
     );
     assert!(text.contains(ISSUER_LINE), "{text}");
     assert!(!text.contains("<owner>"), "{text}");
+    assert!(
+        text.contains("workflow path you register with trout-index must be this file's path"),
+        "{text}"
+    );
+    assert!(
+        template().contains("The workflow path registered with trout-index must match"),
+        "template header"
+    );
 
     // A second run refuses to overwrite, even an edited file.
     fs::write(&workflow, "edited\n").unwrap();
@@ -1004,6 +1012,81 @@ fn init_workflow_writes_template_once() {
         format!("{text}{}", stderr(&out)).contains("git remote get-url origin"),
         "{text}"
     );
+}
+
+/// A git repository at `scratch/<label>/repo` whose package sits in `repo/pkgs/pub-demo`.
+fn package_in_subdir(label: &str) -> (PathBuf, PathBuf) {
+    let repo = scratch(label).join("repo");
+    let pkg = repo.join("pkgs/pub-demo");
+    copy_tree(&fixture_dir(), &pkg);
+    git(&repo, &["init", "-q"]);
+    (repo, pkg)
+}
+
+#[test]
+fn init_workflow_refuses_a_package_below_the_repository_root() {
+    let (repo, pkg) = package_in_subdir("init-subdir");
+    let out = publish(&pkg, &["--init-workflow"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("repository root"), "{err}");
+    assert!(!pkg.join(".github").exists() && !repo.join(".github").exists());
+
+    // The same package named through `--manifest` from the repository root.
+    let out = publish(
+        &repo,
+        &["--init-workflow", "--manifest", "pkgs/pub-demo/trout.toml"],
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("repository root"), "{}", stderr(&out));
+    assert!(!pkg.join(".github").exists() && !repo.join(".github").exists());
+
+    // At the repository root it writes the workflow.
+    let root = package("init-at-root");
+    git(&root, &["init", "-q"]);
+    let out = publish(&root, &["--init-workflow"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(root.join(".github/workflows/publish.yml").is_file());
+}
+
+#[test]
+fn yank_refuses_a_package_below_the_repository_root() {
+    let (_repo, pkg) = package_in_subdir("yank-subdir");
+    let out = publish(&pkg, &["--yank", "0.1.0", "--reason", "broken"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("repository root"), "{}", stderr(&out));
+    assert!(!pkg.join(".trout").exists());
+    let out = publish(&pkg, &["--unyank", "0.1.0"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("repository root"), "{}", stderr(&out));
+
+    // A workspace member is refused too, even when the workspace is the repository root.
+    let ws = scratch("yank-workspace").join("ws");
+    copy_tree(&fixture_dir(), &ws.join("pub-demo"));
+    fs::write(
+        ws.join("trout.toml"),
+        "[workspace]\nmembers = [\"pub-demo\"]\n",
+    )
+    .unwrap();
+    git(&ws, &["init", "-q"]);
+    let out = publish(
+        &ws,
+        &["-p", "pub-demo", "--yank", "0.1.0", "--reason", "broken"],
+    );
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("repository root"), "{}", stderr(&out));
+    assert!(!ws.join("pub-demo/.trout").exists() && !ws.join(".trout").exists());
+    let out = publish(&ws.join("pub-demo"), &["--init-workflow"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("repository root"), "{}", stderr(&out));
+    assert!(!ws.join("pub-demo/.github").exists());
+
+    // A package at the repository root, and one outside any repository, can yank.
+    let root = package("yank-at-root");
+    git(&root, &["init", "-q"]);
+    let out = publish(&root, &["--yank", "0.1.0", "--reason", "broken"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(yanks(&root).contains("version = \"0.1.0\""));
 }
 
 fn yanks(dir: &Path) -> String {
@@ -1637,10 +1720,112 @@ mod admission {
         s.register("pub-demo", REPO);
         let (record, archive) = synthetic(&s.fixture, "pub-demo", "0.1.0");
         let files = s.sign(&s.base.join("rel"), &record, &archive, "v0.1.0");
+        // A stale root is not the release's fault: admission could not decide (exit 3).
+        for gates in ["static", "test"] {
+            let out = s.admit(&files, "v0.1.0", gates, &[]);
+            assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+            assert_eq!(verdict_str(&out, "status"), "error");
+            assert!(!verdict_ok(&out));
+            assert!(
+                verdict_errors(&out).contains("E0507"),
+                "{}",
+                verdict_errors(&out)
+            );
+            assert!(
+                stderr(&out).contains("could not decide"),
+                "{}",
+                stderr(&out)
+            );
+        }
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    /// Exit 3 (`status: error`) means admission could not decide: unreadable inputs or
+    /// feed, and a build that cannot produce the pinned toolchain values. Exit 1 stays a
+    /// rejection of the release.
+    #[test]
+    fn admit_exits_3_when_it_cannot_decide() {
+        let mut s = Setup::new("admit-undecided");
+        s.register("pub-demo", REPO);
+        let (record, archive) = synthetic(&s.fixture, "pub-demo", "0.1.0");
+        let files = s.sign(&s.base.join("rel"), &record, &archive, "v0.1.0");
+
+        // An unreadable archive is an IO error.
+        let missing = [
+            files[0].clone(),
+            files[1].clone(),
+            s.base.join("rel/missing.tar").to_str().unwrap().to_string(),
+        ];
+        let out = s.admit(&missing, "v0.1.0", "static", &[]);
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "error");
+        assert_eq!(
+            verdict_str(&out, "record_sha256"),
+            trout_kernel::sha256_hex(&record)
+        );
+
+        // A feed without a root cannot be read: not the release's fault either.
+        fs::remove_file(s.feed.join("root/1.root.json")).unwrap();
         let out = s.admit(&files, "v0.1.0", "static", &[]);
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "error");
+        fs::remove_dir_all(&s.base).unwrap();
+
+        // A tag that does not match the record is still a rejection.
+        let mut s = Setup::new("admit-still-rejects");
+        s.register("pub-demo", REPO);
+        let files = s.sign(&s.base.join("rel"), &record, &archive, "v0.1.0");
+        let out = s.admit(&files, "v0.1.1", "static", &[]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "rejected");
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    /// A cvc5 whose version cannot be read means this build cannot produce the pinned
+    /// verifier profile: the static gate could not decide.
+    #[test]
+    fn admit_exits_3_when_the_toolchain_pin_is_unsatisfiable() {
+        if skip_without_cvc5("admit_exits_3_when_the_toolchain_pin_is_unsatisfiable") {
+            return;
+        }
+        let mut s = Setup::new("admit-no-pin");
+        s.register("pub-demo", REPO);
+        let (record, archive) = dry_run_release(&s);
+        let files = s.sign(&s.base.join("rel"), &record, &archive, "v0.1.0");
+        let stub = s.base.join("cvc5-garbled");
+        fs::write(&stub, "#!/bin/sh\necho 'not a cvc5 banner'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let out = Command::new(trout_bin())
+            .args([
+                "registry",
+                "admit",
+                "--feed",
+                s.feed.to_str().unwrap(),
+                "--registrations",
+                s.regs.to_str().unwrap(),
+                "--record",
+                &files[0],
+                "--bundle",
+                &files[1],
+                "--archive",
+                &files[2],
+                "--tag",
+                "v0.1.0",
+                "--gates",
+                "static",
+            ])
+            .env("TROUT_CVC5", &stub)
+            .current_dir(&s.base)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "error");
         assert!(
-            verdict_errors(&out).contains("E0507"),
+            verdict_errors(&out).contains("cvc5"),
             "{}",
             verdict_errors(&out)
         );

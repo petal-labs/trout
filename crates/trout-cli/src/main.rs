@@ -107,6 +107,8 @@ fn print_usage() {
          \x20 trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N\n\
          \x20 trout registry refresh --feed DIR --expected-generation N [--expected-feed-digest D]\n\
          \x20 trout registry generation --feed DIR   (prints the generation, then `feed-digest D`)\n\
+         \x20 trout registry expired-claims --feed DIR --registrations DIR   (prints a JSON list of names)\n\
+         \x20 trout registry yanks --file PATH   (validates a .trout/yanks.toml, prints canonical JSON)\n\
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\

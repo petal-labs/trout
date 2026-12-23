@@ -48,32 +48,24 @@ const USAGE: &str = "usage:\n\
 /// The environment variable holding the index key for `apply` and `refresh`.
 const INDEX_KEY_VAR: &str = "TROUT_INDEX_KEY";
 
-/// An error line ready to print.
-struct Failure(String);
+/// An error line ready to print, and the exit status (1 unless stated).
+struct Failure(String, u8);
+
+/// Exit status of `trout registry admit` when it could not decide (verdict `status` is
+/// `error`): the stale root, unreadable inputs or feed, or a build that cannot produce the
+/// pinned toolchain values are not the release's fault, so the caller retries later
+/// instead of rejecting it.
+const EXIT_UNDECIDED: u8 = 3;
 
 impl From<RegistryError> for Failure {
     fn from(e: RegistryError) -> Self {
         // Registry errors quote document and bundle text.
-        Self(shown(&e.to_string()))
+        Self(shown(&e.to_string()), 1)
     }
 }
 
-/// Whether `c` must not reach a terminal raw: control characters (C0, DEL, C1, which
-/// includes line breaks and ANSI escapes), the Unicode line and paragraph separators, and
-/// bidirectional marks, embeddings, overrides and isolates.
-fn unsafe_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{061c}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
-}
+// Whether a character must not reach a terminal raw: the same set yank reasons may not contain.
+use trout_registry::intake::is_display_unsafe as unsafe_char;
 
 /// `text` (from a feed document, a release record or bundle, or an error quoting them)
 /// made safe to print: every character [`unsafe_char`] names becomes a visible `\u{..}`
@@ -112,15 +104,15 @@ fn json_terminal_safe(json: &str) -> String {
 /// A failure whose message is escaped with [`shown`], so text quoted from untrusted input
 /// can never start a new line (a log line, or a CI workflow command such as `::error::`).
 fn fail<T>(message: impl Into<String>) -> Result<T, Failure> {
-    Err(Failure(format!("error: {}", shown(&message.into()))))
+    Err(Failure(format!("error: {}", shown(&message.into())), 1))
 }
 
 /// [`fail`], followed by the usage text on its own lines.
 fn fail_usage<T>(message: impl Into<String>) -> Result<T, Failure> {
-    Err(Failure(format!(
-        "error: {}\n{USAGE}",
-        shown(&message.into())
-    )))
+    Err(Failure(
+        format!("error: {}\n{USAGE}", shown(&message.into())),
+        1,
+    ))
 }
 
 pub fn cmd_registry(args: &[String]) -> ExitCode {
@@ -149,9 +141,9 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         // Every `Failure` is built escaped (`fail`, `fail_usage`, `From<RegistryError>`).
-        Err(Failure(line)) => {
+        Err(Failure(line, code)) => {
             eprintln!("{line}");
-            ExitCode::FAILURE
+            ExitCode::from(code)
         }
     }
 }
@@ -445,7 +437,8 @@ struct Verdict {
     status: &'static str,
     name: Option<String>,
     version: Option<String>,
-    record_sha256: String,
+    /// `None` when the record file could not be read.
+    record_sha256: Option<String>,
     signer: Option<SigstoreEvidence>,
     gate_results: Option<GateReport>,
     errors: Vec<String>,
@@ -459,13 +452,31 @@ impl Verdict {
         self.errors.push(shown(&message.into()));
     }
 
+    /// Records that admission could not decide (`status: error`, exit 3); escaped like
+    /// [`Verdict::reject`].
+    fn undecided(&mut self, message: impl Into<String>) {
+        self.status = "error";
+        self.errors.push(shown(&message.into()));
+    }
+
+    /// Records why admission stopped.
+    fn stop(&mut self, stop: Stop) {
+        match stop {
+            Stop::Reject(e) => self.reject(e),
+            Stop::Undecided(e) => self.undecided(e),
+        }
+    }
+
     /// The verdict as JSON. Values are exact (errors were escaped when recorded); the text
     /// goes through [`json_terminal_safe`], because the verdict is read on terminals and in
     /// CI logs and the kernel writer escapes only C0 controls.
     fn to_json(&self) -> String {
         let text = |v: &Option<String>| v.clone().map_or(JsonVal::Null, JsonVal::Str);
         let mut o = BTreeMap::new();
-        o.insert("ok".into(), JsonVal::Bool(self.status != "rejected"));
+        o.insert(
+            "ok".into(),
+            JsonVal::Bool(matches!(self.status, "admitted" | "already_listed")),
+        );
         o.insert("status".into(), JsonVal::Str(self.status.into()));
         o.insert(
             "gates".into(),
@@ -480,10 +491,7 @@ impl Verdict {
         );
         o.insert("name".into(), text(&self.name));
         o.insert("version".into(), text(&self.version));
-        o.insert(
-            "record_sha256".into(),
-            JsonVal::Str(self.record_sha256.clone()),
-        );
+        o.insert("record_sha256".into(), text(&self.record_sha256));
         o.insert(
             "signer".into(),
             self.signer.as_ref().map_or(JsonVal::Null, |ev| {
@@ -519,6 +527,35 @@ impl Verdict {
     }
 }
 
+/// Why admission stopped before admitting.
+enum Stop {
+    /// The release failed a check (`status: rejected`, exit 1).
+    Reject(String),
+    /// Admission could not decide for reasons that are not the release's fault
+    /// (`status: error`, exit 3).
+    Undecided(String),
+}
+
+impl Stop {
+    /// A registry error about the release is a rejection; a file access or local state
+    /// failure is not the release's fault.
+    fn from_release(e: RegistryError) -> Self {
+        match e.kind {
+            ErrorKind::Transport | ErrorKind::State => Self::Undecided(e.to_string()),
+            _ => Self::Reject(e.to_string()),
+        }
+    }
+
+    /// A failure reading the index's own feed or registrations: only an invalid package
+    /// name (taken from the release record) is the release's fault.
+    fn from_index(e: RegistryError) -> Self {
+        match e.kind {
+            ErrorKind::Name => Self::Reject(e.to_string()),
+            _ => Self::Undecided(e.to_string()),
+        }
+    }
+}
+
 /// Runs the signature and authorization checks, then the requested gates on a fresh
 /// extraction of the archive. Nothing is extracted or run unless the checks pass.
 fn admit_checks(
@@ -526,24 +563,26 @@ fn admit_checks(
     registrations: &Path,
     c: &Candidate,
     verdict: &mut Verdict,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     let parsed = ReleaseRecord::parse(&c.record).ok();
     if let Some(r) = &parsed {
         verdict.name = Some(r.name.clone());
         verdict.version = Some(r.version.clone());
     }
-    let root = load_feed_root(feed).map_err(|e| e.to_string())?;
+    let root = load_feed_root(feed).map_err(|e| Stop::Undecided(e.to_string()))?;
+    // A stale root is the index's problem: refresh the feed, then retry.
+    let now = SystemClock.now();
+    check_fresh(&root, now).map_err(|e| Stop::Undecided(e.to_string()))?;
     let (index, registration) = match &parsed {
         Some(r) => (
-            load_index(feed, &root, &r.name).map_err(|e| e.to_string())?,
-            load_registration(registrations, &r.name).map_err(|e| e.to_string())?,
+            load_index(feed, &root, &r.name).map_err(Stop::from_index)?,
+            load_registration(registrations, &r.name).map_err(Stop::from_index)?,
         ),
         None => (None, None),
     };
     // `admit_signed` checks root freshness and claim expiry against this clock.
-    let now = SystemClock.now();
     let outcome = admit_signed(&root, index.as_ref(), registration.as_ref(), c, now)
-        .map_err(|e| e.to_string())?;
+        .map_err(Stop::from_release)?;
     let (record, evidence) = match outcome {
         AdmitOutcome::AlreadyListed { .. } => {
             verdict.status = "already_listed";
@@ -553,10 +592,13 @@ fn admit_checks(
     };
     verdict.signer = Some(evidence);
 
-    let tmp = TempDir::new()?;
+    // This build must be able to produce the pinned toolchain and verifier values before
+    // the gates can judge the release against them.
+    check_gate_environment(verdict.gates).map_err(Stop::Undecided)?;
+    let tmp = TempDir::new().map_err(Stop::Undecided)?;
     let extracted = tmp.0.join("pkg");
     fs::create_dir(&extracted)
-        .map_err(|e| format!("cannot create `{}`: {e}", extracted.display()))?;
+        .map_err(|e| Stop::Undecided(format!("cannot create `{}`: {e}", extracted.display())))?;
     let archive_root = format!("{}-{}", record.name, record.version);
     extract_tar(
         &c.archive,
@@ -564,11 +606,11 @@ fn admit_checks(
         &ArchiveLimits::DEFAULT,
         &extracted,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(Stop::from_release)?;
     // Re-stage the pristine extraction before any gate writes into it: the staged
     // archive and dependencies are what `trout publish` would produce from these files.
     let staged = match verdict.gates {
-        Gates::Static => Some(stage(&extracted).map_err(|e| e.to_string())?),
+        Gates::Static => Some(stage(&extracted).map_err(Stop::from_release)?),
         _ => None,
     };
     let report = run_gates(&extracted, verdict.gates);
@@ -578,7 +620,7 @@ fn admit_checks(
     verdict.gate_results = Some(report);
     if !passed {
         if gate_errors.is_empty() {
-            return Err("gates did not pass".into());
+            return Err(Stop::Reject("gates did not pass".into()));
         }
         verdict.status = "rejected";
         verdict.errors.extend(gate_errors.iter().map(|e| shown(e)));
@@ -588,14 +630,14 @@ fn admit_checks(
     // fails rather than reporting "admitted".
     match (verdict.gates, staged, summary) {
         (Gates::Static, Some(staged), Some(summary)) => {
-            compare_record(&record, &staged, &summary).map_err(|e| e.to_string())?;
+            compare_record(&record, &staged, &summary).map_err(Stop::from_release)?;
         }
         (Gates::Static, _, _) => {
-            return Err(
+            return Err(Stop::Reject(
                 "the static gates passed without the staged archive and derived summary to \
                  compare with the record"
                     .to_string(),
-            );
+            ));
         }
         _ => {}
     }
@@ -603,9 +645,23 @@ fn admit_checks(
     Ok(())
 }
 
+/// Checks what the gates need from this machine rather than from the release: the trout
+/// binary itself and, for the static gates, the pinned toolchain values (a known build
+/// commit and a cvc5 whose version can be read).
+fn check_gate_environment(gates: Gates) -> Result<(), String> {
+    std::env::current_exe().map_err(|e| format!("cannot locate the trout binary: {e}"))?;
+    if gates == Gates::Static {
+        crate::publish_cmd::check_pin_available()?;
+    }
+    Ok(())
+}
+
 /// Admission of one release: structural checks, Sigstore, authorization, then either the
 /// static gates with the full comparison of every record field against values derived
 /// here (`--gates static`, runs no package code), or `trout test` (`--gates test`).
+///
+/// Exits 0 for `admitted` and `already_listed`, 1 for `rejected` (and for usage errors),
+/// and [`EXIT_UNDECIDED`] (3) for `error`: admission could not decide.
 fn admit(args: &[String]) -> Result<(), Failure> {
     let cmd = "admit";
     let f = flags(
@@ -633,46 +689,91 @@ fn admit(args: &[String]) -> Result<(), Failure> {
             ));
         }
     };
-    let candidate = Candidate {
-        record: read(require(&f, "--record", cmd)?)?,
-        bundle: read(require(&f, "--bundle", cmd)?)?,
-        archive: read(require(&f, "--archive", cmd)?)?,
-        tag: require(&f, "--tag", cmd)?.to_string(),
-    };
+    let paths = [
+        require(&f, "--record", cmd)?,
+        require(&f, "--bundle", cmd)?,
+        require(&f, "--archive", cmd)?,
+    ];
+    let tag = require(&f, "--tag", cmd)?.to_string();
     let out = get(&f, "--out").map(Path::new);
     let mut verdict = Verdict {
         gates,
         status: "rejected",
         name: None,
         version: None,
-        record_sha256: sha256_hex(&candidate.record),
+        record_sha256: None,
         signer: None,
         gate_results: None,
         errors: Vec::new(),
     };
-    if let Err(e) = admit_checks(feed, registrations, &candidate, &mut verdict) {
-        verdict.reject(e);
+    // Unreadable inputs are an IO failure on this machine, not a rejection.
+    let mut inputs = Vec::with_capacity(paths.len());
+    for path in paths {
+        match fs::read(path) {
+            Ok(bytes) => inputs.push(bytes),
+            Err(e) => {
+                verdict.undecided(format!("cannot read `{path}`: {e}"));
+                break;
+            }
+        }
+    }
+    if let Some(record) = inputs.first() {
+        verdict.record_sha256 = Some(sha256_hex(record));
+    }
+    if let Ok([record, bundle, archive]) = <[Vec<u8>; 3]>::try_from(inputs) {
+        let candidate = Candidate {
+            record,
+            bundle,
+            archive,
+            tag,
+        };
+        if let Err(stop) = admit_checks(feed, registrations, &candidate, &mut verdict) {
+            verdict.stop(stop);
+        }
     }
     let json = verdict.to_json();
     print!("{json}");
     if let Some(dir) = out {
-        fs::create_dir_all(dir)
-            .or_else(|e| fail(format!("cannot create `{}`: {e}", dir.display())))?;
         let log = verdict.gate_results.as_ref().map_or("", |g| g.log.as_str());
-        write(&dir.join("verdict.json").to_string_lossy(), json.as_bytes())?;
-        write(&dir.join("gates.log").to_string_lossy(), log.as_bytes())?;
+        let written = fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))
+            .and_then(|()| {
+                for (name, bytes) in [
+                    ("verdict.json", json.as_bytes()),
+                    ("gates.log", log.as_bytes()),
+                ] {
+                    let path = dir.join(name);
+                    fs::write(&path, bytes)
+                        .map_err(|e| format!("cannot write `{}`: {e}", path.display()))?;
+                }
+                Ok(())
+            });
+        if let Err(e) = written {
+            return Err(Failure(
+                format!("error: admission could not decide: {}", shown(&e)),
+                EXIT_UNDECIDED,
+            ));
+        }
     }
-    if verdict.status == "rejected" {
-        let what = match (&verdict.name, &verdict.version) {
-            (Some(n), Some(v)) => format!("`{}` {}", shown(n), shown(v)),
-            _ => "the release".to_string(),
-        };
-        return fail(format!(
+    let what = match (&verdict.name, &verdict.version) {
+        (Some(n), Some(v)) => format!("`{}` {}", shown(n), shown(v)),
+        _ => "the release".to_string(),
+    };
+    match verdict.status {
+        "rejected" => fail(format!(
             "admission rejected {what}: {}",
             verdict.errors.join("; ")
-        ));
+        )),
+        "error" => Err(Failure(
+            format!(
+                "error: admission could not decide on {what} (not the release's fault; retry \
+                 later): {}",
+                shown(&verdict.errors.join("; "))
+            ),
+            EXIT_UNDECIDED,
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn expected_generation(f: &[(&str, &str)], command: &str) -> Result<u64, Failure> {
@@ -935,11 +1036,11 @@ mod tests {
             assert_eq!(shown(text), text);
         }
         // A failure message cannot start a new line; the usage text keeps its own.
-        let Err(Failure(line)) = fail::<()>("bad `x\n::error::y`") else {
+        let Err(Failure(line, _)) = fail::<()>("bad `x\n::error::y`") else {
             unreachable!()
         };
         assert_eq!(line, "error: bad `x\\u{a}::error::y`");
-        let Err(Failure(line)) = fail_usage::<()>("unknown `a\r\n::warning::b`") else {
+        let Err(Failure(line, _)) = fail_usage::<()>("unknown `a\r\n::warning::b`") else {
             unreachable!()
         };
         assert!(line.starts_with("error: unknown `a\\u{d}\\u{a}::warning::b`\nusage:\n"));

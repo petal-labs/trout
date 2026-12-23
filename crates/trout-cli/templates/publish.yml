@@ -4,8 +4,10 @@
 # The registry accepts releases signed by this workflow's identity:
 #   https://github.com/<owner>/<repo>/.github/workflows/publish.yml@refs/tags/v*
 #   issuer https://token.actions.githubusercontent.com
-# Keep this file at .github/workflows/publish.yml: moving or renaming it changes that
-# identity.
+# The workflow path registered with trout-index must match this file's path. The
+# registration form defaults to .github/workflows/publish.yml; if you rename or move this
+# file, register the new path instead, because the path is part of that identity. This
+# package must be at the repository root.
 #
 # gate: runs the publish gates (fmt, check, verify, test) with read-only access. It runs
 #       package code, so nothing it produces is trusted beyond plain data.

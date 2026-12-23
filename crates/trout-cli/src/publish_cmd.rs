@@ -27,7 +27,9 @@ use trout_syntax::{
 };
 use trout_verify::smt::discover_cvc5;
 
-use trout_registry::intake::{YANKS_PATH, YankFile};
+use trout_registry::intake::{
+    DEFAULT_WORKFLOW, GITHUB_ISSUER, YANKS_PATH, YankFile, workflow_identity,
+};
 
 /// The commit this binary was built from, or `unknown`.
 const BUILD_COMMIT: &str = env!("TROUT_BUILD_COMMIT");
@@ -108,9 +110,8 @@ fn parse_cvc5_version(output: &str) -> Option<String> {
         .then(|| version.to_string())
 }
 
-/// `cvc5 <version>;<policy>`, the verifier profile named in release records. Runs
-/// `cvc5 --version` on the binary the verifier itself would use.
-pub fn verifier_profile(policy: &VerifierPolicy) -> Result<String, String> {
+/// The version of the cvc5 the verifier itself would use, from `cvc5 --version`.
+fn cvc5_version() -> Result<String, String> {
     let Some(cvc5) = discover_cvc5() else {
         return Err(
             "cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`".to_string(),
@@ -129,13 +130,27 @@ pub fn verifier_profile(policy: &VerifierPolicy) -> Result<String, String> {
         ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let version = parse_cvc5_version(&text).ok_or_else(|| {
+    parse_cvc5_version(&text).ok_or_else(|| {
         format!(
             "cannot read the cvc5 version from `{}`",
             text.lines().next().unwrap_or("").trim()
         )
-    })?;
+    })
+}
+
+/// `cvc5 <version>;<policy>`, the verifier profile named in release records. Runs
+/// `cvc5 --version` on the binary the verifier itself would use.
+pub fn verifier_profile(policy: &VerifierPolicy) -> Result<String, String> {
+    let version = cvc5_version()?;
     Ok(format!("cvc5 {version};{}", policy.canonical_str()))
+}
+
+/// Checks that this build can name the pinned toolchain values a release record carries:
+/// a known build commit and a cvc5 whose version can be read. Admission treats a failure
+/// as "could not decide", since it is not the release's fault.
+pub fn check_pin_available() -> Result<(), String> {
+    check_toolchain(&toolchain_string())?;
+    cvc5_version().map(|_| ())
 }
 
 /// Every `.tr` file under `dir`, relative and sorted.
@@ -1144,18 +1159,6 @@ fn write_out(dir: &Path, outcome: &Outcome, report: &str) -> Result<(), String> 
 /// The package workflow `--init-workflow` writes.
 pub const WORKFLOW_TEMPLATE: &str = include_str!("../templates/publish.yml");
 
-/// Where `--init-workflow` writes the template, relative to the package directory. The
-/// owner identity names this path, so it is fixed.
-pub const WORKFLOW_PATH: &str = ".github/workflows/publish.yml";
-
-/// The OIDC issuer of GitHub Actions tokens, as the registry matches it.
-pub const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
-
-/// The owner identity of releases signed by `owner_repo`'s publish workflow.
-pub fn owner_identity(owner_repo: &str) -> String {
-    format!("https://github.com/{owner_repo}/{WORKFLOW_PATH}@refs/tags/v*")
-}
-
 /// `OWNER/REPO` from a GitHub remote URL: `https://github.com/O/R(.git)`,
 /// `git@github.com:O/R(.git)` or `ssh://git@github.com/O/R(.git)`.
 pub fn parse_github_remote(url: &str) -> Option<String> {
@@ -1207,6 +1210,46 @@ fn origin_repo(dir: &Path) -> Result<String, String> {
         .ok_or_else(|| "`git remote get-url origin` does not name a GitHub repository".to_string())
 }
 
+/// The top-level directory of the git work tree containing `dir`, or `None` when git is not
+/// installed or `dir` is not inside a work tree.
+fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let top = text.strip_suffix('\n').unwrap_or(&text);
+    (!top.is_empty()).then(|| PathBuf::from(top))
+}
+
+/// Refuses a package that is not at the root of its git repository (a subdirectory or a
+/// workspace member). The registered owner identity names `.github/workflows/<file>` at the
+/// repository root, and intake reads `.trout/yanks.toml` there, so both commands only work
+/// for a package at the root. When git or the repository is unavailable this is not checked.
+fn require_repo_root(pkg_dir: &Path, command: &str) -> Result<(), String> {
+    let Some(top) = git_toplevel(pkg_dir) else {
+        return Ok(());
+    };
+    let resolve = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (pkg, top) = (resolve(pkg_dir), resolve(&top));
+    if pkg == top {
+        return Ok(());
+    }
+    Err(format!(
+        "`trout publish {command}` needs the package at the repository root, but the package \
+         is in `{}` and the repository root is `{}`; publishing supports one package per \
+         repository, at its root (not a subdirectory or a workspace member)",
+        pkg.display(),
+        top.display()
+    ))
+}
+
 /// `path` relative to the package directory as the user would type it.
 fn shown(pkg_dir: &Path, rel: &str) -> String {
     if pkg_dir == Path::new(".") {
@@ -1219,8 +1262,9 @@ fn shown(pkg_dir: &Path, rel: &str) -> String {
 /// Writes the workflow template (never overwriting) and prints the owner identity.
 fn init_workflow(pkg_dir: &Path) -> Result<(), String> {
     let manifest = read_manifest(&pkg_dir.join("trout.toml"))?;
-    let path = pkg_dir.join(WORKFLOW_PATH);
-    let shown_path = shown(pkg_dir, WORKFLOW_PATH);
+    require_repo_root(pkg_dir, "--init-workflow")?;
+    let path = pkg_dir.join(DEFAULT_WORKFLOW);
+    let shown_path = shown(pkg_dir, DEFAULT_WORKFLOW);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
     }
@@ -1247,8 +1291,16 @@ fn init_workflow(pkg_dir: &Path) -> Result<(), String> {
         "owner identity for {} (register it with trout-index):",
         manifest.package_name
     );
-    println!("  identity  {}", owner_identity(owner_repo));
+    println!(
+        "  identity  {}",
+        workflow_identity(owner_repo, DEFAULT_WORKFLOW)
+    );
     println!("  issuer    {GITHUB_ISSUER}");
+    println!(
+        "the workflow path you register with trout-index must be this file's path, \
+         {DEFAULT_WORKFLOW} (the registration form's default); if you rename the file, \
+         register its new path"
+    );
     if let Err(why) = &repo {
         eprintln!(
             "note: {why}; replace <owner>/<repo> with the GitHub repository that runs this workflow"
@@ -1296,8 +1348,10 @@ fn stage_only(pkg_dir: &Path, out: &Path, json: bool) -> Result<(), String> {
 /// Applies `edit` to `.trout/yanks.toml` (an absent file is empty) and writes it back.
 fn edit_yanks(
     pkg_dir: &Path,
+    command: &str,
     edit: impl FnOnce(&mut YankFile) -> Result<(), String>,
 ) -> Result<(), String> {
+    require_repo_root(pkg_dir, command)?;
     let path = pkg_dir.join(YANKS_PATH);
     let shown_path = shown(pkg_dir, YANKS_PATH);
     let mut file = match fs::read_to_string(&path) {
@@ -1328,7 +1382,7 @@ fn print_yank_commit(pkg_dir: &Path, what: &str) {
 fn yank(pkg_dir: &Path, version: &str, reason: &str) -> Result<(), String> {
     let name = read_manifest(&pkg_dir.join("trout.toml"))?.package_name;
     let mut replaced = false;
-    edit_yanks(pkg_dir, |file| {
+    edit_yanks(pkg_dir, "--yank", |file| {
         replaced = file.yank(version, reason).map_err(|e| e.to_string())?;
         Ok(())
     })?;
@@ -1344,7 +1398,7 @@ fn yank(pkg_dir: &Path, version: &str, reason: &str) -> Result<(), String> {
 
 fn unyank(pkg_dir: &Path, version: &str) -> Result<(), String> {
     let name = read_manifest(&pkg_dir.join("trout.toml"))?.package_name;
-    edit_yanks(pkg_dir, |file| {
+    edit_yanks(pkg_dir, "--unyank", |file| {
         file.unyank(version).map_err(|e| e.to_string())
     })?;
     println!(
@@ -1619,7 +1673,7 @@ mod tests {
             assert_eq!(parse_github_remote(url), None, "{url}");
         }
         assert_eq!(
-            owner_identity("petal-labs/trout-http"),
+            workflow_identity("petal-labs/trout-http", DEFAULT_WORKFLOW),
             "https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags/v*"
         );
     }

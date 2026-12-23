@@ -55,26 +55,36 @@ fn schema<T>(message: impl Into<String>) -> Result<T> {
     Err(RegistryError::new(ErrorKind::Schema, message))
 }
 
-/// U+2028/U+2029 (line and paragraph separators) and the bidirectional embedding,
-/// override and isolate controls (U+202A–U+202E, U+2066–U+2069), which can make a
-/// reason display differently from its bytes.
-fn is_separator_or_bidi(c: char) -> bool {
-    matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// Whether `c` must not reach a terminal or log raw: control characters (C0, DEL and C1,
+/// which include line breaks and ANSI escapes), the Unicode line and paragraph separators
+/// (U+2028, U+2029), and the bidirectional marks (U+200E, U+200F, U+061C), embeddings and
+/// overrides (U+202A–U+202E) and isolates (U+2066–U+2069), which can make text display
+/// differently from its bytes. Yank reasons may not contain them, and the CLI escapes them
+/// before printing untrusted text.
+pub fn is_display_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{061c}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
-/// A yank reason must be non-empty, one line, free of control, line-separator and
-/// bidirectional-override characters, and at most [`MAX_REASON_CHARS`] characters.
+/// A yank reason must be non-empty, one line, free of every [`is_display_unsafe`]
+/// character, and at most [`MAX_REASON_CHARS`] characters.
 pub fn validate_reason(reason: &str) -> Result<()> {
     if reason.trim().is_empty() {
         return schema("the yank reason is empty");
     }
-    if reason
-        .chars()
-        .any(|c| c.is_control() || is_separator_or_bidi(c))
-    {
+    if reason.chars().any(is_display_unsafe) {
         return schema(
             "the yank reason must be a single line without control, line-separator or \
-             bidirectional-override characters",
+             bidirectional characters",
         );
     }
     let len = reason.chars().count();
@@ -324,6 +334,12 @@ pub const GITHUB_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// The workflow file a registration names unless the author picks another.
 pub const DEFAULT_WORKFLOW: &str = ".github/workflows/publish.yml";
 
+/// The identity pattern of releases signed by `workflow` in `repository` on any `v*` tag:
+/// `https://github.com/<repository>/<workflow>@refs/tags/v*`.
+pub fn workflow_identity(repository: &str, workflow: &str) -> String {
+    format!("https://github.com/{repository}/{workflow}@refs/tags/v*")
+}
+
 /// Document type of a registration file.
 pub const TYPE_REGISTRATION: &str = "trout.registration.v1";
 
@@ -413,10 +429,7 @@ impl Registration {
     pub fn owner(&self) -> Authorization {
         Authorization {
             kind: IdentityKind::Uri,
-            identity: format!(
-                "https://github.com/{}/{}@refs/tags/v*",
-                self.repository, self.workflow
-            ),
+            identity: workflow_identity(&self.repository, &self.workflow),
             issuer: GITHUB_ISSUER.to_string(),
             not_before: self.registered_at,
             not_after: None,
@@ -1071,5 +1084,28 @@ mod tests {
             );
         }
         assert!(validate_reason("caf\u{e9} \u{2014} fine").is_ok());
+    }
+
+    /// Every character the CLI escapes before printing is refused in a reason, including
+    /// the left-to-right, right-to-left and Arabic letter marks.
+    #[test]
+    fn reasons_reject_every_display_unsafe_character() {
+        for c in [
+            '\u{200e}', '\u{200f}', '\u{061c}', '\u{7f}', '\u{85}', '\u{9b}', '\u{1b}',
+        ] {
+            assert!(
+                validate_reason(&format!("bad {c} reason")).is_err(),
+                "{:x}",
+                c as u32
+            );
+        }
+        for c in (0..=0x10ffffu32).filter_map(char::from_u32) {
+            assert_eq!(
+                validate_reason(&format!("r{c}r")).is_err(),
+                is_display_unsafe(c),
+                "{:x}",
+                c as u32
+            );
+        }
     }
 }

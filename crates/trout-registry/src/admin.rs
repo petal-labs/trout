@@ -7,11 +7,12 @@
 
 use crate::encoding::{Clock, SystemClock, UnixTime, b64_decode, b64_encode, parse_time};
 use crate::error::{ErrorKind, RegistryError, Result, err};
+use crate::intake::GITHUB_ISSUER;
 use crate::json::{Value, int, obj, s};
 use crate::model::{FORMAT_V1, Fields, RekorLog, RootDoc, SigstoreTrust, TYPE_ROOT};
 use crate::root::{verify_anchor, verify_successor};
 use crate::sig::{SigEntry, SigFile, key_id};
-use crate::sigstore::log_key_id;
+use crate::sigstore::{log_key_id, signed_by};
 use ed25519_dalek::{Signer as _, SigningKey};
 use p256::pkcs8::DecodePublicKey as _;
 use std::io::{Read as _, Write as _};
@@ -20,8 +21,6 @@ use x509_cert::der::Decode as _;
 
 /// The prefix of a private key file line or key variable.
 pub const SEED_PREFIX: &str = "trout-ed25519-seed:";
-/// The OIDC issuer of GitHub Actions workflow identities.
-pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// The `baseUrl` of the Rekor v1 production log in a Sigstore trusted root.
 pub const REKOR_V1_URL: &str = "https://rekor.sigstore.dev";
 
@@ -222,6 +221,28 @@ pub fn root_from_policy_with_sigstore(
     }
     if let Some(trust) = sigstore {
         root.sigstore = trust;
+        return checked_roundtrip(root);
+    }
+    Ok(root)
+}
+
+/// Returns `root` if its canonical bytes parse back to the same root, so the document
+/// written and signed is exactly the one built.
+fn checked_roundtrip(root: RootDoc) -> Result<RootDoc> {
+    let reparsed = RootDoc::parse(&root.to_bytes()).map_err(|e| {
+        RegistryError::new(
+            ErrorKind::Schema,
+            format!(
+                "root policy: the root with Sigstore trust does not re-parse: {}",
+                e.message
+            ),
+        )
+    })?;
+    if reparsed != root {
+        return err(
+            ErrorKind::Schema,
+            "root policy: the root with Sigstore trust does not re-parse to the same root",
+        );
     }
     Ok(root)
 }
@@ -307,11 +328,26 @@ fn trusted_root_at(json: &[u8], origin: &str, now: UnixTime) -> Result<SigstoreT
         if !valid_now(&caf.object("validFor")?, now)? {
             continue;
         }
+        let mut chain: Vec<(Vec<u8>, x509_cert::Certificate)> = Vec::new();
         for c in caf.object("certChain")?.array("certificates")? {
             let der = b64_decode(Fields::new("certificates", c)?.str("rawBytes")?)?;
-            if x509_cert::Certificate::from_der(&der).is_err() {
+            let Ok(cert) = x509_cert::Certificate::from_der(&der) else {
                 return schema("trusted root: a Fulcio certificate is not DER X.509");
+            };
+            chain.push((der, cert));
+        }
+        // Each certificate must be issued by the next one: the issuer name equals the
+        // next subject name and the next key verifies the signature.
+        for (i, pair) in chain.windows(2).enumerate() {
+            let ((child_der, child), (_, issuer)) = (&pair[0], &pair[1]);
+            if !signed_by(child_der, child, issuer) {
+                return schema(format!(
+                    "trusted root: Fulcio chain certificate {i} is not issued by certificate {}",
+                    i + 1
+                ));
             }
+        }
+        for (der, _) in chain {
             if !fulcio_certs.contains(&der) {
                 fulcio_certs.push(der);
             }
@@ -326,6 +362,13 @@ fn trusted_root_at(json: &[u8], origin: &str, now: UnixTime) -> Result<SigstoreT
         let lf = Fields::new("tlogs", l)?;
         if lf.str("baseUrl")? != REKOR_V1_URL {
             continue;
+        }
+        if let Some(alg) = lf.opt_str("hashAlgorithm")?
+            && alg != "SHA2_256"
+        {
+            return schema(format!(
+                "trusted root: the Rekor v1 log's hashAlgorithm is `{alg}`, not SHA2_256"
+            ));
         }
         let pk = lf.object("publicKey")?;
         if !valid_now(&pk.object("validFor")?, now)? {
@@ -356,7 +399,7 @@ fn trusted_root_at(json: &[u8], origin: &str, now: UnixTime) -> Result<SigstoreT
     Ok(SigstoreTrust {
         fulcio_certs,
         rekor_logs,
-        oidc_issuers: vec![GITHUB_ACTIONS_ISSUER.to_string()],
+        oidc_issuers: vec![GITHUB_ISSUER.to_string()],
     })
 }
 
@@ -860,6 +903,121 @@ mod tests {
         assert_eq!(fail(&json, ""), ErrorKind::Schema);
         assert_eq!(fail(&json, "rekor.sigstore.dev\n- 1"), ErrorKind::Schema);
         assert_eq!(fail("{", origin), ErrorKind::Json);
+    }
+
+    /// A CA certificate for the trusted-root chain tests, signed by `issuer_key`.
+    fn chain_cert(
+        serial: u64,
+        subject: &str,
+        issuer_name: &str,
+        key: &p384::ecdsa::SigningKey,
+        issuer_key: &p384::ecdsa::SigningKey,
+    ) -> Vec<u8> {
+        crate::testkit::issue_cert(
+            &crate::testkit::CertSpec {
+                serial,
+                subject: subject.into(),
+                issuer_name: issuer_name.into(),
+                not_before: t("2025-01-01T00:00:00Z"),
+                not_after: t("2036-01-01T00:00:00Z"),
+                spki: crate::testkit::p384_spki(key),
+                is_ca: true,
+                san_uri: None,
+                san_is_email: false,
+                oidc_issuer: None,
+                code_signing: false,
+            },
+            issuer_key,
+        )
+    }
+
+    #[test]
+    fn trusted_root_fulcio_chains_must_link() {
+        let fx = Fixture::new();
+        let key = fx.log.trusted().public_key_der;
+        let id = sha2::Sha256::digest(&key);
+        let origin = "rekor.sigstore.dev - 1193050959916656506";
+        let json = trusted_root_json(&fx, &key, &id);
+        let ca = b64_encode(&fx.ca_cert);
+        let one = format!("[{{ \"rawBytes\": \"{ca}\" }}]");
+        assert!(json.contains(&one));
+        let with_chain = |certs: &[&Vec<u8>]| {
+            let list: Vec<String> = certs
+                .iter()
+                .map(|c| format!("{{ \"rawBytes\": \"{}\" }}", b64_encode(c)))
+                .collect();
+            json.replace(&one, &format!("[{}]", list.join(", ")))
+        };
+        let convert = |json: &str| root_from_sigstore_trusted_root(json.as_bytes(), origin);
+
+        let int_key = crate::testkit::p384_key(91);
+        let intermediate = chain_cert(
+            7,
+            "trout fixture intermediate",
+            "trout fixture fulcio",
+            &int_key,
+            &fx.ca_key,
+        );
+        // intermediate -> CA: accepted, both kept.
+        let trust = convert(&with_chain(&[&intermediate, &fx.ca_cert])).unwrap();
+        assert_eq!(
+            trust.fulcio_certs,
+            vec![intermediate.clone(), fx.ca_cert.clone()]
+        );
+        // Reversed order: the CA is not issued by the intermediate.
+        let e = convert(&with_chain(&[&fx.ca_cert, &intermediate])).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Schema);
+        assert!(e.message.contains("not issued by"), "{}", e.message);
+        // The next certificate has another subject.
+        let other_key = crate::testkit::p384_key(92);
+        let other = chain_cert(8, "another ca", "another ca", &other_key, &other_key);
+        let e = convert(&with_chain(&[&intermediate, &other])).unwrap_err();
+        assert!(e.message.contains("not issued by"), "{}", e.message);
+        // Same subject, different key: the names match but the signature does not verify.
+        let forged = chain_cert(
+            9,
+            "trout fixture fulcio",
+            "trout fixture fulcio",
+            &other_key,
+            &other_key,
+        );
+        let e = convert(&with_chain(&[&intermediate, &forged])).unwrap_err();
+        assert!(e.message.contains("not issued by"), "{}", e.message);
+    }
+
+    #[test]
+    fn trusted_root_rekor_hash_algorithm_must_be_sha256() {
+        let fx = Fixture::new();
+        let key = fx.log.trusted().public_key_der;
+        let id = sha2::Sha256::digest(&key);
+        let origin = "rekor.sigstore.dev - 1193050959916656506";
+        let json = trusted_root_json(&fx, &key, &id);
+        let v1 =
+            "\"baseUrl\": \"https://rekor.sigstore.dev\",\n      \"hashAlgorithm\": \"SHA2_256\",";
+        assert!(json.contains(v1));
+        let sha384 = json.replace(v1, &v1.replace("SHA2_256", "SHA2_384"));
+        let e = root_from_sigstore_trusted_root(sha384.as_bytes(), origin).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Schema);
+        assert!(e.message.contains("hashAlgorithm"), "{}", e.message);
+        // Absent is accepted (the field is optional in the trusted root format).
+        let absent = json.replace(v1, "\"baseUrl\": \"https://rekor.sigstore.dev\",");
+        assert!(root_from_sigstore_trusted_root(absent.as_bytes(), origin).is_ok());
+    }
+
+    #[test]
+    fn substituted_trust_must_survive_a_reparse() {
+        let fx = Fixture::new();
+        // A root that round-trips is returned unchanged.
+        let ok = checked_roundtrip(fx.root.clone()).unwrap();
+        assert_eq!(ok, fx.root);
+        // A root whose canonical bytes parse differently (here: version 0) is refused.
+        let bad = RootDoc {
+            version: 0,
+            ..fx.root.clone()
+        };
+        let e = checked_roundtrip(bad).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Schema);
+        assert!(e.message.contains("re-parse"), "{}", e.message);
     }
 
     #[test]

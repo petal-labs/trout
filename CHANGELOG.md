@@ -13,8 +13,10 @@
   - Added `trout publish` with `--dry-run`, `--stage-only`, `--init-workflow`, `--yank` and `--unyank`: deterministic ustar archives, a manifest rewrite for registry dependencies, a derived release record, and a signing workflow template whose sign job runs no package code.
   - Added `trout registry` for the index operator: `keygen`, `root new|sign|check`, `verify-release`, `register-check`, `admit`, `apply`, `refresh`, `generation`, `expired-claims` and `yanks`. `apply` and `refresh` are conditional on the feed generation, locked, crash-consistent and sign with `TROUT_INDEX_KEY`.
   - Package ownership now lives in the index-signed version list; root overrides stay authoritative and permanent. Admission binds a release to its signed tag, root freshness and, for a first release, a pending claim.
-  - `trout registry admit` reports a `status` of `admitted`, `already_listed` or `rejected`; consumers must branch on `status`, not `ok`.
+  - `trout registry admit` reports a `status` of `admitted`, `already_listed`, `rejected` or `error`; consumers must branch on `status`, not `ok`. It exits 0, 1 (rejected) or 3 (`error`: could not decide, for example a stale root, unreadable inputs or an unsatisfiable toolchain pin; retry later).
+  - `trout publish` refuses an archive over 64 MiB, and `--init-workflow`, `--yank` and `--unyank` refuse a package that is not at its git repository's root.
   - Index key rotation re-signs the feed only against an operator-supplied feed digest.
+  - New diagnostic codes: `E0519` (Archive: a malformed, non-canonical or oversized archive, or a disallowed entry), `E0520` (Publish: a package that cannot be published as-is, or a signed record that disagrees with the local build) and `E0521` (Key: a missing, malformed or group/world-readable private key).
   - Releases are admitted and written by the separate [`trout-index`](https://github.com/petal-labs/trout-index) repository; see its [PUBLISHING.md](https://github.com/petal-labs/trout-index/blob/main/PUBLISHING.md) and [POLICY.md](https://github.com/petal-labs/trout-index/blob/main/POLICY.md).
 
 - **Phase 18 — Async Effect Polymorphism (`!E + Async`) & Cross-OS Binary Linking (see [docs/spec-v0.3.md](docs/spec-v0.3.md)):**

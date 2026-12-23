@@ -193,7 +193,7 @@ against the digest and size in its signed release record.
 | --- | --- |
 | `name` | Canonical package name; must match the path it was served from. |
 | `generation`, `expires` | As for the bootstrap. |
-| `owners` | `[authorization]` (§5.1): the package's publisher authorizations. Required; may be empty only when `versions` is empty. A list with owners and no versions is a claim. |
+| `owners` | `[authorization]` (§5.1): the package's publisher authorizations. Required; may be empty only when `versions` is empty. A list with owners and no versions is a claim: the protocol allows such index-side claims, but the `trout-index` flow does not use them (it keeps pending claims in `registrations/` and writes the version list, with its owners, on the first admitted release). |
 | `versions` | `[{version, record_sha256, yanked, yank_reason}]`, every version ever accepted. |
 
 Only `yanked` and `yank_reason` may change between generations. Dropping a previously seen
@@ -294,7 +294,10 @@ yank.**
 
 **Ownership claims.** A package's owners are the `owners` of its version list, signed by
 the index key. The index records the first owners when a name is claimed; a list may name
-owners and no versions.
+owners and no versions. Such index-side claims are allowed by the protocol and clients
+accept them, but the `trout-index` flow does not write them: it keeps pending claims in
+its `registrations/` directory (§9) and writes the version list, with its owners, only
+when the first release is admitted.
 
 **Root overrides.** If the root names owners for a package, they are authoritative and the
 version list's owners are ignored. The root uses overrides for transfers, disputes and
@@ -492,9 +495,16 @@ trout publish --unyank VERSION
 ```
 
 `--dry-run` runs the gates and reports the deterministic archive and release record without
-writing a release. `--stage-only` writes the staged package to `--out`. `--init-workflow` writes
+writing a release. The archive, as a whole `.tar` with headers and padding, may be at most
+64 MiB (`trout_registry::publish::MAX_ARCHIVE_BYTES`), the same cap `trout-index` applies to
+the release asset; staging refuses a larger one. `--stage-only` writes the staged package to `--out`. `--init-workflow` writes
 the `publish.yml` template. `--yank` and `--unyank` edit `.trout/yanks.toml` in the package
-repository; the author commits it to the default branch. Without a mode flag, `trout publish`
+repository; the author commits it to the default branch. The package must be at the root
+of its git repository: `--init-workflow`, `--yank` and `--unyank` refuse a package in a
+subdirectory or a workspace member, because the owner identity names the workflow at the
+repository root and intake reads `.trout/yanks.toml` there. The workflow path registered
+with `trout-index` must match the workflow file's path (by default
+`.github/workflows/publish.yml`). Without a mode flag, `trout publish`
 explains that publishing happens by pushing a `v<version>` tag.
 
 **Flow.** A name is claimed with an issue form in `trout-index`, which records a pending claim
@@ -504,17 +514,20 @@ workflow. Intake finds the GitHub Release, `trout registry admit` re-verifies it
 `trout registry apply` writes the feed (§8). The first admitted release turns the pending claim
 into the version list's `owners`.
 
-**Admit verdict.** `trout registry admit` prints a JSON verdict and exits non-zero when the
-release is rejected. **Branch on `status`, not on `ok`.**
+**Admit verdict.** `trout registry admit` prints a JSON verdict. **Branch on `status`, not on
+`ok`.**
 
-| `status` | Meaning |
-| --- | --- |
-| `admitted` | The release is new and every requested check passed. |
-| `already_listed` | The version is already in the feed with the same record bytes. Nothing to do: it is a no-op, and no gates ran. |
-| `rejected` | A check failed. `errors` says which. |
+| `status` | Exit | Meaning |
+| --- | --- | --- |
+| `admitted` | 0 | The release is new and every requested check passed. |
+| `already_listed` | 0 | The version is already in the feed with the same record bytes. Nothing to do: it is a no-op, and no gates ran. |
+| `rejected` | 1 | A check failed. `errors` says which. |
+| `error` | 3 | Admission could not decide, for a reason that is not the release's fault: the feed's root is not fresh, the feed, registrations or input files cannot be read, a temporary directory cannot be created, or this build cannot produce the pinned toolchain values (unknown build commit, or no cvc5 whose version can be read). Retry later; do not reject the release. `record_sha256` is `null` if the record file could not be read. |
+
+Usage errors (unknown or missing flags) also exit 1, without a verdict.
 
 - `ok` is `true` for both `admitted` and `already_listed`, so it cannot tell a new release from
-  one that was skipped.
+  one that was skipped. It is `false` for `rejected` and `error`.
 - `--gates static` runs no package code. It re-stages the archive and compares every record
   field with values derived from it.
 - `--gates test` runs `trout test` on the package. It does not compare the record with the

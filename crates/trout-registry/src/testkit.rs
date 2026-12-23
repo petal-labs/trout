@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const REGISTRY_ID: &str = "trout:fixture";
-pub const ISSUER: &str = "https://token.actions.githubusercontent.com";
+pub const ISSUER: &str = crate::intake::GITHUB_ISSUER;
 pub const LOG_ORIGIN: &str = "rekor.fixture.trout.dev - 4242";
 
 pub fn t(text: &str) -> UnixTime {
