@@ -8,7 +8,11 @@ use crate::manifest::{
 };
 use crate::pkg::bind::{BoundUnit, link_packages};
 use crate::pkg::lockfile::{LockedPackage, Lockfile};
-use crate::pkg::mvs::{CandidateRelease, MvsEdge, MvsMode, PackageProvider, PinKind, resolve_mvs};
+use crate::pkg::mvs::{
+    CandidateRelease, MvsEdge, MvsMode, MvsResolution, PackageProvider, PinKind, RegistryPin,
+    no_registry, resolve_mvs,
+};
+use crate::pkg::registry::{DeclaredSurface, RegistryBackend, RegistryVersion};
 use crate::pkg::semver::{SemVer, VersionReq};
 use crate::pkg::source::{
     GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash, copy_package_tree,
@@ -17,11 +21,12 @@ use crate::pkg::source::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use trout_kernel::Sha256;
 use trout_syntax::ast::{ImplMemberKind, SourceFile, TopItem, TopItemKind};
 use trout_syntax::{format_file, parse_source};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolveOptions {
     pub offline: bool,
     pub locked: bool,
@@ -32,6 +37,28 @@ pub struct ResolveOptions {
     pub force_fetch: bool,
     pub write_lock: bool,
     pub target_package: Option<String>,
+    /// Serves registry dependencies; without one they resolve only from `vendor/`.
+    pub registry: Option<Arc<dyn RegistryBackend>>,
+}
+
+impl std::fmt::Debug for ResolveOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolveOptions")
+            .field("offline", &self.offline)
+            .field("locked", &self.locked)
+            .field("include_dev_deps", &self.include_dev_deps)
+            .field("cache_dir", &self.cache_dir)
+            .field("mode", &self.mode)
+            .field("upgrade_targets", &self.upgrade_targets)
+            .field("force_fetch", &self.force_fetch)
+            .field("write_lock", &self.write_lock)
+            .field("target_package", &self.target_package)
+            .field(
+                "registry",
+                &self.registry.as_ref().map(|_| "RegistryBackend"),
+            )
+            .finish()
+    }
 }
 
 impl Default for ResolveOptions {
@@ -46,6 +73,7 @@ impl Default for ResolveOptions {
             force_fetch: false,
             write_lock: false,
             target_package: None,
+            registry: None,
         }
     }
 }
@@ -128,6 +156,10 @@ pub struct ResolvedPackage {
     pub trusted: bool,
     pub dep_aliases: BTreeMap<String, String>,
     pub dependencies: Vec<String>,
+    /// Registry digests, for registry packages only.
+    pub registry: Option<RegistryPin>,
+    /// Release-record claims, for registry packages only.
+    pub declared: Option<DeclaredSurface>,
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +429,8 @@ pub fn resolve_workspace(
             .collect(),
         loaded_dirs: BTreeMap::new(),
         loaded_manifests: BTreeMap::new(),
+        registry: opts.registry.clone(),
+        registry_declared: BTreeMap::new(),
     };
 
     // Build root MVS edges from all workspace members (and root dependencies)
@@ -441,6 +475,7 @@ pub fn resolve_workspace(
         &opts.upgrade_targets,
         &locked_map,
     )?;
+    materialize_registry_packages(&mvs, &mut provider)?;
 
     // Build root capability grants & trust policy (ONLY root manifest can grant!)
     let mut root_grants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -615,6 +650,8 @@ pub fn resolve_workspace(
                 .map(|(_, _, r)| r.clone())
                 .unwrap_or_else(|| ".".to_string());
             ("workspace".to_string(), Some(rp))
+        } else if let Some(pin) = &rel.registry {
+            (format!("registry+{}", pin.registry_id), None)
         } else if let Some(git_url) = rel.source_key.strip_prefix("git+") {
             let rev = rel.rev.as_deref().unwrap_or("");
             (format!("git+{git_url}#{rev}"), None)
@@ -666,6 +703,11 @@ pub fn resolve_workspace(
                 trusted,
                 dep_aliases,
                 dependencies: dep_edges_str,
+                registry: rel.registry.clone(),
+                declared: provider
+                    .registry_declared
+                    .get(&(name.clone(), rel.version.clone()))
+                    .cloned(),
             },
         );
     }
@@ -707,6 +749,41 @@ pub fn resolve_workspace(
         topo_order: mvs.topo_order,
         package_policy,
     })
+}
+
+/// Fetches the source of every selected registry release, once MVS has converged.
+/// The directories then go through the same pipeline as git checkouts.
+fn materialize_registry_packages(
+    mvs: &MvsResolution,
+    provider: &mut FsGitProvider,
+) -> Result<(), ManifestError> {
+    for rel in mvs.selected.values() {
+        let Some(pin) = &rel.registry else {
+            continue;
+        };
+        let backend = provider.registry.clone().ok_or_else(|| ManifestError {
+            code: "E0150",
+            message: format!(
+                "internal error: registry package `{}` selected without a registry",
+                rel.package
+            ),
+        })?;
+        let dir = backend.materialize(&rel.package, &rel.version, pin)?;
+        let canon = dir.canonicalize().map_err(|e| ManifestError {
+            code: "E0148",
+            message: format!(
+                "failed locating registry package `{}` {} at `{}`: {e}",
+                rel.package,
+                rel.version,
+                dir.display()
+            ),
+        })?;
+        provider.load_manifest_at(&canon)?;
+        provider
+            .loaded_dirs
+            .insert((rel.package.clone(), rel.version.clone(), None), canon);
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_project_via_workspace(
@@ -856,6 +933,11 @@ fn verify_resolved_against_lock(
                 ),
             });
         }
+        if let Some(err) =
+            registry_lock_mismatch(&pkg.name, locked.registry.as_ref(), pkg.registry.as_ref())
+        {
+            return Err(err);
+        }
         if strict_locked && locked.allow_effects != pkg.allow_effects {
             return Err(ManifestError {
                 code: "L0204",
@@ -885,6 +967,41 @@ fn verify_resolved_against_lock(
         }
     }
     Ok(())
+}
+
+/// E0175 when a package's registry pin differs from `trout.lock`, naming the first differing field.
+fn registry_lock_mismatch(
+    name: &str,
+    locked: Option<&RegistryPin>,
+    resolved: Option<&RegistryPin>,
+) -> Option<ManifestError> {
+    if locked == resolved {
+        return None;
+    }
+    let (field, locked_val, resolved_val) = match (locked, resolved) {
+        (Some(l), Some(r)) if l.registry_id != r.registry_id => {
+            ("registry", l.registry_id.as_str(), r.registry_id.as_str())
+        }
+        (Some(l), Some(r)) if l.record_sha256 != r.record_sha256 => (
+            "record_sha256",
+            l.record_sha256.as_str(),
+            r.record_sha256.as_str(),
+        ),
+        (Some(l), Some(r)) => (
+            "archive_sha256",
+            l.archive_sha256.as_str(),
+            r.archive_sha256.as_str(),
+        ),
+        (Some(l), None) => ("source", l.registry_id.as_str(), "a non-registry source"),
+        (None, Some(r)) => ("source", "a non-registry source", r.registry_id.as_str()),
+        (None, None) => return None,
+    };
+    Some(ManifestError {
+        code: "E0175",
+        message: format!(
+            "locked registry pin mismatch for `{name}`: `{field}` lockfile pins {locked_val}, resolved {resolved_val}"
+        ),
+    })
 }
 
 /// Computes a deterministic SHA-256 spec closure hash over a package's public surface,
@@ -1162,9 +1279,15 @@ struct FsGitProvider {
     member_by_dir: BTreeMap<PathBuf, (String, TroutManifest)>,
     loaded_dirs: BTreeMap<(String, SemVer, Option<String>), PathBuf>,
     loaded_manifests: BTreeMap<PathBuf, TroutManifest>,
+    registry: Option<Arc<dyn RegistryBackend>>,
+    registry_declared: BTreeMap<(String, SemVer), DeclaredSurface>,
 }
 
 impl FsGitProvider {
+    fn registry_backend(&self, package: &str) -> Result<Arc<dyn RegistryBackend>, ManifestError> {
+        self.registry.clone().ok_or_else(|| no_registry(package))
+    }
+
     fn load_manifest_at(&mut self, dir: &Path) -> Result<TroutManifest, ManifestError> {
         let canon = dir.canonicalize().map_err(|e| ManifestError {
             code: "E0148",
@@ -1324,6 +1447,57 @@ impl PackageProvider for FsGitProvider {
         }
         let dir = PathBuf::from(canonical_dir);
         self.build_candidate_from_dir(package, &dir, format!("path:{canonical_dir}"), None, None)
+    }
+
+    fn registry_versions(
+        &mut self,
+        package: &str,
+        registry_id: &str,
+    ) -> Result<Vec<RegistryVersion>, ManifestError> {
+        self.registry_backend(package)?
+            .versions(registry_id, package)
+    }
+
+    fn resolve_registry(
+        &mut self,
+        package: &str,
+        registry_id: &str,
+        version: &SemVer,
+    ) -> Result<CandidateRelease, ManifestError> {
+        let backend = self.registry_backend(package)?;
+        let version_str = version.to_string();
+        let locked_pin = self
+            .existing_lock
+            .as_ref()
+            .and_then(|lf| lf.find_package(package))
+            .filter(|lp| lp.version == version_str)
+            .and_then(|lp| lp.registry.clone())
+            .filter(|pin| pin.registry_id == registry_id);
+        let release = backend.release(registry_id, package, version, locked_pin.as_ref())?;
+        let source_key = format!("registry+{registry_id}");
+        let deps = release
+            .deps
+            .into_iter()
+            .map(|(dep, version_req)| MvsEdge {
+                package: dep,
+                source_key: source_key.clone(),
+                pin: PinKind::Registry {
+                    registry_id: registry_id.to_string(),
+                    version_req,
+                },
+            })
+            .collect();
+        self.registry_declared
+            .insert((package.to_string(), version.clone()), release.declared);
+        Ok(CandidateRelease {
+            package: package.to_string(),
+            version: version.clone(),
+            source_key,
+            rev: None,
+            tag: None,
+            registry: Some(release.pin),
+            deps,
+        })
     }
 }
 
@@ -1564,8 +1738,8 @@ fn collect_dep_edges(
                     });
                 }
             }
-            DependencySource::Registry { .. } => {
-                // Registry deps resolve only from the vendor index for now; otherwise E0161
+            DependencySource::Registry { registry_id } => {
+                // A vendored copy wins; otherwise the registry backend serves it, else E0161.
                 if let Some(vend) = provider.vendor_index.get(&target_name).cloned() {
                     edges.push(MvsEdge {
                         package: vend.name,
@@ -1574,6 +1748,24 @@ fn collect_dep_edges(
                             kind: crate::pkg::semver::VersionReqKind::CompatibleMin,
                             min: vend.version,
                         })),
+                    });
+                } else if provider.registry.is_some() {
+                    let Some(version_req) = version_req else {
+                        return Err(ManifestError {
+                            code: "E0149",
+                            message: format!(
+                                "registry dependency `{}` requires a `version`",
+                                spec.alias
+                            ),
+                        });
+                    };
+                    edges.push(MvsEdge {
+                        package: target_name,
+                        source_key: format!("registry+{registry_id}"),
+                        pin: PinKind::Registry {
+                            registry_id: registry_id.clone(),
+                            version_req,
+                        },
                     });
                 } else {
                     return Err(ManifestError {

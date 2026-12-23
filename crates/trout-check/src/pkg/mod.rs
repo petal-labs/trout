@@ -4,6 +4,7 @@ pub mod bind;
 pub mod edit;
 pub mod lockfile;
 pub mod mvs;
+pub mod registry;
 pub mod semver;
 pub mod source;
 pub mod workspace;
@@ -12,6 +13,7 @@ pub use bind::{display_pkg_symbol, qualified_pkg_symbol};
 pub use edit::{format_dep_entry, remove_dependency_from_toml, upsert_dependency_in_toml};
 pub use lockfile::{LOCKFILE_RESOLVER, LOCKFILE_VERSION, LockedPackage, Lockfile};
 pub use mvs::{MvsMode, MvsResolution, RegistryPin};
+pub use registry::{DeclaredSurface, RegistryBackend, RegistryRelease, RegistryVersion};
 pub use semver::{SemVer, VersionReq, VersionReqKind};
 pub use source::{
     FORBIDDEN_BUILD_SCRIPTS, GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash,
