@@ -1,0 +1,325 @@
+use std::env
+
+use std::fmt
+
+use std::str as text
+
+pub enum CliError {
+    MissingValue,
+    UnknownFlag,
+    CliPoolFull,
+    EnvUnavailable,
+}
+
+pub struct Args @p {
+    argv: Slice[Str],
+    flags: Slice[i64],
+    rest: Slice[Str],
+}
+
+struct Cursor {
+    next: i64,
+    positional: bool,
+}
+
+enum Item {
+    Delimiter,
+    Positional(Str),
+    FlagIndex(i64),
+}
+
+fn argument(s: Str) -> bool {
+    if s.len <= 1 || core::octet(s, 0) != 45 {
+        return true
+    }
+    match fmt::parse_i64(s) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn listed(names: Slice[Str], flag: Str) -> bool {
+    for i in 0..names.len {
+        let s = match core::get(names, i) {
+            Some(v) => v,
+            None => return false,
+        }
+        if s.eq(flag) {
+            return true
+        }
+    }
+    return false
+}
+
+fn name_of(arg: Str) -> Str {
+    let at = text::find(arg, "=")
+    if at < 0 {
+        return arg
+    }
+    match core::view(arg, 0, at) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+// A positive flag index carries a value, inline or in the next token. A
+// negative index is a switch. Index zero is reserved for the program name.
+fn next_item(mut cursor: Cursor, argv: Slice[Str], switches: Slice[Str], options: Slice[Str], strict: bool) -> Result[Item, CliError] {
+    let index = cursor.next
+    let arg = match core::get(argv, index) {
+        Some(v) => v,
+        None => return Err(UnknownFlag),
+    }
+    cursor.next += 1
+    if cursor.positional || argument(arg) {
+        return Ok(Positional(arg))
+    }
+    if arg.eq("--") {
+        cursor.positional = true
+        return Ok(Delimiter)
+    }
+    let name = name_of(arg)
+    let long = core::octet(name, 1) == 45
+    if (long && (name.len <= 2 || core::octet(name, 2) == 45)) || (!long && name.len != 2) {
+        return Err(UnknownFlag)
+    }
+    let switch = listed(switches, name)
+    let option = listed(options, name)
+    if strict && !option && !switch {
+        return Err(UnknownFlag)
+    }
+    if name.len < arg.len {
+        if switch {
+            return Err(UnknownFlag)
+        }
+        return Ok(FlagIndex(index))
+    }
+    if !switch {
+        match core::get(argv, cursor.next) {
+            Some(s) => {
+                if argument(s) {
+                    cursor.next += 1
+                    return Ok(FlagIndex(index))
+                }
+            },
+            None => {
+            },
+        }
+        if option {
+            return Err(MissingValue)
+        }
+    }
+    Ok(FlagIndex(-index))
+}
+
+fn collect(mut p: @stack, argv: Slice[Str], switches: Slice[Str], options: Slice[Str], strict: bool) -> Result[Args, CliError] @p ! Alloc(p) {
+    let mut cursor = Cursor { next: 1, positional: false }
+    let mut nflags = 0
+    let mut nrest = 0
+    while cursor.next < argv.len {
+        let item = next_item(mut cursor, argv, switches, options, strict)?
+        match item {
+            FlagIndex(_) => {
+                nflags += 1
+            },
+            Positional(_) => {
+                nrest += 1
+            },
+            Delimiter => {
+            },
+        }
+    }
+    // Validate first, then allocate exactly one word per flag and two words
+    // per positional Str view. Failed parsing leaves the caller's pool intact.
+    let mut room = p.remaining()
+    let overhead = layout_of[i64](0)
+    if nflags > 0 {
+        if room < overhead || nflags > (room - overhead) / 8 {
+            return Err(CliPoolFull)
+        }
+        room -= layout_of[i64](nflags)
+    }
+    if nrest > 0 && (room < overhead || nrest > (room - overhead) / 16) {
+        return Err(CliPoolFull)
+    }
+    let mut flags: Slice[i64] = []
+    let mut rest: Slice[Str] = []
+    if nflags > 0 {
+        flags = match p.try_alloc_slice[i64](nflags, 0) {
+            Ok(v) => v,
+            Err(_) => return Err(CliPoolFull),
+        }
+    }
+    if nrest > 0 {
+        rest = match p.try_alloc_slice[Str](nrest, "") {
+            Ok(v) => v,
+            Err(_) => return Err(CliPoolFull),
+        }
+    }
+    cursor = Cursor { next: 1, positional: false }
+    nflags = 0
+    nrest = 0
+    while cursor.next < argv.len {
+        let item = next_item(mut cursor, argv, switches, options, strict)?
+        match item {
+            FlagIndex(index) => {
+                let _ = core::set(mut flags, nflags, index)
+                nflags += 1
+            },
+            Positional(s) => {
+                let _ = core::set(mut rest, nrest, s)
+                nrest += 1
+            },
+            Delimiter => {
+            },
+        }
+    }
+    Ok(Args { argv: argv, flags: flags, rest: rest })
+}
+
+/// argv includes the program name. A flag followed by a non-flag takes it
+/// as its value. Use -- to delimit positionals, or parse_known to declare
+/// switches that never take a value. Returned text borrows argv.
+pub fn parse(mut p: @stack, argv: Slice[Str]) -> Result[Args, CliError] @p ! Alloc(p) {
+    let empty: Slice[Str] = []
+    collect(mut p, argv, empty, empty, false)
+}
+
+/// Declare the accepted spellings including their dashes, e.g. ["-n", "--limit"].
+/// A declared option requires a value. Negative integer values are accepted.
+pub fn parse_known(mut p: @stack, argv: Slice[Str], switches: Slice[Str], options: Slice[Str]) -> Result[Args, CliError] @p ! Alloc(p) {
+    collect(mut p, argv, switches, options, true)
+}
+
+pub fn parse_env(mut p: @stack, max_arg_bytes: i64) -> Result[Args, CliError] @p ! Env, Alloc(p) {
+    let argv = match env::args(mut p, max_arg_bytes) {
+        Ok(v) => v,
+        Err(env::EnvPoolFull) => return Err(CliPoolFull),
+        Err(_) => return Err(EnvUnavailable),
+    }
+    parse(mut p, argv)
+}
+
+fn matches(name: Str, short: Str, long: Str) -> bool {
+    let skip = if core::octet(name, 1) == 45 {
+        2
+    } else {
+        1
+    }
+    let wanted = if skip == 2 {
+        long
+    } else {
+        short
+    }
+    if name.eq(wanted) {
+        return true
+    }
+    match core::view(name, skip, name.len) {
+        Some(v) => v.eq(wanted),
+        None => false,
+    }
+}
+
+fn find_flag(args: Args, short: Str, long: Str) -> i64 {
+    let mut i = args.flags.len
+    while i > 0 {
+        i -= 1
+        let flag = match core::get(args.flags, i) {
+            Some(v) => v,
+            None => return 0,
+        }
+        let index = if flag < 0 {
+            -flag
+        } else {
+            flag
+        }
+        let token = match core::get(args.argv, index) {
+            Some(v) => v,
+            None => return 0,
+        }
+        if matches(name_of(token), short, long) {
+            return flag
+        }
+    }
+    return 0
+}
+
+pub fn has_flag(args: Args, short: Str, long: Str) -> bool {
+    find_flag(args, short, long) != 0
+}
+
+/// Repeated flags resolve to their last occurrence.
+pub fn option_str(args: Args, short: Str, long: Str) -> Option[Str] {
+    let index = find_flag(args, short, long)
+    if index <= 0 {
+        return None
+    }
+    let token = match core::get(args.argv, index) {
+        Some(v) => v,
+        None => return None,
+    }
+    let at = text::find(token, "=")
+    if at >= 0 {
+        return core::view(token, at + 1, token.len)
+    }
+    core::get(args.argv, index + 1)
+}
+
+pub fn option_i64(args: Args, short: Str, long: Str) -> Option[i64] {
+    match option_str(args, short, long) {
+        Some(s) => fmt::parse_i64(s),
+        None => None,
+    }
+}
+
+pub fn positionals(args: Args) -> Slice[Str] {
+    args.rest
+}
+
+pub fn program_name(args: Args) -> Str {
+    match core::get(args.argv, 0) {
+        Some(s) => s,
+        None => "",
+    }
+}
+
+@test
+fn flags_values_and_positionals() {
+    pool p = StackPool::fixed(4096)
+    let argv: Slice[Str] = ["tr", "-v", "file", "-n", "-10", "--limit=12", "--", "--literal", ""]
+    let switches: Slice[Str] = ["-v", "--verbose"]
+    let options: Slice[Str] = ["-n", "--limit"]
+    let a = match parse_known(mut p, argv, switches, options) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(program_name(a), "tr")
+    assert(has_flag(a, "v", "verbose"))
+    assert_eq(match option_i64(a, "-n", "--limit") {
+        Some(n) => n,
+        None => 0,
+    }, 12)
+    let rest = positionals(a)
+    assert_eq(rest.len, 3)
+    assert_eq(rest[0], "file")
+    assert_eq(rest[1], "--literal")
+    assert_eq(rest[2], "")
+    let missing: Slice[Str] = ["tr", "--limit", "--"]
+    assert(match parse_known(mut p, missing, switches, options) {
+        Err(MissingValue) => true,
+        _ => false,
+    })
+    let unknown: Slice[Str] = ["tr", "-x"]
+    assert(match parse_known(mut p, unknown, switches, options) {
+        Err(UnknownFlag) => true,
+        _ => false,
+    })
+    pool tiny = StackPool::fixed(1)
+    assert(match parse(mut tiny, argv) {
+        Err(CliPoolFull) => true,
+        _ => false,
+    })
+}
