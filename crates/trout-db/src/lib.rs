@@ -384,7 +384,8 @@ impl TroutDb {
 
     fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v2\0");
+        // v2 verdicts could omit preconditions on non-generic calls.
+        h.update(b"trout-sym-proof-v3\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());

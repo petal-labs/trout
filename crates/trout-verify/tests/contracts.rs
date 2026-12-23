@@ -4,6 +4,100 @@ use trout_syntax::parse_source;
 use trout_verify::verify_workspace;
 
 #[test]
+fn ordinary_calls_check_the_requirement_at_the_call_site() {
+    let src = "fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 { left - 1 }
+        fn main() -> i64 ! IO { println(spend(0))\n 0 }";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    assert!(reports[0].overall.is_proven());
+    let caller = &reports[1];
+    let ProofStatus::Refuted { counterexample } = &caller.overall else {
+        panic!("invalid call accepted or inconclusive: {caller:?}");
+    };
+    assert!(counterexample.validated);
+    assert_eq!(counterexample.inputs["left"], "0");
+    let obligation = caller
+        .obligations
+        .iter()
+        .find(|o| o.kind == "call_precondition")
+        .unwrap();
+    assert_eq!(obligation.code, "V0101");
+    assert_eq!(obligation.status, caller.overall);
+    assert_eq!(&src[obligation.span.start..obligation.span.end], "spend(0)");
+    let req = obligation.contract_span.unwrap();
+    assert_eq!(&src[req.start..req.end], "req left >= 1");
+}
+
+#[test]
+fn ordinary_call_proofs_use_caller_facts_and_actual_arguments() {
+    let src = "fn debit(left: i64, amount: i64) -> i64 req amount > 0 req left >= amount { left - amount }
+        fn boundary() -> i64 { debit(1, 1) }
+        fn guarded(n: i64) -> i64 {
+            if n < 1 { return 0 }
+            let balance = n
+            debit(balance, 1)
+        }
+        fn forwarded(x: i64) -> i64 req x >= 2 ens ret >= 0 { debit(x, 2) }
+        fn unchecked(n: i64) -> i64 { debit(n, 1) }
+        fn swapped() -> i64 { debit(1, 2) }";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    for report in &reports[1..4] {
+        assert!(report.overall.is_proven(), "{report:?}");
+        assert_eq!(
+            report
+                .obligations
+                .iter()
+                .filter(|o| o.kind == "call_precondition")
+                .count(),
+            2,
+            "{report:?}"
+        );
+    }
+    assert!(
+        matches!(reports[4].overall, ProofStatus::Unknown { .. }),
+        "{reports:?}"
+    );
+    assert!(
+        matches!(reports[5].overall, ProofStatus::Refuted { .. }),
+        "{reports:?}"
+    );
+}
+
+#[test]
+fn direct_calls_respect_evaluation_order_and_reachability() {
+    let src = "fn spend(left: i64) -> i64 req left >= 1 { left - 1 }
+        fn grouped() -> i64 { (spend)(0) }
+        fn nested() -> i64 { spend(spend(1)) }
+        fn changed() -> i64 { let mut x = 1\n x -= 1\n spend(x) }
+        fn later() -> i64 { spend(10) + spend(0) }
+        fn dead() -> i64 { if false { spend(0) } else { 0 } }
+        fn short() -> i64 { if true || spend(0) > 0 { 1 } else { 0 } }
+        fn guarded(n: i64) -> i64 { if n >= 1 && spend(n) > 0 { 1 } else { 0 } }";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    for r in &reports[1..5] {
+        assert!(matches!(r.overall, ProofStatus::Refuted { .. }), "{r:?}");
+    }
+    for r in &reports[5..] {
+        assert!(r.overall.is_proven(), "{r:?}");
+        assert!(
+            r.obligations.iter().any(|o| o.kind == "call_precondition"),
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
 fn verifies_affine_updates_and_replays_counterexamples_at_the_boundary() {
     let body = "let mut n = x\n n *= 3\n n += 2\n n -= x\n if n > 6 { return n }\n n";
     for (post, proven) in [

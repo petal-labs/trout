@@ -15,6 +15,49 @@ fn trout_bin() -> &'static str {
 }
 
 #[test]
+fn strict_verification_and_native_runs_enforce_nested_call_preconditions() {
+    let path = std::env::temp_dir().join(format!("trout_budget_{}.tr", std::process::id()));
+    let program = "fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 { left - 1 }
+        fn main() -> i64 ! IO { println(spend(0))\n 0 }";
+    let trout = |args: &[&str]| {
+        Command::new(trout_bin())
+            .args(args)
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&path, program).unwrap();
+    let bad = trout(&["verify", "--strict", "--json"]);
+    let json = String::from_utf8(bad.stdout).unwrap();
+    assert!(!bad.status.success(), "{json}");
+    assert!(
+        json.contains("\"verified\": false") && json.contains("\"V0101\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"validated\": true") && json.contains("\"left\": \"0\""),
+        "{json}"
+    );
+    for args in [&["run"][..], &["run", "--release"]] {
+        let run = trout(args);
+        assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
+    }
+
+    std::fs::write(&path, program.replace("spend(0)", "spend(10)")).unwrap();
+    let good = trout(&["verify", "--strict", "--json"]);
+    assert!(good.status.success(), "{good:?}");
+    assert!(
+        String::from_utf8(good.stdout)
+            .unwrap()
+            .contains("\"call_precondition\"")
+    );
+    let run = trout(&["run"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(run.stdout, b"9\n");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn cli_verifies_and_runs_general_contracts_and_refutes_mutant() {
     let path = repo_root().join("examples/runnable/verified_contracts.tr");
 

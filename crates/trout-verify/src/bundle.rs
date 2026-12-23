@@ -437,31 +437,26 @@ pub fn verify_workspace_with_bundles(
         return (verify_workspace(files, trust_modules, policy), stats);
     }
 
-    // Filter out symbols already satisfied (or rejected) by bundled certificates so valid
-    // bundled proofs skip the local solver completely while unbundled symbols fall back!
-    let mut fallback_files: Vec<SourceFile> = Vec::with_capacity(files.len());
+    // Skip covered proofs, not declarations: even a bundled callee's requirements
+    // must remain visible to every caller. Older bundles did not prove these calls.
+    let callees = crate::vc_gen::structured::index_callees(files);
     let mut covered_symbols: Vec<VerificationReport> = Vec::new();
     let mut seen_covered = std::collections::BTreeSet::new();
 
-    for f in files {
-        let mut filtered = f.clone();
-        filtered.items.retain(|item| match &item.kind {
-            TopItemKind::Fn(decl) => {
-                if let Some(rep) = bundled_results.get(&decl.sig.name) {
-                    if seen_covered.insert(decl.sig.name.clone()) {
-                        covered_symbols.push(rep.clone());
-                    }
-                    false
-                } else {
-                    true
-                }
-            }
-            _ => true,
-        });
-        fallback_files.push(filtered);
-    }
-
-    let mut reports = verify_workspace(&fallback_files, trust_modules, policy);
+    let mut reports = crate::verify_workspace_filtered(files, trust_modules, policy, |decl| {
+        let Some(rep) = bundled_results.get(&decl.sig.name) else {
+            return true;
+        };
+        if rep.overall.is_proven()
+            && crate::vc_gen::structured::call_prefix(&decl.body, &callees).is_some()
+        {
+            return true;
+        }
+        if seen_covered.insert(decl.sig.name.clone()) {
+            covered_symbols.push(rep.clone());
+        }
+        false
+    });
     reports.extend(covered_symbols);
     // Include any bundled rejections whose symbol didn't match an item in `files`
     for (sym, rep) in bundled_results {
@@ -590,6 +585,16 @@ mod tests {
         assert_eq!(stats.bundled_hits, 1);
         assert_eq!(stats.bundled_rejected, 0);
         assert!(reps.iter().all(|r| r.overall.is_proven()));
+
+        let caller = parse_source("fn caller() -> i64 { clamped_add(-1, 0) }").unwrap();
+        let (reps, stats) =
+            verify_workspace_with_bundles(&[ast.clone(), caller], &[], &policy, &roots);
+        assert_eq!(stats.bundled_hits, 1);
+        let report = reps.iter().find(|r| r.symbol == "caller").unwrap();
+        assert!(
+            matches!(report.overall, ProofStatus::Refuted { .. }),
+            "{report:?}"
+        );
 
         // Tamper 1: inject `:rule hole` -> trout-kernel MUST reject with CertificateHoleRejected!
         let cert_path = &written[0];
