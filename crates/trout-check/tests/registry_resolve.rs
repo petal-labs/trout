@@ -411,3 +411,25 @@ fn non_registry_lock_entry_does_not_keep_yanked_registry_version() {
     let resolved = resolve(&ws, &write);
     assert_eq!(resolved.packages["a"].version.to_string(), "1.4.0");
 }
+
+/// `registry_pins` keeps a selection without a lock file: the pinned version is chosen
+/// even where minimal selection would pick another, and its digests reach the backend.
+#[test]
+fn registry_pins_select_like_a_lock_without_a_lock_file() {
+    let (base, ws, backend) = setup("pins", "a = \"^1.1.0\"\n");
+    let pin = backend.pin("a", "1.4.0");
+    let mut o = opts(&base, &backend);
+    o.registry_pins.insert(
+        "a".to_string(),
+        (SemVer::parse("1.4.0").unwrap(), pin.clone()),
+    );
+    let resolved = resolve_workspace(&ws, &o).unwrap();
+    assert_eq!(resolved.packages["a"].version.to_string(), "1.4.0");
+    assert_eq!(resolved.packages["a"].registry.as_ref(), Some(&pin));
+    let calls = backend.release_calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![("a".to_string(), "1.4.0".to_string(), Some(pin))]
+    );
+    assert!(!ws.join("trout.lock").exists());
+}

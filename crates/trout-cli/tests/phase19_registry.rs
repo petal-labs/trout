@@ -455,6 +455,13 @@ fn inconsistent_effect_summary_fails_on_cold_and_cached() {
 /// `trout-http` (non-leaf) depends on registry package `trout-json-extra`. `lie` names the
 /// package whose record under-declares `Net`, if any.
 fn non_leaf_registry(base: &Path, lie: Option<&str>) -> (Registry, PathBuf) {
+    let f = non_leaf_fixture(lie, &[]);
+    (write_registry(&f, base), non_leaf_app(base))
+}
+
+/// `trout-json-extra` 1.0.0 (plus `extra` versions) and `trout-http` 0.3.0 depending on
+/// `trout-json-extra ^1.0.0`, all declaring `Net` except the `lie` package.
+fn non_leaf_fixture(lie: Option<&str>, extra: &[&str]) -> Fixture {
     let mut f = fixture();
     let effects = |name: &str| {
         if lie == Some(name) {
@@ -463,13 +470,15 @@ fn non_leaf_registry(base: &Path, lie: Option<&str>) -> (Registry, PathBuf) {
             vec!["Net"]
         }
     };
-    publish(
-        &mut f,
-        "trout-json-extra",
-        "1.0.0",
-        NET_SRC,
-        &effects("trout-json-extra"),
-    );
+    for version in ["1.0.0"].iter().chain(extra) {
+        publish(
+            &mut f,
+            "trout-json-extra",
+            version,
+            NET_SRC,
+            &effects("trout-json-extra"),
+        );
+    }
     publish_with_deps(
         &mut f,
         "trout-http",
@@ -478,7 +487,11 @@ fn non_leaf_registry(base: &Path, lie: Option<&str>) -> (Registry, PathBuf) {
         NET_SRC,
         &effects("trout-http"),
     );
-    let reg = write_registry(&f, base);
+    f
+}
+
+/// The application for [`non_leaf_fixture`], granting `Net` to both packages.
+fn non_leaf_app(base: &Path) -> PathBuf {
     let app = base.join("app");
     fs::create_dir_all(app.join("src")).unwrap();
     fs::write(
@@ -493,7 +506,7 @@ fn non_leaf_registry(base: &Path, lie: Option<&str>) -> (Registry, PathBuf) {
         "pub fn g() -> i64 {\n    7\n}\n",
     )
     .unwrap();
-    (reg, app.join("trout.toml"))
+    app.join("trout.toml")
 }
 
 #[test]
@@ -575,5 +588,91 @@ fn path_only_project_never_opens_the_registry() {
     assert!(
         !cache.join("registry").exists(),
         "the registry cache was opened"
+    );
+}
+
+#[test]
+fn non_leaf_locked_build_with_dead_origin_and_warm_cache() {
+    if skip_in_release("non_leaf_locked_build_with_dead_origin_and_warm_cache") {
+        return;
+    }
+    let base = fresh_dir("nonleaf-dead");
+    let (reg, manifest) = non_leaf_registry(&base, None);
+    let m = manifest.to_str().unwrap();
+    let cache = base.join("cache");
+    run_ok(
+        &["fetch", "--manifest", m],
+        &reg,
+        &reg.feed.display().to_string(),
+        &cache,
+    );
+    let warm = run_ok(&["build", "--locked", m], &reg, DEAD_ORIGIN, &cache);
+    assert!(
+        stderr(&warm).contains("revocation status could not be refreshed"),
+        "{}",
+        stderr(&warm)
+    );
+}
+
+#[test]
+fn non_leaf_locked_build_keeps_yanked_dependency() {
+    if skip_in_release("non_leaf_locked_build_keeps_yanked_dependency") {
+        return;
+    }
+    let base = fresh_dir("nonleaf-yank");
+    let mut f = non_leaf_fixture(None, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = non_leaf_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    run_ok(
+        &["fetch", "--manifest", m],
+        &reg,
+        &origin,
+        &base.join("cache-fetch"),
+    );
+
+    // Only the locked, now yanked, version matches `^1.0.0`: a fresh selection fails E0173.
+    f.yank("trout-json-extra", "1.0.0", Some("superseded"), true);
+    f.write_index("trout-json-extra", t(FAR));
+    let reg = write_registry(&f, &base);
+    run_ok(
+        &["build", "--locked", m],
+        &reg,
+        &origin,
+        &base.join("cache-build"),
+    );
+}
+
+#[test]
+fn nested_surface_resolve_materializes_only_root_selections() {
+    if skip_in_release("nested_surface_resolve_materializes_only_root_selections") {
+        return;
+    }
+    let base = fresh_dir("nonleaf-pins");
+    let f = non_leaf_fixture(None, &["1.1.0"]);
+    let reg = write_registry(&f, &base);
+    let manifest = non_leaf_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    // `update` selects `trout-json-extra` 1.1.0; a fresh minimal selection inside
+    // `trout-http` alone would pick 1.0.0.
+    run_ok(
+        &["update", "--manifest", m],
+        &reg,
+        &origin,
+        &base.join("cache-update"),
+    );
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains("version = \"1.1.0\""), "{lock}");
+
+    let cache = base.join("cache-build");
+    run_ok(&["build", "--locked", m], &reg, &origin, &cache);
+    let entries = src_entries(&cache);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(entries[0].starts_with("trout-http-0.3.0-"), "{entries:?}");
+    assert!(
+        entries[1].starts_with("trout-json-extra-1.1.0-"),
+        "{entries:?}"
     );
 }

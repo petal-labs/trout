@@ -148,13 +148,18 @@ impl RegistryBackend for LazyRegistry {
     }
 }
 
-/// Compares every resolved registry package with its signed release record, resolving
-/// each package's own registry dependencies through `registry`. A registry package with
-/// no record surface fails (E0176): the comparison is never skipped.
+/// Compares every resolved registry package with its signed release record. Each
+/// package's own registry dependencies are loaded through `registry`, pinned to exactly
+/// the releases this resolution selected. A registry package with no record surface
+/// fails (E0176): the comparison is never skipped.
 pub fn compare_registry_packages(
     packages: &BTreeMap<String, ResolvedPackage>,
     registry: Option<&Arc<dyn RegistryBackend>>,
 ) -> Result<(), ManifestError> {
+    let pins: BTreeMap<String, (SemVer, RegistryPin)> = packages
+        .values()
+        .filter_map(|p| Some((p.name.clone(), (p.version.clone(), p.registry.clone()?))))
+        .collect();
     for pkg in packages.values() {
         if pkg.registry.is_none() {
             continue;
@@ -168,21 +173,22 @@ pub fn compare_registry_packages(
                 ),
             });
         };
-        compare_with_record(&pkg.name, &pkg.root_dir, declared, registry.cloned())?;
+        compare_with_record(&pkg.name, &pkg.root_dir, declared, registry.cloned(), &pins)?;
     }
     Ok(())
 }
 
 /// E0176 unless the `effects`, `ffi` and `unverified` the package's own code declares
-/// (recomputed from the source in `dir`, its registry dependencies served by `registry`)
-/// equal what its release record declares.
+/// (recomputed from the source in `dir`, its registry dependencies served by `registry`
+/// at the releases in `pins`) equal what its release record declares.
 pub fn compare_with_record(
     pkg: &str,
     dir: &Path,
     declared: &DeclaredSurface,
     registry: Option<Arc<dyn RegistryBackend>>,
+    pins: &BTreeMap<String, (SemVer, RegistryPin)>,
 ) -> Result<(), ManifestError> {
-    let local = own_surface_with(dir, registry).map_err(|e| ManifestError {
+    let local = own_surface_with(dir, registry, pins.clone()).map_err(|e| ManifestError {
         code: e.code(),
         message: format!(
             "registry package `{pkg}`: cannot derive its effect summary from `{}`: {}",

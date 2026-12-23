@@ -39,6 +39,11 @@ pub struct ResolveOptions {
     pub target_package: Option<String>,
     /// Serves registry dependencies; without one they resolve only from `vendor/`.
     pub registry: Option<Arc<dyn RegistryBackend>>,
+    /// Registry selections kept as if a lock entry pinned them, for packages the lock (if
+    /// any) has no registry entry for: name to version and digests. Loading a registry
+    /// package inside its root workspace's resolution passes the root's selections here,
+    /// so the nested resolve reuses exactly those releases and needs no version lists.
+    pub registry_pins: BTreeMap<String, (SemVer, RegistryPin)>,
 }
 
 impl std::fmt::Debug for ResolveOptions {
@@ -57,6 +62,7 @@ impl std::fmt::Debug for ResolveOptions {
                 "registry",
                 &self.registry.as_ref().map(|_| "RegistryBackend"),
             )
+            .field("registry_pins", &self.registry_pins)
             .finish()
     }
 }
@@ -74,6 +80,7 @@ impl Default for ResolveOptions {
             write_lock: false,
             target_package: None,
             registry: None,
+            registry_pins: BTreeMap::new(),
         }
     }
 }
@@ -430,6 +437,7 @@ pub fn resolve_workspace(
         loaded_dirs: BTreeMap::new(),
         loaded_manifests: BTreeMap::new(),
         registry: opts.registry.clone(),
+        registry_pins: opts.registry_pins.clone(),
         registry_declared: BTreeMap::new(),
     };
 
@@ -1280,10 +1288,24 @@ struct FsGitProvider {
     loaded_dirs: BTreeMap<(String, SemVer, Option<String>), PathBuf>,
     loaded_manifests: BTreeMap<PathBuf, TroutManifest>,
     registry: Option<Arc<dyn RegistryBackend>>,
+    registry_pins: BTreeMap<String, (SemVer, RegistryPin)>,
     registry_declared: BTreeMap<(String, SemVer), DeclaredSurface>,
 }
 
 impl FsGitProvider {
+    /// The version and digests a registry package is pinned to: by its `trout.lock` entry,
+    /// or, when the lock has no registry entry for it, by `ResolveOptions.registry_pins`.
+    fn registry_pin(&self, package: &str, registry_id: &str) -> Option<(SemVer, RegistryPin)> {
+        let locked = self
+            .existing_lock
+            .as_ref()
+            .and_then(|lf| lf.find_package(package))
+            .and_then(|lp| Some((SemVer::parse(&lp.version).ok()?, lp.registry.clone()?)));
+        locked
+            .or_else(|| self.registry_pins.get(package).cloned())
+            .filter(|(_, pin)| pin.registry_id == registry_id)
+    }
+
     fn registry_backend(&self, package: &str) -> Result<Arc<dyn RegistryBackend>, ManifestError> {
         self.registry.clone().ok_or_else(|| no_registry(package))
     }
@@ -1459,12 +1481,8 @@ impl PackageProvider for FsGitProvider {
     }
 
     fn locked_registry_version(&mut self, package: &str, registry_id: &str) -> Option<SemVer> {
-        let entry = self.existing_lock.as_ref()?.find_package(package)?;
-        let pin = entry.registry.as_ref()?;
-        if pin.registry_id != registry_id {
-            return None;
-        }
-        SemVer::parse(&entry.version).ok()
+        self.registry_pin(package, registry_id)
+            .map(|(version, _)| version)
     }
 
     fn resolve_registry(
@@ -1474,14 +1492,10 @@ impl PackageProvider for FsGitProvider {
         version: &SemVer,
     ) -> Result<CandidateRelease, ManifestError> {
         let backend = self.registry_backend(package)?;
-        let version_str = version.to_string();
         let locked_pin = self
-            .existing_lock
-            .as_ref()
-            .and_then(|lf| lf.find_package(package))
-            .filter(|lp| lp.version == version_str)
-            .and_then(|lp| lp.registry.clone())
-            .filter(|pin| pin.registry_id == registry_id);
+            .registry_pin(package, registry_id)
+            .filter(|(v, _)| v == version)
+            .map(|(_, pin)| pin);
         let release = backend.release(registry_id, package, version, locked_pin.as_ref())?;
         let source_key = format!("registry+{registry_id}");
         let deps = release

@@ -113,7 +113,8 @@ pub struct RegistryClient<C: Clock> {
     clock: C,
     offline: bool,
     /// Reads only previously verified local copies, like offline mode, but keeps enforcing
-    /// expiry. Used when every origin is unreachable.
+    /// expiry. Used when every origin is unreachable. No document is written; the merged,
+    /// monotonic client state may still be saved.
     cached_only: bool,
     /// Set while [`RegistryClient::import_from_dir`] runs: expiry is not checked and no
     /// origin validators are recorded for the vendored directory.
@@ -174,8 +175,9 @@ impl<C: Clock> RegistryClient<C> {
     }
 
     /// In cached-only mode only previously verified local copies are used, as offline, but
-    /// the root, `registry.json` and version lists must still be unexpired. Nothing is
-    /// written to the verified state.
+    /// the root, `registry.json` and version lists must still be unexpired. No document is
+    /// written to the verified state; `refresh_registry` and the version-list checks still
+    /// save the merged, monotonic client state, which never moves backwards.
     pub fn set_cached_only(&mut self, cached_only: bool) {
         self.cached_only = cached_only;
     }

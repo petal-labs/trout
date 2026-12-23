@@ -11,7 +11,9 @@ use std::sync::Arc;
 use trout_check::checker::TrustAuditEntry;
 use trout_check::manifest::TroutManifest;
 use trout_check::pkg::global_cache_dir;
+use trout_check::pkg::mvs::RegistryPin;
 use trout_check::pkg::registry::RegistryBackend;
+use trout_check::pkg::semver::SemVer;
 use trout_check::{CheckOptions, ResolveOptions, resolve_project_with_options};
 use trout_db::TroutDb;
 use trout_syntax::{
@@ -36,16 +38,20 @@ pub struct OwnSurface {
 /// in process (offline, no strict verification), as `trout query effects` and
 /// `trout query trust-audit` do.
 pub fn own_surface(package_dir: &Path) -> Result<OwnSurface, RegistryError> {
-    own_surface_with(package_dir, None)
+    own_surface_with(package_dir, None, BTreeMap::new())
 }
 
-/// [`own_surface`], resolving the package's own registry dependencies through `registry`.
-/// Without one, a package with registry dependencies cannot be loaded.
+/// [`own_surface`], resolving the package's own registry dependencies through `registry`,
+/// keeping the releases in `registry_pins` (name to version and digests) as if locked.
+/// A consumer passes its root workspace's selections, so the package loads against exactly
+/// the releases the root selected and needs no fresh registry metadata. Without a
+/// backend, a package with registry dependencies cannot be loaded.
 pub fn own_surface_with(
     package_dir: &Path,
     registry: Option<Arc<dyn RegistryBackend>>,
+    registry_pins: BTreeMap<String, (SemVer, RegistryPin)>,
 ) -> Result<OwnSurface, RegistryError> {
-    derive(package_dir, registry)
+    derive(package_dir, registry, registry_pins)
         .map(|(surface, _)| surface)
         .map_err(|message| RegistryError::new(ErrorKind::Publish, message))
 }
@@ -53,12 +59,14 @@ pub fn own_surface_with(
 /// [`own_surface`] plus the number of trusted exemptions: `@unverified` functions and
 /// trusted extern functions, whose contracts are assumed rather than proved.
 pub fn own_surface_counted(package_dir: &Path) -> Result<(OwnSurface, u64), RegistryError> {
-    derive(package_dir, None).map_err(|message| RegistryError::new(ErrorKind::Publish, message))
+    derive(package_dir, None, BTreeMap::new())
+        .map_err(|message| RegistryError::new(ErrorKind::Publish, message))
 }
 
 fn derive(
     package_dir: &Path,
     registry: Option<Arc<dyn RegistryBackend>>,
+    registry_pins: BTreeMap<String, (SemVer, RegistryPin)>,
 ) -> Result<(OwnSurface, u64), String> {
     let manifest_path = package_dir.join("trout.toml");
     let src = fs::read_to_string(&manifest_path)
@@ -69,6 +77,7 @@ fn derive(
     let opts = ResolveOptions {
         offline: true,
         registry,
+        registry_pins,
         ..ResolveOptions::default()
     };
     let load = |e: String| format!("cannot load the package for the summary: {e}");
