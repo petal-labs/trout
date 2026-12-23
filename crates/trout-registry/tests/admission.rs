@@ -32,6 +32,8 @@ fn scratch(label: &str) -> PathBuf {
 
 const REPO: &str = "petal-labs/trout-new";
 const SIGNED_AT: &str = "2026-06-01T12:00:00Z";
+/// The admission clock: shortly after `SIGNED_AT`, inside the fixture root's validity.
+const NOW: &str = "2026-06-02T00:00:00Z";
 
 fn registration(name: &str, repository: &str, registered_at: UnixTime) -> Registration {
     Registration {
@@ -88,9 +90,9 @@ fn new_record(outcome: AdmitOutcome) -> ReleaseRecord {
 #[test]
 fn admits_first_release_via_registration() {
     let mut f = Fixture::new();
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
-    let outcome = admit_signed(&f.root, None, Some(&reg), &c).unwrap();
+    let outcome = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap();
     let AdmitOutcome::New { record, evidence } = outcome else {
         panic!("expected a new release");
     };
@@ -106,12 +108,12 @@ fn admits_first_release_via_registration() {
         "https://github.com/petal-labs/trout-new/.github/workflows/publish.yml@refs/tags/v*"
     );
     assert_eq!(owner.issuer, "https://token.actions.githubusercontent.com");
-    assert_eq!(owner.not_before, t("2026-05-01T00:00:00Z"));
+    assert_eq!(owner.not_before, t("2026-05-15T00:00:00Z"));
     assert_eq!(owner.not_after, None);
 
     // A release signed before the claim was registered is not authorized by it.
     let late = registration("trout-new", REPO, t("2026-07-01T00:00:00Z"));
-    let e = admit_signed(&f.root, None, Some(&late), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&late), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 }
 
@@ -120,7 +122,7 @@ fn admits_later_release_via_index_owners() {
     let mut f = Fixture::example();
     let c = candidate(&mut f, "trout-http", "0.4.0", "petal-labs/trout-http");
     let index = index_of(&f, "trout-http");
-    new_record(admit_signed(&f.root, Some(&index), None, &c).unwrap());
+    new_record(admit_signed(&f.root, Some(&index), None, &c, t(NOW)).unwrap());
 
     // Once listed, the index owners govern: a pending registration naming another
     // repository does not authorize anything.
@@ -130,7 +132,7 @@ fn admits_later_release_via_index_owners() {
         t("2026-01-01T00:00:00Z"),
     );
     let c = candidate(&mut f, "trout-http", "0.5.0", "mallory/trout-http");
-    let e = admit_signed(&f.root, Some(&index), Some(&other), &c).unwrap_err();
+    let e = admit_signed(&f.root, Some(&index), Some(&other), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 }
 
@@ -140,9 +142,9 @@ fn root_override_wins_over_registration() {
     f.rotate_root(None, |r| {
         r.owners.insert("trout-new".into(), vec![]);
     });
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 }
 
@@ -150,21 +152,21 @@ fn root_override_wins_over_registration() {
 fn rejects_unregistered_repo() {
     let mut f = Fixture::new();
     let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
-    let e = admit_signed(&f.root, None, None, &c).unwrap_err();
+    let e = admit_signed(&f.root, None, None, &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 
     // A registration for another repository does not authorize this one.
     let reg = registration(
         "trout-new",
         "someone-else/trout-new",
-        t("2026-05-01T00:00:00Z"),
+        t("2026-05-15T00:00:00Z"),
     );
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 
     // A registration for another name is a substitution, not an authorization.
-    let reg = registration("trout-other", REPO, t("2026-05-01T00:00:00Z"));
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let reg = registration("trout-other", REPO, t("2026-05-15T00:00:00Z"));
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Substitution, "{e}");
 }
 
@@ -175,17 +177,17 @@ fn authorization_compares_identity_case_exactly() {
     let reg = registration(
         "trout-new",
         "Petal-Labs/trout-new",
-        t("2026-05-01T00:00:00Z"),
+        t("2026-05-15T00:00:00Z"),
     );
     let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 }
 
 #[test]
 fn rejects_wrong_workflow() {
     let mut f = Fixture::new();
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let archive = archive_for("trout-new", "0.1.0");
     let record = f.record("trout-new", "0.1.0", &[], &archive);
     let spec = BundleSpec::new(
@@ -193,7 +195,7 @@ fn rejects_wrong_workflow() {
         t(SIGNED_AT),
     );
     let c = candidate_with(&mut f, &record, &archive, &spec);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 
     // Signed from a branch rather than a tag.
@@ -202,20 +204,20 @@ fn rejects_wrong_workflow() {
         t(SIGNED_AT),
     );
     let c = candidate_with(&mut f, &record, &archive, &spec);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 }
 
 #[test]
 fn rejects_wrong_issuer() {
     let mut f = Fixture::new();
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let archive = archive_for("trout-new", "0.1.0");
     let record = f.record("trout-new", "0.1.0", &[], &archive);
     let mut spec = BundleSpec::new(&workflow_identity(REPO, "v0.1.0"), t(SIGNED_AT));
     spec.issuer = "https://accounts.example.com".into();
     let c = candidate_with(&mut f, &record, &archive, &spec);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert!(
         matches!(e.kind, ErrorKind::Certificate | ErrorKind::Unauthorized),
         "{e}"
@@ -228,37 +230,37 @@ fn rejects_wrong_issuer() {
             .push("https://accounts.example.com".into())
     });
     let c = candidate_with(&mut f, &record, &archive, &spec);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
 }
 
 #[test]
 fn rejects_substituted_archive() {
     let mut f = Fixture::new();
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let mut c = candidate(&mut f, "trout-new", "0.1.0", REPO);
     c.archive = b"other archive bytes of a similar length!".to_vec();
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Digest, "{e}");
 
     // Same bytes plus a trailing byte: the size check alone would catch it, the digest too.
     let mut c = candidate(&mut f, "trout-new", "0.1.0", REPO);
     c.archive.push(0);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Digest, "{e}");
 
     // A bundle over other record bytes.
     let mut c = candidate(&mut f, "trout-new", "0.1.0", REPO);
     let other = candidate(&mut f, "trout-new", "0.1.1", REPO);
     c.bundle = other.bundle;
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Digest, "{e}");
 }
 
 #[test]
 fn admit_rejects_tag_manifest_mismatch() {
     let mut f = Fixture::new();
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let good = candidate(&mut f, "trout-new", "0.1.0", REPO);
     // The structural checks run before Sigstore: a garbage bundle still yields the tag
     // error, so nothing is verified, extracted or run for a mismatched tag.
@@ -266,7 +268,7 @@ fn admit_rejects_tag_manifest_mismatch() {
         let mut c = good.clone();
         c.tag = tag.into();
         c.bundle = b"not a bundle".to_vec();
-        let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+        let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Substitution, "{tag}: {e}");
     }
 
@@ -276,12 +278,12 @@ fn admit_rejects_tag_manifest_mismatch() {
     record.registry_id = "trout:other".into();
     let spec = BundleSpec::new(&workflow_identity(REPO, "v0.1.0"), t(SIGNED_AT));
     let c = candidate_with(&mut f, &record, &archive, &spec);
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Substitution, "{e}");
 
     // A release whose record names another package than the version list.
     let index = index_of(&Fixture::example(), "trout-http");
-    let e = admit_signed(&f.root, Some(&index), Some(&reg), &good).unwrap_err();
+    let e = admit_signed(&f.root, Some(&index), Some(&reg), &good, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Substitution, "{e}");
 
     // Record bytes that are not canonical, or that carry fields the record model drops.
@@ -290,7 +292,7 @@ fn admit_rejects_tag_manifest_mismatch() {
         .unwrap()
         .replacen('{', "{\"extra\":true,", 1)
         .into_bytes();
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Json, "{e}");
     // Canonical JSON with an extra (non-critical) field: the record model would ignore
     // it, so admission refuses it rather than list claims it never checked.
@@ -298,18 +300,18 @@ fn admit_rejects_tag_manifest_mismatch() {
     let text = String::from_utf8(c.record).unwrap();
     c.record = format!("{},\"zz\":true}}\n", text.trim_end().trim_end_matches('}')).into_bytes();
     assert!(trout_registry::json::parse_document(&c.record).is_ok());
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Schema, "{e}");
 }
 
 #[test]
 fn rejects_revoked_release() {
     let mut f = Fixture::new();
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
     let sha = trout_kernel::sha256_hex(&c.record);
     f.revoke("trout-new", "0.1.0", &sha, "malware");
-    let e = admit_signed(&f.root, None, Some(&reg), &c).unwrap_err();
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Revoked, "{e}");
 }
 
@@ -332,7 +334,7 @@ fn already_listed_identical_is_noop() {
         archive,
         tag: "v0.3.0".into(),
     };
-    match admit_signed(&f.root, Some(&index), None, &c).unwrap() {
+    match admit_signed(&f.root, Some(&index), None, &c, t(NOW)).unwrap() {
         AdmitOutcome::AlreadyListed { record } => assert_eq!(record, parsed),
         AdmitOutcome::New { .. } => panic!("an identical listed release must be a no-op"),
     }
@@ -345,7 +347,7 @@ fn already_listed_identical_is_noop() {
         t(SIGNED_AT),
     );
     let c = candidate_with(&mut f, &other, &archive, &spec);
-    let e = admit_signed(&f.root, Some(&index), None, &c).unwrap_err();
+    let e = admit_signed(&f.root, Some(&index), None, &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Tampered, "{e}");
 }
 
@@ -356,11 +358,11 @@ fn write_registration(dir: &Path, reg: &Registration) {
 
 #[test]
 fn registration_round_trips_and_rejects_unknown_fields() {
-    let reg = registration("trout-new", REPO, t("2026-05-01T00:00:00Z"));
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let bytes = reg.to_bytes();
     assert_eq!(
         String::from_utf8(bytes.clone()).unwrap(),
-        "{\"format\":1,\"name\":\"trout-new\",\"registered_at\":\"2026-05-01T00:00:00Z\",\
+        "{\"format\":1,\"name\":\"trout-new\",\"registered_at\":\"2026-05-15T00:00:00Z\",\
          \"repository\":\"petal-labs/trout-new\",\"type\":\"trout.registration.v1\",\
          \"workflow\":\".github/workflows/publish.yml\"}\n"
     );
@@ -387,7 +389,7 @@ fn registration_round_trips_and_rejects_unknown_fields() {
             ".github/workflows/*.yml",
             1,
         ),
-        text.replacen("2026-05-01T00:00:00Z", "yesterday", 1),
+        text.replacen("2026-05-15T00:00:00Z", "yesterday", 1),
         text.replacen(",", ", ", 1),
     ] {
         assert!(
@@ -462,6 +464,7 @@ fn register_check_rules() {
             &regs,
             &f.root,
             &registration(name, repo, t("2026-12-20T00:00:00Z")),
+            t("2026-12-22T00:00:00Z"),
         )
     };
 
@@ -516,6 +519,17 @@ fn register_check_rules() {
     }
     check("trout-fresh", "Petal-Labs/trout.fresh_2").unwrap();
 
+    // A claim dated in the future is refused.
+    let e = register_check(
+        &feed,
+        &regs,
+        &f.root,
+        &registration("trout-fresh", "petal-labs/x", t("2026-12-23T00:00:00Z")),
+        t("2026-12-22T00:00:00Z"),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema, "{e}");
+
     // A root owner override also makes a name taken.
     let mut f2 = Fixture::example();
     f2.rotate_root(None, |r| {
@@ -526,6 +540,7 @@ fn register_check_rules() {
         &regs,
         &f2.root,
         &registration("trout-held", "petal-labs/x", t("2026-12-20T00:00:00Z")),
+        t("2026-12-22T00:00:00Z"),
     )
     .unwrap_err();
     assert!(e.message.contains("taken"), "{e}");
@@ -557,5 +572,92 @@ fn expired_claims_listed() {
     // A malformed claim file fails loudly rather than being skipped.
     fs::write(regs.join("trout-bad.json"), b"{}\n").unwrap();
     assert!(expired_claims(&feed, &regs, now).is_err());
+    fs::remove_dir_all(feed.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn rejects_expired_root() {
+    let mut f = Fixture::new();
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
+    let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
+    // Checked first: even a mismatched tag reports the stale root.
+    let mut bad_tag = c.clone();
+    bad_tag.tag = "v9.9.9".into();
+    for c in [&c, &bad_tag] {
+        let e = admit_signed(&f.root, None, Some(&reg), c, f.root.expires).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Expired, "{e}");
+    }
+    new_record(admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap());
+}
+
+#[test]
+fn expired_claim_is_ignored_by_admission() {
+    let mut f = Fixture::new();
+    // Registered 2026-04-01; at NOW (2026-06-02) the claim is 62 days old.
+    let reg = registration("trout-new", REPO, t("2026-04-01T00:00:00Z"));
+    let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
+    // While still pending, the same claim authorizes the release.
+    new_record(admit_signed(&f.root, None, Some(&reg), &c, t("2026-04-30T00:00:00Z")).unwrap());
+}
+
+#[test]
+fn signed_tag_must_match_record_version() {
+    let mut f = Fixture::new();
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
+    // A certificate from the v0.1.0 run cannot authorize a record claiming 0.2.0, even
+    // though the owner pattern `@refs/tags/v*` matches it and the intake tag says v0.2.0.
+    let archive = archive_for("trout-new", "0.2.0");
+    let record = f.record("trout-new", "0.2.0", &[], &archive);
+    let spec = BundleSpec::new(&workflow_identity(REPO, "v0.1.0"), t(SIGNED_AT));
+    let c = candidate_with(&mut f, &record, &archive, &spec);
+    assert_eq!(c.tag, "v0.2.0");
+    let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Substitution, "{e}");
+    assert!(e.message.contains("refs/tags/v0.1.0"), "{e}");
+
+    // The same holds for later releases authorized by index owners.
+    let mut f = Fixture::example();
+    let archive = archive_for("trout-http", "0.4.0");
+    let record = f.record("trout-http", "0.4.0", &[], &archive);
+    let spec = BundleSpec::new(
+        &workflow_identity("petal-labs/trout-http", "v0.3.0"),
+        t(SIGNED_AT),
+    );
+    let c = candidate_with(&mut f, &record, &archive, &spec);
+    let index = index_of(&f, "trout-http");
+    let e = admit_signed(&f.root, Some(&index), None, &c, t(NOW)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Substitution, "{e}");
+}
+
+#[test]
+fn listed_package_without_owners_ignores_registration() {
+    let mut f = Fixture::new();
+    // A version list exists for the name but names no owners (and no root override).
+    f.set_owners("trout-new", vec![]);
+    let index = index_of(&f, "trout-new");
+    assert!(index.owners.is_empty());
+    let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
+    let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
+    let e = admit_signed(&f.root, Some(&index), Some(&reg), &c, t(NOW)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unauthorized, "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn registrations_refuse_symlinks() {
+    let (_, feed, regs) = feed_and_registrations("symlink");
+    let target = regs.parent().unwrap().join("elsewhere.json");
+    fs::write(
+        &target,
+        registration("trout-link", REPO, t("2026-12-01T00:00:00Z")).to_bytes(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, regs.join("trout-link.json")).unwrap();
+    let e = load_registration(&regs, "trout-link").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema, "{e}");
+    let e = expired_claims(&feed, &regs, t("2026-12-22T00:00:00Z")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema, "{e}");
     fs::remove_dir_all(feed.parent().unwrap()).unwrap();
 }

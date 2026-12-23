@@ -1209,9 +1209,16 @@ mod admission {
     /// A fixture feed for `trout:public` (the registry `trout publish` records name),
     /// trusting the fixture Sigstore.
     fn public_fixture() -> Fixture {
+        public_fixture_expiring(SystemClock.now() + 365 * 86_400)
+    }
+
+    /// Admission checks root freshness against the system clock, so the root's expiry is
+    /// relative to it.
+    fn public_fixture_expiring(expires: i64) -> Fixture {
         let mut f = Fixture::new();
         f.registry_id = "trout:public".into();
         f.root.registry_id = "trout:public".into();
+        f.root.expires = expires;
         f.files.clear();
         f.registry_generation = 0;
         f.write_root();
@@ -1228,8 +1235,11 @@ mod admission {
 
     impl Setup {
         fn new(label: &str) -> Self {
+            Self::with_fixture(label, public_fixture())
+        }
+
+        fn with_fixture(label: &str, fixture: Fixture) -> Self {
             let base = scratch(label);
-            let fixture = public_fixture();
             let feed = base.join("feed");
             fixture.write_to(&feed).unwrap();
             let regs = base.join("registrations");
@@ -1547,6 +1557,42 @@ mod admission {
         let out = s.admit(&files, "v0.1.0", "all", &[]);
         assert!(!out.status.success());
         assert!(stderr(&out).contains("--gates"), "{}", stderr(&out));
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    #[test]
+    fn expired_root_refuses_registration_and_admission() {
+        let mut s = Setup::with_fixture(
+            "expired-root",
+            public_fixture_expiring(SystemClock.now() - 60),
+        );
+        let out = registry(
+            &s.base,
+            &[
+                "register-check",
+                "--feed",
+                s.feed.to_str().unwrap(),
+                "--registrations",
+                s.regs.to_str().unwrap(),
+                "--name",
+                "trout-fresh",
+                "--repository",
+                "petal-labs/trout-fresh",
+            ],
+        );
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("E0507"), "{}", stderr(&out));
+
+        s.register("pub-demo", REPO);
+        let (record, archive) = synthetic(&s.fixture, "pub-demo", "0.1.0");
+        let files = s.sign(&s.base.join("rel"), &record, &archive, "v0.1.0");
+        let out = s.admit(&files, "v0.1.0", "static", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            verdict_errors(&out).contains("E0507"),
+            "{}",
+            verdict_errors(&out)
+        );
         fs::remove_dir_all(&s.base).unwrap();
     }
 

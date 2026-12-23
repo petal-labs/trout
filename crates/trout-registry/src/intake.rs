@@ -28,7 +28,7 @@ use crate::error::{ErrorKind, RegistryError, Result, err};
 use crate::json::{Value, int, parse_document, s};
 use crate::model::{Authorization, IdentityKind, IndexDoc, ReleaseRecord, RootDoc};
 use crate::name::{BUILTIN_RESERVED, PackageName, confusable_skeleton, validate_version};
-use crate::root::{check_authorized, root_path, verify_anchor, verify_successor};
+use crate::root::{check_authorized, check_fresh, root_path, verify_anchor, verify_successor};
 use crate::sig::{SigFile, verify_threshold};
 use crate::sigstore::{SigstoreEvidence, verify_bundle};
 
@@ -501,16 +501,28 @@ impl Registration {
 pub fn load_registration(registrations: &Path, name: &str) -> Result<Option<Registration>> {
     PackageName::parse(name)?;
     let path = registrations.join(format!("{name}.json"));
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => {
+            return schema(format!(
+                "`{}` is not a regular file (symlinks are refused)",
+                path.display()
+            ));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return err(
                 ErrorKind::Transport,
-                format!("cannot read `{}`: {e}", path.display()),
+                format!("cannot inspect `{}`: {e}", path.display()),
             );
         }
-    };
+    }
+    let bytes = fs::read(&path).or_else(|e| {
+        err(
+            ErrorKind::Transport,
+            format!("cannot read `{}`: {e}", path.display()),
+        )
+    })?;
     let reg = Registration::parse(&bytes)
         .map_err(|e| RegistryError::new(e.kind, format!("{}: {}", path.display(), e.message)))?;
     if reg.name != name {
@@ -593,6 +605,12 @@ pub fn listed_names(feed: &Path) -> Result<BTreeSet<String>> {
                     format!("cannot inspect `{}`: {e}", path.display()),
                 )
             })?;
+            if meta.file_type().is_symlink() {
+                return schema(format!(
+                    "`{}` is a symlink; the feed holds only regular files",
+                    path.display()
+                ));
+            }
             if meta.is_dir() {
                 walk(&path, feed, out)?;
                 continue;
@@ -624,15 +642,22 @@ fn is_reserved(root: &RootDoc, name: &str) -> bool {
 
 /// Checks a new claim: name syntax, not reserved (built in or by the root), not taken
 /// (listed in the feed or overridden by the root), no pending claim, no confusable
-/// skeleton shared with a listed, pending, overridden or reserved name, and a valid
-/// repository and workflow.
+/// skeleton shared with a listed, pending, overridden or reserved name, a valid
+/// repository and workflow, and a `registered_at` not after `now`.
 pub fn register_check(
     feed: &Path,
     registrations: &Path,
     root: &RootDoc,
     req: &Registration,
+    now: UnixTime,
 ) -> Result<()> {
     req.validate()?;
+    if req.registered_at > now {
+        return schema(format!(
+            "registration time {} is in the future",
+            format_time(req.registered_at)
+        ));
+    }
     let name = req.name.as_str();
     let name_err = |what: String| err(ErrorKind::Name, format!("package name `{name}` {what}"));
     if is_reserved(root, name) {
@@ -762,6 +787,33 @@ pub fn load_index(feed: &Path, root: &RootDoc, name: &str) -> Result<Option<Inde
 // Release admission
 // ---------------------------------------------------------------------------
 
+/// Binds the tag to what was signed. A GitHub Actions workflow certificate names the ref
+/// its run was triggered by; when that ref is a tag, it must be `refs/tags/v<version>` of
+/// the record and agree with the intake tag, so a certificate from one tag's run cannot
+/// authorize a record that claims another version.
+fn check_signed_tag(evidence: &SigstoreEvidence, tag: &str, version: &str) -> Result<()> {
+    if evidence.identity_kind != IdentityKind::Uri || evidence.issuer != GITHUB_ISSUER {
+        return Ok(());
+    }
+    let Some((_, signed_ref)) = evidence.identity.rsplit_once('@') else {
+        return Ok(());
+    };
+    if !signed_ref.starts_with("refs/tags/") {
+        return Ok(());
+    }
+    let expected = format!("refs/tags/v{version}");
+    if signed_ref != expected || tag != format!("v{version}") {
+        return err(
+            ErrorKind::Substitution,
+            format!(
+                "the signing certificate is from a run on `{signed_ref}`, but the record is \
+                 version {version} published under tag `{tag}` (expected `{expected}`)"
+            ),
+        );
+    }
+    Ok(())
+}
+
 /// A release as found on a GitHub Release: the three files and the tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -789,19 +841,25 @@ pub enum AdmitOutcome {
 
 /// Checks a candidate release before anything is extracted or run.
 ///
-/// In order: the record parses and is canonical with no unknown fields; it belongs to the
+/// In order: the root is fresh at `now`; the record parses and is canonical with no unknown fields; it belongs to the
 /// root's registry; the tag is `v<version>`; it names the package of `index` and
 /// `registration`; the archive has the record's SHA-256 and size. A version already listed
 /// with the same record digest is [`AdmitOutcome::AlreadyListed`]; with another digest it
 /// is `Tampered`. Then the release must not be revoked, its Sigstore bundle must verify
-/// against the root's trust material, and its signer must be authorized by the root's
-/// override for the package, else the index-signed owners, else the registration's owner.
+/// against the root's trust material, a GitHub workflow certificate issued for a tag must
+/// name `refs/tags/v<version>`, and the signer must be authorized by the root's override
+/// for the package, else the index-signed owners when a version list exists (even an
+/// empty owner list), else, for a first release, the registration's owner.
+/// A registration that has expired at `now` is ignored.
 pub fn admit_signed(
     feed_root: &RootDoc,
     index: Option<&IndexDoc>,
     registration: Option<&Registration>,
     c: &Candidate,
+    now: UnixTime,
 ) -> Result<AdmitOutcome> {
+    check_fresh(feed_root, now)?;
+    let registration = registration.filter(|r| !r.is_expired(now));
     let record = ReleaseRecord::parse(&c.record)?;
     if record.to_bytes() != c.record {
         return schema(
@@ -883,9 +941,12 @@ pub fn admit_signed(
         );
     }
     let evidence = verify_bundle(&c.bundle, &c.record, &feed_root.sigstore)?;
+    check_signed_tag(&evidence, &c.tag, version)?;
+    // A pending claim authorizes only a first release: once a version list exists, its
+    // owners (or a root override) govern, even when it names none.
     let owners: Vec<Authorization> = match index {
-        Some(idx) if !idx.owners.is_empty() => idx.owners.clone(),
-        _ => registration.map(|r| vec![r.owner()]).unwrap_or_default(),
+        Some(idx) => idx.owners.clone(),
+        None => registration.map(|r| vec![r.owner()]).unwrap_or_default(),
     };
     check_authorized(feed_root, name, &owners, &evidence)?;
     Ok(AdmitOutcome::New { record, evidence })

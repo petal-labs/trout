@@ -47,8 +47,11 @@ replace each `rn` with `m`, left to right. So `tr0ut-json` and `troutjson` colli
 `trout-json`, while `trout-jsom` does not. A claim stays pending until the first release
 signed by `https://github.com/<repository>/<workflow>@refs/tags/v*` (issuer
 `https://token.actions.githubusercontent.com`, not before `registered_at`) is admitted.
-A pending claim expires 30 days after `registered_at`. The repository is compared with the
-certificate identity exactly, including case.
+A pending claim expires 30 days after `registered_at` and authorizes only a first release:
+once a version list exists, its owners (or a root override) govern. The repository is
+compared with the certificate identity exactly, including case. Admission also requires a
+fresh root, and a GitHub workflow certificate issued for a tag must name
+`refs/tags/v<version>` of the record it signs.
 
 ### Versions
 

@@ -19,6 +19,7 @@ use trout_registry::intake::{
 };
 use trout_registry::model::{KeySet, ReleaseRecord, RootDoc};
 use trout_registry::publish::{compare_record, stage};
+use trout_registry::root::check_fresh;
 use trout_registry::sig::{SigFile, count_valid, key_id};
 use trout_registry::sigstore::{SigstoreEvidence, verify_bundle};
 
@@ -339,16 +340,18 @@ fn register_check_cmd(args: &[String]) -> Result<(), Failure> {
     )?;
     let feed = Path::new(require(&f, "--feed", cmd)?);
     let registrations = Path::new(require(&f, "--registrations", cmd)?);
+    let now = SystemClock.now();
     let req = Registration {
         name: require(&f, "--name", cmd)?.to_string(),
         repository: require(&f, "--repository", cmd)?.to_string(),
         workflow: get(&f, "--workflow")
             .unwrap_or(DEFAULT_WORKFLOW)
             .to_string(),
-        registered_at: SystemClock.now(),
+        registered_at: now,
     };
     let root = load_feed_root(feed)?;
-    register_check(feed, registrations, &root, &req)?;
+    check_fresh(&root, now)?;
+    register_check(feed, registrations, &root, &req, now)?;
     print!("{}", String::from_utf8_lossy(&req.to_bytes()));
     Ok(())
 }
@@ -446,10 +449,10 @@ fn admit_checks(
         ),
         None => (None, None),
     };
-    // A pending claim authorizes nothing once it has expired.
-    let registration = registration.filter(|r| !r.is_expired(SystemClock.now()));
-    let outcome =
-        admit_signed(&root, index.as_ref(), registration.as_ref(), c).map_err(|e| e.to_string())?;
+    // `admit_signed` checks root freshness and claim expiry against this clock.
+    let now = SystemClock.now();
+    let outcome = admit_signed(&root, index.as_ref(), registration.as_ref(), c, now)
+        .map_err(|e| e.to_string())?;
     let (record, evidence) = match outcome {
         AdmitOutcome::AlreadyListed { .. } => {
             verdict.status = "already_listed";
@@ -490,8 +493,20 @@ fn admit_checks(
         verdict.errors.extend(gate_errors);
         return Ok(());
     }
-    if let (Some(staged), Some(summary)) = (staged, summary) {
-        compare_record(&record, &staged, &summary).map_err(|e| e.to_string())?;
+    // Static admission is only as good as the comparison: without both derived values it
+    // fails rather than reporting "admitted".
+    match (verdict.gates, staged, summary) {
+        (Gates::Static, Some(staged), Some(summary)) => {
+            compare_record(&record, &staged, &summary).map_err(|e| e.to_string())?;
+        }
+        (Gates::Static, _, _) => {
+            return Err(
+                "the static gates passed without the staged archive and derived summary to \
+                 compare with the record"
+                    .to_string(),
+            );
+        }
+        _ => {}
     }
     verdict.status = "admitted";
     Ok(())
