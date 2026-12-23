@@ -1,0 +1,5 @@
+Trout is a zero-GC systems language with explicit memory pools.
+Use bounded stack pools to keep per-file memory strictly capped.
+The trout compiler verifies contracts before code generation.
+TROUT programs declare capabilities such as FS, IO, and Env.
+No match on this line.

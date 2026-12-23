@@ -1,0 +1,518 @@
+use filters
+
+use ppm
+
+use std::cli
+
+use std::env
+
+use std::fmt
+
+use std::fs
+
+use std::io
+
+use std::str as text
+
+enum AppError {
+    ReadError,
+    WriteError,
+    DecodeError(PpmError),
+    EncodeError(PpmError),
+    BudgetExceeded,
+}
+
+struct FilterReport {
+    width: i64,
+    height: i64,
+    pixel_bytes: i64,
+    output_bytes: i64,
+    first_r: i64,
+    first_g: i64,
+    first_b: i64,
+}
+
+fn first_rgb(pixels: Slice[u8]) -> (i64, i64, i64) {
+    if pixels.len < 3 {
+        return (0, 0, 0)
+    }
+    (pixels[0] as i64, pixels[1] as i64, pixels[2] as i64)
+}
+
+fn filter_file(mut p: @stack, input_path: Str, output_path: Str, mode: FilterMode, out_format: Option[PpmFormat]) -> Result[FilterReport, AppError] ! FS, Alloc(p) {
+    let raw = match fs::read_file(mut p, input_path) {
+        Ok(b) => b,
+        Err(fs::FsPoolFull) => return Err(BudgetExceeded),
+        Err(_) => return Err(ReadError),
+    }
+    let img = match parse_ppm(mut p, raw) {
+        Ok(v) => v,
+        Err(PpmPoolFull) => return Err(BudgetExceeded),
+        Err(e) => return Err(DecodeError(e)),
+    }
+    let filtered = match try_apply_filter(img.pixels, mode, mut p) {
+        Ok(v) => v,
+        Err(_) => return Err(BudgetExceeded),
+    }
+    let target_fmt = match out_format {
+        Some(f) => f,
+        None => img.format,
+    }
+    let out_img = Image { format: target_fmt, width: img.width, height: img.height, maxval: img.maxval, pixels: filtered }
+    let encoded = match encode_ppm(mut p, out_img, target_fmt) {
+        Ok(b) => b,
+        Err(PpmPoolFull) => return Err(BudgetExceeded),
+        Err(e) => return Err(EncodeError(e)),
+    }
+    let written = match fs::write_file(mut p, output_path, encoded) {
+        Ok(n) => n,
+        Err(fs::FsPoolFull) => return Err(BudgetExceeded),
+        Err(_) => return Err(WriteError),
+    }
+    let (r, g, b) = first_rgb(filtered)
+    Ok(FilterReport { width: img.width, height: img.height, pixel_bytes: filtered.len, output_bytes: written, first_r: r, first_g: g, first_b: b })
+}
+
+fn write_rgb(mut w: fmt::Writer, r: i64, g: i64, b: i64) {
+    let _ = w.write_str("(")
+    let _ = w.write_i64(r)
+    let _ = w.write_str(", ")
+    let _ = w.write_i64(g)
+    let _ = w.write_str(", ")
+    let _ = w.write_i64(b)
+    let _ = w.write_str(")")
+}
+
+fn print_usage() ! IO {
+    let _ = io::print("imgfilter - verified PPM (P3/P6) image filter in Trout\n\n")
+    let _ = io::print("Usage:\n")
+    let _ = io::print("  imgfilter                                   Run built-in in-memory demo on sample/tiny.ppm\n")
+    let _ = io::print("  imgfilter [OPTIONS]\n\n")
+    let _ = io::print("Options:\n")
+    let _ = io::print("  -m, --mode <invert|grayscale|brighten>      Filter mode (default: invert)\n")
+    let _ = io::print("  -d, --delta <n>                             Brightness delta for brighten mode (default: 30)\n")
+    let _ = io::print("  -i, --input <path>                          Input PPM file (default: sample/tiny.ppm)\n")
+    let _ = io::print("  -o, --output <path>                         Output PPM file (omit for in-memory dry run)\n")
+    let _ = io::print("  -f, --format <p3|p6>                        Output PPM format (default: match input)\n")
+    let _ = io::print("  -b, --budget <bytes>                        Pixel filter pool budget in bytes (demonstrates PoolFull)\n")
+    let _ = io::print("  -h, --help                                  Show this help text\n")
+}
+
+fn parse_mode(name: Str, delta: i64) -> Option[FilterMode] {
+    if text::eq_ignore_ascii_case(name, "invert") {
+        Some(Invert)
+    } else if text::eq_ignore_ascii_case(name, "grayscale") {
+        Some(Grayscale)
+    } else if text::eq_ignore_ascii_case(name, "brighten") {
+        Some(Brighten(delta))
+    } else {
+        None
+    }
+}
+
+fn parse_format(name: Str) -> Option[PpmFormat] {
+    if text::eq_ignore_ascii_case(name, "p3") {
+        Some(P3)
+    } else if text::eq_ignore_ascii_case(name, "p6") {
+        Some(P6)
+    } else {
+        None
+    }
+}
+
+fn run_demo() -> i64 ! IO, FS, Mem {
+    pool p = StackPool::virtual(65_536)
+    let path = "sample/tiny.ppm"
+    let raw = match fs::read_file(mut p, path) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = io::eprintln("error: failed to read sample/tiny.ppm")
+            return 1
+        },
+    }
+    let img = match parse_ppm(mut p, raw) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = io::eprintln(ppm_error_message(e))
+            return 1
+        },
+    }
+    let inverted = match try_invert_pixels(img.pixels, mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = io::eprintln("error: demo pool exhausted during invert")
+            return 1
+        },
+    }
+    let gray = match try_grayscale_pixels(img.pixels, mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = io::eprintln("error: demo pool exhausted during grayscale")
+            return 1
+        },
+    }
+    let bright = match try_brighten_pixels(img.pixels, 30, mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = io::eprintln("error: demo pool exhausted during brighten")
+            return 1
+        },
+    }
+    let inv_img = Image { format: P3, width: img.width, height: img.height, maxval: img.maxval, pixels: inverted }
+    let p3_bytes = match encode_ppm(mut p, inv_img, P3) {
+        Ok(b) => b.len,
+        Err(_) => {
+            let _ = io::eprintln("error: failed to encode P3 demo output")
+            return 1
+        },
+    }
+    let p6_bytes = match encode_ppm(mut p, inv_img, P6) {
+        Ok(b) => b.len,
+        Err(_) => {
+            let _ = io::eprintln("error: failed to encode P6 demo output")
+            return 1
+        },
+    }
+    // Demonstrate graceful PoolFull handling on an undersized pixel budget
+    // (one byte short of layout_of[u8](img.pixels.len)).
+    let needed = layout_of[u8](img.pixels.len)
+    let undersized_budget = if needed > 0 {
+        needed - 1
+    } else {
+        0
+    }
+    pool tiny = StackPool::virtual(undersized_budget)
+    let pool_full_caught = match try_invert_pixels(img.pixels, mut tiny) {
+        Err(PoolFull) => true,
+        Ok(_) => false,
+    }
+    let (r0, g0, b0) = first_rgb(img.pixels)
+    let (ir, ig, ib) = first_rgb(inverted)
+    let (gr, gg, gb) = first_rgb(gray)
+    let (br, bg, bb) = first_rgb(bright)
+    let mut w = match fmt::writer(mut p, 1024) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = io::eprintln("error: failed to allocate summary buffer")
+            return 1
+        },
+    }
+    let _ = w.write_str("imgfilter demo (in-memory, no files modified)\n")
+    let _ = w.write_str("  input:      ")
+    let _ = w.write_str(path)
+    let _ = w.write_str(" (")
+    let _ = w.write_str(format_name(img.format))
+    let _ = w.write_str(", ")
+    let _ = w.write_i64(img.width)
+    let _ = w.write_str("x")
+    let _ = w.write_i64(img.height)
+    let _ = w.write_str(", ")
+    let _ = w.write_i64(img.pixels.len)
+    let _ = w.write_str(" channel bytes)\n")
+    let _ = w.write_str("  pixel[0]:   orig=")
+    write_rgb(mut w, r0, g0, b0)
+    let _ = w.write_str(" invert=")
+    write_rgb(mut w, ir, ig, ib)
+    let _ = w.write_str(" gray=")
+    write_rgb(mut w, gr, gg, gb)
+    let _ = w.write_str(" brighten(+30)=")
+    write_rgb(mut w, br, bg, bb)
+    let _ = w.write_byte(10)
+    let _ = w.write_str("  encode:     P3=")
+    let _ = w.write_i64(p3_bytes)
+    let _ = w.write_str(" bytes, P6=")
+    let _ = w.write_i64(p6_bytes)
+    let _ = w.write_str(" bytes\n")
+    let _ = w.write_str("  pool check: needed=")
+    let _ = w.write_i64(needed)
+    let _ = w.write_str(" bytes, tested budget=")
+    let _ = w.write_i64(undersized_budget)
+    let _ = w.write_str(" bytes -> ")
+    if pool_full_caught {
+        let _ = w.write_str("PoolFull handled cleanly\n")
+    } else {
+        let _ = w.write_str("unexpected success\n")
+    }
+    let _ = io::stdout(w.finish_view())
+    if pool_full_caught {
+        0
+    } else {
+        1
+    }
+}
+
+fn run_cli(args: cli::Args) -> i64 ! IO, FS, Mem {
+    if cli::has_flag(args, "-h", "--help") {
+        print_usage()
+        return 0
+    }
+    let mode_str = match cli::option_str(args, "-m", "--mode") {
+        Some(s) => s,
+        None => "invert",
+    }
+    let delta = match cli::option_str(args, "-d", "--delta") {
+        Some(raw_delta) => match fmt::parse_i64(raw_delta) {
+            Some(v) => v,
+            None => {
+                let _ = io::eprintln("error: --delta must be an integer")
+                return 1
+            },
+        },
+        None => 30,
+    }
+    let mode = match parse_mode(mode_str, delta) {
+        Some(m) => m,
+        None => {
+            let _ = io::eprintln("error: unknown --mode (expected invert, grayscale, or brighten)")
+            return 1
+        },
+    }
+    let input_path = match cli::option_str(args, "-i", "--input") {
+        Some(s) => s,
+        None => "sample/tiny.ppm",
+    }
+    let output_path = cli::option_str(args, "-o", "--output")
+    let out_format = match cli::option_str(args, "-f", "--format") {
+        Some(s) => match parse_format(s) {
+            Some(f) => Some(f),
+            None => {
+                let _ = io::eprintln("error: unknown --format (expected p3 or p6)")
+                return 1
+            },
+        },
+        None => None,
+    }
+    let custom_budget = match cli::option_str(args, "-b", "--budget") {
+        Some(raw_budget) => match fmt::parse_i64(raw_budget) {
+            Some(v) => {
+                if v < 0 {
+                    let _ = io::eprintln("error: --budget must be non-negative")
+                    return 1
+                }
+                Some(v)
+            },
+            None => {
+                let _ = io::eprintln("error: --budget must be a non-negative integer")
+                return 1
+            },
+        },
+        None => None,
+    }
+    // 16 MiB virtual arena handles real PPM images while staying explicitly bounded.
+    pool io_pool = StackPool::virtual(16_777_216)
+    let raw = match fs::read_file(mut io_pool, input_path) {
+        Ok(b) => b,
+        Err(fs::FsPoolFull) => {
+            let _ = io::eprintln("error: input image exceeds 16 MiB pool budget (PoolFull)")
+            return 2
+        },
+        Err(_) => {
+            let _ = io::eprintln("error: failed to read input file")
+            return 1
+        },
+    }
+    let img = match parse_ppm(mut io_pool, raw) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = io::eprintln(ppm_error_message(e))
+            return 1
+        },
+    }
+    let needed = layout_of[u8](img.pixels.len)
+    let pixel_budget = match custom_budget {
+        Some(b) => b,
+        None => needed,
+    }
+    pool filter_pool = StackPool::virtual(pixel_budget)
+    let filtered = match try_apply_filter(img.pixels, mode, mut filter_pool) {
+        Ok(v) => v,
+        Err(PoolFull) => {
+            let mut ew = match fmt::writer(mut io_pool, 256) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = io::eprintln("PoolFull: undersized pixel buffer budget")
+                    return 2
+                },
+            }
+            let _ = ew.write_str("PoolFull: filter requires ")
+            let _ = ew.write_i64(needed)
+            let _ = ew.write_str(" bytes, but --budget is ")
+            let _ = ew.write_i64(pixel_budget)
+            let _ = ew.write_str(" bytes\n")
+            let _ = io::stderr(ew.finish_view())
+            return 2
+        },
+    }
+    let target_fmt = match out_format {
+        Some(f) => f,
+        None => img.format,
+    }
+    let out_img = Image { format: target_fmt, width: img.width, height: img.height, maxval: img.maxval, pixels: filtered }
+    let encoded = match encode_ppm(mut io_pool, out_img, target_fmt) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = io::eprintln(ppm_error_message(e))
+            return 1
+        },
+    }
+    let mut written_bytes = encoded.len
+    match output_path {
+        Some(out_path) => {
+            written_bytes = match fs::write_file(mut io_pool, out_path, encoded) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = io::eprintln("error: failed to write output file")
+                    return 1
+                },
+            }
+        },
+        None => {
+        },
+    }
+    let (r, g, b) = first_rgb(filtered)
+    let mut w = match fmt::writer(mut io_pool, 512) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let _ = w.write_str("imgfilter: mode=")
+    let _ = w.write_str(filter_mode_name(mode))
+    match mode {
+        Brighten(d) => {
+            let _ = w.write_str("(")
+            let _ = w.write_i64(d)
+            let _ = w.write_str(")")
+        },
+        _ => {
+        },
+    }
+    let _ = w.write_str(" ")
+    let _ = w.write_i64(img.width)
+    let _ = w.write_str("x")
+    let _ = w.write_i64(img.height)
+    let _ = w.write_str(" ")
+    let _ = w.write_str(format_name(img.format))
+    let _ = w.write_str("->")
+    let _ = w.write_str(format_name(target_fmt))
+    let _ = w.write_str(" first_rgb=")
+    write_rgb(mut w, r, g, b)
+    let _ = w.write_str(" bytes=")
+    let _ = w.write_i64(written_bytes)
+    match output_path {
+        Some(out_path) => {
+            let _ = w.write_str(" output=")
+            let _ = w.write_str(out_path)
+        },
+        None => {
+            let _ = w.write_str(" (dry-run)")
+        },
+    }
+    let _ = w.write_byte(10)
+    let _ = io::stdout(w.finish_view())
+    0
+}
+
+fn main() -> i64 ! IO, FS, Env, Mem {
+    pool arg_pool = StackPool::virtual(16_384)
+    let argv = match env::args(mut arg_pool, 512) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = io::eprintln("error: failed to read command-line arguments")
+            return 1
+        },
+    }
+    if argv.len <= 1 {
+        return run_demo()
+    }
+    let switches: Slice[Str] = ["-h", "--help"]
+    let options: Slice[Str] = ["-m", "--mode", "-d", "--delta", "-i", "--input", "-o", "--output", "-f", "--format", "-b", "--budget"]
+    let parsed = match cli::parse_known(mut arg_pool, argv, switches, options) {
+        Ok(v) => v,
+        Err(cli::MissingValue) => {
+            let _ = io::eprintln("error: missing value for CLI option (use --help)")
+            return 1
+        },
+        Err(cli::UnknownFlag) => {
+            let _ = io::eprintln("error: unknown CLI flag (use --help)")
+            return 1
+        },
+        Err(_) => {
+            let _ = io::eprintln("error: failed to parse CLI arguments")
+            return 1
+        },
+    }
+    run_cli(parsed)
+}
+
+@sim_test
+fn sim_fs_filter_round_trip() ! FS {
+    pool p = StackPool::fixed(8192)
+    let sample_p3 = "P3\n# sim_test sample\n2 1\n255\n255 0 100  10 20 250\n"
+    assert(match fs::write_str_file(mut p, "in.ppm", sample_p3) {
+        Ok(n) => n == sample_p3.len,
+        Err(_) => false,
+    })
+    // 1. Read P3 -> invert -> write P6 in virtual FS.
+    let inv_report = match filter_file(mut p, "in.ppm", "inv.ppm", Invert, Some(P6)) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(inv_report.width, 2)
+    assert_eq(inv_report.height, 1)
+    assert_eq(inv_report.pixel_bytes, 6)
+    assert_eq(inv_report.first_r, 0)
+    assert_eq(inv_report.first_g, 255)
+    assert_eq(inv_report.first_b, 155)
+    let inv_bytes = match fs::read_file(mut p, "inv.ppm") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let inv_img = match parse_ppm(mut p, inv_bytes) {
+        Ok(img) => img,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(format_name(inv_img.format), "P6")
+    assert_eq(inv_img.pixels[0] as i64, 0)
+    assert_eq(inv_img.pixels[1] as i64, 255)
+    assert_eq(inv_img.pixels[2] as i64, 155)
+    assert_eq(inv_img.pixels[3] as i64, 245)
+    assert_eq(inv_img.pixels[4] as i64, 235)
+    assert_eq(inv_img.pixels[5] as i64, 5)
+    // 2. Read P6 -> brighten(+20) -> write P3 in virtual FS.
+    let bright_report = match filter_file(mut p, "inv.ppm", "bright.ppm", Brighten(20), Some(P3)) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(bright_report.first_r, 20)
+    assert_eq(bright_report.first_g, 255)
+    assert_eq(bright_report.first_b, 175)
+    // 3. Read P3 -> grayscale -> write P3 in virtual FS.
+    let gray_report = match filter_file(mut p, "in.ppm", "gray.ppm", Grayscale, None) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Pixel 0: (77*255 + 150*0 + 29*100) / 256 = (19635 + 2900) / 256 = 22535 / 256 = 88
+    assert_eq(gray_report.first_r, 88)
+    assert_eq(gray_report.first_g, 88)
+    assert_eq(gray_report.first_b, 88)
+    // 4. Undersized pool returns BudgetExceeded cleanly.
+    pool tiny = StackPool::fixed(16)
+    assert(match filter_file(mut tiny, "in.ppm", "unused.ppm", Invert, None) {
+        Err(BudgetExceeded) => true,
+        _ => false,
+    })
+}

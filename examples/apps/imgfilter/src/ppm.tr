@@ -1,0 +1,382 @@
+use std::bytes
+
+use std::fmt
+
+pub enum PpmFormat {
+    P3,
+    P6,
+}
+
+pub enum PpmError {
+    InvalidHeader,
+    UnsupportedMaxval,
+    InvalidPixelData,
+    PpmPoolFull,
+}
+
+pub struct Image @p {
+    format: PpmFormat,
+    width: i64,
+    height: i64,
+    maxval: i64,
+    pixels: Slice[u8],
+}
+
+struct Cursor {
+    pos: i64,
+}
+
+pub fn format_name(format: PpmFormat) -> Str {
+    match format {
+        P3 => "P3",
+        P6 => "P6",
+    }
+}
+
+pub fn ppm_error_message(err: PpmError) -> Str {
+    match err {
+        InvalidHeader => "invalid PPM header",
+        UnsupportedMaxval => "unsupported PPM maxval (only 255 is supported)",
+        InvalidPixelData => "invalid or truncated PPM pixel data",
+        PpmPoolFull => "pool capacity exhausted during PPM encode/decode",
+    }
+}
+
+fn is_ppm_space(b: i64) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+fn skip_ws_and_comments(data: Bytes, mut c: Cursor) {
+    while c.pos < data.len {
+        let b = core::octet(data, c.pos)
+        if is_ppm_space(b) {
+            c.pos += 1
+        } else if b == 35 {
+            while c.pos < data.len && core::octet(data, c.pos) != 10 {
+                c.pos += 1
+            }
+            if c.pos < data.len {
+                c.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+fn next_uint(data: Bytes, mut c: Cursor) -> Option[i64] {
+    skip_ws_and_comments(data, mut c)
+    if c.pos >= data.len {
+        return None
+    }
+    let mut digits = 0
+    let mut acc = 0
+    while c.pos < data.len {
+        let b = core::octet(data, c.pos)
+        if b < 48 || b > 57 {
+            break
+        }
+        let d = b - 48
+        if acc > (i64::MAX - d) / 10 {
+            return None
+        }
+        acc = acc * 10 + d
+        digits += 1
+        c.pos += 1
+    }
+    if digits == 0 {
+        return None
+    }
+    if c.pos < data.len {
+        let sep = core::octet(data, c.pos)
+        if !is_ppm_space(sep) && sep != 35 {
+            return None
+        }
+    }
+    Some(acc)
+}
+
+pub fn checked_rgb_len(width: i64, height: i64) -> Option[i64] {
+    if width <= 0 || height <= 0 {
+        return None
+    }
+    if width > i64::MAX / 3 {
+        return None
+    }
+    let row_bytes = width * 3
+    if height > i64::MAX / row_bytes {
+        return None
+    }
+    Some(row_bytes * height)
+}
+
+pub fn parse_ppm(mut p: @stack, data: Bytes) -> Result[Image, PpmError] @p ! Alloc(p) {
+    if data.len < 2 || core::octet(data, 0) != 80 {
+        return Err(InvalidHeader)
+    }
+    let second = core::octet(data, 1)
+    let format = if second == 51 {
+        P3
+    } else if second == 54 {
+        P6
+    } else {
+        return Err(InvalidHeader)
+    }
+    if data.len > 2 {
+        let after_magic = core::octet(data, 2)
+        if !is_ppm_space(after_magic) && after_magic != 35 {
+            return Err(InvalidHeader)
+        }
+    }
+    let mut c = Cursor { pos: 2 }
+    let width = match next_uint(data, mut c) {
+        Some(v) => v,
+        None => return Err(InvalidHeader),
+    }
+    let height = match next_uint(data, mut c) {
+        Some(v) => v,
+        None => return Err(InvalidHeader),
+    }
+    let maxval = match next_uint(data, mut c) {
+        Some(v) => v,
+        None => return Err(InvalidHeader),
+    }
+    if maxval != 255 {
+        return Err(UnsupportedMaxval)
+    }
+    let total = match checked_rgb_len(width, height) {
+        Some(v) => v,
+        None => return Err(InvalidHeader),
+    }
+    if p.remaining() < layout_of[u8](total) {
+        return Err(PpmPoolFull)
+    }
+    let mut pixels = match p.try_alloc_slice[u8](total, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(PpmPoolFull),
+    }
+    match format {
+        P3 => {
+            for i in 0..total {
+                let sample = match next_uint(data, mut c) {
+                    Some(v) => v,
+                    None => return Err(InvalidPixelData),
+                }
+                if sample < 0 || sample > 255 {
+                    return Err(InvalidPixelData)
+                }
+                pixels[i] = sample as u8
+            }
+            skip_ws_and_comments(data, mut c)
+            if c.pos != data.len {
+                return Err(InvalidPixelData)
+            }
+        },
+        P6 => {
+            if c.pos >= data.len || !is_ppm_space(core::octet(data, c.pos)) {
+                return Err(InvalidHeader)
+            }
+            c.pos += 1
+            if data.len - c.pos != total {
+                return Err(InvalidPixelData)
+            }
+            for i in 0..total {
+                pixels[i] = core::octet(data, c.pos + i) as u8
+            }
+        },
+    }
+    Ok(Image { format: format, width: width, height: height, maxval: maxval, pixels: pixels.freeze() })
+}
+
+pub fn encode_ppm(mut p: @stack, img: Image, format: PpmFormat) -> Result[Bytes, PpmError] ! Alloc(p) {
+    if img.maxval != 255 {
+        return Err(UnsupportedMaxval)
+    }
+    let expected = match checked_rgb_len(img.width, img.height) {
+        Some(v) => v,
+        None => return Err(InvalidHeader),
+    }
+    if img.pixels.len != expected {
+        return Err(InvalidPixelData)
+    }
+    let capacity = match format {
+        P6 => {
+            if expected > i64::MAX - 64 {
+                return Err(PpmPoolFull)
+            }
+            64 + expected
+        },
+        P3 => {
+            if expected > (i64::MAX - 64) / 4 {
+                return Err(PpmPoolFull)
+            }
+            64 + expected * 4
+        },
+    }
+    let mut w = match fmt::writer(mut p, capacity) {
+        Ok(v) => v,
+        Err(_) => return Err(PpmPoolFull),
+    }
+    let magic = match format {
+        P3 => "P3\n",
+        P6 => "P6\n",
+    }
+    if !w.write_str(magic) || !w.write_i64(img.width) || !w.write_byte(32) || !w.write_i64(img.height) || !w.write_str("\n255\n") {
+        return Err(PpmPoolFull)
+    }
+    match format {
+        P6 => {
+            for i in 0..img.pixels.len {
+                if !w.write_byte(img.pixels[i]) {
+                    return Err(PpmPoolFull)
+                }
+            }
+        },
+        P3 => {
+            let row_len = img.width * 3
+            for row in 0..img.height {
+                let row_start = row * row_len
+                for col in 0..row_len {
+                    if col > 0 && !w.write_byte(32) {
+                        return Err(PpmPoolFull)
+                    }
+                    if !w.write_i64(img.pixels[row_start + col] as i64) {
+                        return Err(PpmPoolFull)
+                    }
+                }
+                if !w.write_byte(10) {
+                    return Err(PpmPoolFull)
+                }
+            }
+        },
+    }
+    Ok(w.finish_view())
+}
+
+@test
+fn ppm_p3_and_p6_round_trip() {
+    pool p = StackPool::fixed(4096)
+    let raw_p3 = match Bytes::from_str(mut p, "P3\n# comment line\n2 2\n255\n255 0 0  0 255 0\n0 0 255  128 64 32\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let img = match parse_ppm(mut p, raw_p3) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(img.width, 2)
+    assert_eq(img.height, 2)
+    assert_eq(img.maxval, 255)
+    assert_eq(img.pixels.len, 12)
+    assert_eq(img.pixels[0] as i64, 255)
+    assert_eq(img.pixels[4] as i64, 255)
+    assert_eq(img.pixels[8] as i64, 255)
+    assert_eq(img.pixels[9] as i64, 128)
+    assert_eq(img.pixels[10] as i64, 64)
+    assert_eq(img.pixels[11] as i64, 32)
+    // Encode back to P3 and re-parse.
+    let encoded_p3 = match encode_ppm(mut p, img, P3) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let reparsed_p3 = match parse_ppm(mut p, encoded_p3) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(reparsed_p3.pixels.len, img.pixels.len)
+    for i in 0..img.pixels.len {
+        assert_eq(reparsed_p3.pixels[i] as i64, img.pixels[i] as i64)
+    }
+    // Encode to binary P6 and re-parse.
+    let encoded_p6 = match encode_ppm(mut p, img, P6) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let prefix = match Bytes::from_str(mut p, "P6\n2 2\n255\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(bytes::starts_with(encoded_p6, prefix))
+    assert_eq(encoded_p6.len, prefix.len + 12)
+    let reparsed_p6 = match parse_ppm(mut p, encoded_p6) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(reparsed_p6.width, 2)
+    assert_eq(reparsed_p6.height, 2)
+    for i in 0..img.pixels.len {
+        assert_eq(reparsed_p6.pixels[i] as i64, img.pixels[i] as i64)
+    }
+}
+
+@test
+fn ppm_error_handling_and_pool_full() {
+    pool p = StackPool::fixed(1024)
+    let bad_magic = match Bytes::from_str(mut p, "P2\n1 1\n255\n10\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_ppm(mut p, bad_magic) {
+        Err(InvalidHeader) => true,
+        _ => false,
+    })
+    let bad_maxval = match Bytes::from_str(mut p, "P3\n1 1\n65535\n1 2 3\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_ppm(mut p, bad_maxval) {
+        Err(UnsupportedMaxval) => true,
+        _ => false,
+    })
+    let truncated_p6 = match Bytes::from_str(mut p, "P6\n1 1\n255\nab") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_ppm(mut p, truncated_p6) {
+        Err(InvalidPixelData) => true,
+        _ => false,
+    })
+    let valid_p3 = match Bytes::from_str(mut p, "P3\n1 1\n255\n10 20 30\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // 3 pixel bytes need layout_of[u8](3) == 19 bytes; 18 bytes triggers PpmPoolFull.
+    pool tiny = StackPool::fixed(18)
+    assert(match parse_ppm(mut tiny, valid_p3) {
+        Err(PpmPoolFull) => true,
+        _ => false,
+    })
+}
