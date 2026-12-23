@@ -278,6 +278,10 @@ owners and no versions.
 **Root overrides.** If the root names owners for a package, they are authoritative and the
 version list's owners are ignored. The root uses overrides for transfers, disputes and
 takedowns (an empty list authorizes nobody). The root keeps `reserved` and `revoked`.
+Overrides are permanent: once the root names owners for a package it never removes that
+entry, and a later transfer updates the override list instead. Removing an override would
+make clients that never resolved the package while the override was in effect reject the
+version list's owners as `Tampered`, because they still remember the owners from before it.
 
 **Client continuity.** A client authorizes a release against the root override if present,
 otherwise against the version list's owners, and keeps the owners it has accepted for each
