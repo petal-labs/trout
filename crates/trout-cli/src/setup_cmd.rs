@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use trout_check::TargetProfile;
 use trout_kernel::{JsonVal, KERNEL_VERSION, Sha256};
-use trout_llvm::{NativeScratch, clang_binary};
+use trout_llvm::{NativeScratch, clang_binary, discover_lld_for_target};
 use trout_verify::smt::discover_cvc5;
 
 pub const PINNED_CVC5_VERSION: &str = "1.3.2";
@@ -267,6 +267,11 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
     };
     let cvc5_matches_pinned = cvc5_ok && cvc5_version.contains(PINNED_CVC5_VERSION);
 
+    // 5. Cross-OS linker (`lld`) and installed target sysroots (`~/.trout/sysroots/<triple>`)
+    let lld_elf = discover_lld_for_target(TargetProfile::LINUX_X64);
+    let lld_macho = discover_lld_for_target(TargetProfile::MACOS_ARM64);
+    let installed_sysroots = crate::native::list_installed_sysroots();
+
     let overall_ok = host_ok && std_ok && rt_ok && cc_ok && (!require_cvc5 || cvc5_ok);
 
     if json {
@@ -336,6 +341,35 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
         }
         root.insert("cvc5".into(), JsonVal::Object(cvc5_obj));
 
+        let mut cross_obj = BTreeMap::new();
+        cross_obj.insert("lld_elf_available".into(), JsonVal::Bool(lld_elf.is_some()));
+        if let Some(p) = &lld_elf {
+            cross_obj.insert("lld_elf_path".into(), JsonVal::Str(p.display().to_string()));
+        }
+        cross_obj.insert(
+            "lld_macho_available".into(),
+            JsonVal::Bool(lld_macho.is_some()),
+        );
+        if let Some(p) = &lld_macho {
+            cross_obj.insert(
+                "lld_macho_path".into(),
+                JsonVal::Str(p.display().to_string()),
+            );
+        }
+        let sysroot_vals: Vec<JsonVal> = installed_sysroots
+            .iter()
+            .map(|s| {
+                let mut so = BTreeMap::new();
+                so.insert("target".into(), JsonVal::Str(s.triple.clone()));
+                so.insert("path".into(), JsonVal::Str(s.root.display().to_string()));
+                so.insert("has_runtime".into(), JsonVal::Bool(s.has_runtime));
+                so.insert("has_sysroot".into(), JsonVal::Bool(s.has_sysroot));
+                JsonVal::Object(so)
+            })
+            .collect();
+        cross_obj.insert("sysroots".into(), JsonVal::Array(sysroot_vals));
+        root.insert("cross_linking".into(), JsonVal::Object(cross_obj));
+
         println!("{}", JsonVal::Object(root).to_pretty_string());
     } else {
         println!("trout doctor — Trout {version} ({host_triple})");
@@ -381,6 +415,28 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
                 "  [warn] cvc5 solver  : not found (run `trout setup cvc5` to install pinned cvc5 {PINNED_CVC5_VERSION} into ~/.trout/bin/)"
             );
         }
+        if let Some(p) = &lld_elf {
+            println!("  [ok] cross linker   : {} (ELF/lld)", p.display());
+        } else {
+            println!(
+                "  [info] cross linker : lld not found (optional; needed for cross-OS --bin --target)"
+            );
+        }
+        if installed_sysroots.is_empty() {
+            println!("  [info] sysroots     : none installed under ~/.trout/sysroots/");
+        } else {
+            let names: Vec<String> = installed_sysroots
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} (rt={})",
+                        s.triple,
+                        if s.has_runtime { "ok" } else { "missing" }
+                    )
+                })
+                .collect();
+            println!("  [ok] sysroots       : {}", names.join(", "));
+        }
     }
 
     if overall_ok {
@@ -392,14 +448,237 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
 
 pub(crate) fn cmd_setup(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
-        eprintln!("usage: trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]");
+        eprintln!(
+            "usage:\n  trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n  trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]"
+        );
         return ExitCode::FAILURE;
     };
-    if sub != "cvc5" {
-        eprintln!("error: unknown setup component `{sub}` (supported: `cvc5`)");
+    match sub {
+        "cvc5" => cmd_setup_cvc5(&args[1..]),
+        "sysroot" => cmd_setup_sysroot(&args[1..]),
+        _ => {
+            eprintln!("error: unknown setup component `{sub}` (supported: `cvc5`, `sysroot`)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
+    let Some(triple_arg) = args.first().map(String::as_str) else {
+        eprintln!(
+            "usage: trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]"
+        );
+        return ExitCode::FAILURE;
+    };
+    let target = match TargetProfile::for_triple(triple_arg) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut sysroot_src: Option<PathBuf> = None;
+    let mut runtime_src: Option<PathBuf> = None;
+    let mut link_libs: Option<String> = None;
+    let mut dest_dir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut json = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle" => {
+                i += 1;
+                let Some(d) = args.get(i) else {
+                    eprintln!("error: `--bundle` requires a directory path");
+                    return ExitCode::FAILURE;
+                };
+                bundle_dir = Some(PathBuf::from(d));
+            }
+            "--sysroot" => {
+                i += 1;
+                let Some(d) = args.get(i) else {
+                    eprintln!("error: `--sysroot` requires a directory path");
+                    return ExitCode::FAILURE;
+                };
+                sysroot_src = Some(PathBuf::from(d));
+            }
+            "--runtime-archive" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: `--runtime-archive` requires a path to `libtrout_rt.a`");
+                    return ExitCode::FAILURE;
+                };
+                runtime_src = Some(PathBuf::from(p));
+            }
+            "--link-libs" => {
+                i += 1;
+                let Some(l) = args.get(i) else {
+                    eprintln!("error: `--link-libs` requires linker library flags");
+                    return ExitCode::FAILURE;
+                };
+                link_libs = Some(l.clone());
+            }
+            "--dir" => {
+                i += 1;
+                let Some(d) = args.get(i) else {
+                    eprintln!("error: `--dir` requires a destination directory path");
+                    return ExitCode::FAILURE;
+                };
+                dest_dir = Some(PathBuf::from(d));
+            }
+            "--force" => force = true,
+            "--json" => json = true,
+            other => {
+                eprintln!("error: unknown `trout setup sysroot` flag `{other}`");
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(ref b) = bundle_dir {
+        if sysroot_src.is_none() {
+            let sub = b.join("sysroot");
+            sysroot_src = Some(if sub.is_dir() { sub } else { b.clone() });
+        }
+        if runtime_src.is_none() {
+            for cand in [b.join("lib/libtrout_rt.a"), b.join("libtrout_rt.a")] {
+                if cand.is_file() {
+                    runtime_src = Some(cand);
+                    break;
+                }
+            }
+        }
+        if link_libs.is_none() {
+            for cand in [b.join("link-libs.txt"), b.join("lib/link-libs.txt")] {
+                if let Ok(s) = fs::read_to_string(&cand) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        link_libs = Some(trimmed.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(src_sysroot) = sysroot_src else {
+        eprintln!("error: `trout setup sysroot` requires `--bundle DIR` or `--sysroot DIR`");
+        return ExitCode::FAILURE;
+    };
+    let Some(src_rt) = runtime_src else {
+        eprintln!(
+            "error: `trout setup sysroot` requires `--runtime-archive PATH` (or `lib/libtrout_rt.a` inside `--bundle DIR`)"
+        );
+        return ExitCode::FAILURE;
+    };
+    if !src_sysroot.is_dir() {
+        eprintln!(
+            "error: sysroot source `{}` does not exist or is not a directory",
+            src_sysroot.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    if !src_rt.is_file() {
+        eprintln!(
+            "error: runtime archive `{}` does not exist",
+            src_rt.display()
+        );
         return ExitCode::FAILURE;
     }
 
+    let target_dir = match dest_dir.or_else(|| crate::native::default_sysroot_dir(target.triple)) {
+        Some(d) => d,
+        None => {
+            eprintln!("error: cannot determine Trout home directory (set HOME or pass --dir)");
+            return ExitCode::FAILURE;
+        }
+    };
+    if target_dir.exists() && !force {
+        eprintln!(
+            "error: sysroot `{}` already exists (pass `--force` to replace)",
+            target_dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    if target_dir.exists()
+        && let Err(e) = fs::remove_dir_all(&target_dir)
+    {
+        eprintln!("error clearing `{}`: {e}", target_dir.display());
+        return ExitCode::FAILURE;
+    }
+
+    let lib_dir = target_dir.join("lib");
+    let sysroot_dest = target_dir.join("sysroot");
+    if let Err(e) = fs::create_dir_all(&lib_dir) {
+        eprintln!("error creating `{}`: {e}", lib_dir.display());
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = fs::copy(&src_rt, lib_dir.join("libtrout_rt.a")) {
+        eprintln!("error copying runtime archive: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = copy_dir_recursive(&src_sysroot, &sysroot_dest) {
+        eprintln!("error copying sysroot directory: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Some(ref libs) = link_libs
+        && let Err(e) = fs::write(target_dir.join("link-libs.txt"), format!("{libs}\n"))
+    {
+        eprintln!("error writing link-libs.txt: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    if json {
+        let mut o = BTreeMap::new();
+        o.insert("ok".into(), JsonVal::Bool(true));
+        o.insert("target".into(), JsonVal::Str(target.triple.into()));
+        o.insert(
+            "installed_dir".into(),
+            JsonVal::Str(target_dir.display().to_string()),
+        );
+        o.insert(
+            "runtime_archive".into(),
+            JsonVal::Str(lib_dir.join("libtrout_rt.a").display().to_string()),
+        );
+        o.insert(
+            "sysroot".into(),
+            JsonVal::Str(sysroot_dest.display().to_string()),
+        );
+        if let Some(libs) = link_libs {
+            o.insert("link_libs".into(), JsonVal::Str(libs));
+        }
+        println!("{}", JsonVal::Object(o).to_pretty_string());
+    } else {
+        println!(
+            "installed cross-linking sysroot for {} into {}",
+            target.triple,
+            target_dir.display()
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::metadata(&from)?;
+        if meta.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if meta.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_setup_cvc5(args: &[String]) -> ExitCode {
     let mut install_dir: Option<PathBuf> = None;
     let mut local_archive: Option<PathBuf> = env::var_os("TROUT_CVC5_ARCHIVE")
         .filter(|v| !v.is_empty())
@@ -407,7 +686,7 @@ pub(crate) fn cmd_setup(args: &[String]) -> ExitCode {
     let mut force = false;
     let mut json = false;
 
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--dir" => {

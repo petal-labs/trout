@@ -676,6 +676,134 @@ mod tests {
         assert_eq!(db.metrics.layout_rebuilds, 2);
     }
 
+    /// Verifies Issue #19 (Spec v0.3):
+    /// Effect-polymorphic `[!E]` combinators instantiated with `! Async` callbacks maintain
+    /// Proof-vs-Layout graph separation: editing either the async callback body OR the
+    /// combinator body rebuilds `FutureFrame` layouts without invalidating cached proofs,
+    /// while pure/sync callers incur zero `FutureFrame` layout entries.
+    #[test]
+    fn poly_async_combinator_edit_rebuilds_layout_without_invalidating_proof() {
+        let mut db = TroutDb::new();
+        let spec_src = r#"
+            spec net.svc {
+                pub fn child_op(x: u64) -> u64 ! Async
+                  ens ret >= x
+            }
+        "#;
+        let callee_v1 = r#"
+            impl net.svc {
+                pub fn child_op(x: u64) -> u64 ! Async {
+                    let y: u64 = ping(x).await
+                    y
+                }
+            }
+        "#;
+        let comb_v1 = r#"
+            pub fn retry_twice[!E](x: u64, f: fn(u64) -> u64 ! E) -> u64 ! E {
+                let a: u64 = f(x)
+                let b: u64 = f(a)
+                a + b
+            }
+        "#;
+        let caller_src = r#"
+            pub fn async_caller(x: u64) -> u64 ! Async {
+                let r: u64 = retry_twice[!Async](x, |v| child_op(v).await)
+                r
+            }
+            pub fn sync_caller(x: u64) -> u64 {
+                retry_twice(x, |v| v + 1)
+            }
+        "#;
+
+        db.set_file("svc.spec.tr", spec_src).unwrap();
+        db.set_file("callee.tr", callee_v1).unwrap();
+        db.set_file("comb.tr", comb_v1).unwrap();
+        db.set_file("caller.tr", caller_src).unwrap();
+
+        let checked = db.check(CheckOptions {
+            strict_verify: false,
+        });
+        assert!(
+            checked.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            checked.diagnostics
+        );
+        // Pure/sync caller must NOT have an Async FutureFrame layout entry!
+        assert!(db.query_async_frame_layout("sync_caller").is_none());
+
+        let p1 = db.query_proof("async_caller", caller_src, &["net.svc".into()], || {
+            ProofStatus::Proven {
+                cert_hash: "sha256:poly_initial".into(),
+                tier: ProofTier::Tier0Builtin,
+                cache_key: "sha256:pk1".into(),
+            }
+        });
+        assert!(p1.is_proven());
+        let comb_l1 = db.query_async_frame_layout("retry_twice[!Async]").unwrap();
+        let caller_l1 = db.query_async_frame_layout("async_caller").unwrap();
+        assert!(caller_l1.total_size >= comb_l1.total_size);
+
+        // Edit 1: Add an extra u64 live across `.await` inside async callback callee `child_op`!
+        let callee_v2 = r#"
+            impl net.svc {
+                pub fn child_op(x: u64) -> u64 ! Async {
+                    let extra_cb: u64 = x + 3
+                    let y: u64 = ping(x).await
+                    y + extra_cb
+                }
+            }
+        "#;
+        db.set_file("callee.tr", callee_v2).unwrap();
+
+        let p2 = db.query_proof("async_caller", caller_src, &["net.svc".into()], || {
+            panic!(
+                "async_caller proof must stay cached when only async callback callee body changes!"
+            );
+        });
+        assert_eq!(p1, p2);
+        assert_eq!(db.metrics.proof_cache_hits, 1);
+
+        let caller_l2 = db.query_async_frame_layout("async_caller").unwrap();
+        assert!(
+            caller_l2.total_size > caller_l1.total_size,
+            "async_caller FutureFrame must grow when async callback callee grows ({} -> {})",
+            caller_l1.total_size,
+            caller_l2.total_size
+        );
+
+        // Edit 2: Add an extra u64 live across `f(...)` inside the polymorphic combinator `retry_twice`!
+        let comb_v2 = r#"
+            pub fn retry_twice[!E](x: u64, f: fn(u64) -> u64 ! E) -> u64 ! E {
+                let extra_comb: u64 = x + 7
+                let a: u64 = f(x)
+                let b: u64 = f(a)
+                a + b + extra_comb
+            }
+        "#;
+        db.set_file("comb.tr", comb_v2).unwrap();
+
+        let p3 = db.query_proof("async_caller", caller_src, &["net.svc".into()], || {
+            panic!("async_caller proof must stay cached when only combinator body changes!");
+        });
+        assert_eq!(p1, p3);
+        assert_eq!(db.metrics.proof_cache_hits, 2);
+
+        let comb_l2 = db.query_async_frame_layout("retry_twice[!Async]").unwrap();
+        let caller_l3 = db.query_async_frame_layout("async_caller").unwrap();
+        assert!(
+            comb_l2.total_size > comb_l1.total_size,
+            "combinator FutureFrame must grow when combinator keeps extra local across callback ({} -> {})",
+            comb_l1.total_size,
+            comb_l2.total_size
+        );
+        assert!(
+            caller_l3.total_size > caller_l2.total_size,
+            "async_caller FutureFrame must grow when polymorphic combinator frame grows ({} -> {})",
+            caller_l2.total_size,
+            caller_l3.total_size
+        );
+    }
+
     #[test]
     fn persistent_disk_cache_reuses_proofs_and_objects_and_rejects_tampered_entries() {
         let cache_dir =

@@ -41,6 +41,9 @@ pub fn compile_mir_to_object_for_target(
 
     let mut clang = Command::new(super::clang_binary());
     clang.args(["-O3", "-target", target.triple]);
+    if target == TargetProfile::LINUX_X64 {
+        clang.arg("-fPIC");
+    }
     if lto == LtoMode::Thin {
         clang.arg("-flto=thin");
     }

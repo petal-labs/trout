@@ -59,21 +59,33 @@ pub struct LoweredAsyncModule {
     pub frames: Vec<AsyncFrameSpec>,
 }
 
-/// Lowers all `! Async` functions in `files` into fixed-size stackless `FutureFrame`
-/// state machines (`init` + `poll`) inside a `MirModule`.
+/// Lowers all `! Async` (and `[!E: Async]`) functions in `files` into fixed-size stackless
+/// `FutureFrame` state machines (`init` + `poll`) inside a `MirModule`. Effect-polymorphic
+/// `[!E]` combinators instantiated with async callbacks are specialized inline before lowering.
 pub fn lower_async_to_mir(
     module_name: impl Into<String>,
     files: &[SourceFile],
 ) -> Result<LoweredAsyncModule, LowerError> {
+    let mut fn_map: BTreeMap<String, &FnDecl> = BTreeMap::new();
+    for f in files {
+        for item in &f.items {
+            if let TopItemKind::Fn(decl) = &item.kind {
+                fn_map.insert(decl.sig.name.clone(), decl);
+            }
+        }
+    }
+
     let mut functions = Vec::new();
     let mut frames = Vec::new();
 
     for f in files {
         for item in &f.items {
             if let TopItemKind::Fn(decl) = &item.kind
-                && decl.sig.effects.iter().any(|e| e.name == "Async")
+                && is_direct_async_decl(decl)
             {
-                let (spec, init_fn, poll_fn) = lower_single_async_fn(decl)?;
+                let mut counter = 0usize;
+                let specialized = specialize_poly_async_fn(decl, &fn_map, &mut counter);
+                let (spec, init_fn, poll_fn) = lower_single_async_fn(&specialized)?;
                 frames.push(spec);
                 functions.push(init_fn);
                 functions.push(poll_fn);
@@ -90,6 +102,365 @@ pub fn lower_async_to_mir(
         },
         frames,
     })
+}
+
+fn is_direct_async_decl(decl: &FnDecl) -> bool {
+    decl.sig.effects.iter().any(|e| {
+        e.name == "Async"
+            || decl.sig.generics.iter().any(|g| {
+                g.is_effect
+                    && g.name == e.name
+                    && g.bounds.iter().any(|b| b.last_ident() == "Async")
+            })
+    })
+}
+
+fn specialize_poly_async_fn(
+    decl: &FnDecl,
+    fn_map: &BTreeMap<String, &FnDecl>,
+    counter: &mut usize,
+) -> FnDecl {
+    let mut out = decl.clone();
+    out.body = specialize_block(&decl.body, fn_map, counter, 0);
+    out
+}
+
+fn specialize_block(
+    blk: &Block,
+    fn_map: &BTreeMap<String, &FnDecl>,
+    counter: &mut usize,
+    depth: usize,
+) -> Block {
+    if depth > 4 {
+        return blk.clone();
+    }
+    let mut new_stmts = Vec::new();
+    for st in &blk.stmts {
+        if let StmtKind::Let {
+            is_mut,
+            pattern,
+            ty,
+            value,
+        } = &st.kind
+            && let Some((mut expanded_stmts, tail_expr)) =
+                try_expand_poly_call(value, fn_map, counter, depth + 1)
+        {
+            new_stmts.append(&mut expanded_stmts);
+            if let Some(tail) = tail_expr {
+                new_stmts.push(Stmt {
+                    comments: st.comments.clone(),
+                    kind: StmtKind::Let {
+                        is_mut: *is_mut,
+                        pattern: pattern.clone(),
+                        ty: ty.clone(),
+                        value: tail,
+                    },
+                    span: st.span,
+                });
+            }
+            continue;
+        }
+        new_stmts.push(st.clone());
+    }
+    let new_tail = if let Some(tail) = &blk.tail {
+        if let Some((mut expanded_stmts, expanded_tail)) =
+            try_expand_poly_call(tail, fn_map, counter, depth + 1)
+        {
+            new_stmts.append(&mut expanded_stmts);
+            expanded_tail.map(Box::new)
+        } else {
+            Some(tail.clone())
+        }
+    } else {
+        None
+    };
+    Block {
+        stmts: new_stmts,
+        tail: new_tail,
+        span: blk.span,
+    }
+}
+
+fn try_expand_poly_call(
+    expr: &Expr,
+    fn_map: &BTreeMap<String, &FnDecl>,
+    counter: &mut usize,
+    depth: usize,
+) -> Option<(Vec<Stmt>, Option<Expr>)> {
+    let unwrapped = match &expr.kind {
+        ExprKind::Await(inner) | ExprKind::Grouped(inner) => inner.as_ref(),
+        _ => expr,
+    };
+    let ExprKind::Call { callee, args } = &unwrapped.kind else {
+        return None;
+    };
+    let cname = match &callee.kind {
+        ExprKind::Ident(n) => n.as_str(),
+        ExprKind::Path(p) => p.last_ident(),
+        ExprKind::Bracket { target, .. } => match &target.kind {
+            ExprKind::Ident(n) => n.as_str(),
+            ExprKind::Path(p) => p.last_ident(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let callee_decl = *fn_map.get(cname)?;
+    let has_fn_param = callee_decl.sig.params.iter().any(|p| {
+        matches!(
+            p,
+            Param::Named {
+                ty: ParamType::Type(TypeExpr {
+                    kind: TypeKind::Fn { .. },
+                    ..
+                }),
+                ..
+            }
+        )
+    });
+    if !has_fn_param && !callee_decl.sig.generics.iter().any(|g| g.is_effect) {
+        return None;
+    }
+
+    let id = *counter;
+    *counter += 1;
+    let prefix = format!("_p{id}_");
+
+    let mut value_subst: BTreeMap<String, Expr> = BTreeMap::new();
+    let mut cb_subst: BTreeMap<String, (Vec<String>, Expr)> = BTreeMap::new();
+    let mut stmts_out: Vec<Stmt> = Vec::new();
+
+    for (param, arg) in callee_decl.sig.params.iter().zip(args.iter()) {
+        let Param::Named { name, ty, span, .. } = param else {
+            continue;
+        };
+        if matches!(
+            ty,
+            ParamType::Type(TypeExpr {
+                kind: TypeKind::Fn { .. },
+                ..
+            })
+        ) {
+            match &arg.expr.kind {
+                ExprKind::Closure { params, body } => {
+                    cb_subst.insert(name.clone(), (params.clone(), body.as_ref().clone()));
+                }
+                ExprKind::Ident(fn_ref) if fn_map.contains_key(fn_ref) => {
+                    let pname = format!("{prefix}cb_arg");
+                    let call_body = Expr {
+                        kind: ExprKind::Await(Box::new(Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Ident(fn_ref.clone()),
+                                    span: arg.span,
+                                }),
+                                args: vec![CallArg {
+                                    mode: ParamMode::In,
+                                    expr: Expr {
+                                        kind: ExprKind::Ident(pname.clone()),
+                                        span: arg.span,
+                                    },
+                                    span: arg.span,
+                                }],
+                            },
+                            span: arg.span,
+                        })),
+                        span: arg.span,
+                    };
+                    cb_subst.insert(name.clone(), (vec![pname], call_body));
+                }
+                _ => return None,
+            }
+        } else {
+            let fresh = format!("{prefix}{name}");
+            stmts_out.push(Stmt {
+                comments: vec![],
+                kind: StmtKind::Let {
+                    is_mut: false,
+                    pattern: Pattern::Ident(fresh.clone(), *span),
+                    ty: None,
+                    value: arg.expr.clone(),
+                },
+                span: *span,
+            });
+            value_subst.insert(
+                name.clone(),
+                Expr {
+                    kind: ExprKind::Ident(fresh),
+                    span: *span,
+                },
+            );
+        }
+    }
+
+    for st in &callee_decl.body.stmts {
+        match &st.kind {
+            StmtKind::Let {
+                is_mut,
+                pattern,
+                ty,
+                value,
+            } => {
+                let substituted = subst_expr_for_poly(value, &value_subst, &cb_subst);
+                let new_pat = match pattern {
+                    Pattern::Ident(n, sp) => {
+                        let fresh = format!("{prefix}{n}");
+                        value_subst.insert(
+                            n.clone(),
+                            Expr {
+                                kind: ExprKind::Ident(fresh.clone()),
+                                span: *sp,
+                            },
+                        );
+                        Pattern::Ident(fresh, *sp)
+                    }
+                    Pattern::MutIdent(n, sp) => {
+                        let fresh = format!("{prefix}{n}");
+                        value_subst.insert(
+                            n.clone(),
+                            Expr {
+                                kind: ExprKind::Ident(fresh.clone()),
+                                span: *sp,
+                            },
+                        );
+                        Pattern::MutIdent(fresh, *sp)
+                    }
+                    other => other.clone(),
+                };
+                stmts_out.push(Stmt {
+                    comments: st.comments.clone(),
+                    kind: StmtKind::Let {
+                        is_mut: *is_mut,
+                        pattern: new_pat,
+                        ty: ty.clone(),
+                        value: substituted,
+                    },
+                    span: st.span,
+                });
+            }
+            StmtKind::Assign { target, op, value } => {
+                let new_target = subst_expr_for_poly(target, &value_subst, &cb_subst);
+                let new_value = subst_expr_for_poly(value, &value_subst, &cb_subst);
+                stmts_out.push(Stmt {
+                    comments: st.comments.clone(),
+                    kind: StmtKind::Assign {
+                        target: new_target,
+                        op: *op,
+                        value: new_value,
+                    },
+                    span: st.span,
+                });
+            }
+            StmtKind::Expr(e) => {
+                stmts_out.push(Stmt {
+                    comments: st.comments.clone(),
+                    kind: StmtKind::Expr(subst_expr_for_poly(e, &value_subst, &cb_subst)),
+                    span: st.span,
+                });
+            }
+            StmtKind::Pool { name, value } => {
+                let fresh = format!("{prefix}{name}");
+                let val = subst_expr_for_poly(value, &value_subst, &cb_subst);
+                value_subst.insert(
+                    name.clone(),
+                    Expr {
+                        kind: ExprKind::Ident(fresh.clone()),
+                        span: st.span,
+                    },
+                );
+                stmts_out.push(Stmt {
+                    comments: st.comments.clone(),
+                    kind: StmtKind::Pool {
+                        name: fresh,
+                        value: val,
+                    },
+                    span: st.span,
+                });
+            }
+        }
+    }
+
+    let tail = callee_decl
+        .body
+        .tail
+        .as_ref()
+        .map(|t| subst_expr_for_poly(t, &value_subst, &cb_subst));
+
+    let specialized_blk = specialize_block(
+        &Block {
+            stmts: stmts_out,
+            tail: tail.map(Box::new),
+            span: expr.span,
+        },
+        fn_map,
+        counter,
+        depth,
+    );
+    Some((specialized_blk.stmts, specialized_blk.tail.map(|b| *b)))
+}
+
+fn subst_expr_for_poly(
+    expr: &Expr,
+    value_subst: &BTreeMap<String, Expr>,
+    cb_subst: &BTreeMap<String, (Vec<String>, Expr)>,
+) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::Ident(n) => {
+            if let Some(rep) = value_subst.get(n) {
+                return rep.clone();
+            }
+            ExprKind::Ident(n.clone())
+        }
+        ExprKind::Grouped(inner) => {
+            ExprKind::Grouped(Box::new(subst_expr_for_poly(inner, value_subst, cb_subst)))
+        }
+        ExprKind::Await(inner) => {
+            ExprKind::Await(Box::new(subst_expr_for_poly(inner, value_subst, cb_subst)))
+        }
+        ExprKind::Try(inner) => {
+            ExprKind::Try(Box::new(subst_expr_for_poly(inner, value_subst, cb_subst)))
+        }
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(subst_expr_for_poly(inner, value_subst, cb_subst)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(subst_expr_for_poly(lhs, value_subst, cb_subst)),
+            rhs: Box::new(subst_expr_for_poly(rhs, value_subst, cb_subst)),
+        },
+        ExprKind::Field { target, name } => ExprKind::Field {
+            target: Box::new(subst_expr_for_poly(target, value_subst, cb_subst)),
+            name: name.clone(),
+        },
+        ExprKind::Call { callee, args } => {
+            let new_args: Vec<CallArg> = args
+                .iter()
+                .map(|a| CallArg {
+                    mode: a.mode,
+                    expr: subst_expr_for_poly(&a.expr, value_subst, cb_subst),
+                    span: a.span,
+                })
+                .collect();
+            if let ExprKind::Ident(cb_name) = &callee.kind
+                && let Some((cb_params, cb_body)) = cb_subst.get(cb_name)
+            {
+                let mut inner_subst = value_subst.clone();
+                for (p, a) in cb_params.iter().zip(new_args.iter()) {
+                    inner_subst.insert(p.clone(), a.expr.clone());
+                }
+                return subst_expr_for_poly(cb_body, &inner_subst, cb_subst);
+            }
+            ExprKind::Call {
+                callee: Box::new(subst_expr_for_poly(callee, value_subst, cb_subst)),
+                args: new_args,
+            }
+        }
+        other => other.clone(),
+    };
+    Expr {
+        kind,
+        span: expr.span,
+    }
 }
 
 enum AsyncStep<'a> {

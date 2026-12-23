@@ -3579,11 +3579,13 @@ impl<'a> FnLowerer<'a> {
                 arg_vals.push(self.lower_expr(&a.expr, None)?);
             }
             let saved_vars = std::mem::replace(&mut self.vars, closure.captures);
+            let saved_closures = std::mem::replace(&mut self.closures, closure.captured_closures);
             for (pname, aval) in closure.params.iter().zip(arg_vals) {
                 self.bind_pattern(&Pattern::Ident(pname.clone(), callee.span), aval, None)?;
             }
             let res = self.lower_expr(&closure.body, expected)?;
             self.vars = saved_vars;
+            self.closures = saved_closures;
             return Ok(res);
         }
 
@@ -3937,10 +3939,10 @@ impl<'a> FnLowerer<'a> {
             _ => {}
         }
 
-        // 3. Direct or generic function call (`foo(a, b)` or `foo[f64](a, b)`)
-        let (fn_name, explicit_targs) = match &callee.kind {
-            ExprKind::Ident(n) => (n.clone(), Vec::new()),
-            ExprKind::Path(p) => (p.last_ident().to_string(), Vec::new()),
+        // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
+        let (fn_name, explicit_targs, explicit_effects) = match &callee.kind {
+            ExprKind::Ident(n) => (n.clone(), Vec::new(), Vec::new()),
+            ExprKind::Path(p) => (p.last_ident().to_string(), Vec::new(), Vec::new()),
             ExprKind::Bracket { target, items } => {
                 let base_name = match &target.kind {
                     ExprKind::Ident(n) => n.clone(),
@@ -3948,7 +3950,14 @@ impl<'a> FnLowerer<'a> {
                     _ => return Err(err("unsupported generic callee target")),
                 };
                 let targs = self.type_arguments(items)?;
-                (base_name, targs)
+                let effs: Vec<String> = items
+                    .iter()
+                    .filter_map(|it| match it {
+                        BracketItem::Effect(e) => Some(e.name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                (base_name, targs, effs)
             }
             _ => return Err(err("unsupported indirect call expression")),
         };
@@ -4032,9 +4041,19 @@ impl<'a> FnLowerer<'a> {
                     ExprKind::Ident(cname) if self.closures.contains_key(cname) => {
                         closure_bindings.insert(name.clone(), self.closures[cname].clone());
                     }
+                    ExprKind::Ident(fname) if self.index.fns.contains_key(fname) => {
+                        closure_bindings
+                            .insert(name.clone(), self.closure_from_fn_ref(fname, a.span)?);
+                    }
+                    ExprKind::Path(p) if self.index.fns.contains_key(p.last_ident()) => {
+                        closure_bindings.insert(
+                            name.clone(),
+                            self.closure_from_fn_ref(p.last_ident(), a.span)?,
+                        );
+                    }
                     _ => {
                         return Err(err(format!(
-                            "function parameter `{name}` expects an inline closure `|...| ...`"
+                            "function parameter `{name}` expects an inline closure `|...| ...` or function reference"
                         )));
                     }
                 }
@@ -4142,7 +4161,9 @@ impl<'a> FnLowerer<'a> {
             None => ResolvedTy::Unit,
         };
 
-        if self.task.is_some() && tmpl.decl.sig.effects.iter().any(|e| e.name == "Async") {
+        if self.task.is_some()
+            && self.call_may_suspend(&tmpl.decl, &explicit_effects, &closure_bindings)
+        {
             let result = self.inline_async(
                 &tmpl.decl,
                 call_subst,
@@ -5354,12 +5375,14 @@ fn lower_single_fn(
         }
     }
 
-    for capture in closure_bindings.values().flat_map(|c| c.captures.values()) {
-        params.push(MirParam {
-            name: capture.mir_name.clone(),
-            ty: MirType::PtrI64,
-            readonly: false,
-            noalias: NoAliasJustification::None,
+    for c in closure_bindings.values() {
+        c.visit_captures(&mut |capture| {
+            params.push(MirParam {
+                name: capture.mir_name.clone(),
+                ty: MirType::PtrI64,
+                readonly: false,
+                noalias: NoAliasJustification::None,
+            });
         });
     }
 

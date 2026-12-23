@@ -1,0 +1,62 @@
+# Trout Language Specification — v0.3 Additive Draft
+
+This document specifies the additive language and toolchain extensions introduced in the **v0.3** series on top of the frozen [Spec v0.1](spec-v0.1.md) and additive [Spec v0.2](spec-v0.2.md) baselines. All v0.1/v0.2 programs, `trout-kernel` proof certificates (`KERNEL_VERSION = "trout-kernel-0.1.0"`), and transitive spec-lock contracts remain 100% compatible.
+
+---
+
+## 1. Async Effect Polymorphism (`[!E]` + `! Async`)
+
+Spec v0.1 §6.1 restricted effect polymorphism (`[!E]`) to synchronous effects only (`E0313`). Spec v0.3 lifts this restriction so higher-order combinators (such as `std::slice::map_slice`, `std::slice::filter_slice`, retry wrappers, and nested combinators) can abstract cleanly over both pure/synchronous callbacks and `! Async` callbacks while preserving zero-GC stackless `FutureFrame` determinism and Proof-vs-Layout incremental separation.
+
+### 1.1 Effect Variable Bounds & Authority
+
+- **Unbounded effect variable `[!E]`**: May be instantiated with the empty effect set, any synchronous effects (`! IO`, `! Alloc(p)`, etc.), or `! Async` (including combinations such as `! Async, Clock`).
+  - Inside the body of a function declaring `[!E]` without an `Async` bound, calling a callback parameter whose type carries `! E` is permitted; executing `.await` or `async scope` directly inside the body still requires `! Async` or an explicit `[!E: Async]` bound (`E0315`).
+- **Async-bounded effect variable `[!E: Async]`**: Guarantees `Async` authority inside the function body (`.await` and `async scope` are valid when `! E` is declared in the function's effect list) and requires callers to hold `! Async` authority (`E0315`/`E0316`).
+- **Sync-bounded effect variable `[!E: Sync]`**: Explicitly restricts instantiations to non-`Async` effects. Instantiating `[!E: Sync]` with `[!Async]` or passing a suspending callback emits **`E0313`**. Combining contradictory `Sync` and `Async` bounds on the same effect variable (`[!E: Sync + Async]`) also emits **`E0313`**.
+
+### 1.2 Callback Suspension & Call-Site Propagation
+
+- Passing an inline suspending closure (`|x| op(x).await`), a local suspending closure binding, or a named `! Async` function reference to:
+  - a callback parameter whose type declares `! Async` or an eligible polymorphic `! E` is **permitted** when the enclosing caller holds `! Async` authority; otherwise the checker emits **`E0315`/`E0316`**.
+  - a strictly synchronous callback parameter (`fn(T) -> U` without `Async` or non-`Sync` `! E`) is **rejected** with **`E0316`** (`synchronous callback cannot suspend or call an Async function`).
+  - a `[!E: Sync]` callback parameter is **rejected** with **`E0313`**.
+- Instantiating `[!Async]` explicitly at a call site (`combinator[!Async](...)`) requires `! Async` (or `[!E: Async]`) in the enclosing function (`E0315`).
+- **Disjoint subpool enforcement (`E0305`)**: Within `async scope(mut tasks) |s| { ... }`, concurrent `s.spawn(...)` tasks are checked recursively through closure arguments passed to effect-polymorphic combinators so overlapping mutable pool accesses remain statically rejected.
+
+### 1.3 Monomorphization, Stackless `FutureFrame` Sizing & Incremental Separation
+
+- **Zero-overhead pure/sync specialization**: Instantiating a `[!E]` combinator with pure or synchronous callbacks lowers to a standard synchronous MIR function with no `FutureFrame` allocation or layout entry.
+- **Static async specialization**: Instantiating a `[!E]` combinator with `! Async` callbacks (both sequentially and inside `async scope` `s.spawn(...)` tasks) specializes the combinator into the caller's fixed-size stackless state machine, preserving eager sibling cancellation and `TaskPool` completion-before-reclaim ordering (`async.cancel` -> `async.ack` -> `async.reclaim`).
+- **Proof-vs-Layout graph separation (`trout-db`)**:
+  - Async-instantiated combinators receive a deterministic `AsyncFrameLayout` keyed as `<fn>[!Async]` in `CheckOutput::async_frames` (and visible via `trout query layout --json`), incorporating locals live across polymorphic callback suspension points and embedded callee subframes.
+  - Editing the body of an async callback callee or a polymorphic combinator behind unchanged `spec` contracts rebuilds the affected `FutureFrame` layouts in `trout-db::query_async_frame_layout` **without** invalidating cached caller proof certificates in `trout-db::query_proof`.
+
+---
+
+## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)
+
+Spec v0.2 supported cross-target object and LLVM IR emission (`trout build --target <triple>`). Spec v0.3 extends `trout build --bin --target <triple>` to full cross-OS standalone executable linking using `lld` (`ld.lld` / `ld64.lld`), freestanding target entry-stub compilation, and managed target sysroots + prebuilt `libtrout_rt.a`.
+
+### 2.1 CLI & Sysroot Resolution
+
+```text
+trout build --bin --target <TRIPLE> [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--release] [--lto thin|off] -o <OUT> <SOURCES>
+trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]
+```
+
+Target sysroot and runtime archive discovery follows deterministic precedence:
+
+1. Explicit CLI flags: `--sysroot <DIR>`, `--runtime-archive <PATH>`, `--linker <PATH>`.
+2. Environment variables: `TROUT_SYSROOT_<TRIPLE>` / `TROUT_SYSROOT`, `TROUT_RUNTIME_ARCHIVE_<TRIPLE>` / `TROUT_RUNTIME_ARCHIVE`, `TROUT_LINKER_<TRIPLE>` / `TROUT_LINKER` (where `<TRIPLE>` is upper-cased with non-alphanumerics replaced by `_`, e.g. `TROUT_SYSROOT_X86_64_UNKNOWN_LINUX_GNU`).
+3. Managed Trout sysroot directory: `$TROUT_HOME/sysroots/<triple>/` (defaulting to `~/.trout/sysroots/<triple>/`) with layout:
+   - `lib/libtrout_rt.a` — target-specific prebuilt Trout runtime archive
+   - `sysroot/` — target OS CRT objects and system libraries
+   - `link-libs.txt` *(optional)* — whitespace-separated linker library flags captured from `rustc --print native-static-libs`
+
+### 2.2 Linker Execution & Diagnostics
+
+- Misconfigured cross-OS binary links (missing sysroot, missing `libtrout_rt.a`, or missing `lld`) fail **before object emission** with actionable diagnostics.
+- The compiler cross-compiles its embedded `entry.c` stub using freestanding `clang -target <triple> -ffreestanding [-fPIC] -c` (requiring no target C headers on the host) and invokes `clang --target=<triple> --ld-path=<lld>` with `--sysroot` + `--gcc-toolchain` (Linux ELF) or `-isysroot` (Darwin Mach-O).
+- When `--lto=thin` bitcode cannot be consumed directly by a mismatched host `clang` / cross `lld` pair, `trout-llvm` lowers the bitcode to a target native object (`clang -O3 -target <triple> -x ir -c`) and completes the `lld` link transparently.
+- `trout doctor [--json]` reports `lld` (`ld.lld` / `ld64.lld`) availability and all installed `~/.trout/sysroots/<triple>` bundles under `cross_linking`.

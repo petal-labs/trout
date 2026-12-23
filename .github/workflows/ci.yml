@@ -83,7 +83,7 @@ jobs:
           ruby -c "$RUNNER_TEMP/trout.rb"
 
       - name: Milestone 1 format round-trip gate
-        run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/runnable/verified_contracts.tr examples/runnable/stdlib_dyn_and_tests.tr examples/runnable/bench_matrix_pool.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
+        run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/runnable/verified_contracts.tr examples/runnable/stdlib_dyn_and_tests.tr examples/runnable/async_effect_poly.tr examples/runnable/bench_matrix_pool.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
 
       - name: Milestone 1 & general AST-to-SMT formal verification gate
         run: |
@@ -100,12 +100,15 @@ jobs:
           cargo run -p trout-cli -- run --release --json examples/runnable/methods_and_pools.tr
           cargo run -p trout-cli -- run --release --json examples/runnable/verified_contracts.tr
           cargo run -p trout-cli -- run --release --json examples/runnable/stdlib_dyn_and_tests.tr
+          cargo run -p trout-cli -- run --release --json examples/runnable/async_effect_poly.tr
           cargo run -p trout-cli -- run --release --json --manifest examples/project_demo/trout.toml
 
       - name: Native trout test runner gate (@test + @sim_test on Cranelift dev & LLVM O3)
         run: |
           cargo run -p trout-cli -- test --json examples/runnable/stdlib_dyn_and_tests.tr
           cargo run -p trout-cli -- test --release --seed 0xA1B2C3D4 --json examples/runnable/stdlib_dyn_and_tests.tr
+          cargo run -p trout-cli -- test --backend cranelift --seed 77 --json examples/runnable/async_effect_poly.tr
+          cargo run -p trout-cli -- test --release --seed 77 --json examples/runnable/async_effect_poly.tr
 
       - name: Deterministic simulation gate (fetch_context retry + cancel ack)
         run: cargo run -p trout-cli -- sim --seed 0xA1B2C3D4 --json
@@ -183,3 +186,90 @@ jobs:
         run: |
           mdbook build docs/book
           test -s docs/book/book/index.html
+
+  cross-sysroot-linux:
+    name: Cross-OS (1/3) Package Linux x86_64 sysroot & verify Darwin object emission
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install lld and pinned cvc5
+        run: |
+          sudo apt-get update && sudo apt-get install -y lld
+          bash ci/install-cvc5.sh
+      - name: Package minimal x86_64-unknown-linux-gnu sysroot + libtrout_rt.a bundle
+        run: bash ci/package-linux-sysroot.sh "$RUNNER_TEMP/linux-x86_64-sysroot"
+      - name: Verify Linux -> aarch64-apple-darwin cross-object emission (Cranelift + LLVM O3)
+        run: |
+          cargo build --locked -p trout-cli
+          target/debug/trout build --target aarch64-apple-darwin -o "$RUNNER_TEMP/darwin-cl.o" examples/runnable/async_effect_poly.tr
+          target/debug/trout build --release --target aarch64-apple-darwin -o "$RUNNER_TEMP/darwin-ll.o" examples/runnable/async_effect_poly.tr
+          python3 - "$RUNNER_TEMP/darwin-cl.o" "$RUNNER_TEMP/darwin-ll.o" <<'PY'
+          import sys
+          from pathlib import Path
+          for arg in sys.argv[1:]:
+              p = Path(arg)
+              b = p.read_bytes()
+              assert b[:4] == b"\xcf\xfa\xed\xfe", f"{p}: expected Mach-O 64-bit magic, got {b[:4]!r}"
+              print(f"OK {p.name}: Mach-O 64-bit ARM64 ({len(b)} bytes)")
+          PY
+      - name: Upload Linux x86_64 sysroot bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: trout-linux-x86_64-sysroot
+          path: ${{ runner.temp }}/linux-x86_64-sysroot
+          retention-days: 1
+
+  cross-link-macos-to-linux:
+    name: Cross-OS (2/3) Link Linux x86_64 binaries on macos-15 (ARM64)
+    needs: [cross-sysroot-linux]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install lld and pinned cvc5 on Apple Silicon
+        run: |
+          brew install lld
+          bash ci/install-cvc5.sh
+      - name: Download Linux x86_64 sysroot bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: trout-linux-x86_64-sysroot
+          path: ${{ runner.temp }}/linux-x86_64-sysroot
+      - name: Build trout, install target sysroot, and cross-link Linux x86_64 binaries
+        run: |
+          test "$(uname -m)" = "arm64"
+          cargo build --locked -p trout-cli
+          target/debug/trout setup sysroot x86_64-unknown-linux-gnu --bundle "$RUNNER_TEMP/linux-x86_64-sysroot" --force --json
+          target/debug/trout doctor --json --require-cvc5
+          mkdir -p "$RUNNER_TEMP/cross-bins"
+          target/debug/trout build --bin --target x86_64-unknown-linux-gnu -o "$RUNNER_TEMP/cross-bins/poly-cranelift" examples/runnable/async_effect_poly.tr
+          target/debug/trout build --bin --release --target x86_64-unknown-linux-gnu -o "$RUNNER_TEMP/cross-bins/poly-llvm" examples/runnable/async_effect_poly.tr
+          target/debug/trout build --bin --release --lto=thin --target x86_64-unknown-linux-gnu --sysroot "$RUNNER_TEMP/linux-x86_64-sysroot/sysroot" --runtime-archive "$RUNNER_TEMP/linux-x86_64-sysroot/lib/libtrout_rt.a" -o "$RUNNER_TEMP/cross-bins/large-pool-thinlto" crates/trout-cli/tests/fixtures/large_pool.tr
+          python3 ci/verify-cross-elf.py "$RUNNER_TEMP/cross-bins/poly-cranelift" "$RUNNER_TEMP/cross-bins/poly-llvm" "$RUNNER_TEMP/cross-bins/large-pool-thinlto"
+      - name: Upload macOS-built Linux x86_64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross-built-linux-x86_64-bins
+          path: ${{ runner.temp }}/cross-bins
+          retention-days: 1
+
+  cross-run-on-linux:
+    name: Cross-OS (3/3) Execute macOS-built Linux x86_64 binaries on ubuntu-latest
+    needs: [cross-link-macos-to-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download macOS-built Linux x86_64 binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: cross-built-linux-x86_64-bins
+          path: ${{ runner.temp }}/cross-bins
+      - name: Verify ELF format and execute cross-built Linux binaries natively
+        run: |
+          chmod +x "$RUNNER_TEMP/cross-bins"/*
+          python3 ci/verify-cross-elf.py "$RUNNER_TEMP/cross-bins/poly-cranelift" "$RUNNER_TEMP/cross-bins/poly-llvm" "$RUNNER_TEMP/cross-bins/large-pool-thinlto"
+          test "$("$RUNNER_TEMP/cross-bins/poly-cranelift")" = "$(printf '91\ntrout-v0.3-poly-ok')"
+          test "$("$RUNNER_TEMP/cross-bins/poly-llvm")" = "$(printf '91\ntrout-v0.3-poly-ok')"
+          test "$("$RUNNER_TEMP/cross-bins/large-pool-thinlto")" = "$(printf '234\nok')"
+          echo "All macOS-ARM64 -> Linux-x86_64 cross-linked binaries executed cleanly!"

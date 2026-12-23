@@ -1,6 +1,6 @@
 //! Deterministic target layout, pool capacity model (`layout_of[T](n)`), and Async FutureFrame sizing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use trout_syntax::ast::*;
 
 /// Canonical v0.1 target arithmetic & ABI layout profile included in every proof cache key.
@@ -167,11 +167,73 @@ pub fn compute_async_frame_layout(
     known_structs: &BTreeMap<String, StructLayoutInfo>,
     callee_frames: &BTreeMap<String, AsyncFrameLayout>,
 ) -> AsyncFrameLayout {
+    compute_async_frame_layout_inner(fn_decl, known_structs, callee_frames, false)
+}
+
+/// Computes the concrete `FutureFrame` layout for an effect-polymorphic `[!E]` function
+/// specialized with `! Async` (Spec v0.3). Calls to effect-polymorphic callback parameters
+/// act as suspension points so locals live across callback invocations are retained in the frame.
+pub fn compute_poly_async_frame_layout(
+    fn_decl: &FnDecl,
+    known_structs: &BTreeMap<String, StructLayoutInfo>,
+    callee_frames: &BTreeMap<String, AsyncFrameLayout>,
+) -> AsyncFrameLayout {
+    compute_async_frame_layout_inner(fn_decl, known_structs, callee_frames, true)
+}
+
+fn poly_async_callback_params(sig: &FnSig) -> BTreeSet<String> {
+    let async_capable_vars: BTreeSet<&str> = sig
+        .generics
+        .iter()
+        .filter(|g| g.is_effect && !g.bounds.iter().any(|b| b.last_ident() == "Sync"))
+        .map(|g| g.name.as_str())
+        .collect();
+    let mut out = BTreeSet::new();
+    for p in &sig.params {
+        if let Param::Named {
+            name,
+            ty:
+                ParamType::Type(TypeExpr {
+                    kind: TypeKind::Fn { effects, .. },
+                    ..
+                }),
+            ..
+        } = p
+            && effects
+                .iter()
+                .any(|e| e.name == "Async" || async_capable_vars.contains(e.name.as_str()))
+        {
+            out.insert(name.clone());
+        }
+    }
+    out
+}
+
+fn compute_async_frame_layout_inner(
+    fn_decl: &FnDecl,
+    known_structs: &BTreeMap<String, StructLayoutInfo>,
+    callee_frames: &BTreeMap<String, AsyncFrameLayout>,
+    poly_async: bool,
+) -> AsyncFrameLayout {
     let mut locals: Vec<(String, u64)> = Vec::new();
     let mut total = 8u64; // state discriminant + cancel guard
+    let suspend_callbacks = if poly_async {
+        poly_async_callback_params(&fn_decl.sig)
+    } else {
+        BTreeSet::new()
+    };
 
     for p in &fn_decl.sig.params {
         if let Param::Named { name, ty, .. } = p {
+            if matches!(
+                ty,
+                ParamType::Type(TypeExpr {
+                    kind: TypeKind::Fn { .. },
+                    ..
+                })
+            ) {
+                continue; // zero-size monomorphized callback parameter
+            }
             let sz = match ty {
                 ParamType::StackPool => 16,
                 ParamType::Type(t) => compute_type_layout(t, known_structs).size,
@@ -185,12 +247,25 @@ pub fn compute_async_frame_layout(
         &fn_decl.body,
         known_structs,
         callee_frames,
+        &suspend_callbacks,
         &mut locals,
         &mut total,
     );
 
+    let has_direct_async = fn_decl.sig.effects.iter().any(|e| e.name == "Async")
+        || fn_decl.sig.generics.iter().any(|g| {
+            g.is_effect
+                && g.bounds.iter().any(|b| b.last_ident() == "Async")
+                && fn_decl.sig.effects.iter().any(|e| e.name == g.name)
+        });
+    let fn_name = if poly_async && !has_direct_async {
+        format!("{}[!Async]", fn_decl.sig.name)
+    } else {
+        fn_decl.sig.name.clone()
+    };
+
     AsyncFrameLayout {
-        fn_name: fn_decl.sig.name.clone(),
+        fn_name,
         state_tag_bytes: 8,
         captured_locals: locals,
         total_size: align_up(total, 8).unwrap_or(total),
@@ -202,83 +277,261 @@ fn collect_block_await_locals(
     blk: &Block,
     known_structs: &BTreeMap<String, StructLayoutInfo>,
     callee_frames: &BTreeMap<String, AsyncFrameLayout>,
+    suspend_callbacks: &BTreeSet<String>,
     locals: &mut Vec<(String, u64)>,
     total: &mut u64,
 ) {
     let has_await_after: Vec<bool> = (0..blk.stmts.len())
         .map(|i| {
-            blk.stmts[i..].iter().any(stmt_contains_await)
-                || blk.tail.as_ref().is_some_and(|e| expr_contains_await(e))
+            blk.stmts[i..]
+                .iter()
+                .any(|st| stmt_may_suspend(st, callee_frames, suspend_callbacks))
+                || blk
+                    .tail
+                    .as_ref()
+                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks))
         })
         .collect();
 
     for (idx, st) in blk.stmts.iter().enumerate() {
-        if let StmtKind::Let {
-            pattern, ty, value, ..
-        } = &st.kind
-        {
-            if has_await_after[idx] {
-                let sz = ty
-                    .as_ref()
-                    .map(|t| compute_type_layout(t, known_structs).size)
-                    .unwrap_or(8);
-                let label = format!("local:{}", pattern_label(pattern));
-                locals.push((label, sz));
-                *total += align_up(sz, 8).unwrap_or(sz);
+        match &st.kind {
+            StmtKind::Let {
+                pattern, ty, value, ..
+            } => {
+                if has_await_after[idx] {
+                    let sz = ty
+                        .as_ref()
+                        .map(|t| compute_type_layout(t, known_structs).size)
+                        .unwrap_or(8);
+                    let label = format!("local:{}", pattern_label(pattern));
+                    locals.push((label, sz));
+                    *total += align_up(sz, 8).unwrap_or(sz);
+                }
+                collect_expr_nested_frames(
+                    value,
+                    known_structs,
+                    callee_frames,
+                    suspend_callbacks,
+                    locals,
+                    total,
+                );
             }
-            collect_expr_nested_frames(value, known_structs, callee_frames, locals, total);
-        } else if let StmtKind::Expr(e) = &st.kind {
-            collect_expr_nested_frames(e, known_structs, callee_frames, locals, total);
+            StmtKind::Expr(e)
+            | StmtKind::Assign { value: e, .. }
+            | StmtKind::Pool { value: e, .. } => {
+                collect_expr_nested_frames(
+                    e,
+                    known_structs,
+                    callee_frames,
+                    suspend_callbacks,
+                    locals,
+                    total,
+                );
+            }
         }
     }
     if let Some(tail) = &blk.tail {
-        collect_expr_nested_frames(tail, known_structs, callee_frames, locals, total);
+        collect_expr_nested_frames(
+            tail,
+            known_structs,
+            callee_frames,
+            suspend_callbacks,
+            locals,
+            total,
+        );
     }
+}
+
+fn call_has_explicit_async(callee: &Expr) -> bool {
+    if let ExprKind::Bracket { items, .. } = &callee.kind {
+        return items
+            .iter()
+            .any(|it| matches!(it, BracketItem::Effect(e) if e.name == "Async"));
+    }
+    false
 }
 
 fn collect_expr_nested_frames(
     expr: &Expr,
     known_structs: &BTreeMap<String, StructLayoutInfo>,
     callee_frames: &BTreeMap<String, AsyncFrameLayout>,
+    suspend_callbacks: &BTreeSet<String>,
     locals: &mut Vec<(String, u64)>,
     total: &mut u64,
 ) {
     match &expr.kind {
         ExprKind::Await(inner) => {
-            if let ExprKind::Call { callee, .. } = &inner.kind
-                && let Some(cname) = callee_short_name(callee)
-                && let Some(cf) = callee_frames.get(cname)
-            {
-                locals.push((format!("subframe:{cname}"), cf.total_size));
-                *total += cf.total_size;
-            }
-            collect_expr_nested_frames(inner, known_structs, callee_frames, locals, total);
+            collect_expr_nested_frames(
+                inner,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
         }
-        ExprKind::Try(inner) | ExprKind::Grouped(inner) | ExprKind::Unary { expr: inner, .. } => {
-            collect_expr_nested_frames(inner, known_structs, callee_frames, locals, total);
+        ExprKind::Try(inner)
+        | ExprKind::Grouped(inner)
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Field { target: inner, .. } => {
+            collect_expr_nested_frames(
+                inner,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
         }
-        ExprKind::AsyncScope { body, .. } | ExprKind::Block(body) => {
-            collect_block_await_locals(body, known_structs, callee_frames, locals, total);
+        ExprKind::Return(Some(inner)) => {
+            collect_expr_nested_frames(
+                inner,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
+        }
+        ExprKind::Closure { body, .. } => {
+            collect_expr_nested_frames(
+                body,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_nested_frames(
+                lhs,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
+            collect_expr_nested_frames(
+                rhs,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
+        }
+        ExprKind::AsyncScope { body, .. }
+        | ExprKind::Block(body)
+        | ExprKind::For { body, .. }
+        | ExprKind::While { body, .. } => {
+            collect_block_await_locals(
+                body,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
         }
         ExprKind::If {
+            cond,
             then_branch,
             else_branch,
-            ..
         } => {
-            collect_block_await_locals(then_branch, known_structs, callee_frames, locals, total);
+            collect_expr_nested_frames(
+                cond,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
+            collect_block_await_locals(
+                then_branch,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
             if let Some(el) = else_branch {
-                collect_expr_nested_frames(el, known_structs, callee_frames, locals, total);
+                collect_expr_nested_frames(
+                    el,
+                    known_structs,
+                    callee_frames,
+                    suspend_callbacks,
+                    locals,
+                    total,
+                );
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_nested_frames(
+                scrutinee,
+                known_structs,
+                callee_frames,
+                suspend_callbacks,
+                locals,
+                total,
+            );
+            for arm in arms {
+                collect_expr_nested_frames(
+                    &arm.body,
+                    known_structs,
+                    callee_frames,
+                    suspend_callbacks,
+                    locals,
+                    total,
+                );
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
+            for e in es {
+                collect_expr_nested_frames(
+                    e,
+                    known_structs,
+                    callee_frames,
+                    suspend_callbacks,
+                    locals,
+                    total,
+                );
             }
         }
         ExprKind::Call { callee, args } => {
-            if let Some(cname) = callee_short_name(callee)
-                && let Some(cf) = callee_frames.get(cname)
-            {
-                locals.push((format!("subframe:{cname}"), cf.total_size));
-                *total += cf.total_size;
+            if let Some(cname) = callee_short_name(callee) {
+                let poly_key = format!("{cname}[!Async]");
+                if let Some(cf) = callee_frames.get(cname) {
+                    locals.push((format!("subframe:{cname}"), cf.total_size));
+                    *total += cf.total_size;
+                } else if let Some(cf) = callee_frames.get(&poly_key)
+                    && (call_has_explicit_async(callee)
+                        || args
+                            .iter()
+                            .any(|a| expr_may_suspend(&a.expr, callee_frames, suspend_callbacks)))
+                {
+                    locals.push((format!("subframe:{poly_key}"), cf.total_size));
+                    *total += cf.total_size;
+                }
             }
             for a in args {
-                collect_expr_nested_frames(&a.expr, known_structs, callee_frames, locals, total);
+                // Passing a named `! Async` function as a callback embeds its FutureFrame too!
+                if let Some(arg_fn) = callee_short_name(&a.expr)
+                    && !matches!(a.expr.kind, ExprKind::Call { .. })
+                    && let Some(cf) = callee_frames.get(arg_fn)
+                {
+                    locals.push((format!("subframe:{arg_fn}"), cf.total_size));
+                    *total += cf.total_size;
+                }
+                collect_expr_nested_frames(
+                    &a.expr,
+                    known_structs,
+                    callee_frames,
+                    suspend_callbacks,
+                    locals,
+                    total,
+                );
             }
         }
         _ => {}
@@ -290,6 +543,7 @@ fn callee_short_name(expr: &Expr) -> Option<&str> {
         ExprKind::Ident(s) => Some(s.as_str()),
         ExprKind::Field { name, .. } => Some(name.as_str()),
         ExprKind::Path(p) => Some(p.last_ident()),
+        ExprKind::Bracket { target, .. } => callee_short_name(target),
         _ => None,
     }
 }
@@ -308,42 +562,90 @@ fn pattern_label(pat: &Pattern) -> String {
     }
 }
 
-fn stmt_contains_await(st: &Stmt) -> bool {
+fn stmt_may_suspend(
+    st: &Stmt,
+    callee_frames: &BTreeMap<String, AsyncFrameLayout>,
+    suspend_callbacks: &BTreeSet<String>,
+) -> bool {
     match &st.kind {
         StmtKind::Let { value, .. }
         | StmtKind::Pool { value, .. }
         | StmtKind::Assign { value, .. }
-        | StmtKind::Expr(value) => expr_contains_await(value),
+        | StmtKind::Expr(value) => expr_may_suspend(value, callee_frames, suspend_callbacks),
     }
 }
 
-fn expr_contains_await(expr: &Expr) -> bool {
+fn expr_may_suspend(
+    expr: &Expr,
+    callee_frames: &BTreeMap<String, AsyncFrameLayout>,
+    suspend_callbacks: &BTreeSet<String>,
+) -> bool {
     match &expr.kind {
-        ExprKind::Await(_) => true,
-        ExprKind::Try(e) | ExprKind::Grouped(e) | ExprKind::Unary { expr: e, .. } => {
-            expr_contains_await(e)
+        ExprKind::Await(_) | ExprKind::AsyncScope { .. } => true,
+        ExprKind::Try(e)
+        | ExprKind::Grouped(e)
+        | ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::Closure { body: e, .. } => {
+            expr_may_suspend(e, callee_frames, suspend_callbacks)
         }
-        ExprKind::Binary { lhs, rhs, .. } => expr_contains_await(lhs) || expr_contains_await(rhs),
+        ExprKind::Return(Some(e)) => expr_may_suspend(e, callee_frames, suspend_callbacks),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_may_suspend(lhs, callee_frames, suspend_callbacks)
+                || expr_may_suspend(rhs, callee_frames, suspend_callbacks)
+        }
+        ExprKind::Ident(name) => callee_frames.contains_key(name),
+        ExprKind::Path(p) => callee_frames.contains_key(p.last_ident()),
         ExprKind::Call { callee, args } => {
-            expr_contains_await(callee) || args.iter().any(|a| expr_contains_await(&a.expr))
+            if call_has_explicit_async(callee) {
+                return true;
+            }
+            if let Some(cname) = callee_short_name(callee)
+                && (suspend_callbacks.contains(cname) || callee_frames.contains_key(cname))
+            {
+                return true;
+            }
+            expr_may_suspend(callee, callee_frames, suspend_callbacks)
+                || args
+                    .iter()
+                    .any(|a| expr_may_suspend(&a.expr, callee_frames, suspend_callbacks))
         }
-        ExprKind::Block(b) | ExprKind::AsyncScope { body: b, .. } => {
-            b.stmts.iter().any(stmt_contains_await)
-                || b.tail.as_ref().is_some_and(|e| expr_contains_await(e))
+        ExprKind::Block(b) | ExprKind::For { body: b, .. } | ExprKind::While { body: b, .. } => {
+            b.stmts
+                .iter()
+                .any(|s| stmt_may_suspend(s, callee_frames, suspend_callbacks))
+                || b.tail
+                    .as_ref()
+                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks))
         }
         ExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            expr_contains_await(cond)
-                || then_branch.stmts.iter().any(stmt_contains_await)
+            expr_may_suspend(cond, callee_frames, suspend_callbacks)
+                || then_branch
+                    .stmts
+                    .iter()
+                    .any(|s| stmt_may_suspend(s, callee_frames, suspend_callbacks))
                 || then_branch
                     .tail
                     .as_ref()
-                    .is_some_and(|e| expr_contains_await(e))
-                || else_branch.as_ref().is_some_and(|e| expr_contains_await(e))
+                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks))
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_may_suspend(e, callee_frames, suspend_callbacks))
         }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_may_suspend(scrutinee, callee_frames, suspend_callbacks)
+                || arms
+                    .iter()
+                    .any(|a| expr_may_suspend(&a.body, callee_frames, suspend_callbacks))
+        }
+        ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => es
+            .iter()
+            .any(|e| expr_may_suspend(e, callee_frames, suspend_callbacks)),
         _ => false,
     }
 }

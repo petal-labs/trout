@@ -1,0 +1,171 @@
+use std::clock
+
+use std::net
+
+use std::slice
+
+fn double_sync(x: i64) -> i64 {
+    x * 2
+}
+
+fn later_add(x: i64, ms: i64) -> i64 ! Async, Clock {
+    let dur = match clock::duration_ms(ms) {
+        Some(d) => d,
+        None => return x,
+    }
+    let _ = clock::sleep(dur).await
+    x + ms
+}
+
+fn apply_twice[!E](x: i64, f: fn(i64) -> i64 ! E) -> i64 ! E {
+    let a = f(x)
+    let b = f(a)
+    a + b
+}
+
+fn wrap_apply[!E](x: i64, g: fn(i64) -> i64 ! E) -> i64 ! E {
+    apply_twice(x, |v| g(v))
+}
+
+fn wait_then_apply[!E: Async](ms: i64, x: i64, f: fn(i64) -> i64 ! E) -> i64 ! Clock, E {
+    let base = later_add(x, ms).await
+    f(base)
+}
+
+fn retry_once[!E](x: i64, f: fn(i64) -> Result[i64, net::NetError] ! E) -> Result[i64, net::NetError] ! E {
+    match f(x) {
+        Ok(v) => Ok(v),
+        Err(_) => f(x + 1),
+    }
+}
+
+fn fetch_or_fail(x: i64) -> Result[i64, net::NetError] ! Async, Clock {
+    let _ = later_add(x, 3).await
+    if x == 10 {
+        Err(net::Failed)
+    } else {
+        Ok(x * 10)
+    }
+}
+
+fn always_fail() -> Result[i64, net::NetError] ! Async, Clock {
+    let _ = later_add(0, 2).await
+    Err(net::Failed)
+}
+
+fn buffered_async(mut p: @stack, x: i64) -> Result[i64, net::NetError] ! Async, Clock, Alloc(p) {
+    let bytes = match Bytes::try_alloc(mut p, 2, x) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let _ = later_add(x, 4).await
+    Ok(core::octet(bytes, 0))
+}
+
+@test
+fn pure_effect_polymorphic_combinators() {
+    assert_eq(apply_twice(5, |v| v + 3), 19)
+    assert_eq(apply_twice(5, double_sync), 30)
+    assert_eq(wrap_apply(4, |v| v * 3), 48)
+    let ok = match retry_once(10, |n| if n == 10 {
+        Err(net::Failed)
+    } else {
+        Ok(n * 2)
+    }) {
+        Ok(v) => v,
+        Err(_) => -1,
+    }
+    assert_eq(ok, 22)
+    pool p = StackPool::fixed(128)
+    let xs: Slice[i64] = [1, 2, 3]
+    let mapped = match slice::map_slice[i64, i64](xs, mut p, |v| v * 10) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(mapped.len, 3)
+    assert_eq(mapped[0], 10)
+    assert_eq(mapped[1], 20)
+    assert_eq(mapped[2], 30)
+}
+
+@sim_test
+fn async_effect_polymorphic_combinators_and_scope() ! Async, Clock {
+    let start = clock::now_ms()
+    // 1. Sequential async instantiation (explicit `[!Async]` & inferred) + nested combinator + `[!E: Async]`
+    let seq = apply_twice[!Async](10, |v| later_add(v, 5).await)
+    assert_eq(seq, 35)
+    let nested = wrap_apply(1, |v| later_add(v, 2).await)
+    assert_eq(nested, 8)
+    let bounded = wait_then_apply(3, 4, |v| later_add(v, 1).await)
+    assert_eq(bounded, 8)
+    // 2. Standard library `map_slice` instantiated with `! Async` callback!
+    pool mp = StackPool::fixed(128)
+    let xs: Slice[i64] = [2, 4, 6]
+    let mapped = match slice::map_slice[i64, i64, !Async](xs, mut mp, |v| later_add(v, 1).await) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(mapped.len, 3)
+    assert_eq(mapped[0], 3)
+    assert_eq(mapped[1], 5)
+    assert_eq(mapped[2], 7)
+    // 3. `async scope` + disjoint split subpools + polymorphic retry combinator
+    let mut tasks = TaskPool::fixed(2)
+    pool sp = StackPool::fixed(256)
+    let (mut left, mut right) = match sp.try_split(128, 128) {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let joined = async scope(mut tasks) |s| {
+        let a = s.spawn(retry_once[!Async](10, |n| fetch_or_fail(n).await))
+        let b = s.spawn(retry_once(33, |n| buffered_async(mut right, n).await))
+        s.try_join(a, b).await
+    }
+    let (ra, rb) = match joined {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ra, 110)
+    assert_eq(rb, 33)
+    let _ = left.remaining()
+    // 4. Cancellation inside polymorphic async combinator preserves ack-before-reclaim
+    let mut tasks2 = TaskPool::fixed(2)
+    let cancelled = async scope(mut tasks2) |s| {
+        let slow = s.spawn(retry_once[!Async](50, |n| {
+            let _ = later_add(n, 200).await
+            Ok(n)
+        }))
+        let fail = s.spawn(always_fail())
+        s.try_join(slow, fail).await
+    }
+    assert(match cancelled {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    assert(clock::now_ms() > start)
+}
+
+fn main() -> i64 ! IO {
+    let pure_sum = apply_twice(5, |v| v + 3) + wrap_apply(4, |v| v * 3)
+    pool p = StackPool::fixed(128)
+    let xs: Slice[i64] = [3, 4, 5]
+    let mapped = match slice::map_slice[i64, i64](xs, mut p, double_sync) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    println(pure_sum + mapped[0] + mapped[1] + mapped[2])
+    println("trout-v0.3-poly-ok")
+    0
+}
