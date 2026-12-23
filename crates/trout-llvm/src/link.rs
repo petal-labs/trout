@@ -1,10 +1,18 @@
 //! Link a native entry point, compiled Trout object, and optional prebuilt runtime.
 use super::{LlvmError, LtoMode, is_llvm_bitcode};
 use std::{
+    ffi::OsString,
     fs,
     path::Path,
     process::{Command, Output},
 };
+
+/// Returns the C compiler executable to use (`TROUT_CC` env override, defaulting to `clang`).
+pub fn clang_binary() -> OsString {
+    std::env::var_os("TROUT_CC")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("clang"))
+}
 
 pub enum NativeEntry<'a> {
     Object(&'a [u8]),
@@ -60,8 +68,9 @@ pub fn link_native(
     if let Some((bytes, _)) = inputs.runtime {
         fs::write(&archive, bytes).map_err(link_io)?;
     }
+    let cc = clang_binary();
     let link = |object: &Path, flags: &[&str]| {
-        let mut cmd = Command::new("clang");
+        let mut cmd = Command::new(&cc);
         cmd.arg(opt).args(flags).arg(&entry).arg(object);
         if let Some((_, libs)) = inputs.runtime {
             cmd.arg(&archive).args(libs.split_whitespace());
@@ -85,7 +94,7 @@ pub fn link_native(
     // Preserve support for Linux hosts without a linker plugin.
     let native = dir.join("lowered.o");
     checked(
-        Command::new("clang")
+        Command::new(&cc)
             .args(["-O3", "-x", "ir", "-c"])
             .arg(obj)
             .arg("-o")

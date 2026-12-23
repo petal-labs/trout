@@ -39,7 +39,7 @@ pub fn compile_mir_to_object_for_target(
         message: format!("failed writing LLVM IR: {e}"),
     })?;
 
-    let mut clang = Command::new("clang");
+    let mut clang = Command::new(super::clang_binary());
     clang.args(["-O3", "-target", target.triple]);
     if lto == LtoMode::Thin {
         clang.arg("-flto=thin");

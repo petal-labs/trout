@@ -60,10 +60,27 @@ jobs:
 
       - name: Format, verify, and test the shipped standard library on both native backends
         run: |
+          target/debug/trout --version
+          target/debug/trout doctor --json --require-cvc5
           target/debug/trout fmt --check std/*.tr
           target/debug/trout verify --strict std/*.tr
           target/debug/trout test --backend cranelift std/*.tr
           target/debug/trout test --release std/*.tr
+          target/debug/trout doc --format markdown -o "$RUNNER_TEMP/std-docs-md" std/*.tr
+          target/debug/trout doc --format html -o "$RUNNER_TEMP/demo-docs-html" --manifest examples/project_demo/trout.toml
+          test -s "$RUNNER_TEMP/std-docs-md/index.md"
+          test -s "$RUNNER_TEMP/demo-docs-html/index.html"
+
+      - name: Verify every Trout listing in docs/book/ (fmt, verify, test, run)
+        run: python3 ci/verify_book.py
+
+      - name: Dry-run self-contained release archive and clean-runner smoke test
+        run: |
+          bash ci/package-release.sh 0.2.0 "$RUNNER_TEMP/dist" debug
+          bash ci/smoke-release-archive.sh "$RUNNER_TEMP/dist"/trout-*.tar.gz
+          SHA="$(awk '{print $1}' "$RUNNER_TEMP/dist"/trout-*.tar.gz.sha256)"
+          python3 ci/generate-homebrew-formula.py --version 0.2.0 --linux-sha256 "$SHA" --darwin-sha256 "$SHA" -o "$RUNNER_TEMP/trout.rb"
+          ruby -c "$RUNNER_TEMP/trout.rb"
 
       - name: Milestone 1 format round-trip gate
         run: cargo run -p trout-cli -- fmt --check examples/prefix_sums/prefix.spec.tr examples/prefix_sums/prefix.tr examples/runnable/fizzbuzz.tr examples/runnable/inventory.tr examples/runnable/generics_math.tr examples/runnable/pool_image_invert.tr examples/runnable/methods_and_pools.tr examples/runnable/verified_contracts.tr examples/runnable/stdlib_dyn_and_tests.tr examples/runnable/bench_matrix_pool.tr examples/project_demo/src/math.tr examples/project_demo/src/ledger.tr examples/project_demo/src/main.tr
@@ -158,3 +175,11 @@ jobs:
           npm run compile
           npx vsce package
           test -s trout-lang-*.vsix
+      - name: Install mdBook and build docs/book
+        uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook
+      - name: Build Trout Language Guide mdBook
+        run: |
+          mdbook build docs/book
+          test -s docs/book/book/index.html

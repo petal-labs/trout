@@ -403,7 +403,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "trout-check"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-kernel",
  "trout-syntax",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "trout-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-check",
  "trout-cranelift",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "trout-cranelift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "trout-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-check",
  "trout-kernel",
@@ -449,11 +449,11 @@ dependencies = [
 
 [[package]]
 name = "trout-kernel"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "trout-lir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-check",
  "trout-syntax",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "trout-llvm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-check",
  "trout-cranelift",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "trout-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-check",
  "trout-db",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "trout-mir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-check",
  "trout-runtime",
@@ -495,14 +495,14 @@ dependencies = [
 
 [[package]]
 name = "trout-rt-abi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-runtime",
 ]
 
 [[package]]
 name = "trout-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mio",
  "trout-kernel",
@@ -510,14 +510,14 @@ dependencies = [
 
 [[package]]
 name = "trout-syntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-runtime",
 ]
 
 [[package]]
 name = "trout-verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "trout-check",
  "trout-kernel",
