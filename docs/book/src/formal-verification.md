@@ -10,6 +10,26 @@ Every verification obligation produces one of three strict verdicts:
 2. **`refuted`**: Violated contract, backed by a concrete counterexample.
 3. **`unknown`**: Solver resource limit (`rlimit`) or unsupported theory hit — **never silently accepted** as proven.
 
+## Checking a call
+
+A function can assume its `req` clauses when proving its body. The caller must establish them with the actual arguments, even if the caller has no contracts of its own.
+
+```trout,compile-fail
+fn spend(left: i64) -> i64
+  req left >= 1
+  ens ret >= 0
+{
+    left - 1
+}
+
+fn main() -> i64 ! IO {
+    println(spend(0))
+    0
+}
+```
+
+Here `trout verify --strict` proves `spend` and refutes `main` with `V0101`. Add `--json` to see the counterexample `left = 0`. Changing the call to `spend(1)` satisfies the requirement exactly. For a variable argument, a guard such as `if n < 1 { return 0 }` before `spend(n)` can establish the same fact.
+
 ## Writing Provable Contracts with `old(...)` and Bounded Loops
 
 State tight input bounds so overflow freedom (`V0108`) and postconditions discharge cleanly without fighting the solver:

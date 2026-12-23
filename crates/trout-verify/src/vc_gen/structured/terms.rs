@@ -46,15 +46,24 @@ impl Engine<'_> {
                 expr,
             } => negate(&self.formula(s, expr)?),
             ExprKind::Binary {
-                op: BinOp::And,
+                op: op @ (BinOp::And | BinOp::Or),
                 lhs,
                 rhs,
-            } => dnf_and(&self.formula(s, lhs)?, &self.formula(s, rhs)?),
-            ExprKind::Binary {
-                op: BinOp::Or,
-                lhs,
-                rhs,
-            } => either(self.formula(s, lhs)?, self.formula(s, rhs)?),
+            } => {
+                // The right operand is evaluated only on the continuing path.
+                let left = self.formula(s, lhs)?;
+                let before = s.guards.clone();
+                let and = *op == BinOp::And;
+                let guard = if and { left.clone() } else { negate(&left)? };
+                assume(s, &guard)?;
+                let right = self.formula(s, rhs)?;
+                s.guards = before;
+                if and {
+                    dnf_and(&left, &right)
+                } else {
+                    either(left, right)
+                }
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.linear(s, lhs)?;
                 let b = self.linear(s, rhs)?;
@@ -82,6 +91,13 @@ impl Engine<'_> {
             }
             ExprKind::Old(x) => s.env.get(&format!("old__{}", expr_place_key(x)?)).cloned(),
             ExprKind::Grouped(x) => self.linear(s, x),
+            ExprKind::Try(x) if self.calls_only && self.depth == 0 => {
+                self.linear(s, x)?;
+                // Continuing requires success. An opaque Result cannot by
+                // itself witness reachability of a failing call later on.
+                assume(s, &le(&LinExpr::from_const(1), &self.fresh())?)?;
+                Some(self.fresh())
+            }
             ExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr,
@@ -93,6 +109,7 @@ impl Engine<'_> {
                     BinOp::Add => a.add(&b),
                     BinOp::Sub => a.sub(&b),
                     BinOp::Mul => a.mul(&b),
+                    BinOp::Rem if self.calls_only => Some(self.fresh()),
                     BinOp::SubSat
                     | BinOp::AddSat
                     | BinOp::MulSat
@@ -150,7 +167,7 @@ impl Engine<'_> {
                 self.linear(s, expr)?;
                 Some(self.fresh())
             }
-            ExprKind::Call { callee, args } => self.call(s, callee, args),
+            ExprKind::Call { callee, args } => self.call(s, callee, args, e.span),
             _ => None,
         }
     }
@@ -176,7 +193,13 @@ impl Engine<'_> {
         Some(())
     }
 
-    fn call(&mut self, s: &mut State, callee: &Expr, args: &[CallArg]) -> Option<LinExpr> {
+    fn call(
+        &mut self,
+        s: &mut State,
+        callee: &Expr,
+        args: &[CallArg],
+        span: Span,
+    ) -> Option<LinExpr> {
         let (target, explicit) = super::specialize::call_target(callee);
         if let ExprKind::Ident(name) = &target.kind {
             if name == "layout_of" {
@@ -206,7 +229,13 @@ impl Engine<'_> {
                     .scale(Rat::from_int(stride.into()))?
                     .add(&LinExpr::from_const(base.into()));
             }
-            if s.types.get(name).is_some_and(|t| t == "closure") || (name == "Ok" && !self.has_ens)
+            // Output is opaque, but evaluating its arguments can itself require proofs.
+            if s.types.get(name).is_some_and(|t| t == "closure")
+                || (matches!(name.as_str(), "Ok" | "Err")
+                    && !self.has_ens
+                    && !self.callees.contains_key(name))
+                || (matches!(name.as_str(), "println" | "print")
+                    && !self.callees.contains_key(name))
             {
                 for arg in args {
                     if arg.mode != ParamMode::In {
@@ -243,17 +272,16 @@ impl Engine<'_> {
         };
         let f = *self.callees.get(&name)?;
         let concrete = self.substitutions(s, &f.sig, explicit, args)?;
-        if self.depth >= 8 || self.checking_fact || !f.sig.effects.is_empty() {
+        if self.depth >= 8 || self.checking_fact {
             return None;
         }
         let mut inner = State::default();
         let mut actual = args.iter();
         for p in &f.sig.params {
             match p {
-                Param::Receiver {
-                    mode: ParamMode::In,
-                    ..
-                } => {
+                Param::Receiver { mode, .. }
+                    if *mode == ParamMode::In || (*mode == ParamMode::Mut && self.calls_only) =>
+                {
                     let r = receiver.as_ref()?;
                     for (key, v) in &s.env {
                         if let Some(rest) = key.strip_prefix(&format!("{r}__")) {
@@ -263,6 +291,13 @@ impl Engine<'_> {
                     // Lazily materialize fields referenced for the first time inside this call.
                     for (key, v) in self.receiver_fields(&f.body, r, s) {
                         inner.env.insert(key, v);
+                    }
+                    if *mode == ParamMode::Mut {
+                        // The callee sees the old fields. The caller cannot
+                        // continue using those values after a mutable call.
+                        let prefix = format!("{r}__");
+                        s.env.retain(|k, _| k != r && !k.starts_with(&prefix));
+                        self.havoc_arrays(s);
                     }
                 }
                 Param::Named {
@@ -325,29 +360,72 @@ impl Engine<'_> {
             .iter()
             .filter(|c| c.kind == ContractKind::Req)
         {
-            self.check_clause(&mut inner, &c.expr, "call_precondition")?;
+            let obligation = self.check_clause(&mut inner, &c.expr, "call_precondition")?;
+            obligation.span = span;
+            obligation.contract_span = Some(c.span);
+            if !obligation.status.is_proven()
+                && let Some(counterexample) = validate_call(&inner, &c.expr)
+            {
+                obligation.status = ProofStatus::Refuted { counterexample };
+            }
+            if !matches!(obligation.status, ProofStatus::Unknown { .. }) {
+                obligation.code = "V0101";
+            }
+            obligation.message = format!(
+                "Precondition of `{name}` at call site: {}.",
+                obligation.status.tag()
+            );
+            if !obligation.status.is_proven() {
+                // Never assume a failed requirement to justify later calls.
+                self.executable = outer_exec;
+                return Some(self.fresh());
+            }
             self.premise(&mut inner, &c.expr)?;
+        }
+        // A call may establish its entry conditions without needing a model
+        // for an effectful result or a unit-returning body.
+        if !f.sig.effects.is_empty() || (self.calls_only && f.sig.ret_type.is_none()) {
+            self.executable = outer_exec;
+            return self.calls_only.then(|| self.fresh());
         }
         self.depth += 1;
         let paths = self.block(&f.body, vec![inner], true);
         self.depth -= 1;
+        let paths = paths?;
+        // Preserve concrete results for nested calls instead of introducing a
+        // new symbolic equality for a single deterministic return.
+        if self.calls_only
+            && let [
+                State {
+                    control: Control::Return(v),
+                    guards,
+                    ..
+                },
+            ] = paths.as_slice()
+        {
+            self.executable = outer_exec;
+            s.guards.clone_from(guards);
+            return Some(v.clone());
+        }
         let result = self.fresh();
         let mut alternatives = vec![];
-        for mut path in paths? {
+        for mut path in paths {
             let Control::Return(v) = path.control.clone() else {
                 return None;
             };
-            path.env.insert("ret".into(), v.clone());
-            for (k, v) in &old {
-                path.env.insert(format!("old__{k}"), v.clone());
-            }
-            for c in f
-                .sig
-                .contracts
-                .iter()
-                .filter(|c| c.kind == ContractKind::Ens)
-            {
-                self.check_clause(&mut path, &c.expr, "specialized_contract")?;
+            if !self.calls_only {
+                path.env.insert("ret".into(), v.clone());
+                for (k, v) in &old {
+                    path.env.insert(format!("old__{k}"), v.clone());
+                }
+                for c in f
+                    .sig
+                    .contracts
+                    .iter()
+                    .filter(|c| c.kind == ContractKind::Ens)
+                {
+                    self.check_clause(&mut path, &c.expr, "specialized_contract")?;
+                }
             }
             assume(&mut path, &dnf_and(&le(&result, &v)?, &le(&v, &result)?)?)?;
             alternatives = either(alternatives, path.guards)?;
@@ -380,4 +458,35 @@ impl Engine<'_> {
             })
             .collect()
     }
+}
+
+/// Re-evaluate a concrete call with the independent AST interpreter. A symbolic
+/// path could be unreachable, so leave it unknown unless a guard is plainly true.
+fn validate_call(s: &State, requirement: &Expr) -> Option<ValidatedCounterexample> {
+    if !s.guards.iter().any(|row| {
+        row.iter().all(|a| {
+            a.lhs
+                .as_const()
+                .is_some_and(|v| v.is_neg() || (!a.strict && v.is_zero()))
+        })
+    }) {
+        return None;
+    }
+    let args: BTreeMap<_, _> = s
+        .env
+        .iter()
+        .map(|(name, expr)| {
+            let v = expr.as_const()?;
+            (v.den == 1).then(|| (name.clone(), v.num))
+        })
+        .collect::<Option<_>>()?;
+    if eval_bool_ast(requirement, &args, &args, None)? {
+        return None;
+    }
+    Some(ValidatedCounterexample {
+        validated: true,
+        inputs: args.into_iter().map(|(k, v)| (k, v.to_string())).collect(),
+        observed: BTreeMap::from([("precondition".into(), "false".into())]),
+        expected: BTreeMap::from([("precondition".into(), "true".into())]),
+    })
 }

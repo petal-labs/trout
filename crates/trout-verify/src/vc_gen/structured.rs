@@ -41,6 +41,7 @@ enum Control {
 }
 
 struct Engine<'a> {
+    calls_only: bool,
     qname: &'a str,
     hash: &'a str,
     policy: &'a VerifierPolicy,
@@ -118,6 +119,7 @@ fn integer_range(n: &LinExpr, ty: &str) -> Option<Formula> {
         "u8" => (0, u8::MAX.into()),
         "u16" => (0, u16::MAX.into()),
         "u32" => (0, u32::MAX.into()),
+        "u64" | "usize" => (0, u64::MAX.into()),
         _ => return None,
     };
     dnf_and(
@@ -174,7 +176,12 @@ impl Engine<'_> {
         Some(())
     }
 
-    fn check_clause(&mut self, s: &mut State, e: &Expr, kind: &'static str) -> Option<()> {
+    fn check_clause(
+        &mut self,
+        s: &mut State,
+        e: &Expr,
+        kind: &'static str,
+    ) -> Option<&mut ObligationResult> {
         if let ExprKind::Quant {
             kind: QuantKind::Forall,
             var,
@@ -190,7 +197,8 @@ impl Engine<'_> {
             return self.check_clause(&mut bound, body, kind);
         }
         let formula = self.formula(s, e)?;
-        self.prove(s, &formula, kind, e.span)
+        self.prove(s, &formula, kind, e.span)?;
+        self.obligations.last_mut()
     }
 
     fn premise(&mut self, s: &mut State, e: &Expr) -> Option<()> {
@@ -224,7 +232,7 @@ impl Engine<'_> {
         Some(())
     }
 
-    fn start(&mut self, sig: &FnSig, decl: &FnDecl) -> Option<()> {
+    fn start(&mut self, sig: &FnSig, stmts: &[Stmt], tail: Option<&Expr>) -> Option<()> {
         let mut s = State {
             guards: truth(),
             ..State::default()
@@ -273,7 +281,7 @@ impl Engine<'_> {
             self.premise(&mut s, &c.expr)?;
         }
         let old = s.env.clone();
-        for mut path in self.block(&decl.body, vec![s], true)? {
+        for mut path in self.execute(stmts, tail, vec![s], true)? {
             if let Control::Return(v) = &path.control {
                 path.env.insert("ret".into(), v.clone());
             }
@@ -288,14 +296,9 @@ impl Engine<'_> {
     }
 }
 
-pub(crate) fn verify<'a>(
-    qname: &'a str,
-    sig: &'a FnSig,
-    decl: &'a FnDecl,
-    files: &'a [SourceFile],
-    hash: &'a str,
-    policy: &'a VerifierPolicy,
-) -> Option<Vec<ObligationResult>> {
+pub(crate) use exec::call_prefix;
+
+pub(crate) fn index_callees(files: &[SourceFile]) -> BTreeMap<String, &FnDecl> {
     let mut callees = BTreeMap::new();
     for item in files
         .iter()
@@ -325,9 +328,27 @@ pub(crate) fn verify<'a>(
             _ => {}
         }
     }
-    if !exec::applies(sig, decl, &callees) {
-        return None;
-    }
+    callees
+}
+
+pub(crate) fn verify<'a>(
+    qname: &'a str,
+    sig: &'a FnSig,
+    decl: &'a FnDecl,
+    files: &'a [SourceFile],
+    hash: &'a str,
+    policy: &'a VerifierPolicy,
+) -> Option<Vec<ObligationResult>> {
+    let callees = index_callees(files);
+    let has_ens = sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
+    let full = exec::applies(sig, decl, &callees);
+    let whole = (decl.body.stmts.as_slice(), decl.body.tail.as_deref());
+    let (stmts, tail) = if full {
+        whole
+    } else {
+        let prefix = call_prefix(&decl.body, &callees)?;
+        if has_ens { whole } else { prefix }
+    };
     let mut annotated_loop = false;
     exec::visit_block(&decl.body, &mut |e| {
         if let ExprKind::For { contracts, .. } | ExprKind::While { contracts, .. } = &e.kind {
@@ -335,6 +356,7 @@ pub(crate) fn verify<'a>(
         }
     });
     let mut engine = Engine {
+        calls_only: !full && !has_ens,
         executable: false,
         checked_arithmetic: annotated_loop || !sig.contracts.is_empty(),
         qname,
@@ -346,9 +368,9 @@ pub(crate) fn verify<'a>(
         serial: 0,
         depth: 0,
         checking_fact: false,
-        has_ens: sig.contracts.iter().any(|c| c.kind == ContractKind::Ens),
+        has_ens,
     };
-    if engine.start(sig, decl).is_none() {
+    if engine.start(sig, stmts, tail).is_none() {
         engine.obligations.push(ObligationResult {
             code: "V0402",
             kind: "unsupported_obligation",

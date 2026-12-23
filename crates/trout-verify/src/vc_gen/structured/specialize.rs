@@ -21,7 +21,8 @@ fn type_argument(item: &BracketItem) -> Option<&str> {
 
 pub(super) fn call_target(callee: &Expr) -> (&Expr, &[BracketItem]) {
     match &callee.kind {
-        ExprKind::Bracket { target, items } => (target, items),
+        ExprKind::Grouped(inner) => call_target(inner),
+        ExprKind::Bracket { target, items } => (call_target(target).0, items),
         _ => (callee, &[]),
     }
 }
