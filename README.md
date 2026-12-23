@@ -9,7 +9,7 @@
 # Trout
 
 [![CI](https://github.com/petal-labs/trout/actions/workflows/ci.yml/badge.svg)](https://github.com/petal-labs/trout/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/petal-labs/trout)](https://github.com/petal-labs/trout/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/petal-labs/trout)](https://github.com/petal-labs/trout/releases/tag/v0.2.0)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](Cargo.toml)
 
 **Trout** is an agentic-first, zero-GC systems programming language designed for both humans and AI coding agents. It combines **unforgeable formal contracts**, **explicit stack pools with Mutable Value Semantics (MVS)**, **explicit side-effects**, **deterministic execution**, and **dual Cranelift / LLVM `-O3` native code generation** in a small, consistent, token-efficient syntax.
@@ -106,9 +106,10 @@ The toolchain ships Trout modules for text, numeric formatting, slices, collecti
 
 ### Prerequisites
 
-- **Rust** (stable toolchain via [rustup](https://rustup.rs/))
-- **Clang** (for native linking, LLVM `-O3`, and ThinLTO)
-- *Optional:* **`cvc5`** (enables live Tier 1 SMT Alethe proof certificates) and **`lld`** (recommended for ThinLTO linking on Linux)
+- **Clang** (for native linking, LLVM `-O3`, and ThinLTO — preinstalled with Xcode Command Line Tools on macOS; `sudo apt-get install clang` on Linux)
+- *Optional:* **`cvc5`** (enables live Tier 1 SMT Alethe proof certificates — installed in one command via `trout setup cvc5`) and **`lld`** (recommended for ThinLTO linking on Linux)
+
+*(No Rust toolchain is required to install and use Trout.)*
 
 ### Install `trout`
 
@@ -117,10 +118,44 @@ The toolchain ships Trout modules for text, numeric formatting, slices, collecti
 ```bash
 brew install petal-labs/tap/trout
 trout doctor
+trout guide
+```
+
+To enable live Tier 1 SMT proof certificates for richer theories, optionally install the pinned `cvc5 1.3.2` solver into `~/.trout/bin`:
+
+```bash
 trout setup cvc5
 ```
 
-**From source (Cargo):**
+*(Alternatively, download a self-contained zero-Rust release archive for `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin` from [GitHub Releases](https://github.com/petal-labs/trout/releases).)*
+
+### Create, Verify, Test, Run, and Package a Project
+
+```bash
+# 1. Scaffold a new verified Trout project (--template default|cli|lib|async-net)
+trout new hello_trout
+cd hello_trout
+
+# 2. Check canonical formatting (auto-discovers trout.toml)
+trout fmt --check
+
+# 3. Formally verify contracts (add --cache-dir .trout-cache for warm disk reuse)
+trout verify
+
+# 4. Run native @test unit tests and deterministic @sim_test simulations
+trout test
+
+# 5. Compile and run (Cranelift dev by default; add --release for LLVM -O3)
+trout run
+
+# 6. Build a standalone zero-GC native executable with LLVM -O3 + ThinLTO
+trout build --bin --release --lto=thin -o hello_trout
+./hello_trout
+```
+
+### Building from Source
+
+Building `trout` from source requires **Rust** (stable toolchain via [rustup](https://rustup.rs/)) and **Clang**:
 
 ```bash
 git clone https://github.com/petal-labs/trout.git
@@ -130,31 +165,7 @@ trout doctor
 trout setup cvc5
 ```
 
-*(Alternatively, download a self-contained release archive for `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin` from [GitHub Releases](https://github.com/petal-labs/trout/releases), or run directly from a checkout with `cargo run -p trout-cli -- <command>`.)*
-
-### Create, Verify, Test, Run, and Package a Project
-
-```bash
-# 1. Scaffold a new verified Trout project
-trout new hello_trout
-cd hello_trout
-
-# 2. Check canonical formatting
-trout fmt --check src/main.tr
-
-# 3. Formally verify contracts (add --cache-dir .trout-cache for warm disk reuse)
-trout verify --manifest trout.toml
-
-# 4. Run native @test unit tests and deterministic @sim_test simulations
-trout test --manifest trout.toml
-
-# 5. Compile and run (Cranelift dev by default; add --release for LLVM -O3)
-trout run --manifest trout.toml
-
-# 6. Build a standalone zero-GC native executable with LLVM -O3 + ThinLTO
-trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
-./hello_trout
-```
+*(Or run directly from a checkout with `cargo run -p trout-cli -- <command>`.)*
 
 ---
 
@@ -162,13 +173,13 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 
 | Command | Description |
 | :--- | :--- |
-| `trout new <name>` / `trout init [dir]` | Scaffold a Trout project with `trout.toml`, `src/main.tr`, and starter tests. |
+| `trout new <name> [--template default\|cli\|lib\|async-net]` / `trout init [dir] [--template ...]` | Scaffold a Trout project (`default`, `cli`, `lib`, or `async-net`) with `trout.toml`, starter source, and tests. |
 | `trout add <name> [--path DIR \| --git URL (--rev SHA \| --tag TAG \| --version VER)] [--allow-effect EFF] [--dev] [--json]` | Add a `path` or commit/tag-pinned `git` dependency to `trout.toml` and update `trout.lock` via Minimal Version Selection. |
 | `trout remove <name> [--dev] [--json]` | Remove a dependency from `trout.toml` and prune `trout.lock`. |
 | `trout update [pkg...] [--offline] [--json]` | Explicitly advance compatible SemVer dependency pins and refresh `trout.lock`. |
 | `trout fetch [--locked] [--offline] [--cache-dir DIR] [--json]` | Resolve workspace dependencies via MVS into `~/.trout/cache` and write or verify `trout.lock`. |
 | `trout vendor [-o DIR] [--locked] [--offline] [--json]` | Vendor all external dependencies with verified SHA-256 Merkle hashes for 100% offline reproducible builds. |
-| `trout fmt [--check] <files...>` | Zero-config canonical formatter and formatting check. |
+| `trout fmt [--check] [files...]` | Zero-config canonical formatter and formatting check (auto-discovers project `.tr` files from `trout.toml` when no paths are passed). |
 | `trout check [--strict] [--locked] [--offline] [--package PKG] [--json]` | Run static MVS, `@stack` pool, effect, capability-sandbox, and `[trust]` checks. |
 | `trout verify [--cache-dir DIR] [--emit-proofs DIR] [--locked] [--offline] [--lock-baseline FILE] [--json]` | Formally verify contracts, zero-trust re-check bundled Alethe certificates in `trout-kernel`, and check transitive spec locks. |
 | `trout test [--release] [--seed U64] [--trace] [--json]` | Run native `@test` unit tests and deterministic `@sim_test` suites. |
@@ -179,6 +190,7 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 | `trout doc [--format html\|markdown] [-o DIR] [--json]` | Generate self-contained Markdown or HTML API documentation with contracts, pools, effects, and proof badges. |
 | `trout doctor [--require-cvc5] [--json]` | Verify host target, `std/`, `libtrout_rt.a`, C compiler (`TROUT_CC`/`clang`), ThinLTO linker, and `cvc5` setup. |
 | `trout setup cvc5 [--dir DIR] [--force] [--json]` | Download, SHA-256-verify, and install the pinned official `cvc5 1.3.2` binary into `~/.trout/bin/cvc5`. |
+| `trout guide [topic] [--json]` | Built-in offline language & tooling guide (`quickstart`, `pools`, `contracts`, `effects`, `stdlib`, `sim`, `agents`). |
 | `trout spec lock [-o trout.lock.spec]` | Generate a transitive Merkle lockfile of all specs, ghost helpers, and trust policy. |
 | `trout query <surface\|proof\|effects\|layout\|trust-audit> [--json]` | Machine-readable semantic introspection queries. |
 | `trout lsp` / `trout mcp` | Start the multi-file Language Server (LSP) or Model Context Protocol (MCP) server over stdio. |
@@ -190,11 +202,11 @@ A compiled `@sim_test` runs twice with the same seed. The test runner compares t
 Both backends emit objects for `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` from either host. Pass `--target` to select an object format. LLVM IR includes the target triple and data layout. Standalone binary linking uses the host toolchain.
 
 ```bash
-trout build --target aarch64-apple-darwin -o app.o --manifest trout.toml
-trout build --release --target x86_64-unknown-linux-gnu --emit-ir --manifest trout.toml > app.ll
+trout build --target aarch64-apple-darwin -o app.o
+trout build --release --target x86_64-unknown-linux-gnu --emit-ir > app.ll
 ```
 
-All workspace commands accept either explicit `.tr` files or `--manifest trout.toml`. The manifest accepts `[package]` (`name`, `version`, `entry`), `[workspace]` (`members`, `[workspace.dependencies]`), `[dependencies]`, `[dev-dependencies]`, `[capabilities]`, `[verify]` (`rlimit`, `strict`), `[trust]` (`modules`, `packages`, `unverified`, `ffi`), and declarative `[ffi.<name>]` library descriptors. Arbitrary build scripts (`E0163`) and floating git branches (`E0160`) are forbidden. Dependencies are limited to pure computation and `Alloc` by default unless granted ambient effects via root `allow_effects` or `[capabilities]` (`E0317`), and transitive `trusted extern "C"`, `[ffi]`, or `@unverified` dependencies require explicit root `[trust]` approval (`L0102`, surfaced in `trout query trust-audit` and locked in `trout.lock.spec`). An unknown section or key produces `E0149` with the source line. For projects created by the v0.1 scaffold, rename `[verifier]` to `[verify]` and remove `timeout_ms`. The verifier measures its budget in `rlimit` units.
+All workspace commands automatically walk upward from the current directory to discover the nearest `trout.toml` when no explicit `.tr` files or `--manifest` flag are supplied (explicit `--manifest <path>` and `.tr` file paths remain supported). The manifest accepts `[package]` (`name`, `version`, `entry`), `[workspace]` (`members`, `[workspace.dependencies]`), `[dependencies]`, `[dev-dependencies]`, `[capabilities]`, `[verify]` (`rlimit`, `strict`), `[trust]` (`modules`, `packages`, `unverified`, `ffi`), and declarative `[ffi.<name>]` library descriptors. Arbitrary build scripts (`E0163`) and floating git branches (`E0160`) are forbidden. Dependencies are limited to pure computation and `Alloc` by default unless granted ambient effects via root `allow_effects` or `[capabilities]` (`E0317`), and transitive `trusted extern "C"`, `[ffi]`, or `@unverified` dependencies require explicit root `[trust]` approval (`L0102`, surfaced in `trout query trust-audit` and locked in `trout.lock.spec`). An unknown section or key produces `E0149` with the source line. For projects created by the v0.1 scaffold, rename `[verifier]` to `[verify]` and remove `timeout_ms`. The verifier measures its budget in `rlimit` units.
 
 The v0.3 package registry is a static, signed, sparse HTTPS feed. Package identity is a logical registry ID plus a canonical name, so hosting can move without changing lockfiles. Version lists are signed by registry index keys, releases are signed with Sigstore by authorized publishing workflows, and a root key set controls publishers, key rotation and revocations. Authors publish with `trout publish` (`--dry-run` to check a release, `--init-workflow` to add the signing workflow) and by pushing a tag; the index operator runs `trout registry`. [Registry protocol](docs/registry-v0.3.md)
 
