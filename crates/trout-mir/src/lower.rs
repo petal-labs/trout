@@ -28,6 +28,7 @@ use crate::{
     MirTerminator, MirType, NoAliasJustification,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use trout_check::checker::{cannot_infer, explicit_bindings, infer_type_arguments};
 use trout_syntax::ast::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -118,6 +119,23 @@ pub enum ResolvedTy {
 }
 
 impl ResolvedTy {
+    fn type_arguments(&self, constructor: &str) -> Option<&[Self]> {
+        match self {
+            Self::Struct { name, type_args } | Self::Enum { name, type_args }
+                if name == constructor =>
+            {
+                Some(type_args)
+            }
+            Self::Tuple(items) if constructor == "()" => Some(items),
+            Self::Slice(elem) if constructor == "Slice" => Some(std::slice::from_ref(elem)),
+            Self::Pool { kind, elem, .. } if PoolKind::named(constructor) == Some(*kind) => {
+                Some(std::slice::from_ref(elem))
+            }
+            _ if constructor == "Box" => Some(std::slice::from_ref(self)),
+            _ => None,
+        }
+    }
+
     pub fn is_aggregate(&self) -> bool {
         matches!(
             self,
@@ -202,7 +220,7 @@ struct FnTemplate {
     qname: String,
     decl: FnDecl,
     proven: bool,
-    receiver_struct: Option<String>,
+    receiver_type: Option<TypeExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -346,7 +364,7 @@ impl WorkspaceIndex {
                                     qname: decl.sig.name.clone(),
                                     decl: decl.clone(),
                                     proven,
-                                    receiver_struct: None,
+                                    receiver_type: None,
                                 },
                             );
                         }
@@ -354,17 +372,15 @@ impl WorkspaceIndex {
                     TopItemKind::Impl(imp) => {
                         let prefix = imp.path.display_str();
                         let spec_name = imp.path.last_ident().to_string();
-                        let target_struct = imp
-                            .for_type
-                            .as_ref()
-                            .and_then(|t| match &t.kind {
-                                TypeKind::Named { path, .. } => Some(path.last_ident().to_string()),
-                                _ => None,
-                            })
-                            .or_else(|| {
-                                let last = imp.path.last_ident().to_string();
-                                idx.structs.contains_key(&last).then_some(last)
-                            });
+                        let receiver_type = imp.receiver_type();
+                        let target_struct = match &receiver_type.kind {
+                            TypeKind::Named { path, .. }
+                                if idx.structs.contains_key(path.last_ident()) =>
+                            {
+                                Some(path.last_ident().to_owned())
+                            }
+                            _ => None,
+                        };
                         if imp.for_type.is_some()
                             && let Some(ref sname) = target_struct
                         {
@@ -413,7 +429,7 @@ impl WorkspaceIndex {
                                             qname,
                                             decl: decl.clone(),
                                             proven,
-                                            receiver_struct: recv,
+                                            receiver_type: recv.map(|_| receiver_type.clone()),
                                         },
                                     );
                                 }
@@ -476,7 +492,7 @@ impl WorkspaceIndex {
                 (library_only || !name.starts_with("std__") || tests.contains(name))
                     && t.decl.sig.generics.iter().all(|g| g.is_effect)
                     && !fn_takes_closure_param(&t.decl)
-                    && t.receiver_struct.is_none()
+                    && t.receiver_type.is_none()
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -1704,6 +1720,7 @@ impl<'a> FnLowerer<'a> {
         expr: &Expr,
     ) -> Result<(String, u64, ResolvedTy), LowerError> {
         match &expr.kind {
+            ExprKind::Grouped(inner) => self.resolve_field_lvalue(inner),
             ExprKind::SelfRef => {
                 let b = self
                     .vars
@@ -1781,6 +1798,39 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    // A later initializer can mutate a variable whose current value has
+    // already been evaluated. Freeze only operands that still name that variable.
+    fn snapshot(&mut self, value: LoweredVal) -> Result<LoweredVal, LowerError> {
+        match value {
+            LoweredVal::Scalar {
+                op: MirOperand::Local(ref name),
+                ref ty,
+            } if self.vars.values().any(|v| &v.mir_name == name) => {
+                let tmp = self.fresh_local("value", ty.scalar_mir_type());
+                self.emit(MirStmt::Assign {
+                    dst: tmp.clone(),
+                    val: MirOperand::Local(name.clone()),
+                });
+                Ok(LoweredVal::Scalar {
+                    op: MirOperand::Local(tmp),
+                    ty: ty.clone(),
+                })
+            }
+            LoweredVal::AggregatePtr {
+                ref ptr_local,
+                ref ty,
+            } if self.vars.values().any(|v| &v.mir_name == ptr_local) => {
+                let ptr = self.alloc_aggregate("value", ty)?;
+                self.store_val_into_words(&value, &ptr, 0)?;
+                Ok(LoweredVal::AggregatePtr {
+                    ptr_local: ptr,
+                    ty: ty.clone(),
+                })
+            }
+            _ => Ok(value),
+        }
+    }
+
     fn lower_expr(
         &mut self,
         expr: &Expr,
@@ -1849,7 +1899,7 @@ impl<'a> FnLowerer<'a> {
                     });
                 }
                 let ty = match expected {
-                    Some(ResolvedTy::Int(k)) => ResolvedTy::Int(*k),
+                    Some(ResolvedTy::Int(k)) if *k != IntKind::Bool => ResolvedTy::Int(*k),
                     _ => ResolvedTy::Int(IntKind::I64),
                 };
                 Ok(LoweredVal::Scalar {
@@ -2104,45 +2154,55 @@ impl<'a> FnLowerer<'a> {
                     .cloned()
                     .ok_or_else(|| err(format!("unknown struct `{sname}`")))?;
 
-                // Infer generic struct type arguments from expected type or field values
-                let type_args = match expected {
-                    Some(ResolvedTy::Struct {
-                        name, type_args, ..
-                    }) if name == &sname => type_args.clone(),
-                    _ => {
-                        let gparams: Vec<String> = decl
-                            .generics
-                            .iter()
-                            .filter(|g| !g.is_effect)
-                            .map(|g| g.name.clone())
-                            .collect();
-                        if gparams.is_empty() {
-                            Vec::new()
-                        } else {
-                            let mut inferred: BTreeMap<String, ResolvedTy> = BTreeMap::new();
-                            for fdecl in &decl.fields {
-                                if let TypeKind::Named { path: fp, .. } = &fdecl.ty.kind
-                                    && gparams.contains(&fp.last_ident().to_string())
-                                    && let Some(litf) =
-                                        fields.iter().find(|lf| lf.name == fdecl.name)
-                                {
-                                    let fv = self.lower_expr(&litf.value, None)?;
-                                    inferred.insert(fp.last_ident().to_string(), fv.ty());
-                                }
-                            }
-                            gparams
-                                .iter()
-                                .map(|g| {
-                                    inferred
-                                        .get(g)
-                                        .cloned()
-                                        .unwrap_or(ResolvedTy::Int(IntKind::I64))
-                                })
-                                .collect()
-                        }
+                let generics = decl.generics.iter().filter(|g| !g.is_effect);
+                let mut bindings = BTreeMap::new();
+                if let Some(ResolvedTy::Struct { name, type_args }) = expected
+                    && name == &sname
+                {
+                    bindings.extend(
+                        generics
+                            .clone()
+                            .zip(type_args)
+                            .map(|(g, t)| (g.name.clone(), t.clone())),
+                    );
+                }
+                // A literal can itself be a method receiver. Evaluate each initializer once,
+                // in source order, even when the layout depends on the initialized values.
+                let mut values = BTreeMap::new();
+                for field in fields {
+                    let formal = &decl
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field.name)
+                        .ok_or_else(|| err(format!("unknown field `{}` in `{sname}`", field.name)))?
+                        .ty;
+                    let expected = self.index.resolve_type(formal, &bindings).ok();
+                    let mut value = self.lower_expr(&field.value, expected.as_ref())?;
+                    if let LoweredVal::StrConst(text) = &value {
+                        value = self.materialize_str_const(text)?;
                     }
-                };
-
+                    infer_type_arguments(
+                        formal,
+                        &value.ty(),
+                        &decl.generics,
+                        &mut bindings,
+                        ResolvedTy::type_arguments,
+                    )
+                    .map_err(err)?;
+                    if values.insert(&field.name, self.snapshot(value)?).is_some() {
+                        return Err(err(format!(
+                            "duplicate field `{}` in `{sname}`",
+                            field.name
+                        )));
+                    }
+                }
+                let type_args: Vec<_> = generics
+                    .map(|g| {
+                        bindings
+                            .remove(&g.name)
+                            .ok_or_else(|| err(cannot_infer(&g.name)))
+                    })
+                    .collect::<Result<_, _>>()?;
                 let layout = self.index.struct_fields(&sname, &type_args)?;
                 let sty = ResolvedTy::Struct {
                     name: sname.clone(),
@@ -2150,12 +2210,11 @@ impl<'a> FnLowerer<'a> {
                 };
                 let ptr = self.alloc_aggregate(&format!("st_{sname}"), &sty)?;
                 for (fname, fty, off) in layout {
-                    let litf = fields
-                        .iter()
-                        .find(|f| f.name == fname)
+                    let value = values
+                        .get(&fname)
                         .ok_or_else(|| err(format!("missing field `{fname}` in `{sname}`")))?;
-                    let fv = self.lower_expr(&litf.value, Some(&fty))?;
-                    self.store_val_into_words(&fv, &ptr, off)?;
+                    Self::validate_type(&fty, &value.ty())?;
+                    self.store_val_into_words(value, &ptr, off)?;
                 }
                 Ok(LoweredVal::AggregatePtr {
                     ptr_local: ptr,
@@ -3727,16 +3786,61 @@ impl<'a> FnLowerer<'a> {
                 }
             }
 
-            // User struct `impl` methods (`recv.method(args...)`)
-            let recv_ty = self.peek_expr_struct_name(recv_expr);
-            if let Some(sname) = recv_ty
-                && let Some(fn_key) = self
+            // Keep the receiver's complete type and evaluate a temporary receiver once.
+            let place_ty = self.peek_expr_resolved_ty(recv_expr);
+            let mut temporary = None;
+            let recv_ty = if let Some(ty) = place_ty {
+                ty
+            } else {
+                let value = self.lower_expr(recv_expr, None)?;
+                let ty = value.ty();
+                temporary = Some(value);
+                ty
+            };
+            if let ResolvedTy::Struct { name, .. } = &recv_ty
+                && let Some(key) = self
                     .index
                     .methods
-                    .get(&(sname.clone(), method_name.clone()))
+                    .get(&(name.clone(), method_name))
                     .cloned()
             {
-                return self.lower_method_call(recv_expr, &fn_key, args, &method_type_args);
+                let mutable = matches!(
+                    self.index.fns[&key].decl.sig.params.first(),
+                    Some(Param::Receiver {
+                        mode: ParamMode::Mut,
+                        ..
+                    })
+                );
+                let mut receiver_slot = None;
+                let ptr = if mutable && temporary.is_none() {
+                    let (base, offset, _) = self.resolve_field_lvalue(recv_expr)?;
+                    if self.index.contains_view(&recv_ty) {
+                        receiver_slot = Some(self.regions.slots.get(&base).copied().unwrap_or(0));
+                    }
+                    self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64))
+                } else {
+                    let value = match temporary {
+                        Some(value) => value,
+                        None => self.lower_expr(recv_expr, None)?,
+                    };
+                    let ptr = self.alloc_aggregate("self_cp", &recv_ty)?;
+                    self.store_val_into_words(&value, &ptr, 0)?;
+                    ptr
+                };
+                let result = self.lower_template_call(
+                    &key,
+                    args,
+                    &method_type_args,
+                    &Self::call_effects(callee),
+                    Some((ptr, recv_ty)),
+                )?;
+                // Like a named mutable aggregate, self can retain a view passed to the call.
+                if let Some(depth) = receiver_slot {
+                    for arg in args {
+                        Regions::check(self.expression_region(&arg.expr), depth)?;
+                    }
+                }
+                return Ok(result);
             }
         }
 
@@ -3940,24 +4044,16 @@ impl<'a> FnLowerer<'a> {
         }
 
         // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
-        let (fn_name, explicit_targs, explicit_effects) = match &callee.kind {
-            ExprKind::Ident(n) => (n.clone(), Vec::new(), Vec::new()),
-            ExprKind::Path(p) => (p.last_ident().to_string(), Vec::new(), Vec::new()),
+        let (fn_name, explicit_targs) = match &callee.kind {
+            ExprKind::Ident(n) => (n.clone(), Vec::new()),
+            ExprKind::Path(p) => (p.last_ident().to_string(), Vec::new()),
             ExprKind::Bracket { target, items } => {
-                let base_name = match &target.kind {
+                let name = match &target.kind {
                     ExprKind::Ident(n) => n.clone(),
                     ExprKind::Path(p) => p.last_ident().to_string(),
                     _ => return Err(err("unsupported generic callee target")),
                 };
-                let targs = self.type_arguments(items)?;
-                let effs: Vec<String> = items
-                    .iter()
-                    .filter_map(|it| match it {
-                        BracketItem::Effect(e) => Some(e.name.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                (base_name, targs, effs)
+                (name, self.type_arguments(items)?)
             }
             _ => return Err(err("unsupported indirect call expression")),
         };
@@ -3967,63 +4063,91 @@ impl<'a> FnLowerer<'a> {
             return self.lower_ffi_call(&ext_sig, args);
         }
 
+        self.lower_template_call(
+            &fn_name,
+            args,
+            &explicit_targs,
+            &Self::call_effects(callee),
+            None,
+        )
+    }
+
+    fn call_effects(callee: &Expr) -> Vec<String> {
+        match &callee.kind {
+            ExprKind::Bracket { items, .. } => items
+                .iter()
+                .filter_map(|it| match it {
+                    BracketItem::Effect(e) => Some(e.name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn lower_template_call(
+        &mut self,
+        fn_name: &str,
+        args: &[CallArg],
+        explicit: &[ResolvedTy],
+        explicit_effects: &[String],
+        receiver: Option<(String, ResolvedTy)>,
+    ) -> Result<LoweredVal, LowerError> {
         let tmpl = self
             .index
             .fns
-            .get(&fn_name)
+            .get(fn_name)
             .cloned()
             .ok_or_else(|| err(format!("unknown callee `{fn_name}`")))?;
-
-        let type_params: Vec<String> = tmpl
-            .decl
-            .sig
-            .generics
-            .iter()
-            .filter(|g| !g.is_effect)
-            .map(|g| g.name.clone())
-            .collect();
-
-        // Determine concrete type arguments (explicit or inferred from call arguments)
-        let mut call_subst: BTreeMap<String, ResolvedTy> = BTreeMap::new();
-        let mut lowered_args_cache: Vec<Option<LoweredVal>> = vec![None; args.len()];
-
-        let type_args = if type_params.is_empty() {
-            Vec::new()
-        } else if explicit_targs.len() == type_params.len() {
-            for (gp, ta) in type_params.iter().zip(explicit_targs.iter()) {
-                call_subst.insert(gp.clone(), ta.clone());
+        let sig = &tmpl.decl.sig;
+        let params = &sig.params[usize::from(receiver.is_some())..];
+        if params.len() != args.len() {
+            return Err(err(format!(
+                "`{fn_name}` expects {} arguments, got {}",
+                params.len(),
+                args.len()
+            )));
+        }
+        let mut call_subst =
+            explicit_bindings(fn_name, sig.declared_generics(), explicit).map_err(err)?;
+        let mut mir_args = Vec::new();
+        if let (Some(formal), Some((ptr, actual))) = (&tmpl.receiver_type, receiver) {
+            infer_type_arguments(
+                formal,
+                &actual,
+                &sig.generics,
+                &mut call_subst,
+                ResolvedTy::type_arguments,
+            )
+            .map_err(err)?;
+            if self.index.resolve_type(formal, &call_subst)? != actual {
+                return Err(err(format!(
+                    "receiver type does not match impl for `{fn_name}`"
+                )));
             }
-            explicit_targs
-        } else {
-            // Infer from argument expressions
-            for (i, (p, a)) in tmpl.decl.sig.params.iter().zip(args.iter()).enumerate() {
-                if let Param::Named {
-                    ty: ParamType::Type(te),
-                    ..
-                } = p
-                    && let TypeKind::Named { path, .. } = &te.kind
-                    && type_params.contains(&path.last_ident().to_string())
-                {
-                    let av = self.lower_expr(&a.expr, None)?;
-                    call_subst
-                        .entry(path.last_ident().to_string())
-                        .or_insert_with(|| av.ty());
-                    lowered_args_cache[i] = Some(av);
-                }
-            }
-            type_params
-                .iter()
-                .map(|g| {
-                    call_subst
-                        .get(g)
-                        .cloned()
-                        .unwrap_or(ResolvedTy::Int(IntKind::I64))
-                })
-                .collect()
-        };
+            mir_args.push((MirOperand::Local(ptr), MirType::PtrI64));
+        }
 
+        // Typed expressions constrain unsuffixed literals without evaluating an argument early.
+        for (param, arg) in params.iter().zip(args) {
+            if let Param::Named {
+                ty: ParamType::Type(formal),
+                ..
+            } = param
+                && let Some(actual) = self.argument_type(&arg.expr)
+            {
+                infer_type_arguments(
+                    formal,
+                    &actual,
+                    &sig.generics,
+                    &mut call_subst,
+                    ResolvedTy::type_arguments,
+                )
+                .map_err(err)?;
+            }
+        }
         let mut closure_bindings: BTreeMap<String, Closure> = BTreeMap::new();
-        for (p, a) in tmpl.decl.sig.params.iter().zip(args.iter()) {
+        for (p, a) in params.iter().zip(args) {
             if let Param::Named {
                 name,
                 ty:
@@ -4067,9 +4191,8 @@ impl<'a> FnLowerer<'a> {
             Some(tag)
         };
 
-        let mut mir_args: Vec<(MirOperand, MirType)> = Vec::new();
         let mut mut_scalar_writebacks: Vec<(VarBinding, String)> = Vec::new();
-        for (i, (p, a)) in tmpl.decl.sig.params.iter().zip(args.iter()).enumerate() {
+        for (p, a) in params.iter().zip(args) {
             let Param::Named { mode, ty, .. } = p else {
                 return Err(err("method receiver not supported in free call"));
             };
@@ -4086,11 +4209,11 @@ impl<'a> FnLowerer<'a> {
                     return Err(err("`@stack` argument must be a stack pool variable"));
                 }
                 ParamType::Type(te) => {
-                    let pty = self.index.resolve_type(te, &call_subst)?;
-                    if pty == ResolvedTy::FnClosure {
+                    if matches!(te.kind, TypeKind::Fn { .. }) {
                         continue; // monomorphized inline into callee
                     }
                     if *mode == ParamMode::Mut {
+                        let pty = self.index.resolve_type(te, &call_subst)?;
                         if let ExprKind::Ident(vname) = &a.expr.kind {
                             let b = self
                                 .vars
@@ -4130,11 +4253,20 @@ impl<'a> FnLowerer<'a> {
                             return Err(err("`mut` argument must be a variable identifier"));
                         }
                     } else {
-                        let mut av = if let Some(cached) = lowered_args_cache[i].take() {
-                            cached
-                        } else {
-                            self.lower_expr(&a.expr, Some(&pty))?
-                        };
+                        let expected = self.index.resolve_type(te, &call_subst).ok();
+                        let mut av = self.lower_expr(&a.expr, expected.as_ref())?;
+                        if let LoweredVal::StrConst(s) = &av {
+                            av = self.materialize_str_const(s)?;
+                        }
+                        infer_type_arguments(
+                            te,
+                            &av.ty(),
+                            &sig.generics,
+                            &mut call_subst,
+                            ResolvedTy::type_arguments,
+                        )
+                        .map_err(err)?;
+                        let pty = self.index.resolve_type(te, &call_subst)?;
                         Self::validate_type(&pty, &av.ty())?;
                         if let ResolvedTy::DynSpec(ref spec_name) = pty
                             && !matches!(av.ty(), ResolvedTy::DynSpec(_))
@@ -4146,7 +4278,7 @@ impl<'a> FnLowerer<'a> {
                             let copy_ptr = self.alloc_aggregate("arg_cp", &pty)?;
                             self.store_val_into_words(&av, &copy_ptr, 0)?;
                             mir_args.push((MirOperand::Local(copy_ptr), MirType::PtrI64));
-                        } else if let LoweredVal::Scalar { op, .. } = av {
+                        } else if let LoweredVal::Scalar { op, .. } = self.snapshot(av)? {
                             mir_args.push((op, pty.scalar_mir_type()));
                         } else {
                             return Err(err("expected scalar argument"));
@@ -4156,21 +4288,44 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        let type_args = sig
+            .generics
+            .iter()
+            .filter(|g| !g.is_effect)
+            .map(|g| {
+                let ty = call_subst
+                    .get(&g.name)
+                    .ok_or_else(|| err(cannot_infer(&g.name)))?;
+                for bound in &g.bounds {
+                    if !matches!(ty, ResolvedTy::Struct { name, .. } if self.index.spec_impls.get(bound.last_ident()).is_some_and(|impls| impls.contains(name))) {
+                        return Err(err(format!("type `{}` does not implement `{}`", ty.mangle(), bound.display_str())));
+                    }
+                }
+                Ok(ty.clone())
+            })
+            .collect::<Result<_, LowerError>>()?;
         let callee_ret_ty = match &tmpl.decl.sig.ret_type {
             Some(rt) => self.index.resolve_type(rt, &call_subst)?,
             None => ResolvedTy::Unit,
         };
 
         if self.task.is_some()
-            && self.call_may_suspend(&tmpl.decl, &explicit_effects, &closure_bindings)
+            && self.call_may_suspend(&tmpl.decl, explicit_effects, &closure_bindings)
         {
-            let result = self.inline_async(
-                &tmpl.decl,
-                call_subst,
-                mir_args,
-                closure_bindings,
-                callee_ret_ty,
-            )?;
+            let mut decl = tmpl.decl;
+            if let Some(receiver) = tmpl.receiver_type
+                && let Some(p @ Param::Receiver { .. }) = decl.sig.params.first_mut()
+                && let Param::Receiver { mode, span } = *p
+            {
+                *p = Param::Named {
+                    mode,
+                    name: "self".into(),
+                    ty: ParamType::Type(receiver),
+                    span,
+                };
+            }
+            let result =
+                self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty)?;
             self.write_back(mut_scalar_writebacks)?;
             return Ok(result);
         }
@@ -4182,7 +4337,7 @@ impl<'a> FnLowerer<'a> {
         )?;
         let callee_export =
             self.index
-                .enqueue_mono(fn_name.clone(), type_args, closure_bindings, closure_tag);
+                .enqueue_mono(fn_name.to_owned(), type_args, closure_bindings, closure_tag);
 
         self.pass_mapping_owner(&callee_ret_ty, &mut mir_args);
         let result_val = if callee_ret_ty.is_aggregate() {
@@ -4291,33 +4446,6 @@ impl<'a> FnLowerer<'a> {
                 Ok(None)
             }
             _ => Ok(None),
-        }
-    }
-
-    fn peek_expr_struct_name(&self, expr: &Expr) -> Option<String> {
-        match &expr.kind {
-            ExprKind::SelfRef => match self.vars.get("self").map(|b| &b.ty) {
-                Some(ResolvedTy::Struct { name, .. }) => Some(name.clone()),
-                _ => None,
-            },
-            ExprKind::Ident(n) => match self.vars.get(n).map(|b| &b.ty) {
-                Some(ResolvedTy::Struct { name, .. }) => Some(name.clone()),
-                _ => None,
-            },
-            ExprKind::StructLit { path, .. } => Some(path.last_ident().to_string()),
-            ExprKind::Field { target, name } => {
-                let parent = self.peek_expr_struct_name(target)?;
-                let fields = self.index.struct_fields(&parent, &[]).ok()?;
-                for (fname, fty, _) in fields {
-                    if fname == *name
-                        && let ResolvedTy::Struct { name: sn, .. } = fty
-                    {
-                        return Some(sn);
-                    }
-                }
-                None
-            }
-            _ => None,
         }
     }
 
@@ -4477,170 +4605,6 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_method_call(
-        &mut self,
-        recv_expr: &Expr,
-        fn_key: &str,
-        args: &[CallArg],
-        explicit: &[ResolvedTy],
-    ) -> Result<LoweredVal, LowerError> {
-        let tmpl = self
-            .index
-            .fns
-            .get(fn_key)
-            .cloned()
-            .ok_or_else(|| err(format!("unknown method `{fn_key}`")))?;
-        let is_mut_self = matches!(
-            tmpl.decl.sig.params.first(),
-            Some(Param::Receiver {
-                mode: ParamMode::Mut,
-                ..
-            })
-        );
-
-        let params: Vec<_> = tmpl
-            .decl
-            .sig
-            .generics
-            .iter()
-            .filter(|g| !g.is_effect)
-            .collect();
-        let mut subst: BTreeMap<String, ResolvedTy> = params
-            .iter()
-            .zip(explicit)
-            .map(|(g, t)| (g.name.clone(), t.clone()))
-            .collect();
-        if explicit.is_empty() {
-            for (param, arg) in tmpl.decl.sig.params.iter().skip(1).zip(args) {
-                if let Param::Named {
-                    ty:
-                        ParamType::Type(TypeExpr {
-                            kind: TypeKind::Named { path, .. },
-                            ..
-                        }),
-                    ..
-                } = param
-                    && params.iter().any(|g| g.name == path.last_ident())
-                    && let Some(t) =
-                        self.peek_expr_resolved_ty(&arg.expr)
-                            .or(match &arg.expr.kind {
-                                ExprKind::IntLit(_) => Some(ResolvedTy::Int(IntKind::I64)),
-                                ExprKind::FloatLit(_) => Some(ResolvedTy::F64),
-                                _ => None,
-                            })
-                {
-                    subst.insert(path.last_ident().into(), t);
-                }
-            }
-        } else if explicit.len() != params.len() {
-            return Err(err("generic method type argument count mismatch"));
-        }
-        let types = params
-            .iter()
-            .map(|g| {
-                subst
-                    .get(&g.name)
-                    .cloned()
-                    .ok_or_else(|| err("could not infer method type argument"))
-            })
-            .collect::<Result<_, _>>()?;
-        let callee_export = self
-            .index
-            .enqueue_mono(fn_key.into(), types, BTreeMap::new(), None);
-        let mut mir_args: Vec<(MirOperand, MirType)> = Vec::new();
-
-        if is_mut_self {
-            let (base_ptr, offset, _) = self.resolve_field_lvalue(recv_expr)?;
-            if offset != 0 {
-                return Err(err("nested struct field `mut self` call unsupported"));
-            }
-            mir_args.push((MirOperand::Local(base_ptr), MirType::PtrI64));
-        } else {
-            let rv = self.lower_expr(recv_expr, None)?;
-            let rty = rv.ty();
-            let copy_ptr = self.alloc_aggregate("self_cp", &rty)?;
-            self.store_val_into_words(&rv, &copy_ptr, 0)?;
-            mir_args.push((MirOperand::Local(copy_ptr), MirType::PtrI64));
-        }
-
-        for (p, a) in tmpl.decl.sig.params.iter().skip(1).zip(args.iter()) {
-            let Param::Named { mode, ty, .. } = p else {
-                continue;
-            };
-            match ty {
-                ParamType::StackPool => {
-                    if let ExprKind::Ident(pvar) = &a.expr.kind
-                        && let Some(pb) = self.vars.get(pvar).cloned()
-                    {
-                        let header = self.pool_header(&pb);
-                        mir_args.push((MirOperand::Local(header), MirType::PoolPtr));
-                    } else {
-                        return Err(err("expected stack pool arg in method call"));
-                    }
-                }
-                ParamType::Type(te) => {
-                    let pty = self.index.resolve_type(te, &subst)?;
-                    if *mode == ParamMode::Mut {
-                        if let ExprKind::Ident(vname) = &a.expr.kind
-                            && let Some(b) = self.vars.get(vname).cloned()
-                        {
-                            Self::validate_type(&pty, &b.ty)?;
-                            mir_args.push((MirOperand::Local(b.mir_name), MirType::PtrI64));
-                        } else {
-                            return Err(err("`mut` method arg must be a variable"));
-                        }
-                    } else {
-                        let av = self.lower_expr(&a.expr, Some(&pty))?;
-                        if pty.is_aggregate() {
-                            let cp = self.alloc_aggregate("marg_cp", &pty)?;
-                            self.store_val_into_words(&av, &cp, 0)?;
-                            mir_args.push((MirOperand::Local(cp), MirType::PtrI64));
-                        } else if let LoweredVal::Scalar { op, .. } = av {
-                            mir_args.push((op, pty.scalar_mir_type()));
-                        }
-                    }
-                }
-            }
-        }
-
-        let ret_ty = match &tmpl.decl.sig.ret_type {
-            Some(rt) => self.index.resolve_type(rt, &subst)?,
-            None => ResolvedTy::Unit,
-        };
-        self.pass_mapping_owner(&ret_ty, &mut mir_args);
-        if ret_ty.is_aggregate() {
-            let out_ptr = self.alloc_aggregate("mcall_ret", &ret_ty)?;
-            mir_args.push((MirOperand::Local(out_ptr.clone()), MirType::PtrI64));
-            self.emit(MirStmt::Call {
-                dst: None,
-                callee: callee_export,
-                args: mir_args,
-            });
-            Ok(LoweredVal::AggregatePtr {
-                ptr_local: out_ptr,
-                ty: ret_ty,
-            })
-        } else if ret_ty == ResolvedTy::Unit {
-            self.emit(MirStmt::Call {
-                dst: None,
-                callee: callee_export,
-                args: mir_args,
-            });
-            Ok(LoweredVal::Unit)
-        } else {
-            let dst = self.fresh_local("mcall_v", ret_ty.scalar_mir_type());
-            self.emit(MirStmt::Call {
-                dst: Some(dst.clone()),
-                callee: callee_export,
-                args: mir_args,
-            });
-            Ok(LoweredVal::Scalar {
-                op: MirOperand::Local(dst),
-                ty: ret_ty,
-            })
-        }
-    }
-
     fn emit_trap_if_zero(&mut self, cond: MirOperand, code: i64) {
         let ok_bb = self.fresh_bb("chk_ok");
         let trap_bb = self.fresh_bb("chk_trap");
@@ -4669,6 +4633,28 @@ impl<'a> FnLowerer<'a> {
                     .map(|(_, ty)| ty)
             }
             _ => None,
+        }
+    }
+
+    fn argument_type(&self, expr: &Expr) -> Option<ResolvedTy> {
+        match &expr.kind {
+            ExprKind::Grouped(x) => self.argument_type(x),
+            ExprKind::Cast { ty, .. } => self.index.resolve_type(ty, &self.subst).ok(),
+            ExprKind::BoolLit(_) => Some(ResolvedTy::Int(IntKind::Bool)),
+            ExprKind::FloatLit(_) => Some(ResolvedTy::F64),
+            ExprKind::StringLit(_) => Some(ResolvedTy::Str),
+            ExprKind::Call { callee, .. } => {
+                let name = match &callee.kind {
+                    ExprKind::Ident(name) => name,
+                    ExprKind::Path(path) => path.last_ident(),
+                    _ => return None,
+                };
+                let sig = &self.index.fns.get(name)?.decl.sig;
+                self.index
+                    .resolve_type(sig.ret_type.as_ref()?, &BTreeMap::new())
+                    .ok()
+            }
+            _ => self.peek_expr_resolved_ty(expr),
         }
     }
 
@@ -5254,9 +5240,9 @@ fn lower_single_fn(
     for p in &sig.params {
         match p {
             Param::Receiver { mode, .. } => {
-                let sname = tmpl
-                    .receiver_struct
-                    .clone()
+                let receiver_type = tmpl
+                    .receiver_type
+                    .as_ref()
                     .ok_or_else(|| err("method receiver missing struct type"))?;
                 let is_mut = *mode == ParamMode::Mut;
                 params.push(MirParam {
@@ -5273,10 +5259,7 @@ fn lower_single_fn(
                     "self".into(),
                     VarBinding {
                         mir_name: "self_ptr".into(),
-                        ty: ResolvedTy::Struct {
-                            name: sname,
-                            type_args: Vec::new(),
-                        },
+                        ty: index.resolve_type(receiver_type, subst)?,
                         is_ptr_to_scalar: false,
                     },
                 );

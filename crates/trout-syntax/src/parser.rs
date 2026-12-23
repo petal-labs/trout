@@ -339,7 +339,13 @@ impl Parser {
 
     fn parse_impl_decl(&mut self) -> Result<ImplDecl, ParseError> {
         self.expect_kw(Keyword::Impl)?;
+        let generics = if self.at(&TokenKind::LBracket) {
+            self.parse_generic_params()?
+        } else {
+            Vec::new()
+        };
         let path = self.parse_path()?;
+        let (path_args, _) = self.parse_type_args(path.span)?;
         let for_type = if self.eat_kw(Keyword::For) {
             Some(self.parse_type()?)
         } else {
@@ -365,7 +371,7 @@ impl Parser {
             }
             let attrs = self.parse_attrs()?;
             let is_pub = self.eat_kw(Keyword::Pub);
-            let kind = if self.at_kw(Keyword::Ghost) {
+            let mut kind = if self.at_kw(Keyword::Ghost) {
                 self.bump();
                 ImplMemberKind::GhostFn(self.parse_fn_decl()?)
             } else if self.at_kw(Keyword::Fn) {
@@ -379,6 +385,25 @@ impl Parser {
                     span: self.peek().span,
                 });
             };
+            if let ImplMemberKind::Fn(f) | ImplMemberKind::GhostFn(f) = &mut kind {
+                if let Some(g) = f
+                    .sig
+                    .generics
+                    .iter()
+                    .find(|g| generics.iter().any(|outer| outer.name == g.name))
+                {
+                    return Err(ParseError {
+                        code: "E0105",
+                        message: format!(
+                            "generic parameter `{}` is already bound by the impl",
+                            g.name
+                        ),
+                        span: g.span,
+                    });
+                }
+                f.sig.inherited_generics = generics.len();
+                f.sig.generics.extend_from_slice(&generics);
+            }
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             members.push(ImplMember {
                 comments,
@@ -390,7 +415,9 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(ImplDecl {
+            generics,
             path,
+            path_args,
             for_type,
             members,
         })
@@ -537,6 +564,7 @@ impl Parser {
         Ok(FnSig {
             name,
             generics,
+            inherited_generics: 0,
             params,
             ret_type,
             effects,
@@ -797,26 +825,7 @@ impl Parser {
         }
 
         let path = self.parse_path()?;
-        let mut end = path.span;
-        let mut args = Vec::new();
-        if self.eat(&TokenKind::LBracket) {
-            while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
-                if self.eat(&TokenKind::Bang) {
-                    let (ename, esp) = self.expect_ident()?;
-                    args.push(TypeArg::Effect(EffectSpec {
-                        name: ename,
-                        arg: None,
-                        span: esp,
-                    }));
-                } else {
-                    args.push(TypeArg::Type(self.parse_type()?));
-                }
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            end = self.expect(&TokenKind::RBracket, "`]`")?.span;
-        }
+        let (args, mut end) = self.parse_type_args(path.span)?;
         let member =
             if self.at(&TokenKind::Dot) && matches!(self.peek_nth(1).kind, TokenKind::Ident(_)) {
                 self.bump();
@@ -843,6 +852,29 @@ impl Parser {
             },
             span: start.merge(end),
         })
+    }
+
+    fn parse_type_args(&mut self, start: Span) -> Result<(Vec<TypeArg>, Span), ParseError> {
+        let mut args = Vec::new();
+        if !self.eat(&TokenKind::LBracket) {
+            return Ok((args, start));
+        }
+        while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
+            if self.eat(&TokenKind::Bang) {
+                let (name, span) = self.expect_ident()?;
+                args.push(TypeArg::Effect(EffectSpec {
+                    name,
+                    arg: None,
+                    span,
+                }));
+            } else {
+                args.push(TypeArg::Type(self.parse_type()?));
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok((args, self.expect(&TokenKind::RBracket, "`]`")?.span))
     }
 
     fn parse_block(&mut self) -> Result<Block, ParseError> {
