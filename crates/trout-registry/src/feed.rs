@@ -1,15 +1,30 @@
 //! Feed writing for `trout-index`: [`apply`] lists admitted releases and yank changes,
 //! [`refresh`] re-signs documents before they expire (`trout registry apply | refresh`).
 //!
-//! Every write is all-or-nothing and conditional. The caller names the `registry.json`
-//! generation it read; a feed at any other generation is refused (`Rollback`) and left
-//! untouched. All changes are validated before anything is written. The new tree is then
-//! built in `<feed>/../.feed-staging-<pid>`, verified with [`RegistryClient`] over
-//! [`DirTransport`] exactly as a client would read it, and only then moved into place:
-//! write-once files (`blobs/`, `releases/`) first, then version lists, then
-//! `registry.json.sig` and `registry.json` last. A crash at any point leaves a feed that
-//! verifies: new blobs and release files are not selectable until a version list names
-//! them, and the next run re-uses them when their bytes are identical.
+//! Every write is exclusive, conditional and all-or-nothing:
+//!
+//! - It holds `<feed>/../.feed-lock` (created with `create_new`, never taken over) from
+//!   reading the feed until the last move.
+//! - The caller names the `registry.json` generation it read; a feed at any other
+//!   generation, or one whose `registry.json` names a root newer than the feed's root
+//!   chain, is refused (`Rollback`) and left untouched.
+//! - All changes are validated before anything is written. The new tree is built in
+//!   `<feed>/../.feed-staging-<pid>` and verified with [`RegistryClient`] over
+//!   [`DirTransport`] exactly as a client would read it.
+//! - Write-once files (`blobs/`, `releases/`) are linked in first. Just before any signed
+//!   document is replaced, the live `registry.json` and its `.sig` must still be the
+//!   bytes that were verified (`Rollback` otherwise). Each existing signed document is
+//!   then replaced in three renames: a transition `.sig` holding the old and the new
+//!   signatures, the document, the final `.sig`. Version lists go first, `registry.json`
+//!   last; every write re-signs `registry.json` with the next generation and the current
+//!   root version.
+//!
+//! The feed verifies after every single file operation, so a crash at any point leaves a
+//! valid feed. A crash can leave new version lists under the old `registry.json`
+//! generation, or a transition `.sig`; both verify, and the next write (which reads the
+//! generation again) completes or supersedes them. New blobs and release files are not
+//! selectable until a version list names them, and the next run reuses them when their
+//! bytes are identical.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -81,27 +96,71 @@ pub struct ApplyReport {
 
 /// A failure injected into [`apply_with_fault`] to test crash safety.
 #[cfg(feature = "testkit")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyFault {
-    /// Fail after the write-once files are in place, before any version list moves.
+    /// Fail after the write-once files are in place, before any signed document moves.
     AfterBlobs,
+    /// Rewrite the live `registry.json.sig` (still valid, other bytes) just before the
+    /// replace phase, as a writer that bypassed the lock would.
+    RegistryChangedBeforeReplace,
+    /// Fail after the transition `.sig` of the named document is installed.
+    AfterTransitionSig(String),
+    /// Fail after the named document is renamed into place.
+    AfterDoc(String),
+    /// Fail after the final `.sig` of the named document is renamed into place.
+    AfterFinalSig(String),
+}
+
+/// The steps of replacing one signed document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    TransitionSig,
+    Doc,
+    FinalSig,
 }
 
 /// Test hooks; empty unless the `testkit` feature is enabled.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Hooks {
     #[cfg(feature = "testkit")]
     fault: Option<ApplyFault>,
 }
 
 impl Hooks {
-    fn after_blobs(self) -> Result<()> {
+    #[cfg(feature = "testkit")]
+    fn hit(&self, at: ApplyFault) -> Result<()> {
+        if self.fault.as_ref() == Some(&at) {
+            return err(ErrorKind::Transport, format!("injected fault {at:?}"));
+        }
+        Ok(())
+    }
+
+    fn after_blobs(&self) -> Result<()> {
         #[cfg(feature = "testkit")]
-        if self.fault == Some(ApplyFault::AfterBlobs) {
-            return err(
-                ErrorKind::Transport,
-                "injected fault after the write-once files were moved",
-            );
+        self.hit(ApplyFault::AfterBlobs)?;
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "testkit"), allow(unused_variables))]
+    fn after_step(&self, step: Step, rel: &str) -> Result<()> {
+        #[cfg(feature = "testkit")]
+        self.hit(match step {
+            Step::TransitionSig => ApplyFault::AfterTransitionSig(rel.into()),
+            Step::Doc => ApplyFault::AfterDoc(rel.into()),
+            Step::FinalSig => ApplyFault::AfterFinalSig(rel.into()),
+        })?;
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "testkit"), allow(unused_variables))]
+    fn before_replace(&self, feed: &Path) -> Result<()> {
+        #[cfg(feature = "testkit")]
+        if self.fault == Some(ApplyFault::RegistryChangedBeforeReplace) {
+            let path = feed.join(format!("{REGISTRY_PATH}.sig"));
+            let mut sigs = SigFile::parse(&fs::read(&path).map_err(|e| io_err("read", &path, e))?)?;
+            let first = sigs.signatures[0].clone();
+            sigs.signatures.push(first);
+            fs::write(&path, sigs.to_bytes()).map_err(|e| io_err("write", &path, e))?;
         }
         Ok(())
     }
@@ -111,9 +170,51 @@ impl Hooks {
 // The current feed
 // ---------------------------------------------------------------------------
 
-/// The feed's verified `registry.json`: its index signature checked against `root`.
-/// Expiry is not checked, so an expired feed can still be refreshed.
-fn load_registry(feed: &Path, root: &RootDoc) -> Result<RegistryDoc> {
+/// The lock file beside the feed: `<feed>/../.feed-lock`.
+pub const LOCK_NAME: &str = ".feed-lock";
+
+/// An exclusive lock on the feed, held from reading the base until the last move and
+/// released on drop. It is created with `create_new` and never taken over: a lock left by
+/// a crashed run must be removed by hand.
+struct FeedLock {
+    path: PathBuf,
+}
+
+impl FeedLock {
+    fn take(parent: &Path) -> Result<Self> {
+        let path = parent.join(LOCK_NAME);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                Ok(Self { path })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => err(
+                ErrorKind::Transport,
+                format!(
+                    "`{}` exists: another apply or refresh holds the feed lock; if no run is \
+                     active, a crashed run left it and it must be removed by hand",
+                    path.display()
+                ),
+            ),
+            Err(e) => Err(io_err("create the feed lock", &path, e)),
+        }
+    }
+}
+
+impl Drop for FeedLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The feed's verified `registry.json` with its exact bytes and `.sig`: the index
+/// signature is checked against `root`; expiry is not, so an expired feed can still be
+/// refreshed.
+fn load_registry(feed: &Path, root: &RootDoc) -> Result<(RegistryDoc, Vec<u8>, Vec<u8>)> {
     let bytes = require_feed_file(feed, REGISTRY_PATH)?;
     let sig = require_feed_file(feed, &format!("{REGISTRY_PATH}.sig"))?;
     verify_threshold(
@@ -132,14 +233,14 @@ fn load_registry(feed: &Path, root: &RootDoc) -> Result<RegistryDoc> {
             ),
         );
     }
-    Ok(doc)
+    Ok((doc, bytes, sig))
 }
 
 /// The generation of the feed's `registry.json`, after verifying the root chain and the
 /// document's index signature (not its expiry).
 pub fn current_generation(feed: &Path) -> Result<u64> {
     let root = load_feed_root(feed)?;
-    Ok(load_registry(feed, &root)?.generation)
+    Ok(load_registry(feed, &root)?.0.generation)
 }
 
 /// The key must be one of the current root's index keys, and one key must be enough.
@@ -167,16 +268,31 @@ fn check_key(root: &RootDoc, key: &SigningKey) -> Result<()> {
     Ok(())
 }
 
+/// The locked, verified state a write starts from.
 struct Base {
+    /// The canonical feed directory.
+    feed: PathBuf,
     root: RootDoc,
     registry: RegistryDoc,
+    registry_bytes: Vec<u8>,
+    registry_sig: Vec<u8>,
+    _lock: FeedLock,
 }
 
-/// Loads the verified root and `registry.json`, and refuses unless the feed is at
-/// `expected_generation`, the root is fresh at `now`, and `key` is its index key.
+/// Takes the feed lock, then loads the verified root and `registry.json`, and refuses
+/// unless the feed is at `expected_generation` and names no root newer than its own, the
+/// root is fresh at `now`, and `key` is its index key.
 fn open(feed: &Path, key: &SigningKey, expected_generation: u64, now: UnixTime) -> Result<Base> {
-    let root = load_feed_root(feed)?;
-    let registry = load_registry(feed, &root)?;
+    let feed = fs::canonicalize(feed).map_err(|e| io_err("resolve", feed, e))?;
+    let Some(parent) = feed.parent() else {
+        return err(
+            ErrorKind::Transport,
+            format!("the feed `{}` has no parent directory", feed.display()),
+        );
+    };
+    let lock = FeedLock::take(parent)?;
+    let root = load_feed_root(&feed)?;
+    let (registry, registry_bytes, registry_sig) = load_registry(&feed, &root)?;
     if registry.generation != expected_generation {
         return err(
             ErrorKind::Rollback,
@@ -187,9 +303,25 @@ fn open(feed: &Path, key: &SigningKey, expected_generation: u64, now: UnixTime) 
             ),
         );
     }
+    if registry.root_version > root.version {
+        return err(
+            ErrorKind::Rollback,
+            format!(
+                "registry.json names root version {}, but the feed's root chain ends at {}",
+                registry.root_version, root.version
+            ),
+        );
+    }
     check_fresh(&root, now)?;
     check_key(&root, key)?;
-    Ok(Base { root, registry })
+    Ok(Base {
+        feed,
+        root,
+        registry,
+        registry_bytes,
+        registry_sig,
+        _lock: lock,
+    })
 }
 
 fn sign(key: &SigningKey, bytes: &[u8]) -> Vec<u8> {
@@ -205,24 +337,47 @@ fn sign(key: &SigningKey, bytes: &[u8]) -> Vec<u8> {
 /// Whether a document expiring at `expires` is within half of `lifetime` of expiry at
 /// `now` (or already expired).
 fn due(expires: UnixTime, now: UnixTime, lifetime: UnixTime) -> bool {
-    expires - now <= lifetime / 2
+    expires.saturating_sub(now) <= lifetime / 2
+}
+
+fn next_generation(what: &str, generation: u64) -> Result<u64> {
+    match generation.checked_add(1) {
+        Some(g) => Ok(g),
+        None => err(
+            ErrorKind::Schema,
+            format!("{what}: the generation cannot go past {generation}"),
+        ),
+    }
+}
+
+fn expiry(now: UnixTime, lifetime: UnixTime) -> Result<UnixTime> {
+    match now.checked_add(lifetime) {
+        Some(t) => Ok(t),
+        None => err(ErrorKind::Schema, "the expiry time is out of range"),
+    }
+}
+
+/// `registry.json` re-signed for this write: next generation, fresh expiry, and the
+/// current root version. Nothing else changes.
+fn next_registry(base: &Base, now: UnixTime) -> Result<RegistryDoc> {
+    Ok(RegistryDoc {
+        generation: next_generation(REGISTRY_PATH, base.registry.generation)?,
+        expires: expiry(now, REGISTRY_LIFETIME)?,
+        root_version: base.root.version,
+        ..base.registry.clone()
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Plans
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// Created only if absent; existing bytes must be identical.
-    WriteOnce,
-    /// Atomically replaced.
-    Replace,
-}
-
-/// The files to write, in order, and what the client must see afterwards.
+/// The files to write and what the client must see afterwards.
 struct Plan {
-    files: Vec<(String, Vec<u8>, Kind)>,
+    /// New files under `blobs/` and `releases/`.
+    write_once: Vec<(String, Vec<u8>)>,
+    /// Signed documents `(path, .sig bytes, bytes)`; `registry.json` comes last.
+    docs: Vec<(String, Vec<u8>, Vec<u8>)>,
     registry_generation: u64,
     lists: Vec<IndexDoc>,
     releases: Vec<(String, String, Blob)>,
@@ -231,28 +386,26 @@ struct Plan {
 impl Plan {
     fn new(registry_generation: u64) -> Self {
         Self {
-            files: Vec::new(),
+            write_once: Vec::new(),
+            docs: Vec::new(),
             registry_generation,
             lists: Vec::new(),
             releases: Vec::new(),
         }
     }
 
-    fn signed(&mut self, rel: &str, bytes: Vec<u8>, key: &SigningKey) {
-        self.files
-            .push((format!("{rel}.sig"), sign(key, &bytes), Kind::Replace));
-        self.files.push((rel.to_string(), bytes, Kind::Replace));
-    }
-
     fn list(&mut self, idx: IndexDoc, key: &SigningKey) -> Result<()> {
         let path = PackageName::parse(&idx.name)?.index_path();
-        self.signed(&path, idx.to_bytes(), key);
+        let bytes = idx.to_bytes();
+        self.docs.push((path, sign(key, &bytes), bytes));
         self.lists.push(idx);
         Ok(())
     }
 
     fn registry(&mut self, doc: &RegistryDoc, key: &SigningKey) {
-        self.signed(REGISTRY_PATH, doc.to_bytes(), key);
+        let bytes = doc.to_bytes();
+        self.docs
+            .push((REGISTRY_PATH.to_string(), sign(key, &bytes), bytes));
     }
 }
 
@@ -369,8 +522,9 @@ fn check_window(name: &str, owner: &Authorization, now: UnixTime) -> Result<()> 
 /// version with the same reason is a no-op, with another reason it replaces the reason.
 ///
 /// If anything changed, changed version lists get generation + 1 and expire at
-/// `now` + 30 days, and `registry.json` gets `expected_generation + 1` and expires at
-/// `now` + 7 days. If any change fails, nothing is written.
+/// `now` + 30 days, and `registry.json` gets `expected_generation + 1`, expires at
+/// `now` + 7 days and names the current root version. If any change fails, nothing is
+/// written; if nothing changed, nothing is written and the generation stays.
 pub fn apply(
     feed: &Path,
     changes: &[Change],
@@ -416,7 +570,8 @@ fn apply_hooked(
     now: UnixTime,
     hooks: Hooks,
 ) -> Result<ApplyReport> {
-    let Base { root, registry } = open(feed, key, expected_generation, now)?;
+    let base = open(feed, key, expected_generation, now)?;
+    let (feed, root) = (base.feed.as_path(), &base.root);
     let mut report = ApplyReport {
         generation: expected_generation,
         ..ApplyReport::default()
@@ -433,7 +588,7 @@ fn apply_hooked(
                 registration,
             } => {
                 let name = ReleaseRecord::parse(&candidate.record)?.name;
-                let idx = slot(&mut lists, feed, &root, &name)?;
+                let idx = slot(&mut lists, feed, root, &name)?;
                 let claim = registration.as_ref().filter(|r| !r.is_expired(now));
                 if idx.is_none() && claim.is_none() {
                     return err(
@@ -444,7 +599,7 @@ fn apply_hooked(
                         ),
                     );
                 }
-                let record = match admit_signed(&root, idx.as_ref(), claim, candidate, now)? {
+                let record = match admit_signed(root, idx.as_ref(), claim, candidate, now)? {
                     AdmitOutcome::AlreadyListed { record } => {
                         report.noops.push((record.name, record.version));
                         continue;
@@ -515,7 +670,7 @@ fn apply_hooked(
             } => {
                 validate_version(version)?;
                 validate_reason(reason)?;
-                let entry = listed_entry(slot(&mut lists, feed, &root, name)?, name, version)?;
+                let entry = listed_entry(slot(&mut lists, feed, root, name)?, name, version)?;
                 if entry.yanked && entry.yank_reason.as_deref() == Some(reason.as_str()) {
                     report.noops.push((name.clone(), version.clone()));
                     continue;
@@ -527,7 +682,7 @@ fn apply_hooked(
             }
             Change::Unyank { name, version } => {
                 validate_version(version)?;
-                let entry = listed_entry(slot(&mut lists, feed, &root, name)?, name, version)?;
+                let entry = listed_entry(slot(&mut lists, feed, root, name)?, name, version)?;
                 if !entry.yanked {
                     return err(
                         ErrorKind::NotFound,
@@ -545,30 +700,23 @@ fn apply_hooked(
         return Ok(report);
     }
 
-    let generation = expected_generation + 1;
-    let mut plan = Plan::new(generation);
+    let doc = next_registry(&base, now)?;
+    let mut plan = Plan::new(doc.generation);
     // `blobs/` sorts before `releases/`: blobs, then records and bundles.
-    for (rel, bytes) in files {
-        plan.files.push((rel, bytes, Kind::WriteOnce));
-    }
+    plan.write_once = files.into_iter().collect();
     for name in &changed {
         let mut idx = lists
             .remove(name)
             .flatten()
             .expect("a changed package has a version list");
-        idx.generation += 1;
-        idx.expires = now + INDEX_LIFETIME;
+        idx.generation = next_generation(&idx.name, idx.generation)?;
+        idx.expires = expiry(now, INDEX_LIFETIME)?;
         plan.list(idx, key)?;
     }
     plan.releases = releases;
-    let doc = RegistryDoc {
-        generation,
-        expires: now + REGISTRY_LIFETIME,
-        ..registry
-    };
     plan.registry(&doc, key);
-    commit(feed, &root, &plan, now, hooks)?;
-    report.generation = generation;
+    commit(&base, &plan, now, &hooks)?;
+    report.generation = doc.generation;
     Ok(report)
 }
 
@@ -576,55 +724,47 @@ fn apply_hooked(
 // refresh
 // ---------------------------------------------------------------------------
 
-/// Re-signs every document of the feed that is within half its lifetime of expiry (or
-/// already expired) at `now`, if and only if the feed is at `expected_generation`.
+/// Re-signs the feed's documents, if and only if the feed is at `expected_generation`.
 ///
-/// A re-signed version list gets generation + 1 and expires at `now` + 30 days; a
-/// re-signed `registry.json` gets `expected_generation + 1` and expires at `now` + 7 days.
-/// Nothing else in any document changes. Returns whether anything was written.
+/// A version list within half its lifetime of expiry (or expired) at `now` gets
+/// generation + 1 and expires at `now` + 30 days. `registry.json` is re-signed whenever
+/// anything is: and on its own when it is within half its lifetime of expiry or names an
+/// older root than the feed's. It then gets `expected_generation + 1`, expires at
+/// `now` + 7 days and names the current root version. Nothing else in any document
+/// changes. Returns whether anything was written.
 pub fn refresh(
     feed: &Path,
     key: &SigningKey,
     expected_generation: u64,
     now: UnixTime,
 ) -> Result<bool> {
-    let Base { root, registry } = open(feed, key, expected_generation, now)?;
+    let base = open(feed, key, expected_generation, now)?;
     let mut lists = Vec::new();
-    for name in listed_names(feed)? {
-        let Some(mut idx) = load_index(feed, &root, &name)? else {
+    for name in listed_names(&base.feed)? {
+        let Some(mut idx) = load_index(&base.feed, &base.root, &name)? else {
             return err(
                 ErrorKind::Transport,
                 format!("the version list of `{name}` disappeared while refreshing"),
             );
         };
         if due(idx.expires, now, INDEX_LIFETIME) {
-            idx.generation += 1;
-            idx.expires = now + INDEX_LIFETIME;
+            idx.generation = next_generation(&idx.name, idx.generation)?;
+            idx.expires = expiry(now, INDEX_LIFETIME)?;
             lists.push(idx);
         }
     }
-    let registry_due = due(registry.expires, now, REGISTRY_LIFETIME);
+    let registry_due = due(base.registry.expires, now, REGISTRY_LIFETIME)
+        || base.registry.root_version < base.root.version;
     if lists.is_empty() && !registry_due {
         return Ok(false);
     }
-    let generation = if registry_due {
-        expected_generation + 1
-    } else {
-        expected_generation
-    };
-    let mut plan = Plan::new(generation);
+    let doc = next_registry(&base, now)?;
+    let mut plan = Plan::new(doc.generation);
     for idx in lists {
         plan.list(idx, key)?;
     }
-    if registry_due {
-        let doc = RegistryDoc {
-            generation,
-            expires: now + REGISTRY_LIFETIME,
-            ..registry
-        };
-        plan.registry(&doc, key);
-    }
-    commit(feed, &root, &plan, now, Hooks::default())?;
+    plan.registry(&doc, key);
+    commit(&base, &plan, now, &Hooks::default())?;
     Ok(true)
 }
 
@@ -657,8 +797,9 @@ fn is_staging_name(name: &str) -> bool {
         .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Removes staging directories left by crashed runs from `parent`. A symlink with a
-/// staging name is removed itself; its target is never touched.
+/// Removes staging directories left by crashed runs from `parent`. Called only while the
+/// feed lock is held. A symlink with a staging name is removed itself; its target is
+/// never touched.
 fn remove_stale_staging(parent: &Path) -> Result<()> {
     let listing = fs::read_dir(parent).map_err(|e| io_err("read", parent, e))?;
     for entry in listing {
@@ -679,12 +820,15 @@ fn remove_stale_staging(parent: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Mirrors the feed into `dst` with hard links (copies where linking fails). The feed
-/// must hold only directories and regular files.
+/// Mirrors the feed into `dst` with hard links, skipping `.git`. The feed must hold only
+/// directories and regular files.
 fn mirror(src: &Path, dst: &Path) -> Result<()> {
     let listing = fs::read_dir(src).map_err(|e| io_err("read", src, e))?;
     for entry in listing {
         let entry = entry.map_err(|e| io_err("read", src, e))?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&from).map_err(|e| io_err("inspect", &from, e))?;
@@ -692,9 +836,7 @@ fn mirror(src: &Path, dst: &Path) -> Result<()> {
             fs::create_dir(&to).map_err(|e| io_err("create", &to, e))?;
             mirror(&from, &to)?;
         } else if meta.file_type().is_file() {
-            if fs::hard_link(&from, &to).is_err() {
-                fs::copy(&from, &to).map_err(|e| io_err("copy", &from, e))?;
-            }
+            fs::hard_link(&from, &to).map_err(|e| io_err("hard-link", &from, e))?;
         } else {
             return err(
                 ErrorKind::Tampered,
@@ -708,26 +850,25 @@ fn mirror(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` at `tree/rel` as a new file. An existing entry (a hard link to the live
-/// feed) is unlinked first, so the live file is never written through.
-fn stage_file(tree: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
-    let path = tree.join(rel);
+/// Writes `bytes` to `path` as a new, synced file. An existing entry (a hard link to the
+/// live feed) is unlinked first, so the live file is never written through.
+fn stage_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
     }
-    match fs::remove_file(&path) {
+    match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_err("replace", &path, e)),
+        Err(e) => return Err(io_err("replace", path, e)),
     }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
-        .map_err(|e| io_err("create", &path, e))?;
+        .open(path)
+        .map_err(|e| io_err("create", path, e))?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| io_err("write", &path, e))
+        .map_err(|e| io_err("write", path, e))
 }
 
 /// Reads the staged tree as a client would and checks that it shows what `plan` meant.
@@ -755,11 +896,18 @@ fn verify_staged(
             format!("the staged feed does not verify: {what}"),
         )
     };
-    let generation = client.refresh_registry()?.generation;
+    let registry = client.refresh_registry()?;
+    let (generation, root_version) = (registry.generation, registry.root_version);
     if generation != plan.registry_generation {
         return staged_check(format!(
             "registry.json is at generation {generation}, expected {}",
             plan.registry_generation
+        ));
+    }
+    if root_version != root.version || client.root().version != root.version {
+        return staged_check(format!(
+            "registry.json names root version {root_version}, the current root is {}",
+            root.version
         ));
     }
     for idx in &plan.lists {
@@ -792,41 +940,66 @@ fn verify_staged(
     Ok(())
 }
 
-/// Moves one staged file into the live feed.
-fn move_into_place(tree: &Path, feed: &Path, rel: &str, kind: Kind) -> Result<()> {
+/// Creates a write-once file in the live feed from its staged copy. A hard link is
+/// created only if the name is free, so a file that appeared meanwhile is never replaced.
+fn link_write_once(tree: &Path, feed: &Path, rel: &str) -> Result<()> {
     let from = tree.join(rel);
     let to = feed.join(rel);
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
     }
-    match kind {
-        Kind::Replace => fs::rename(&from, &to).map_err(|e| io_err("replace", &to, e)),
-        // A hard link is created only if the name is free, so a write-once file that
-        // appeared meanwhile is never replaced.
-        Kind::WriteOnce => match fs::hard_link(&from, &to) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let staged = fs::read(&from).map_err(|e| io_err("read", &from, e))?;
-                match existing(feed, rel)? {
-                    Some(have) if have == staged => Ok(()),
-                    _ => err(
-                        ErrorKind::Tampered,
-                        format!("`{rel}` appeared with other bytes while applying"),
-                    ),
-                }
+    match fs::hard_link(&from, &to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let staged = fs::read(&from).map_err(|e| io_err("read", &from, e))?;
+            match existing(feed, rel)? {
+                Some(have) if have == staged => Ok(()),
+                _ => err(
+                    ErrorKind::Tampered,
+                    format!("`{rel}` appeared with other bytes while applying"),
+                ),
             }
-            Err(e) => Err(io_err("create", &to, e)),
-        },
+        }
+        Err(e) => Err(io_err("create", &to, e)),
     }
 }
 
-/// Builds the new tree in the staging directory, verifies it, and moves the planned files
-/// into the feed in order.
-fn commit(feed: &Path, root: &RootDoc, plan: &Plan, now: UnixTime, hooks: Hooks) -> Result<()> {
-    for (rel, _, _) in &plan.files {
+/// Atomically replaces `feed/rel` with the file at `from`.
+fn rename_into(from: &Path, feed: &Path, rel: &str) -> Result<()> {
+    let to = feed.join(rel);
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
+    }
+    fs::rename(from, &to).map_err(|e| io_err("replace", &to, e))
+}
+
+/// A `.sig` holding the old signatures and the new one: valid for both the old and the
+/// new document bytes, since a key's signature counts if any entry with its key id
+/// verifies.
+fn transition_sig(old_sig: &[u8], new_sig: &[u8]) -> Result<Vec<u8>> {
+    let mut sigs = SigFile::parse(old_sig)?;
+    sigs.signatures.extend(SigFile::parse(new_sig)?.signatures);
+    Ok(sigs.to_bytes())
+}
+
+/// Builds the new tree in the staging directory, verifies it, and moves it into the feed.
+///
+/// Write-once files are linked in first. Then, after checking that the live
+/// `registry.json` and its `.sig` are still the bytes `open` verified, each signed
+/// document (version lists, then `registry.json`) is replaced in three steps: a
+/// transition `.sig` valid for the old and the new bytes, the document, then the final
+/// `.sig`. A new document gets its `.sig` first, then the document. The feed verifies
+/// after every single step.
+fn commit(base: &Base, plan: &Plan, now: UnixTime, hooks: &Hooks) -> Result<()> {
+    let feed = base.feed.as_path();
+    for rel in plan
+        .write_once
+        .iter()
+        .map(|(r, _)| r)
+        .chain(plan.docs.iter().map(|(r, _, _)| r))
+    {
         validate_path(rel)?;
     }
-    let feed = fs::canonicalize(feed).map_err(|e| io_err("resolve", feed, e))?;
     let Some(parent) = feed.parent() else {
         return err(
             ErrorKind::Transport,
@@ -837,25 +1010,84 @@ fn commit(feed: &Path, root: &RootDoc, plan: &Plan, now: UnixTime, hooks: Hooks)
     let path = parent.join(format!("{STAGING_PREFIX}{}", std::process::id()));
     fs::create_dir(&path).map_err(|e| io_err("create", &path, e))?;
     let staging = Staging { path };
+    // Moves rely on hard links between the feed and the staging directory; refuse before
+    // staging anything if this file system has none.
+    let probe = staging.path.join("link-probe");
+    fs::hard_link(feed.join(REGISTRY_PATH), &probe).map_err(|e| {
+        RegistryError::new(
+            ErrorKind::Transport,
+            format!(
+                "feed writing needs hard links between `{}` and `{}`: {e}",
+                feed.display(),
+                parent.display()
+            ),
+        )
+    })?;
+    fs::remove_file(&probe).map_err(|e| io_err("remove", &probe, e))?;
+
     let tree = staging.path.join("tree");
     let state = staging.path.join("state");
+    let transitions = staging.path.join("transition");
     fs::create_dir(&tree).map_err(|e| io_err("create", &tree, e))?;
-    mirror(&feed, &tree)?;
-    for (rel, bytes, _) in &plan.files {
-        stage_file(&tree, rel, bytes)?;
+    fs::create_dir(&transitions).map_err(|e| io_err("create", &transitions, e))?;
+    mirror(feed, &tree)?;
+    for (rel, bytes) in &plan.write_once {
+        stage_file(&tree.join(rel), bytes)?;
     }
-    verify_staged(&tree, &state, root, plan, now)?;
+    let mut steps = Vec::new();
+    for (i, (rel, sig, bytes)) in plan.docs.iter().enumerate() {
+        let sig_rel = format!("{rel}.sig");
+        stage_file(&tree.join(rel), bytes)?;
+        stage_file(&tree.join(&sig_rel), sig)?;
+        let transition = match existing(feed, rel)? {
+            None => None,
+            Some(_) => {
+                let Some(old_sig) = existing(feed, &sig_rel)? else {
+                    return err(
+                        ErrorKind::NotFound,
+                        format!("`{sig_rel}` is missing from the live feed"),
+                    );
+                };
+                let t = transitions.join(i.to_string());
+                stage_file(&t, &transition_sig(&old_sig, sig)?)?;
+                Some(t)
+            }
+        };
+        steps.push((rel.as_str(), sig_rel, transition));
+    }
+    verify_staged(&tree, &state, &base.root, plan, now)?;
 
-    let (write_once, replace): (Vec<_>, Vec<_>) = plan
-        .files
-        .iter()
-        .partition(|(_, _, kind)| *kind == Kind::WriteOnce);
-    for (rel, _, kind) in write_once {
-        move_into_place(&tree, &feed, rel, *kind)?;
+    for (rel, _) in &plan.write_once {
+        link_write_once(&tree, feed, rel)?;
     }
     hooks.after_blobs()?;
-    for (rel, _, kind) in replace {
-        move_into_place(&tree, &feed, rel, *kind)?;
+    hooks.before_replace(feed)?;
+    let now_bytes = existing(feed, REGISTRY_PATH)?;
+    let now_sig = existing(feed, &format!("{REGISTRY_PATH}.sig"))?;
+    if now_bytes.as_deref() != Some(base.registry_bytes.as_slice())
+        || now_sig.as_deref() != Some(base.registry_sig.as_slice())
+    {
+        return err(
+            ErrorKind::Rollback,
+            "registry.json changed while this run held the feed lock; nothing was replaced",
+        );
+    }
+    for (rel, sig_rel, transition) in steps {
+        match transition {
+            Some(t) => {
+                rename_into(&t, feed, &sig_rel)?;
+                hooks.after_step(Step::TransitionSig, rel)?;
+                rename_into(&tree.join(rel), feed, rel)?;
+                hooks.after_step(Step::Doc, rel)?;
+                rename_into(&tree.join(&sig_rel), feed, &sig_rel)?;
+                hooks.after_step(Step::FinalSig, rel)?;
+            }
+            None => {
+                rename_into(&tree.join(&sig_rel), feed, &sig_rel)?;
+                rename_into(&tree.join(rel), feed, rel)?;
+                hooks.after_step(Step::Doc, rel)?;
+            }
+        }
     }
     drop(staging);
     Ok(())

@@ -604,3 +604,154 @@ fn changes_file_paths_stay_inside_its_directory() {
     fs::write(&file, b"[ ]\n").unwrap();
     assert!(load_changes(&file, &regs).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Fix round 1: current root, lock, re-read before replace, crash points
+// ---------------------------------------------------------------------------
+
+#[test]
+fn writes_name_the_current_root() {
+    let mut env = Env::new("root-current");
+    env.fixture.rotate_root(None, |_| {});
+    env.fixture.write_to(&env.feed).unwrap();
+    assert_eq!(env.registry().root_version, 1);
+    // Nothing has expired, but registry.json names an old root: refresh is due.
+    assert!(refresh(&env.feed, &index_key(), 1, now()).unwrap());
+    let registry = env.registry();
+    assert_eq!((registry.root_version, registry.generation), (2, 2));
+    let mut client = env.client(now());
+    client.refresh_registry().unwrap();
+    assert_eq!(client.root().version, 2);
+    client.release("trout-http", "0.3.0").unwrap();
+
+    // apply also names the current root.
+    // Publish root 3 alone; the feed's other files are the ones refresh wrote.
+    env.fixture.rotate_root(None, |_| {});
+    for rel in ["root/3.root.json", "root/3.root.json.sig"] {
+        fs::write(env.feed.join(rel), &env.fixture.files[rel]).unwrap();
+    }
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    apply(&env.feed, &changes, &index_key(), 2, now()).unwrap();
+    assert_eq!(env.registry().root_version, 3);
+    env.client(now()).release("trout-http", "0.4.0").unwrap();
+}
+
+#[test]
+fn registry_naming_a_newer_root_is_refused() {
+    let mut env = Env::new("root-ahead");
+    env.fixture.root.version = 5;
+    env.fixture.write_registry(BTreeMap::new());
+    env.fixture.root.version = 1;
+    env.fixture.write_to(&env.feed).unwrap();
+    let before = env.snapshot();
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    let e = apply(&env.feed, &changes, &index_key(), 2, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Rollback, "{e}");
+    let e = refresh(&env.feed, &index_key(), 2, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Rollback, "{e}");
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn refreshing_lists_alone_bumps_the_registry() {
+    let mut env = Env::new("lists-only");
+    env.fixture
+        .write_index("trout-json-extra", now() + 10 * DAY);
+    env.fixture.write_to(&env.feed).unwrap();
+    let json = env.index("trout-json-extra");
+    assert!(refresh(&env.feed, &index_key(), 1, now()).unwrap());
+    assert_eq!(
+        env.index("trout-json-extra").generation,
+        json.generation + 1
+    );
+    let registry = env.registry();
+    assert_eq!(registry.generation, 2);
+    assert_eq!(registry.expires, now() + 7 * DAY);
+    env.client(now()).resolve("trout-json-extra").unwrap();
+}
+
+#[test]
+fn a_held_lock_blocks_writers_and_is_never_stolen() {
+    let mut env = Env::new("locked");
+    let lock = env.dir.join(".feed-lock");
+    fs::write(&lock, b"other run").unwrap();
+    let before = env.snapshot();
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    let e = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap_err();
+    assert!(e.message.contains(".feed-lock"), "{e}");
+    let e = refresh(&env.feed, &index_key(), 1, now() + 8 * DAY).unwrap_err();
+    assert!(e.message.contains(".feed-lock"), "{e}");
+    assert_eq!(fs::read(&lock).unwrap(), b"other run");
+    assert_eq!(env.snapshot(), before);
+    fs::remove_file(&lock).unwrap();
+    apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+}
+
+#[test]
+fn registry_change_before_replace_aborts() {
+    let mut env = Env::new("changed-under");
+    let changes = vec![http_release(&mut env, "0.4.0")];
+    let index_before = env.index("trout-http");
+    let e = apply_with_fault(
+        &env.feed,
+        &changes,
+        &index_key(),
+        1,
+        now(),
+        ApplyFault::RegistryChangedBeforeReplace,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Rollback, "{e}");
+    assert_eq!(env.index("trout-http"), index_before);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+    env.client(now()).release("trout-http", "0.3.0").unwrap();
+}
+
+#[test]
+fn every_crash_point_leaves_a_verifying_feed() {
+    let http_index = PackageName::parse("trout-http").unwrap().index_path();
+    let mut faults = vec![ApplyFault::AfterBlobs];
+    for doc in [http_index.as_str(), "registry.json"] {
+        faults.push(ApplyFault::AfterTransitionSig(doc.into()));
+        faults.push(ApplyFault::AfterDoc(doc.into()));
+        faults.push(ApplyFault::AfterFinalSig(doc.into()));
+    }
+    for fault in faults {
+        let mut env = Env::new("crash-point");
+        let returning = scratch("crash-returning");
+        env.client_with(now(), &returning)
+            .release("trout-http", "0.3.0")
+            .unwrap();
+        let changes = vec![http_release(&mut env, "0.4.0")];
+        let e = apply_with_fault(&env.feed, &changes, &index_key(), 1, now(), fault.clone())
+            .unwrap_err();
+        assert!(e.message.contains("injected"), "{fault:?}: {e}");
+        assert!(
+            env.leftovers().is_empty(),
+            "{fault:?}: {:?}",
+            env.leftovers()
+        );
+        // Fresh and returning clients both verify the feed as the crash left it.
+        for mut client in [env.client(now()), env.client_with(now(), &returning)] {
+            client
+                .refresh_registry()
+                .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+            client
+                .release("trout-http", "0.3.0")
+                .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+            client
+                .resolve("trout-json-extra")
+                .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+        }
+        // The next run, from the generation it reads, succeeds and lists the release.
+        let generation = current_generation(&env.feed).unwrap();
+        apply(&env.feed, &changes, &index_key(), generation, now())
+            .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+        let mut client = env.client_with(now(), &returning);
+        let rel = client
+            .release("trout-http", "0.4.0")
+            .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+        client.fetch_blob(&rel.record.archive).unwrap();
+    }
+}

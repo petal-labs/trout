@@ -352,8 +352,14 @@ trout registry apply --feed DIR --registrations DIR --changes FILE --expected-ge
 trout registry refresh --feed DIR --expected-generation N
 ```
 
-- **Conditional.** Both refuse with `Rollback` and leave the feed untouched unless
-  `registry.json` is at generation `N`. A write sets it to `N + 1`.
+- **Exclusive.** A run holds the lock file `<feed>/../.feed-lock` from reading the feed
+  until its last move. The lock is created only if absent and is never taken over. If a
+  crashed run left it, an operator removes it by hand.
+- **Conditional.** Both commands refuse with `Rollback` and leave the feed untouched unless
+  `registry.json` is at generation `N`. They also refuse when `registry.json` names a root
+  version newer than the feed's root chain. Every write re-signs `registry.json` with
+  generation `N + 1` and the current root version. An unchanged generation means nothing
+  changed.
 - **Re-admission.** `apply` runs the full admission check again for every release. It
   trusts no earlier job. A version already listed with the same record bytes is a no-op.
   A version listed with other bytes makes the whole apply fail (`Tampered`). A first
@@ -362,16 +368,28 @@ trout registry refresh --feed DIR --expected-generation N
   unyank requests are applied as given, because intake authorizes them from the owner's
   repository. Yanking an unlisted version or unyanking a version that is not yanked is
   `NotFound`. Repeating a yank with the same reason is a no-op.
-- **All or nothing.** Every change is validated before anything is written. The new tree
-  is built in `<feed>/../.feed-staging-<pid>` and checked with the client. Then files move
-  into place: `blobs/` and `releases/` (write-once; other existing bytes are `Tampered`),
-  then version lists, then `registry.json.sig` and `registry.json`. After a crash, the
-  old `registry.json` still describes a valid feed. Unlisted blobs and records are not
-  selectable, and the next run reuses them.
+- **All or nothing, crash-consistent.** Every change is validated before anything is
+  written. The new tree is built in `<feed>/../.feed-staging-<pid>` and checked with the
+  client. Moving it into place uses hard links and renames, so the staging directory must
+  be on the feed's file system; this is checked before staging.
+  1. New files under `blobs/` and `releases/` are linked in. These are write-once; other
+     existing bytes are `Tampered`.
+  2. The live `registry.json` and its `.sig` must still be the bytes that were read
+     (`Rollback` otherwise).
+  3. Each signed document is replaced, version lists first and `registry.json` last. An
+     existing document is replaced in three renames: a transition `.sig` holding the old
+     and the new signatures, then the document, then the final `.sig`. A new document
+     gets its `.sig` first.
+
+  The feed verifies after every single step. After a crash, it may hold new version lists
+  under the old `registry.json`, or a transition `.sig`. Both verify. Unlisted blobs and
+  records are not selectable, and the next run reuses them.
 - **Expiry.** Writes set `registry.json` to expire after 7 days and version lists after
-  30 days. `refresh` re-signs each document that is within half its lifetime of expiry,
-  or already expired. A re-signed document's generation goes up by one, and its expiry
-  and signature change. Nothing else in it changes.
+  30 days. `refresh` re-signs each version list that is within half its lifetime of
+  expiry, or already expired. It re-signs `registry.json` whenever it writes anything, and
+  also when `registry.json` is itself due or names an older root than the feed's. A
+  re-signed document's generation goes up by one, and its expiry and signature change. In
+  `registry.json`, `root_version` also changes. Nothing else changes.
 - **Claims.** After a successful `apply`, the CLI deletes `registrations/<name>.json` for
   each name the apply listed for the first time. It deletes the file only if it is a
   regular file inside `--registrations`.
