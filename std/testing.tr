@@ -1,0 +1,187 @@
+use std::rand
+
+pub struct PropResult {
+    pub passed: bool,
+    pub cases_run: i64,
+    pub failing_input: i64,
+    pub shrunk_input: i64,
+}
+
+pub struct PropPairResult {
+    pub passed: bool,
+    pub cases_run: i64,
+    pub failing_a: i64,
+    pub failing_b: i64,
+    pub shrunk_a: i64,
+    pub shrunk_b: i64,
+}
+
+fn inclusive(lo: i64, hi: i64) -> Result[i64, rand::RandError] ! Rand {
+    if hi < i64::MAX {
+        return rand::range_i64(lo, hi + 1)
+    }
+    if lo > i64::MIN {
+        let v = rand::range_i64(lo - 1, hi)?
+        return Ok(v + 1)
+    }
+    let bits = rand::next_u64()?
+    Ok(bits as i64)
+}
+
+fn target(lo: i64, hi: i64) -> i64 {
+    if lo > 0 {
+        lo
+    } else {
+        if hi < 0 {
+            hi
+        } else {
+            0
+        }
+    }
+}
+
+// Keep the failing endpoint. Bisect using unsigned distances so i64::MIN
+// can shrink toward zero. For a threshold property this finds its boundary.
+fn shrink(failing: i64, nearest: i64, prop: fn(i64) -> bool) -> i64 {
+    if failing == nearest || !prop(nearest) {
+        return nearest
+    }
+    let mut good = nearest
+    let mut bad = failing
+    while true {
+        let distance = if good < bad {
+            (bad as u64) -% (good as u64)
+        } else {
+            (good as u64) -% (bad as u64)
+        }
+        if distance <= 1 {
+            break
+        }
+        let step = (distance / 2) as i64
+        let mid = if good < bad {
+            good + step
+        } else {
+            good - step
+        }
+        if prop(mid) {
+            good = mid
+        } else {
+            bad = mid
+        }
+    }
+    return bad
+}
+
+/// Ranges are inclusive. A zero-case run passes without drawing randomness.
+/// Binary shrinking finds the boundary of a monotone failure and preserves
+/// a failing example for predicates with disjoint failing regions.
+pub fn check_i64(cases: i64, lo: i64, hi: i64, prop: fn(i64) -> bool) -> Result[PropResult, rand::RandError] ! Rand {
+    if cases < 0 || lo > hi {
+        return Err(rand::EmptyRange)
+    }
+    for i in 0..cases {
+        let input = inclusive(lo, hi)?
+        if !prop(input) {
+            let minimal = shrink(input, target(lo, hi), prop)
+            return Ok(PropResult { passed: false, cases_run: i + 1, failing_input: input, shrunk_input: minimal })
+        }
+    }
+    Ok(PropResult { passed: true, cases_run: cases, failing_input: 0, shrunk_input: 0 })
+}
+
+pub fn check_pair_i64(cases: i64, lo_a: i64, hi_a: i64, lo_b: i64, hi_b: i64, prop: fn(i64, i64) -> bool) -> Result[PropPairResult, rand::RandError] ! Rand {
+    if cases < 0 || lo_a > hi_a || lo_b > hi_b {
+        return Err(rand::EmptyRange)
+    }
+    for i in 0..cases {
+        let a = inclusive(lo_a, hi_a)?
+        let b = inclusive(lo_b, hi_b)?
+        if !prop(a, b) {
+            let mut x = a
+            let mut y = b
+            while true {
+                let old_x = x
+                let old_y = y
+                x = shrink(x, target(lo_a, hi_a), |v| prop(v, y))
+                y = shrink(y, target(lo_b, hi_b), |v| prop(x, v))
+                if x == old_x && y == old_y {
+                    break
+                }
+            }
+            return Ok(PropPairResult { passed: false, cases_run: i + 1, failing_a: a, failing_b: b, shrunk_a: x, shrunk_b: y })
+        }
+    }
+    Ok(PropPairResult { passed: true, cases_run: cases, failing_a: 0, failing_b: 0, shrunk_a: 0, shrunk_b: 0 })
+}
+
+/// Reuse one caller-owned buffer across cases. EntropyUnavailable indicates
+/// that a case could not be produced, including insufficient buffer space.
+pub fn check_bytes(mut p: @stack, cases: i64, max_len: i64, prop: fn(Bytes) -> bool) -> Result[bool, rand::RandError] ! Alloc(p), Rand {
+    if cases < 0 || max_len < 0 {
+        return Err(rand::EmptyRange)
+    }
+    if cases == 0 {
+        return Ok(true)
+    }
+    let mut buffer = match Bytes::try_alloc(mut p, max_len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(rand::EntropyUnavailable),
+    }
+    for i in 0..cases {
+        let len = inclusive(0, max_len)?
+        let mut data = match core::view(buffer, 0, len) {
+            Some(v) => v,
+            None => return Err(rand::EntropyUnavailable),
+        }
+        if !rand::fill(mut data) {
+            return Err(rand::EntropyUnavailable)
+        }
+        if !prop(data) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
+}
+
+@sim_test
+fn reproducible_counterexamples() ! Rand {
+    let r = match check_i64(100, 0, 200, |x| x < 100) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!r.passed && r.failing_input >= 100 && r.shrunk_input == 100)
+    assert(r.cases_run >= 1 && r.cases_run <= 100)
+    assert_eq(shrink(i64::MIN, 0, |x| x > -7), -7)
+    let pair = match check_pair_i64(100, -30, -10, 10, 30, |a, b| a > -15 || b < 17) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!pair.passed && pair.shrunk_a == -15 && pair.shrunk_b == 17)
+    assert(match check_i64(0, i64::MIN, i64::MAX, |x| false) {
+        Ok(v) => v.passed && v.cases_run == 0,
+        _ => false,
+    })
+    assert(match check_i64(1, i64::MAX, i64::MAX, |x| x == i64::MAX) {
+        Ok(v) => v.passed,
+        _ => false,
+    })
+    assert(match check_i64(1, 1, 0, |x| true) {
+        Err(rand::EmptyRange) => true,
+        _ => false,
+    })
+    pool p = StackPool::fixed(32)
+    assert(match check_bytes(mut p, 100, 16, |b| b.len <= 16) {
+        Ok(v) => v,
+        _ => false,
+    })
+    assert(match check_bytes(mut p, 1, 16, |b| true) {
+        Err(rand::EntropyUnavailable) => true,
+        _ => false,
+    })
+}
