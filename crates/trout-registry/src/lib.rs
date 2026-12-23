@@ -23,6 +23,7 @@ pub mod root;
 pub mod sig;
 pub mod sigstore;
 pub mod state;
+pub mod summary;
 pub mod transport;
 
 #[cfg(feature = "testkit")]

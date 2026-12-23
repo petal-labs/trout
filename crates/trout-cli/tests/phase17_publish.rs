@@ -2754,3 +2754,52 @@ mod admission {
         fs::remove_dir_all(&s.base).unwrap();
     }
 }
+
+fn json_strings(report: &JsonVal, key: &str) -> Vec<String> {
+    let Some(JsonVal::Array(items)) = json_obj_get(report, key) else {
+        panic!("`{key}` is not a list")
+    };
+    items
+        .iter()
+        .map(|i| json_str(i).expect("string").to_string())
+        .collect()
+}
+
+/// `own_surface` on a source package equals the effects, ffi and unverified lists that
+/// `trout publish --dry-run --json` derives from the staged archive.
+fn assert_own_surface_matches_publish(dir: &Path) {
+    let out = publish(dir, &["--dry-run", "--json"]);
+    let report = json_of(&out);
+    assert_eq!(gate(&report, "check"), Some(true), "{}", stdout(&out));
+    assert_eq!(gate(&report, "verify"), Some(true), "{}", stdout(&out));
+    let surface = trout_registry::summary::own_surface(dir).expect("own surface");
+    assert_eq!(surface.effects, json_strings(&report, "effects"));
+    assert_eq!(surface.ffi, json_strings(&report, "ffi"));
+    assert_eq!(surface.unverified, json_strings(&report, "unverified"));
+}
+
+#[test]
+fn own_surface_matches_publish_summary() {
+    if skip_without_cvc5("own_surface_matches_publish_summary") {
+        return;
+    }
+    assert_own_surface_matches_publish(&package("surface-plain"));
+    assert_own_surface_matches_publish(&package_with(
+        "surface-trusted-extern",
+        "\n[trust]\npackages = [\"trust-demo\"]\n",
+        "trusted extern \"C\" {
+    fn native_hook(x: i64) -> i64 ! FFI
+      req x >= 0
+      ens ret >= 0
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+",
+    ));
+    let unverified = package_with("surface-unverified", "", UNVERIFIED_LIB);
+    assert_own_surface_matches_publish(&unverified);
+    let surface = trout_registry::summary::own_surface(&unverified).unwrap();
+    assert_eq!(surface.unverified, vec!["raw".to_string()]);
+}

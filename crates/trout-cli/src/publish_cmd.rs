@@ -3,28 +3,23 @@
 //! `--dry-run` is available, plus `--init-workflow` to write the CI workflow and
 //! `--yank` / `--unyank` to edit the owner's yank requests.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use trout_check::checker::TrustAuditEntry;
 use trout_check::lock::VerifierPolicy;
 use trout_check::manifest::{DependencySource, TroutManifest};
 use trout_check::pkg::compute_package_spec_closure;
 use trout_check::pkg::source::compute_tree_merkle_hash;
-use trout_check::{CheckOptions, ResolveOptions};
 use trout_kernel::JsonVal;
 use trout_lsp::json_rpc::{json_obj_get, json_str, parse_json};
 use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::model::ProofCounts;
 use trout_registry::publish::{DerivedSummary, PUBLIC_REGISTRY_ID, Staged, build_record, stage};
-use trout_syntax::{
-    ast::{ImplMemberKind, SourceFile, TopItemKind},
-    parse_source,
-};
+use trout_registry::summary::own_surface_counted;
 use trout_verify::smt::discover_cvc5;
 
 use trout_registry::intake::{
@@ -241,163 +236,6 @@ fn proof_counts(verify_json: &str, trusted_exemptions: u64) -> Result<ProofCount
     Ok(counts)
 }
 
-fn is_test_fn(attrs: &[trout_syntax::ast::Attr]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.name == "test" || a.name == "sim_test")
-}
-
-/// Whether `file` is one of `own`'s modules: not the standard library, not a dependency.
-fn is_own_module(file: &SourceFile, own: &str) -> bool {
-    file.std_module.is_none() && file.package_id.as_deref().is_none_or(|p| p == own)
-}
-
-/// The effects the package declares: the union of the declared effects of every non-test
-/// function, impl method and trusted extern function in `own`'s loaded modules (`files` is
-/// what the checker loaded, so unreachable shipped files do not count). Each declaration
-/// is read on its own, so functions sharing a name cannot hide each other. `@test` and
-/// `@sim_test` functions ship as source but are not part of what consumers call; standard
-/// library and dependency modules are not this package's code. Only ambient effects are
-/// kept: `Alloc(pool)` and effect variables of polymorphic signatures are not capabilities
-/// a consumer grants, and the registry rejects any other name in `effects`.
-fn own_effects(files: &[SourceFile], own: &str) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for file in files.iter().filter(|f| is_own_module(f, own)) {
-        for item in &file.items {
-            match &item.kind {
-                TopItemKind::Fn(f) if !is_test_fn(&item.attrs) => {
-                    names.extend(f.sig.effects.iter().map(|e| e.name.clone()));
-                }
-                TopItemKind::Impl(imp) => {
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(f) = &m.kind {
-                            names.extend(f.sig.effects.iter().map(|e| e.name.clone()));
-                        }
-                    }
-                }
-                TopItemKind::ExternBlock(ex) => {
-                    for sig in &ex.fns {
-                        names.extend(sig.effects.iter().map(|e| e.name.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    names
-        .into_iter()
-        .filter(|n| TroutManifest::is_ambient_effect(n))
-        .collect()
-}
-
-/// Refuses test-function names that could hide a shipped function: a test name declared by
-/// any other top-level function in the shipped sources, or declared by two tests.
-fn check_test_names(sources: &[(String, SourceFile)]) -> Result<(), String> {
-    let mut declared: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
-    for (rel, file) in sources {
-        for item in &file.items {
-            if let TopItemKind::Fn(f) = &item.kind {
-                declared
-                    .entry(f.sig.name.as_str())
-                    .or_default()
-                    .push((rel.as_str(), is_test_fn(&item.attrs)));
-            }
-        }
-    }
-    let mut problems = Vec::new();
-    for (name, decls) in &declared {
-        if decls.len() > 1 && decls.iter().any(|(_, test)| *test) {
-            let mut places: Vec<String> = decls
-                .iter()
-                .map(|(rel, test)| format!("{rel}{}", if *test { " (@test)" } else { "" }))
-                .collect();
-            places.sort();
-            problems.push(format!("`{name}` in {}", places.join(", ")));
-        }
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "a test function shares its name with another function, so its effects cannot be told apart; rename it: {}",
-            problems.join("; ")
-        ))
-    }
-}
-
-/// Every shipped `.tr` file of the extracted package, parsed, keyed by relative path.
-fn parse_shipped(extracted: &Path) -> Result<Vec<(String, SourceFile)>, String> {
-    let mut files = Vec::new();
-    tr_files(extracted, "", &mut files)?;
-    files
-        .into_iter()
-        .map(|rel| {
-            let src = fs::read_to_string(extracted.join(&rel))
-                .map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            let ast = parse_source(&src)
-                .map_err(|e| format!("parse error in `{rel}` ({}): {}", e.code, e.message))?;
-            Ok((rel, ast))
-        })
-        .collect()
-}
-
-/// What the trust audit says a release trusts rather than proves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrustSummary {
-    /// `[ffi.<name>]` table names and trusted extern symbols.
-    ffi: Vec<String>,
-    /// Qualified names of `@unverified` functions.
-    unverified: Vec<String>,
-    /// `@unverified` functions plus trusted extern functions: contracts assumed, not proved.
-    trusted_exemptions: u64,
-}
-
-/// Summarises the checker's trust audit for `own`'s code. Entries about dependencies are
-/// left out: the record describes this package only. An entry of a kind this toolchain does
-/// not know is an error, so the record cannot understate what is trusted.
-fn trust_summary(entries: &[TrustAuditEntry], own: &str) -> Result<TrustSummary, String> {
-    let mut ffi = BTreeSet::new();
-    let mut trusted_externs = BTreeSet::new();
-    let mut unverified = BTreeSet::new();
-    for entry in entries {
-        let symbol = entry.symbol.as_str();
-        let known = matches!(
-            entry.kind.as_str(),
-            "ffi_lib" | "trusted_ffi" | "unverified" | "transitively_tainted"
-        );
-        if !known {
-            return Err(format!(
-                "trust audit has an entry of unknown kind `{}` (`{symbol}`)",
-                entry.kind
-            ));
-        }
-        // The checker marks entries about dependency code with their package.
-        if entry.package.as_deref().is_some_and(|p| p != own) {
-            continue;
-        }
-        match entry.kind.as_str() {
-            "ffi_lib" => {
-                let name = symbol.rsplit_once("::ffi::").map_or(symbol, |(_, n)| n);
-                ffi.insert(name.to_string());
-            }
-            "trusted_ffi" => {
-                ffi.insert(symbol.to_string());
-                trusted_externs.insert(symbol.to_string());
-            }
-            "unverified" => {
-                unverified.insert(symbol.to_string());
-            }
-            // A verified caller of an `@unverified` function: the callee is already listed.
-            _ => {}
-        }
-    }
-    Ok(TrustSummary {
-        trusted_exemptions: (trusted_externs.len() + unverified.len()) as u64,
-        ffi: ffi.into_iter().collect(),
-        unverified: unverified.into_iter().collect(),
-    })
-}
-
 /// Names of dependencies that need the registry resolver (#33), from the extracted manifest.
 fn registry_dependencies(manifest: &TroutManifest) -> Vec<String> {
     manifest
@@ -554,13 +392,7 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
         if let (Some(profile), Some(true), Some(true), Some(true)) =
             (profile, report.fmt, report.check, report.verify)
         {
-            match derive_summary(
-                extracted,
-                &manifest.package_name,
-                &policy,
-                &verify_stdout,
-                &mut report.log,
-            ) {
+            match derive_summary(extracted, &policy, &verify_stdout, &mut report.log) {
                 Ok(mut summary) => {
                     summary.toolchain = toolchain;
                     summary.verifier_profile = profile;
@@ -603,7 +435,6 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
 /// queries see. The toolchain and verifier profile are filled in by the caller.
 fn derive_summary(
     extracted: &Path,
-    own: &str,
     policy: &VerifierPolicy,
     verify_stdout: &str,
     log: &mut String,
@@ -612,28 +443,15 @@ fn derive_summary(
         .map_err(|e| format!("source tree hash: error[{}]: {}", e.code, e.message))?;
     let spec_closure_hash = compute_package_spec_closure(extracted, policy)
         .map_err(|e| format!("spec closure hash: error[{}]: {}", e.code, e.message))?;
-    let manifest = extracted.join("trout.toml");
     log.push_str("$ (in process) load and check trout.toml for effects and trust audit\n");
-    let db = crate::load_db_with_options(
-        &[manifest.to_string_lossy().into_owned()],
-        &ResolveOptions {
-            offline: true,
-            ..ResolveOptions::default()
-        },
-    )
-    .map_err(|e| format!("cannot load the package for the summary: {e}"))?;
-    let checked = db.check(CheckOptions {
-        strict_verify: false,
-    });
-    check_test_names(&parse_shipped(extracted)?)?;
-    let trust = trust_summary(&checked.trust_audit, own)?;
+    let (surface, trusted_exemptions) = own_surface_counted(extracted).map_err(|e| e.message)?;
     Ok(DerivedSummary {
         source_tree_hash,
         spec_closure_hash,
-        effects: own_effects(&db.files(), own),
-        proof_counts: proof_counts(verify_stdout, trust.trusted_exemptions)?,
-        ffi: trust.ffi,
-        unverified: trust.unverified,
+        effects: surface.effects,
+        proof_counts: proof_counts(verify_stdout, trusted_exemptions)?,
+        ffi: surface.ffi,
+        unverified: surface.unverified,
         toolchain: String::new(),
         verifier_profile: String::new(),
     })
@@ -1536,110 +1354,6 @@ mod tests {
             }
         );
         assert!(counts.proved + counts.trusted_exemptions <= counts.obligations);
-    }
-
-    fn audit(symbol: &str, kind: &str, package: Option<&str>) -> TrustAuditEntry {
-        TrustAuditEntry {
-            symbol: symbol.to_string(),
-            kind: kind.to_string(),
-            detail: String::new(),
-            package: package.map(str::to_string),
-        }
-    }
-
-    fn module(src: &str, package: Option<&str>, std: bool) -> SourceFile {
-        let mut f = parse_source(src).unwrap();
-        f.package_id = package.map(str::to_string);
-        if std {
-            f.std_module = Some("std::x".into());
-        }
-        f
-    }
-
-    fn parsed(rel: &str, src: &str) -> (String, SourceFile) {
-        (rel.to_string(), parse_source(src).unwrap())
-    }
-
-    #[test]
-    fn own_effects_union_every_ambient_declaration() {
-        let own = module(
-            "struct A {}\n\nstruct B {}\n\nimpl A {\n    fn run() -> i64 ! Net {\n        1\n    }\n}\n\nimpl B {\n    fn run() -> i64 {\n        2\n    }\n}\n\nfn alloc(mut p: @stack) -> i64 ! Alloc(p) {\n    0\n}\n\nfn apply[!E](f: fn() -> i64 ! E) -> i64 ! E {\n    f()\n}\n\n@test\nfn t() ! IO {\n    assert(1 == 1)\n}\n",
-            Some("app"),
-            false,
-        );
-        let dep = module("fn d() -> i64 ! FS {\n    0\n}\n", Some("dep"), false);
-        let std = module("fn s() -> i64 ! Mem {\n    0\n}\n", None, true);
-        assert_eq!(own_effects(&[own, dep, std], "app"), vec!["Net"]);
-    }
-
-    #[test]
-    fn test_name_collisions_are_refused() {
-        let ok = [
-            parsed("src/lib.tr", "fn add() -> i64 {\n    1\n}\n"),
-            parsed("src/extra.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-        ];
-        assert!(check_test_names(&ok).is_ok());
-        let clash = [
-            parsed("src/lib.tr", "fn t() -> i64 {\n    1\n}\n"),
-            parsed("src/extra.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-        ];
-        let err = check_test_names(&clash).unwrap_err();
-        assert!(
-            err.contains("`t` in src/extra.tr (@test), src/lib.tr"),
-            "{err}"
-        );
-        let twice = [
-            parsed("src/a.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-            parsed("src/b.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-        ];
-        assert!(check_test_names(&twice).is_err());
-    }
-
-    #[test]
-    fn trust_summary_lists_ffi_and_unverified_and_counts_exemptions() {
-        let entries = [
-            audit("app::ffi::zlib", "ffi_lib", None),
-            audit("native_hook", "trusted_ffi", None),
-            audit("raw", "unverified", None),
-            audit("Counter::bump", "unverified", None),
-            audit("caller", "transitively_tainted", None),
-        ];
-        assert_eq!(
-            trust_summary(&entries, "app").unwrap(),
-            TrustSummary {
-                ffi: vec!["native_hook".to_string(), "zlib".to_string()],
-                unverified: vec!["Counter::bump".to_string(), "raw".to_string()],
-                trusted_exemptions: 3,
-            }
-        );
-    }
-
-    #[test]
-    fn trust_summary_uses_entry_ownership_not_symbol_names() {
-        let entries = [
-            // Own entries whose names look like dependency symbols still count.
-            audit("pkg__x__y", "trusted_ffi", None),
-            audit("dep::raw", "unverified", None),
-            // Entries the checker attributes to a dependency do not.
-            audit("dep::ffi::zlib", "ffi_lib", Some("dep")),
-            audit("dep::hook", "trusted_ffi", Some("dep")),
-            audit("dep::other", "unverified", Some("dep")),
-            audit("dep::caller", "transitively_tainted", Some("dep")),
-        ];
-        assert_eq!(
-            trust_summary(&entries, "app").unwrap(),
-            TrustSummary {
-                ffi: vec!["pkg__x__y".to_string()],
-                unverified: vec!["dep::raw".to_string()],
-                trusted_exemptions: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn trust_summary_rejects_unknown_kinds() {
-        let err = trust_summary(&[audit("x", "something_new", None)], "app").unwrap_err();
-        assert!(err.contains("unknown kind `something_new`"), "{err}");
     }
 
     #[test]
