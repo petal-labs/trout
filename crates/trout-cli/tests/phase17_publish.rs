@@ -773,6 +773,26 @@ fn registry_keygen_and_root_signing() {
     assert!(new.status.success(), "root new: {}", stderr(&new));
     let doc = fs::read_to_string(dir.join("1.root.json")).unwrap();
     assert!(doc.starts_with("{\"expires\":") && doc.contains("\"type\":\"trout.root.v1\""));
+    // A second `root new` to the same path is refused and leaves the root alone.
+    fs::write(dir.join("other.json"), root_policy(1, &refs[..2], &index)).unwrap();
+    let again = registry(
+        &dir,
+        &[
+            "root",
+            "new",
+            "--policy",
+            "other.json",
+            "--out",
+            "1.root.json",
+        ],
+    );
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("already exists"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(fs::read_to_string(dir.join("1.root.json")).unwrap(), doc);
 
     // Unsigned, then 1 of 3 (threshold 2): refused as a root error.
     let check = |args: &[&str]| registry(&dir, &[&["root", "check"][..], args].concat());
@@ -831,5 +851,59 @@ fn registry_keygen_and_root_signing() {
     assert!(sign("r1.key", "2.root.json").status.success());
     let ok = check(&rotated);
     assert!(ok.status.success(), "root check --prev: {}", stderr(&ok));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn root_sign_drops_stale_signatures() {
+    let dir = scratch("stale-sig");
+    let pubs: Vec<String> = ["a.key", "b.key"].iter().map(|f| keygen(&dir, f)).collect();
+    let refs: Vec<&str> = pubs.iter().map(String::as_str).collect();
+    let new_root = |policy: &str| {
+        let out = registry(
+            &dir,
+            &["root", "new", "--policy", policy, "--out", "1.root.json"],
+        );
+        assert!(out.status.success(), "root new: {}", stderr(&out));
+    };
+    let sign = |key: &str| {
+        let out = registry(
+            &dir,
+            &["root", "sign", "--root", "1.root.json", "--key", key],
+        );
+        assert!(out.status.success(), "root sign: {}", stderr(&out));
+        out
+    };
+    fs::write(dir.join("p1.json"), root_policy(1, &refs, refs[0])).unwrap();
+    new_root("p1.json");
+    let first = sign("a.key");
+    assert!(!stdout(&first).contains("dropped"), "{}", stdout(&first));
+    let a_id = stdout(&first)
+        .split("key id ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .unwrap()
+        .to_string();
+
+    // The draft changes; a's signature over the old bytes is now stale.
+    fs::remove_file(dir.join("1.root.json")).unwrap();
+    fs::write(dir.join("p2.json"), root_policy(1, &refs, refs[1])).unwrap();
+    new_root("p2.json");
+    let second = sign("b.key");
+    let text = stdout(&second);
+    assert!(
+        text.contains(&format!("dropped stale signature by key id {a_id}")),
+        "{text}"
+    );
+    assert!(text.contains("(1 of this root's keys signed"), "{text}");
+    let sig = fs::read_to_string(dir.join("1.root.json.sig")).unwrap();
+    assert!(
+        !sig.contains(&a_id) && sig.matches("\"keyid\"").count() == 1,
+        "{sig}"
+    );
+    // Re-signing with a restores the threshold.
+    sign("a.key");
+    let check = registry(&dir, &["root", "check", "--root", "1.root.json"]);
+    assert!(check.status.success(), "root check: {}", stderr(&check));
     fs::remove_dir_all(&dir).unwrap();
 }

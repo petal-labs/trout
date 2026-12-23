@@ -25,6 +25,9 @@ pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent
 /// The `baseUrl` of the Rekor v1 production log in a Sigstore trusted root.
 pub const REKOR_V1_URL: &str = "https://rekor.sigstore.dev";
 
+/// The largest key file accepted (a key line is 64 bytes).
+pub const MAX_KEY_FILE_BYTES: u64 = 256;
+
 /// The fields of a root policy: the root document fields except `type` and `format`.
 const POLICY_FIELDS: [&str; 9] = [
     "registry_id",
@@ -92,10 +95,20 @@ pub fn load_signing_key(path: &Path) -> Result<SigningKey> {
     let io = |e: std::io::Error| key_err(format!("cannot read key file `{shown}`: {e}"));
     // Check and read through one handle, so the checked file is the one that is read.
     let mut file = std::fs::File::open(path).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err(key_err(format!("key file `{shown}` is not a regular file")));
+    }
+    if meta.len() > MAX_KEY_FILE_BYTES {
+        return Err(key_err(format!(
+            "key file `{shown}` is too large to be a trout key ({} bytes, at most {MAX_KEY_FILE_BYTES})",
+            meta.len()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = file.metadata().map_err(io)?.permissions().mode() & 0o777;
+        let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(key_err(format!(
                 "key file `{shown}` is accessible by group or others (mode {mode:03o}); run `chmod 600 {shown}`"
@@ -131,16 +144,17 @@ fn not_a_key(what: &str) -> RegistryError {
 
 /// Parses `trout-ed25519-seed:<base64>`. Errors name `what` and never echo the text.
 pub(crate) fn parse_seed(text: &str, what: &str) -> Result<SigningKey> {
-    let raw = text
+    let mut raw = text
         .strip_prefix(SEED_PREFIX)
         .and_then(|b64| b64_decode(b64).ok())
         .ok_or_else(|| not_a_key(what))?;
-    let Ok(mut seed) = <[u8; 32]>::try_from(raw.as_slice()) else {
-        return Err(not_a_key(what));
-    };
-    let key = SigningKey::from_bytes(&seed);
-    seed.fill(0);
-    Ok(key)
+    let key = <[u8; 32]>::try_from(raw.as_slice()).map(|mut seed| {
+        let key = SigningKey::from_bytes(&seed);
+        seed.fill(0);
+        key
+    });
+    raw.fill(0);
+    key.map_err(|_| not_a_key(what))
 }
 
 // ---------------------------------------------------------------------------
@@ -487,6 +501,18 @@ mod tests {
             }
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+        // Only small regular files are read as keys.
+        let e = load_signing_key(&dir).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Key);
+        assert!(e.message.contains("not a regular file"), "{e}");
+        let big = dir.join("big.key");
+        generate_key_file(&big).unwrap();
+        let mut padded = std::fs::read(&big).unwrap();
+        padded.resize(MAX_KEY_FILE_BYTES as usize + 1, b'\n');
+        std::fs::write(&big, &padded).unwrap();
+        let e = load_signing_key(&big).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Key);
+        assert!(e.message.contains("too large"), "{e}");
         let bad = dir.join("bad.key");
         generate_key_file(&bad).unwrap();
         let mut corrupt = std::fs::read_to_string(&bad).unwrap();

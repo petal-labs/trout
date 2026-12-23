@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use trout_registry::RegistryError;
 use trout_registry::admin;
 use trout_registry::encoding::{b64_encode, format_time};
-use trout_registry::model::RootDoc;
+use trout_registry::model::{KeySet, RootDoc};
 use trout_registry::sig::{SigFile, count_valid, key_id};
 
 const USAGE: &str = "usage:\n\
@@ -100,6 +100,53 @@ fn write(path: &str, bytes: &[u8]) -> Result<(), Failure> {
     fs::write(path, bytes).or_else(|e| fail(format!("cannot write `{path}`: {e}")))
 }
 
+/// Writes a new file, refusing to replace an existing one.
+fn write_new(path: &str, bytes: &[u8]) -> Result<(), Failure> {
+    use std::io::Write as _;
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return fail(format!("`{path}` already exists; refusing to overwrite it"));
+        }
+        Err(e) => return fail(format!("cannot create `{path}`: {e}")),
+    };
+    file.write_all(bytes)
+        .or_else(|e| fail(format!("cannot write `{path}`: {e}")))
+}
+
+/// Drops signatures by this root's keys that do not verify over `bytes` (left from an
+/// earlier draft of the root) and returns the remaining `.sig` file.
+fn drop_stale(bytes: &[u8], sig: &[u8], root: &RootDoc) -> Result<Vec<u8>, Failure> {
+    let mut sigs = SigFile::parse(sig)?;
+    sigs.signatures.retain(|entry| {
+        let Some(key) = root
+            .root_keys
+            .keys
+            .iter()
+            .find(|k| key_id(k) == entry.keyid)
+        else {
+            return true;
+        };
+        let one = SigFile {
+            signatures: vec![entry.clone()],
+        };
+        let keys = KeySet {
+            threshold: 1,
+            keys: vec![*key],
+        };
+        let valid = count_valid(bytes, &one, &keys) == 1;
+        if !valid {
+            println!("dropped stale signature by key id {}", entry.keyid);
+        }
+        valid
+    });
+    Ok(sigs.to_bytes())
+}
+
 fn keygen(args: &[String]) -> Result<(), Failure> {
     let f = flags(args, "keygen", &["--out"])?;
     let out = require(&f, "--out", "keygen")?;
@@ -137,7 +184,7 @@ fn root_new(args: &[String]) -> Result<(), Failure> {
         }
     };
     let root = admin::root_from_policy_with_sigstore(&policy, trust)?;
-    write(out, &root.to_bytes())?;
+    write_new(out, &root.to_bytes())?;
     println!(
         "wrote root {} for registry `{}` to {out} (root keys: {} of {}, expires {})",
         root.version,
@@ -156,13 +203,13 @@ fn root_sign(args: &[String]) -> Result<(), Failure> {
     let key_path = require(&f, "--key", cmd)?;
     let bytes = read(root_path)?;
     let root = RootDoc::parse(&bytes)?;
+    let key = admin::load_signing_key(Path::new(key_path))?;
     let sig_path = format!("{root_path}.sig");
     let existing = match fs::read(&sig_path) {
-        Ok(b) => Some(b),
+        Ok(b) => Some(drop_stale(&bytes, &b, &root)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return fail(format!("cannot read `{sig_path}`: {e}")),
     };
-    let key = admin::load_signing_key(Path::new(key_path))?;
     let sig = admin::add_signature(&bytes, existing.as_deref(), &key)?;
     write(&sig_path, &sig)?;
     let public = key.verifying_key().to_bytes();
