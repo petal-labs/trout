@@ -142,16 +142,7 @@ impl<C: Clock> RegistryClient<C> {
     ) -> Result<Self> {
         let mut root = verify_anchor(anchor_root, anchor_sig, registry_id)?;
         let state = state_dir.load()?;
-        while root.version < state.root_version {
-            let path = root_path(root.version + 1);
-            let (Some(b), Some(s)) = (
-                state_dir.read_verified(&path)?,
-                state_dir.read_verified(&sig_path(&path))?,
-            ) else {
-                return err(ErrorKind::State, format!("cached root `{path}` is missing"));
-            };
-            root = verify_successor(&root, &b, &s)?;
-        }
+        adopt_cached_roots(&mut root, &state_dir, state.root_version)?;
         Ok(Self {
             root,
             origins,
@@ -162,6 +153,14 @@ impl<C: Clock> RegistryClient<C> {
             importing: false,
             registry: None,
         })
+    }
+
+    /// Merges in what other clients sharing the state directory accepted since this one
+    /// loaded it (newer roots included), so that rollback checks compare against the
+    /// newest accepted state, not only this client's view.
+    fn sync_state(&mut self) -> Result<()> {
+        self.state = self.state_dir.load()?.merge(&self.state)?;
+        adopt_cached_roots(&mut self.root, &self.state_dir, self.state.root_version)
     }
 
     /// In offline mode only previously verified local copies are used, and expiry of
@@ -335,6 +334,7 @@ impl<C: Clock> RegistryClient<C> {
 
     /// Fetches and verifies `registry.json`.
     pub fn refresh_registry(&mut self) -> Result<&RegistryDoc> {
+        self.sync_state()?;
         self.update_root()?;
         let doc = self.fetch_required(REGISTRY_PATH)?;
         let sig = self.fetch_required(&sig_path(REGISTRY_PATH))?;
@@ -384,6 +384,8 @@ impl<C: Clock> RegistryClient<C> {
         let pname = PackageName::parse(name)?;
         if self.registry.is_none() {
             self.refresh_registry()?;
+        } else {
+            self.sync_state()?;
         }
         let path = pname.index_path();
         let doc = self.fetch_required(&path)?;
@@ -783,6 +785,21 @@ impl<C: Clock> RegistryClient<C> {
         report.imported.push(path);
         Ok(())
     }
+}
+
+/// Advances `root` through the verified cached roots up to `version`.
+fn adopt_cached_roots(root: &mut RootDoc, state_dir: &StateDir, version: u64) -> Result<()> {
+    while root.version < version {
+        let path = root_path(root.version + 1);
+        let (Some(b), Some(s)) = (
+            state_dir.read_verified(&path)?,
+            state_dir.read_verified(&sig_path(&path))?,
+        ) else {
+            return err(ErrorKind::State, format!("cached root `{path}` is missing"));
+        };
+        *root = verify_successor(root, &b, &s)?;
+    }
+    Ok(())
 }
 
 fn check_blob(blob: &Blob, bytes: &[u8]) -> Result<()> {

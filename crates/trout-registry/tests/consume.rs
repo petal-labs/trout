@@ -765,7 +765,7 @@ fn dependency_on_other_registry_fails() {
 }
 
 #[test]
-fn older_client_save_keeps_advanced_state() {
+fn older_client_refuses_documents_older_than_saved_state() {
     let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let old_feed = write_feed(&f);
@@ -783,9 +783,11 @@ fn older_client_save_keeps_advanced_state() {
         )
         .unwrap()
     };
-    // Seed the state, then load it into two clients; the older one still reads the old feed.
+    // Seed the state, then load it into two clients; the older one still reads the old feed
+    // and already holds its `registry.json`.
     client(vec![]).import_from_dir(&old_feed).unwrap();
     let mut old = client(vec![Box::new(DirTransport::new(&old_feed))]);
+    old.refresh_registry().unwrap();
     let mut new = client(vec![]);
 
     publish(&mut f, "trout-json-extra", "1.1.0", &[], |_| {});
@@ -796,19 +798,52 @@ fn older_client_save_keeps_advanced_state() {
     let advanced = state.load().unwrap();
     assert_eq!(advanced.root_version, 2);
 
-    // The older client saves after the newer one: nothing it knew less about regresses.
-    // Its `registry.json` refresh saves first; the merged state it gets back then makes it
-    // refuse the old version list as a rollback too.
+    // The older client compares with what the newer one saved, not only its own view.
     let e = old.resolve("trout-json-extra").unwrap_err();
     assert_eq!(e.kind, trout_registry::ErrorKind::Rollback, "{e}");
-    let after = state.load().unwrap();
-    assert_eq!(after.root_version, 2);
-    assert_eq!(after.registry, advanced.registry);
-    let pkg = &after.packages["trout-json-extra"];
-    let adv = &advanced.packages["trout-json-extra"];
-    assert_eq!(pkg.doc, adv.doc);
-    assert!(pkg.versions.contains_key("1.1.0"));
-    assert_eq!(pkg.last_signed_at, adv.last_signed_at);
+    assert!(e.message.contains("version list"), "{e}");
+    // Its origin answers "not modified" for `registry.json`, so it reads the verified copy,
+    // which is now the newer one: never the generation it held before.
+    let generation = old.refresh_registry().unwrap().generation;
+    assert_eq!(
+        Some(generation),
+        advanced.registry.as_ref().map(|d| d.generation)
+    );
+    // Without cache validators the origin serves its older `registry.json`, refused.
+    std::fs::remove_dir_all(state_root.join("validators")).unwrap();
+    let e = old.refresh_registry().unwrap_err();
+    assert_eq!(e.kind, trout_registry::ErrorKind::Rollback, "{e}");
+    assert!(e.message.contains("registry.json"), "{e}");
+    assert_eq!(old.root().version, 2);
+    assert_eq!(state.load().unwrap(), advanced);
+}
+
+#[test]
+fn cached_src_tampered_fails_and_is_kept() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    let v = semver("1.0.0");
+    let dir = c.materialize("trout-json-extra", &v, &pin).unwrap();
+    std::fs::write(dir.join("src/lib.tr"), "pub fn f() -> i64 {\n    2\n}\n").unwrap();
+
+    let e = expect_err(online(&f, &feed, &cache).materialize("trout-json-extra", &v, &pin));
+    assert_eq!(e.code, "E0510", "{e}");
+    assert!(
+        e.message
+            .contains("registry package `trout-json-extra` 1.0.0"),
+        "{e}"
+    );
+    assert!(e.message.contains("`source_tree_hash`"), "{e}");
+    assert!(e.message.contains(&dir.display().to_string()), "{e}");
+    assert!(
+        dir.join("src/lib.tr").is_file(),
+        "the cached directory is not deleted"
+    );
+    assert_no_staging(&cache);
 }
 
 #[test]

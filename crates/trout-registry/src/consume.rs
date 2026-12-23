@@ -155,6 +155,19 @@ impl<C: Clock + Send> RegistryConsumer<C> {
             .join("src")
             .join(format!("{name}-{version}-{}", &pin.archive_sha256[..8]));
         if dest.is_dir() {
+            // Re-check the cached tree: it may have been changed locally, or another
+            // archive may share the 8-hex directory name. Fail closed; never delete.
+            let tree = compute_tree_merkle_hash(&dest).map_err(prefixed)?;
+            if tree != record.source_tree_hash {
+                return Err(ctx(RegistryError::new(
+                    ErrorKind::Digest,
+                    format!(
+                        "cached source does not match `source_tree_hash`: the signed record has {}, `{}` has {tree}; remove that directory and retry",
+                        record.source_tree_hash,
+                        dest.display()
+                    ),
+                )));
+            }
             return Ok(dest);
         }
         let archive = inner

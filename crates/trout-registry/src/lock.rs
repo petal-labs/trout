@@ -59,13 +59,16 @@ impl LockFile {
                 .open(path)
             {
                 Ok(mut f) => {
-                    let lock = Self {
+                    if let Err(e) = f.write_all(token.as_bytes()) {
+                        drop(f);
+                        // Never leave an ownerless lock behind for others to wait on.
+                        let _ = fs::remove_file(path);
+                        return Err(io_err("write lock", path, e));
+                    }
+                    return Ok(Self {
                         path: path.to_path_buf(),
                         token,
-                    };
-                    f.write_all(lock.token.as_bytes())
-                        .map_err(|e| io_err("write lock", path, e))?;
-                    return Ok(lock);
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if is_stale(path) {
