@@ -675,3 +675,161 @@ fn non_ambient_effects_are_not_published() {
             .all(|e| trout_check::manifest::TroutManifest::is_ambient_effect(e))
     );
 }
+
+fn registry(dir: &Path, args: &[&str]) -> Output {
+    Command::new(trout_bin())
+        .arg("registry")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run trout registry")
+}
+
+/// Runs `trout registry keygen` and returns the printed public key.
+fn keygen(dir: &Path, file: &str) -> String {
+    let out = registry(dir, &["keygen", "--out", file]);
+    assert!(out.status.success(), "keygen failed: {}", stderr(&out));
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "keygen prints only the public key and key id:\n{text}"
+    );
+    assert!(lines[1].starts_with("key id: ") && lines[1].len() == "key id: ".len() + 64);
+    let seed = fs::read_to_string(dir.join(file)).unwrap();
+    let seed = seed.trim_end().trim_start_matches("trout-ed25519-seed:");
+    assert!(seed.len() == 44, "unexpected key file format");
+    assert!(!text.contains(seed) && !stderr(&out).contains(seed));
+    lines[0]
+        .strip_prefix("public key: ")
+        .expect("public key line")
+        .to_string()
+}
+
+fn root_policy(version: u64, root_keys: &[&str], index_key: &str) -> String {
+    let keys = root_keys
+        .iter()
+        .map(|k| format!("\"{k}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"{{
+  "registry_id": "trout:cli-test",
+  "version": {version},
+  "expires": "2027-12-31T00:00:00Z",
+  "root_keys": {{ "threshold": 2, "keys": [{keys}] }},
+  "index_keys": {{ "threshold": 1, "keys": ["{index_key}"] }},
+  "sigstore": {{ "fulcio_certs": [], "rekor_logs": [], "oidc_issuers": [] }},
+  "owners": {{}},
+  "reserved": ["std"],
+  "revoked": []
+}}
+"#
+    )
+}
+
+#[test]
+fn registry_keygen_and_root_signing() {
+    let dir = scratch("registry");
+    let pubs: Vec<String> = ["r1.key", "r2.key", "r3.key"]
+        .iter()
+        .map(|f| keygen(&dir, f))
+        .collect();
+    let index = keygen(&dir, "index.key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("r1.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // A second keygen to the same path fails and leaves the key alone.
+    let before = fs::read(dir.join("r1.key")).unwrap();
+    let again = registry(&dir, &["keygen", "--out", "r1.key"]);
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("already exists"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(fs::read(dir.join("r1.key")).unwrap(), before);
+
+    let refs: Vec<&str> = pubs.iter().map(String::as_str).collect();
+    fs::write(dir.join("policy.json"), root_policy(1, &refs, &index)).unwrap();
+    let new = registry(
+        &dir,
+        &[
+            "root",
+            "new",
+            "--policy",
+            "policy.json",
+            "--out",
+            "1.root.json",
+        ],
+    );
+    assert!(new.status.success(), "root new: {}", stderr(&new));
+    let doc = fs::read_to_string(dir.join("1.root.json")).unwrap();
+    assert!(doc.starts_with("{\"expires\":") && doc.contains("\"type\":\"trout.root.v1\""));
+
+    // Unsigned, then 1 of 3 (threshold 2): refused as a root error.
+    let check = |args: &[&str]| registry(&dir, &[&["root", "check"][..], args].concat());
+    assert!(!check(&["--root", "1.root.json"]).status.success());
+    let sign =
+        |key: &str, root: &str| registry(&dir, &["root", "sign", "--root", root, "--key", key]);
+    let s1 = sign("r1.key", "1.root.json");
+    assert!(s1.status.success(), "root sign: {}", stderr(&s1));
+    let c1 = check(&["--root", "1.root.json"]);
+    assert!(!c1.status.success());
+    assert!(stderr(&c1).contains("E0506"), "{}", stderr(&c1));
+    let s2 = sign("r3.key", "1.root.json");
+    assert!(s2.status.success(), "root sign: {}", stderr(&s2));
+    let c2 = check(&["--root", "1.root.json"]);
+    assert!(c2.status.success(), "root check: {}", stderr(&c2));
+    assert!(stdout(&c2).contains("root 1"), "{}", stdout(&c2));
+
+    // A key file readable by others is refused, without printing the key.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join("r2.key"), fs::Permissions::from_mode(0o644)).unwrap();
+        let open = sign("r2.key", "1.root.json");
+        assert!(!open.status.success());
+        assert!(stderr(&open).contains("chmod 600"), "{}", stderr(&open));
+        fs::set_permissions(dir.join("r2.key"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Root 2 rotates out r1 for a new key: it needs 2 of the old and 2 of the new keys.
+    let r4 = keygen(&dir, "r4.key");
+    let next = [refs[1], refs[2], r4.as_str()];
+    fs::write(dir.join("policy2.json"), root_policy(2, &next, &index)).unwrap();
+    assert!(
+        registry(
+            &dir,
+            &[
+                "root",
+                "new",
+                "--policy",
+                "policy2.json",
+                "--out",
+                "2.root.json"
+            ]
+        )
+        .status
+        .success()
+    );
+    for key in ["r2.key", "r4.key"] {
+        assert!(sign(key, "2.root.json").status.success());
+    }
+    let rotated = ["--root", "2.root.json", "--prev", "1.root.json"];
+    assert!(check(&["--root", "2.root.json"]).status.success());
+    let partial = check(&rotated);
+    assert!(!partial.status.success());
+    assert!(stderr(&partial).contains("E0506"), "{}", stderr(&partial));
+    assert!(sign("r1.key", "2.root.json").status.success());
+    let ok = check(&rotated);
+    assert!(ok.status.success(), "root check --prev: {}", stderr(&ok));
+    fs::remove_dir_all(&dir).unwrap();
+}

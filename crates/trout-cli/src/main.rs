@@ -4,6 +4,7 @@ mod doc_cmd;
 mod native;
 mod pkg_cmd;
 mod publish_cmd;
+mod registry_cmd;
 mod setup_cmd;
 mod spec_lock;
 
@@ -56,6 +57,7 @@ fn main() -> ExitCode {
         "fetch" => pkg_cmd::cmd_fetch(&args[1..]),
         "vendor" => pkg_cmd::cmd_vendor(&args[1..]),
         "publish" => publish_cmd::cmd_publish(&args[1..]),
+        "registry" => registry_cmd::cmd_registry(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -92,6 +94,10 @@ fn print_usage() {
          \x20 trout fetch [--manifest trout.toml] [--locked] [--offline] [--cache-dir DIR] [--json]\n\
          \x20 trout vendor [--manifest trout.toml] [-o DIR] [--locked] [--offline] [--json]\n\
          \x20 trout publish --dry-run [--json] [--out DIR] [--manifest trout.toml] [-p PKG]\n\
+         \x20 trout registry keygen --out FILE\n\
+         \x20 trout registry root new --policy FILE [--sigstore-trusted-root FILE --rekor-origin TEXT] --out N.root.json\n\
+         \x20 trout registry root sign --root N.root.json --key FILE\n\
+         \x20 trout registry root check --root N.root.json [--prev M.root.json]\n\
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\

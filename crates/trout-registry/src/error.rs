@@ -47,6 +47,8 @@ pub enum ErrorKind {
     Archive,
     /// A package cannot be published as-is, or a signed record disagrees with the local build.
     Publish,
+    /// A private key file or key variable is missing, malformed, or readable by others.
+    Key,
 }
 
 impl ErrorKind {
@@ -74,6 +76,7 @@ impl ErrorKind {
             Self::State => "E0518",
             Self::Archive => "E0519",
             Self::Publish => "E0520",
+            Self::Key => "E0521",
         }
     }
 }
@@ -141,6 +144,7 @@ mod tests {
             ErrorKind::State,
             ErrorKind::Archive,
             ErrorKind::Publish,
+            ErrorKind::Key,
         ];
         let mut codes: Vec<_> = kinds.iter().map(|k| k.code()).collect();
         codes.sort();

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod archive;
 pub mod client;
 pub mod encoding;
