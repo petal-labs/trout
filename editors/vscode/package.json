@@ -1,0 +1,126 @@
+{
+  "name": "trout-lang",
+  "displayName": "Trout",
+  "description": "Language support, formal verification proof badges, inlay hints, and quick-fixes for the Trout systems language powered by trout lsp.",
+  "version": "0.2.0",
+  "publisher": "petal-labs",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/petal-labs/trout",
+    "directory": "editors/vscode"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "trout",
+    "systems",
+    "formal verification",
+    "lsp",
+    "effects",
+    "pools"
+  ],
+  "activationEvents": [
+    "onLanguage:trout",
+    "workspaceContains:**/trout.toml"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "trout",
+        "aliases": [
+          "Trout",
+          "trout"
+        ],
+        "extensions": [
+          ".tr"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "trout",
+        "scopeName": "source.trout",
+        "path": "./syntaxes/trout.tmLanguage.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "trout",
+        "scopes": {
+          "macro": [
+            "keyword.control.directive.contract.trout"
+          ],
+          "decorator": [
+            "entity.name.tag.region.trout"
+          ]
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "trout.restartServer",
+        "title": "Trout: Restart Language Server"
+      },
+      {
+        "command": "trout.refreshProofStatus",
+        "title": "Trout: Refresh Proof Status Badges"
+      },
+      {
+        "command": "trout.verifyWorkspace",
+        "title": "Trout: Verify Active File or Workspace"
+      }
+    ],
+    "configuration": {
+      "title": "Trout",
+      "properties": {
+        "trout.server.path": {
+          "type": "string",
+          "default": "trout",
+          "description": "Path to the `trout` CLI executable used to launch `trout lsp`."
+        },
+        "trout.server.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional arguments passed after `lsp` when starting the language server."
+        },
+        "trout.proofDecorations.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Display inline proven/refuted/unknown verification decorations from `trout lsp`."
+        },
+        "trout.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable inlay hints for inferred types, @p regions, FutureFrame sizes, and proof badges."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.2",
+    "typescript": "^5.7.3"
+  }
+}

@@ -132,3 +132,29 @@ jobs:
         run: |
           cargo llvm-cov --workspace --locked --json --summary-only --output-path coverage.json
           python3 ci/quality.py --coverage coverage.json
+
+  editor-ecosystem:
+    name: Tree-sitter grammar and VS Code extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Generate and test tree-sitter-trout grammar across corpus and repo .tr files
+        working-directory: editors/tree-sitter-trout
+        run: |
+          npm ci
+          npx tree-sitter generate
+          npx tree-sitter test
+          find ../../examples ../../std ../../crates -name '*.tr' -print0 | xargs -0 npx tree-sitter parse --quiet
+          npx tree-sitter query queries/highlights.scm ../../examples/prefix_sums/prefix.spec.tr >/dev/null
+          npx tree-sitter query queries/indents.scm ../../examples/prefix_sums/prefix.tr >/dev/null
+          npx tree-sitter query queries/locals.scm ../../examples/prefix_sums/prefix.tr >/dev/null
+      - name: Compile and package VS Code extension (.vsix)
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          npm run compile
+          npx vsce package
+          test -s trout-lang-*.vsix

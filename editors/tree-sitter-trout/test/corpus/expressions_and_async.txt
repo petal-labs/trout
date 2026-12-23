@@ -1,0 +1,246 @@
+==================
+Async Scope, Try Propagation, and Await
+==================
+
+pub fn fetch_both(
+    mut tasks: TaskPool,
+    mut p: @stack,
+) -> Result[(i64, i64), FetchErr] ! Async, Net, Alloc(p) {
+    let (mut p1, mut p2) = p.try_split(512, 512)?
+    async scope(mut tasks) |s| {
+        let a = s.spawn(get_a(mut p1))
+        let b = s.spawn(get_b(mut p2))
+        s.try_join(a, b).await
+    }
+}
+
+---
+
+(source_file
+  (function_declaration
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            mode: (param_mode)
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier))))
+        (parameter
+          (named_parameter
+            mode: (param_mode)
+            name: (identifier)
+            type: (stack_pool_type))))
+      return_type: (named_type
+        path: (type_identifier)
+        arguments: (type_arguments
+          (type_argument
+            (tuple_type
+              (named_type
+                path: (type_identifier))
+              (named_type
+                path: (type_identifier))))
+          (type_argument
+            (named_type
+              path: (type_identifier)))))
+      effects: (effect_clause
+        (effect_spec
+          name: (identifier))
+        (effect_spec
+          name: (identifier))
+        (effect_spec
+          name: (identifier)
+          arg: (identifier))))
+    body: (block
+      (let_statement
+        pattern: (tuple_pattern
+          (mut_identifier_pattern
+            (identifier))
+          (mut_identifier_pattern
+            (identifier)))
+        value: (try_expression
+          expr: (call_expression
+            callee: (field_expression
+              target: (identifier)
+              field: (identifier))
+            (call_argument
+              value: (integer_literal))
+            (call_argument
+              value: (integer_literal)))))
+      (expression_statement
+        (async_scope_expression
+          pool: (call_argument
+            mode: (param_mode)
+            value: (identifier))
+          scope_var: (identifier)
+          body: (block
+            (let_statement
+              pattern: (identifier_pattern
+                (identifier))
+              value: (call_expression
+                callee: (field_expression
+                  target: (identifier)
+                  field: (identifier))
+                (call_argument
+                  value: (call_expression
+                    callee: (identifier)
+                    (call_argument
+                      mode: (param_mode)
+                      value: (identifier))))))
+            (let_statement
+              pattern: (identifier_pattern
+                (identifier))
+              value: (call_expression
+                callee: (field_expression
+                  target: (identifier)
+                  field: (identifier))
+                (call_argument
+                  value: (call_expression
+                    callee: (identifier)
+                    (call_argument
+                      mode: (param_mode)
+                      value: (identifier))))))
+            (expression_statement
+              (await_expression
+                expr: (call_expression
+                  callee: (field_expression
+                    target: (identifier)
+                    field: (identifier))
+                  (call_argument
+                    value: (identifier))
+                  (call_argument
+                    value: (identifier)))))))))))
+
+==================
+Match, Closures, Control Flow, and Overflow Operators
+==================
+
+pub fn arithmetic_and_match(x: u64, opt: Option[i64]) -> u64 {
+    let f = |a, b| a +% b -| 1 *? 2
+    let mut acc = f(x, 0xFF)
+    for i in 0..4 {
+        if i == 1 {
+            continue
+        }
+        if i == 3 {
+            break
+        }
+        acc = (acc *% 3 +| 1) as u64
+    }
+    match opt {
+        Some(-1) => 0,
+        Some(v) => acc + (v as u64),
+        None => acc,
+    }
+}
+
+---
+
+(source_file
+  (function_declaration
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier))))
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)
+              arguments: (type_arguments
+                (type_argument
+                  (named_type
+                    path: (type_identifier))))))))
+      return_type: (named_type
+        path: (type_identifier)))
+    body: (block
+      (let_statement
+        pattern: (identifier_pattern
+          (identifier))
+        value: (closure_expression
+          (identifier)
+          (identifier)
+          body: (binary_expression
+            left: (binary_expression
+              left: (identifier)
+              right: (identifier))
+            right: (binary_expression
+              left: (integer_literal)
+              right: (integer_literal)))))
+      (let_statement
+        pattern: (mut_identifier_pattern
+          (identifier))
+        value: (call_expression
+          callee: (identifier)
+          (call_argument
+            value: (identifier))
+          (call_argument
+            value: (integer_literal))))
+      (expression_statement
+        (for_expression
+          var: (identifier)
+          iterator: (binary_expression
+            left: (integer_literal)
+            right: (integer_literal))
+          body: (block
+            (expression_statement
+              (if_expression
+                condition: (binary_expression
+                  left: (identifier)
+                  right: (integer_literal))
+                consequence: (block
+                  (expression_statement
+                    (continue_expression)))))
+            (expression_statement
+              (if_expression
+                condition: (binary_expression
+                  left: (identifier)
+                  right: (integer_literal))
+                consequence: (block
+                  (expression_statement
+                    (break_expression)))))
+            (assignment_statement
+              target: (identifier)
+              value: (cast_expression
+                expr: (grouped_expression
+                  (binary_expression
+                    left: (binary_expression
+                      left: (identifier)
+                      right: (integer_literal))
+                    right: (integer_literal)))
+                type: (named_type
+                  path: (type_identifier)))))))
+      (expression_statement
+        (match_expression
+          scrutinee: (identifier)
+          (match_arm
+            pattern: (pattern_variant
+              path: (path
+                (identifier))
+              (negative_integer_pattern
+                (integer_literal)))
+            body: (integer_literal))
+          (match_arm
+            pattern: (pattern_variant
+              path: (path
+                (identifier))
+              (identifier_pattern
+                (identifier)))
+            body: (binary_expression
+              left: (identifier)
+              right: (grouped_expression
+                (cast_expression
+                  expr: (identifier)
+                  type: (named_type
+                    path: (type_identifier))))))
+          (match_arm
+            pattern: (identifier_pattern
+              (identifier))
+            body: (identifier)))))))

@@ -1,0 +1,338 @@
+==================
+Contracts with Req, Ens, Old, Forall, Exists, and Ghost
+==================
+
+pub ghost fn all_positive(xs: Slice[i64]) -> bool {
+    forall i in 0..xs.len => xs[i] > 0
+}
+
+pub fn count_down(n: i64) -> i64
+  req n >= 0
+  ens ret == 0
+  dec n
+{
+    let mut rem = n
+    while rem > 0
+      inv rem >= 0
+      dec rem
+    {
+        rem -= 1
+    }
+    rem
+}
+
+pub fn has_zero(xs: Slice[i64]) -> bool
+  ens ret == (exists i in 0..xs.len => xs[i] == 0)
+{
+    for i in 0..xs.len
+      inv 0 <= i && i <= xs.len
+    {
+        if xs[i] == 0 {
+            return true
+        }
+    }
+    false
+}
+
+---
+
+(source_file
+  (ghost_function_declaration
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)
+              arguments: (type_arguments
+                (type_argument
+                  (named_type
+                    path: (type_identifier))))))))
+      return_type: (named_type
+        path: (type_identifier)))
+    body: (block
+      (expression_statement
+        (quantifier_expression
+          var: (identifier)
+          domain: (binary_expression
+            left: (integer_literal)
+            right: (field_expression
+              target: (identifier)
+              field: (identifier)))
+          body: (binary_expression
+            left: (bracket_expression
+              target: (identifier)
+              (bracket_item
+                (identifier)))
+            right: (integer_literal))))))
+  (function_declaration
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)))))
+      return_type: (named_type
+        path: (type_identifier))
+      (contract_clause
+        expr: (binary_expression
+          left: (identifier)
+          right: (integer_literal)))
+      (contract_clause
+        expr: (binary_expression
+          left: (identifier)
+          right: (integer_literal)))
+      (contract_clause
+        expr: (identifier)))
+    body: (block
+      (let_statement
+        pattern: (mut_identifier_pattern
+          (identifier))
+        value: (identifier))
+      (expression_statement
+        (while_expression
+          condition: (binary_expression
+            left: (identifier)
+            right: (integer_literal))
+          (contract_clause
+            expr: (binary_expression
+              left: (identifier)
+              right: (integer_literal)))
+          (contract_clause
+            expr: (identifier))
+          body: (block
+            (assignment_statement
+              target: (identifier)
+              value: (integer_literal)))))
+      (expression_statement
+        (identifier))))
+  (function_declaration
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)
+              arguments: (type_arguments
+                (type_argument
+                  (named_type
+                    path: (type_identifier))))))))
+      return_type: (named_type
+        path: (type_identifier))
+      (contract_clause
+        expr: (binary_expression
+          left: (identifier)
+          right: (grouped_expression
+            (quantifier_expression
+              var: (identifier)
+              domain: (binary_expression
+                left: (integer_literal)
+                right: (field_expression
+                  target: (identifier)
+                  field: (identifier)))
+              body: (binary_expression
+                left: (bracket_expression
+                  target: (identifier)
+                  (bracket_item
+                    (identifier)))
+                right: (integer_literal)))))))
+    body: (block
+      (expression_statement
+        (for_expression
+          var: (identifier)
+          iterator: (binary_expression
+            left: (integer_literal)
+            right: (field_expression
+              target: (identifier)
+              field: (identifier)))
+          (contract_clause
+            expr: (binary_expression
+              left: (binary_expression
+                left: (integer_literal)
+                right: (identifier))
+              right: (binary_expression
+                left: (identifier)
+                right: (field_expression
+                  target: (identifier)
+                  field: (identifier)))))
+          body: (block
+            (expression_statement
+              (if_expression
+                condition: (binary_expression
+                  left: (bracket_expression
+                    target: (identifier)
+                    (bracket_item
+                      (identifier)))
+                  right: (integer_literal))
+                consequence: (block
+                  (expression_statement
+                    (return_expression
+                      (boolean_literal)))))))))
+      (expression_statement
+        (boolean_literal)))))
+
+==================
+Stack Pool Allocation, Old Contract, and Region Annotation
+==================
+
+@rlimit(200000)
+pub fn grow(mut p: @stack, n: usize) -> Slice[i64] @p ! Alloc(p)
+  req p.remaining() >= layout_of[i64](n)
+  ens p.remaining() <= old(p.remaining())
+{
+    pool scratch = StackPool::fixed(4096)
+    let mut out = p.alloc_slice[i64](n, 0)
+    out.freeze()
+}
+
+---
+
+(source_file
+  (function_declaration
+    (attribute
+      name: (identifier)
+      (integer_literal))
+    (visibility)
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            mode: (param_mode)
+            name: (identifier)
+            type: (stack_pool_type)))
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)))))
+      return_type: (named_type
+        path: (type_identifier)
+        arguments: (type_arguments
+          (type_argument
+            (named_type
+              path: (type_identifier))))
+        region: (inline_region_annotation
+          region: (identifier)))
+      effects: (effect_clause
+        (effect_spec
+          name: (identifier)
+          arg: (identifier)))
+      (contract_clause
+        expr: (binary_expression
+          left: (call_expression
+            callee: (field_expression
+              target: (identifier)
+              field: (identifier)))
+          right: (call_expression
+            callee: (bracket_expression
+              target: (identifier)
+              (bracket_item
+                (identifier)))
+            (call_argument
+              value: (identifier)))))
+      (contract_clause
+        expr: (binary_expression
+          left: (call_expression
+            callee: (field_expression
+              target: (identifier)
+              field: (identifier)))
+          right: (old_expression
+            expr: (call_expression
+              callee: (field_expression
+                target: (identifier)
+                field: (identifier)))))))
+    body: (block
+      (pool_statement
+        name: (identifier)
+        value: (call_expression
+          callee: (scoped_path
+            (identifier)
+            (identifier))
+          (call_argument
+            value: (integer_literal))))
+      (let_statement
+        pattern: (mut_identifier_pattern
+          (identifier))
+        value: (call_expression
+          callee: (bracket_expression
+            target: (field_expression
+              target: (identifier)
+              field: (identifier))
+            (bracket_item
+              (identifier)))
+          (call_argument
+            value: (identifier))
+          (call_argument
+            value: (integer_literal))))
+      (expression_statement
+        (call_expression
+          callee: (field_expression
+            target: (identifier)
+            field: (identifier)))))))
+
+==================
+Same-line Region vs Next-line Attribute in Spec
+==================
+
+spec mem.ops {
+    pub fn slice_of(mut p: @stack) -> Slice[i64] @p ! Alloc(p)
+    @unverified
+    pub fn raw_id(x: i64) -> i64
+}
+
+---
+
+(source_file
+  (spec_declaration
+    name: (path
+      (identifier)
+      (identifier))
+    body: (spec_body
+      (spec_member
+        (function_signature_item
+          (visibility)
+          (function_signature
+            name: (identifier)
+            parameters: (parameter_list
+              (parameter
+                (named_parameter
+                  mode: (param_mode)
+                  name: (identifier)
+                  type: (stack_pool_type))))
+            return_type: (named_type
+              path: (type_identifier)
+              arguments: (type_arguments
+                (type_argument
+                  (named_type
+                    path: (type_identifier))))
+              region: (inline_region_annotation
+                region: (identifier)))
+            effects: (effect_clause
+              (effect_spec
+                name: (identifier)
+                arg: (identifier))))))
+      (spec_member
+        (function_signature_item
+          (attribute
+            name: (identifier))
+          (visibility)
+          (function_signature
+            name: (identifier)
+            parameters: (parameter_list
+              (parameter
+                (named_parameter
+                  name: (identifier)
+                  type: (named_type
+                    path: (type_identifier)))))
+            return_type: (named_type
+              path: (type_identifier))))))))

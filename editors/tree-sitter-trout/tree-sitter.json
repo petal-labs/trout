@@ -1,0 +1,39 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/config.schema.json",
+  "grammars": [
+    {
+      "name": "trout",
+      "camelcase": "Trout",
+      "title": "Trout",
+      "scope": "source.trout",
+      "file-types": [
+        "tr"
+      ],
+      "highlights": "queries/highlights.scm",
+      "indents": "queries/indents.scm",
+      "locals": "queries/locals.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.2.0",
+    "license": "Apache-2.0",
+    "description": "Tree-sitter grammar for the Trout systems language (Spec v0.2)",
+    "authors": [
+      {
+        "name": "Trout Contributors"
+      }
+    ],
+    "links": {
+      "repository": "https://github.com/petal-labs/trout"
+    }
+  },
+  "bindings": {
+    "c": false,
+    "go": false,
+    "node": false,
+    "python": false,
+    "rust": false,
+    "swift": false,
+    "zig": false
+  }
+}
