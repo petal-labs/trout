@@ -979,3 +979,145 @@ fn edit_writes_registry_dep_without_registry_key() {
     assert!(!entry.contains("registry"));
     assert_eq!(parse_dep(&entry).unwrap().source, public_registry());
 }
+
+const REG_ARCHIVE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REG_RECORD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn registry_locked_package() -> trout_check::pkg::LockedPackage {
+    trout_check::pkg::LockedPackage {
+        name: "trout-hello".into(),
+        version: "0.1.0".into(),
+        source: "registry+trout:public".into(),
+        path: None,
+        rev: None,
+        tag: None,
+        registry: Some(trout_check::pkg::mvs::RegistryPin {
+            registry_id: "trout:public".into(),
+            record_sha256: REG_RECORD.into(),
+            archive_sha256: REG_ARCHIVE.into(),
+        }),
+        source_hash: "sha256:1111".into(),
+        spec_closure_hash: "sha256:2222".into(),
+        proof_bundle_hash: None,
+        allow_effects: vec![],
+        trusted: false,
+        ffi_libs: vec![],
+        dependencies: vec![],
+    }
+}
+
+#[test]
+fn lock_v2_registry_entry_roundtrips() {
+    let lock = Lockfile::from_packages(vec![registry_locked_package()]);
+    assert_eq!(lock.version, 2);
+    let text = lock.to_toml();
+    assert!(text.contains("version = 2\n"), "{text}");
+    assert!(
+        text.contains("source = \"registry+trout:public\""),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("record_sha256 = \"{REG_RECORD}\"")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("archive_sha256 = \"{REG_ARCHIVE}\"")),
+        "{text}"
+    );
+    assert_eq!(Lockfile::parse_toml(&text).unwrap(), lock);
+
+    let other = "c".repeat(64);
+    for (old, label) in [(REG_RECORD, "record"), (REG_ARCHIVE, "archive")] {
+        let tampered = text.replace(old, &other);
+        let err = Lockfile::parse_toml(&tampered).unwrap_err();
+        assert_eq!(err.code, "L0201", "{label}: {}", err.message);
+        assert!(
+            err.message.contains("integrity hash mismatch"),
+            "{label}: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn v1_lock_reads_and_rewrites_as_v2_unchanged() {
+    let v1 = r#"# Trout Lockfile v1 (auto-generated — do not edit manually)
+version = 1
+resolver = "mvs-v1"
+lock_hash = "sha256:f8f977b2ed1e26ab52285dab02dd8bc56470ec071d2ee2f9ecaee64fb7c4fb5e"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = "path"
+path = "../app"
+source_hash = "sha256:aaaa"
+spec_closure_hash = "sha256:bbbb"
+allow_effects = ["Clock"]
+trusted = false
+ffi_libs = []
+dependencies = ["gitdep 1.2.0"]
+
+[[package]]
+name = "gitdep"
+version = "1.2.0"
+source = "git+https://example.invalid/gitdep.git#0123456789abcdef0123456789abcdef01234567"
+rev = "0123456789abcdef0123456789abcdef01234567"
+tag = "v1.2.0"
+source_hash = "sha256:cccc"
+spec_closure_hash = "sha256:dddd"
+proof_bundle_hash = "sha256:eeee"
+allow_effects = []
+trusted = true
+ffi_libs = []
+dependencies = []
+"#;
+    let lock = Lockfile::parse_toml(v1).unwrap();
+    assert!(lock.packages.iter().all(|p| p.registry.is_none()));
+    let rewritten = lock.to_toml();
+    assert!(rewritten.contains("\nversion = 2\n"), "{rewritten}");
+    // Every path and git package line survives byte-for-byte (package `version` lines included).
+    let pkg_lines = |text: &str| -> Vec<String> {
+        text.split("[[package]]")
+            .skip(1)
+            .flat_map(|b| b.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    };
+    assert_eq!(pkg_lines(&rewritten), pkg_lines(v1));
+    // The rewritten lock parses back to the same content.
+    assert_eq!(Lockfile::parse_toml(&rewritten).unwrap(), lock);
+}
+
+#[test]
+fn lock_version_3_refused() {
+    let text = Lockfile::from_packages(vec![registry_locked_package()])
+        .to_toml()
+        .replace("version = 2\n", "version = 3\n");
+    let err = Lockfile::parse_toml(&text).unwrap_err();
+    assert_eq!(err.code, "E0172");
+    assert!(err.message.contains("newer trout"), "{}", err.message);
+}
+
+#[test]
+fn registry_entry_requires_both_digests() {
+    let text = Lockfile::from_packages(vec![registry_locked_package()]).to_toml();
+    let record_line = format!("record_sha256 = \"{REG_RECORD}\"\n");
+    let archive_line = format!("archive_sha256 = \"{REG_ARCHIVE}\"\n");
+    let cases = [
+        ("missing record", text.replace(&record_line, "")),
+        ("missing archive", text.replace(&archive_line, "")),
+        ("short record", text.replace(REG_RECORD, "abc123")),
+        (
+            "non-hex archive",
+            text.replace(REG_ARCHIVE, &"z".repeat(64)),
+        ),
+        (
+            "prefixed archive",
+            text.replace(REG_ARCHIVE, &format!("sha256:{REG_ARCHIVE}")),
+        ),
+    ];
+    for (label, bad) in cases {
+        let err = Lockfile::parse_toml(&bad).unwrap_err();
+        assert_eq!(err.code, "E0171", "{label}: {}", err.message);
+    }
+}

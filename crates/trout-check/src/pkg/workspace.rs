@@ -637,6 +637,7 @@ pub fn resolve_workspace(
             path: rel_path.clone(),
             rev: rel.rev.clone(),
             tag: rel.tag.clone(),
+            registry: rel.registry.clone(),
             source_hash: source_hash.clone(),
             spec_closure_hash: spec_closure_hash.clone(),
             proof_bundle_hash: proof_bundle_hash.clone(),
@@ -1220,6 +1221,7 @@ impl FsGitProvider {
             source_key,
             rev,
             tag,
+            registry: None,
             deps,
         })
     }

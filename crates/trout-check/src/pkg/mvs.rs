@@ -23,6 +23,11 @@ pub enum PinKind {
         canonical_dir: String,
         version_req: Option<VersionReq>,
     },
+    /// Minimum compatible SemVer requirement served by a package registry.
+    Registry {
+        registry_id: String,
+        version_req: VersionReq,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +37,14 @@ pub struct MvsEdge {
     pub pin: PinKind,
 }
 
+/// Registry digests a resolved registry release is pinned to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryPin {
+    pub registry_id: String,
+    pub record_sha256: String,
+    pub archive_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateRelease {
     pub package: String,
@@ -39,6 +52,7 @@ pub struct CandidateRelease {
     pub source_key: String,
     pub rev: Option<String>,
     pub tag: Option<String>,
+    pub registry: Option<RegistryPin>,
     pub deps: Vec<MvsEdge>,
 }
 
@@ -307,7 +321,10 @@ fn apply_edge<P: PackageProvider>(
             }
             Ok(())
         }
-        PinKind::MinVersion(req) => {
+        PinKind::MinVersion(req)
+        | PinKind::Registry {
+            version_req: req, ..
+        } => {
             if let Some(existing) = state.get_mut(&edge.package) {
                 // Verify major compatibility
                 if existing.selected.version.major != req.min.major {
@@ -511,6 +528,7 @@ mod tests {
                     source_key: src,
                     rev: Some(format!("rev_{pkg}_{ver}")),
                     tag: Some(format!("v{ver}")),
+                    registry: None,
                     deps,
                 });
         }
@@ -801,6 +819,7 @@ mod tests {
                 source_key: "path:/loc".into(),
                 rev: None,
                 tag: None,
+                registry: None,
                 deps: vec![],
             }],
         );
