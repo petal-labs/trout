@@ -1562,7 +1562,7 @@ fn collect_dep_edges(
                     });
                 }
             }
-            DependencySource::Registry => {
+            DependencySource::Registry { .. } => {
                 // Check if vendored or locked; otherwise diagnose v0.3 registry placeholder
                 if let Some(vend) = provider.vendor_index.get(&target_name).cloned() {
                     edges.push(MvsEdge {

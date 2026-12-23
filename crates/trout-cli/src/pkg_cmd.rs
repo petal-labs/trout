@@ -222,7 +222,9 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
-            DependencySource::Registry
+            DependencySource::Registry {
+                registry_id: trout_check::manifest::PUBLIC_REGISTRY_ID.to_string(),
+            }
         }
     };
 

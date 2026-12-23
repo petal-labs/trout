@@ -404,7 +404,7 @@ fn registry_dependencies(manifest: &TroutManifest) -> Vec<String> {
         .dependencies
         .values()
         .chain(manifest.dev_dependencies.values())
-        .filter(|d| d.source == DependencySource::Registry)
+        .filter(|d| matches!(d.source, DependencySource::Registry { .. }))
         .map(|d| d.alias.clone())
         .collect()
 }

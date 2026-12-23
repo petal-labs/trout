@@ -25,7 +25,7 @@ pub fn format_dep_entry(spec: &DependencySpec) -> String {
             }
         }
         DependencySource::Workspace => fields.push("workspace = true".to_string()),
-        DependencySource::Registry => {}
+        DependencySource::Registry { .. } => {} // public registry is implied
     }
     if !spec.allow_effects.is_empty() {
         let mut effs = spec.allow_effects.clone();

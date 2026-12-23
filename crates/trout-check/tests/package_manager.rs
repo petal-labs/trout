@@ -913,3 +913,63 @@ fn workspace_dep_found_through_member_package_keeps_entry_package_name() {
     let aliases = resolve_member_alias("ws_pkg_key", ws_dep, member, "log", "logger");
     assert_eq!(aliases["l"], "logger");
 }
+
+fn parse_dep(dep_line: &str) -> Result<trout_check::DependencySpec, trout_check::ManifestError> {
+    let toml =
+        format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dep_line}\n");
+    TroutManifest::parse_toml(&toml).map(|m| m.dependencies["foo"].clone())
+}
+
+fn public_registry() -> trout_check::DependencySource {
+    trout_check::DependencySource::Registry {
+        registry_id: "trout:public".to_string(),
+    }
+}
+
+#[test]
+fn version_only_dep_is_public_registry() {
+    assert_eq!(
+        parse_dep("foo = \"^1.2.0\"").unwrap().source,
+        public_registry()
+    );
+    assert_eq!(
+        parse_dep("foo = { version = \"1.2.0\" }").unwrap().source,
+        public_registry()
+    );
+}
+
+#[test]
+fn registry_key_public_accepted() {
+    let spec = parse_dep("foo = { version = \"1.2.0\", registry = \"trout:public\" }").unwrap();
+    assert_eq!(spec.source, public_registry());
+}
+
+#[test]
+fn other_registry_refused() {
+    let err = parse_dep("foo = { version = \"1.2.0\", registry = \"acme:private\" }").unwrap_err();
+    assert_eq!(err.code, "E0170");
+    assert!(
+        err.message.contains("only trout:public is supported"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn registry_key_with_path_refused() {
+    for line in [
+        "foo = { registry = \"trout:public\", path = \"../foo\" }",
+        "foo = { registry = \"trout:public\", git = \"https://example.com/foo\", tag = \"v1\" }",
+    ] {
+        assert!(parse_dep(line).is_err(), "{line}");
+    }
+}
+
+#[test]
+fn edit_writes_registry_dep_without_registry_key() {
+    let spec = parse_dep("foo = { version = \"1.2.0\", registry = \"trout:public\" }").unwrap();
+    let entry = trout_check::pkg::edit::format_dep_entry(&spec);
+    assert_eq!(entry, "foo = { version = \"1.2.0\" }");
+    assert!(!entry.contains("registry"));
+    assert_eq!(parse_dep(&entry).unwrap().source, public_registry());
+}

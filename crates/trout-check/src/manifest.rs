@@ -26,9 +26,14 @@ pub enum DependencySource {
         tag: Option<String>,
     },
     Workspace,
-    /// Forward-compatible placeholder for v0.3 sparse/OCI registries.
-    Registry,
+    /// A package from a registry, identified by registry id (only `trout:public` today).
+    Registry {
+        registry_id: String,
+    },
 }
+
+/// The id of the public Trout registry, the only registry a dependency may name.
+pub const PUBLIC_REGISTRY_ID: &str = "trout:public";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencySpec {
@@ -115,6 +120,7 @@ struct RawDepBuilder {
     rev: Option<String>,
     tag: Option<String>,
     workspace: bool,
+    registry: Option<String>,
     allow_effects: Vec<String>,
 }
 
@@ -134,6 +140,26 @@ impl RawDepBuilder {
                     self.alias
                 ),
             ));
+        }
+        if let Some(reg) = &self.registry {
+            if source_count > 0 {
+                return Err(manifest_error(
+                    self.line,
+                    format!(
+                        "dependency `{}` cannot combine `registry` with `path`, `git`, or `workspace`",
+                        self.alias
+                    ),
+                ));
+            }
+            if reg != PUBLIC_REGISTRY_ID {
+                return Err(ManifestError {
+                    code: "E0170",
+                    message: format!(
+                        "trout.toml:{}: dependency `{}` names registry `{reg}`; only {PUBLIC_REGISTRY_ID} is supported",
+                        self.line, self.alias
+                    ),
+                });
+            }
         }
         if self.rev.is_some() && self.tag.is_some() {
             return Err(manifest_error(
@@ -173,7 +199,9 @@ impl RawDepBuilder {
         } else if self.workspace {
             DependencySource::Workspace
         } else if self.version.is_some() {
-            DependencySource::Registry
+            DependencySource::Registry {
+                registry_id: PUBLIC_REGISTRY_ID.to_string(),
+            }
         } else {
             return Err(manifest_error(
                 self.line,
@@ -624,7 +652,9 @@ fn parse_inline_dep(
             alias: alias.to_string(),
             package: None,
             version: Some(ver),
-            source: DependencySource::Registry,
+            source: DependencySource::Registry {
+                registry_id: PUBLIC_REGISTRY_ID.to_string(),
+            },
             allow_effects: Vec::new(),
             line,
         });
@@ -669,6 +699,7 @@ fn set_dep_field(
         "git" => b.git = Some(parse_toml_string(value, line)?),
         "rev" => b.rev = Some(parse_toml_string(value, line)?),
         "tag" => b.tag = Some(parse_toml_string(value, line)?),
+        "registry" => b.registry = Some(parse_toml_string(value, line)?),
         "workspace" => {
             b.workspace = value
                 .parse()
@@ -1295,7 +1326,12 @@ path = "a\"b\\c"
 allow_effects = ["IO"]
 "#;
         let ms = TroutManifest::parse_toml(sub).unwrap();
-        assert_eq!(ms.dependencies["reg"].source, DependencySource::Registry);
+        assert_eq!(
+            ms.dependencies["reg"].source,
+            DependencySource::Registry {
+                registry_id: PUBLIC_REGISTRY_ID.to_string()
+            }
+        );
         assert_eq!(ms.dependencies["sub_dep"].target_package_name(), "real_pkg");
         assert_eq!(
             ms.workspace.as_ref().unwrap().dependencies["ws_dep"].source,
