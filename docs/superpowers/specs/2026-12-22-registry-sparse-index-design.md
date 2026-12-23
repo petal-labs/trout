@@ -288,3 +288,15 @@ certs added to the root). Other formats are out of scope for #31.
 - Internal module layout of `trout-registry`.
 - Size limits for fetched documents, and `curl` flags.
 - Whether the protocol doc also gets an mdBook page (the book is CI-built).
+
+## Implementation notes
+
+- Sigstore target confirmed at plan time: the public-good default is still a v0.3 bundle
+  on Rekor v1, so v1 verifies the inclusion proof, the signed checkpoint and the SET (for
+  the integrated time). TSA and Rekor v2 are out of scope.
+- The leaf identity may be one URI (workflow) or one email SAN. Owner patterns still decide
+  authorization, and a workflow pattern never matches an email. This lets a real Sigstore
+  staging bundle exercise every verification step in tests.
+- Diagnostics use `E0500`–`E0518`.
+- Origin failover: a file is absent only if at least one origin answered "not found";
+  if every origin failed, the transport error is reported.

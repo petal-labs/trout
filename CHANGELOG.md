@@ -2,6 +2,13 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- **Phase 17 (#31) — Signed sparse HTTPS registry protocol and portable package identity (see [docs/registry-v0.3.md](docs/registry-v0.3.md)):**
+  - Added the `trout-registry` crate: versioned protocol v1 with canonical-JSON documents, a root/index/publisher trust model (Ed25519 threshold roots with double-signed rotation, Ed25519 index keys for version lists and yanks, Sigstore keyless release signing), and a client that resolves packages from static files alone.
+  - Package identity is a logical registry ID plus a canonical name (`[a-z][a-z0-9-]*`, rejected rather than folded). Lock inputs carry no URLs, and index-signed blob routes let hosting move without re-signing.
+  - Verifies Sigstore v0.3 bundles (Fulcio chain, workflow identity and OIDC issuer, Rekor v1 inclusion proof, signed checkpoint and signed entry timestamp) and authorizes publishers per package over signing-time windows, so ownership transfers keep earlier releases valid.
+  - Rejects rollback, equivocation, expiry, dropped or rewritten versions, substitution and revoked releases; yanks hide versions from new resolution while locked and offline builds keep working. Diagnostics use codes `E0500`–`E0518`.
+  - Ships a deterministic example feed, fixture interoperability tests and a real Sigstore staging bundle check, and adds `trout-registry` to the 85% coverage gate.
+
 - **Phase 18 — Async Effect Polymorphism (`!E + Async`) & Cross-OS Binary Linking (see [docs/spec-v0.3.md](docs/spec-v0.3.md)):**
   - Lifted v0.1/v0.2's sync-only restriction on effect polymorphism (`[!E]`) in `trout-check`, `trout-mir`, and `trout-db`: unbounded `[!E]` and async-bounded `[!E: Async]` higher-order combinators (including `std::slice::map_slice`, retry combinators, nested combinators, and named function references) now specialize cleanly for both pure/sync callbacks and `! Async` callbacks (both sequentially and inside `async scope` with disjoint subpool enforcement `E0305` and completion-before-reclaim cancellation), while strictly synchronous callbacks (`E0316`) and sync-bounded `[!E: Sync]` generics (`E0313`) remain statically enforced.
   - Extended static `FutureFrame` layout calculation (`trout-check::layout`) and incremental Proof-vs-Layout separation (`trout-db`) so editing an async callback callee or polymorphic combinator rebuilds `<fn>[!Async]` and caller `FutureFrame` layouts with zero invalidation of cached caller proofs, while pure callers incur zero `FutureFrame` overhead.

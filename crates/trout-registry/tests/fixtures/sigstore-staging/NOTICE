@@ -1,0 +1,7 @@
+Real Sigstore staging bundle used to check wire-format compatibility.
+
+`artifact.txt` and `artifact.txt.sigstore.json` are `test/assets/bundle_v3.txt` and
+`test/assets/bundle_v3.txt.sigstore` from sigstore-python (Apache-2.0,
+https://github.com/sigstore/sigstore-python). `fulcio_chain.b64` and `rekor_key.b64` are
+the first Fulcio CA chain and the `rekor.sigstage.dev` log key from that project's
+staging `trusted_root.json`.

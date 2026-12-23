@@ -1,0 +1,281 @@
+# Trout Registry Protocol v1 (Trout v0.3)
+
+This document specifies the static, signed, sparse HTTPS registry that Trout clients read
+packages from. Anyone can host or mirror the files; only the registry root decides who may
+publish each package name. The reference implementation is
+[`crates/trout-registry`](../crates/trout-registry). A complete example feed lives in
+[`crates/trout-registry/tests/fixtures/feed`](../crates/trout-registry/tests/fixtures/feed).
+
+The protocol does not depend on OCI or private authentication.
+
+> A signature authenticates bytes. It grants no effects, FFI privileges or proof status.
+> Capability grants and `[trust]` approvals stay in the consuming project's root manifest.
+
+## 1. Identity
+
+| Concept | Definition |
+| --- | --- |
+| Registry ID | A logical `<namespace>:<name>` string, for example `trout:public`. Never a URL. |
+| Package identity | Registry ID plus canonical package name. |
+| Release identity | Package identity, version, and the SHA-256 of the release record bytes. |
+| Lock input | `registry_id`, `name`, `version`, `record_sha256`, `archive_sha256`. No URLs. |
+
+Moving the registry to new hosting changes none of these values, so lockfiles stay
+byte-identical and releases never need to be re-signed.
+
+### Package names
+
+A canonical name matches `[a-z][a-z0-9-]*`, is 1–64 bytes long, and contains no trailing
+`-` and no `--`. Uppercase letters, `_`, `.` and non-ASCII characters are **rejected, not
+folded**, so every package has exactly one spelling and no two names can collide after
+normalization.
+
+The Trout import identifier replaces `-` with `_` (`trout-http` → `trout_http`). Because `_`
+cannot appear in a name, the mapping is one-to-one.
+
+`std`, `core` and `trout` can never be published. The root can reserve more names.
+
+### Versions
+
+Versions are canonical SemVer (`MAJOR.MINOR.PATCH`, optional pre-release, no build
+metadata, no `v` prefix). A `(name, version)` pair is never reused, even after a yank or a
+revocation.
+
+## 2. Files
+
+All paths are relative to the registry base URL and are fetched with a plain HTTPS `GET`.
+Clients send `If-None-Match` and `If-Modified-Since` when they hold a verified copy; a
+`304 Not Modified` reuses that copy, which is re-verified (including expiry) before use.
+
+```text
+registry.json                           bootstrap and routing        (index-signed)
+registry.json.sig
+root/<N>.root.json                      root chain, N = 1, 2, ...    (root-signed)
+root/<N>.root.json.sig
+index/<prefix>/<name>.json              version list                 (index-signed)
+index/<prefix>/<name>.json.sig
+releases/<name>/<version>.json          immutable release record
+releases/<name>/<version>.sigstore.json Sigstore bundle over the record bytes
+blobs/sha256/<hh>/<hex>                 archives and proof manifests, by digest
+```
+
+`<prefix>` follows the cargo sparse layout: `1` for one-letter names, `2` for two letters,
+`3/<c0>` for three, and `<c0c1>/<c2c3>` otherwise. For example `trout-http` lives at
+`index/tr/ou/trout-http.json`. `<hh>` is the first two hex digits of the digest.
+
+Path segments contain only ASCII letters, digits, `.`, `-` and `_`; `.` and `..` segments
+are refused.
+
+## 3. Canonical documents and signed bytes
+
+Every JSON document is canonical:
+
+- UTF-8; object keys sorted bytewise; no insignificant whitespace;
+- integers only (no fractions or exponents), within the signed and unsigned 64-bit range;
+- no duplicate keys; strings escape only `"`, `\` and control characters
+  (`\b \f \n \r \t`, otherwise `\u00xx` with lowercase hex);
+- exactly one trailing `\n`.
+
+Clients parse the document, re-serialize it, and reject it unless the bytes are identical.
+Signatures always cover **the exact file bytes**.
+
+Every signed document carries:
+
+| Field | Meaning |
+| --- | --- |
+| `type` | Document type, the signature domain separator (`trout.root.v1`, `trout.registry.v1`, `trout.index.v1`, `trout.release.v1`). |
+| `format` | Integer format version. This client supports `1`. A higher value is an error. |
+| `registry_id` | The registry the document belongs to. A mismatch is a substitution error. |
+| `critical` | Optional list of field names the reader must understand. |
+
+**Compatibility rule.** Unknown fields are ignored unless they are named in `critical`. A
+client that meets an unknown critical field, a higher `format`, or a higher `protocol`
+refuses the document and asks the user to upgrade.
+
+### Ed25519 signature files
+
+A `.sig` file is canonical JSON:
+
+```json
+{"signatures":[{"keyid":"<hex SHA-256 of the raw 32-byte key>","sig":"<base64>"}]}
+```
+
+A document verifies when at least `threshold` **distinct** keys from the relevant key set
+have a valid strict Ed25519 signature over the document bytes.
+
+Timestamps are `YYYY-MM-DDTHH:MM:SSZ` (UTC). Binary values are padded standard base64.
+Digests are lowercase hex SHA-256.
+
+## 4. Roles
+
+| Role | Keys | Signs | Compromise impact |
+| --- | --- | --- | --- |
+| Root | Ed25519, threshold *t* of *n*, kept offline | `root/<N>.root.json` | Full control; recovered out of band. |
+| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists, yanks | Can withhold, delay or yank, but cannot authorize a publisher, forge a release or undo a revocation. |
+| Publisher | Sigstore keyless (Fulcio certificate + Rekor) | Release records | Limited to names and time windows the root authorizes. |
+
+## 5. Documents
+
+### 5.1 Root (`trout.root.v1`)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `version` | int ≥ 1 | Position in the root chain. |
+| `expires` | time | After this, online clients refuse the root. |
+| `root_keys`, `index_keys` | `{threshold, keys: [base64 Ed25519]}` | Key sets. |
+| `sigstore.fulcio_certs` | [base64 DER] | Fulcio CA certificates (roots and intermediates). |
+| `sigstore.rekor_logs` | [`{origin, public_key}`] | Trusted Rekor logs: checkpoint origin line and PKIX DER key. |
+| `sigstore.oidc_issuers` | [string] | Accepted OIDC issuers. |
+| `owners` | `{name: [{identity, not_before, not_after}]}` | Publisher authorizations. `not_after` may be `null`. |
+| `reserved` | [name] | Names that may never be published. |
+| `revoked` | [`{name, version, record_sha256, reason}`] | Emergency revocations. |
+
+**Rotation.** Root `N+1` must be signed by a threshold of root `N`'s root keys **and** a
+threshold of its own root keys, and must name the same registry. Clients walk
+`root/<N+1>.root.json` forward until it is not found, never skip a version and never go
+backwards.
+
+**Owner identities.** `identity` is a Fulcio subject-alternative-name pattern. A single `*`
+is allowed only after the last `@`, so the repository and workflow path always match
+exactly:
+
+```text
+https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags/v*
+```
+
+A release is authorized when its certificate identity matches an authorization for its
+package **and** the authenticated signing time lies in `[not_before, not_after)`.
+
+### 5.2 Bootstrap (`trout.registry.v1`)
+
+| Field | Meaning |
+| --- | --- |
+| `generation` | Monotonic counter. |
+| `expires` | Expiry of this bootstrap. |
+| `protocol` | Protocol version; this document describes `1`. |
+| `root_version` | Root version the registry expects. A client that cannot verify that root fails. |
+| `blob_routes` | `{prefix: "https://.../"}`: an index-signed, replaceable download map. `prefix` is a lowercase hex digest prefix or `*`; the longest match wins. A blob is fetched from `<base>sha256/<hh>/<hex>`. Without a match, blobs come from the relative `blobs/` path. |
+
+Routes affect where bytes are downloaded, never what they are: every blob is checked
+against the digest and size in its signed release record.
+
+### 5.3 Version list (`trout.index.v1`)
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Canonical package name; must match the path it was served from. |
+| `generation`, `expires` | As for the bootstrap. |
+| `versions` | `[{version, record_sha256, yanked, yank_reason}]`, every version ever accepted. |
+
+Only `yanked` and `yank_reason` may change between generations. Dropping a previously seen
+version or changing its `record_sha256` is rejected.
+
+### 5.4 Release record (`trout.release.v1`)
+
+| Field | Meaning |
+| --- | --- |
+| `name`, `version` | Release coordinates. |
+| `dependencies` | `[{registry_id, name, req}]`. Only same-registry dependencies are valid in v0.3. |
+| `archive` | `{sha256, size}` of the source archive blob. |
+| `source_tree_hash` | `sha256:<hex>` Merkle hash of the source tree, as in `trout.lock`. |
+| `spec_closure_hash` | `sha256:<hex>` transitive spec closure, as in `trout.lock`. |
+| `proof_manifest` | `{sha256, size}` of bundled proof certificates, or `null` for explicit absence. |
+| `toolchain`, `verifier_profile` | Toolchain and verifier profile that produced the release. |
+| `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...). |
+| `ffi` | Sorted native libraries; requires the `FFI` effect. |
+| `unverified` | Sorted `@unverified` module paths. |
+| `proof_counts` | `{obligations, proved, trusted_exemptions}`. Exemptions are never counted as proved; `proved + trusted_exemptions ≤ obligations`. |
+
+Publisher proof counts are statements, not proof: consumers check bundled certificates
+locally and run `trout-verify` for anything uncovered (see #30).
+
+## 6. Release signatures (Sigstore)
+
+Release records are signed with Sigstore keyless signing. The client supports the
+public-good default: a bundle with media type
+`application/vnd.dev.sigstore.bundle.v0.3+json`, a leaf `certificate`, a `messageSignature`,
+and a Rekor v1 `hashedrekord` 0.0.1 entry. To verify record bytes `R` with bundle `B`:
+
+1. `B.messageSignature.messageDigest` is `SHA2_256` and equals SHA-256(`R`).
+2. Select a log entry whose `logId.keyId` (SHA-256 of the log's PKIX key) belongs to a
+   trusted Rekor log.
+3. The signed entry timestamp verifies with the log key over the canonical JSON
+   `{"body":…,"integratedTime":…,"logID":"<hex>","logIndex":…}`. It authenticates
+   `integratedTime`, which is the signing time used everywhere below. A missing SET fails.
+4. The RFC 6962 inclusion proof recomputes `rootHash` from SHA-256(`0x00` ‖ body). A
+   missing proof fails.
+5. The checkpoint is a signed note whose first line equals the log's origin, whose size and
+   root equal the proof's, and which carries a signature line
+   `— <name> <base64(keyhint ‖ ECDSA signature)>` where `keyhint` is the first four bytes
+   of the log ID.
+6. The entry body is a `hashedrekord` for SHA-256(`R`), the bundle's signature and the
+   bundle's certificate.
+7. The leaf certificate chains to a self-signed Fulcio CA in the root, with every
+   certificate valid at the signing time; CA certificates must be marked as CAs.
+8. The leaf has the code-signing extended key usage, exactly one URI or email identity, and
+   an OIDC issuer (extension `1.3.6.1.4.1.57264.1.8`, or legacy `.1.1`) listed in the root.
+9. The signature over `R` verifies with the leaf key.
+10. The identity is authorized for the package at the signing time (§5.1), the release is
+    not revoked, and the record's `registry_id`, `name`, `version` and SHA-256 match what
+    the version list or lockfile named.
+
+Rekor v2 entries and timestamp-authority signing times are not accepted by protocol v1.
+
+## 7. Freshness, rollback and offline use
+
+Each client keeps, per registry, the highest verified root version, the last accepted
+`registry.json` generation and digest, and for each package the last accepted generation,
+digest and the full map of seen versions to record digests. A client rejects:
+
+- a lower generation than it has seen, or the same generation with different bytes;
+- an expired root, bootstrap or version list (online);
+- a root rollback, skip, or a cached newer root that cannot be re-verified;
+- a version list that drops a seen version or changes its record digest.
+
+**Cold start.** A new client trusts only the root it was built or configured with, then
+walks the chain forward. Before it has seen newer metadata, an attacker can replay an older
+document only while that document is unexpired.
+
+**Offline.** Release records and bundles are immutable and verify offline, so a locked build
+needs no fresh metadata. Offline clients use only their verified local copies, skip expiry
+checks on mutable metadata, still enforce signatures, rollback rules and revocations from
+the newest cached root, and report when that root has expired.
+
+## 8. Yanks, revocations and ownership
+
+| | Yank | Revocation |
+| --- | --- | --- |
+| Signed by | Index key (version list) | Root keys (`revoked`) |
+| New resolution | Version not selectable | Version not selectable |
+| Locked and offline builds | Keep working | Fail once the client has seen the revoking root |
+| Reversible | Yes, by the index key | Only by a new root |
+
+Because the index key can un-yank, **security withdrawals must use revocation, never a
+yank.**
+
+**Ownership transfer and signer rotation.** Close the current authorization by setting
+`not_after`, and add a new authorization with a matching `not_before`, in a new root.
+Releases signed inside the old window keep verifying. Revoke any release the old owner
+should not have published.
+
+**Key rotation.** Index keys and Sigstore trust material change through a new root. Root
+keys change through a new root signed by both the old and new keys.
+
+## 9. Conformance tests
+
+`cargo test -p trout-registry` exercises the example feed and these cases: resolution from
+metadata alone; two origins producing identical identities and lock inputs; origin
+failover; substitution of registry, package, version, archive and signer; altered
+metadata; normalization collisions; missing required and unknown critical fields; wrong
+workflow, repository and issuer; untrusted CA; missing inclusion proof or SET; bad
+checkpoint or SET signatures; expired metadata; replayed and equivocating generations;
+yanked and revoked releases; root rotation; and ownership transfer. A real Sigstore staging
+bundle checks wire-format compatibility.
+
+The example feed is generated deterministically:
+
+```bash
+cargo run -p trout-registry --features testkit --example gen_fixtures -- crates/trout-registry/tests/fixtures/feed
+```
+
+Its documents expire in 2027; the tests use a fixed clock.

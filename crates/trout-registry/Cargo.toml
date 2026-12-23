@@ -1,0 +1,28 @@
+[package]
+name = "trout-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+trout-kernel = { path = "../trout-kernel" }
+trout-check = { path = "../trout-check" }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "alloc"] }
+x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
+sha2 = "0.11.3"
+
+[features]
+# Deterministic fixture builder for tests and the example feed generator.
+testkit = []
+
+[dev-dependencies]
+trout-registry = { path = ".", features = ["testkit"] }
+
+[[example]]
+name = "gen_fixtures"
+required-features = ["testkit"]
+
+[lints]
+workspace = true

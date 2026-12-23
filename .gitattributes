@@ -1,0 +1,2 @@
+# Signed registry fixtures are byte-exact; never convert line endings.
+crates/trout-registry/tests/fixtures/** -text
