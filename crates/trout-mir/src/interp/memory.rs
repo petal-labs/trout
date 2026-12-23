@@ -155,10 +155,21 @@ impl Machine<'_> {
                     ptr.as_ptr()?,
                     usize::try_from(len.as_i64()?).map_err(|_| ierr("invalid buffer length"))?,
                 );
-                let mut buf = (0..n)
-                    .map(|i| self.byte_at(id, i))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let count = self.files.output(op.as_i64()?, &mut buf, arg.as_i64()?);
+                let code = op.as_i64()?;
+                let (buf, count) = if code == trout_runtime::standard_io::Op::FileReadDir as i64 {
+                    // Capacity may span a sparse virtual pool. Copy only returned bytes.
+                    let Some(entries) = self.files.read_directory(n) else {
+                        return Ok(Some(MVal::I64(-1)));
+                    };
+                    let count = entries.len() as i64;
+                    (entries, count)
+                } else {
+                    let mut buf = (0..n)
+                        .map(|i| self.byte_at(id, i))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let count = self.files.output(code, &mut buf, arg.as_i64()?);
+                    (buf, count)
+                };
                 for (i, byte) in buf.iter().take(count.max(0) as usize).enumerate() {
                     self.store_byte(id, i, *byte)?;
                 }

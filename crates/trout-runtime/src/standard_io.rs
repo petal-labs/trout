@@ -1,25 +1,155 @@
 //! Scalar and byte-buffer operations shared by both native backends and MIR.
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{Read, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, PartialEq, Eq)]
+enum FileLocation {
+    Linked(PathBuf),
+    Unlinked(i64),
+}
 
 #[derive(Debug)]
 enum OpenFile {
     Host(File),
     Virtual {
-        path: PathBuf,
+        location: FileLocation,
         offset: usize,
-        writable: bool,
+        mode: Op,
     },
 }
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct VirtualFs {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    directories: BTreeSet<PathBuf>,
+    // An unlinked or replaced file remains accessible through its existing handles.
+    unlinked: BTreeMap<i64, Vec<u8>>,
+}
+
+type Handles = BTreeMap<i64, (usize, OpenFile)>;
+
+impl VirtualFs {
+    fn data(&mut self, location: &FileLocation) -> Option<&mut Vec<u8>> {
+        match location {
+            FileLocation::Linked(path) => self.files.get_mut(path),
+            FileLocation::Unlinked(id) => self.unlinked.get_mut(id),
+        }
+    }
+
+    fn children<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
+        self.files
+            .keys()
+            .chain(&self.directories)
+            .filter(move |p| p.parent() == Some(path))
+    }
+
+    fn unlink(&mut self, path: &Path, handles: &mut Handles) -> Option<()> {
+        let data = self.files.remove(path)?;
+        let mut inode = None;
+        for (id, (_, file)) in handles {
+            if let OpenFile::Virtual { location, .. } = file
+                && matches!(location, FileLocation::Linked(p) if p == path)
+            {
+                *location = FileLocation::Unlinked(*inode.get_or_insert(*id));
+            }
+        }
+        if let Some(id) = inode {
+            self.unlinked.insert(id, data);
+        }
+        Some(())
+    }
+
+    fn apply(&mut self, op: Op, path: &Path, handles: &mut Handles) -> Option<i64> {
+        let file = self.files.contains_key(path);
+        let dir = self.directories.contains(path);
+        let parent_exists = path.parent().is_some_and(|p| self.directories.contains(p));
+        match op {
+            Op::FileExists => Some((file || dir).into()),
+            Op::FileIsFile => Some(file.into()),
+            Op::FileIsDir => Some(dir.into()),
+            Op::FileMkdir if parent_exists && !file && !dir => {
+                self.directories.insert(path.to_owned());
+                Some(0)
+            }
+            Op::FileMkdirAll if !path.ancestors().any(|p| self.files.contains_key(p)) => {
+                self.directories
+                    .extend(path.ancestors().map(Path::to_owned));
+                Some(0)
+            }
+            Op::FileRemoveFile => self.unlink(path, handles).map(|()| 0),
+            Op::FileRemoveDir if parent_exists && dir && self.children(path).next().is_none() => {
+                self.directories.remove(path);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path, handles: &mut Handles) -> Option<()> {
+        let file = self.files.contains_key(from);
+        if (!file && !self.directories.contains(from)) || from.parent().is_none() {
+            return None;
+        }
+        if from == to {
+            return Some(());
+        }
+        if !self.directories.contains(to.parent()?)
+            || to.starts_with(from)
+            || (self.files.contains_key(to) && !file)
+            || (self.directories.contains(to) && (file || self.children(to).next().is_some()))
+        {
+            return None;
+        }
+        if self.files.contains_key(to) {
+            self.unlink(to, handles)?;
+        }
+        // Validate the entire move first, then rebase entries and their open handles together.
+        let moved_files: Vec<_> = self
+            .files
+            .keys()
+            .filter(|p| p.starts_with(from))
+            .cloned()
+            .collect();
+        for old in moved_files {
+            let data = self.files.remove(&old)?;
+            self.files
+                .insert(to.join(old.strip_prefix(from).ok()?), data);
+        }
+        let moved_dirs: Vec<_> = self
+            .directories
+            .iter()
+            .filter(|p| p.starts_with(from))
+            .cloned()
+            .collect();
+        for old in moved_dirs {
+            self.directories.remove(&old);
+            self.directories
+                .insert(to.join(old.strip_prefix(from).ok()?));
+        }
+        for (_, handle) in handles.values_mut() {
+            if let OpenFile::Virtual {
+                location: FileLocation::Linked(path),
+                ..
+            } = handle
+                && let Ok(suffix) = path.strip_prefix(from)
+            {
+                *path = to.join(suffix);
+            }
+        }
+        Some(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FileTable {
     pub(crate) services: crate::services::Services,
-    files: BTreeMap<i64, (usize, OpenFile)>,
+    files: Handles,
     events: Vec<(i64, i64)>,
-    /// A simulated process has its own directory tree and handle namespace.
-    virtual_files: Option<BTreeMap<PathBuf, Vec<u8>>>,
+    virtual_fs: Option<VirtualFs>,
+    // The lowering stages a path immediately before a two-buffer operation, without a suspension.
+    fs_target: Option<PathBuf>,
 }
 impl FileTable {
     pub fn simulated() -> Self {
@@ -28,12 +158,15 @@ impl FileTable {
     pub(crate) fn seeded(seed: u64) -> Self {
         Self {
             services: crate::services::Services::seeded(seed),
-            virtual_files: Some(BTreeMap::new()),
+            virtual_fs: Some(VirtualFs {
+                directories: BTreeSet::from([PathBuf::from("/")]),
+                ..VirtualFs::default()
+            }),
             ..Self::default()
         }
     }
     pub fn simulated_files(&self) -> Option<&BTreeMap<PathBuf, Vec<u8>>> {
-        self.virtual_files.as_ref()
+        self.virtual_fs.as_ref().map(|fs| &fs.files)
     }
     pub fn active(&self) -> usize {
         self.files.len() + self.services.net.active() + usize::from(self.services.scope.is_some())
@@ -41,6 +174,10 @@ impl FileTable {
     fn path(bytes: &[u8]) -> Option<&Path> {
         let text = std::str::from_utf8(bytes).ok()?;
         (!text.is_empty() && !text.contains('\0')).then_some(Path::new(text))
+    }
+    fn requires_directory(path: &Path) -> bool {
+        let raw = path.as_os_str().as_encoded_bytes();
+        raw.ends_with(b"/") || raw.ends_with(b"/.")
     }
     fn virtual_path(path: &Path) -> PathBuf {
         let mut out = PathBuf::from("/");
@@ -56,33 +193,59 @@ impl FileTable {
         out
     }
     pub fn open(&mut self, bytes: &[u8], write: bool, owner: usize) -> Option<i64> {
+        self.open_file(
+            bytes,
+            if write { Op::FileCreate } else { Op::FileOpen },
+            owner,
+        )
+    }
+
+    fn open_file(&mut self, bytes: &[u8], mode: Op, owner: usize) -> Option<i64> {
         let path = Self::path(bytes)?;
         let id = self.services.new_id()?;
-        let file = if let Some(fs) = &mut self.virtual_files {
-            let path = Self::virtual_path(path);
-            if write {
-                fs.insert(path.clone(), Vec::new());
-            } else if !fs.contains_key(&path) {
+        let file = if let Some(fs) = &mut self.virtual_fs {
+            if Self::requires_directory(path) {
                 return None;
             }
+            let path = Self::virtual_path(path);
+            if !fs.directories.contains(path.parent()?) || fs.directories.contains(&path) {
+                return None;
+            }
+            match mode {
+                Op::FileOpen if !fs.files.contains_key(&path) => return None,
+                Op::FileCreate => fs.files.entry(path.clone()).or_default().clear(),
+                Op::FileAppend => {
+                    fs.files.entry(path.clone()).or_default();
+                }
+                _ => {}
+            }
+            self.events.push((
+                match mode {
+                    Op::FileOpen => 0,
+                    Op::FileCreate => 1,
+                    _ => 3,
+                },
+                id,
+            ));
             OpenFile::Virtual {
-                path,
+                location: FileLocation::Linked(path),
                 offset: 0,
-                writable: write,
+                mode,
             }
         } else {
-            OpenFile::Host(
-                if write {
-                    File::create(path)
-                } else {
-                    File::open(path)
-                }
-                .ok()?,
-            )
+            let file = OpenOptions::new()
+                .read(mode == Op::FileOpen)
+                .write(mode == Op::FileCreate)
+                .truncate(mode == Op::FileCreate)
+                .append(mode == Op::FileAppend)
+                .create(mode != Op::FileOpen)
+                .open(path)
+                .ok()?;
+            if file.metadata().ok()?.is_dir() {
+                return None;
+            }
+            OpenFile::Host(file)
         };
-        if self.virtual_files.is_some() {
-            self.events.push((if write { 1 } else { 0 }, id));
-        }
         self.files.insert(id, (owner, file));
         if let Some(scope) = &mut self.services.scope {
             scope.acquired(id);
@@ -110,28 +273,36 @@ impl FileTable {
         }
     }
     pub fn close(&mut self, id: i64) -> bool {
-        let ok = self.files.remove(&id).is_some();
-        if ok && let Some(scope) = &mut self.services.scope {
+        let Some((_, file)) = self.files.remove(&id) else {
+            return false;
+        };
+        if let OpenFile::Virtual { location: FileLocation::Unlinked(key), .. } = file
+            && !self.files.values().any(|(_, f)| matches!(f, OpenFile::Virtual { location: FileLocation::Unlinked(k), .. } if *k == key))
+            && let Some(fs) = &mut self.virtual_fs
+        {
+            fs.unlinked.remove(&key);
+        }
+        if let Some(scope) = &mut self.services.scope {
             scope.released(id);
         }
-        if ok && self.virtual_files.is_some() {
+        if self.virtual_fs.is_some() {
             self.events.push((2, id));
             self.services.record(|| format!("fs.close {id}"));
         }
-        ok
+        true
     }
     fn read(&mut self, id: i64, buf: &mut [u8]) -> Option<usize> {
         match &mut self.files.get_mut(&id)?.1 {
             OpenFile::Host(f) => f.read(buf).ok(),
             OpenFile::Virtual {
-                path,
+                location,
                 offset,
-                writable: false,
+                mode: Op::FileOpen,
             } => {
                 let data = self
-                    .virtual_files
-                    .as_ref()?
-                    .get(path)?
+                    .virtual_fs
+                    .as_mut()?
+                    .data(location)?
                     .get(*offset..)
                     .unwrap_or_default();
                 let n = data.len().min(buf.len());
@@ -146,11 +317,14 @@ impl FileTable {
         match &mut self.files.get_mut(&id)?.1 {
             OpenFile::Host(f) => f.write_all(buf).ok().map(|()| buf.len()),
             OpenFile::Virtual {
-                path,
+                location,
                 offset,
-                writable: true,
-            } => {
-                let data = self.virtual_files.as_mut()?.get_mut(path)?;
+                mode,
+            } if *mode != Op::FileOpen => {
+                let data = self.virtual_fs.as_mut()?.data(location)?;
+                if *mode == Op::FileAppend {
+                    *offset = data.len();
+                }
                 let end = offset.checked_add(buf.len())?;
                 if end > data.len() {
                     data.resize(end, 0);
@@ -162,10 +336,12 @@ impl FileTable {
             _ => None,
         }
     }
-    fn size(&self, id: i64) -> Option<usize> {
+    fn size(&mut self, id: i64) -> Option<usize> {
         match &self.files.get(&id)?.1 {
             OpenFile::Host(f) => usize::try_from(f.metadata().ok()?.len()).ok(),
-            OpenFile::Virtual { path, .. } => Some(self.virtual_files.as_ref()?.get(path)?.len()),
+            OpenFile::Virtual { location, .. } => {
+                Some(self.virtual_fs.as_mut()?.data(location)?.len())
+            }
         }
     }
 }
@@ -211,8 +387,39 @@ pub enum Op {
     ScopeWait,
     ScopeCancel,
     ScopeEnd,
+    FileExists,
+    FileIsFile,
+    FileIsDir,
+    FileMkdir,
+    FileMkdirAll,
+    FileRemoveFile,
+    FileRemoveDir,
+    FileRename,
+    FileAppend,
+    FileReadDir,
+    FileTarget,
 }
 impl Op {
+    // Appended after the original ABI opcodes. The names are shared with the replay trace.
+    const PATH_OPS: &[(Self, &'static str)] = &[
+        (Self::FileExists, "exists"),
+        (Self::FileIsFile, "is_file"),
+        (Self::FileIsDir, "is_dir"),
+        (Self::FileMkdir, "mkdir"),
+        (Self::FileMkdirAll, "mkdir_all"),
+        (Self::FileRemoveFile, "remove_file"),
+        (Self::FileRemoveDir, "remove_dir"),
+        (Self::FileRename, "rename"),
+        (Self::FileAppend, "append"),
+        (Self::FileReadDir, "read_dir"),
+        (Self::FileTarget, "target"),
+    ];
+
+    fn path_op(code: i64) -> Option<(Self, &'static str)> {
+        let index = usize::try_from(code.checked_sub(Self::FileExists as i64)?).ok()?;
+        Self::PATH_OPS.get(index).copied()
+    }
+
     fn service(op: i64) -> Option<Self> {
         [
             Self::NetListen,
@@ -239,6 +446,13 @@ impl Op {
         .copied()
     }
     pub fn named(s: &str) -> Option<Self> {
+        if let Some(name) = s.strip_prefix("core::fs_")
+            && let Some((op, _)) = Self::PATH_OPS
+                .iter()
+                .find(|(op, n)| *op != Self::FileTarget && *n == name)
+        {
+            return Some(*op);
+        }
         Some(match s {
             "core::net_listen" => Self::NetListen,
             "core::net_connect" => Self::NetConnect,
@@ -301,6 +515,7 @@ impl Op {
                 | Self::CurrentDir
                 | Self::Var
                 | Self::FileRead
+                | Self::FileReadDir
         )
     }
 }
@@ -328,7 +543,121 @@ fn copy_text(buf: &mut [u8], text: &str) -> Option<usize> {
     Some(text.len())
 }
 impl FileTable {
+    fn path_operation(&mut self, op: Op, buf: &[u8], owner: usize) -> Option<i64> {
+        if op == Op::FileTarget {
+            self.fs_target = Self::path(buf).map(Path::to_owned);
+            return self.fs_target.as_ref().map(|_| 0);
+        }
+        if op == Op::FileAppend {
+            return self.open_file(buf, op, owner);
+        }
+        if op == Op::FileRename {
+            let from = self.fs_target.take()?;
+            let to = Self::path(buf)?;
+            if let Some(fs) = &mut self.virtual_fs {
+                let directory = Self::requires_directory(&from) || Self::requires_directory(to);
+                let from = Self::virtual_path(&from);
+                if directory && fs.files.contains_key(&from) {
+                    return None;
+                }
+                fs.rename(&from, &Self::virtual_path(to), &mut self.files)?;
+            } else {
+                fs::rename(from, to).ok()?;
+            }
+            return Some(0);
+        }
+        let path = Self::path(buf)?;
+        if let Some(fs) = &mut self.virtual_fs {
+            let directory = Self::requires_directory(path);
+            let path = Self::virtual_path(path);
+            if (directory && fs.files.contains_key(&path))
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .any(|part| fs.files.contains_key(part))
+            {
+                return None;
+            }
+            return fs.apply(op, &path, &mut self.files);
+        }
+        match op {
+            Op::FileExists | Op::FileIsFile | Op::FileIsDir => match fs::metadata(path) {
+                Ok(metadata) => Some(
+                    match op {
+                        Op::FileIsFile => metadata.is_file(),
+                        Op::FileIsDir => metadata.is_dir(),
+                        _ => true,
+                    }
+                    .into(),
+                ),
+                Err(error) if error.kind() == ErrorKind::NotFound => Some(0),
+                _ => None,
+            },
+            Op::FileMkdir => fs::create_dir(path).ok().map(|()| 0),
+            Op::FileMkdirAll => fs::create_dir_all(path).ok().map(|()| 0),
+            Op::FileRemoveFile => fs::remove_file(path).ok().map(|()| 0),
+            Op::FileRemoveDir => fs::remove_dir(path).ok().map(|()| 0),
+            _ => None,
+        }
+    }
+
+    /// Return a complete NUL-delimited list, sorted by UTF-8 bytes. Keeping the
+    /// result compact lets the interpreter write only occupied virtual memory.
+    pub fn read_directory(&mut self, limit: usize) -> Option<Vec<u8>> {
+        let bytes = self.directory_bytes(limit);
+        self.services.record(|| {
+            format!(
+                "fs.read_dir {:?} {}",
+                bytes.as_ref().map(Vec::len),
+                trout_kernel::sha256_prefixed(bytes.as_deref().unwrap_or_default())
+            )
+        });
+        bytes
+    }
+
+    fn directory_bytes(&mut self, limit: usize) -> Option<Vec<u8>> {
+        let path = self.fs_target.take()?;
+        let mut names = Vec::new();
+        let mut size: usize = 0;
+        // Limit temporary storage before collecting an entry. Never expose a partial listing.
+        let mut add = |name: &std::ffi::OsStr| {
+            let s = name.to_str()?;
+            size = size.checked_add(s.len())?.checked_add(1)?;
+            if size > limit {
+                return None;
+            }
+            names.push(s.to_owned());
+            Some(())
+        };
+        if let Some(fs) = &self.virtual_fs {
+            let path = Self::virtual_path(&path);
+            if !fs.directories.contains(&path) {
+                return None;
+            }
+            for child in fs.children(&path) {
+                add(child.file_name()?)?;
+            }
+        } else {
+            for entry in fs::read_dir(path).ok()? {
+                add(&entry.ok()?.file_name())?;
+            }
+        }
+        names.sort_unstable();
+        let mut bytes = Vec::with_capacity(size);
+        for name in names {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+        }
+        Some(bytes)
+    }
+
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if let Some((op, name)) = Op::path_op(op) {
+            let result = self.path_operation(op, buf, owner).unwrap_or(-1);
+            self.services
+                .record(|| format!("fs.{name} {result} {}", trout_kernel::sha256_prefixed(buf)));
+            return result;
+        }
         if let Some(op) = Op::service(op) {
             if op as i64 >= Op::ScopeBegin as i64 {
                 let result = self.services.schedule(op, arg);
@@ -385,7 +714,7 @@ impl FileTable {
                 n
             }
             x if x == Op::FileClose as i64 => return if self.close(arg) { 0 } else { -1 },
-            _ if self.virtual_files.is_some() => None,
+            _ if self.virtual_fs.is_some() => None,
             x if x == Op::Stdout as i64 => {
                 let mut out = std::io::stdout().lock();
                 out.write_all(buf)
@@ -404,6 +733,13 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if op == Op::FileReadDir as i64 {
+            let Some(entries) = self.read_directory(buf.len()) else {
+                return -1;
+            };
+            buf[..entries.len()].copy_from_slice(&entries);
+            return entries.len() as i64;
+        }
         if let Some(op) = Op::service(op) {
             return self.services.output(op, buf, arg);
         }
@@ -422,7 +758,7 @@ impl FileTable {
                 });
                 n
             }
-            _ if self.virtual_files.is_some() => None,
+            _ if self.virtual_fs.is_some() => None,
             x if x == Op::Stdin as i64 => std::io::stdin().lock().read(buf).ok(),
             x if x == Op::Arg as i64 => usize::try_from(arg)
                 .ok()
@@ -486,7 +822,7 @@ pub fn replay(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
     let (b, second_ms, second) = run();
     let deterministic = a == b
         && elapsed_ms == second_ms
-        && first.virtual_files == second.virtual_files
+        && first.virtual_fs == second.virtual_fs
         && first.events == second.events
         && first.services.trace == second.services.trace;
     let passed = deterministic && a == 0 && first.active() == 0 && second.active() == 0;
@@ -518,5 +854,87 @@ mod tests {
         assert_eq!(files.active(), 1);
         assert_eq!(files.read(reader, &mut buf), None);
         assert!(files.close(other));
+    }
+
+    #[test]
+    fn renamed_and_unlinked_files_keep_their_open_handles() {
+        let mut table = FileTable::simulated();
+        assert_eq!(table.input(Op::FileMkdir as i64, b"old", 0, 0), 0);
+        let first = table.input(Op::FileAppend as i64, b"old/a", 0, 1);
+        let second = table.input(Op::FileAppend as i64, b"old/a", 0, 1);
+        let reader = table.open(b"old/a", false, 1).unwrap();
+        assert_eq!(table.write(first, b"a"), Some(1));
+        assert_eq!(table.write(second, b"b"), Some(1));
+        assert_eq!(table.write(first, b"c"), Some(1));
+        let replaced = table.open(b"destination", true, 1).unwrap();
+        assert_eq!(table.write(replaced, b"previous"), Some(8));
+
+        for (from, to) in [
+            (b"old".as_slice(), b"new".as_slice()),
+            (b"new/a", b"destination"),
+        ] {
+            assert_eq!(table.input(Op::FileTarget as i64, from, 0, 0), 0);
+            assert_eq!(table.input(Op::FileRename as i64, to, 0, 0), 0);
+        }
+        assert_eq!(table.size(replaced), Some(8));
+        assert_eq!(
+            table.input(Op::FileRemoveFile as i64, b"destination", 0, 0),
+            0
+        );
+        assert!(table.open(b"destination", false, 1).is_none());
+        assert_eq!(table.write(second, b"d"), Some(1));
+        let mut bytes = [0; 4];
+        assert_eq!(table.read(reader, &mut bytes), Some(4));
+        assert_eq!(&bytes, b"abcd");
+        let fresh = table.open(b"destination", true, 1).unwrap();
+        assert_eq!(table.size(fresh), Some(0));
+        table.release(1, 1);
+        assert_eq!(table.active(), 0);
+        assert!(table.virtual_fs.unwrap().unlinked.is_empty());
+    }
+
+    #[test]
+    fn directory_listing_is_bounded_sorted_and_consumes_its_staged_path() {
+        let mut table = FileTable::simulated();
+        assert_eq!(table.input(Op::FileMkdirAll as i64, b"dir/sub", 0, 0), 0);
+        assert!(table.open(b"dir/z", true, 1).is_some());
+        assert!(table.open(b"dir/z/", false, 1).is_none());
+        assert_eq!(table.input(Op::FileRemoveFile as i64, b"dir/z/", 0, 0), -1);
+        assert_eq!(table.input(Op::FileExists as i64, b"dir/z/child", 0, 0), -1);
+        assert_eq!(table.input(Op::FileTarget as i64, b"dir/z", 0, 0), 0);
+        assert_eq!(table.input(Op::FileRename as i64, b"dir/file/", 0, 0), -1);
+        assert!(table.open(b"dir/a\nb", true, 1).is_some());
+        let mut small = [0x55; 9];
+        assert_eq!(table.input(Op::FileTarget as i64, b"dir", 0, 0), 0);
+        assert_eq!(table.output(Op::FileReadDir as i64, &mut small, 0), -1);
+        assert_eq!(small, [0x55; 9]);
+        assert_eq!(table.read_directory(10), None);
+
+        assert_eq!(table.input(Op::FileTarget as i64, b"dir", 0, 0), 0);
+        assert_eq!(
+            table.read_directory(10).as_deref(),
+            Some(b"a\nb\0sub\0z\0".as_slice())
+        );
+        assert_eq!(table.input(Op::FileTarget as i64, b"dir", 0, 0), 0);
+        assert_eq!(table.input(Op::FileTarget as i64, b"bad\0path", 0, 0), -1);
+        assert_eq!(table.read_directory(100), None);
+        assert_eq!(table.input(Op::FileTarget as i64, b"dir", 0, 0), 0);
+        assert_eq!(
+            table.input(Op::FileRename as i64, b"dir/sub/below", 0, 0),
+            -1
+        );
+        assert_eq!(table.input(Op::FileIsDir as i64, b"dir/sub", 0, 0), 1);
+        assert_eq!(
+            table.input(Op::FileMkdirAll as i64, b"dir/z/child", 0, 0),
+            -1
+        );
+        assert!(
+            !table
+                .virtual_fs
+                .as_ref()
+                .unwrap()
+                .directories
+                .contains(Path::new("/dir/z/child"))
+        );
     }
 }
