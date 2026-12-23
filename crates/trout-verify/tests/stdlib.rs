@@ -1,6 +1,7 @@
-use trout_check::VerifierPolicy;
+use std::{fs, path::Path};
+use trout_check::{CheckOptions, VerifierPolicy, check_workspace, stdlib};
 use trout_syntax::parse_source;
-use trout_verify::verify_workspace;
+use trout_verify::{VerificationSummary, verify_workspace};
 
 #[test]
 fn loop_induction_bounds_and_decrease_are_independent_obligations() {
@@ -176,4 +177,52 @@ fn generic_specialization_rejects_an_incompatible_explicit_argument() {
         &VerifierPolicy::default(),
     );
     assert!(!reports[1].overall.is_proven());
+}
+
+#[test]
+fn shipped_stdlib_meets_its_strict_proof_floor() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
+    let mut paths: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "tr"))
+        .collect();
+    paths.sort();
+
+    let inputs = paths
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(&path).unwrap();
+            let ast = parse_source(&source)
+                .unwrap_or_else(|err| panic!("{}: {}", path.display(), err.message));
+            (path, source, ast)
+        })
+        .collect();
+    let files: Vec<_> = stdlib::link(inputs)
+        .unwrap()
+        .into_iter()
+        .map(|(_, _, ast)| ast)
+        .collect();
+    let checked = check_workspace(
+        &files,
+        &[],
+        CheckOptions {
+            strict_verify: true,
+        },
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+
+    let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+    for report in &reports {
+        assert!(report.overall.is_proven(), "{report:#?}");
+        assert_eq!(
+            report.proven_obligations(),
+            report.total_obligations(),
+            "{report:#?}"
+        );
+    }
+    let summary = VerificationSummary::from_reports(&reports);
+    // High-water marks from `trout verify --strict --json std/*.tr`.
+    assert!(summary.proven_symbols >= 50, "{summary:?}");
+    assert!(summary.total_obligations >= 111, "{summary:?}");
 }

@@ -1,25 +1,21 @@
 # Standard Library by Example
 
-Trout ships a self-hosted, formally verified standard library under `std/` (`std::str`, `std::bytes`, `std::fmt`, `std::slice`, `std::collections`, `std::math`, `std::json`, `std::io`, `std::env`, `std::fs`, `std::clock`, `std::rand`, `std::net`, `std::text`).
+Import a standard module with `use std::name`. Use a file-local alias when it makes calls easier to read. The examples below are standalone Trout tests.
 
-Import modules with `use std::<name>` (with optional file-local `as <alias>`):
+## Count entries with a vector and a map
 
-## Text, Collections & JSON
+Give the collection its type arguments at construction. Method calls then use the receiver's element and key types.
 
 ```trout
 use std::str as text
 
 use std::collections as coll
 
-use std::json
-
 @test
-fn test_stdlib_text_collections_json() {
-    // UTF-8 trimming and prefix checks
+fn count_entries() {
     let clean = text::trim("  hello-trout  ")
     assert_eq(clean, "hello-trout")
     assert(text::starts_with(clean, "hello"))
-    // Pool-backed deterministic Vec and HashMap
     pool p = StackPool::fixed(8192)
     let mut vec = match coll::vector[i64](mut p, 4) {
         Ok(v) => v,
@@ -28,9 +24,9 @@ fn test_stdlib_text_collections_json() {
             return
         },
     }
-    assert(coll::push[i64](mut vec, 10))
-    assert(coll::push[i64](mut vec, 20))
-    assert_eq(vec.len, 2)
+    assert(vec.push(10))
+    assert(vec.push(20))
+    assert_eq(vec.len(), 2)
     let mut map = match coll::hash_map[Str, i64](mut p, 8) {
         Ok(m) => m,
         Err(_) => {
@@ -38,25 +34,61 @@ fn test_stdlib_text_collections_json() {
             return
         },
     }
-    assert(coll::insert[Str, i64](mut map, "alpha", 7))
-    let got = match coll::lookup[Str, i64](map, "alpha") {
+    assert(map.insert(clean, vec.len()))
+    let got = match map.get("hello-trout") {
         Some(v) => v,
         None => -1,
     }
-    assert_eq(got, 7)
-    // RFC 8259 JSON parse and field lookup
-    let doc = match json::parse(mut p, "{\"lang\":\"trout\",\"v\":2}") {
-        Ok(v) => v,
-        Err(_) => {
-            assert(false)
-            return
-        },
+    assert_eq(got, 2)
+}
+```
+
+## Write a JSON object
+
+A `json::JsonWriter` tracks the current array or object. Its methods report whether each key or value fits and is valid at that position. Finishing a complete value copies its UTF-8 text into the supplied pool.
+
+```trout
+use std::json
+
+fn encode_count(mut p: @stack, n: i64) -> Result[Str, json::JsonError] @p ! Alloc(p) {
+    let mut w: json::JsonWriter = json::writer(mut p, 32)?
+    if !w.begin_object() || !w.key("count") || !w.write_i64(n) || !w.end_object() {
+        return Err(json::JsonPoolFull)
     }
-    let has_lang = match json::field(doc, "lang") {
-        Some(_) => true,
-        None => false,
-    }
-    assert(has_lang)
+    w.finish(mut p)
+}
+
+@test
+fn write_count() {
+    pool p = StackPool::fixed(256)
+    assert_eq(match encode_count(mut p, 2) {
+        Ok(text) => text,
+        Err(_) => "",
+    }, "{\"count\":2}")
+}
+```
+
+## Decode the stem of a path
+
+`path::stem` returns a view of the file name. Both codecs allocate their output in the caller's pool.
+
+```trout
+use std::path
+
+use std::encoding
+
+fn blob_id(mut p: @stack, name: Str) -> Result[Str, encoding::EncodingError] @p ! Alloc(p) {
+    let bytes = encoding::hex_decode(mut p, path::stem(name))?
+    encoding::base64url_encode(mut p, bytes)
+}
+
+@test
+fn identify_blob() {
+    pool p = StackPool::fixed(256)
+    assert_eq(match blob_id(mut p, "/blobs/636174.hex") {
+        Ok(id) => id,
+        Err(_) => "",
+    }, "Y2F0")
 }
 ```
 
@@ -88,5 +120,31 @@ fn test_slice_and_math() {
     assert_eq(slice::binary_search[i64](frozen, 30), 2)
     assert_eq(math::abs(-3.5), 3.5)
     assert(math::is_finite(math::sqrt(9.0)))
+}
+```
+
+## Check a property over a range
+
+`check_i64` draws from an inclusive interval. The simulator replays the same random inputs for a given seed. A failing result includes the original input and the failing input left after shrinking.
+
+```trout
+use std::testing
+
+use std::math
+
+@sim_test
+fn clamp_stays_in_range() ! Rand {
+    let result = match testing::check_i64(32, -100, 100, |x| {
+        let y = math::clamp_i64(x, -4, 4)
+        y >= -4 && y <= 4
+    }) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(result.passed)
+    assert_eq(result.cases_run, 32)
 }
 ```

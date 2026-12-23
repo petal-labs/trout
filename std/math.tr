@@ -252,6 +252,9 @@ pub fn max_i64(a: i64, b: i64) -> i64
 pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64
   req lo <= hi
   ens ret >= lo && ret <= hi
+  ens x < lo || x > hi || ret == x
+  ens x >= lo || ret == lo
+  ens x <= hi || ret == hi
 {
     if x < lo {
         lo

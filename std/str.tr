@@ -77,7 +77,9 @@ pub fn next_codepoint(s: Str, at: i64) -> Option[(i64, i64)] {
     Some((scalar, at + shared::lead_width(core::octet(s, at))))
 }
 
-pub fn is_empty(s: Str) -> bool {
+pub fn is_empty(s: Str) -> bool
+  ens ret == (s.len == 0)
+{
     s.len == 0
 }
 
@@ -110,7 +112,10 @@ pub fn strip_suffix(s: Str, suffix: Str) -> Option[Str] {
     core::view(s, 0, s.len - suffix.len)
 }
 
-fn lower_octet(b: i64) -> i64 {
+fn lower_octet(b: i64) -> i64
+  ens b < 65 || b > 90 || ret == b + 32
+  ens (b >= 65 && b <= 90) || ret == b
+{
     if b >= 65 && b <= 90 {
         b + 32
     } else {
@@ -354,6 +359,10 @@ pub fn replace(mut p: @stack, s: Str, from: Str, to: Str) -> Result[Str, PoolFul
 fn unicode_boundaries() {
     assert_eq(trim("　🐟 "), "🐟")
     assert_eq(find("abc", ""), 0)
+    assert_eq(find("🐟猫", "猫"), 4)
+    assert_eq(find("猫", "🐟猫"), -1)
+    assert_eq(rfind("a🐟a", "a"), 5)
+    assert_eq(rfind("", "a"), -1)
     assert(starts_with("é", "é"))
     let pair = match split("猫/魚", "/") {
         Some(x) => x,

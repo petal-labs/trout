@@ -144,11 +144,13 @@ pub fn reverse[T](mut xs: Slice[T]) {
 
 pub fn find[T](xs: Slice[T], key: T) -> i64
   ens -1 <= ret && ret < xs.len
+  ens ret < 0 || xs[ret] == key
 {
     let mut i = 0
     let mut found = -1
     while i < xs.len && found < 0
       inv 0 <= i && i <= xs.len && -1 <= found && found < xs.len
+      inv found < 0 || xs[found] == key
       dec xs.len - i
     {
         if xs[i] == key {
@@ -290,6 +292,15 @@ fn empty_search() {
     assert_eq(fold[i64, i64](xs, 42, |acc, x| acc + x), 42)
     assert(!any[i64](xs, |x| x > 0))
     assert(all[i64](xs, |x| x > 0))
+}
+
+@test
+fn binary_search_matches_first_index() {
+    let xs: Slice[i64] = [-2, -2, 0, 3, 3, 3, 7]
+    for key in -3..9 {
+        assert_eq(binary_search[i64](xs, key), find[i64](xs, key))
+    }
+    assert_eq(binary_search[i64](xs, 3), 3)
 }
 
 @test
