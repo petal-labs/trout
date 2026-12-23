@@ -24,6 +24,8 @@ pub fn now() -> Instant ! Clock {
 
 fn difference(start: i64, end: i64) -> i64
   ens ret >= 0 && (end < 0 || ret <= end)
+  ens (start >= 0 && end >= start) || ret == 0
+  ens start < 0 || end < start || ret == end - start
 {
     if start < 0 || end < start {
         0

@@ -22,12 +22,15 @@ pub fn find[T](s: T, needle: T) -> i64 {
     return -1
 }
 
-pub fn space(b: i64) -> bool {
+pub fn space(b: i64) -> bool
+  ens ret == (b == 32 || (b >= 9 && b <= 13))
+{
     b == 32 || (b >= 9 && b <= 13)
 }
 
 pub fn lead_width(b: i64) -> i64
   ens ret >= 0 && ret <= 4
+  ens (ret > 0) == ((b >= 0 && b < 128) || (b >= 194 && b <= 244))
 {
     if b < 0 {
         0

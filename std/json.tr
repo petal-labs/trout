@@ -27,6 +27,7 @@ fn skip(s: Str, at: i64) -> i64 {
 
 fn hex(c: i64) -> i64
   ens ret >= -1 && ret <= 15
+  ens (ret >= 0) == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))
 {
     if c >= 48 && c <= 57 {
         c - 48
@@ -98,7 +99,9 @@ fn string_end(s: Str, start: i64) -> i64 {
     return -1
 }
 
-fn digit(c: i64) -> bool {
+fn digit(c: i64) -> bool
+  ens ret == (48 <= c && c <= 57)
+{
     c >= 48 && c <= 57
 }
 
@@ -470,6 +473,7 @@ pub fn as_f64(v: Value) -> Option[f64] {
 
 fn utf8_width(scalar: i64) -> i64
   ens ret >= 1 && ret <= 4
+  ens (ret == 1) == (scalar < 128)
 {
     if scalar < 128 {
         1
@@ -726,7 +730,9 @@ fn value_prefix(w: JsonWriter) -> i64 {
     }
 }
 
-fn fits(w: JsonWriter, prefix: i64, count: i64) -> bool {
+fn fits(w: JsonWriter, prefix: i64, count: i64) -> bool
+  ens !ret || (prefix >= 0 && count >= 0)
+{
     let avail = remaining(w)
     prefix >= 0 && prefix <= avail && count >= 0 && count <= avail - prefix
 }
@@ -747,7 +753,10 @@ pub fn end_array(mut w: JsonWriter) -> bool {
     w.end_array()
 }
 
-fn short_escape(c: i64) -> i64 {
+fn short_escape(c: i64) -> i64
+  ens ret == -1 || (ret >= 0 && ret < 128)
+  ens (c != 34 && c != 92) || ret == c
+{
     if c == 34 || c == 92 {
         c
     } else if c == 8 {

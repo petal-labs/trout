@@ -66,7 +66,9 @@ pub fn is_utf8(s: Bytes) -> bool {
     true
 }
 
-pub fn is_empty(s: Bytes) -> bool {
+pub fn is_empty(s: Bytes) -> bool
+  ens ret == (s.len == 0)
+{
     s.len == 0
 }
 
@@ -90,9 +92,11 @@ pub fn equal(a: Bytes, b: Bytes) -> bool {
 // Lexicographic order of unsigned octets.
 pub fn compare(a: Bytes, b: Bytes) -> i64
   ens ret >= -1 && ret <= 1
+  ens ret != 0 || a.len == b.len
 {
     for i in 0..a.len
       inv i >= 0 && i <= a.len
+      inv i <= b.len
     {
         if i >= b.len {
             return 1
@@ -114,7 +118,9 @@ pub fn compare(a: Bytes, b: Bytes) -> i64
 }
 
 pub fn fill(mut dst: Bytes, byte: u8) {
-    for i in 0..dst.len {
+    for i in 0..dst.len
+      inv i >= 0 && i <= dst.len
+    {
         dst[i] = byte
     }
 }
@@ -322,6 +328,10 @@ fn comparing_and_copying() {
     assert(copy_into(mut b, 0, a))
     assert(copy_into(mut b, 3, blank))
     assert(contains(b, a))
+    assert_eq(find(b, blank), 0)
+    assert_eq(find(blank, a), -1)
+    assert_eq(index_of_byte(b, 255), b.len - 1)
+    assert_eq(index_of_byte(b, 0), -1)
     assert_eq(compare(a, b), -1)
     assert_eq(compare(b, a), 1)
     assert_eq(compare(a, a), 0)

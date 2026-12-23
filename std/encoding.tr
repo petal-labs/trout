@@ -31,7 +31,10 @@ pub fn hex_encode(mut p: @stack, data: Bytes) -> Result[Str, EncodingError] @p !
     }
 }
 
-fn nibble(c: i64) -> i64 {
+fn nibble(c: i64) -> i64
+  ens ret >= -1 && ret <= 15
+  ens (ret >= 0) == ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))
+{
     if c >= 48 && c <= 57 {
         return c - 48
     }
@@ -141,7 +144,9 @@ pub fn base64url_encode(mut p: @stack, data: Bytes) -> Result[Str, EncodingError
     encode64(mut p, data, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", true)
 }
 
-fn sextet(c: i64, url: bool) -> i64 {
+fn sextet(c: i64, url: bool) -> i64
+  ens ret >= -1 && ret <= 63
+{
     if c >= 65 && c <= 90 {
         return c - 65
     }

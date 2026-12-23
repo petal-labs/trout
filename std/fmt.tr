@@ -12,6 +12,7 @@ pub fn writer(mut p: @stack, capacity: i64) -> Result[Writer, PoolFull] ! Alloc(
 
 fn free_capacity(capacity: i64, used: i64) -> i64
   ens ret >= 0 && (ret == 0 || ret == capacity - used)
+  ens (ret > 0) == (used >= 0 && used < capacity)
 {
     if used < 0 || used >= capacity {
         0
@@ -26,11 +27,15 @@ pub fn remaining(w: Writer) -> i64
     free_capacity(w.buffer.len, w.used)
 }
 
-pub fn written(w: Writer) -> i64 {
+pub fn written(w: Writer) -> i64
+  ens ret == w.used
+{
     w.used
 }
 
-pub fn clear(mut w: Writer) {
+pub fn clear(mut w: Writer)
+  ens w.used == 0
+{
     w.used = 0
 }
 
@@ -183,7 +188,9 @@ impl Writer {
         self.write_str(format_bool(b))
     }
 
-    pub fn written(self) -> i64 {
+    pub fn written(self) -> i64
+      ens ret == self.used
+    {
         self.used
     }
 
@@ -191,7 +198,9 @@ impl Writer {
         remaining(self)
     }
 
-    pub fn clear(mut self) {
+    pub fn clear(mut self)
+      ens self.used == 0
+    {
         self.used = 0
     }
 
