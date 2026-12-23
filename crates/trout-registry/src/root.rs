@@ -2,8 +2,9 @@
 
 use crate::encoding::UnixTime;
 use crate::error::{ErrorKind, Result, err};
-use crate::model::RootDoc;
+use crate::model::{IdentityKind, RootDoc};
 use crate::sig::{SigFile, verify_threshold};
+use crate::sigstore::SigstoreEvidence;
 
 pub fn root_path(version: u64) -> String {
     format!("root/{version}.root.json")
@@ -88,8 +89,10 @@ pub fn identity_matches(pattern: &str, san: &str) -> bool {
     }
 }
 
-/// Checks that `san` was authorized to publish `name` at `signed_at`.
-pub fn check_authorized(root: &RootDoc, name: &str, san: &str, signed_at: UnixTime) -> Result<()> {
+/// Checks that the verified signer was authorized to publish `name` at its signing time:
+/// identity kind, identity pattern and OIDC issuer must all match one authorization.
+pub fn check_authorized(root: &RootDoc, name: &str, signer: &SigstoreEvidence) -> Result<()> {
+    let (san, signed_at) = (signer.identity.as_str(), signer.signed_at);
     if crate::name::BUILTIN_RESERVED.contains(&name) || root.reserved.iter().any(|r| r == name) {
         return err(
             ErrorKind::Name,
@@ -103,7 +106,13 @@ pub fn check_authorized(root: &RootDoc, name: &str, san: &str, signed_at: UnixTi
         );
     };
     let ok = auths.iter().any(|a| {
-        identity_matches(&a.identity, san)
+        let identity_ok = match a.kind {
+            IdentityKind::Uri => identity_matches(&a.identity, san),
+            IdentityKind::Email => a.identity == san,
+        };
+        a.kind == signer.identity_kind
+            && identity_ok
+            && a.issuer == signer.issuer
             && signed_at >= a.not_before
             && a.not_after.is_none_or(|na| signed_at < na)
     });
@@ -113,7 +122,8 @@ pub fn check_authorized(root: &RootDoc, name: &str, san: &str, signed_at: UnixTi
         err(
             ErrorKind::Unauthorized,
             format!(
-                "signer `{san}` was not authorized to publish `{name}` at the logged signing time"
+                "signer `{san}` (issuer `{}`) was not authorized to publish `{name}` at the logged signing time",
+                signer.issuer
             ),
         )
     }

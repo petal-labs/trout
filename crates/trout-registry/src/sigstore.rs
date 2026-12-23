@@ -8,7 +8,7 @@
 use crate::encoding::{UnixTime, b64_decode, hex_encode, pem_decode};
 use crate::error::{ErrorKind, Result, err};
 use crate::json::{self, int, obj, s};
-use crate::model::{Fields, RekorLog, SigstoreTrust};
+use crate::model::{Fields, IdentityKind, RekorLog, SigstoreTrust};
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use p256::pkcs8::DecodePublicKey;
 use sha2::{Digest, Sha256, Sha384};
@@ -29,8 +29,10 @@ const MAX_CHAIN_DEPTH: usize = 4;
 /// What a verified bundle establishes about the signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigstoreEvidence {
-    /// The Fulcio SAN URI (the publishing workflow identity).
+    /// The certificate identity: a workflow URI or a signer's email address.
     pub identity: String,
+    /// Whether `identity` is a URI or an email address.
+    pub identity_kind: IdentityKind,
     /// The OIDC issuer recorded in the certificate.
     pub issuer: String,
     /// The Rekor integrated time, authenticated by the SET.
@@ -265,7 +267,7 @@ fn verify_chain(
     err(ErrorKind::Certificate, "certificate chain is too long")
 }
 
-fn leaf_identity(leaf: &Certificate) -> Result<(String, String)> {
+fn leaf_identity(leaf: &Certificate) -> Result<(String, IdentityKind, String)> {
     let tbs = leaf.tbs_certificate();
     match tbs.get_extension::<ExtendedKeyUsage>() {
         Ok(Some((_, eku))) if eku.0.iter().any(|o| o.to_string() == OID_CODE_SIGNING) => {}
@@ -276,21 +278,23 @@ fn leaf_identity(leaf: &Certificate) -> Result<(String, String)> {
             );
         }
     }
-    let uris: Vec<String> = match tbs.get_extension::<SubjectAltName>() {
+    let uris: Vec<(String, IdentityKind)> = match tbs.get_extension::<SubjectAltName>() {
         Ok(Some((_, san))) => san
             .0
             .iter()
             .filter_map(|g| match g {
-                GeneralName::UniformResourceIdentifier(u) => Some(u.to_string()),
-                GeneralName::Rfc822Name(e) => Some(e.to_string()),
+                GeneralName::UniformResourceIdentifier(u) => {
+                    Some((u.to_string(), IdentityKind::Uri))
+                }
+                GeneralName::Rfc822Name(e) => Some((e.to_string(), IdentityKind::Email)),
                 _ => None,
             })
             .collect(),
         _ => Vec::new(),
     };
-    // Workflow identities are URIs; people sign with an email identity. Either way
-    // the root's owner patterns decide whether the identity may publish.
-    let [identity] = uris.as_slice() else {
+    // Workflow identities are URIs; people sign with an email identity. The kind is kept
+    // so an authorization only ever matches identities of its own kind.
+    let [(identity, kind)] = uris.as_slice() else {
         return err(
             ErrorKind::Certificate,
             "signing certificate must carry exactly one URI or email identity",
@@ -316,7 +320,7 @@ fn leaf_identity(leaf: &Certificate) -> Result<(String, String)> {
             "signing certificate has no OIDC issuer",
         );
     };
-    Ok((identity.clone(), issuer))
+    Ok((identity.clone(), *kind, issuer))
 }
 
 fn leaf_hash(body: &[u8]) -> [u8; 32] {
@@ -539,7 +543,7 @@ pub fn verify_bundle(
     };
     let t = entry.integrated_time;
     verify_chain(&b.cert_der, &leaf, &trust.fulcio_certs, t)?;
-    let (identity, issuer) = leaf_identity(&leaf)?;
+    let (identity, identity_kind, issuer) = leaf_identity(&leaf)?;
     if !trust.oidc_issuers.contains(&issuer) {
         return err(
             ErrorKind::Certificate,
@@ -557,6 +561,7 @@ pub fn verify_bundle(
     }
     Ok(SigstoreEvidence {
         identity,
+        identity_kind,
         issuer,
         signed_at: t,
         log_index: entry.log_index,

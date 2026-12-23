@@ -248,12 +248,45 @@ pub struct SigstoreTrust {
     pub oidc_issuers: Vec<String>,
 }
 
+/// The kind of certificate identity (subject alternative name).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IdentityKind {
+    /// A URI, such as a GitHub Actions workflow identity.
+    Uri,
+    /// An email address (a person signing interactively).
+    Email,
+}
+
+impl IdentityKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Uri => "uri",
+            Self::Email => "email",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "uri" => Ok(Self::Uri),
+            "email" => Ok(Self::Email),
+            other => err(
+                ErrorKind::Schema,
+                format!("unknown identity kind `{other}` (expected `uri` or `email`)"),
+            ),
+        }
+    }
+}
+
 /// One authorization for a publisher identity, valid over a signing-time window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authorization {
-    /// Fulcio SAN URI pattern. `*` matches any run of characters within the final
-    /// `@refs/...` suffix only; the repository and workflow path must match exactly.
+    /// The identity kind; a signer's certificate identity must be of the same kind.
+    pub kind: IdentityKind,
+    /// For `uri`: a Fulcio SAN URI pattern where `*` may appear only after the last `@`
+    /// (the repository and workflow path must match exactly). For `email`: an exact address.
     pub identity: String,
+    /// The OIDC issuer that must have certified this identity.
+    pub issuer: String,
     pub not_before: UnixTime,
     pub not_after: Option<UnixTime>,
 }
@@ -337,8 +370,18 @@ impl RootDoc {
                         format!("owners.{name}: empty validity window"),
                     );
                 }
+                let kind = IdentityKind::parse(af.str("kind")?)?;
+                let identity = af.str("identity")?.to_string();
+                if kind == IdentityKind::Email && identity.contains('*') {
+                    return err(
+                        ErrorKind::Schema,
+                        format!("owners.{name}: email identities cannot use wildcards"),
+                    );
+                }
                 auths.push(Authorization {
-                    identity: af.str("identity")?.to_string(),
+                    kind,
+                    identity,
+                    issuer: af.str("issuer")?.to_string(),
                     not_before,
                     not_after,
                 });
@@ -426,7 +469,9 @@ impl RootDoc {
                                     .iter()
                                     .map(|a| {
                                         obj([
+                                            ("kind", s(a.kind.as_str())),
                                             ("identity", s(a.identity.as_str())),
+                                            ("issuer", s(a.issuer.as_str())),
                                             ("not_before", s(format_time(a.not_before))),
                                             ("not_after", opt(&a.not_after.map(format_time))),
                                         ])

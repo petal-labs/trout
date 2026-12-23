@@ -117,6 +117,80 @@ impl Transport for DirTransport {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Largest response header dump accepted from curl.
+const MAX_HEADER_BYTES: u64 = 256 * 1024;
+
+/// A freshly created private directory (mode 0700 on Unix) removed on drop. Creation
+/// fails rather than reusing an existing path, so another user cannot pre-create it or
+/// plant symlinks for curl to write through.
+struct PrivateDir {
+    path: PathBuf,
+}
+
+impl PrivateDir {
+    fn create() -> Result<Self> {
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..16 {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let seed = format!("{}-{n}-{nanos}", std::process::id());
+            let tag = &trout_kernel::sha256_hex(seed.as_bytes())[..20];
+            let path = base.join(format!("trout-registry-{tag}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return err(
+                        ErrorKind::Transport,
+                        format!("cannot create a private temp directory: {e}"),
+                    );
+                }
+            }
+        }
+        err(
+            ErrorKind::Transport,
+            "cannot create a private temp directory",
+        )
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Reads at most `max` bytes. Returns `Ok(None)` if the file is larger, and an empty
+/// buffer if it does not exist (curl writes nothing for some responses).
+fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
+        Err(e) => return err(ErrorKind::Transport, format!("{}: {e}", path.display())),
+    };
+    if file.metadata().map(|m| m.len()).unwrap_or(0) > max {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = file.take(max + 1).read_to_end(&mut buf) {
+        return err(ErrorKind::Transport, format!("{}: {e}", path.display()));
+    }
+    if buf.len() as u64 > max {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 /// HTTPS-only transport using the system `curl`, matching `trout setup cvc5`.
 #[derive(Debug, Clone)]
 pub struct CurlTransport {
@@ -204,18 +278,20 @@ impl CurlTransport {
                 format!("refusing non-https URL `{url}`"),
             );
         }
-        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = std::env::temp_dir();
-        let stem = format!("trout-registry-{}-{n}", std::process::id());
-        let header_out = tmp.join(format!("{stem}.headers"));
-        let body_out = tmp.join(format!("{stem}.body"));
+        let dir = PrivateDir::create()?;
+        let header_out = dir.path.join("headers");
+        let body_out = dir.path.join("body");
         let out = Command::new(&self.curl)
             .args(self.curl_args(url, cached, &header_out, &body_out))
             .output();
-        let headers = std::fs::read_to_string(&header_out).unwrap_or_default();
-        let body = std::fs::read(&body_out).unwrap_or_default();
-        let _ = std::fs::remove_file(&header_out);
-        let _ = std::fs::remove_file(&body_out);
+        let headers = read_bounded(&header_out, MAX_HEADER_BYTES)?.unwrap_or_default();
+        let headers = String::from_utf8_lossy(&headers).into_owned();
+        let Some(body) = read_bounded(&body_out, self.max_bytes)? else {
+            return err(
+                ErrorKind::Transport,
+                format!("GET {url}: response exceeds {} bytes", self.max_bytes),
+            );
+        };
         let out = match out {
             Ok(o) => o,
             Err(e) => return err(ErrorKind::Transport, format!("failed to run curl: {e}")),
@@ -410,6 +486,29 @@ mod tests {
         assert!(interpret_response("u", "200", "", vec![0; 11], true, "", 10).is_err());
         assert!(interpret_response("u", "", "", vec![], false, "boom", 10).is_err());
         assert!(parse_validators("").is_empty());
+    }
+
+    #[test]
+    fn private_dir_and_bounded_reads() {
+        let d = PrivateDir::create().unwrap();
+        let path = d.path.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        std::fs::write(path.join("f"), b"12345").unwrap();
+        assert_eq!(read_bounded(&path.join("f"), 5).unwrap().unwrap(), b"12345");
+        assert_eq!(read_bounded(&path.join("f"), 4).unwrap(), None);
+        assert_eq!(
+            read_bounded(&path.join("missing"), 4).unwrap().unwrap(),
+            b""
+        );
+        drop(d);
+        assert!(!path.exists());
     }
 
     #[test]

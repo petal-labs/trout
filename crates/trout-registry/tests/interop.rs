@@ -180,7 +180,10 @@ fn checked_in_feed_matches_generator() {
         "regenerate with `cargo run -p trout-registry --features testkit --example gen_fixtures`"
     );
     for (k, v) in &f.files {
-        assert_eq!(&on_disk[k], v, "{k} differs from the generator output");
+        assert!(
+            &on_disk[k] == v,
+            "{k} differs from the generator output; regenerate with `cargo run -p trout-registry --features testkit --example gen_fixtures`"
+        );
     }
 }
 
@@ -694,7 +697,9 @@ fn ownership_transfer_keeps_earlier_releases_valid() {
         let auths = r.owners.get_mut("trout-http").unwrap();
         auths[0].not_after = Some(cutover);
         auths.push(Authorization {
+            kind: trout_registry::model::IdentityKind::Uri,
             identity: workflow_identity("new-owner/trout-http", "v*"),
+            issuer: trout_registry::testkit::ISSUER.into(),
             not_before: cutover,
             not_after: None,
         });
@@ -906,6 +911,25 @@ fn revoked_releases_fail_everywhere() {
     assert!(e.message.contains("compromised publisher token"));
     assert_eq!(kind(c.verify_locked(&lock)), ErrorKind::Revoked);
 
+    // A mirror that withholds the revoking root cannot keep the release verifying:
+    // the signed registry.json names root version 2, so the client refuses to proceed.
+    let withheld = memory(&f);
+    withheld.0.borrow_mut().remove("root/2.root.json");
+    withheld.0.borrow_mut().remove("root/2.root.json.sig");
+    f.write_registry(BTreeMap::new());
+    for p in ["registry.json", "registry.json.sig"] {
+        withheld.0.borrow_mut().insert(p.into(), f.files[p].clone());
+    }
+    let mut fresh = client_with(
+        &f,
+        vec![Box::new(withheld)],
+        &temp_dir("withheld"),
+        fixture_now(),
+    )
+    .unwrap();
+    assert_eq!(fresh.root().version, 1);
+    assert_eq!(kind(fresh.verify_locked(&lock)), ErrorKind::Root);
+
     // Offline, after the client has seen the revoking root, locked builds also fail.
     let mut off = client_with(&f, vec![], &state, fixture_now()).unwrap();
     off.set_offline(true);
@@ -1116,4 +1140,65 @@ fn release_record_validation() {
         assert_ne!(doc, text, "case did not change the document");
         assert_eq!(kind(parse(&doc)), expected, "{doc}");
     }
+}
+
+#[test]
+fn authorization_binds_issuer_and_identity_kind() {
+    use trout_registry::model::IdentityKind;
+    let other_issuer = "https://issuer.other.example";
+    let email = "maintainer@example.com";
+    let base = || {
+        let mut f = Fixture::example();
+        f.rotate_root(None, |r| {
+            r.sigstore.oidc_issuers.push(other_issuer.into());
+            r.owners.get_mut("trout-http").unwrap().push(Authorization {
+                kind: IdentityKind::Email,
+                identity: email.into(),
+                issuer: other_issuer.into(),
+                not_before: t("2026-01-01T00:00:00Z"),
+                not_after: None,
+            });
+        });
+        f
+    };
+    let publish = |f: &mut Fixture, edit: &dyn Fn(&mut BundleSpec)| {
+        let rec = f.record("trout-http", "0.4.0", &[], b"v4");
+        let mut spec = BundleSpec::new(
+            &workflow_identity("petal-labs/trout-http", "v0.4.0"),
+            t("2026-07-01T00:00:00Z"),
+        );
+        edit(&mut spec);
+        f.publish_with(rec, b"v4", &spec);
+    };
+
+    // The workflow identity from a trusted but different issuer is not authorized.
+    let mut f = base();
+    publish(&mut f, &|s| s.issuer = other_issuer.into());
+    assert_eq!(kind(release_v4(&f)), ErrorKind::Unauthorized);
+
+    // The email identity with its bound issuer is authorized.
+    let mut f = base();
+    publish(&mut f, &|s| {
+        s.identity = email.into();
+        s.email_identity = true;
+        s.issuer = other_issuer.into();
+    });
+    let rel = release_v4(&f).unwrap();
+    assert_eq!(rel.evidence.identity_kind, IdentityKind::Email);
+
+    // The same email with the GitHub issuer is not.
+    let mut f = base();
+    publish(&mut f, &|s| {
+        s.identity = email.into();
+        s.email_identity = true;
+    });
+    assert_eq!(kind(release_v4(&f)), ErrorKind::Unauthorized);
+
+    // A URI SAN spelled like the email never matches the email authorization.
+    let mut f = base();
+    publish(&mut f, &|s| {
+        s.identity = email.into();
+        s.issuer = other_issuer.into();
+    });
+    assert_eq!(kind(release_v4(&f)), ErrorKind::Unauthorized);
 }

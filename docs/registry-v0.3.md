@@ -126,7 +126,7 @@ Digests are lowercase hex SHA-256.
 | `sigstore.fulcio_certs` | [base64 DER] | Fulcio CA certificates (roots and intermediates). |
 | `sigstore.rekor_logs` | [`{origin, public_key}`] | Trusted Rekor logs: checkpoint origin line and PKIX DER key. |
 | `sigstore.oidc_issuers` | [string] | Accepted OIDC issuers. |
-| `owners` | `{name: [{identity, not_before, not_after}]}` | Publisher authorizations. `not_after` may be `null`. |
+| `owners` | `{name: [{kind, identity, issuer, not_before, not_after}]}` | Publisher authorizations. `kind` is `uri` or `email`; `not_after` may be `null`. |
 | `reserved` | [name] | Names that may never be published. |
 | `revoked` | [`{name, version, record_sha256, reason}`] | Emergency revocations. |
 
@@ -135,16 +135,20 @@ threshold of its own root keys, and must name the same registry. Clients walk
 `root/<N+1>.root.json` forward until it is not found, never skip a version and never go
 backwards.
 
-**Owner identities.** `identity` is a Fulcio subject-alternative-name pattern. A single `*`
-is allowed only after the last `@`, so the repository and workflow path always match
-exactly:
+**Owner identities.** For `kind: "uri"`, `identity` is a Fulcio subject-alternative-name
+pattern. A single `*` is allowed only after the last `@`, so the repository and workflow
+path always match exactly:
 
 ```text
 https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags/v*
 ```
 
-A release is authorized when its certificate identity matches an authorization for its
-package **and** the authenticated signing time lies in `[not_before, not_after)`.
+For `kind: "email"`, `identity` is an exact email address and wildcards are refused.
+
+A release is authorized when one authorization for its package matches all of: the
+certificate identity's kind, the identity, the certificate's OIDC `issuer` (exactly), and
+an authenticated signing time inside `[not_before, not_after)`. Binding the issuer per
+entry means an identity certified by any other trusted issuer is not authorized.
 
 ### 5.2 Bootstrap (`trout.registry.v1`)
 
@@ -215,9 +219,9 @@ and a Rekor v1 `hashedrekord` 0.0.1 entry. To verify record bytes `R` with bundl
 8. The leaf has the code-signing extended key usage, exactly one URI or email identity, and
    an OIDC issuer (extension `1.3.6.1.4.1.57264.1.8`, or legacy `.1.1`) listed in the root.
 9. The signature over `R` verifies with the leaf key.
-10. The identity is authorized for the package at the signing time (§5.1), the release is
-    not revoked, and the record's `registry_id`, `name`, `version` and SHA-256 match what
-    the version list or lockfile named.
+10. The identity, its kind and its issuer are authorized for the package at the signing
+    time (§5.1), the release is not revoked, and the record's `registry_id`, `name`,
+    `version` and SHA-256 match what the version list or lockfile named.
 
 Rekor v2 entries and timestamp-authority signing times are not accepted by protocol v1.
 
@@ -230,7 +234,13 @@ digest and the full map of seen versions to record digests. A client rejects:
 - a lower generation than it has seen, or the same generation with different bytes;
 - an expired root, bootstrap or version list (online);
 - a root rollback, skip, or a cached newer root that cannot be re-verified;
-- a version list that drops a seen version or changes its record digest.
+- a version list that drops a seen version or changes its record digest;
+- a `registry.json` naming a newer `root_version` than the client could verify.
+
+Online clients refresh `registry.json` before every resolution and every locked-build
+check. A missing root file is never trusted on its own: because the signed, expiring
+bootstrap names the root version the registry expects, an origin that withholds a newer
+(for example, revoking) root makes verification fail instead of silently succeeding.
 
 **Cold start.** A new client trusts only the root it was built or configured with, then
 walks the chain forward. Before it has seen newer metadata, an attacker can replay an older

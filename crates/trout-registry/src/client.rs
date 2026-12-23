@@ -170,6 +170,11 @@ impl<C: Clock> RegistryClient<C> {
 
     /// Fetches a file from the first origin that has it, or from the verified cache
     /// when offline. The result must be verified before `commit`.
+    ///
+    /// A file is absent if at least one origin answered "not found" and none served it.
+    /// Absence is never trusted on its own for security decisions: a withheld newer root
+    /// is caught by the signed, expiring `registry.json`, which names the root version
+    /// the registry expects (see `refresh_registry`).
     fn fetch(&self, path: &str) -> Result<Option<FetchedDoc>> {
         if self.offline {
             return Ok(self.state_dir.read_verified(path)?.map(|bytes| FetchedDoc {
@@ -456,12 +461,7 @@ impl<C: Clock> RegistryClient<C> {
             );
         }
         let evidence = verify_bundle(&bundle.bytes, &rec_doc.bytes, &self.root.sigstore)?;
-        check_authorized(
-            &self.root,
-            name.as_str(),
-            &evidence.identity,
-            evidence.signed_at,
-        )?;
+        check_authorized(&self.root, name.as_str(), &evidence)?;
         self.commit(&rec_doc)?;
         self.commit(&bundle)?;
         Ok(VerifiedRelease {
@@ -504,7 +504,12 @@ impl<C: Clock> RegistryClient<C> {
                 ),
             );
         }
-        self.update_root()?;
+        // Online, confirm root freshness through the signed, expiring bootstrap, which
+        // names the root version the registry expects. A mirror that withholds a newer
+        // (revoking) root therefore cannot keep a revoked release verifying.
+        if !self.offline {
+            self.refresh_registry()?;
+        }
         let name = PackageName::parse(&lock.name)?;
         crate::name::validate_version(&lock.version)?;
         let rel = self.verify_record(&name, &lock.version, &lock.record_sha256, false)?;

@@ -9,8 +9,8 @@ use crate::client::blob_rel_path;
 use crate::encoding::{UnixTime, b64_encode, hex_encode, parse_time, pem_encode};
 use crate::json::{Value, int, obj, s};
 use crate::model::{
-    Authorization, Blob, Dependency, IndexDoc, KeySet, ProofCounts, RegistryDoc, RekorLog,
-    ReleaseRecord, Revocation, RootDoc, SigstoreTrust, VersionEntry,
+    Authorization, Blob, Dependency, IdentityKind, IndexDoc, KeySet, ProofCounts, RegistryDoc,
+    RekorLog, ReleaseRecord, Revocation, RootDoc, SigstoreTrust, VersionEntry,
 };
 use crate::name::PackageName;
 use crate::root::root_path;
@@ -208,6 +208,8 @@ pub struct CertSpec {
     pub spki: Vec<u8>,
     pub is_ca: bool,
     pub san_uri: Option<String>,
+    /// Encode the SAN as an email address (rfc822Name) instead of a URI.
+    pub san_is_email: bool,
     pub oidc_issuer: Option<String>,
     pub code_signing: bool,
 }
@@ -230,7 +232,10 @@ pub fn issue_cert(spec: &CertSpec, issuer_key: &p384::ecdsa::SigningKey) -> Vec<
         exts.push(ext(
             "2.5.29.17",
             true,
-            &der::seq(&[der::tlv(0x86, uri.as_bytes())]),
+            &der::seq(&[der::tlv(
+                if spec.san_is_email { 0x81 } else { 0x86 },
+                uri.as_bytes(),
+            )]),
         ));
     }
     if let Some(iss) = &spec.oidc_issuer {
@@ -350,6 +355,8 @@ pub struct BundleSpec {
     pub tamper_proof: bool,
     pub leaf_ca_seed: Option<u8>,
     pub code_signing: bool,
+    /// Sign as a person (email SAN) rather than a workflow (URI SAN).
+    pub email_identity: bool,
 }
 
 impl BundleSpec {
@@ -365,6 +372,7 @@ impl BundleSpec {
             tamper_proof: false,
             leaf_ca_seed: None,
             code_signing: true,
+            email_identity: false,
         }
     }
 }
@@ -423,6 +431,7 @@ impl Fixture {
                 spki: p384_spki(&ca_key),
                 is_ca: true,
                 san_uri: None,
+                san_is_email: false,
                 oidc_issuer: None,
                 code_signing: false,
             },
@@ -437,7 +446,9 @@ impl Fixture {
             owners.insert(
                 name.to_string(),
                 vec![Authorization {
+                    kind: IdentityKind::Uri,
                     identity: workflow_identity(repo, "v*"),
+                    issuer: ISSUER.into(),
                     not_before: t("2026-01-01T00:00:00Z"),
                     not_after: None,
                 }],
@@ -614,6 +625,7 @@ impl Fixture {
                 spki: p256_spki(&leaf_key),
                 is_ca: false,
                 san_uri: Some(spec.identity.clone()),
+                san_is_email: spec.email_identity,
                 oidc_issuer: Some(spec.issuer.clone()),
                 code_signing: spec.code_signing,
             },
