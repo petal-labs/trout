@@ -347,7 +347,8 @@ the feed is re-signed with `trout registry refresh` (see "Index key rotation" un
 ### Writing the feed
 
 The index operator writes the feed with `trout registry apply`, `refresh` and
-`generation`. `apply` and `refresh` sign with the index key from the `TROUT_INDEX_KEY`
+`generation`; a new feed's first `registry.json` comes from `trout registry init` (see
+"Bootstrapping a feed" in §9). `apply` and `refresh` sign with the index key from the `TROUT_INDEX_KEY`
 environment variable (never an argument). It must be the one index key of the current
 root (threshold 1).
 
@@ -561,6 +562,43 @@ trout registry yanks --file PATH
   entries as a canonical JSON array of `{"reason","version"}` objects, sorted by version.
   Reasons may not contain control, separator or bidirectional characters, so the output is
   safe to print.
+
+**Bootstrapping a feed.** `apply`, `refresh` and `generation` all need an existing
+`registry.json`. The operator writes the first one once, locally, with the index key in a
+file:
+
+```text
+trout registry init --feed DIR --key FILE
+```
+
+- `DIR` must already hold the root chain: `root/1.root.json` and its `.sig`, and any
+  successors. `init` verifies the chain the way `apply` does. The current root must not
+  be expired, and `FILE` must hold its one index key (threshold 1). The key file is
+  loaded like `root sign --key`: a regular file with mode `0600`, never printed.
+- It refuses (`Publish`, `E0520`) and changes nothing when the feed already has
+  `registry.json` or any version list. Continue such a feed with `apply` or `refresh`.
+- A `registry.json.sig` without `registry.json` (and without version lists) is left over
+  from an interrupted `trout registry init`. `init` refuses (`Publish`) and says so:
+  remove the `.sig` and run `init` again.
+- It writes `registry.json` at generation 1, with no blob routes, naming the current root
+  version and expiring 7 days later, signed with the index key. It takes the feed lock and
+  uses the same staged, client-verified move as `apply` (the `.sig` first, then the
+  document).
+- It prints what `generation` prints: `1`, then `feed-digest sha256:<hex>`.
+
+The steps, from nothing to a feed that CI can write:
+
+1. Generate the root keys and the index key: `trout registry keygen --out FILE` for each.
+2. Write the root policy and create root 1:
+   `trout registry root new --policy FILE --out 1.root.json`.
+3. Sign it with enough root keys to meet the threshold:
+   `trout registry root sign --root 1.root.json --key FILE`, once per key.
+4. Check it: `trout registry root check --root 1.root.json`.
+5. Copy `1.root.json` and `1.root.json.sig` into `feed/root/`.
+6. Write the first `registry.json`:
+   `trout registry init --feed feed --key index.key`.
+7. Upload the index key as the CI secret that becomes `TROUT_INDEX_KEY`.
+8. Delete the local index key file.
 
 ## 10. Conformance tests
 

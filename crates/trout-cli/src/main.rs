@@ -104,6 +104,7 @@ fn print_usage() {
          \x20 trout registry verify-release --record R --bundle B --root ROOT\n\
          \x20 trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]\n\
          \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]\n\
+         \x20 trout registry init --feed DIR --key FILE   (writes a new feed's first registry.json)\n\
          \x20 trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N\n\
          \x20 trout registry refresh --feed DIR --expected-generation N [--expected-feed-digest D]\n\
          \x20 trout registry generation --feed DIR   (prints the generation, then `feed-digest D`)\n\

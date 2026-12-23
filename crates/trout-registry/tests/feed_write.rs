@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use trout_registry::ErrorKind;
+use trout_registry::admin;
 use trout_registry::client::RegistryClient;
 use trout_registry::encoding::{FixedClock, UnixTime};
 use trout_registry::feed::{
-    ApplyFault, Change, apply, apply_with_fault, current_generation, feed_digest, load_changes,
-    refresh, refresh_with_digest,
+    ApplyFault, Change, apply, apply_with_fault, current_generation, feed_digest, init,
+    init_with_fault, load_changes, refresh, refresh_with_digest,
 };
 use trout_registry::intake::{Candidate, DEFAULT_WORKFLOW, GITHUB_ISSUER, Registration};
 use trout_registry::model::{Authorization, IdentityKind, IndexDoc, RegistryDoc};
@@ -1160,4 +1161,234 @@ fn feed_digest_encoding_is_documented() {
         feed_digest(&env.feed).unwrap(),
         format!("sha256:{}", trout_kernel::sha256_hex(text.as_bytes()))
     );
+}
+
+// ---------------------------------------------------------------------------
+// init: the feed's first registry.json
+// ---------------------------------------------------------------------------
+
+/// A scratch feed holding only `fixture`'s root chain: no `registry.json`, no lists.
+fn bare_feed(label: &str, fixture: Fixture) -> Env {
+    let dir = scratch(label);
+    let feed = dir.join("feed");
+    for (path, bytes) in fixture.files.iter().filter(|(p, _)| p.starts_with("root/")) {
+        let p = feed.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+    }
+    Env { dir, feed, fixture }
+}
+
+#[test]
+fn init_writes_generation_one_and_apply_continues() {
+    let mut env = bare_feed("init", Fixture::new());
+    assert!(!env.feed.join("registry.json").exists());
+    // Nothing reads a feed without registry.json.
+    let e = current_generation(&env.feed).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound, "{e}");
+
+    assert_eq!(init(&env.feed, &index_key(), now()).unwrap(), 1);
+    assert_eq!(current_generation(&env.feed).unwrap(), 1);
+    let registry = env.registry();
+    assert_eq!(
+        registry,
+        RegistryDoc {
+            registry_id: REGISTRY_ID.into(),
+            generation: 1,
+            expires: now() + 7 * DAY,
+            protocol: 1,
+            root_version: 1,
+            blob_routes: BTreeMap::new(),
+        }
+    );
+    // The signature file is the one apply writes: one index-key signature.
+    let bytes = fs::read(env.feed.join("registry.json")).unwrap();
+    assert_eq!(bytes, registry.to_bytes());
+    assert_eq!(
+        fs::read(env.feed.join("registry.json.sig")).unwrap(),
+        sign_doc(&bytes, &[&index_key()])
+    );
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+
+    // A client reading the feed over the directory transport accepts it.
+    let mut client = env.client(now());
+    let doc = client.refresh_registry().unwrap();
+    assert_eq!((doc.generation, doc.root_version), (1, 1));
+    assert_eq!(
+        client.resolve("trout-new").unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+
+    // A real change applies from generation 1.
+    let changes = vec![first_release(&mut env, "trout-new", "0.1.0")];
+    let report = apply(&env.feed, &changes, &index_key(), 1, now()).unwrap();
+    assert_eq!(report.generation, 2);
+    assert_eq!(report.listed, vec![pair("trout-new", "0.1.0")]);
+    assert_eq!(current_generation(&env.feed).unwrap(), 2);
+    let mut client = env.client(now());
+    let rel = client.release("trout-new", "0.1.0").unwrap();
+    assert_eq!(
+        client.fetch_blob(&rel.record.archive).unwrap(),
+        b"trout-new-0.1.0 archive"
+    );
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+}
+
+#[test]
+fn init_names_the_current_root() {
+    let mut fixture = Fixture::new();
+    fixture.rotate_root(None, |_| {});
+    let env = bare_feed("init-root-2", fixture);
+    assert_eq!(init(&env.feed, &index_key(), now()).unwrap(), 1);
+    assert_eq!(env.registry().root_version, 2);
+    let mut client = env.client(now());
+    client.refresh_registry().unwrap();
+    assert_eq!(client.root().version, 2);
+}
+
+#[test]
+fn init_refuses_a_feed_that_has_a_registry() {
+    // registry.json (and its .sig) already there.
+    let env = Env::new("init-exists");
+    let before = env.snapshot();
+    let e = init(&env.feed, &index_key(), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Publish, "{e}");
+    assert!(e.to_string().contains("apply"), "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    // Either file alone is refused (a lone .sig as an interrupted init).
+    for (label, present) in [
+        ("init-only-doc", "registry.json"),
+        ("init-only-sig", "registry.json.sig"),
+    ] {
+        let env = bare_feed(label, Fixture::new());
+        fs::write(env.feed.join(present), &env.fixture.files[present]).unwrap();
+        let before = env.snapshot();
+        let e = init(&env.feed, &index_key(), now()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish, "{label}: {e}");
+        assert_eq!(env.snapshot(), before);
+    }
+
+    // Version lists without registry.json: the feed was written before.
+    let env = Env::new("init-lists");
+    fs::remove_file(env.feed.join("registry.json")).unwrap();
+    fs::remove_file(env.feed.join("registry.json.sig")).unwrap();
+    let before = env.snapshot();
+    let e = init(&env.feed, &index_key(), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Publish, "{e}");
+    assert!(e.to_string().contains("refresh"), "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+}
+
+#[test]
+fn init_refuses_a_key_the_root_does_not_name() {
+    let env = bare_feed("init-wrong-key", Fixture::new());
+    let before = env.snapshot();
+    let e = init(&env.feed, &ed_key(99), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    // A root key is not an index key either.
+    let e = init(&env.feed, &ed_key(1), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+}
+
+#[test]
+fn init_refuses_an_expired_root() {
+    let env = bare_feed("init-expired", Fixture::new());
+    let before = env.snapshot();
+    let e = init(&env.feed, &index_key(), t("2028-01-01T00:00:00Z")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Expired, "{e}");
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn init_refuses_a_feed_without_a_verified_root() {
+    let env = bare_feed("init-no-root", Fixture::new());
+    fs::remove_file(env.feed.join("root/1.root.json.sig")).unwrap();
+    assert!(init(&env.feed, &index_key(), now()).is_err());
+    assert!(!env.feed.join("registry.json").exists());
+    assert!(!env.feed.join("registry.json.sig").exists());
+}
+
+#[test]
+fn init_takes_the_feed_lock() {
+    let env = bare_feed("init-lock", Fixture::new());
+    fs::write(env.dir.join(".feed-lock"), "1\n").unwrap();
+    let e = init(&env.feed, &index_key(), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Transport, "{e}");
+    assert!(!env.feed.join("registry.json").exists());
+    assert!(env.dir.join(".feed-lock").exists(), "never taken over");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_key_file_must_be_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = bare_feed("init-key-mode", Fixture::new());
+    let path = env.dir.join("index.key");
+    admin::generate_key_file(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let e = admin::load_signing_key(&path).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    assert!(e.to_string().contains("chmod 600"), "{e}");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let key = admin::load_signing_key(&path).unwrap();
+    // A freshly generated key is not the root's index key.
+    assert_eq!(
+        init(&env.feed, &key, now()).unwrap_err().kind,
+        ErrorKind::Key
+    );
+    assert!(!env.feed.join("registry.json").exists());
+}
+
+#[test]
+fn an_interrupted_init_is_explained_and_recoverable() {
+    let env = bare_feed("init-interrupted", Fixture::new());
+    let e = init_with_fault(
+        &env.feed,
+        &index_key(),
+        now(),
+        ApplyFault::AfterNewSig("registry.json".into()),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Transport, "{e}");
+    assert!(env.feed.join("registry.json.sig").exists());
+    assert!(!env.feed.join("registry.json").exists());
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+    // Nothing reads the half-written feed.
+    assert!(current_generation(&env.feed).is_err());
+
+    let before = env.snapshot();
+    let e = init(&env.feed, &index_key(), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Publish, "{e}");
+    assert!(
+        e.to_string().contains(
+            "`registry.json.sig` is left over from an interrupted `trout registry init`; \
+             remove it and run init again"
+        ),
+        "{e}"
+    );
+    assert!(!e.to_string().contains("apply"), "{e}");
+    assert_eq!(env.snapshot(), before);
+
+    fs::remove_file(env.feed.join("registry.json.sig")).unwrap();
+    assert_eq!(init(&env.feed, &index_key(), now()).unwrap(), 1);
+    assert_eq!(current_generation(&env.feed).unwrap(), 1);
+    env.client(now()).refresh_registry().unwrap();
+}
+
+#[test]
+fn init_refuses_an_index_threshold_above_one() {
+    let mut fixture = Fixture::new();
+    fixture.root.index_keys.threshold = 2;
+    fixture.root.index_keys.keys.push(ed_pub(&ed_key(11)));
+    fixture.write_root();
+    let env = bare_feed("init-threshold", fixture);
+    let before = env.snapshot();
+    let e = init(&env.feed, &index_key(), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Key, "{e}");
+    assert!(e.to_string().contains("requires 2 index signatures"), "{e}");
+    assert_eq!(env.snapshot(), before);
 }

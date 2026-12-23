@@ -685,7 +685,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    #[cfg(unix)]
     /// The whole `.tar` (headers and padding included) is bounded like intake's asset cap.
     #[test]
     fn stage_refuses_an_archive_over_the_size_limit() {
@@ -700,6 +699,7 @@ mod tests {
         assert!(e.message.contains(&format!("{}", len - 1)), "{}", e.message);
     }
 
+    #[cfg(unix)]
     #[test]
     fn stage_rejects_symlinks() {
         use std::os::unix::fs::symlink;
