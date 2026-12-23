@@ -55,25 +55,15 @@ pub fn connect(mut p: @stack, addr: Str, timeout_ms: i64) -> Result[TcpStream, N
 }
 
 pub fn accept(mut p: @stack, mut listener: TcpListener, timeout_ms: i64) -> Result[TcpStream, NetError] @p ! Async, Net, Alloc(p) {
-    if core::net_timeout("", timeout_ms) < 0 {
-        return Err(Failed)
-    }
-    let id = count(core::net_accept(mut p, "", listener.handle))?
-    Ok(TcpStream { handle: id })
+    listener.accept(mut p, timeout_ms).await
 }
 
 pub fn send(mut stream: TcpStream, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
-    if core::net_timeout("", timeout_ms) < 0 {
-        return Err(Failed)
-    }
-    transferred(core::net_send(data, stream.handle), data.len)
+    stream.send(data, timeout_ms).await
 }
 
 pub fn receive(mut stream: TcpStream, mut data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
-    if core::net_timeout("", timeout_ms) < 0 {
-        return Err(Failed)
-    }
-    transferred(core::net_recv(mut data, stream.handle), data.len)
+    stream.receive(mut data, timeout_ms).await
 }
 
 pub fn udp_bind(mut p: @stack, addr: Str) -> Result[UdpSocket, NetError] @p ! Net, Alloc(p) {
@@ -82,41 +72,35 @@ pub fn udp_bind(mut p: @stack, addr: Str) -> Result[UdpSocket, NetError] @p ! Ne
 }
 
 pub fn send_to(mut socket: UdpSocket, addr: Str, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
-    if core::net_timeout("", timeout_ms) < 0 || core::net_target(addr, socket.handle) < 0 {
-        return Err(Failed)
-    }
-    transferred(core::net_send_to(data, socket.handle), data.len)
+    socket.send_to(addr, data, timeout_ms).await
 }
 
 pub fn recv_from(mut socket: UdpSocket, mut data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
-    if core::net_timeout("", timeout_ms) < 0 {
-        return Err(Failed)
-    }
-    transferred(core::net_recv_from(mut data, socket.handle), data.len)
+    socket.recv_from(mut data, timeout_ms).await
 }
 
 pub fn listener_addr(listener: TcpListener, mut buf: Bytes) -> Result[i64, NetError] ! Net {
-    transferred(core::net_local(mut buf, listener.handle), buf.len)
+    listener.local_addr(mut buf)
 }
 
 pub fn udp_addr(socket: UdpSocket, mut buf: Bytes) -> Result[i64, NetError] ! Net {
-    transferred(core::net_local(mut buf, socket.handle), buf.len)
+    socket.local_addr(mut buf)
 }
 
 pub fn sender_addr(socket: UdpSocket, mut buf: Bytes) -> Result[i64, NetError] ! Net {
-    transferred(core::net_peer(mut buf, socket.handle), buf.len)
+    socket.sender_addr(mut buf)
 }
 
 pub fn close_listener(move listener: TcpListener) -> bool ! Net {
-    core::net_close("", listener.handle) == 0
+    listener.close()
 }
 
 pub fn close_stream(move stream: TcpStream) -> bool ! Net {
-    core::net_close("", stream.handle) == 0
+    stream.close()
 }
 
 pub fn close_udp(move socket: UdpSocket) -> bool ! Net {
-    core::net_close("", socket.handle) == 0
+    socket.close()
 }
 
 pub fn fail_next(addr: Str) -> bool ! Net {
@@ -178,5 +162,237 @@ fn invalid_and_truncated_datagrams() ! Net, Async {
     assert(match recv_from(mut rx, mut buf, 0).await {
         Err(TimedOut) => true,
         _ => false,
+    })
+}
+
+fn send_once(handle: i64, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(Failed)
+    }
+    transferred(core::net_send(data, handle), data.len)
+}
+
+fn send_bytes(handle: i64, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    if timeout_ms < 0 {
+        return Err(Failed)
+    }
+    let mut sent = 0
+    while sent < data.len {
+        let tail = match core::view(data, sent, data.len) {
+            Some(v) => v,
+            None => return Err(Failed),
+        }
+        let n = send_once(handle, tail, timeout_ms).await?
+        if n == 0 {
+            return Err(Failed)
+        }
+        sent += n
+    }
+    Ok(sent)
+}
+
+/// Send the entire buffer. The timeout applies to each underlying transfer.
+pub fn send_all(mut stream: TcpStream, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    stream.send_all(data, timeout_ms).await
+}
+
+/// An early EOF is a short frame. The received prefix is already in buf.
+pub fn receive_exact(mut stream: TcpStream, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    stream.receive_exact(mut buf, timeout_ms).await
+}
+
+/// Read through the first delimiter, leaving subsequent bytes on the stream.
+/// A frame without the delimiter within max_bytes fails after consuming its prefix.
+pub fn read_until(mut p: @stack, mut stream: TcpStream, delim: Bytes, max_bytes: i64, timeout_ms: i64) -> Result[Bytes, NetError] @p ! Async, Net, Alloc(p) {
+    stream.read_until(mut p, delim, max_bytes, timeout_ms).await
+}
+
+/// Copy UTF-8 octets in bounded chunks, including partial multibyte characters.
+pub fn send_text(mut stream: TcpStream, text: Str, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    stream.send_text(text, timeout_ms).await
+}
+
+impl TcpListener {
+    pub fn accept(mut self, mut p: @stack, timeout_ms: i64) -> Result[TcpStream, NetError] @p ! Async, Net, Alloc(p) {
+        if core::net_timeout("", timeout_ms) < 0 {
+            return Err(Failed)
+        }
+        let id = count(core::net_accept(mut p, "", self.handle))?
+        Ok(TcpStream { handle: id })
+    }
+
+    pub fn local_addr(self, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+        transferred(core::net_local(mut buf, self.handle), buf.len)
+    }
+
+    pub fn close(move self) -> bool ! Net {
+        core::net_close("", self.handle) == 0
+    }
+}
+
+impl TcpStream {
+    pub fn send(mut self, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        send_once(self.handle, data, timeout_ms).await
+    }
+
+    pub fn send_all(mut self, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        send_bytes(self.handle, data, timeout_ms).await
+    }
+
+    pub fn receive(mut self, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        if core::net_timeout("", timeout_ms) < 0 {
+            return Err(Failed)
+        }
+        transferred(core::net_recv(mut buf, self.handle), buf.len)
+    }
+
+    pub fn receive_exact(mut self, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        if timeout_ms < 0 {
+            return Err(Failed)
+        }
+        let mut used = 0
+        while used < buf.len {
+            let mut tail = match core::view(buf, used, buf.len) {
+                Some(v) => v,
+                None => return Err(Failed),
+            }
+            let n = self.receive(mut tail, timeout_ms).await?
+            if n == 0 {
+                return Err(Failed)
+            }
+            used += n
+        }
+        Ok(used)
+    }
+
+    pub fn read_until(mut self, mut p: @stack, delim: Bytes, max_bytes: i64, timeout_ms: i64) -> Result[Bytes, NetError] @p ! Async, Net, Alloc(p) {
+        if delim.len == 0 || max_bytes < delim.len || timeout_ms < 0 {
+            return Err(Failed)
+        }
+        let mut buf = match Bytes::try_alloc(mut p, max_bytes, 0) {
+            Ok(v) => v,
+            Err(_) => return Err(Failed),
+        }
+        for i in 0..max_bytes {
+            let mut next = match core::view(buf, i, i + 1) {
+                Some(v) => v,
+                None => return Err(Failed),
+            }
+            let n = self.receive(mut next, timeout_ms).await?
+            if n == 0 {
+                return Err(Failed)
+            }
+            let end = i + 1
+            if end >= delim.len && core::octet(buf, i) == core::octet(delim, delim.len - 1) {
+                let tail = match core::view(buf, end - delim.len, end) {
+                    Some(v) => v,
+                    None => return Err(Failed),
+                }
+                if tail.eq(delim) {
+                    return match core::view(buf, 0, end) {
+                        Some(v) => Ok(v),
+                        None => Err(Failed),
+                    }
+                }
+            }
+        }
+        Err(Failed)
+    }
+
+    pub fn send_text(mut self, text: Str, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        if timeout_ms < 0 {
+            return Err(Failed)
+        }
+        pool scratch = StackPool::fixed(272)
+        let mut buf = match Bytes::try_alloc(mut scratch, 256, 0) {
+            Ok(v) => v,
+            Err(_) => return Err(Failed),
+        }
+        let mut sent = 0
+        while sent < text.len {
+            let n = if text.len - sent < buf.len {
+                text.len - sent
+            } else {
+                buf.len
+            }
+            for i in 0..n {
+                buf[i] = core::octet(text, sent + i) as u8
+            }
+            let chunk = match core::view(buf, 0, n) {
+                Some(v) => v,
+                None => return Err(Failed),
+            }
+            sent += send_bytes(self.handle, chunk, timeout_ms).await?
+        }
+        Ok(sent)
+    }
+
+    pub fn close(move self) -> bool ! Net {
+        core::net_close("", self.handle) == 0
+    }
+}
+
+impl UdpSocket {
+    pub fn send_to(mut self, addr: Str, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        if core::net_timeout("", timeout_ms) < 0 || core::net_target(addr, self.handle) < 0 {
+            return Err(Failed)
+        }
+        transferred(core::net_send_to(data, self.handle), data.len)
+    }
+
+    pub fn recv_from(mut self, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        if core::net_timeout("", timeout_ms) < 0 {
+            return Err(Failed)
+        }
+        transferred(core::net_recv_from(mut buf, self.handle), buf.len)
+    }
+
+    pub fn local_addr(self, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+        transferred(core::net_local(mut buf, self.handle), buf.len)
+    }
+
+    pub fn sender_addr(self, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+        transferred(core::net_peer(mut buf, self.handle), buf.len)
+    }
+
+    pub fn close(move self) -> bool ! Net {
+        core::net_close("", self.handle) == 0
+    }
+}
+
+fn framed_transfer() -> Result[bool, NetError] ! Async, Net {
+    pool p = StackPool::fixed(1024)
+    let mut listener = listen(mut p, "127.0.0.1:4137")?
+    let mut tx = connect(mut p, "127.0.0.1:4137", 10).await?
+    let mut rx = listener.accept(mut p, 10).await?
+    let delim = match Bytes::from_str(mut p, "aba") {
+        Ok(v) => v,
+        Err(_) => return Err(Failed),
+    }
+    let mut tail = match Bytes::try_alloc(mut p, 3, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(Failed),
+    }
+    assert_eq(tx.send_text("aaba猫!", 10).await?, 8)
+    let frame = rx.read_until(mut p, delim, 4, 10).await?
+    assert_eq(frame.len, 4)
+    assert_eq(core::octet(frame, 0), 97)
+    assert_eq(rx.receive_exact(mut tail, 10).await?, 3)
+    assert_eq(core::octet(tail, 0), 231)
+    assert_eq(core::octet(tail, 2), 171)
+    assert(tx.close())
+    assert(match rx.receive_exact(mut tail, 10).await {
+        Err(Failed) => true,
+        _ => false,
+    })
+    assert_eq(core::octet(tail, 0), 33)
+    Ok(rx.close() && listener.close())
+}
+
+@sim_test
+fn frames_preserve_the_following_message() ! Async, Net {
+    assert(match framed_transfer().await {
+        Ok(v) => v,
+        Err(_) => false,
     })
 }

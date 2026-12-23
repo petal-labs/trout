@@ -1,3 +1,5 @@
+use std::slice
+
 pub enum RandError {
     EntropyUnavailable,
     EmptyRange,
@@ -55,4 +57,67 @@ fn seeded_range() ! Rand {
         Ok(v) => v,
         Err(_) => 2,
     }, 0)
+}
+
+/// An unbiased value in [lo, hi). The width may exceed i64::MAX.
+pub fn range_i64(lo: i64, hi: i64) -> Result[i64, RandError] ! Rand {
+    if lo >= hi {
+        return Err(EmptyRange)
+    }
+    let width = (hi as u64) -% (lo as u64)
+    let offset = below(width)?
+    Ok(((lo as u64) +% offset) as i64)
+}
+
+pub fn next_bool() -> Result[bool, RandError] ! Rand {
+    let bits = next_u64()?
+    Ok((bits % 2) != 0)
+}
+
+pub fn shuffle[T](mut xs: Slice[T]) -> Result[bool, RandError] ! Rand {
+    let mut n = xs.len
+    while n > 1 {
+        let j = below(n as u64)?
+        n -= 1
+        let _ = slice::swap[T](mut xs, n, j as i64)
+    }
+    Ok(true)
+}
+
+@sim_test
+fn signed_ranges_and_shuffle() ! Rand {
+    assert_eq(match range_i64(i64::MIN, i64::MIN + 1) {
+        Ok(v) => v,
+        Err(_) => 0,
+    }, i64::MIN)
+    assert_eq(match range_i64(-1, 0) {
+        Ok(v) => v,
+        Err(_) => 1,
+    }, -1)
+    assert(match range_i64(i64::MIN, i64::MAX) {
+        Ok(v) => v < i64::MAX,
+        Err(_) => false,
+    })
+    assert(match range_i64(9, 9) {
+        Err(EmptyRange) => true,
+        _ => false,
+    })
+    assert(match next_bool() {
+        Ok(_) => true,
+        _ => false,
+    })
+    let mut xs: Slice[i64] = [1, 2, 4, 8]
+    assert(match shuffle[i64](mut xs) {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    for i in 0..xs.len {
+        let mut count = 0
+        for j in 0..xs.len {
+            if xs[j] == (1 << i) {
+                count += 1
+            }
+        }
+        assert_eq(count, 1)
+    }
 }
