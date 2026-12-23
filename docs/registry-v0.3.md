@@ -471,7 +471,85 @@ these fields; unknown and missing fields are refused:
 means no claim. `record`, `bundle` and `archive` are paths relative to the changes file's
 directory. Absolute paths, `.` and `..` segments, and symlinks are refused.
 
-## 9. Conformance tests
+## 9. Publishing and admission
+
+Package authors publish by pushing a tag; they never hold an index key. The index
+operator's repository, [`petal-labs/trout-index`](https://github.com/petal-labs/trout-index),
+admits releases and writes the feed. Its
+[PUBLISHING.md](https://github.com/petal-labs/trout-index/blob/main/PUBLISHING.md) walks an author
+through registering a name and releasing, and its
+[POLICY.md](https://github.com/petal-labs/trout-index/blob/main/POLICY.md) states naming, yank and
+takedown policy.
+
+**Author commands.**
+
+```text
+trout publish --dry-run [--json] [--out DIR] [--manifest PATH] [-p PKG]
+trout publish --stage-only --out DIR [--json] [--manifest PATH] [-p PKG]
+trout publish --init-workflow
+trout publish --yank VERSION --reason TEXT
+trout publish --unyank VERSION
+```
+
+`--dry-run` runs the gates and reports the deterministic archive and release record without
+writing a release. `--stage-only` writes the staged package to `--out`. `--init-workflow` writes
+the `publish.yml` template. `--yank` and `--unyank` edit `.trout/yanks.toml` in the package
+repository; the author commits it to the default branch. Without a mode flag, `trout publish`
+explains that publishing happens by pushing a `v<version>` tag.
+
+**Flow.** A name is claimed with an issue form in `trout-index`, which records a pending claim
+(`registrations/<name>.json`, valid for 30 days). The package's `publish.yml` runs on the tag,
+builds the archive and record, and signs the record with Sigstore from the package's own
+workflow. Intake finds the GitHub Release, `trout registry admit` re-verifies it, and
+`trout registry apply` writes the feed (§8). The first admitted release turns the pending claim
+into the version list's `owners`.
+
+**Admit verdict.** `trout registry admit` prints a JSON verdict and exits non-zero when the
+release is rejected. **Branch on `status`, not on `ok`.**
+
+| `status` | Meaning |
+| --- | --- |
+| `admitted` | The release is new and every requested check passed. |
+| `already_listed` | The version is already in the feed with the same record bytes. Nothing to do: it is a no-op, and no gates ran. |
+| `rejected` | A check failed. `errors` says which. |
+
+- `ok` is `true` for both `admitted` and `already_listed`, so it cannot tell a new release from
+  one that was skipped.
+- `--gates static` runs no package code. It re-stages the archive and compares every record
+  field with values derived from it.
+- `--gates test` runs `trout test` on the package. It does not compare the record with the
+  archive, so `ok: true` with `--gates test` says nothing about the static gates. Admission
+  needs both, as separate jobs.
+- `gate_results` reports `fmt`, `check`, `verify` and `test` as `true`, `false` or `null`
+  (not run).
+
+**Signed-tag binding.** When the signing certificate names a git tag
+(`...@refs/tags/<tag>` on GitHub Actions), that tag must be `refs/tags/v<version>` of the record
+and equal the intake tag. A signature from one tag's run therefore cannot authorize a record
+for another version. This covers only workflows in the package's own repository. A certificate
+for a *reusable* workflow names the called workflow's ref, which is not the package's release
+tag, so such a signer fails the check. A root override that names a tag-pinned reusable
+workflow as an owner identity would be rejected for the same reason, so overrides must name
+a workflow in the package's own repository.
+
+**Operator checks.**
+
+```text
+trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]
+trout registry expired-claims --feed DIR --registrations DIR
+trout registry yanks --file PATH
+```
+
+- `register-check` validates a claim against the feed and the root and prints the pending
+  claim's JSON.
+- `expired-claims` prints a canonical JSON array of the names in `--registrations` that are
+  not listed in the feed and are at least 30 days old, so the operator can delete them.
+- `yanks` validates a package's `.trout/yanks.toml` (at most 64 KiB, UTF-8) and prints its
+  entries as a canonical JSON array of `{"reason","version"}` objects, sorted by version.
+  Reasons may not contain control, separator or bidirectional characters, so the output is
+  safe to print.
+
+## 10. Conformance tests
 
 `cargo test -p trout-registry` exercises the example feed and these cases: resolution from
 metadata alone; two origins producing identical identities and lock inputs; origin
