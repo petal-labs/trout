@@ -80,8 +80,19 @@ fn fixture() -> Fixture {
 }
 
 /// A real package archive (`trout.toml` and `src/lib.tr`) and its source-tree hash.
-fn package_archive(name: &str, version: &str, src: &str) -> (Vec<u8>, String) {
-    let toml = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n");
+fn package_archive(
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    src: &str,
+) -> (Vec<u8>, String) {
+    let mut toml = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n");
+    if !deps.is_empty() {
+        toml.push_str("\n[dependencies]\n");
+        for (dep, req) in deps {
+            toml.push_str(&format!("{dep} = \"{req}\"\n"));
+        }
+    }
     let root = format!("{name}-{version}");
     let archive = write_tar(
         &root,
@@ -113,8 +124,20 @@ fn publish(
     src: &str,
     effects: &[&str],
 ) -> (String, String) {
-    let (archive, tree) = package_archive(name, version, src);
-    let mut record = f.record(name, version, &[], &archive);
+    publish_with_deps(f, name, version, &[], src, effects)
+}
+
+/// [`publish`] for a package with registry dependencies `deps` (`(name, requirement)`).
+fn publish_with_deps(
+    f: &mut Fixture,
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    src: &str,
+    effects: &[&str],
+) -> (String, String) {
+    let (archive, tree) = package_archive(name, version, deps, src);
+    let mut record = f.record(name, version, deps, &archive);
     record.source_tree_hash = tree;
     record.effects = effects.iter().map(|e| e.to_string()).collect();
     record.ffi = vec![];
@@ -342,7 +365,17 @@ fn locked_build_with_dead_origin_and_warm_cache() {
     );
     assert!(stderr(&cold).contains("E0517"), "{}", stderr(&cold));
 
-    run_ok(&["build", "--locked", m], &reg, DEAD_ORIGIN, &cache);
+    let warm = run_ok(&["build", "--locked", m], &reg, DEAD_ORIGIN, &cache);
+    let warning = stderr(&warm);
+    assert!(
+        warning.contains("warning: registry `trout:public` is unreachable"),
+        "{warning}"
+    );
+    assert!(warning.contains("root version 1"), "{warning}");
+    assert!(
+        warning.contains("revocation status could not be refreshed"),
+        "{warning}"
+    );
     assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
 }
 
@@ -417,4 +450,130 @@ fn inconsistent_effect_summary_fails_on_cold_and_cached() {
             );
         }
     }
+}
+
+/// `trout-http` (non-leaf) depends on registry package `trout-json-extra`. `lie` names the
+/// package whose record under-declares `Net`, if any.
+fn non_leaf_registry(base: &Path, lie: Option<&str>) -> (Registry, PathBuf) {
+    let mut f = fixture();
+    let effects = |name: &str| {
+        if lie == Some(name) {
+            vec![]
+        } else {
+            vec!["Net"]
+        }
+    };
+    publish(
+        &mut f,
+        "trout-json-extra",
+        "1.0.0",
+        NET_SRC,
+        &effects("trout-json-extra"),
+    );
+    publish_with_deps(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[("trout-json-extra", "^1.0.0")],
+        NET_SRC,
+        &effects("trout-http"),
+    );
+    let reg = write_registry(&f, base);
+    let app = base.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("trout.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n\n\
+         [dependencies]\ntrout-http = { version = \"^0.3.0\", allow_effects = [\"Net\"] }\n\n\
+         [capabilities]\ntrout-json-extra = [\"Net\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src").join("lib.tr"),
+        "pub fn g() -> i64 {\n    7\n}\n",
+    )
+    .unwrap();
+    (reg, app.join("trout.toml"))
+}
+
+#[test]
+fn non_leaf_registry_package_fetches_builds_and_compares_both() {
+    if skip_in_release("non_leaf_registry_package_fetches_builds_and_compares_both") {
+        return;
+    }
+    let base = fresh_dir("nonleaf");
+    let (reg, manifest) = non_leaf_registry(&base, None);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let cache = base.join("cache");
+    run_ok(&["fetch", "--manifest", m], &reg, &origin, &cache);
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains("name = \"trout-json-extra\""), "{lock}");
+    run_ok(&["build", "--locked", m], &reg, &origin, &cache);
+
+    // The comparison runs for the non-leaf package and for its registry dependency.
+    for liar in ["trout-http", "trout-json-extra"] {
+        let base = fresh_dir("nonleaf-liar");
+        let (reg, manifest) = non_leaf_registry(&base, Some(liar));
+        let m = manifest.to_str().unwrap();
+        let out = trout(
+            &["fetch", "--manifest", m],
+            &reg.feed.display().to_string(),
+            Some(&reg.anchor),
+            &base.join("cache"),
+        );
+        let err = stderr(&out);
+        assert!(
+            !out.status.success(),
+            "{liar}: under-declared record accepted"
+        );
+        assert!(err.contains("E0176"), "{liar}: {err}");
+        assert!(err.contains(&format!("`{liar}`")), "{liar}: {err}");
+        assert!(err.contains("`effects`"), "{liar}: {err}");
+    }
+}
+
+#[test]
+fn path_only_project_never_opens_the_registry() {
+    let base = fresh_dir("pathonly");
+    let dep = base.join("dep");
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("trout.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+    )
+    .unwrap();
+    fs::write(dep.join("src").join("lib.tr"), PLAIN_SRC).unwrap();
+    let app = base.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("trout.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n\n\
+         [dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src").join("lib.tr"),
+        "use dep\npub fn g() -> i64 {\n    dep::f()\n}\n",
+    )
+    .unwrap();
+    let cache = base.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let manifest = app.join("trout.toml");
+    let out = trout(
+        &["check", manifest.to_str().unwrap()],
+        "http://x",
+        None,
+        &cache,
+    );
+    assert!(
+        out.status.success(),
+        "check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out)
+    );
+    assert!(
+        !cache.join("registry").exists(),
+        "the registry cache was opened"
+    );
 }

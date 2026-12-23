@@ -52,6 +52,8 @@ struct Inner<C: Clock> {
     client: RegistryClient<C>,
     /// Configured offline: the client never uses the network.
     offline: bool,
+    /// Whether the unreachable-origin warning has been printed.
+    warned_cached: bool,
     /// Releases authenticated by `release`, reused by `materialize` when the pin matches.
     releases: HashMap<(String, String), VerifiedRelease>,
 }
@@ -106,6 +108,7 @@ impl<C: Clock + Send> RegistryConsumer<C> {
             inner: Mutex::new(Inner {
                 client,
                 offline: cfg.offline,
+                warned_cached: false,
                 releases: HashMap::new(),
             }),
             registry_id,
@@ -265,18 +268,42 @@ impl<C: Clock> Inner<C> {
     }
 
     /// `verify_locked`, falling back to the verified local state when every origin is
-    /// unreachable, so a locked build from a warm cache survives a dead origin. Only a
-    /// transport failure falls back; integrity errors (digest, signature, revocation) never
-    /// do. If the local state cannot verify the pin either, the transport error is reported.
+    /// unreachable, so a locked build from a warm cache survives a dead origin.
+    ///
+    /// Only a transport failure falls back, and the fallback still enforces expiry: the
+    /// cached root, `registry.json` and version list must all be unexpired, so a network
+    /// attacker cannot freeze revocation status past the metadata's lifetime. Expired
+    /// cached metadata needs an explicit `--offline`. Integrity errors (digest, signature,
+    /// revocation) never fall back. If nothing is cached, the transport error is reported.
     fn verify_locked_or_cached(&mut self, lock: &RegistryLockInput) -> Result<VerifiedRelease> {
-        match self.client.verify_locked(lock) {
-            Err(e) if e.kind == ErrorKind::Transport && !self.offline => {
-                self.client.set_offline(true);
-                let cached = self.client.verify_locked(lock);
-                self.client.set_offline(false);
-                cached.map_err(|c| if c.kind == ErrorKind::NotFound { e } else { c })
+        let unreachable = match self.client.verify_locked(lock) {
+            Err(e) if e.kind == ErrorKind::Transport && !self.offline => e,
+            other => return other,
+        };
+        self.client.set_cached_only(true);
+        let cached = self.client.verify_locked(lock);
+        self.client.set_cached_only(false);
+        match cached {
+            Ok(rel) => {
+                if !self.warned_cached {
+                    self.warned_cached = true;
+                    eprintln!(
+                        "warning: registry `{}` is unreachable; using cached metadata verified under root version {}; revocation status could not be refreshed",
+                        self.client.registry_id(),
+                        rel.root_version
+                    );
+                }
+                Ok(rel)
             }
-            other => other,
+            Err(c) if c.kind == ErrorKind::Expired => Err(RegistryError::new(
+                unreachable.kind,
+                format!(
+                    "{}; the cached metadata cannot be used because it has expired ({}); use --offline to build from cached metadata",
+                    unreachable.message, c.message
+                ),
+            )),
+            Err(c) if c.kind == ErrorKind::NotFound => Err(unreachable),
+            Err(c) => Err(c),
         }
     }
 

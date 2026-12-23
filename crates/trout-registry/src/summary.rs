@@ -6,10 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use trout_check::checker::TrustAuditEntry;
 use trout_check::manifest::TroutManifest;
 use trout_check::pkg::global_cache_dir;
+use trout_check::pkg::registry::RegistryBackend;
 use trout_check::{CheckOptions, ResolveOptions, resolve_project_with_options};
 use trout_db::TroutDb;
 use trout_syntax::{
@@ -34,16 +36,30 @@ pub struct OwnSurface {
 /// in process (offline, no strict verification), as `trout query effects` and
 /// `trout query trust-audit` do.
 pub fn own_surface(package_dir: &Path) -> Result<OwnSurface, RegistryError> {
-    own_surface_counted(package_dir).map(|(surface, _)| surface)
+    own_surface_with(package_dir, None)
+}
+
+/// [`own_surface`], resolving the package's own registry dependencies through `registry`.
+/// Without one, a package with registry dependencies cannot be loaded.
+pub fn own_surface_with(
+    package_dir: &Path,
+    registry: Option<Arc<dyn RegistryBackend>>,
+) -> Result<OwnSurface, RegistryError> {
+    derive(package_dir, registry)
+        .map(|(surface, _)| surface)
+        .map_err(|message| RegistryError::new(ErrorKind::Publish, message))
 }
 
 /// [`own_surface`] plus the number of trusted exemptions: `@unverified` functions and
 /// trusted extern functions, whose contracts are assumed rather than proved.
 pub fn own_surface_counted(package_dir: &Path) -> Result<(OwnSurface, u64), RegistryError> {
-    derive(package_dir).map_err(|message| RegistryError::new(ErrorKind::Publish, message))
+    derive(package_dir, None).map_err(|message| RegistryError::new(ErrorKind::Publish, message))
 }
 
-fn derive(package_dir: &Path) -> Result<(OwnSurface, u64), String> {
+fn derive(
+    package_dir: &Path,
+    registry: Option<Arc<dyn RegistryBackend>>,
+) -> Result<(OwnSurface, u64), String> {
     let manifest_path = package_dir.join("trout.toml");
     let src = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("cannot read `{}`: {e}", manifest_path.display()))?;
@@ -52,6 +68,7 @@ fn derive(package_dir: &Path) -> Result<(OwnSurface, u64), String> {
         .package_name;
     let opts = ResolveOptions {
         offline: true,
+        registry,
         ..ResolveOptions::default()
     };
     let load = |e: String| format!("cannot load the package for the summary: {e}");

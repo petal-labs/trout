@@ -3,15 +3,20 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use trout_check::ManifestError;
-use trout_check::pkg::registry::{DeclaredSurface, RegistryBackend};
+use trout_check::pkg::mvs::RegistryPin;
+use trout_check::pkg::registry::{
+    DeclaredSurface, RegistryBackend, RegistryRelease, RegistryVersion,
+};
+use trout_check::pkg::semver::SemVer;
 use trout_check::pkg::source::global_cache_dir;
 use trout_check::{ResolveOptions, ResolvedPackage};
 use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
-use trout_registry::summary::own_surface;
+use trout_registry::summary::own_surface_with;
 use trout_registry::transport::{CurlTransport, DirTransport, Transport};
+use trout_registry::{ErrorKind, RegistryError};
 
 /// The `trout:public` trust anchor: root version 1 and its signatures.
 const ANCHOR_ROOT: &[u8] = include_bytes!("../../../registry/trout-public/1.root.json");
@@ -37,11 +42,28 @@ pub fn anchor_override_allowed() -> bool {
 /// The registry backend for `trout:public`, keeping its state, blobs and sources under
 /// `<cache_dir>/registry/`. Offline, only verified local state and the blob store are
 /// used. A vendored feed is imported first.
+///
+/// The backend opens on its first call, so a workspace without registry dependencies
+/// never reads the registry cache or the origin setting; opening errors (a refused
+/// `TROUT_REGISTRY_ORIGIN`, an unreadable anchor or cache state) are reported then.
 pub fn registry_backend(
     cache_dir: &Path,
     offline: bool,
     vendor_feed: Option<&Path>,
-) -> Result<Arc<dyn RegistryBackend>, String> {
+) -> Arc<dyn RegistryBackend> {
+    Arc::new(LazyRegistry {
+        cache_dir: cache_dir.to_path_buf(),
+        offline,
+        vendor_feed: vendor_feed.map(Path::to_path_buf),
+        backend: OnceLock::new(),
+    })
+}
+
+fn open(
+    cache_dir: &Path,
+    offline: bool,
+    vendor_feed: Option<&Path>,
+) -> Result<Arc<dyn RegistryBackend>, RegistryError> {
     let (root, sig) = anchor()?;
     let origins = if offline {
         Vec::new()
@@ -57,44 +79,110 @@ pub fn registry_backend(
             offline,
             vendor_feed: vendor_feed.map(Path::to_path_buf),
         },
-    )
-    .map_err(|e| format!("cannot open registry `trout:public`: {e}"))?;
+    )?;
     Ok(Arc::new(consumer))
 }
 
 /// Sets `opts.registry` to the `trout:public` backend, in `opts.cache_dir` or the global
 /// cache directory, unless a backend is already set.
-pub fn with_registry(opts: &mut ResolveOptions) -> Result<(), String> {
+pub fn with_registry(opts: &mut ResolveOptions) {
     if opts.registry.is_none() {
-        let cache: PathBuf = opts
+        let cache = opts
             .cache_dir
             .clone()
             .unwrap_or_else(|| global_cache_dir(None));
-        opts.registry = Some(registry_backend(&cache, opts.offline, None)?);
+        opts.registry = Some(registry_backend(&cache, opts.offline, None));
     }
-    Ok(())
 }
 
-/// Compares every resolved registry package with its signed release record.
+/// A `trout:public` backend opened on the first call.
+struct LazyRegistry {
+    cache_dir: PathBuf,
+    offline: bool,
+    vendor_feed: Option<PathBuf>,
+    backend: OnceLock<Result<Arc<dyn RegistryBackend>, ManifestError>>,
+}
+
+impl LazyRegistry {
+    fn get(&self) -> Result<&Arc<dyn RegistryBackend>, ManifestError> {
+        self.backend
+            .get_or_init(|| {
+                open(&self.cache_dir, self.offline, self.vendor_feed.as_deref()).map_err(|e| {
+                    ManifestError {
+                        code: e.code(),
+                        message: format!("cannot open registry `trout:public`: {}", e.message),
+                    }
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+impl RegistryBackend for LazyRegistry {
+    fn versions(
+        &self,
+        registry_id: &str,
+        name: &str,
+    ) -> Result<Vec<RegistryVersion>, ManifestError> {
+        self.get()?.versions(registry_id, name)
+    }
+
+    fn release(
+        &self,
+        registry_id: &str,
+        name: &str,
+        version: &SemVer,
+        locked: Option<&RegistryPin>,
+    ) -> Result<RegistryRelease, ManifestError> {
+        self.get()?.release(registry_id, name, version, locked)
+    }
+
+    fn materialize(
+        &self,
+        name: &str,
+        version: &SemVer,
+        pin: &RegistryPin,
+    ) -> Result<PathBuf, ManifestError> {
+        self.get()?.materialize(name, version, pin)
+    }
+}
+
+/// Compares every resolved registry package with its signed release record, resolving
+/// each package's own registry dependencies through `registry`. A registry package with
+/// no record surface fails (E0176): the comparison is never skipped.
 pub fn compare_registry_packages(
     packages: &BTreeMap<String, ResolvedPackage>,
+    registry: Option<&Arc<dyn RegistryBackend>>,
 ) -> Result<(), ManifestError> {
     for pkg in packages.values() {
-        if let (Some(_), Some(declared)) = (&pkg.registry, &pkg.declared) {
-            compare_with_record(&pkg.name, &pkg.root_dir, declared)?;
+        if pkg.registry.is_none() {
+            continue;
         }
+        let Some(declared) = &pkg.declared else {
+            return Err(ManifestError {
+                code: "E0176",
+                message: format!(
+                    "registry package `{}` has no signed record surface to compare its `effects`, `ffi` and `unverified` with",
+                    pkg.name
+                ),
+            });
+        };
+        compare_with_record(&pkg.name, &pkg.root_dir, declared, registry.cloned())?;
     }
     Ok(())
 }
 
 /// E0176 unless the `effects`, `ffi` and `unverified` the package's own code declares
-/// (recomputed from the source in `dir`) equal what its release record declares.
+/// (recomputed from the source in `dir`, its registry dependencies served by `registry`)
+/// equal what its release record declares.
 pub fn compare_with_record(
     pkg: &str,
     dir: &Path,
     declared: &DeclaredSurface,
+    registry: Option<Arc<dyn RegistryBackend>>,
 ) -> Result<(), ManifestError> {
-    let local = own_surface(dir).map_err(|e| ManifestError {
+    let local = own_surface_with(dir, registry).map_err(|e| ManifestError {
         code: e.code(),
         message: format!(
             "registry package `{pkg}`: cannot derive its effect summary from `{}`: {}",
@@ -133,18 +221,29 @@ fn list(v: &[String]) -> String {
 }
 
 /// The origin named by `TROUT_REGISTRY_ORIGIN`, or the default origin when unset or empty.
-fn origin(value: Option<&str>) -> Result<Box<dyn Transport>, String> {
+/// URL schemes are matched case-insensitively.
+fn origin(value: Option<&str>) -> Result<Box<dyn Transport>, RegistryError> {
     let value = value.filter(|v| !v.is_empty()).unwrap_or(DEFAULT_ORIGIN);
-    if value.starts_with("https://") {
-        let t = CurlTransport::new(value).map_err(|e| format!("{ORIGIN_ENV}: {e}"))?;
+    if let Some(rest) = strip_scheme(value, "https://") {
+        let t = CurlTransport::new(&format!("https://{rest}"))
+            .map_err(|e| RegistryError::new(e.kind, format!("{ORIGIN_ENV}: {}", e.message)))?;
         return Ok(Box::new(t));
     }
-    if value.starts_with("http://") {
-        return Err(format!(
-            "{ORIGIN_ENV}: `{value}` is not allowed: a registry origin must use https:// or be a local directory"
+    if strip_scheme(value, "http://").is_some() {
+        return Err(RegistryError::new(
+            ErrorKind::Transport,
+            format!(
+                "{ORIGIN_ENV}: `{value}` is not allowed: a registry origin must use https:// or be a local directory"
+            ),
         ));
     }
     Ok(Box::new(DirTransport::new(value)))
+}
+
+fn strip_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
+    let head = value.get(..scheme.len())?;
+    head.eq_ignore_ascii_case(scheme)
+        .then(|| &value[scheme.len()..])
 }
 
 /// A root document and its signatures.
@@ -152,7 +251,7 @@ type Anchor = (Vec<u8>, Vec<u8>);
 
 /// The root and signature to trust: the embedded anchor, or in a debug build the files in
 /// `TROUT_REGISTRY_ANCHOR_DIR` when it is set.
-fn anchor() -> Result<Anchor, String> {
+fn anchor() -> Result<Anchor, RegistryError> {
     if anchor_override_allowed()
         && let Some(overridden) = anchor_override()
     {
@@ -162,19 +261,23 @@ fn anchor() -> Result<Anchor, String> {
 }
 
 #[cfg(debug_assertions)]
-fn anchor_override() -> Option<Result<Anchor, String>> {
+fn anchor_override() -> Option<Result<Anchor, RegistryError>> {
     let dir = std::env::var_os(ANCHOR_DIR_ENV).filter(|d| !d.is_empty())?;
     let dir = Path::new(&dir);
     let read = |name: &str| {
         let path = dir.join(name);
-        std::fs::read(&path)
-            .map_err(|e| format!("{ANCHOR_DIR_ENV}: cannot read `{}`: {e}", path.display()))
+        std::fs::read(&path).map_err(|e| {
+            RegistryError::new(
+                ErrorKind::State,
+                format!("{ANCHOR_DIR_ENV}: cannot read `{}`: {e}", path.display()),
+            )
+        })
     };
     Some(read("1.root.json").and_then(|root| Ok((root, read("1.root.json.sig")?))))
 }
 
 #[cfg(not(debug_assertions))]
-fn anchor_override() -> Option<Result<Anchor, String>> {
+fn anchor_override() -> Option<Result<Anchor, RegistryError>> {
     None
 }
 
@@ -182,9 +285,49 @@ fn anchor_override() -> Option<Result<Anchor, String>> {
 mod tests {
     use super::*;
 
+    /// Set in the child process that checks `anchor()` under a real environment variable.
+    const CHILD_ENV: &str = "TROUT_CLI_ANCHOR_TEST_CHILD";
+    const TEST_NAME: &str = "registry_backend::tests::anchor_dir_env_is_honored_only_in_debug";
+
+    /// Runs itself in a child process with `TROUT_REGISTRY_ANCHOR_DIR` set (the environment
+    /// cannot be changed in process without `unsafe`). The child asserts that `anchor()`
+    /// returns the override in a debug build and the embedded anchor in a release build.
     #[test]
-    fn anchor_override_only_in_debug() {
-        assert_eq!(anchor_override_allowed(), cfg!(debug_assertions));
+    fn anchor_dir_env_is_honored_only_in_debug() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let (root, sig) = anchor().expect("anchor");
+            if cfg!(debug_assertions) {
+                assert_eq!(root, b"fixture root");
+                assert_eq!(sig, b"fixture sig");
+                eprintln!("anchor(): override bytes from TROUT_REGISTRY_ANCHOR_DIR (debug)");
+            } else {
+                assert_eq!(root, ANCHOR_ROOT);
+                assert_eq!(sig, ANCHOR_SIG);
+                eprintln!("anchor(): embedded trout:public bytes (release)");
+            }
+            assert_eq!(anchor_override_allowed(), cfg!(debug_assertions));
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("trout-cli-anchor-override-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.root.json"), b"fixture root").unwrap();
+        std::fs::write(dir.join("1.root.json.sig"), b"fixture sig").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST_NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env("TROUT_REGISTRY_ANCHOR_DIR", &dir)
+            .output()
+            .expect("re-run the test binary");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprintln!("{stderr}");
+        assert!(out.status.success(), "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "child did not run the test:\n{stdout}"
+        );
     }
 
     #[test]
@@ -208,6 +351,42 @@ mod tests {
     }
 
     #[test]
+    fn registry_package_without_record_surface_fails_closed() {
+        let pkg = ResolvedPackage {
+            name: "trout-http".into(),
+            version: SemVer::parse("0.3.0").unwrap(),
+            root_dir: PathBuf::from("/nonexistent"),
+            manifest: trout_check::TroutManifest::default(),
+            is_workspace_member: false,
+            source_label: "registry+trout:public".into(),
+            rel_path: None,
+            rev: None,
+            tag: None,
+            source_hash: String::new(),
+            spec_closure_hash: String::new(),
+            proof_bundle_hash: None,
+            allow_effects: vec![],
+            trusted: false,
+            dep_aliases: BTreeMap::new(),
+            dependencies: vec![],
+            registry: Some(RegistryPin {
+                registry_id: "trout:public".into(),
+                record_sha256: "a".repeat(64),
+                archive_sha256: "b".repeat(64),
+            }),
+            declared: None,
+        };
+        let packages = BTreeMap::from([(pkg.name.clone(), pkg)]);
+        let err = compare_registry_packages(&packages, None).unwrap_err();
+        assert_eq!(err.code, "E0176", "{err}");
+        assert!(err.message.contains("`trout-http`"), "{err}");
+        assert!(
+            err.message.contains("has no signed record surface"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn origin_selection() {
         assert_eq!(origin(None).unwrap().origin(), DEFAULT_ORIGIN);
         assert_eq!(origin(Some("")).unwrap().origin(), DEFAULT_ORIGIN);
@@ -223,7 +402,20 @@ mod tests {
                 .origin()
                 .starts_with("file://")
         );
-        let err = origin(Some("http://mirror.example/")).err().unwrap();
-        assert!(err.contains("https://"), "{err}");
+        assert_eq!(
+            origin(Some("HTTPS://Mirror.example/feed"))
+                .unwrap()
+                .origin(),
+            "https://Mirror.example/feed/"
+        );
+        for refused in [
+            "http://mirror.example/",
+            "HTTP://mirror.example/",
+            "Http://x",
+        ] {
+            let err = origin(Some(refused)).err().unwrap();
+            assert_eq!(err.code(), "E0517", "{refused}");
+            assert!(err.message.contains("https://"), "{err}");
+        }
     }
 }

@@ -13,7 +13,7 @@ use trout_check::pkg::source::compute_tree_merkle_hash;
 use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
 use trout_registry::client::{RegistryClient, blob_rel_path};
 use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
-use trout_registry::encoding::{FixedClock, hex_encode};
+use trout_registry::encoding::{FixedClock, UnixTime, hex_encode};
 use trout_registry::model::{Blob, KeySet, ReleaseRecord};
 use trout_registry::state::StateDir;
 use trout_registry::testkit::{
@@ -905,14 +905,21 @@ impl Transport for Down {
 }
 
 fn down(f: &Fixture, cache: &Path) -> RegistryConsumer<FixedClock> {
-    consumer_cfg(
-        f,
+    down_at(f, cache, fixture_now())
+}
+
+fn down_at(f: &Fixture, cache: &Path, now: UnixTime) -> RegistryConsumer<FixedClock> {
+    let (root, sig) = f.root_bytes(1);
+    RegistryConsumer::with_clock(
+        &root,
+        &sig,
         ConsumeConfig {
             cache_dir: cache.to_path_buf(),
             origins: vec![Box::new(Down)],
             offline: false,
             vendor_feed: None,
         },
+        FixedClock(now),
     )
     .unwrap()
 }
@@ -949,4 +956,50 @@ fn locked_release_with_dead_origin_uses_verified_state() {
         expect_err(down(&f, &temp_dir("cache")).release(ID, "trout-json-extra", &v, Some(&pin)));
     assert_eq!(e.code, "E0517", "{e}");
     assert!(e.message.contains("connection refused"), "{e}");
+}
+
+#[test]
+fn dead_origin_with_expired_cached_metadata_fails_with_hint() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let v = semver("1.0.0");
+    let cache = temp_dir("cache");
+    let pin = {
+        let feed = write_feed(&f);
+        let c = online(&f, &feed, &cache);
+        let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+        c.materialize("trout-json-extra", &v, &pin).unwrap();
+        pin
+    };
+    // `registry.json` and the version list expire on 2027-01-31.
+    let later = t("2027-03-01T00:00:00Z");
+    let e = expect_err(down_at(&f, &cache, later).release(ID, "trout-json-extra", &v, Some(&pin)));
+    assert_eq!(e.code, "E0517", "{e}");
+    assert!(e.message.contains("connection refused"), "{e}");
+    assert!(e.message.contains("expired"), "{e}");
+    assert!(
+        e.message
+            .contains("use --offline to build from cached metadata"),
+        "{e}"
+    );
+    let e = expect_err(down_at(&f, &cache, later).materialize("trout-json-extra", &v, &pin));
+    assert_eq!(e.code, "E0517", "{e}");
+
+    // An explicit offline consumer accepts the expired cached metadata.
+    let (root, sig) = f.root_bytes(1);
+    let offline = RegistryConsumer::with_clock(
+        &root,
+        &sig,
+        ConsumeConfig {
+            cache_dir: cache.clone(),
+            origins: vec![Box::new(Forbidden)],
+            offline: true,
+            vendor_feed: None,
+        },
+        FixedClock(later),
+    )
+    .unwrap();
+    offline
+        .release(ID, "trout-json-extra", &v, Some(&pin))
+        .unwrap();
 }

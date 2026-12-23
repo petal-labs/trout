@@ -24,10 +24,10 @@ fn resolve_with_registry(
     mut opts: ResolveOptions,
     compare: bool,
 ) -> Result<ResolvedWorkspace, String> {
-    crate::registry_backend::with_registry(&mut opts)?;
+    crate::registry_backend::with_registry(&mut opts);
     let ws = resolve_workspace(manifest_path, &opts).map_err(|e| e.to_string())?;
     if compare {
-        crate::registry_backend::compare_registry_packages(&ws.packages)
+        crate::registry_backend::compare_registry_packages(&ws.packages, opts.registry.as_ref())
             .map_err(|e| e.to_string())?;
     }
     Ok(ws)
@@ -754,10 +754,7 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
         write_lock: !locked,
         ..ResolveOptions::default()
     };
-    if let Err(e) = crate::registry_backend::with_registry(&mut opts) {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
+    crate::registry_backend::with_registry(&mut opts);
     let res = match vendor_workspace(&manifest_path, out_dir.as_deref(), &opts) {
         Ok(v) => v,
         Err(e) => {

@@ -112,6 +112,9 @@ pub struct RegistryClient<C: Clock> {
     state: ClientState,
     clock: C,
     offline: bool,
+    /// Reads only previously verified local copies, like offline mode, but keeps enforcing
+    /// expiry. Used when every origin is unreachable.
+    cached_only: bool,
     /// Set while [`RegistryClient::import_from_dir`] runs: expiry is not checked and no
     /// origin validators are recorded for the vendored directory.
     importing: bool,
@@ -150,6 +153,7 @@ impl<C: Clock> RegistryClient<C> {
             state,
             clock,
             offline: false,
+            cached_only: false,
             importing: false,
             registry: None,
         })
@@ -167,6 +171,13 @@ impl<C: Clock> RegistryClient<C> {
     /// mutable metadata is not enforced. Signatures and rollback checks still apply.
     pub fn set_offline(&mut self, offline: bool) {
         self.offline = offline;
+    }
+
+    /// In cached-only mode only previously verified local copies are used, as offline, but
+    /// the root, `registry.json` and version lists must still be unexpired. Nothing is
+    /// written to the verified state.
+    pub fn set_cached_only(&mut self, cached_only: bool) {
+        self.cached_only = cached_only;
     }
 
     pub fn root(&self) -> &RootDoc {
@@ -196,7 +207,7 @@ impl<C: Clock> RegistryClient<C> {
     /// is caught by the signed, expiring `registry.json`, which names the root version
     /// the registry expects (see `refresh_registry`).
     fn fetch(&self, path: &str) -> Result<Option<FetchedDoc>> {
-        if self.offline {
+        if self.offline || self.cached_only {
             return Ok(self.state_dir.read_verified(path)?.map(|bytes| FetchedDoc {
                 path: path.to_string(),
                 bytes,
@@ -254,7 +265,7 @@ impl<C: Clock> RegistryClient<C> {
 
     /// Stores verified bytes and the validators of the origin that served them.
     fn commit(&self, doc: &FetchedDoc) -> Result<()> {
-        if self.offline {
+        if self.offline || self.cached_only {
             return Ok(());
         }
         self.state_dir.write_verified(&doc.path, &doc.bytes)?;
@@ -663,12 +674,14 @@ impl<C: Clock> RegistryClient<C> {
         let feed: Box<dyn Transport> = Box::new(DirTransport::new(feed_dir));
         let origins = std::mem::replace(&mut self.origins, vec![feed]);
         let offline = std::mem::replace(&mut self.offline, false);
+        let cached_only = std::mem::replace(&mut self.cached_only, false);
         self.importing = true;
         self.registry = None;
         let mut report = ImportReport::default();
         let out = self.import_feed(feed_dir, &mut report);
         self.origins = origins;
         self.offline = offline;
+        self.cached_only = cached_only;
         self.importing = false;
         // Reloaded on next use from the configured origins or the verified state.
         self.registry = None;
