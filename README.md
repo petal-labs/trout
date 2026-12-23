@@ -234,6 +234,43 @@ cargo run -p trout-cli -- test examples/runnable/stdlib_dyn_and_tests.tr
 cargo run -p trout-cli -- bench --iters 3 examples/runnable/bench_matrix_pool.tr
 ```
 
+### Starter Apps
+
+Complete, multi-file verified applications live under [`examples/apps/`](examples/apps/):
+
+| Starter App | Description |
+| :--- | :--- |
+| [`examples/apps/tgrep/`](examples/apps/tgrep/) | Bounded recursive file search CLI |
+| [`examples/apps/tjson/`](examples/apps/tjson/) | Bounded JSON log filter & aggregator |
+| [`examples/apps/imgfilter/`](examples/apps/imgfilter/) | Verified PPM image filter CLI |
+| [`examples/apps/sim_client/`](examples/apps/sim_client/) | Deterministic fault-injected async client |
+
+To regenerate or verify the deterministic JSON artifacts powering Trout's interactive contract, `@stack` pool-capacity, and virtual-time `async scope` demos, run:
+
+```bash
+python3 ci/generate-demo-artifacts.py --check --out /tmp/trout-demos.json
+```
+
+### Try Trout with an AI Coding Agent
+
+Point your MCP-capable coding agent (Claude Code, Cursor, Windsurf, or Antigravity) at `trout mcp` and load [`skills/trout/SKILL.md`](skills/trout/SKILL.md), or inspect the offline agent reference with `trout guide agents`:
+
+```json
+{
+  "mcpServers": {
+    "trout": {
+      "command": "trout",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+```text
+Follow skills/trout/SKILL.md (or run `trout guide agents`).
+Use the `trout mcp` tools (`trout_surface`, `trout_fmt`, `trout_check`, `trout_verify`, `trout_test`, `trout_run`, `trout_sim`) to inspect, edit, formally verify, and test this Trout project without grepping raw files.
+```
+
 ---
 
 ## Architecture

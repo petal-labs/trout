@@ -1,0 +1,4 @@
+2026-12-23 INFO  worker booted
+2026-12-23 INFO  trout sim runtime replay verified
+2026-12-23 WARN  TROUT pool budget check active
+2026-12-23 INFO  shutdown clean

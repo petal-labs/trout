@@ -1,0 +1,158 @@
+use search
+
+use std::cli
+
+use std::env
+
+use std::fmt
+
+use std::io
+
+enum CliOutcome @p {
+    Run(SearchConfig),
+    ShowHelp,
+    UsageError(Str),
+}
+
+fn print_help() ! IO {
+    let _ = io::stdout_text("tgrep - bounded-memory recursive text search in Trout\n\n")
+    let _ = io::stdout_text("Usage:\n")
+    let _ = io::stdout_text("  tgrep [OPTIONS] <pattern> [path]\n")
+    let _ = io::stdout_text("  tgrep                     (default demo: searches \"trout\" in \"sample\")\n\n")
+    let _ = io::stdout_text("Options:\n")
+    let _ = io::stdout_text("  -i, --ignore-case         Case-insensitive ASCII matching\n")
+    let _ = io::stdout_text("  -m, --max-bytes <N>       Per-file byte limit (64..65536, default 65536)\n")
+    let _ = io::stdout_text("  -h, --help                Show this help text\n")
+}
+
+fn parse_cli(mut p: @stack, argv: Slice[Str]) -> CliOutcome @p ! Alloc(p) {
+    if argv.len <= 1 {
+        return Run(SearchConfig { pattern: "trout", root: "sample", ignore_case: false, max_bytes: 65536, max_depth: 32 })
+    }
+    let mut switches = match p.try_alloc_slice[Str](4, "") {
+        Ok(v) => v,
+        Err(_) => return UsageError("error: argument pool exhausted"),
+    }
+    let _ = core::set(mut switches, 0, "-i")
+    let _ = core::set(mut switches, 1, "--ignore-case")
+    let _ = core::set(mut switches, 2, "-h")
+    let _ = core::set(mut switches, 3, "--help")
+    let mut options = match p.try_alloc_slice[Str](2, "") {
+        Ok(v) => v,
+        Err(_) => return UsageError("error: argument pool exhausted"),
+    }
+    let _ = core::set(mut options, 0, "-m")
+    let _ = core::set(mut options, 1, "--max-bytes")
+    let parsed = match cli::parse_known(mut p, argv, switches, options) {
+        Ok(a) => a,
+        Err(cli::MissingValue) => return UsageError("error: missing value for option (see --help)"),
+        Err(cli::UnknownFlag) => return UsageError("error: unknown flag (see --help)"),
+        Err(cli::CliPoolFull) => return UsageError("error: argument pool exhausted"),
+        Err(cli::EnvUnavailable) => return UsageError("error: process arguments unavailable"),
+    }
+    if cli::has_flag(parsed, "h", "help") {
+        return ShowHelp
+    }
+    let ignore_case = cli::has_flag(parsed, "i", "ignore-case")
+    let mut max_bytes = 65536
+    match cli::option_str(parsed, "m", "max-bytes") {
+        Some(raw) => {
+            let parsed_limit = match fmt::parse_i64(raw) {
+                Some(n) => n,
+                None => return UsageError("error: --max-bytes requires a valid integer"),
+            }
+            if parsed_limit < 64 || parsed_limit > 65536 {
+                return UsageError("error: --max-bytes must be between 64 and 65536")
+            }
+            max_bytes = parsed_limit
+        },
+        None => {
+        },
+    }
+    let pos = cli::positionals(parsed)
+    if pos.len == 0 || pos.len > 2 {
+        return UsageError("error: expected <pattern> [path] (see --help)")
+    }
+    let pattern = match core::get(pos, 0) {
+        Some(s) => s,
+        None => return UsageError("error: missing pattern"),
+    }
+    let root = if pos.len == 2 {
+        match core::get(pos, 1) {
+            Some(s) => s,
+            None => ".",
+        }
+    } else {
+        "."
+    }
+    Run(SearchConfig { pattern: pattern, root: root, ignore_case: ignore_case, max_bytes: max_bytes, max_depth: 32 })
+}
+
+pub fn main() -> i64 ! FS, IO, Env {
+    pool arg_pool = StackPool::fixed(8192)
+    let argv = match env::args(mut arg_pool, 512) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = io::eprintln("tgrep: failed to read process arguments")
+            return env::exit_code(2)
+        },
+    }
+    let cfg = match parse_cli(mut arg_pool, argv) {
+        ShowHelp => {
+            print_help()
+            return env::exit_code(0)
+        },
+        UsageError(msg) => {
+            let _ = io::eprintln(msg)
+            return env::exit_code(2)
+        },
+        Run(c) => c,
+    }
+    let stats = match run_search(cfg) {
+        Ok(s) => s,
+        Err(code) => {
+            let _ = io::eprintln("tgrep: target path not found or unreadable")
+            return env::exit_code(code)
+        },
+    }
+    pool io_pool = StackPool::fixed(4096)
+    let mut out = match io::buffered_writer(mut io_pool, 2048) {
+        Ok(w) => w,
+        Err(_) => {
+            let _ = io::eprintln("tgrep: failed to allocate output buffer")
+            return env::exit_code(1)
+        },
+    }
+    let _ = write_summary(mut out, stats)
+    env::exit_code(0)
+}
+
+@test
+fn cli_parsing_modes() {
+    pool p = StackPool::fixed(4096)
+    let empty_argv: Slice[Str] = ["tgrep"]
+    assert(match parse_cli(mut p, empty_argv) {
+        Run(c) => c.pattern.eq("trout") && c.root.eq("sample") && !c.ignore_case && c.max_bytes == 65536,
+        _ => false,
+    })
+    let flags_argv: Slice[Str] = ["tgrep", "-i", "--max-bytes=2048", "needle", "docs"]
+    assert(match parse_cli(mut p, flags_argv) {
+        Run(c) => c.pattern.eq("needle") && c.root.eq("docs") && c.ignore_case && c.max_bytes == 2048,
+        _ => false,
+    })
+    let help_argv: Slice[Str] = ["tgrep", "--help"]
+    assert(match parse_cli(mut p, help_argv) {
+        ShowHelp => true,
+        _ => false,
+    })
+    let bad_argv: Slice[Str] = ["tgrep", "--bogus", "x"]
+    assert(match parse_cli(mut p, bad_argv) {
+        UsageError(_) => true,
+        _ => false,
+    })
+    let bad_limit: Slice[Str] = ["tgrep", "--max-bytes", "abc", "x", "sample"]
+    assert(match parse_cli(mut p, bad_limit) {
+        UsageError(_) => true,
+        _ => false,
+    })
+}

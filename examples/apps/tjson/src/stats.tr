@@ -1,0 +1,141 @@
+pub struct Summary {
+    matched: i64,
+    filtered_out: i64,
+    skipped_invalid: i64,
+    skipped_oversized: i64,
+    max_latency_ms: i64,
+}
+
+pub fn empty_summary() -> Summary {
+    Summary { matched: 0, filtered_out: 0, skipped_invalid: 0, skipped_oversized: 0, max_latency_ms: 0 }
+}
+
+pub fn clamp_budget(requested: i64) -> i64
+  ens ret >= 64 && ret <= 4096
+{
+    if requested < 64 {
+        64
+    } else if requested > 4096 {
+        4096
+    } else {
+        requested
+    }
+}
+
+pub fn clamp_min_latency(requested: i64) -> i64
+  ens ret >= 0
+{
+    if requested < 0 {
+        0
+    } else {
+        requested
+    }
+}
+
+pub fn update_max_latency(current_max: i64, sample: i64) -> i64
+  req current_max >= 0 && sample >= 0
+  ens ret >= current_max && ret >= sample && ret >= 0
+{
+    if sample > current_max {
+        sample
+    } else {
+        current_max
+    }
+}
+
+pub fn saturating_inc(count: i64) -> i64
+  req count >= 0
+  ens ret >= count && ret >= 0
+{
+    if count < 1000000000 {
+        count + 1
+    } else {
+        count
+    }
+}
+
+pub fn record_match(mut s: Summary, latency_ms: i64)
+  req s.matched >= 0 && s.max_latency_ms >= 0 && latency_ms >= 0
+  ens s.matched >= old(s.matched) && s.matched >= 0
+  ens s.max_latency_ms >= old(s.max_latency_ms) && s.max_latency_ms >= latency_ms
+{
+    s.matched = saturating_inc(s.matched)
+    s.max_latency_ms = update_max_latency(s.max_latency_ms, latency_ms)
+}
+
+pub fn record_filtered(mut s: Summary)
+  req s.filtered_out >= 0
+  ens s.filtered_out >= old(s.filtered_out) && s.filtered_out >= 0
+{
+    s.filtered_out = saturating_inc(s.filtered_out)
+}
+
+pub fn record_invalid(mut s: Summary)
+  req s.skipped_invalid >= 0
+  ens s.skipped_invalid >= old(s.skipped_invalid) && s.skipped_invalid >= 0
+{
+    s.skipped_invalid = saturating_inc(s.skipped_invalid)
+}
+
+pub fn record_oversized(mut s: Summary)
+  req s.skipped_oversized >= 0
+  ens s.skipped_oversized >= old(s.skipped_oversized) && s.skipped_oversized >= 0
+{
+    s.skipped_oversized = saturating_inc(s.skipped_oversized)
+}
+
+pub fn note_match(mut s: Summary, latency_ms: i64) {
+    let cur_matched = s.matched
+    if cur_matched >= 0 {
+        s.matched = saturating_inc(cur_matched)
+    }
+    let cur_max = s.max_latency_ms
+    if cur_max >= 0 && latency_ms >= 0 {
+        s.max_latency_ms = update_max_latency(cur_max, latency_ms)
+    }
+}
+
+pub fn note_filtered(mut s: Summary) {
+    let cur = s.filtered_out
+    if cur >= 0 {
+        s.filtered_out = saturating_inc(cur)
+    }
+}
+
+pub fn note_invalid(mut s: Summary) {
+    let cur = s.skipped_invalid
+    if cur >= 0 {
+        s.skipped_invalid = saturating_inc(cur)
+    }
+}
+
+pub fn note_oversized(mut s: Summary) {
+    let cur = s.skipped_oversized
+    if cur >= 0 {
+        s.skipped_oversized = saturating_inc(cur)
+    }
+}
+
+@test
+fn verified_stats_contracts() {
+    assert_eq(clamp_budget(0), 64)
+    assert_eq(clamp_budget(512), 512)
+    assert_eq(clamp_budget(999999), 4096)
+    assert_eq(clamp_min_latency(-5), 0)
+    assert_eq(clamp_min_latency(42), 42)
+    assert_eq(update_max_latency(10, 25), 25)
+    assert_eq(update_max_latency(25, 10), 25)
+    assert_eq(saturating_inc(0), 1)
+    let mut s = empty_summary()
+    record_match(mut s, 120)
+    note_match(mut s, 80)
+    record_filtered(mut s)
+    note_filtered(mut s)
+    record_invalid(mut s)
+    record_oversized(mut s)
+    assert_eq(s.matched, 2)
+    assert_eq(s.max_latency_ms, 120)
+    assert_eq(s.filtered_out, 2)
+    assert_eq(s.skipped_invalid, 1)
+    assert_eq(s.skipped_oversized, 1)
+}
