@@ -101,6 +101,9 @@ fn print_usage() {
          \x20 trout registry root new --policy FILE [--sigstore-trusted-root FILE --rekor-origin TEXT] --out N.root.json\n\
          \x20 trout registry root sign --root N.root.json --key FILE\n\
          \x20 trout registry root check --root N.root.json [--prev M.root.json]\n\
+         \x20 trout registry verify-release --record R --bundle B --root ROOT\n\
+         \x20 trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]\n\
+         \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]\n\
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\

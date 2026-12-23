@@ -1,21 +1,37 @@
-//! `trout registry`: operator key and root tooling (`keygen`, `root new | sign | check`).
+//! `trout registry`: operator key and root tooling (`keygen`, `root new | sign | check`)
+//! and release admission (`verify-release`, `register-check`, `admit`).
 //!
 //! Private keys are read only from key files, never from arguments, and are never printed.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+use trout_kernel::{JsonVal, sha256_hex};
 use trout_registry::RegistryError;
 use trout_registry::admin;
-use trout_registry::encoding::{b64_encode, format_time};
-use trout_registry::model::{KeySet, RootDoc};
+use trout_registry::archive::{ArchiveLimits, extract_tar};
+use trout_registry::encoding::{Clock, SystemClock, b64_encode, format_time};
+use trout_registry::error::ErrorKind;
+use trout_registry::intake::{
+    AdmitOutcome, Candidate, DEFAULT_WORKFLOW, Registration, admit_signed, load_feed_root,
+    load_index, load_registration, register_check,
+};
+use trout_registry::model::{KeySet, ReleaseRecord, RootDoc};
+use trout_registry::publish::{compare_record, stage};
 use trout_registry::sig::{SigFile, count_valid, key_id};
+use trout_registry::sigstore::{SigstoreEvidence, verify_bundle};
+
+use crate::publish_cmd::{GateReport, Gates, TempDir, run_gates};
 
 const USAGE: &str = "usage:\n\
     \x20 trout registry keygen --out FILE\n\
     \x20 trout registry root new --policy FILE [--sigstore-trusted-root FILE --rekor-origin TEXT] --out N.root.json\n\
     \x20 trout registry root sign --root N.root.json --key FILE\n\
-    \x20 trout registry root check --root N.root.json [--prev M.root.json]";
+    \x20 trout registry root check --root N.root.json [--prev M.root.json]\n\
+    \x20 trout registry verify-release --record R --bundle B --root ROOT\n\
+    \x20 trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]\n\
+    \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]";
 
 /// An error line ready to print.
 struct Failure(String);
@@ -37,6 +53,9 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
         (Some("root"), Some("new")) => root_new(&args[2..]),
         (Some("root"), Some("sign")) => root_sign(&args[2..]),
         (Some("root"), Some("check")) => root_check(&args[2..]),
+        (Some("verify-release"), _) => verify_release(&args[1..]),
+        (Some("register-check"), _) => register_check_cmd(&args[1..]),
+        (Some("admit"), _) => admit(&args[1..]),
         (Some("root"), Some(other)) => fail(format!(
             "unknown subcommand `trout registry root {other}`\n{USAGE}"
         )),
@@ -251,5 +270,301 @@ fn root_check(args: &[String]) -> Result<(), Failure> {
         root.registry_id,
         format_time(root.expires)
     );
+    Ok(())
+}
+
+/// The record bytes must be exactly what `trout publish` writes for the parsed record: a
+/// record with fields the format does not define is refused, never passed on.
+fn parse_canonical_record(bytes: &[u8]) -> Result<ReleaseRecord, RegistryError> {
+    let record = ReleaseRecord::parse(bytes)?;
+    if record.to_bytes() != bytes {
+        return Err(RegistryError::new(
+            ErrorKind::Schema,
+            "the release record carries fields the release format does not define; \
+             publish it with `trout publish`",
+        ));
+    }
+    Ok(record)
+}
+
+/// Verifies a release record's Sigstore bundle against a root's trust material. This is
+/// the publisher's own pre-check: authorization is not checked (admission does that).
+fn verify_release(args: &[String]) -> Result<(), Failure> {
+    let cmd = "verify-release";
+    let f = flags(args, cmd, &["--record", "--bundle", "--root"])?;
+    let record_bytes = read(require(&f, "--record", cmd)?)?;
+    let bundle = read(require(&f, "--bundle", cmd)?)?;
+    let root = RootDoc::parse(&read(require(&f, "--root", cmd)?)?)?;
+    let record = parse_canonical_record(&record_bytes)?;
+    if record.registry_id != root.registry_id {
+        return Err(RegistryError::new(
+            ErrorKind::Substitution,
+            format!(
+                "release record is for registry `{}`, the root is for `{}`",
+                record.registry_id, root.registry_id
+            ),
+        )
+        .into());
+    }
+    let ev = verify_bundle(&bundle, &record_bytes, &root.sigstore)?;
+    println!(
+        "ok: {} {} signature verifies (authorization is checked at admission)",
+        record.name, record.version
+    );
+    println!("  signer   {}", ev.identity);
+    println!("  issuer   {}", ev.issuer);
+    println!(
+        "  logged   {} (log index {}, {})",
+        format_time(ev.signed_at),
+        ev.log_index,
+        ev.log_origin
+    );
+    Ok(())
+}
+
+/// Checks a name claim against the feed and the pending claims, and prints the claim file
+/// to commit as `registrations/<name>.json`.
+fn register_check_cmd(args: &[String]) -> Result<(), Failure> {
+    let cmd = "register-check";
+    let f = flags(
+        args,
+        cmd,
+        &[
+            "--feed",
+            "--registrations",
+            "--name",
+            "--repository",
+            "--workflow",
+        ],
+    )?;
+    let feed = Path::new(require(&f, "--feed", cmd)?);
+    let registrations = Path::new(require(&f, "--registrations", cmd)?);
+    let req = Registration {
+        name: require(&f, "--name", cmd)?.to_string(),
+        repository: require(&f, "--repository", cmd)?.to_string(),
+        workflow: get(&f, "--workflow")
+            .unwrap_or(DEFAULT_WORKFLOW)
+            .to_string(),
+        registered_at: SystemClock.now(),
+    };
+    let root = load_feed_root(feed)?;
+    register_check(feed, registrations, &root, &req)?;
+    print!("{}", String::from_utf8_lossy(&req.to_bytes()));
+    Ok(())
+}
+
+/// The admission result printed as JSON.
+struct Verdict {
+    gates: Gates,
+    status: &'static str,
+    name: Option<String>,
+    version: Option<String>,
+    record_sha256: String,
+    signer: Option<SigstoreEvidence>,
+    gate_results: Option<GateReport>,
+    errors: Vec<String>,
+}
+
+impl Verdict {
+    fn reject(&mut self, message: impl Into<String>) {
+        self.status = "rejected";
+        self.errors.push(message.into());
+    }
+
+    fn to_json(&self) -> String {
+        let text = |v: &Option<String>| v.clone().map_or(JsonVal::Null, JsonVal::Str);
+        let mut o = BTreeMap::new();
+        o.insert("ok".into(), JsonVal::Bool(self.status != "rejected"));
+        o.insert("status".into(), JsonVal::Str(self.status.into()));
+        o.insert(
+            "gates".into(),
+            JsonVal::Str(
+                if self.gates == Gates::Test {
+                    "test"
+                } else {
+                    "static"
+                }
+                .into(),
+            ),
+        );
+        o.insert("name".into(), text(&self.name));
+        o.insert("version".into(), text(&self.version));
+        o.insert(
+            "record_sha256".into(),
+            JsonVal::Str(self.record_sha256.clone()),
+        );
+        o.insert(
+            "signer".into(),
+            self.signer.as_ref().map_or(JsonVal::Null, |ev| {
+                let mut s = BTreeMap::new();
+                s.insert("identity".into(), JsonVal::Str(ev.identity.clone()));
+                s.insert("issuer".into(), JsonVal::Str(ev.issuer.clone()));
+                s.insert("signed_at".into(), JsonVal::Str(format_time(ev.signed_at)));
+                s.insert("log_index".into(), JsonVal::Int(i128::from(ev.log_index)));
+                s.insert("log_origin".into(), JsonVal::Str(ev.log_origin.clone()));
+                JsonVal::Object(s)
+            }),
+        );
+        o.insert(
+            "gate_results".into(),
+            self.gate_results.as_ref().map_or(JsonVal::Null, |g| {
+                let gate = |v: Option<bool>| v.map_or(JsonVal::Null, JsonVal::Bool);
+                let mut r = BTreeMap::new();
+                r.insert("fmt".into(), gate(g.fmt));
+                r.insert("check".into(), gate(g.check));
+                r.insert("verify".into(), gate(g.verify));
+                r.insert("test".into(), gate(g.test));
+                JsonVal::Object(r)
+            }),
+        );
+        o.insert(
+            "errors".into(),
+            JsonVal::Array(self.errors.iter().cloned().map(JsonVal::Str).collect()),
+        );
+        format!("{}\n", JsonVal::Object(o).to_pretty_string())
+    }
+}
+
+/// Runs the signature and authorization checks, then the requested gates on a fresh
+/// extraction of the archive. Nothing is extracted or run unless the checks pass.
+fn admit_checks(
+    feed: &Path,
+    registrations: &Path,
+    c: &Candidate,
+    verdict: &mut Verdict,
+) -> Result<(), String> {
+    let parsed = ReleaseRecord::parse(&c.record).ok();
+    if let Some(r) = &parsed {
+        verdict.name = Some(r.name.clone());
+        verdict.version = Some(r.version.clone());
+    }
+    let root = load_feed_root(feed).map_err(|e| e.to_string())?;
+    let (index, registration) = match &parsed {
+        Some(r) => (
+            load_index(feed, &root, &r.name).map_err(|e| e.to_string())?,
+            load_registration(registrations, &r.name).map_err(|e| e.to_string())?,
+        ),
+        None => (None, None),
+    };
+    // A pending claim authorizes nothing once it has expired.
+    let registration = registration.filter(|r| !r.is_expired(SystemClock.now()));
+    let outcome =
+        admit_signed(&root, index.as_ref(), registration.as_ref(), c).map_err(|e| e.to_string())?;
+    let (record, evidence) = match outcome {
+        AdmitOutcome::AlreadyListed { .. } => {
+            verdict.status = "already_listed";
+            return Ok(());
+        }
+        AdmitOutcome::New { record, evidence } => (record, evidence),
+    };
+    verdict.signer = Some(evidence);
+
+    let tmp = TempDir::new()?;
+    let extracted = tmp.0.join("pkg");
+    fs::create_dir(&extracted)
+        .map_err(|e| format!("cannot create `{}`: {e}", extracted.display()))?;
+    let archive_root = format!("{}-{}", record.name, record.version);
+    extract_tar(
+        &c.archive,
+        &archive_root,
+        &ArchiveLimits::DEFAULT,
+        &extracted,
+    )
+    .map_err(|e| e.to_string())?;
+    // Re-stage the pristine extraction before any gate writes into it: the staged
+    // archive and dependencies are what `trout publish` would produce from these files.
+    let staged = match verdict.gates {
+        Gates::Static => Some(stage(&extracted).map_err(|e| e.to_string())?),
+        _ => None,
+    };
+    let report = run_gates(&extracted, verdict.gates);
+    let passed = report.passed(verdict.gates);
+    let gate_errors = report.errors();
+    let summary = report.summary.clone();
+    verdict.gate_results = Some(report);
+    if !passed {
+        if gate_errors.is_empty() {
+            return Err("gates did not pass".into());
+        }
+        verdict.status = "rejected";
+        verdict.errors.extend(gate_errors);
+        return Ok(());
+    }
+    if let (Some(staged), Some(summary)) = (staged, summary) {
+        compare_record(&record, &staged, &summary).map_err(|e| e.to_string())?;
+    }
+    verdict.status = "admitted";
+    Ok(())
+}
+
+/// Admission of one release: structural checks, Sigstore, authorization, then either the
+/// static gates with the full comparison of every record field against values derived
+/// here (`--gates static`, runs no package code), or `trout test` (`--gates test`).
+fn admit(args: &[String]) -> Result<(), Failure> {
+    let cmd = "admit";
+    let f = flags(
+        args,
+        cmd,
+        &[
+            "--feed",
+            "--registrations",
+            "--record",
+            "--bundle",
+            "--archive",
+            "--tag",
+            "--gates",
+            "--out",
+        ],
+    )?;
+    let feed = Path::new(require(&f, "--feed", cmd)?);
+    let registrations = Path::new(require(&f, "--registrations", cmd)?);
+    let gates = match require(&f, "--gates", cmd)? {
+        "static" => Gates::Static,
+        "test" => Gates::Test,
+        other => {
+            return fail(format!(
+                "`--gates` must be `static` or `test`, not `{other}`"
+            ));
+        }
+    };
+    let candidate = Candidate {
+        record: read(require(&f, "--record", cmd)?)?,
+        bundle: read(require(&f, "--bundle", cmd)?)?,
+        archive: read(require(&f, "--archive", cmd)?)?,
+        tag: require(&f, "--tag", cmd)?.to_string(),
+    };
+    let out = get(&f, "--out").map(Path::new);
+    let mut verdict = Verdict {
+        gates,
+        status: "rejected",
+        name: None,
+        version: None,
+        record_sha256: sha256_hex(&candidate.record),
+        signer: None,
+        gate_results: None,
+        errors: Vec::new(),
+    };
+    if let Err(e) = admit_checks(feed, registrations, &candidate, &mut verdict) {
+        verdict.reject(e);
+    }
+    let json = verdict.to_json();
+    print!("{json}");
+    if let Some(dir) = out {
+        fs::create_dir_all(dir)
+            .or_else(|e| fail(format!("cannot create `{}`: {e}", dir.display())))?;
+        let log = verdict.gate_results.as_ref().map_or("", |g| g.log.as_str());
+        write(&dir.join("verdict.json").to_string_lossy(), json.as_bytes())?;
+        write(&dir.join("gates.log").to_string_lossy(), log.as_bytes())?;
+    }
+    if verdict.status == "rejected" {
+        let what = match (&verdict.name, &verdict.version) {
+            (Some(n), Some(v)) => format!("`{n}` {v}"),
+            _ => "the release".to_string(),
+        };
+        return fail(format!(
+            "admission rejected {what}: {}",
+            verdict.errors.join("; ")
+        ));
+    }
     Ok(())
 }

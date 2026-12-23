@@ -155,6 +155,30 @@
       "symbol": "string"
     }
   ],
+  "registry_admit_listed": {
+    "errors": [],
+    "gate_results": "null",
+    "gates": "string",
+    "name": "string",
+    "ok": "boolean",
+    "record_sha256": "string",
+    "signer": "null",
+    "status": "string",
+    "version": "string"
+  },
+  "registry_admit_rejected": {
+    "errors": [
+      "string"
+    ],
+    "gate_results": "null",
+    "gates": "string",
+    "name": "string",
+    "ok": "boolean",
+    "record_sha256": "string",
+    "signer": "null",
+    "status": "string",
+    "version": "string"
+  },
   "run": {
     "backend": "string",
     "compile_us": "integer",

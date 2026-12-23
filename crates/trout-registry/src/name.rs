@@ -81,6 +81,25 @@ impl fmt::Display for PackageName {
     }
 }
 
+/// The confusable skeleton of a name: lowercase it, drop every `-`, map `0`→`o`, `1`→`l`,
+/// `i`→`l` and `5`→`s`, then replace each `rn` with `m` (left to right). Two names with
+/// the same skeleton look alike, so registration refuses a name whose skeleton equals that
+/// of a listed or pending name.
+pub fn confusable_skeleton(name: &str) -> String {
+    let mapped: String = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| *c != '-')
+        .map(|c| match c {
+            '0' => 'o',
+            '1' | 'i' => 'l',
+            '5' => 's',
+            other => other,
+        })
+        .collect();
+    mapped.replace("rn", "m")
+}
+
 /// Validates a registry ID: `<namespace>:<name>`, each part a canonical-name-shaped
 /// lowercase token. The ID is logical and never a URL.
 pub fn validate_registry_id(id: &str) -> Result<()> {
@@ -192,6 +211,25 @@ mod tests {
             name: n,
         };
         assert_eq!(id.to_string(), "trout:public/trout-http");
+    }
+
+    #[test]
+    fn confusable_skeletons() {
+        let k = confusable_skeleton;
+        assert_eq!(k("trout-json"), "troutjson");
+        assert_eq!(k("tr0ut-json"), k("trout-json"));
+        assert_ne!(k("trout-jsom"), k("trout-json"));
+        assert_eq!(k("Trout-JSON"), "troutjson");
+        assert_eq!(k("ab1c"), "ablc");
+        assert_eq!(k("aic"), "alc");
+        assert_eq!(k("a1c"), k("aic"));
+        assert_eq!(k("ba5e"), "base");
+        assert_eq!(k("0x"), "ox");
+        assert_eq!(k("corn"), "com");
+        assert_eq!(k("cor-n"), "com");
+        assert_eq!(k("rnrn"), "mm");
+        assert_eq!(k("rrn"), "rm");
+        assert_eq!(k("a-b-c"), "abc");
     }
 
     #[test]

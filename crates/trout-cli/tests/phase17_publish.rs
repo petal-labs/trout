@@ -1181,3 +1181,534 @@ fn stage_only_matches_dry_run_archive() {
         assert!(!out.status.success(), "{args:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Admission: `trout registry verify-release | register-check | admit`
+// ---------------------------------------------------------------------------
+
+mod admission {
+    use super::*;
+    use std::collections::BTreeMap;
+    use trout_registry::encoding::{Clock, SystemClock};
+    use trout_registry::intake::{DEFAULT_WORKFLOW, Registration};
+    use trout_registry::model::{Blob, Dependency, ReleaseRecord};
+    use trout_registry::testkit::{BundleSpec, Fixture, workflow_identity};
+
+    const REPO: &str = "petal-labs/pub-demo";
+
+    /// Claims are registered a day ago and releases signed an hour ago, so a claim is
+    /// pending (not expired) and precedes the signature, whatever the date.
+    fn registered_at() -> i64 {
+        SystemClock.now() - 86_400
+    }
+
+    fn signed_at() -> i64 {
+        SystemClock.now() - 3_600
+    }
+
+    /// A fixture feed for `trout:public` (the registry `trout publish` records name),
+    /// trusting the fixture Sigstore.
+    fn public_fixture() -> Fixture {
+        let mut f = Fixture::new();
+        f.registry_id = "trout:public".into();
+        f.root.registry_id = "trout:public".into();
+        f.files.clear();
+        f.registry_generation = 0;
+        f.write_root();
+        f.write_registry(BTreeMap::new());
+        f
+    }
+
+    struct Setup {
+        base: PathBuf,
+        feed: PathBuf,
+        regs: PathBuf,
+        fixture: Fixture,
+    }
+
+    impl Setup {
+        fn new(label: &str) -> Self {
+            let base = scratch(label);
+            let fixture = public_fixture();
+            let feed = base.join("feed");
+            fixture.write_to(&feed).unwrap();
+            let regs = base.join("registrations");
+            fs::create_dir_all(&regs).unwrap();
+            fs::write(regs.join(".gitkeep"), b"").unwrap();
+            Self {
+                base,
+                feed,
+                regs,
+                fixture,
+            }
+        }
+
+        fn register(&self, name: &str, repo: &str) {
+            self.register_at(name, repo, registered_at());
+        }
+
+        fn register_at(&self, name: &str, repo: &str, at: i64) {
+            let reg = Registration {
+                name: name.into(),
+                repository: repo.into(),
+                workflow: DEFAULT_WORKFLOW.into(),
+                registered_at: at,
+            };
+            fs::write(self.regs.join(format!("{name}.json")), reg.to_bytes()).unwrap();
+        }
+
+        /// Writes record, bundle (signed by `REPO`'s publish workflow) and archive into
+        /// `dir` and returns their paths.
+        fn sign(&mut self, dir: &Path, record: &[u8], archive: &[u8], tag: &str) -> [String; 3] {
+            self.sign_as(dir, record, archive, &workflow_identity(REPO, tag))
+        }
+
+        fn sign_as(
+            &mut self,
+            dir: &Path,
+            record: &[u8],
+            archive: &[u8],
+            identity: &str,
+        ) -> [String; 3] {
+            fs::create_dir_all(dir).unwrap();
+            let bundle = self
+                .fixture
+                .bundle(record, &BundleSpec::new(identity, signed_at()));
+            let paths = [
+                dir.join("release.record.json"),
+                dir.join("release.sigstore.json"),
+                dir.join("release.tar"),
+            ];
+            fs::write(&paths[0], record).unwrap();
+            fs::write(&paths[1], bundle).unwrap();
+            fs::write(&paths[2], archive).unwrap();
+            paths.map(|p| p.to_str().unwrap().to_string())
+        }
+
+        fn admit(&self, files: &[String; 3], tag: &str, gates: &str, extra: &[&str]) -> Output {
+            let mut args = vec![
+                "admit",
+                "--feed",
+                self.feed.to_str().unwrap(),
+                "--registrations",
+                self.regs.to_str().unwrap(),
+                "--record",
+                &files[0],
+                "--bundle",
+                &files[1],
+                "--archive",
+                &files[2],
+                "--tag",
+                tag,
+                "--gates",
+                gates,
+            ];
+            args.extend_from_slice(extra);
+            registry(&self.base, &args)
+        }
+    }
+
+    fn verdict_ok(out: &Output) -> bool {
+        let v = json_of(out);
+        json_obj_get(&v, "ok").and_then(json_bool).unwrap()
+    }
+
+    fn verdict_errors(out: &Output) -> String {
+        let v = json_of(out);
+        match json_obj_get(&v, "errors") {
+            Some(JsonVal::Array(items)) => items
+                .iter()
+                .filter_map(json_str)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("errors is not an array: {other:?}"),
+        }
+    }
+
+    fn verdict_str(out: &Output, key: &str) -> String {
+        json_str(json_obj_get(&json_of(out), key).unwrap())
+            .unwrap()
+            .to_string()
+    }
+
+    /// A synthetic record and archive (not a real package) for checks that never reach
+    /// the gates.
+    fn synthetic(f: &Fixture, name: &str, version: &str) -> (Vec<u8>, Vec<u8>) {
+        let archive = format!("{name}-{version} archive bytes").into_bytes();
+        (f.record(name, version, &[], &archive).to_bytes(), archive)
+    }
+
+    #[test]
+    fn verify_release_checks_signature_only() {
+        let mut s = Setup::new("verify-release");
+        let (record, archive) = synthetic(&s.fixture, "anything", "0.1.0");
+        let dir = s.base.join("rel");
+        // Signed by an identity nobody authorized: verify-release does not check
+        // authorization, only the signature against the root's Sigstore trust.
+        let files = s.sign_as(
+            &dir,
+            &record,
+            &archive,
+            &workflow_identity("someone/anything", "v0.1.0"),
+        );
+        let root = s.feed.join("root/1.root.json");
+        let root = root.to_str().unwrap();
+        let ok = registry(
+            &s.base,
+            &[
+                "verify-release",
+                "--record",
+                &files[0],
+                "--bundle",
+                &files[1],
+                "--root",
+                root,
+            ],
+        );
+        assert!(ok.status.success(), "{}", stderr(&ok));
+        let text = stdout(&ok);
+        assert!(text.contains("anything 0.1.0"), "{text}");
+        assert!(
+            text.contains(
+                "https://github.com/someone/anything/.github/workflows/publish.yml@refs/tags/v0.1.0"
+            ),
+            "{text}"
+        );
+
+        // Different record bytes under the same bundle fail.
+        let other = dir.join("other.record.json");
+        let (other_record, _) = synthetic(&s.fixture, "anything", "0.1.1");
+        fs::write(&other, other_record).unwrap();
+        let bad = registry(
+            &s.base,
+            &[
+                "verify-release",
+                "--record",
+                other.to_str().unwrap(),
+                "--bundle",
+                &files[1],
+                "--root",
+                root,
+            ],
+        );
+        assert!(!bad.status.success());
+        assert!(stderr(&bad).contains("E0510"), "{}", stderr(&bad));
+
+        // A root that does not trust the fixture Sigstore fails.
+        let mut untrusting = s.fixture.root.clone();
+        untrusting.sigstore.rekor_logs.clear();
+        let other_root = dir.join("other.root.json");
+        fs::write(&other_root, untrusting.to_bytes()).unwrap();
+        let bad = registry(
+            &s.base,
+            &[
+                "verify-release",
+                "--record",
+                &files[0],
+                "--bundle",
+                &files[1],
+                "--root",
+                other_root.to_str().unwrap(),
+            ],
+        );
+        assert!(!bad.status.success());
+
+        // A record for another registry than the root's is refused.
+        let mut f2 = Fixture::new();
+        let (fixture_record, fixture_archive) = synthetic(&f2, "anything", "0.1.0");
+        let bundle = f2.bundle(
+            &fixture_record,
+            &BundleSpec::new(&workflow_identity(REPO, "v0.1.0"), signed_at()),
+        );
+        let _ = fixture_archive;
+        fs::write(dir.join("f.record.json"), &fixture_record).unwrap();
+        fs::write(dir.join("f.sigstore.json"), bundle).unwrap();
+        let bad = registry(
+            &s.base,
+            &[
+                "verify-release",
+                "--record",
+                dir.join("f.record.json").to_str().unwrap(),
+                "--bundle",
+                dir.join("f.sigstore.json").to_str().unwrap(),
+                "--root",
+                root,
+            ],
+        );
+        assert!(!bad.status.success());
+        assert!(stderr(&bad).contains("E0504"), "{}", stderr(&bad));
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    #[test]
+    fn register_check_cli() {
+        let s = Setup::new("register-check");
+        s.register("trout-json", "someone/trout-json");
+        let check = |name: &str, repo: &str, extra: &[&str]| {
+            let mut args = vec![
+                "register-check",
+                "--feed",
+                s.feed.to_str().unwrap(),
+                "--registrations",
+                s.regs.to_str().unwrap(),
+                "--name",
+                name,
+                "--repository",
+                repo,
+            ];
+            args.extend_from_slice(extra);
+            registry(&s.base, &args)
+        };
+        let ok = check("trout-fresh", "Petal-Labs/trout-fresh", &[]);
+        assert!(ok.status.success(), "{}", stderr(&ok));
+        // Prints the claim to commit as `registrations/<name>.json`.
+        let reg = Registration::parse(&ok.stdout).unwrap();
+        assert_eq!(reg.name, "trout-fresh");
+        assert_eq!(reg.repository, "Petal-Labs/trout-fresh");
+        assert_eq!(reg.workflow, DEFAULT_WORKFLOW);
+
+        let ok = check(
+            "trout-other",
+            "petal-labs/trout-other",
+            &["--workflow", ".github/workflows/release.yml"],
+        );
+        assert!(ok.status.success(), "{}", stderr(&ok));
+        assert_eq!(
+            Registration::parse(&ok.stdout).unwrap().workflow,
+            ".github/workflows/release.yml"
+        );
+
+        for (name, repo, code) in [
+            ("trout-json", "petal-labs/trout-json", "E0503"),
+            ("tr0ut-json", "petal-labs/trout-json", "E0503"),
+            ("trout", "petal-labs/trout", "E0503"),
+            ("trout-internal", "petal-labs/x", "E0503"),
+            ("Bad_Name", "petal-labs/x", "E0503"),
+            ("trout-fresh", "petal-labs", "E0501"),
+        ] {
+            let out = check(name, repo, &[]);
+            assert!(!out.status.success(), "{name} accepted");
+            assert!(stderr(&out).contains(code), "{name}: {}", stderr(&out));
+            assert!(stdout(&out).is_empty(), "{name}: {}", stdout(&out));
+        }
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    #[test]
+    fn admit_rejects_before_any_gate() {
+        let mut s = Setup::new("admit-early");
+        s.register("pub-demo", REPO);
+        let (record, archive) = synthetic(&s.fixture, "pub-demo", "0.1.0");
+        let dir = s.base.join("rel");
+        let files = s.sign(&dir, &record, &archive, "v0.1.0");
+        // Both gate modes check the tag, the signature and the authorization first.
+        for gates in ["static", "test"] {
+            let out = s.admit(&files, "v0.2.0", gates, &[]);
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            assert!(!verdict_ok(&out));
+            assert_eq!(verdict_str(&out, "status"), "rejected");
+            assert!(
+                verdict_errors(&out).contains("E0504"),
+                "{}",
+                verdict_errors(&out)
+            );
+            assert_eq!(
+                json_obj_get(&json_of(&out), "gate_results"),
+                Some(&JsonVal::Null)
+            );
+        }
+        // Unauthorized signer: rejected in both modes before extraction.
+        let files = s.sign_as(
+            &dir,
+            &record,
+            &archive,
+            &workflow_identity("mallory/pub-demo", "v0.1.0"),
+        );
+        for gates in ["static", "test"] {
+            let out = s.admit(&files, "v0.1.0", gates, &[]);
+            assert_eq!(out.status.code(), Some(1));
+            assert!(
+                verdict_errors(&out).contains("E0512"),
+                "{}",
+                verdict_errors(&out)
+            );
+        }
+        // An expired pending claim authorizes nothing.
+        s.register_at("pub-demo", REPO, SystemClock.now() - 31 * 86_400);
+        let files = s.sign(&dir, &record, &archive, "v0.1.0");
+        let out = s.admit(&files, "v0.1.0", "static", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            verdict_errors(&out).contains("E0512"),
+            "{}",
+            verdict_errors(&out)
+        );
+        // Unknown gate mode is a usage error.
+        let out = s.admit(&files, "v0.1.0", "all", &[]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("--gates"), "{}", stderr(&out));
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    /// Runs `trout publish --dry-run --out dist` on the fixture package; returns the record
+    /// and archive bytes.
+    fn dry_run_release(s: &Setup) -> (Vec<u8>, Vec<u8>) {
+        let pkg = s.base.join("pkg");
+        copy_tree(&fixture_dir(), &pkg);
+        let dist = s.base.join("dist");
+        let out = publish(&pkg, &["--dry-run", "--out", dist.to_str().unwrap()]);
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        (
+            fs::read(dist.join("pub-demo-0.1.0.record.json")).unwrap(),
+            fs::read(dist.join("pub-demo-0.1.0.tar")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn admit_accepts_dry_run_release() {
+        if skip_without_cvc5("admit_accepts_dry_run_release") {
+            return;
+        }
+        let mut s = Setup::new("admit-ok");
+        s.register("pub-demo", REPO);
+        let (record, archive) = dry_run_release(&s);
+        let files = s.sign(&s.base.join("rel"), &record, &archive, "v0.1.0");
+        let out_dir = s.base.join("verdict");
+        let out = s.admit(
+            &files,
+            "v0.1.0",
+            "static",
+            &["--out", out_dir.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        assert!(verdict_ok(&out));
+        assert_eq!(verdict_str(&out, "status"), "admitted");
+        assert_eq!(verdict_str(&out, "gates"), "static");
+        assert_eq!(verdict_str(&out, "name"), "pub-demo");
+        assert_eq!(verdict_str(&out, "version"), "0.1.0");
+        assert_eq!(
+            verdict_str(&out, "record_sha256"),
+            trout_kernel::sha256_hex(&record)
+        );
+        let signer = json_obj_get(&json_of(&out), "signer").unwrap().clone();
+        assert_eq!(
+            json_str(json_obj_get(&signer, "identity").unwrap()).unwrap(),
+            workflow_identity(REPO, "v0.1.0")
+        );
+        assert_eq!(fs::read(out_dir.join("verdict.json")).unwrap(), out.stdout);
+        assert!(out_dir.join("gates.log").is_file());
+
+        let out = s.admit(&files, "v0.1.0", "test", &[]);
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        assert_eq!(verdict_str(&out, "gates"), "test");
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    /// Ruling AB: admission re-derives every record field from the archive and rejects
+    /// any difference. Each field is changed in turn, re-signed by the authorized
+    /// workflow, and must be rejected.
+    #[test]
+    fn rejects_record_summary_mismatch() {
+        if skip_without_cvc5("rejects_record_summary_mismatch") {
+            return;
+        }
+        let mut s = Setup::new("admit-mismatch");
+        s.register("pub-demo", REPO);
+        let (record_bytes, archive) = dry_run_release(&s);
+        let original = ReleaseRecord::parse(&record_bytes).unwrap();
+        let zero = format!("sha256:{}", "0".repeat(64));
+        // (field, how to change it, whether the comparison itself must name it)
+        type Change = fn(&mut ReleaseRecord, &str);
+        let changes: Vec<(&str, Change, bool)> = vec![
+            (
+                "registry_id",
+                |r, _| r.registry_id = "trout:other".into(),
+                false,
+            ),
+            ("name", |r, _| r.name = "pub-demo-two".into(), false),
+            ("version", |r, _| r.version = "0.1.1".into(), false),
+            (
+                "dependencies",
+                |r, _| {
+                    r.dependencies.push(Dependency {
+                        registry_id: "trout:public".into(),
+                        name: "trout-json".into(),
+                        req: "^1.0.0".into(),
+                    })
+                },
+                true,
+            ),
+            ("archive", |r, _| r.archive.size += 1, false),
+            ("archive", |r, _| r.archive.sha256 = "0".repeat(64), false),
+            (
+                "source_tree_hash",
+                |r, z| r.source_tree_hash = z.into(),
+                true,
+            ),
+            (
+                "spec_closure_hash",
+                |r, z| r.spec_closure_hash = z.into(),
+                true,
+            ),
+            (
+                "proof_manifest",
+                |r, _| {
+                    r.proof_manifest = Some(Blob {
+                        sha256: "0".repeat(64),
+                        size: 1,
+                    })
+                },
+                true,
+            ),
+            (
+                "toolchain",
+                |r, _| r.toolchain = "trout 0.0.0+0000000".into(),
+                true,
+            ),
+            (
+                "verifier_profile",
+                |r, _| r.verifier_profile = "cvc5 0.0.0;other".into(),
+                true,
+            ),
+            ("effects", |r, _| r.effects = vec!["IO".into()], true),
+            (
+                "ffi",
+                |r, _| {
+                    r.effects = vec!["FFI".into()];
+                    r.ffi = vec!["libz".into()];
+                },
+                true,
+            ),
+            (
+                "unverified",
+                |r, _| r.unverified = vec!["pub_demo::add".into()],
+                true,
+            ),
+            ("proof_counts", |r, _| r.proof_counts.obligations += 1, true),
+        ];
+        for (i, (field, change, named)) in changes.into_iter().enumerate() {
+            let mut record = original.clone();
+            change(&mut record, &zero);
+            assert_ne!(record, original, "{field}: change had no effect");
+            let bytes = record.to_bytes();
+            let tag = format!("v{}", record.version);
+            let files = s.sign(&s.base.join(format!("rel-{i}")), &bytes, &archive, &tag);
+            let out = s.admit(&files, &tag, "static", &[]);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{field}: changed record admitted\n{}",
+                stdout(&out)
+            );
+            assert!(!verdict_ok(&out), "{field}");
+            let errors = verdict_errors(&out);
+            if named {
+                assert!(
+                    errors.contains(&format!("`{field}`")),
+                    "{field} not named: {errors}"
+                );
+            }
+        }
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+}

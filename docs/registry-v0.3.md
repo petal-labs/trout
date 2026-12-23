@@ -35,6 +35,21 @@ cannot appear in a name, the mapping is one-to-one.
 
 `std`, `core` and `trout` can never be published. The root can reserve more names.
 
+**Registration and confusable names.** A name is claimed by a registration
+(`registrations/<name>.json` in the index repository: canonical JSON with `type`
+`trout.registration.v1`, `format` 1, `name`, `repository` (`<owner>/<repo>`), `workflow`
+and `registered_at`; unknown fields are rejected). A claim is refused if the name is
+invalid, reserved, taken (it has a version list or a root owner override), already
+claimed, or *confusable* with a listed, claimed, overridden or reserved name. Two names
+are confusable when their skeletons are equal. The skeleton is built in this order:
+lowercase the name, drop every `-`, map `0`→`o`, `1`→`l`, `i`→`l` and `5`→`s`, then
+replace each `rn` with `m`, left to right. So `tr0ut-json` and `troutjson` collide with
+`trout-json`, while `trout-jsom` does not. A claim stays pending until the first release
+signed by `https://github.com/<repository>/<workflow>@refs/tags/v*` (issuer
+`https://token.actions.githubusercontent.com`, not before `registered_at`) is admitted.
+A pending claim expires 30 days after `registered_at`. The repository is compared with the
+certificate identity exactly, including case.
+
 ### Versions
 
 Versions are canonical SemVer (`MAJOR.MINOR.PATCH`, optional pre-release, no build

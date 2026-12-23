@@ -22,5 +22,8 @@ trout-runtime = { path = "../trout-runtime" }
 trout-syntax = { path = "../trout-syntax" }
 trout-verify = { path = "../trout-verify" }
 
+[dev-dependencies]
+trout-registry = { path = "../trout-registry", features = ["testkit"] }
+
 [lints]
 workspace = true

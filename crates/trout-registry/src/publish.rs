@@ -455,17 +455,23 @@ pub fn compare_record(
 ) -> Result<()> {
     let local = build_record(staged, summary);
     let mut diffs: Vec<String> = Vec::new();
+    // The field list doubles as an exhaustive pattern: adding a field to `ReleaseRecord`
+    // stops this compiling until the field is compared too, so no record claim can be
+    // admitted without being re-derived.
     macro_rules! check {
-        ($($field:ident),* $(,)?) => {$(
-            if record.$field != local.$field {
-                diffs.push(format!(
-                    "`{}`: record has {:?}, local build has {:?}",
-                    stringify!($field),
-                    record.$field,
-                    local.$field
-                ));
-            }
-        )*};
+        ($($field:ident),* $(,)?) => {
+            let ReleaseRecord { $($field: _),* } = record;
+            $(
+                if record.$field != local.$field {
+                    diffs.push(format!(
+                        "`{}`: record has {:?}, local build has {:?}",
+                        stringify!($field),
+                        record.$field,
+                        local.$field
+                    ));
+                }
+            )*
+        };
     }
     check!(
         registry_id,

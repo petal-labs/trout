@@ -34,10 +34,6 @@ const BUILD_COMMIT: &str = env!("TROUT_BUILD_COMMIT");
 
 /// Which publish gates to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "`Static` is for admission, which runs the gates split in two"
-)]
 pub enum Gates {
     /// `fmt`, `check` and `verify`, plus the derived summary. Runs no package code.
     Static,
@@ -628,11 +624,11 @@ fn derive_summary(
     })
 }
 
-/// A fresh directory under the system temp dir, removed on drop.
-struct TempDir(PathBuf);
+/// A fresh, empty directory under the system temp dir, removed on drop.
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn new() -> Result<Self, String> {
+    pub(crate) fn new() -> Result<Self, String> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
