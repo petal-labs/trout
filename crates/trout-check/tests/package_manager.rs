@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use trout_check::pkg::workspace::resolve_workspace_dep_spec;
 use trout_check::pkg::{
     Lockfile, MvsMode, ResolveOptions, compute_tree_merkle_hash, find_enclosing_workspace,
     resolve_workspace, vendor_workspace,
@@ -758,4 +759,75 @@ fn checker_catches_undeclared_body_ambient_ops_impl_unverified_and_workspace_edg
     assert_eq!(ws2.packages["tag_dep"].rev, ws1.packages["tag_dep"].rev);
 
     let _ = fs::remove_dir_all(&base);
+}
+
+/// Resolves a one-member workspace whose member declares `dep_line` against
+/// `[workspace.dependencies]` `ws_dep_line`, with the target package at `<ws>/<dir>`.
+fn resolve_member_alias(
+    label: &str,
+    ws_dep_line: &str,
+    dep_line: &str,
+    dir: &str,
+    target_name: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let ws = fresh_temp_dir(label);
+    fs::write(
+        ws.join("trout.toml"),
+        format!("[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\n{ws_dep_line}\n"),
+    )
+    .unwrap();
+    write_pkg(
+        &ws.join(dir),
+        &format!(
+            "[package]\nname = \"{target_name}\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n"
+        ),
+        "lib.tr",
+        "pub fn val() -> i64 { 1 }\n",
+    );
+    write_pkg(
+        &ws.join("app"),
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\n{dep_line}\n"
+        ),
+        "main.tr",
+        "pub fn main() -> i64 { 0 }\n",
+    );
+    let opts = ResolveOptions {
+        cache_dir: Some(ws.join("cache")),
+        ..ResolveOptions::default()
+    };
+    let resolved = resolve_workspace(&ws, &opts).unwrap();
+    let aliases = resolved.packages["app"].dep_aliases.clone();
+    fs::remove_dir_all(&ws).unwrap();
+    aliases
+}
+
+#[test]
+fn workspace_path_dep_without_package_maps_alias_to_target_manifest_name() {
+    let ws_dep = "util = { path = \"util\" }";
+    let member = "util = { workspace = true }";
+    let spec = TroutManifest::parse_toml(&format!("[dependencies]\n{member}\n")).unwrap();
+    let ws = TroutManifest::parse_toml(&format!("[workspace.dependencies]\n{ws_dep}\n")).unwrap();
+    let merged = resolve_workspace_dep_spec(
+        &spec.dependencies["util"],
+        &ws.workspace.unwrap().dependencies,
+    )
+    .unwrap();
+    assert_eq!(merged.package, None);
+    let aliases = resolve_member_alias("ws_alias_name", ws_dep, member, "util", "trout_util");
+    assert_eq!(aliases["util"], "trout_util");
+}
+
+#[test]
+fn workspace_dep_found_through_member_package_keeps_entry_package_name() {
+    let ws_dep = "log = { package = \"logger\", path = \"log\" }";
+    let member = "l = { workspace = true, package = \"log\" }";
+    let spec = TroutManifest::parse_toml(&format!("[dependencies]\n{member}\n")).unwrap();
+    let ws = TroutManifest::parse_toml(&format!("[workspace.dependencies]\n{ws_dep}\n")).unwrap();
+    let merged =
+        resolve_workspace_dep_spec(&spec.dependencies["l"], &ws.workspace.unwrap().dependencies)
+            .unwrap();
+    assert_eq!(merged.package.as_deref(), Some("logger"));
+    let aliases = resolve_member_alias("ws_pkg_key", ws_dep, member, "log", "logger");
+    assert_eq!(aliases["l"], "logger");
 }

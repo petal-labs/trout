@@ -114,47 +114,56 @@ fn workspace_dependencies(
     ))
 }
 
-/// Checks that the package at a `path` dependency's directory is the one the registry
-/// form will name: same package name, and a version inside the declared requirement.
-/// Returns a description of the mismatch, if any.
-fn path_dep_mismatch(alias: &str, spec: &DependencySpec, dir: &Path) -> Option<String> {
-    let want_name = spec.target_package_name();
+/// Checks the package at a `path` dependency's directory and returns the package name the
+/// registry form must use. The name is chosen as the resolver chooses it: an explicit
+/// `package` must equal the name the path declares; with no `package`, the declared name
+/// is used. The declared version must satisfy the requirement. `Err` describes a mismatch.
+fn check_path_dep(
+    alias: &str,
+    spec: &DependencySpec,
+    dir: &Path,
+) -> std::result::Result<String, String> {
     let req_text = spec.version.as_deref().unwrap_or("");
-    let expected = format!("`{alias}` expects package `{want_name}` matching `{req_text}`");
+    let expected = match &spec.package {
+        Some(name) => format!("`{alias}` expects package `{name}` matching `{req_text}`"),
+        None => format!("`{alias}` expects a package matching `{req_text}`"),
+    };
     let manifest_path = dir.join(MANIFEST);
-    let found = match fs::read_to_string(&manifest_path) {
+    let src = fs::read_to_string(&manifest_path).map_err(|e| {
+        format!(
+            "{expected}, but `{}` cannot be read: {e}",
+            manifest_path.display()
+        )
+    })?;
+    let found = match TroutManifest::parse_toml(&src) {
         Err(e) => {
-            return Some(format!(
-                "{expected}, but `{}` cannot be read: {e}",
+            return Err(format!(
+                "{expected}, but `{}` is invalid: error[{}]: {}",
+                manifest_path.display(),
+                e.code,
+                e.message
+            ));
+        }
+        Ok(m) if !m.has_package => {
+            return Err(format!(
+                "{expected}, but `{}` has no `[package]` table",
                 manifest_path.display()
             ));
         }
-        Ok(src) => match TroutManifest::parse_toml(&src) {
-            Err(e) => {
-                return Some(format!(
-                    "{expected}, but `{}` is invalid: error[{}]: {}",
-                    manifest_path.display(),
-                    e.code,
-                    e.message
-                ));
-            }
-            Ok(m) if !m.has_package => {
-                return Some(format!(
-                    "{expected}, but `{}` has no `[package]` table",
-                    manifest_path.display()
-                ));
-            }
-            Ok(m) => m,
-        },
+        Ok(m) => m,
     };
+    let name_ok = spec
+        .package
+        .as_ref()
+        .is_none_or(|name| *name == found.package_name);
     let version_ok = match (VersionReq::parse(req_text), SemVer::parse(&found.version)) {
         (Ok(req), Ok(v)) => req.matches(&v),
         _ => false,
     };
-    if found.package_name == want_name && version_ok {
-        None
+    if name_ok && version_ok {
+        Ok(found.package_name)
     } else {
-        Some(format!(
+        Err(format!(
             "{expected}, but `{}` is package `{}` version `{}`",
             dir.display(),
             found.package_name,
@@ -224,6 +233,7 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
                 (_, None) => Some("path"),
                 (DependencySource::Path(_) | DependencySource::Registry, Some(_)) => None,
             };
+            let mut package = merged.package.clone();
             if why.is_none()
                 && let DependencySource::Path(rel) = &merged.source
             {
@@ -232,9 +242,12 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
                 } else {
                     pkg_dir
                 };
-                if let Some(problem) = path_dep_mismatch(&spec.alias, &merged, &base.join(rel)) {
-                    mismatched.push(problem);
-                    continue;
+                match check_path_dep(&spec.alias, &merged, &base.join(rel)) {
+                    Ok(name) => package = Some(name),
+                    Err(problem) => {
+                        mismatched.push(problem);
+                        continue;
+                    }
                 }
             }
             match why {
@@ -243,6 +256,7 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
                     section,
                     DependencySpec {
                         source: DependencySource::Registry,
+                        package,
                         ..merged
                     },
                 )),
@@ -673,15 +687,16 @@ mod tests {
 
     #[test]
     fn rejects_path_dep_name_mismatch() {
+        // An explicit `package` that the path's manifest does not declare.
         let ws = scratch("namemis");
         write(
             &ws.join("app/trout.toml"),
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncalc = { version = \"1.0.0\", path = \"../calc\" }\n",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nc = { package = \"calc\", version = \"1.0.0\", path = \"../calc\" }\n",
         );
         target(&ws.join("calc"), "evil", "1.0.0");
         let e = rewrite_manifest(&ws.join("app")).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Publish);
-        for part in ["`calc`", "`evil`", "1.0.0"] {
+        for part in ["`c`", "`calc`", "`evil`", "1.0.0"] {
             assert!(e.message.contains(part), "{part}: {}", e.message);
         }
         fs::remove_dir_all(&ws).unwrap();
@@ -705,6 +720,36 @@ mod tests {
         let e = rewrite_manifest(&ws.join("app")).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Publish);
         assert!(e.message.contains("`calc`"), "{}", e.message);
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn path_dep_without_package_publishes_target_manifest_name() {
+        // Like the resolver, an alias with no `package` names whatever the path declares.
+        let ws = scratch("realname");
+        write(
+            &ws.join("trout.toml"),
+            "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\nutil = { version = \"1.0.0\", path = \"util\" }\n",
+        );
+        write(
+            &ws.join("app/trout.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nutil = { workspace = true }\nhelp = { version = \"0.2.0\", path = \"../helpers\" }\n",
+        );
+        target(&ws.join("util"), "utility", "1.0.4");
+        target(&ws.join("helpers"), "helpers", "0.2.0");
+        let out = rewrite_manifest(&ws.join("app")).unwrap();
+        assert_eq!(
+            out,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nhelp = { package = \"helpers\", version = \"0.2.0\" }\nutil = { package = \"utility\", version = \"1.0.0\" }\n"
+        );
+        write(&ws.join("app/src/main.tr"), "fn main() -> Int { 0 }\n");
+        let names: Vec<String> = stage(&ws.join("app"))
+            .unwrap()
+            .dependencies
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, ["helpers", "utility"]);
         fs::remove_dir_all(&ws).unwrap();
     }
 

@@ -1332,28 +1332,29 @@ pub fn resolve_workspace_dep_spec(
     ws_deps: &BTreeMap<String, DependencySpec>,
 ) -> Result<DependencySpec, ManifestError> {
     if spec.source == DependencySource::Workspace {
-        let base = ws_deps
-            .get(&spec.alias)
-            .or_else(|| {
-                spec.package
-                    .as_deref()
-                    .and_then(|p| ws_deps.get(p))
-            })
-            .ok_or_else(|| ManifestError {
-                code: "E0149",
-                message: format!(
-                    "dependency `{}` specifies `workspace = true` but is not defined in `[workspace.dependencies]`",
-                    spec.alias
-                ),
-            })?;
+        // The member's alias is the lookup key; failing that, its `package` value is.
+        let (base, via_package_key) = match ws_deps.get(&spec.alias) {
+            Some(b) => (b, false),
+            None => match spec.package.as_deref().and_then(|p| ws_deps.get(p)) {
+                Some(b) => (b, true),
+                None => {
+                    return Err(ManifestError {
+                        code: "E0149",
+                        message: format!(
+                            "dependency `{}` specifies `workspace = true` but is not defined in `[workspace.dependencies]`",
+                            spec.alias
+                        ),
+                    });
+                }
+            },
+        };
         let mut merged = base.clone();
         merged.alias = spec.alias.clone();
-        // Keep the package the entry actually names, whatever alias the member uses.
-        merged.package = Some(
-            spec.package
-                .clone()
-                .unwrap_or_else(|| base.target_package_name().to_string()),
-        );
+        // Found under another key: keep the name the entry targets, not the member's alias.
+        // Found under the alias: `base.package` (possibly `None`) is kept as is.
+        if via_package_key {
+            merged.package = Some(base.target_package_name().to_string());
+        }
         if spec.version.is_some() {
             merged.version = spec.version.clone();
         }
