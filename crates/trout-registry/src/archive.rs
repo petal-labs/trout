@@ -43,6 +43,45 @@ impl ArchiveLimits {
     };
 }
 
+/// Windows reserved device names (case-insensitive, with or without an extension).
+fn is_reserved_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Components are limited to `[A-Za-z0-9._-]+`, may not end in `.`, and may not be device names.
+fn check_component(path: &str, component: &str) -> Result<()> {
+    if !component
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return err(
+            ErrorKind::Archive,
+            format!("entry `{path}` has a component outside [A-Za-z0-9._-]"),
+        );
+    }
+    if component.ends_with('.') {
+        return err(
+            ErrorKind::Archive,
+            format!("entry `{path}` has a component ending in `.`"),
+        );
+    }
+    if is_reserved_name(component) {
+        return err(
+            ErrorKind::Archive,
+            format!("entry `{path}` uses the reserved device name `{component}`"),
+        );
+    }
+    Ok(())
+}
+
 /// Checks one path component or a relative path made of components.
 fn check_relative_path(path: &str) -> Result<()> {
     if path.is_empty() {
@@ -74,7 +113,7 @@ fn check_relative_path(path: &str) -> Result<()> {
                     format!("entry `{path}` contains a `{component}` component"),
                 );
             }
-            _ => {}
+            _ => check_component(path, component)?,
         }
     }
     Ok(())
@@ -258,6 +297,7 @@ pub fn read_tar(
     let root_prefix = format!("{expected_root}/");
     let mut entries = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut dirs_seen: HashSet<String> = HashSet::new();
     let mut count = 0usize;
     let mut total = 0u64;
     let mut offset = 0usize;
@@ -348,6 +388,18 @@ pub fn read_tar(
                 format!("entry `{logical}` is outside the expected root `{expected_root}`"),
             );
         }
+        if !is_root {
+            let parent = logical.rsplit_once('/').map_or("", |(p, _)| p);
+            if !dirs_seen.contains(parent) {
+                return err(
+                    ErrorKind::Archive,
+                    format!("entry `{logical}` appears before its parent directory `{parent}/`"),
+                );
+            }
+        }
+        if is_dir {
+            dirs_seen.insert(logical.to_string());
+        }
         if is_root {
             if !is_dir {
                 return err(
@@ -437,6 +489,15 @@ pub fn extract_tar(
         );
     }
     for entry in &entries {
+        if !Path::new(&entry.path)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return err(
+                ErrorKind::Archive,
+                format!("entry `{}` is not a plain relative path", entry.path),
+            );
+        }
         let target = dest.join(&entry.path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
@@ -630,6 +691,42 @@ mod tests {
         }
         assert!(write_tar(ROOT, &[file("a", "x"), file("a", "y")]).is_err());
         assert!(write_tar(ROOT, &[file("a", "x"), file("a/b", "y")]).is_err());
+    }
+
+    #[test]
+    fn rejects_windows_unsafe_and_non_ascii_names() {
+        let d = ArchiveLimits::DEFAULT;
+        for bad in [
+            "a:b.tr",
+            "con.tr",
+            "Nul.txt",
+            "x.",
+            "\u{fc}.tr",
+            "dir /x.tr",
+            "COM1",
+            "lpt9.x",
+        ] {
+            assert!(
+                write_tar(ROOT, &[file(bad, "x")]).is_err(),
+                "writer accepted {bad}"
+            );
+            let full = format!("demo-1.0.0/{bad}");
+            let a = raw_archive(&[("demo-1.0.0/", b'5', b""), (&full, b'0', b"x")]);
+            assert_archive_err(&a, &d, bad);
+        }
+        assert!(write_tar(ROOT, &[file("com10.tr", "x"), file("console", "y")]).is_ok());
+    }
+
+    #[test]
+    fn rejects_entry_before_parent_dir() {
+        let d = ArchiveLimits::DEFAULT;
+        let a = raw_archive(&[
+            ("demo-1.0.0/", b'5', b""),
+            ("demo-1.0.0/dir/b.txt", b'0', b"x"),
+        ]);
+        assert_archive_err(&a, &d, "parent directory");
+        let a = raw_archive(&[("demo-1.0.0/a.txt", b'0', b"x"), ("demo-1.0.0/", b'5', b"")]);
+        assert_archive_err(&a, &d, "parent directory");
     }
 
     #[test]
