@@ -70,8 +70,9 @@ impl LspState {
                     return;
                 }
                 if let Ok(proj) = resolve_project(&candidate) {
-                    self.db.trust_modules = proj.manifest.trust_modules.clone();
+                    self.db.trust_modules = proj.manifest.effective_trust_entries();
                     self.db.policy = proj.manifest.verifier_policy();
+                    self.db.package_policy = proj.package_policy.clone();
                     self.workspace_root = Some(proj.root_dir.clone());
                     self.manifest_loaded = Some(candidate);
                     for (fpath, src, _) in proj.files {

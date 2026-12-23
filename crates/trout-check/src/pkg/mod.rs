@@ -1,0 +1,24 @@
+//! Capability-gated, deterministic package management (`trout.toml` + `trout.lock`).
+
+pub mod bind;
+pub mod edit;
+pub mod lockfile;
+pub mod mvs;
+pub mod semver;
+pub mod source;
+pub mod workspace;
+
+pub use bind::{display_pkg_symbol, qualified_pkg_symbol};
+pub use edit::{format_dep_entry, remove_dependency_from_toml, upsert_dependency_in_toml};
+pub use lockfile::{LOCKFILE_RESOLVER, LOCKFILE_VERSION, LockedPackage, Lockfile};
+pub use mvs::{MvsMode, MvsResolution};
+pub use semver::{SemVer, VersionReq, VersionReqKind};
+pub use source::{
+    FORBIDDEN_BUILD_SCRIPTS, GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash,
+    copy_package_tree, global_cache_dir, validate_no_build_scripts,
+};
+pub use workspace::{
+    CapabilityWideningViolation, DependencyPolicy, PackagePolicy, ResolveOptions, ResolvedPackage,
+    ResolvedWorkspace, VendorResult, VendoredPackage, compute_package_spec_closure,
+    find_enclosing_workspace, resolve_workspace, vendor_workspace,
+};

@@ -1,35 +1,264 @@
-//! Zero-Dependency `trout.toml` Project Manifest Parser & Multi-File Module Resolver.
+//! Zero-Dependency `trout.toml` Project & Workspace Manifest Parser and Module Resolver.
 //!
-//! Resolves `use <module.path>` dependencies in deterministic topological order (dependencies
-//! before importers), detects missing modules (`E0150`) and cyclic imports (`E0151`),
-//! auto-pairs sibling `.spec.tr` files, and supplies `[trust].modules` and `[verify]` policy
-//! directly to `trout-check`, `trout-verify`, `trout-cli`, and transitive spec locking.
+//! Supports `[package]`, `[workspace]`, `[workspace.dependencies]`, `[dependencies]`,
+//! `[dev-dependencies]`, `[capabilities]`, `[verify]`, `[trust]`, and declarative `[ffi.<name>]`.
+//! Strictly rejects unknown sections/keys (`E0149`), floating git branches (`E0160`), and
+//! arbitrary compile-time build scripts (`E0163`).
 
 use crate::lock::VerifierPolicy;
-use std::collections::BTreeSet;
+use crate::pkg::semver::{SemVer, VersionReq};
+use crate::pkg::{Lockfile, PackagePolicy, ResolveOptions, ResolvedPackage};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use trout_syntax::{SourceFile, parse_source};
 
+/// Ambient side-effect capabilities denied by default for all dependency packages.
+pub const AMBIENT_EFFECTS: &[&str] = &[
+    "Mem", "IO", "FS", "Net", "Env", "Clock", "Rand", "FFI", "Async",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencySource {
+    Path(String),
+    Git {
+        url: String,
+        rev: Option<String>,
+        tag: Option<String>,
+    },
+    Workspace,
+    /// Forward-compatible placeholder for v0.3 sparse/OCI registries.
+    Registry,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencySpec {
+    pub alias: String,
+    pub package: Option<String>,
+    pub version: Option<String>,
+    pub source: DependencySource,
+    pub allow_effects: Vec<String>,
+    pub line: usize,
+}
+
+impl DependencySpec {
+    pub fn target_package_name(&self) -> &str {
+        self.package.as_deref().unwrap_or(&self.alias)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceConfig {
+    pub members: Vec<String>,
+    pub dependencies: BTreeMap<String, DependencySpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfiLibDescriptor {
+    pub name: String,
+    pub lib: String,
+    pub kind: String,
+    pub header: Option<String>,
+    pub sha256: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TroutManifest {
+    pub has_package: bool,
     pub package_name: String,
     pub version: String,
     pub entry: String,
+    pub entry_explicit: bool,
     pub rlimit: u64,
     pub strict: bool,
     pub trust_modules: Vec<String>,
+    pub trust_packages: Vec<String>,
+    pub trust_unverified: Vec<String>,
+    pub trust_ffi: Vec<String>,
+    pub workspace: Option<WorkspaceConfig>,
+    pub dependencies: BTreeMap<String, DependencySpec>,
+    pub dev_dependencies: BTreeMap<String, DependencySpec>,
+    pub capabilities: BTreeMap<String, Vec<String>>,
+    pub ffi_libs: BTreeMap<String, FfiLibDescriptor>,
 }
 
 impl Default for TroutManifest {
     fn default() -> Self {
         Self {
+            has_package: false,
             package_name: "trout_pkg".to_string(),
             version: "0.1.0".to_string(),
             entry: "src/main.tr".to_string(),
+            entry_explicit: false,
             rlimit: VerifierPolicy::default().rlimit,
             strict: true,
             trust_modules: Vec::new(),
+            trust_packages: Vec::new(),
+            trust_unverified: Vec::new(),
+            trust_ffi: Vec::new(),
+            workspace: None,
+            dependencies: BTreeMap::new(),
+            dev_dependencies: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
+            ffi_libs: BTreeMap::new(),
         }
+    }
+}
+
+#[derive(Default)]
+struct RawDepBuilder {
+    alias: String,
+    line: usize,
+    package: Option<String>,
+    version: Option<String>,
+    path: Option<String>,
+    git: Option<String>,
+    rev: Option<String>,
+    tag: Option<String>,
+    workspace: bool,
+    allow_effects: Vec<String>,
+}
+
+impl RawDepBuilder {
+    fn finalize(self) -> Result<DependencySpec, ManifestError> {
+        if let Some(ver) = &self.version {
+            VersionReq::parse(ver).map_err(|e| manifest_error(self.line, e))?;
+        }
+        let source_count = usize::from(self.path.is_some())
+            + usize::from(self.git.is_some())
+            + usize::from(self.workspace);
+        if source_count > 1 {
+            return Err(manifest_error(
+                self.line,
+                format!(
+                    "dependency `{}` cannot combine `path`, `git`, and `workspace`",
+                    self.alias
+                ),
+            ));
+        }
+        if self.rev.is_some() && self.tag.is_some() {
+            return Err(manifest_error(
+                self.line,
+                format!(
+                    "dependency `{}` cannot specify both `rev` and `tag`",
+                    self.alias
+                ),
+            ));
+        }
+        if (self.rev.is_some() || self.tag.is_some()) && self.git.is_none() {
+            return Err(manifest_error(
+                self.line,
+                format!(
+                    "dependency `{}` specifies `rev`/`tag` without `git`",
+                    self.alias
+                ),
+            ));
+        }
+        let source = if let Some(p) = self.path {
+            DependencySource::Path(p)
+        } else if let Some(url) = self.git {
+            if self.rev.is_none() && self.tag.is_none() && self.version.is_none() {
+                return Err(ManifestError {
+                    code: "E0160",
+                    message: format!(
+                        "trout.toml:{}: git dependency `{}` must pin `rev`, `tag`, or SemVer `version`",
+                        self.line, self.alias
+                    ),
+                });
+            }
+            DependencySource::Git {
+                url,
+                rev: self.rev,
+                tag: self.tag,
+            }
+        } else if self.workspace {
+            DependencySource::Workspace
+        } else if self.version.is_some() {
+            DependencySource::Registry
+        } else {
+            return Err(manifest_error(
+                self.line,
+                format!(
+                    "dependency `{}` requires a `path`, pinned `git`, `workspace = true`, or `version`",
+                    self.alias
+                ),
+            ));
+        };
+        Ok(DependencySpec {
+            alias: self.alias,
+            package: self.package,
+            version: self.version,
+            source,
+            allow_effects: self.allow_effects,
+            line: self.line,
+        })
+    }
+}
+
+#[derive(Default)]
+struct RawFfiBuilder {
+    name: String,
+    line: usize,
+    lib: Option<String>,
+    kind: Option<String>,
+    header: Option<String>,
+    sha256: Option<String>,
+}
+
+impl RawFfiBuilder {
+    fn finalize(self) -> Result<FfiLibDescriptor, ManifestError> {
+        let lib = self.lib.ok_or_else(|| {
+            manifest_error(
+                self.line,
+                format!(
+                    "`[ffi.{}]` requires a declarative `lib = \"...\"` name",
+                    self.name
+                ),
+            )
+        })?;
+        if lib.is_empty()
+            || lib.starts_with('-')
+            || !lib
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Err(manifest_error(
+                self.line,
+                format!(
+                    "invalid declarative C library name `{lib}` in `[ffi.{}]`",
+                    self.name
+                ),
+            ));
+        }
+        let kind = self.kind.unwrap_or_else(|| "dylib".to_string());
+        if !matches!(kind.as_str(), "dylib" | "static") {
+            return Err(manifest_error(
+                self.line,
+                format!(
+                    "`[ffi.{}].kind` must be `\"dylib\"` or `\"static\"`",
+                    self.name
+                ),
+            ));
+        }
+        if let Some(h) = &self.header
+            && (h.is_empty()
+                || Path::new(h).is_absolute()
+                || h.split(['/', '\\']).any(|s| s == ".."))
+        {
+            return Err(manifest_error(
+                self.line,
+                format!(
+                    "`[ffi.{}].header` must be a relative path inside the package",
+                    self.name
+                ),
+            ));
+        }
+        Ok(FfiLibDescriptor {
+            name: self.name,
+            lib,
+            kind,
+            header: self.header,
+            sha256: self.sha256,
+        })
     }
 }
 
@@ -41,30 +270,174 @@ impl TroutManifest {
         }
     }
 
+    pub fn is_ambient_effect(name: &str) -> bool {
+        AMBIENT_EFFECTS.contains(&name)
+    }
+
+    /// Returns the canonical `[trust]` entries for `trout.lock.spec`.
+    /// When only `[trust].modules` is used, returns the exact legacy list verbatim so existing
+    /// `trout.lock.spec` hashes remain byte-for-byte identical.
+    pub fn effective_trust_entries(&self) -> Vec<String> {
+        let mut out = self.trust_modules.clone();
+        for p in &self.trust_packages {
+            out.push(format!("pkg:{p}"));
+        }
+        for u in &self.trust_unverified {
+            out.push(format!("unverified:{u}"));
+        }
+        for f in &self.trust_ffi {
+            out.push(format!("ffi:{f}"));
+        }
+        if !self.trust_packages.is_empty()
+            || !self.trust_unverified.is_empty()
+            || !self.trust_ffi.is_empty()
+        {
+            out.sort();
+            out.dedup();
+        }
+        out
+    }
+
+    /// Resolves the package entry `.tr` file, defaulting to `src/main.tr` or `src/lib.tr`.
+    pub fn resolved_entry_path(&self, root_dir: &Path) -> PathBuf {
+        if self.entry_explicit {
+            return crate::paths::manifest_entry(root_dir, &self.entry);
+        }
+        let main_p = crate::paths::manifest_entry(root_dir, "src/main.tr");
+        if main_p.exists() {
+            return main_p;
+        }
+        let lib_p = crate::paths::manifest_entry(root_dir, "src/lib.tr");
+        if lib_p.exists() {
+            return lib_p;
+        }
+        main_p
+    }
+
+    pub fn has_dependencies(&self) -> bool {
+        !self.dependencies.is_empty()
+            || !self.dev_dependencies.is_empty()
+            || self.workspace.is_some()
+    }
+
     pub fn parse_toml(src: &str) -> Result<Self, ManifestError> {
         let mut manifest = Self::default();
-        let mut section = "";
-        for (index, raw) in src.lines().enumerate() {
-            let line = strip_toml_comment(raw).trim();
-            let number = index + 1;
-            if line.is_empty() {
-                continue;
-            }
+        let mut section = String::new();
+        let mut pending_deps: BTreeMap<(String, String), RawDepBuilder> = BTreeMap::new();
+        let mut pending_ffi: BTreeMap<String, RawFfiBuilder> = BTreeMap::new();
+
+        let statements = collect_logical_lines(src)?;
+        for (line_no, line) in statements {
             if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                section = header.trim();
-                if !matches!(section, "package" | "verify" | "trust") {
-                    return Err(manifest_error(
-                        number,
-                        format!("unknown section [{section}]"),
-                    ));
+                let hdr = header.trim();
+                validate_section_header(hdr, line_no)?;
+                section = hdr.to_string();
+                match hdr {
+                    "package" => manifest.has_package = true,
+                    "workspace" | "workspace.dependencies" => {
+                        manifest
+                            .workspace
+                            .get_or_insert_with(WorkspaceConfig::default);
+                    }
+                    _ => {
+                        if let Some(rest) = hdr.strip_prefix("dependencies.") {
+                            ensure_subtable_dep(&mut pending_deps, "dependencies", rest, line_no)?;
+                        } else if let Some(rest) = hdr.strip_prefix("dev-dependencies.") {
+                            ensure_subtable_dep(
+                                &mut pending_deps,
+                                "dev-dependencies",
+                                rest,
+                                line_no,
+                            )?;
+                        } else if let Some(rest) = hdr.strip_prefix("workspace.dependencies.") {
+                            manifest
+                                .workspace
+                                .get_or_insert_with(WorkspaceConfig::default);
+                            ensure_subtable_dep(
+                                &mut pending_deps,
+                                "workspace.dependencies",
+                                rest,
+                                line_no,
+                            )?;
+                        } else if let Some(rest) = hdr.strip_prefix("ffi.") {
+                            let name = rest.trim();
+                            if name.is_empty() || name.contains('.') {
+                                return Err(manifest_error(
+                                    line_no,
+                                    format!("invalid section [{hdr}]"),
+                                ));
+                            }
+                            pending_ffi
+                                .entry(name.to_string())
+                                .or_insert_with(|| RawFfiBuilder {
+                                    name: name.to_string(),
+                                    line: line_no,
+                                    ..RawFfiBuilder::default()
+                                });
+                        }
+                    }
                 }
                 continue;
             }
             let (key, value) = line
                 .split_once('=')
-                .ok_or_else(|| manifest_error(number, "expected `key = value`"))?;
-            manifest.set_key(section, key.trim(), value.trim(), number)?;
+                .ok_or_else(|| manifest_error(line_no, "expected `key = value`"))?;
+            let key = key.trim();
+            let value = value.trim();
+
+            if let Some(alias) = section.strip_prefix("dependencies.") {
+                let b = pending_deps
+                    .get_mut(&("dependencies".to_string(), alias.trim().to_string()))
+                    .expect("registered subtable");
+                set_dep_field(b, key, value, line_no)?;
+            } else if let Some(alias) = section.strip_prefix("dev-dependencies.") {
+                let b = pending_deps
+                    .get_mut(&("dev-dependencies".to_string(), alias.trim().to_string()))
+                    .expect("registered subtable");
+                set_dep_field(b, key, value, line_no)?;
+            } else if let Some(alias) = section.strip_prefix("workspace.dependencies.") {
+                let b = pending_deps
+                    .get_mut(&(
+                        "workspace.dependencies".to_string(),
+                        alias.trim().to_string(),
+                    ))
+                    .expect("registered subtable");
+                set_dep_field(b, key, value, line_no)?;
+            } else if let Some(ffi_name) = section.strip_prefix("ffi.") {
+                let b = pending_ffi
+                    .get_mut(ffi_name.trim())
+                    .expect("registered ffi table");
+                set_ffi_field(b, key, value, line_no)?;
+            } else {
+                manifest.set_key(&section, key, value, line_no)?;
+            }
         }
+
+        for ((sec, alias), builder) in pending_deps {
+            let spec = builder.finalize()?;
+            let map = match sec.as_str() {
+                "dependencies" => &mut manifest.dependencies,
+                "dev-dependencies" => &mut manifest.dev_dependencies,
+                "workspace.dependencies" => {
+                    &mut manifest
+                        .workspace
+                        .get_or_insert_with(WorkspaceConfig::default)
+                        .dependencies
+                }
+                _ => unreachable!(),
+            };
+            if map.insert(alias.clone(), spec).is_some() {
+                return Err(manifest_error(
+                    1,
+                    format!("duplicate dependency `{alias}` in `[{sec}]`"),
+                ));
+            }
+        }
+        for (name, builder) in pending_ffi {
+            let desc = builder.finalize()?;
+            manifest.ffi_libs.insert(name, desc);
+        }
+
         Ok(manifest)
     }
 
@@ -75,10 +448,86 @@ impl TroutManifest {
         value: &str,
         line: usize,
     ) -> Result<(), ManifestError> {
+        if matches!(
+            (section, key),
+            (
+                "package",
+                "build" | "build_script" | "postinstall" | "preinstall"
+            )
+        ) {
+            return Err(ManifestError {
+                code: "E0163",
+                message: format!(
+                    "trout.toml:{line}: arbitrary build scripts (`{section}.{key}`) are forbidden in Trout; use declarative `[ffi]` descriptors gated by root `[trust]`"
+                ),
+            });
+        }
         match (section, key) {
             ("package", "name") => self.package_name = parse_toml_string(value, line)?,
-            ("package", "version") => self.version = parse_toml_string(value, line)?,
-            ("package", "entry") => self.entry = parse_toml_string(value, line)?,
+            ("package", "version") => {
+                let ver = parse_toml_string(value, line)?;
+                SemVer::parse(&ver).map_err(|e| manifest_error(line, e))?;
+                self.version = ver;
+            }
+            ("package", "entry") => {
+                self.entry = parse_toml_string(value, line)?;
+                self.entry_explicit = true;
+            }
+            ("workspace", "members") => {
+                let members = parse_toml_string_array(value, line)?;
+                for m in &members {
+                    if m.is_empty()
+                        || Path::new(m).is_absolute()
+                        || m.split(['/', '\\']).any(|s| s == "..")
+                    {
+                        return Err(manifest_error(
+                            line,
+                            format!(
+                                "workspace member `{m}` must be a relative path inside the workspace"
+                            ),
+                        ));
+                    }
+                }
+                self.workspace
+                    .get_or_insert_with(WorkspaceConfig::default)
+                    .members = members;
+            }
+            ("dependencies", alias) => {
+                let spec = parse_inline_dep(alias, value, line)?;
+                if self.dependencies.insert(alias.to_string(), spec).is_some() {
+                    return Err(manifest_error(
+                        line,
+                        format!("duplicate dependency `{alias}` in `[dependencies]`"),
+                    ));
+                }
+            }
+            ("dev-dependencies", alias) => {
+                let spec = parse_inline_dep(alias, value, line)?;
+                if self
+                    .dev_dependencies
+                    .insert(alias.to_string(), spec)
+                    .is_some()
+                {
+                    return Err(manifest_error(
+                        line,
+                        format!("duplicate dependency `{alias}` in `[dev-dependencies]`"),
+                    ));
+                }
+            }
+            ("workspace.dependencies", alias) => {
+                let spec = parse_inline_dep(alias, value, line)?;
+                let ws = self.workspace.get_or_insert_with(WorkspaceConfig::default);
+                if ws.dependencies.insert(alias.to_string(), spec).is_some() {
+                    return Err(manifest_error(
+                        line,
+                        format!("duplicate dependency `{alias}` in `[workspace.dependencies]`"),
+                    ));
+                }
+            }
+            ("capabilities", pkg) => {
+                let effs = parse_effect_list(value, line)?;
+                self.capabilities.insert(pkg.to_string(), effs);
+            }
             ("verify", "rlimit") => {
                 self.rlimit = value
                     .replace('_', "")
@@ -91,6 +540,11 @@ impl TroutManifest {
                     .map_err(|_| manifest_error(line, "`strict` must be `true` or `false`"))?;
             }
             ("trust", "modules") => self.trust_modules = parse_toml_string_array(value, line)?,
+            ("trust", "packages") => self.trust_packages = parse_toml_string_array(value, line)?,
+            ("trust", "unverified") => {
+                self.trust_unverified = parse_toml_string_array(value, line)?
+            }
+            ("trust", "ffi") => self.trust_ffi = parse_toml_string_array(value, line)?,
             _ => {
                 let name = if section.is_empty() {
                     key.into()
@@ -102,6 +556,293 @@ impl TroutManifest {
         }
         Ok(())
     }
+}
+
+fn validate_section_header(hdr: &str, line: usize) -> Result<(), ManifestError> {
+    if matches!(hdr, "build" | "scripts" | "build-dependencies") {
+        return Err(ManifestError {
+            code: "E0163",
+            message: format!(
+                "trout.toml:{line}: arbitrary build script section `[{hdr}]` is forbidden in Trout"
+            ),
+        });
+    }
+    let valid = matches!(
+        hdr,
+        "package"
+            | "workspace"
+            | "workspace.dependencies"
+            | "dependencies"
+            | "dev-dependencies"
+            | "capabilities"
+            | "verify"
+            | "trust"
+    ) || hdr.starts_with("dependencies.")
+        || hdr.starts_with("dev-dependencies.")
+        || hdr.starts_with("workspace.dependencies.")
+        || hdr.starts_with("ffi.");
+    if !valid {
+        return Err(manifest_error(line, format!("unknown section [{hdr}]")));
+    }
+    Ok(())
+}
+
+fn ensure_subtable_dep(
+    pending: &mut BTreeMap<(String, String), RawDepBuilder>,
+    section: &str,
+    rest: &str,
+    line: usize,
+) -> Result<(), ManifestError> {
+    let alias = rest.trim();
+    if alias.is_empty() || alias.contains('.') {
+        return Err(manifest_error(
+            line,
+            format!("invalid dependency section [{section}.{rest}]"),
+        ));
+    }
+    pending
+        .entry((section.to_string(), alias.to_string()))
+        .or_insert_with(|| RawDepBuilder {
+            alias: alias.to_string(),
+            line,
+            ..RawDepBuilder::default()
+        });
+    Ok(())
+}
+
+fn parse_inline_dep(
+    alias: &str,
+    value: &str,
+    line: usize,
+) -> Result<DependencySpec, ManifestError> {
+    let trimmed = value.trim();
+    // Forward-compatible shorthand: `foo = "1.2.0"`
+    if trimmed.starts_with('"') {
+        let ver = parse_toml_string(trimmed, line)?;
+        VersionReq::parse(&ver).map_err(|e| manifest_error(line, e))?;
+        return Ok(DependencySpec {
+            alias: alias.to_string(),
+            package: None,
+            version: Some(ver),
+            source: DependencySource::Registry,
+            allow_effects: Vec::new(),
+            line,
+        });
+    }
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return Err(manifest_error(
+            line,
+            format!("expected inline table `{{ ... }}` or version string for dependency `{alias}`"),
+        ));
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    let mut builder = RawDepBuilder {
+        alias: alias.to_string(),
+        line,
+        ..RawDepBuilder::default()
+    };
+    if !inner.is_empty() {
+        for part in split_top_level_commas(inner) {
+            let entry = part.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k, v) = entry.split_once('=').ok_or_else(|| {
+                manifest_error(line, format!("expected `key = value` in `{alias}`"))
+            })?;
+            set_dep_field(&mut builder, k.trim(), v.trim(), line)?;
+        }
+    }
+    builder.finalize()
+}
+
+fn set_dep_field(
+    b: &mut RawDepBuilder,
+    key: &str,
+    value: &str,
+    line: usize,
+) -> Result<(), ManifestError> {
+    match key {
+        "package" => b.package = Some(parse_toml_string(value, line)?),
+        "version" => b.version = Some(parse_toml_string(value, line)?),
+        "path" => b.path = Some(parse_toml_string(value, line)?),
+        "git" => b.git = Some(parse_toml_string(value, line)?),
+        "rev" => b.rev = Some(parse_toml_string(value, line)?),
+        "tag" => b.tag = Some(parse_toml_string(value, line)?),
+        "workspace" => {
+            b.workspace = value
+                .parse()
+                .map_err(|_| manifest_error(line, "`workspace` must be `true` or `false`"))?;
+        }
+        "allow_effects" => b.allow_effects = parse_effect_list(value, line)?,
+        "branch" => {
+            return Err(ManifestError {
+                code: "E0160",
+                message: format!(
+                    "trout.toml:{line}: floating git `branch` is forbidden for `{}`; pin `rev`, `tag`, or SemVer `version`",
+                    b.alias
+                ),
+            });
+        }
+        "build" | "build_script" | "postinstall" | "preinstall" => {
+            return Err(ManifestError {
+                code: "E0163",
+                message: format!(
+                    "trout.toml:{line}: build script key `{key}` is forbidden for dependency `{}`",
+                    b.alias
+                ),
+            });
+        }
+        other => {
+            return Err(manifest_error(
+                line,
+                format!("unknown dependency key `{}.{other}`", b.alias),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn set_ffi_field(
+    b: &mut RawFfiBuilder,
+    key: &str,
+    value: &str,
+    line: usize,
+) -> Result<(), ManifestError> {
+    match key {
+        "lib" => b.lib = Some(parse_toml_string(value, line)?),
+        "kind" => b.kind = Some(parse_toml_string(value, line)?),
+        "header" => b.header = Some(parse_toml_string(value, line)?),
+        "sha256" => b.sha256 = Some(parse_toml_string(value, line)?),
+        other => {
+            return Err(manifest_error(
+                line,
+                format!("unknown key `ffi.{}.{other}`", b.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_effect_list(val: &str, line: usize) -> Result<Vec<String>, ManifestError> {
+    let mut effs = parse_toml_string_array(val, line)?;
+    for eff in &effs {
+        if eff != "Alloc" && !AMBIENT_EFFECTS.contains(&eff.as_str()) {
+            return Err(manifest_error(
+                line,
+                format!(
+                    "unknown effect `{eff}` in capability grant (expected one of {})",
+                    AMBIENT_EFFECTS.join(", ")
+                ),
+            ));
+        }
+    }
+    effs.sort();
+    effs.dedup();
+    Ok(effs)
+}
+
+fn collect_logical_lines(src: &str) -> Result<Vec<(usize, String)>, ManifestError> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 0usize;
+    let mut bracket_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+
+    for (index, raw) in src.lines().enumerate() {
+        let number = index + 1;
+        let stripped = strip_toml_comment(raw).trim();
+        if stripped.is_empty() && buf.is_empty() {
+            continue;
+        }
+        if buf.is_empty() {
+            // Section headers start with `[` and end with `]` and contain no `=`.
+            if stripped.starts_with('[') && stripped.ends_with(']') && !stripped.contains('=') {
+                out.push((number, stripped.to_string()));
+                continue;
+            }
+            start_line = number;
+        } else if !stripped.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(stripped);
+        update_delimiters(stripped, &mut bracket_depth, &mut brace_depth);
+        if bracket_depth <= 0 && brace_depth <= 0 {
+            out.push((start_line, std::mem::take(&mut buf)));
+            bracket_depth = 0;
+            brace_depth = 0;
+        }
+    }
+    if !buf.is_empty() {
+        return Err(manifest_error(
+            start_line,
+            "unterminated `[...]` array or `{...}` inline table",
+        ));
+    }
+    Ok(out)
+}
+
+fn update_delimiters(line: &str, brackets: &mut i32, braces: &mut i32) {
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_str {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_str = !in_str;
+            continue;
+        }
+        if !in_str {
+            match ch {
+                '[' => *brackets += 1,
+                ']' => *brackets -= 1,
+                '{' => *braces += 1,
+                '}' => *braces -= 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0i32;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_str {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_str = !in_str;
+            continue;
+        }
+        if !in_str {
+            match ch {
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(&s[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 fn manifest_error(line: usize, message: impl std::fmt::Display) -> ManifestError {
@@ -129,12 +870,26 @@ impl std::error::Error for ManifestError {}
 pub struct ResolvedProject {
     pub manifest: TroutManifest,
     pub root_dir: PathBuf,
+    pub workspace_root: PathBuf,
     pub files: Vec<(PathBuf, String, SourceFile)>,
+    pub package_policy: PackagePolicy,
+    pub packages: BTreeMap<String, ResolvedPackage>,
+    pub lockfile: Option<Lockfile>,
 }
 
 /// Loads `trout.toml` (accepting either a path to `trout.toml` or a directory containing one)
-/// and recursively resolves all local `use` imports in deterministic dependency order.
+/// and recursively resolves all local, workspace, path, and pinned git dependencies in
+/// deterministic topological order.
 pub fn resolve_project(manifest_or_dir: &Path) -> Result<ResolvedProject, ManifestError> {
+    resolve_project_with_options(manifest_or_dir, &ResolveOptions::default())
+}
+
+/// Loads and resolves a Trout project or workspace member with explicit resolution options
+/// (`offline`, `locked`, `cache_dir`, `include_dev_deps`, etc.).
+pub fn resolve_project_with_options(
+    manifest_or_dir: &Path,
+    opts: &ResolveOptions,
+) -> Result<ResolvedProject, ManifestError> {
     let manifest_path = if manifest_or_dir.is_dir() {
         manifest_or_dir.join("trout.toml")
     } else {
@@ -149,7 +904,17 @@ pub fn resolve_project(manifest_or_dir: &Path) -> Result<ResolvedProject, Manife
         message: format!("failed reading `{}`: {e}", manifest_path.display()),
     })?;
     let manifest = TroutManifest::parse_toml(&toml_src)?;
-    let entry_path = crate::paths::manifest_entry(&root_dir, &manifest.entry);
+    crate::pkg::source::validate_no_build_scripts(&root_dir, &manifest.package_name)?;
+
+    // If this manifest uses workspaces, dependencies, or belongs to an enclosing `[workspace]`,
+    // use the full MVS + capability-gated package resolver.
+    let enclosing_ws = crate::pkg::workspace::find_enclosing_workspace(&root_dir)?;
+    if manifest.has_dependencies() || enclosing_ws.is_some() || opts.locked {
+        return crate::pkg::workspace::resolve_project_via_workspace(&manifest_path, opts);
+    }
+
+    // Fast path for standalone single-package manifests (preserves exact v0.1 behavior)
+    let entry_path = manifest.resolved_entry_path(&root_dir);
     let src_root = entry_path
         .parent()
         .unwrap_or(root_dir.as_path())
@@ -159,26 +924,34 @@ pub fn resolve_project(manifest_or_dir: &Path) -> Result<ResolvedProject, Manife
     let mut visiting: Vec<PathBuf> = Vec::new();
     let mut ordered: Vec<(PathBuf, String, SourceFile)> = Vec::new();
 
-    visit_module(
+    visit_local_module(
         &entry_path,
         &src_root,
         &root_dir,
+        &BTreeSet::new(),
         &mut visited,
         &mut visiting,
         &mut ordered,
     )?;
 
+    let package_policy = PackagePolicy::from_standalone_manifest(&manifest);
+
     Ok(ResolvedProject {
         manifest,
+        workspace_root: root_dir.clone(),
         root_dir,
         files: crate::stdlib::link(ordered)?,
+        package_policy,
+        packages: BTreeMap::new(),
+        lockfile: None,
     })
 }
 
-fn visit_module(
+pub(crate) fn visit_local_module(
     path: &Path,
     src_root: &Path,
     root_dir: &Path,
+    external_dep_aliases: &BTreeSet<String>,
     visited: &mut BTreeSet<PathBuf>,
     visiting: &mut Vec<PathBuf>,
     ordered: &mut Vec<(PathBuf, String, SourceFile)>,
@@ -224,10 +997,11 @@ fn visit_module(
     {
         let sibling_spec = canon.with_file_name(format!("{stem}.spec.tr"));
         if sibling_spec.exists() && !visited.contains(&sibling_spec) {
-            visit_module(
+            visit_local_module(
                 &sibling_spec,
                 src_root,
                 root_dir,
+                external_dep_aliases,
                 visited,
                 visiting,
                 ordered,
@@ -242,12 +1016,20 @@ fn visit_module(
             .first()
             .map(|s| s.name.as_str())
             .unwrap_or("");
-        // Toolchain imports are linked together after resolving the local graph.
-        if first == "std" {
+        // Toolchain imports and external package imports are resolved separately.
+        if first == "std" || external_dep_aliases.contains(first) {
             continue;
         }
         let target = locate_import(&imp.path.display_str(), src_root, root_dir)?;
-        visit_module(&target, src_root, root_dir, visited, visiting, ordered)?;
+        visit_local_module(
+            &target,
+            src_root,
+            root_dir,
+            external_dep_aliases,
+            visited,
+            visiting,
+            ordered,
+        )?;
     }
 
     visiting.pop();
@@ -256,7 +1038,7 @@ fn visit_module(
     Ok(())
 }
 
-fn locate_import(
+pub(crate) fn locate_import(
     import_path: &str,
     src_root: &Path,
     root_dir: &Path,
@@ -294,7 +1076,16 @@ fn locate_import(
 
 fn strip_toml_comment(line: &str) -> &str {
     let mut in_str = false;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_str {
+            escaped = true;
+            continue;
+        }
         if ch == '"' {
             in_str = !in_str;
         } else if ch == '#' && !in_str {
@@ -307,7 +1098,25 @@ fn strip_toml_comment(line: &str) -> &str {
 fn parse_toml_string(val: &str, line: usize) -> Result<String, ManifestError> {
     let trimmed = val.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        Ok(trimmed[1..trimmed.len() - 1].to_string())
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
     } else {
         Err(ManifestError {
             code: "E0149",
@@ -329,7 +1138,7 @@ fn parse_toml_string_array(val: &str, line: usize) -> Result<Vec<String>, Manife
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for item in inner.split(',') {
+    for item in split_top_level_commas(inner) {
         let it = item.trim();
         if !it.is_empty() {
             out.push(parse_toml_string(it, line)?);
@@ -361,6 +1170,137 @@ mod tests {
             assert!(error.message.contains(&format!("trout.toml:{line}:")));
             assert!(error.message.contains(name), "{error}");
         }
+    }
+
+    #[test]
+    fn parses_workspace_dependencies_capabilities_ffi_and_rejects_build_scripts_and_branches() {
+        let toml = r#"
+[workspace]
+members = [
+    "app",
+    "core_math",
+]
+
+[workspace.dependencies]
+shared = { git = "file:///tmp/shared", tag = "v1.2.0", version = "1.2.0", allow_effects = ["Net", "Clock"] }
+
+[dependencies]
+math = { path = "../core_math", version = "0.1.0" }
+
+[dev-dependencies.mock_net]
+path = "../mock_net"
+allow_effects = ["Net"]
+
+[capabilities]
+transitive_dep = ["FS"]
+
+[trust]
+modules = ["src/ffi.tr"]
+packages = ["sqlite_ffi"]
+unverified = ["proto"]
+ffi = ["sqlite_ffi"]
+
+[ffi.sqlite]
+lib = "sqlite3"
+kind = "static"
+header = "include/sqlite3.h"
+"#;
+        let m = TroutManifest::parse_toml(toml).expect("valid extended manifest");
+        let ws = m.workspace.as_ref().unwrap();
+        assert_eq!(ws.members, vec!["app", "core_math"]);
+        assert_eq!(
+            ws.dependencies["shared"].allow_effects,
+            vec!["Clock", "Net"]
+        );
+        assert_eq!(
+            m.dependencies["math"].source,
+            DependencySource::Path("../core_math".into())
+        );
+        assert_eq!(m.dev_dependencies["mock_net"].allow_effects, vec!["Net"]);
+        assert_eq!(m.capabilities["transitive_dep"], vec!["FS"]);
+        assert_eq!(m.trust_packages, vec!["sqlite_ffi"]);
+        assert_eq!(m.ffi_libs["sqlite"].lib, "sqlite3");
+        assert_eq!(m.ffi_libs["sqlite"].kind, "static");
+
+        // Reject arbitrary build scripts (E0163)
+        for bad in [
+            "[package]\nbuild = \"build.rs\"\n",
+            "[build]\nscript = \"run.sh\"\n",
+            "[scripts]\npostinstall = \"curl evil\"\n",
+            "[dependencies]\nfoo = { path = \"../foo\", postinstall = \"evil\" }\n",
+        ] {
+            assert_eq!(
+                TroutManifest::parse_toml(bad).unwrap_err().code,
+                "E0163",
+                "{bad}"
+            );
+        }
+
+        // Reject floating git branches and unpinned git deps (E0160)
+        for bad in [
+            "[dependencies]\nfoo = { git = \"https://example.com/a\", branch = \"main\" }\n",
+            "[dependencies]\nfoo = { git = \"https://example.com/a\" }\n",
+        ] {
+            assert_eq!(
+                TroutManifest::parse_toml(bad).unwrap_err().code,
+                "E0160",
+                "{bad}"
+            );
+        }
+
+        // Reject unknown effects, invalid FFI, bad dep combinations, subtable errors (E0149)
+        for bad in [
+            "[dependencies]\nfoo = { path = \"../foo\", allow_effects = [\"Teleport\"] }\n",
+            "[ffi.bad]\nlib = \"-lcurl; rm -rf /\"\n",
+            "[ffi.bad]\nlib = \"ok\"\nkind = \"weird\"\n",
+            "[ffi.bad]\nlib = \"ok\"\nheader = \"../escape.h\"\n",
+            "[ffi.bad]\nkind = \"static\"\n",
+            "[ffi.bad]\nlib = \"ok\"\nextra = \"x\"\n",
+            "[ffi.a.b]\nlib = \"ok\"\n",
+            "[workspace]\nmembers = [\"../escape\"]\n",
+            "[dependencies]\nfoo = { path = \"../a\", git = \"https://x\" }\n",
+            "[dependencies]\nfoo = { git = \"https://x\", rev = \"a\", tag = \"v1.0.0\" }\n",
+            "[dependencies]\nfoo = { path = \"../a\", rev = \"abc\" }\n",
+            "[dependencies]\nfoo = {}\n",
+            "[dependencies]\nfoo = 123\n",
+            "[dependencies]\nfoo = { path = \"../a\", unknown = \"x\" }\n",
+            "[dependencies]\nfoo = { path = \"../a\" }\nfoo = { path = \"../b\" }\n",
+            "[dev-dependencies]\nfoo = { path = \"../a\" }\nfoo = { path = \"../b\" }\n",
+            "[workspace.dependencies]\nfoo = { path = \"../a\" }\nfoo = { path = \"../b\" }\n",
+            "[dependencies.a.b]\npath = \"../a\"\n",
+            "[dependencies]\nfoo = { workspace = 123 }\n",
+            "[workspace]\nmembers = [\n\"a\"\n",
+            "[package]\nversion = \"not-semver\"\n",
+        ] {
+            assert_eq!(
+                TroutManifest::parse_toml(bad).unwrap_err().code,
+                "E0149",
+                "{bad}"
+            );
+        }
+
+        // Subtables for dependencies & workspace.dependencies, escaped strings, bare registry version
+        let sub = r#"
+[dependencies]
+reg = "1.2.3"
+
+[dependencies.sub_dep]
+package = "real_pkg"
+git = "https://example.com/repo"
+rev = "abcdef"
+version = "1.0.0"
+
+[workspace.dependencies.ws_dep]
+path = "a\"b\\c"
+allow_effects = ["IO"]
+"#;
+        let ms = TroutManifest::parse_toml(sub).unwrap();
+        assert_eq!(ms.dependencies["reg"].source, DependencySource::Registry);
+        assert_eq!(ms.dependencies["sub_dep"].target_package_name(), "real_pkg");
+        assert_eq!(
+            ms.workspace.as_ref().unwrap().dependencies["ws_dep"].source,
+            DependencySource::Path("a\"b\\c".into())
+        );
     }
 
     #[test]

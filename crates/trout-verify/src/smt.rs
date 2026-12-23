@@ -286,11 +286,14 @@ pub fn verify_solver_alethe_certificate(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(alethe_cert) {
-        Ok(checked) => ProofStatus::Proven {
-            cert_hash: checked.cert_hash,
-            tier: ProofTier::Tier1AletheKernel,
-            cache_key,
-        },
+        Ok(checked) => {
+            crate::bundle::record_verified_cert(&checked.cert_hash, alethe_cert);
+            ProofStatus::Proven {
+                cert_hash: checked.cert_hash,
+                tier: ProofTier::Tier1AletheKernel,
+                cache_key,
+            }
+        }
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,

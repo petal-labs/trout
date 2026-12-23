@@ -1,8 +1,13 @@
 //! Tier 0 Deterministic Verifier + Hole-Free Alethe Certificate Producer +
 //! Independent Counterexample Validator + Tier 1 cvc5 Bridge (`trout-verify`).
 
+pub mod bundle;
 pub mod smt;
 pub mod vc_gen;
+
+pub use bundle::{
+    BundleStats, BundledProofHeader, export_proof_bundle, verify_workspace_with_bundles,
+};
 
 use std::collections::BTreeMap;
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
@@ -1042,11 +1047,14 @@ fn prove_via_alethe(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(cert_src) {
-        Ok(checked) => ProofStatus::Proven {
-            cert_hash: checked.cert_hash,
-            tier,
-            cache_key,
-        },
+        Ok(checked) => {
+            crate::bundle::record_verified_cert(&checked.cert_hash, cert_src);
+            ProofStatus::Proven {
+                cert_hash: checked.cert_hash,
+                tier,
+                cache_key,
+            }
+        }
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,

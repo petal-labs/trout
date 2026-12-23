@@ -131,6 +131,7 @@ impl Parser {
         let trailing_comments = self.take_comments();
         Ok(SourceFile {
             std_module: None,
+            package_id: None,
             imports,
             items,
             trailing_comments,

@@ -170,9 +170,7 @@ fn load_db_from_args(args: Option<&JsonVal>) -> Result<TroutDb, String> {
     {
         let proj = resolve_project(Path::new(manifest_str))
             .map_err(|e| format!("failed resolving manifest `{manifest_str}`: {e}"))?;
-        db.policy = proj.manifest.verifier_policy();
-        db.trust_modules = proj.manifest.trust_modules;
-        db.set_resolved_files(proj.files);
+        db.set_resolved_project(proj);
         return Ok(db);
     }
 
@@ -184,9 +182,7 @@ fn load_db_from_args(args: Option<&JsonVal>) -> Result<TroutDb, String> {
         let path = Path::new(p);
         if path.is_dir() || path.file_name().is_some_and(|n| n == "trout.toml") {
             let proj = resolve_project(path).map_err(|e| format!("failed resolving `{p}`: {e}"))?;
-            db.policy = proj.manifest.verifier_policy();
-            db.trust_modules = proj.manifest.trust_modules;
-            db.set_resolved_files(proj.files);
+            db.set_resolved_project(proj);
         } else {
             let src =
                 std::fs::read_to_string(p).map_err(|e| format!("failed to read `{p}`: {e}"))?;
