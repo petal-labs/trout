@@ -9,20 +9,43 @@
 
 ## Checking Your Environment
 
-After installing `trout` (via Homebrew `brew install petal-labs/tap/trout` or a GitHub release archive), verify your toolchain and install the pinned Tier 1 SMT solver (`cvc5 1.3.2`):
+No Rust toolchain is required to install and use Trout — only **Clang** (for native linking, LLVM `-O3`, and ThinLTO; preinstalled with Xcode Command Line Tools on macOS, `sudo apt-get install clang` on Linux).
+
+Install `trout` via Homebrew (`brew install petal-labs/tap/trout`) or a self-contained GitHub Release archive, then verify your toolchain:
 
 ```bash
 trout --version
 trout doctor
+trout guide
+```
+
+To enable live Tier 1 SMT proof certificates for richer theories, optionally install the pinned `cvc5 1.3.2` solver in one command:
+
+```bash
 trout setup cvc5
 trout doctor --require-cvc5
 ```
 
 `trout setup cvc5` downloads the official pinned `cvc5 1.3.2` binary for Linux `x86_64` or macOS `arm64`, verifies its SHA-256 digest in-process, and installs it into `~/.trout/bin/cvc5`, where `trout` discovers it automatically.
 
-## Your First Verified Program
+## Your First Verified Project
 
-Scaffold a project with `trout new hello_trout`, or place the following program in `hello.tr`. Every Trout code block in this book is format-checked, formally verified, and executed in CI:
+Scaffold a project with `trout new` (`--template default|cli|lib|async-net`):
+
+```bash
+trout new hello_trout
+cd hello_trout
+trout fmt --check
+trout verify
+trout test
+trout run
+trout build --bin --release --lto=thin -o hello_trout
+./hello_trout
+```
+
+Every workspace command (`fmt`, `check`, `verify`, `test`, `run`, `build`, `doc`, `bench`, `spec lock`, `query`) automatically walks upward from your current directory to discover the nearest `trout.toml`. Explicit `--manifest <path>` and explicit `.tr` file paths remain supported everywhere.
+
+You can also run a standalone `.tr` file directly. Every Trout code block in this book is format-checked, formally verified, and executed in CI:
 
 ```trout
 use std::fmt
@@ -58,7 +81,7 @@ pub fn main() -> i64 ! IO {
 }
 ```
 
-Run the complete edit-verify-test-build loop:
+Run the single-file edit-verify-test-build loop on `hello.tr`:
 
 ```bash
 trout fmt --check hello.tr
