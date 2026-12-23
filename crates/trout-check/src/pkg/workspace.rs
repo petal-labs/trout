@@ -1348,6 +1348,12 @@ pub fn resolve_workspace_dep_spec(
             })?;
         let mut merged = base.clone();
         merged.alias = spec.alias.clone();
+        // Keep the package the entry actually names, whatever alias the member uses.
+        merged.package = Some(
+            spec.package
+                .clone()
+                .unwrap_or_else(|| base.target_package_name().to_string()),
+        );
         if spec.version.is_some() {
             merged.version = spec.version.clone();
         }

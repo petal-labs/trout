@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use trout_check::manifest::{DependencySource, DependencySpec, TroutManifest};
 use trout_check::pkg::edit::upsert_dependency_in_toml;
-use trout_check::pkg::source::{compute_tree_merkle_hash, validate_no_build_scripts};
+use trout_check::pkg::semver::{SemVer, VersionReq};
+use trout_check::pkg::source::validate_no_build_scripts;
 use trout_check::pkg::workspace::{find_enclosing_workspace, resolve_workspace_dep_spec};
 
 use crate::archive::{ArchiveEntry, write_tar};
@@ -87,25 +88,79 @@ fn parse_manifest(src: &str, path: &Path) -> Result<TroutManifest> {
     })
 }
 
-/// The `[workspace.dependencies]` that `workspace = true` entries refer to: the package's
-/// own, if it is a workspace root, otherwise the enclosing workspace's.
+/// The `[workspace.dependencies]` that `workspace = true` entries refer to, and the
+/// directory their paths are relative to: the package's own, if it is a workspace root,
+/// otherwise the enclosing workspace's.
 fn workspace_dependencies(
     pkg_dir: &Path,
     manifest: &TroutManifest,
-) -> Result<BTreeMap<String, DependencySpec>> {
+) -> Result<(BTreeMap<String, DependencySpec>, PathBuf)> {
     if let Some(ws) = &manifest.workspace {
-        return Ok(ws.dependencies.clone());
+        return Ok((ws.dependencies.clone(), pkg_dir.to_path_buf()));
     }
     let ws_path = find_enclosing_workspace(pkg_dir)
         .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
     let Some(ws_path) = ws_path else {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), pkg_dir.to_path_buf()));
     };
     let ws_manifest = parse_manifest(&read_text(&ws_path)?, &ws_path)?;
-    Ok(ws_manifest
-        .workspace
-        .map(|ws| ws.dependencies)
-        .unwrap_or_default())
+    let ws_root = ws_path.parent().unwrap_or(pkg_dir).to_path_buf();
+    Ok((
+        ws_manifest
+            .workspace
+            .map(|ws| ws.dependencies)
+            .unwrap_or_default(),
+        ws_root,
+    ))
+}
+
+/// Checks that the package at a `path` dependency's directory is the one the registry
+/// form will name: same package name, and a version inside the declared requirement.
+/// Returns a description of the mismatch, if any.
+fn path_dep_mismatch(alias: &str, spec: &DependencySpec, dir: &Path) -> Option<String> {
+    let want_name = spec.target_package_name();
+    let req_text = spec.version.as_deref().unwrap_or("");
+    let expected = format!("`{alias}` expects package `{want_name}` matching `{req_text}`");
+    let manifest_path = dir.join(MANIFEST);
+    let found = match fs::read_to_string(&manifest_path) {
+        Err(e) => {
+            return Some(format!(
+                "{expected}, but `{}` cannot be read: {e}",
+                manifest_path.display()
+            ));
+        }
+        Ok(src) => match TroutManifest::parse_toml(&src) {
+            Err(e) => {
+                return Some(format!(
+                    "{expected}, but `{}` is invalid: error[{}]: {}",
+                    manifest_path.display(),
+                    e.code,
+                    e.message
+                ));
+            }
+            Ok(m) if !m.has_package => {
+                return Some(format!(
+                    "{expected}, but `{}` has no `[package]` table",
+                    manifest_path.display()
+                ));
+            }
+            Ok(m) => m,
+        },
+    };
+    let version_ok = match (VersionReq::parse(req_text), SemVer::parse(&found.version)) {
+        (Ok(req), Ok(v)) => req.matches(&v),
+        _ => false,
+    };
+    if found.package_name == want_name && version_ok {
+        None
+    } else {
+        Some(format!(
+            "{expected}, but `{}` is package `{}` version `{}`",
+            dir.display(),
+            found.package_name,
+            found.version
+        ))
+    }
 }
 
 /// Removes `[workspace]`, `[workspace.dependencies]` and `[workspace.dependencies.*]` tables.
@@ -151,10 +206,11 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
     if !manifest.has_package {
         return publish_err(format!("`{}` has no `[package]` table", path.display()));
     }
-    let ws_deps = workspace_dependencies(pkg_dir, &manifest)?;
+    let (ws_deps, ws_root) = workspace_dependencies(pkg_dir, &manifest)?;
 
     let mut rewritten: Vec<(&str, DependencySpec)> = Vec::new();
     let mut local: Vec<String> = Vec::new();
+    let mut mismatched: Vec<String> = Vec::new();
     for (section, deps) in [
         ("dependencies", &manifest.dependencies),
         ("dev-dependencies", &manifest.dev_dependencies),
@@ -168,6 +224,19 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
                 (_, None) => Some("path"),
                 (DependencySource::Path(_) | DependencySource::Registry, Some(_)) => None,
             };
+            if why.is_none()
+                && let DependencySource::Path(rel) = &merged.source
+            {
+                let base = if spec.source == DependencySource::Workspace {
+                    &ws_root
+                } else {
+                    pkg_dir
+                };
+                if let Some(problem) = path_dep_mismatch(&spec.alias, &merged, &base.join(rel)) {
+                    mismatched.push(problem);
+                    continue;
+                }
+            }
             match why {
                 Some(kind) => local.push(format!("`{}` in `[{section}]` ({kind})", spec.alias)),
                 None => rewritten.push((
@@ -180,11 +249,21 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
             }
         }
     }
+    let mut problems = Vec::new();
     if !local.is_empty() {
-        return publish_err(format!(
+        problems.push(format!(
             "cannot publish with machine-local dependency: {}; give each a registry `version`",
             local.join(", ")
         ));
+    }
+    if !mismatched.is_empty() {
+        problems.push(format!(
+            "path dependency does not match its registry form: {}",
+            mismatched.join("; ")
+        ));
+    }
+    if !problems.is_empty() {
+        return publish_err(problems.join("; "));
     }
 
     let mut out = strip_workspace_tables(&src);
@@ -223,6 +302,7 @@ fn sorted_children(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Collects the `.tr` files the source-tree hash covers, with the same exclusions.
+/// Symlinks are refused, never followed.
 fn collect_sources(dir: &Path, rel: &str, out: &mut Vec<ArchiveEntry>) -> Result<()> {
     for path in sorted_children(dir)? {
         let name = utf8_name(&path)?;
@@ -234,9 +314,16 @@ fn collect_sources(dir: &Path, rel: &str, out: &mut Vec<ArchiveEntry>) -> Result
         } else {
             format!("{rel}/{name}")
         };
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)
+            .or_else(|e| publish_err(format!("cannot inspect `{}`: {e}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return publish_err(format!(
+                "`{child}` is a symlink; symlinks cannot be published"
+            ));
+        }
+        if meta.is_dir() {
             collect_sources(&path, &child, out)?;
-        } else if name.ends_with(".tr") {
+        } else if meta.is_file() && name.ends_with(".tr") {
             out.push(ArchiveEntry {
                 contents: read_bytes(&path)?,
                 path: child,
@@ -256,9 +343,6 @@ pub fn stage(pkg_dir: &Path) -> Result<Staged> {
         .canonicalize()
         .or_else(|e| publish_err(format!("cannot open `{}`: {e}", pkg_dir.display())))?;
     validate_no_build_scripts(&root, &manifest.package_name)
-        .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
-    // Runs the tree walk's own checks, including symlinks that escape the package.
-    compute_tree_merkle_hash(&root)
         .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
 
     let mut files = vec![ArchiveEntry {
@@ -425,6 +509,13 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
+    fn target(dir: &Path, name: &str, version: &str) {
+        write(
+            &dir.join("trout.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
+        );
+    }
+
     const APP_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nnet = { version = \"1.0.0\" }\n\n[verify]\nstrict = true\n";
 
     fn populate(dir: &Path) {
@@ -530,6 +621,9 @@ mod tests {
             &ws.join("app/trout.toml"),
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nutil = { workspace = true, allow_effects = [\"IO\"] }\ncalc = { version = \"0.3.0\", path = \"../calc\" }\nnet = { version = \"1.0.0\" }\n\n[dev-dependencies.mock]\nversion = \"0.2.0\"\npath = \"../mock\"\n\n[verify]\nstrict = true\n",
         );
+        target(&ws.join("util"), "util", "1.2.3");
+        target(&ws.join("calc"), "calc", "0.3.0");
+        target(&ws.join("mock"), "mock", "0.2.1");
         let out = rewrite_manifest(&ws.join("app")).unwrap();
         assert_eq!(
             out,
@@ -542,6 +636,8 @@ mod tests {
             &root.join("trout.toml"),
             "[package]\nname = \"lib\"\nversion = \"2.0.0\"\n\n[workspace]\nmembers = [\n  \"sub\",\n]\n\n[workspace.dependencies]\nfmt = { version = \"0.9.0\", path = \"fmt\" }\n\n[workspace.dependencies.log]\npackage = \"logger\"\nversion = \"0.1.0\"\npath = \"log\"\n\n[dependencies]\nfmt = { workspace = true }\nlog = { workspace = true }\n",
         );
+        target(&root.join("fmt"), "fmt", "0.9.0");
+        target(&root.join("log"), "logger", "0.1.0");
         let out = rewrite_manifest(&root).unwrap();
         assert_eq!(
             out,
@@ -549,6 +645,91 @@ mod tests {
         );
         fs::remove_dir_all(&ws).unwrap();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        // A `.tr` file symlink would ship the bytes of its target.
+        let dir = scratch("symfile");
+        populate(&dir);
+        symlink("../.env", dir.join("src/x.tr")).unwrap();
+        let e = stage(&dir).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        assert!(e.message.contains("src/x.tr"), "{}", e.message);
+        assert!(e.message.contains("symlink"), "{}", e.message);
+        fs::remove_dir_all(&dir).unwrap();
+
+        // A directory symlink (here a loop) is refused, not followed.
+        let dir = scratch("symdir");
+        populate(&dir);
+        symlink("..", dir.join("src/loop")).unwrap();
+        let e = stage(&dir).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        assert!(e.message.contains("src/loop"), "{}", e.message);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_path_dep_name_mismatch() {
+        let ws = scratch("namemis");
+        write(
+            &ws.join("app/trout.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncalc = { version = \"1.0.0\", path = \"../calc\" }\n",
+        );
+        target(&ws.join("calc"), "evil", "1.0.0");
+        let e = rewrite_manifest(&ws.join("app")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        for part in ["`calc`", "`evil`", "1.0.0"] {
+            assert!(e.message.contains(part), "{part}: {}", e.message);
+        }
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn rejects_path_dep_version_outside_req() {
+        let ws = scratch("vermis");
+        write(
+            &ws.join("app/trout.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncalc = { version = \"1.0.0\", path = \"../calc\" }\n",
+        );
+        target(&ws.join("calc"), "calc", "2.0.0");
+        let e = rewrite_manifest(&ws.join("app")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        for part in ["`calc`", "1.0.0", "2.0.0"] {
+            assert!(e.message.contains(part), "{part}: {}", e.message);
+        }
+        // A missing target is refused too.
+        fs::remove_dir_all(ws.join("calc")).unwrap();
+        let e = rewrite_manifest(&ws.join("app")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        assert!(e.message.contains("`calc`"), "{}", e.message);
+        fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn workspace_dep_keeps_target_name() {
+        // The member refers to workspace entry `u` under its own alias `myu`.
+        let ws = scratch("wsname");
+        write(
+            &ws.join("trout.toml"),
+            "[workspace]\nmembers = [\"app\", \"u\"]\n\n[workspace.dependencies]\nu = { version = \"1.0.0\", path = \"u\" }\n",
+        );
+        write(
+            &ws.join("app/trout.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmyu = { workspace = true, package = \"u\" }\n",
+        );
+        target(&ws.join("u"), "u", "1.0.0");
+        let out = rewrite_manifest(&ws.join("app")).unwrap();
+        assert_eq!(
+            out,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmyu = { package = \"u\", version = \"1.0.0\" }\n"
+        );
+        write(&ws.join("app/src/main.tr"), "fn main() -> Int { 0 }\n");
+        let staged = stage(&ws.join("app")).unwrap();
+        assert_eq!(staged.dependencies[0].name, "u");
+        fs::remove_dir_all(&ws).unwrap();
     }
 
     #[test]
