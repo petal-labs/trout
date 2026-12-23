@@ -14,6 +14,8 @@ PREFIX = EXAMPLES / "prefix_sums"
 SPEC = PREFIX / "prefix.spec.tr"
 IMPL = PREFIX / "prefix.tr"
 MUTANTS = EXAMPLES / "mutants"
+PUBLISH_DEMO = ROOT / "crates/trout-cli/tests/fixtures/publish/pub-demo"
+FEED = ROOT / "crates/trout-registry/tests/fixtures/feed"
 
 
 def run(*args, cwd=ROOT, status=0):
@@ -68,8 +70,25 @@ class CliContracts(unittest.TestCase):
             "query_proof": invoke("query", "proof", SPEC, IMPL),
             "query_trust": invoke("query", "trust-audit", self.taint),
             "query_layout": invoke("query", "layout", planner / "planner.spec.tr", planner / "planner.tr"),
+            "publish_dry_run": invoke("publish", "--dry-run", "--manifest", PUBLISH_DEMO / "trout.toml"),
+            "registry_admit_listed": self.admit("v0.3.0"),
+            "registry_admit_rejected": self.admit("v9.9.9", status=1),
         }
         return schema(cases)
+
+    def admit(self, tag, status=0):
+        """`trout registry admit` on a release the example feed already lists."""
+        release = FEED / "releases/trout-http"
+        record = json.loads((release / "0.3.0.json").read_text())
+        digest = record["archive"]["sha256"]
+        registrations = self.tmp / "registrations"
+        registrations.mkdir(exist_ok=True)
+        return json.loads(run(
+            "registry", "admit", "--feed", FEED, "--registrations", registrations,
+            "--record", release / "0.3.0.json",
+            "--bundle", release / "0.3.0.sigstore.json",
+            "--archive", FEED / "blobs/sha256" / digest[:2] / digest,
+            "--tag", tag, "--gates", "static", status=status))
 
     def test_json_schemas(self):
         expected = json.loads(Path(__file__).with_name("snapshots").joinpath("cli.json").read_text())

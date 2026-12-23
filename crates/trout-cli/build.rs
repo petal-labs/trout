@@ -12,6 +12,7 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
+    emit_build_commit();
     let target = env::var("TARGET").unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for (name, flag) in [
@@ -68,4 +69,51 @@ fn main() {
     );
     let flags = std::fs::read_to_string(libs).expect("runtime native linker arguments");
     println!("cargo:rustc-env=TROUT_RUNTIME_LINK_LIBS={}", flags.trim());
+}
+
+/// Runs `git` in the crate directory and returns its trimmed stdout on success.
+fn git(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Exposes the commit trout is built from as `TROUT_BUILD_COMMIT` (`unknown` outside a git
+/// checkout). The toolchain string in release records is `trout <version>+<commit>`.
+fn emit_build_commit() {
+    let commit = git(&["rev-parse", "HEAD"])
+        .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=TROUT_BUILD_COMMIT={commit}");
+    // Rebuild when HEAD moves: HEAD itself changes on checkout, the branch ref on commit.
+    // Only existing paths are watched; Cargo reruns on every build for missing ones.
+    let mut watched = Vec::new();
+    if let Some(head) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        watched.push(head);
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git(&["rev-parse", "--git-path", &branch])
+    {
+        watched.push(path);
+    }
+    if let Some(packed) = git(&["rev-parse", "--git-path", "packed-refs"]) {
+        watched.push(packed);
+    }
+    // The HEAD reflog is appended on every commit, checkout and reset, including when the
+    // branch ref lives only in packed-refs or a reftable and no loose ref file exists yet.
+    if let Some(reflog) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
+        watched.push(reflog);
+    }
+    // Repositories using the reftable backend rewrite this list on every ref update.
+    if let Some(tables) = git(&["rev-parse", "--git-path", "reftable/tables.list"]) {
+        watched.push(tables);
+    }
+    for path in watched {
+        if std::path::Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
 }

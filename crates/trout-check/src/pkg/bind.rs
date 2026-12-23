@@ -112,6 +112,11 @@ pub fn link_packages(mut units: Vec<BoundUnit>) -> Result<Vec<BoundUnit>, Manife
             if item_name(&item.kind).is_some_and(|n| n.starts_with("pkg__")) {
                 return Err(bind_err("`pkg__` prefix is reserved for package symbols"));
             }
+            if let TopItemKind::ExternBlock(ex) = &item.kind
+                && ex.fns.iter().any(|f| f.name.starts_with("pkg__"))
+            {
+                return Err(bind_err("`pkg__` prefix is reserved for package symbols"));
+            }
         }
         if let Some(module_key) = &unit.module_key {
             let table = symbols.entry(module_key.clone()).or_default();
@@ -793,6 +798,14 @@ mod tests {
             (
                 "pub fn pkg__forged() -> i64 { 1 }\n",
                 "pub fn main() -> i64 { 0 }\n",
+            ),
+            (
+                "trusted extern \"C\" {\n    fn pkg__x__y() -> i64 ! FFI\n}\n",
+                "pub fn main() -> i64 { 0 }\n",
+            ),
+            (
+                "pub fn a() -> i64 { 1 }\n",
+                "trusted extern \"C\" {\n    fn pkg__x__y() -> i64 ! FFI\n}\npub fn main() -> i64 { 0 }\n",
             ),
             (
                 "pub fn a() -> i64 { 1 }\npub fn a() -> i64 { 2 }\n",

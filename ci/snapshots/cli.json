@@ -29,6 +29,70 @@
       "symbol": "string"
     }
   ],
+  "publish_dry_run": {
+    "archive": {
+      "file": "string",
+      "sha256": "string",
+      "size": "integer"
+    },
+    "dependencies": [],
+    "dry_run": "boolean",
+    "effects": [],
+    "errors": [],
+    "ffi": [],
+    "files": [
+      {
+        "path": "string",
+        "size": "integer"
+      }
+    ],
+    "gates": {
+      "check": "boolean",
+      "fmt": "boolean",
+      "test": "boolean",
+      "verify": "boolean"
+    },
+    "ok": "boolean",
+    "package": "string",
+    "proof_counts": {
+      "obligations": "integer",
+      "proved": "integer",
+      "trusted_exemptions": "integer"
+    },
+    "record": {
+      "archive": {
+        "sha256": "string",
+        "size": "integer"
+      },
+      "dependencies": [],
+      "effects": [],
+      "ffi": [],
+      "format": "integer",
+      "name": "string",
+      "proof_counts": {
+        "obligations": "integer",
+        "proved": "integer",
+        "trusted_exemptions": "integer"
+      },
+      "proof_manifest": "null",
+      "registry_id": "string",
+      "source_tree_hash": "string",
+      "spec_closure_hash": "string",
+      "toolchain": "string",
+      "type": "string",
+      "unverified": [],
+      "verifier_profile": "string",
+      "version": "string"
+    },
+    "registry": "string",
+    "skipped": [
+      "string"
+    ],
+    "source_tree_hash": "string",
+    "spec_closure_hash": "string",
+    "unverified": [],
+    "version": "string"
+  },
   "query_effects": {
     "math.prefix::prefix_sums": [
       "string"
@@ -91,6 +155,30 @@
       "symbol": "string"
     }
   ],
+  "registry_admit_listed": {
+    "errors": [],
+    "gate_results": "null",
+    "gates": "string",
+    "name": "string",
+    "ok": "boolean",
+    "record_sha256": "string",
+    "signer": "null",
+    "status": "string",
+    "version": "string"
+  },
+  "registry_admit_rejected": {
+    "errors": [
+      "string"
+    ],
+    "gate_results": "null",
+    "gates": "string",
+    "name": "string",
+    "ok": "boolean",
+    "record_sha256": "string",
+    "signer": "null",
+    "status": "string",
+    "version": "string"
+  },
   "run": {
     "backend": "string",
     "compile_us": "integer",

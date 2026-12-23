@@ -2,9 +2,13 @@
 
 use crate::encoding::{Clock, UnixTime, hex_encode};
 use crate::error::{ErrorKind, RegistryError, Result, err};
-use crate::model::{Blob, IndexDoc, RegistryDoc, ReleaseRecord, RootDoc, VersionEntry};
+use crate::model::{
+    Authorization, Blob, IndexDoc, RegistryDoc, ReleaseRecord, RootDoc, VersionEntry,
+};
 use crate::name::{PackageId, PackageName};
-use crate::root::{check_authorized, check_fresh, root_path, verify_anchor, verify_successor};
+use crate::root::{
+    check_authorized, check_fresh, owners_continue, root_path, verify_anchor, verify_successor,
+};
 use crate::sig::{SigFile, verify_threshold};
 use crate::sigstore::{SigstoreEvidence, verify_bundle};
 use crate::state::{ClientState, DocState, PackageState, StateDir};
@@ -350,6 +354,12 @@ impl<C: Clock> RegistryClient<C> {
     /// Resolves a package's verified version list from metadata alone: no catalog and
     /// no archive downloads.
     pub fn resolve(&mut self, name: &str) -> Result<VerifiedVersionList> {
+        self.resolve_index(name).map(|(list, _)| list)
+    }
+
+    /// Fetches and verifies a package's version list, enforcing version and owner
+    /// continuity, and returns it with the index-signed owners.
+    fn resolve_index(&mut self, name: &str) -> Result<(VerifiedVersionList, Vec<Authorization>)> {
         let pname = PackageName::parse(name)?;
         if self.registry.is_none() {
             self.refresh_registry()?;
@@ -376,7 +386,10 @@ impl<C: Clock> RegistryClient<C> {
             idx.expires,
             prev.as_ref().map(|p| &p.doc),
         )?;
-        let mut versions = prev.map(|p| p.versions).unwrap_or_default();
+        let mut versions = prev
+            .as_ref()
+            .map(|p| p.versions.clone())
+            .unwrap_or_default();
         for (v, h) in &versions {
             match idx.entry(v) {
                 Some(e) if &e.record_sha256 == h => {}
@@ -394,14 +407,43 @@ impl<C: Clock> RegistryClient<C> {
                 }
             }
         }
+        // Owner continuity. While a root override is in effect the index owners are not
+        // trusted and never become the remembered baseline. Without one, the index key may
+        // only close an open window, forward of every release this client accepted. A
+        // client with nothing remembered (and no override seen) accepts the signed owners.
+        let overridden = self.root.owners.contains_key(name);
+        let (mut owners, mut override_seen, last_signed_at) = prev
+            .as_ref()
+            .map(|p| (p.owners.clone(), p.override_seen, p.last_signed_at))
+            .unwrap_or_default();
+        if overridden {
+            override_seen = true;
+        } else {
+            if (!owners.is_empty() || override_seen)
+                && !owners_continue(&owners, &idx.owners, last_signed_at)
+            {
+                return err(
+                    ErrorKind::Tampered,
+                    format!("`{name}`: owners changed without a root override"),
+                );
+            }
+            owners = idx.owners.clone();
+        }
         for e in &idx.versions {
             versions.insert(e.version.clone(), e.record_sha256.clone());
         }
         self.commit(&doc)?;
         self.commit(&sig)?;
-        self.state
-            .packages
-            .insert(name.to_string(), PackageState { doc: ds, versions });
+        self.state.packages.insert(
+            name.to_string(),
+            PackageState {
+                doc: ds,
+                versions,
+                owners,
+                override_seen,
+                last_signed_at,
+            },
+        );
         self.state_dir.save(&self.state)?;
         let revoked = idx
             .versions
@@ -413,24 +455,28 @@ impl<C: Clock> RegistryClient<C> {
             })
             .map(|e| e.version.clone())
             .collect();
-        Ok(VerifiedVersionList {
-            id: PackageId {
-                registry_id: self.root.registry_id.clone(),
-                name: pname,
+        Ok((
+            VerifiedVersionList {
+                id: PackageId {
+                    registry_id: self.root.registry_id.clone(),
+                    name: pname,
+                },
+                generation: idx.generation,
+                entries: idx.versions,
+                revoked,
             },
-            generation: idx.generation,
-            entries: idx.versions,
-            revoked,
-        })
+            idx.owners,
+        ))
     }
 
     /// Fetches and verifies a release record and its Sigstore bundle.
     fn verify_record(
-        &self,
+        &mut self,
         name: &PackageName,
         version: &str,
         expected_sha: &str,
         yanked: bool,
+        owners: &[Authorization],
     ) -> Result<VerifiedRelease> {
         let rec_doc = self.fetch_required(&name.release_path(version))?;
         let bundle = self.fetch_required(&name.bundle_path(version))?;
@@ -461,9 +507,17 @@ impl<C: Clock> RegistryClient<C> {
             );
         }
         let evidence = verify_bundle(&bundle.bytes, &rec_doc.bytes, &self.root.sigstore)?;
-        check_authorized(&self.root, name.as_str(), &evidence)?;
+        check_authorized(&self.root, name.as_str(), owners, &evidence)?;
         self.commit(&rec_doc)?;
         self.commit(&bundle)?;
+        // Remember the latest accepted signing time so later owner-window closures by
+        // the index key cannot de-authorize this release.
+        if let Some(pkg) = self.state.packages.get_mut(name.as_str())
+            && pkg.last_signed_at.is_none_or(|t| evidence.signed_at > t)
+        {
+            pkg.last_signed_at = Some(evidence.signed_at);
+            self.state_dir.save(&self.state)?;
+        }
         Ok(VerifiedRelease {
             record,
             record_sha256: sha,
@@ -477,7 +531,7 @@ impl<C: Clock> RegistryClient<C> {
     /// Verifies one release named by the current version list. Yanked releases verify
     /// (and are flagged); revoked releases are rejected.
     pub fn release(&mut self, name: &str, version: &str) -> Result<VerifiedRelease> {
-        let list = self.resolve(name)?;
+        let (list, owners) = self.resolve_index(name)?;
         let Some(entry) = list.entries.iter().find(|e| e.version == version) else {
             return err(
                 ErrorKind::NotFound,
@@ -489,11 +543,14 @@ impl<C: Clock> RegistryClient<C> {
             version,
             &entry.record_sha256.clone(),
             entry.yanked,
+            &owners,
         )
     }
 
-    /// Verifies a release exactly as pinned by a lockfile, without consulting the
-    /// version list (so yanks do not break locked builds). Works offline.
+    /// Verifies a release exactly as pinned by a lockfile. The package's version list is
+    /// verified only for its owners: the locked version need not be listed and its yank
+    /// state is ignored, so yanks do not break locked builds. Works offline from the
+    /// verified cache.
     pub fn verify_locked(&mut self, lock: &RegistryLockInput) -> Result<VerifiedRelease> {
         if lock.registry_id != self.root.registry_id {
             return err(
@@ -512,7 +569,8 @@ impl<C: Clock> RegistryClient<C> {
         }
         let name = PackageName::parse(&lock.name)?;
         crate::name::validate_version(&lock.version)?;
-        let rel = self.verify_record(&name, &lock.version, &lock.record_sha256, false)?;
+        let (_, owners) = self.resolve_index(name.as_str())?;
+        let rel = self.verify_record(&name, &lock.version, &lock.record_sha256, false, &owners)?;
         if rel.record.archive.sha256 != lock.archive_sha256 {
             return err(
                 ErrorKind::Digest,

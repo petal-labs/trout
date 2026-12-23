@@ -36,8 +36,11 @@ pub struct SurfaceFn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustAuditEntry {
     pub symbol: String,
-    pub kind: String, // "trusted_ffi" | "unverified" | "transitively_tainted"
+    pub kind: String, // "ffi_lib" | "trusted_ffi" | "unverified" | "transitively_tainted"
     pub detail: String,
+    /// The dependency package whose code the entry is about; `None` for the root package
+    /// and workspace members being checked.
+    pub package: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +109,7 @@ pub fn check_workspace_with_policy(
         for ffi in &dp.ffi_libs {
             let sym = format!("{pkg_name}::ffi::{}", ffi.name);
             trust_audit.push(TrustAuditEntry {
+                package: dp.is_dependency.then(|| pkg_name.clone()),
                 symbol: sym.clone(),
                 kind: "ffi_lib".to_string(),
                 detail: format!(
@@ -219,6 +223,7 @@ pub fn check_workspace_with_policy(
                             format!("trusted extern \"{}\"", ex.abi)
                         };
                         trust_audit.push(TrustAuditEntry {
+                            package: pkg_name.filter(|_| is_dep).map(str::to_string),
                             symbol: audit_sym.clone(),
                             kind: "trusted_ffi".to_string(),
                             detail: audit_detail,
@@ -323,6 +328,7 @@ pub fn check_workspace_with_policy(
                             "marked @unverified".to_string()
                         };
                         trust_audit.push(TrustAuditEntry {
+                            package: pkg_name.filter(|_| is_dep).map(str::to_string),
                             symbol: pretty.clone(),
                             kind: "unverified".to_string(),
                             detail,
@@ -368,6 +374,7 @@ pub fn check_workspace_with_policy(
                                     "marked @unverified".to_string()
                                 };
                                 trust_audit.push(TrustAuditEntry {
+                                    package: pkg_name.filter(|_| is_dep).map(str::to_string),
                                     symbol: pretty.clone(),
                                     kind: "unverified".to_string(),
                                     detail,
@@ -407,9 +414,13 @@ pub fn check_workspace_with_policy(
         }
     }
 
-    for (qname, is_verified, _pkg_name, f) in &all_impl_fns {
+    for (qname, is_verified, pkg_name, f) in &all_impl_fns {
         let effs: Vec<String> = f.sig.effects.iter().map(format_effect).collect();
         effect_map.insert(qname.clone(), effs);
+        let owner = pkg_name
+            .filter(|p| pkg_policy.packages.get(*p).is_some_and(|d| d.is_dependency))
+            .map(str::to_string);
+        let audit_start = trust_audit.len();
 
         check_fn_decl(
             qname,
@@ -423,6 +434,9 @@ pub fn check_workspace_with_policy(
             &mut diagnostics,
             &mut trust_audit,
         );
+        for entry in &mut trust_audit[audit_start..] {
+            entry.package = owner.clone();
+        }
     }
 
     // Fixed-point Async FutureFrame layout calculation (Spec v0.1 + v0.3 effect-polymorphic async):
@@ -924,6 +938,8 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             {
                 let pretty_callee = display_pkg_symbol(callee_name, None);
                 ctx.trust_audit.push(TrustAuditEntry {
+                    // Ownership is filled in by the caller, which knows the function's package.
+                    package: None,
                     symbol: display_pkg_symbol(ctx.qname, None),
                     kind: "transitively_tainted".to_string(),
                     detail: format!("verified function calls @unverified `{pretty_callee}`"),

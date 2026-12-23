@@ -1325,27 +1325,53 @@ impl PackageProvider for FsGitProvider {
     }
 }
 
-fn resolve_workspace_dep_spec(
+/// Merges a `workspace = true` dependency with its `[workspace.dependencies]` entry;
+/// other dependencies are returned unchanged.
+pub fn resolve_workspace_dep_spec(
     spec: &DependencySpec,
     ws_deps: &BTreeMap<String, DependencySpec>,
 ) -> Result<DependencySpec, ManifestError> {
     if spec.source == DependencySource::Workspace {
-        let base = ws_deps
-            .get(&spec.alias)
-            .or_else(|| {
-                spec.package
-                    .as_deref()
-                    .and_then(|p| ws_deps.get(p))
-            })
-            .ok_or_else(|| ManifestError {
-                code: "E0149",
-                message: format!(
-                    "dependency `{}` specifies `workspace = true` but is not defined in `[workspace.dependencies]`",
-                    spec.alias
-                ),
-            })?;
+        // The member's alias is the lookup key; failing that, its `package` value is.
+        let (base, via_package_key) = match ws_deps.get(&spec.alias) {
+            Some(b) => (b, false),
+            None => match spec.package.as_deref().and_then(|p| ws_deps.get(p)) {
+                Some(b) => (b, true),
+                None => {
+                    return Err(ManifestError {
+                        code: "E0149",
+                        message: format!(
+                            "dependency `{}` specifies `workspace = true` but is not defined in `[workspace.dependencies]`",
+                            spec.alias
+                        ),
+                    });
+                }
+            },
+        };
         let mut merged = base.clone();
         merged.alias = spec.alias.clone();
+        // Found under another key: keep the name the entry targets, not the member's alias.
+        // Found under the alias: `base.package` (possibly `None`) is kept as is.
+        if via_package_key {
+            merged.package = Some(base.target_package_name().to_string());
+        } else if let Some(member_pkg) = &spec.package {
+            let identified_by_path =
+                base.package.is_none() && matches!(base.source, DependencySource::Path(_));
+            if identified_by_path {
+                // The entry is the package its path declares; `collect_dep_edges` checks the
+                // member's name against it once that manifest is loaded.
+                merged.package = Some(member_pkg.clone());
+            } else if member_pkg != base.target_package_name() {
+                return Err(ManifestError {
+                    code: "E0149",
+                    message: format!(
+                        "dependency `{}` asks for package `{member_pkg}` but its `[workspace.dependencies]` entry is package `{}`",
+                        spec.alias,
+                        base.target_package_name()
+                    ),
+                });
+            }
+        }
         if spec.version.is_some() {
             merged.version = spec.version.clone();
         }
@@ -1413,6 +1439,21 @@ fn collect_dep_edges(
                     });
                 };
                 let dep_manifest = provider.load_manifest_at(&canon_dir)?;
+                if from_ws
+                    && dep_manifest.has_package
+                    && let Some(want) = &spec.package
+                    && *want != dep_manifest.package_name
+                {
+                    return Err(ManifestError {
+                        code: "E0149",
+                        message: format!(
+                            "dependency `{}` asks for package `{want}` but its `[workspace.dependencies]` entry is package `{}` (declared at `{}`)",
+                            spec.alias,
+                            dep_manifest.package_name,
+                            canon_dir.display()
+                        ),
+                    });
+                }
                 let pkg_name = if dep_manifest.has_package {
                     dep_manifest.package_name
                 } else {

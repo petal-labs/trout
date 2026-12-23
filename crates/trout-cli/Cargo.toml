@@ -17,9 +17,13 @@ trout-lir = { path = "../trout-lir" }
 trout-llvm = { path = "../trout-llvm" }
 trout-lsp = { path = "../trout-lsp" }
 trout-mir = { path = "../trout-mir" }
+trout-registry = { path = "../trout-registry" }
 trout-runtime = { path = "../trout-runtime" }
 trout-syntax = { path = "../trout-syntax" }
 trout-verify = { path = "../trout-verify" }
+
+[dev-dependencies]
+trout-registry = { path = "../trout-registry", features = ["testkit"] }
 
 [lints]
 workspace = true

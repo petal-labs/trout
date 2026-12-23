@@ -8,12 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admin;
+pub mod archive;
 pub mod client;
 pub mod encoding;
 pub mod error;
+pub mod feed;
+pub mod intake;
 pub mod json;
 pub mod model;
 pub mod name;
+pub mod publish;
 pub mod root;
 pub mod sig;
 pub mod sigstore;

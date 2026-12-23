@@ -43,6 +43,12 @@ pub enum ErrorKind {
     Transport,
     /// Local client state could not be read or written.
     State,
+    /// An archive is malformed, non-canonical, over a limit, or contains a disallowed entry.
+    Archive,
+    /// A package cannot be published as-is, or a signed record disagrees with the local build.
+    Publish,
+    /// A private key file or key variable is missing, malformed, or readable by others.
+    Key,
 }
 
 impl ErrorKind {
@@ -68,6 +74,9 @@ impl ErrorKind {
             Self::NotFound => "E0516",
             Self::Transport => "E0517",
             Self::State => "E0518",
+            Self::Archive => "E0519",
+            Self::Publish => "E0520",
+            Self::Key => "E0521",
         }
     }
 }
@@ -133,6 +142,9 @@ mod tests {
             ErrorKind::NotFound,
             ErrorKind::Transport,
             ErrorKind::State,
+            ErrorKind::Archive,
+            ErrorKind::Publish,
+            ErrorKind::Key,
         ];
         let mut codes: Vec<_> = kinds.iter().map(|k| k.code()).collect();
         codes.sort();

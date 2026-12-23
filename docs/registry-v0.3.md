@@ -35,6 +35,24 @@ cannot appear in a name, the mapping is one-to-one.
 
 `std`, `core` and `trout` can never be published. The root can reserve more names.
 
+**Registration and confusable names.** A name is claimed by a registration
+(`registrations/<name>.json` in the index repository: canonical JSON with `type`
+`trout.registration.v1`, `format` 1, `name`, `repository` (`<owner>/<repo>`), `workflow`
+and `registered_at`; unknown fields are rejected). A claim is refused if the name is
+invalid, reserved, taken (it has a version list or a root owner override), already
+claimed, or *confusable* with a listed, claimed, overridden or reserved name. Two names
+are confusable when their skeletons are equal. The skeleton is built in this order:
+lowercase the name, drop every `-`, map `0`→`o`, `1`→`l`, `i`→`l` and `5`→`s`, then
+replace each `rn` with `m`, left to right. So `tr0ut-json` and `troutjson` collide with
+`trout-json`, while `trout-jsom` does not. A claim stays pending until the first release
+signed by `https://github.com/<repository>/<workflow>@refs/tags/v*` (issuer
+`https://token.actions.githubusercontent.com`, not before `registered_at`) is admitted.
+A pending claim expires 30 days after `registered_at` and authorizes only a first release:
+once a version list exists, its owners (or a root override) govern. The repository is
+compared with the certificate identity exactly, including case. Admission also requires a
+fresh root, and a GitHub workflow certificate issued for a tag must name
+`refs/tags/v<version>` of the record it signs.
+
 ### Versions
 
 Versions are canonical SemVer (`MAJOR.MINOR.PATCH`, optional pre-release, no build
@@ -111,8 +129,8 @@ Digests are lowercase hex SHA-256.
 | Role | Keys | Signs | Compromise impact |
 | --- | --- | --- | --- |
 | Root | Ed25519, threshold *t* of *n*, kept offline | `root/<N>.root.json` | Full control; recovered out of band. |
-| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists, yanks | Can withhold, delay or yank, but cannot authorize a publisher, forge a release or undo a revocation. |
-| Publisher | Sigstore keyless (Fulcio certificate + Rekor) | Release records | Limited to names and time windows the root authorizes. |
+| Index | Ed25519, threshold, held by the protected publishing workflow | `registry.json`, version lists (with owners), yanks | Can withhold, delay or yank, and can claim unclaimed names (§8), but cannot override root owners, change owners a client has already accepted, forge a release or undo a revocation. It may close an owner's window only after the latest signing time of any release of the package a client has accepted; it cannot backdate a closure. |
+| Publisher | Sigstore keyless (Fulcio certificate + Rekor) | Release records | Limited to the names and time windows its owner authorizations grant. |
 
 ## 5. Documents
 
@@ -126,14 +144,19 @@ Digests are lowercase hex SHA-256.
 | `sigstore.fulcio_certs` | [base64 DER] | Fulcio CA certificates (roots and intermediates). |
 | `sigstore.rekor_logs` | [`{origin, public_key}`] | Trusted Rekor logs: checkpoint origin line and PKIX DER key. |
 | `sigstore.oidc_issuers` | [string] | Accepted OIDC issuers. |
-| `owners` | `{name: [{kind, identity, issuer, not_before, not_after}]}` | Publisher authorizations. `kind` is `uri` or `email`; `not_after` may be `null`. |
+| `owners` | `{name: [authorization]}` | Owner overrides (§8). When the root names a package, its list is authoritative (an empty list authorizes nobody) and the version list's `owners` are ignored. Usually empty. |
 | `reserved` | [name] | Names that may never be published. |
 | `revoked` | [`{name, version, record_sha256, reason}`] | Emergency revocations. |
 
 **Rotation.** Root `N+1` must be signed by a threshold of root `N`'s root keys **and** a
-threshold of its own root keys, and must name the same registry. Clients walk
+threshold of its own root keys, must name the same registry, and must keep every owner
+override of root `N` (§8). Clients walk
 `root/<N+1>.root.json` forward until it is not found, never skip a version and never go
 backwards.
+
+**Authorizations.** An authorization is `{kind, identity, issuer, not_before, not_after}`:
+`kind` is `uri` or `email`, and `not_after` may be `null`. Owners appear in version lists
+(§5.3) and, as overrides, in the root.
 
 **Owner identities.** For `kind: "uri"`, `identity` is a Fulcio subject-alternative-name
 pattern. A single `*` is allowed only after the last `@`, so the repository and workflow
@@ -145,7 +168,8 @@ https://github.com/petal-labs/trout-http/.github/workflows/publish.yml@refs/tags
 
 For `kind: "email"`, `identity` is an exact email address and wildcards are refused.
 
-A release is authorized when one authorization for its package matches all of: the
+A release is authorized when one effective authorization for its package (the root's
+override if present, otherwise the version list's `owners`) matches all of: the
 certificate identity's kind, the identity, the certificate's OIDC `issuer` (exactly), and
 an authenticated signing time inside `[not_before, not_after)`. Binding the issuer per
 entry means an identity certified by any other trusted issuer is not authorized.
@@ -169,10 +193,11 @@ against the digest and size in its signed release record.
 | --- | --- |
 | `name` | Canonical package name; must match the path it was served from. |
 | `generation`, `expires` | As for the bootstrap. |
+| `owners` | `[authorization]` (§5.1): the package's publisher authorizations. Required; may be empty only when `versions` is empty. A list with owners and no versions is a claim: the protocol allows such index-side claims, but the `trout-index` flow does not use them (it keeps pending claims in `registrations/` and writes the version list, with its owners, on the first admitted release). |
 | `versions` | `[{version, record_sha256, yanked, yank_reason}]`, every version ever accepted. |
 
 Only `yanked` and `yank_reason` may change between generations. Dropping a previously seen
-version or changing its `record_sha256` is rejected.
+version or changing its `record_sha256` is rejected. Owners may change only as §8 allows.
 
 ### 5.4 Release record (`trout.release.v1`)
 
@@ -185,10 +210,10 @@ version or changing its `record_sha256` is rejected.
 | `spec_closure_hash` | `sha256:<hex>` transitive spec closure, as in `trout.lock`. |
 | `proof_manifest` | `{sha256, size}` of bundled proof certificates, or `null` for explicit absence. |
 | `toolchain`, `verifier_profile` | Toolchain and verifier profile that produced the release. |
-| `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...). |
-| `ffi` | Sorted native libraries; requires the `FFI` effect. |
-| `unverified` | Sorted `@unverified` module paths. |
-| `proof_counts` | `{obligations, proved, trusted_exemptions}`. Exemptions are never counted as proved; `proved + trusted_exemptions ≤ obligations`. |
+| `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...): the union over its own functions, methods and `trusted extern` functions, excluding `@test` and `@sim_test` functions and dependencies. Only ambient effects are listed: `Alloc(pool)` and effect variables (`! E`) are left out. |
+| `ffi` | Sorted FFI surface of the package's own code: `[ffi.<name>]` table names plus `trusted extern` function symbols; requires the `FFI` effect. |
+| `unverified` | Sorted names of the package's own `@unverified` functions: top-level functions by bare name, methods as `Type::method`. Dependencies are not included. |
+| `proof_counts` | `{obligations, proved, trusted_exemptions}`. `trusted_exemptions` counts `@unverified` functions and `trusted extern` functions, whose contracts are assumed; each is also counted in `obligations` and never as proved, so `proved + trusted_exemptions ≤ obligations`. |
 
 Publisher proof counts are statements, not proof: consumers check bundled certificates
 locally and run `trout-verify` for anything uncovered (see #30).
@@ -229,12 +254,16 @@ Rekor v2 entries and timestamp-authority signing times are not accepted by proto
 
 Each client keeps, per registry, the highest verified root version, the last accepted
 `registry.json` generation and digest, and for each package the last accepted generation,
-digest and the full map of seen versions to record digests. A client rejects:
+digest, the full map of seen versions to record digests, the owners it last accepted,
+whether it has seen a root override for the package, and the latest signing time of any
+release of the package it has verified.
+A client rejects:
 
 - a lower generation than it has seen, or the same generation with different bytes;
 - an expired root, bootstrap or version list (online);
 - a root rollback, skip, or a cached newer root that cannot be re-verified;
 - a version list that drops a seen version or changes its record digest;
+- a version list whose owners differ from the accepted owners without a root override (§8);
 - a `registry.json` naming a newer `root_version` than the client could verify.
 
 Online clients refresh `registry.json` before every resolution and every locked-build
@@ -263,15 +292,277 @@ the newest cached root, and report when that root has expired.
 Because the index key can un-yank, **security withdrawals must use revocation, never a
 yank.**
 
-**Ownership transfer and signer rotation.** Close the current authorization by setting
-`not_after`, and add a new authorization with a matching `not_before`, in a new root.
-Releases signed inside the old window keep verifying. Revoke any release the old owner
-should not have published.
+**Ownership claims.** A package's owners are the `owners` of its version list, signed by
+the index key. The index records the first owners when a name is claimed; a list may name
+owners and no versions. Such index-side claims are allowed by the protocol and clients
+accept them, but the `trout-index` flow does not write them: it keeps pending claims in
+its `registrations/` directory (§9) and writes the version list, with its owners, only
+when the first release is admitted.
+
+**Root overrides.** If the root names owners for a package, they are authoritative and the
+version list's owners are ignored. The root uses overrides for transfers, disputes and
+takedowns (an empty list authorizes nobody). The root keeps `reserved` and `revoked`.
+Overrides are permanent: once the root names owners for a package it never removes that
+entry, and a later transfer updates the override list instead. Clients enforce this: a
+root whose predecessor overrides a package that it does not override is rejected (`Root`),
+like any other invalid successor, including cached roots re-verified at startup. Removing an override would
+make clients that never resolved the package while the override was in effect reject the
+version list's owners as `Tampered`, because they still remember the owners from before it.
+
+**Client continuity.** A client authorizes a release against the root override if present,
+otherwise against the version list's owners, and keeps the owners it has accepted for each
+package. A version list whose owners differ from the remembered owners, with no root
+override for the package, is rejected (`Tampered`). The only allowed change is closing an
+open window: an authorization whose `not_after` is `null` may gain a `not_after`, and the
+new `not_after` must be later than the latest signing time of any release of the package
+the client has verified. A closure at or before that time would de-authorize a release the
+client already accepted, which is a revocation and only the root may do it (through an
+override or `revoked`). Adding, removing, replacing or reordering owners, or changing any
+other field, is rejected. While a root override for the package is in effect, the client
+does not adopt the version list's owners: it keeps the owners it remembered before the
+override and records that it has seen an override. A client that remembers no owners and
+has never seen an override for the package accepts the signed owners as they are; one that
+has seen an override (for example a takedown) applies the continuity rule to its
+remembered owners, even if that list is empty.
+Locked builds use the same owners: a locked build verifies the package's version list for
+its owners but does not require the locked version to be listed.
+
+Security consequence, stated plainly: if the online index key leaks, an attacker can
+claim unclaimed names, and can change owners for *fresh* clients that have never seen
+the package. Returning clients detect the change, existing lockfiles pin exact record
+and archive digests (#33), and every release stays visible in the public Rekor log with
+its signer identity. Root keys can revoke, override owners and rotate the index key.
+
+**Ownership transfer and signer rotation.** In a new root, override the package's owners:
+close the current authorization by setting `not_after`, and add a new authorization with a
+matching `not_before`. Releases signed inside the old window keep verifying. Revoke any
+release the old owner should not have published. While the override is in effect, clients
+do not apply continuity to the version list's owners and remember them as published.
 
 **Key rotation.** Index keys and Sigstore trust material change through a new root. Root
-keys change through a new root signed by both the old and new keys.
+keys change through a new root signed by both the old and new keys. After a new index key,
+the feed is re-signed with `trout registry refresh` (see "Index key rotation" under
+[Writing the feed](#writing-the-feed)).
 
-## 9. Conformance tests
+### Writing the feed
+
+The index operator writes the feed with `trout registry apply`, `refresh` and
+`generation`. `apply` and `refresh` sign with the index key from the `TROUT_INDEX_KEY`
+environment variable (never an argument). It must be the one index key of the current
+root (threshold 1).
+
+```text
+trout registry generation --feed DIR
+trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N
+trout registry refresh --feed DIR --expected-generation N [--expected-feed-digest D]
+```
+
+- **Exclusive.** A run holds the lock file `<feed>/../.feed-lock` from reading the feed
+  until its last move. The lock is created only if absent and is never taken over. If a
+  crashed run left it, an operator removes it by hand.
+- **Conditional.** Both commands refuse with `Rollback` and leave the feed untouched unless
+  `registry.json` is at generation `N`. They also refuse when `registry.json` names a root
+  version newer than the feed's root chain. Every write re-signs `registry.json` with
+  generation `N + 1` and the current root version. An unchanged generation means nothing
+  changed.
+- **Re-admission.** `apply` runs the full admission check again for every release. It
+  trusts no earlier job. A version already listed with the same record bytes is a no-op.
+  A version listed with other bytes makes the whole apply fail (`Tampered`). A first
+  release needs a pending, unexpired registration, and its version list gets
+  `owners = [registration owner]`. Existing owners are kept exactly, in order. Yank and
+  unyank requests are applied as given, because intake authorizes them from the owner's
+  repository. Yanking an unlisted version or unyanking a version that is not yanked is
+  `NotFound`. Repeating a yank with the same reason is a no-op.
+- **All or nothing, crash-consistent.** Every change is validated before anything is
+  written. The new tree is built in `<feed>/../.feed-staging-<pid>` and checked with the
+  client. Moving it into place uses hard links and renames, so the staging directory must
+  be on the feed's file system; this is checked before staging.
+  1. New files under `blobs/` and `releases/` are linked in. These are write-once; other
+     existing bytes are `Tampered`.
+  2. The live `registry.json` and its `.sig` must still be the bytes that were read
+     (`Rollback` otherwise).
+  3. Each signed document is replaced, version lists first and `registry.json` last. An
+     existing document is replaced in three renames: a transition `.sig` holding the old
+     and the new signatures, then the document, then the final `.sig`. A new document
+     gets its `.sig` first.
+
+  The feed verifies after every single step. After a crash, it may hold new version lists
+  under the old `registry.json`, or a transition `.sig`. Both verify. Unlisted blobs and
+  records are not selectable, and the next run reuses them.
+- **Expiry.** Writes set `registry.json` to expire after 7 days and version lists after
+  30 days. `refresh` re-signs each version list that is within half its lifetime of
+  expiry, or already expired. It re-signs `registry.json` whenever it writes anything, and
+  also when `registry.json` is itself due or names an older root than the feed's. A
+  re-signed document's generation goes up by one, and its expiry and signature change. In
+  `registry.json`, `root_version` also changes. Nothing else changes.
+- **Claims.** After a successful `apply`, the CLI deletes `registrations/<name>.json` for
+  each name the apply listed for the first time. It deletes the file only if it is a
+  regular file inside `--registrations`.
+- **Feed digest.** `generation` prints two lines: the generation, then
+  `feed-digest sha256:<hex>`. The digest covers `registry.json` and every version list
+  under `index/` (not signatures or roots). Sort the documents by relative path in byte
+  order. For each one, write `<path>\n<lowercase hex SHA-256 of its bytes>\n`. The digest
+  is `sha256:` followed by the lowercase hex SHA-256 of the concatenation. `refresh
+  --expected-feed-digest D` recomputes it under the feed lock, over the exact bytes it
+  re-signs, and refuses with `Tampered` (writing nothing) unless they hash to `D`. On a
+  normal refresh the flag is optional; when given, it is checked.
+- **Index key rotation.** `apply` and `refresh` walk the feed's root chain the way a
+  client does: `root/1.root.json` as the anchor, then each successor. The feed's signed
+  documents normally verify under the current root's index keys. Right after a root that
+  changes the index key, they verify only under the previous root's keys. They are
+  accepted that way only when the previous root is the one the current root directly
+  succeeds in the verified chain, and when `registry.json` names exactly that previous
+  root's version. Documents signed by any other key are refused (`Signature`). In this
+  state:
+  - `generation` still reports the generation and the feed digest.
+  - `refresh` requires `--expected-feed-digest D`, and refuses (`Signature`) without it.
+    It treats every signed document as due. It re-signs `registry.json` and every version
+    list with the new key in one write, each with its generation up by one. Clients that
+    cached the old signatures accept the new documents because the generations went up.
+    It prints to stderr what it re-signed: each package with its owners and versions, and
+    the blob routes. Review that before publishing.
+  - `apply` refuses (`Signature`) and changes nothing. Its message says to run `refresh`
+    with the new key first. After the re-sign, apply from the generation `refresh` wrote.
+
+  **Trust assumption.** The re-sign puts whatever the old key signed under the new key.
+  Anyone who holds the old key and can write to the working copy before the refresh
+  could add version lists (squatting names), rewrite owners or versions, or change
+  `blob_routes`. The generation, `root_version` and expiry checks do not catch this. Only
+  the digest does, and only if `D` comes from a trusted copy:
+  - Take `D` from a working copy held since before the old key could have been exposed,
+    or check the copy against a known-good snapshot (for example a signed commit) first.
+  - Never re-sync the working copy from the feed host between the decision to rotate and
+    the refresh.
+  - If the rotation is because the index key was compromised, rebuild `D` from a trusted
+    commit made before the compromise, never from the current feed.
+  - If a rotation refresh crashes part-way, the working copy no longer hashes to `D`. Take
+    a new `D` from the same working copy only if it has stayed under your control.
+
+  Between publishing the new root and the re-sign, clients refuse the feed, because its
+  documents do not verify under the new root. So both go out together:
+
+  1. Run `trout registry generation --feed DIR` on the trusted working copy. Record the
+     generation `G` and the digest `D`.
+  2. Generate the new index key (`trout registry keygen`). Write root `N + 1` naming it,
+     and sign it with a threshold of both the old and the new root keys
+     (`trout registry root new | sign | check`).
+  3. In the feed's working copy, add `root/<N+1>.root.json` and its `.sig`. Do not
+     publish yet.
+  4. Run `TROUT_INDEX_KEY=<new key> trout registry refresh --feed DIR
+     --expected-generation G --expected-feed-digest D`. The old key is refused, because it
+     is not an index key of root `N + 1`.
+  5. Review the summary on stderr. Then publish the new root and the re-signed documents
+     in one change.
+  6. Retire the old index key.
+
+  Rotate one root at a time. If two roots that each change the index key are published
+  before a re-sign, the feed is still signed by root `N`'s key and root `N + 2` does not
+  directly succeed root `N`, so the feed is refused. Likewise, if `registry.json` still
+  names an older root than the previous one, it is refused: refresh under each root
+  before publishing the next.
+
+`--changes FILE` is a canonical JSON array (§3) of change objects. Each object has exactly
+these fields; unknown and missing fields are refused:
+
+```json
+{"archive":"a.tar","bundle":"b.sigstore.json","kind":"release","record":"r.json","registration":"NAME","tag":"v0.1.0"}
+{"kind":"yank","name":"NAME","reason":"TEXT","version":"0.1.0"}
+{"kind":"unyank","name":"NAME","version":"0.1.0"}
+```
+
+`registration` is optional. It names `<registrations>/<NAME>.json`, and a missing file
+means no claim. `record`, `bundle` and `archive` are paths relative to the changes file's
+directory. Absolute paths, `.` and `..` segments, and symlinks are refused.
+
+## 9. Publishing and admission
+
+Package authors publish by pushing a tag; they never hold an index key. The index
+operator's repository, [`petal-labs/trout-index`](https://github.com/petal-labs/trout-index),
+admits releases and writes the feed. Its
+[PUBLISHING.md](https://github.com/petal-labs/trout-index/blob/main/PUBLISHING.md) walks an author
+through registering a name and releasing, and its
+[POLICY.md](https://github.com/petal-labs/trout-index/blob/main/POLICY.md) states naming, yank and
+takedown policy.
+
+**Author commands.**
+
+```text
+trout publish --dry-run [--json] [--out DIR] [--manifest PATH] [-p PKG]
+trout publish --stage-only --out DIR [--json] [--manifest PATH] [-p PKG]
+trout publish --init-workflow
+trout publish --yank VERSION --reason TEXT
+trout publish --unyank VERSION
+```
+
+`--dry-run` runs the gates and reports the deterministic archive and release record without
+writing a release. The archive, as a whole `.tar` with headers and padding, may be at most
+64 MiB (`trout_registry::publish::MAX_ARCHIVE_BYTES`), the same cap `trout-index` applies to
+the release asset; staging refuses a larger one. `--stage-only` writes the staged package to `--out`. `--init-workflow` writes
+the `publish.yml` template. `--yank` and `--unyank` edit `.trout/yanks.toml` in the package
+repository; the author commits it to the default branch. The package must be at the root
+of its git repository: `--init-workflow`, `--yank` and `--unyank` refuse a package in a
+subdirectory or a workspace member, because the owner identity names the workflow at the
+repository root and intake reads `.trout/yanks.toml` there. The workflow path registered
+with `trout-index` must match the workflow file's path (by default
+`.github/workflows/publish.yml`). Without a mode flag, `trout publish`
+explains that publishing happens by pushing a `v<version>` tag.
+
+**Flow.** A name is claimed with an issue form in `trout-index`, which records a pending claim
+(`registrations/<name>.json`, valid for 30 days). The package's `publish.yml` runs on the tag,
+builds the archive and record, and signs the record with Sigstore from the package's own
+workflow. Intake finds the GitHub Release, `trout registry admit` re-verifies it, and
+`trout registry apply` writes the feed (§8). The first admitted release turns the pending claim
+into the version list's `owners`.
+
+**Admit verdict.** `trout registry admit` prints a JSON verdict. **Branch on `status`, not on
+`ok`.**
+
+| `status` | Exit | Meaning |
+| --- | --- | --- |
+| `admitted` | 0 | The release is new and every requested check passed. |
+| `already_listed` | 0 | The version is already in the feed with the same record bytes. Nothing to do: it is a no-op, and no gates ran. |
+| `rejected` | 1 | A check failed. `errors` says which. |
+| `error` | 3 | Admission could not decide, for a reason that is not the release's fault: the feed's root is not fresh, the feed, registrations or input files cannot be read, a temporary directory cannot be created, or this build cannot produce the pinned toolchain values (unknown build commit, or no cvc5 whose version can be read). Retry later; do not reject the release. `record_sha256` is `null` if the record file could not be read. |
+
+Usage errors (unknown or missing flags) also exit 1, without a verdict.
+
+- `ok` is `true` for both `admitted` and `already_listed`, so it cannot tell a new release from
+  one that was skipped. It is `false` for `rejected` and `error`.
+- `--gates static` runs no package code. It re-stages the archive and compares every record
+  field with values derived from it.
+- `--gates test` runs `trout test` on the package. It does not compare the record with the
+  archive, so `ok: true` with `--gates test` says nothing about the static gates. Admission
+  needs both, as separate jobs.
+- `gate_results` reports `fmt`, `check`, `verify` and `test` as `true`, `false` or `null`
+  (not run).
+
+**Signed-tag binding.** When the signing certificate names a git tag
+(`...@refs/tags/<tag>` on GitHub Actions), that tag must be `refs/tags/v<version>` of the record
+and equal the intake tag. A signature from one tag's run therefore cannot authorize a record
+for another version. This covers only workflows in the package's own repository. A certificate
+for a *reusable* workflow names the called workflow's ref, which is not the package's release
+tag, so such a signer fails the check. A root override that names a tag-pinned reusable
+workflow as an owner identity would be rejected for the same reason, so overrides must name
+a workflow in the package's own repository.
+
+**Operator checks.**
+
+```text
+trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]
+trout registry expired-claims --feed DIR --registrations DIR
+trout registry yanks --file PATH
+```
+
+- `register-check` validates a claim against the feed and the root and prints the pending
+  claim's JSON.
+- `expired-claims` prints a canonical JSON array of the names in `--registrations` that are
+  not listed in the feed and are at least 30 days old, so the operator can delete them.
+- `yanks` validates a package's `.trout/yanks.toml` (at most 64 KiB, UTF-8) and prints its
+  entries as a canonical JSON array of `{"reason","version"}` objects, sorted by version.
+  Reasons may not contain control, separator or bidirectional characters, so the output is
+  safe to print.
+
+## 10. Conformance tests
 
 `cargo test -p trout-registry` exercises the example feed and these cases: resolution from
 metadata alone; two origins producing identical identities and lock inputs; origin
@@ -279,7 +570,8 @@ failover; substitution of registry, package, version, archive and signer; altere
 metadata; normalization collisions; missing required and unknown critical fields; wrong
 workflow, repository and issuer; untrusted CA; missing inclusion proof or SET; bad
 checkpoint or SET signatures; expired metadata; replayed and equivocating generations;
-yanked and revoked releases; root rotation; and ownership transfer. A real Sigstore staging
+yanked and revoked releases; root rotation; ownership transfer through a root override;
+index-signed owners, owner continuity and closing an owner window. A real Sigstore staging
 bundle checks wire-format compatibility.
 
 The example feed is generated deterministically:
