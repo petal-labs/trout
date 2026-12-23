@@ -146,6 +146,18 @@ impl TroutDb {
         self.source_roots.iter().map(|path| &self.parsed[path].1)
     }
 
+    /// Returns `(path_or_uri, raw_source, parsed_ast)` for root source files selected by the client.
+    pub fn root_entries(&self) -> Vec<(&str, &str, &SourceFile)> {
+        self.source_roots
+            .iter()
+            .filter_map(|k| {
+                let (_, ast) = self.parsed.get(k)?;
+                let src = self.sources.get(k)?.as_str();
+                Some((k.as_str(), src, ast))
+            })
+            .collect()
+    }
+
     /// Returns `(path_or_uri, raw_source, parsed_ast)` for every file currently loaded in `TroutDb`.
     pub fn parsed_entries(&self) -> Vec<(&str, &str, &SourceFile)> {
         self.parsed

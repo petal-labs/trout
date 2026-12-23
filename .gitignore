@@ -3,3 +3,5 @@
 *.pdb
 .DS_Store
 trout.cache/
+docs/book/book/
+dist/

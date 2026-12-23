@@ -110,13 +110,25 @@ The toolchain ships Trout modules for text, numeric formatting, slices, collecti
 
 ### Install `trout`
 
+**Homebrew (macOS Apple Silicon & Linux x86_64):**
+
+```bash
+brew install petal-labs/tap/trout
+trout doctor
+trout setup cvc5
+```
+
+**From source (Cargo):**
+
 ```bash
 git clone https://github.com/petal-labs/trout.git
 cd trout
 cargo install --path crates/trout-cli
+trout doctor
+trout setup cvc5
 ```
 
-*(Alternatively, run commands directly from the repository without installing using `cargo run -p trout-cli -- <command>`.)*
+*(Alternatively, download a self-contained release archive for `x86_64-unknown-linux-gnu` or `aarch64-apple-darwin` from [GitHub Releases](https://github.com/petal-labs/trout/releases), or run directly from a checkout with `cargo run -p trout-cli -- <command>`.)*
 
 ### Create, Verify, Test, Run, and Package a Project
 
@@ -162,6 +174,9 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 | `trout build [--target TRIPLE] [--bin] [--release] [--lto=thin] [--cache-dir DIR] [-o OUT]` | Emit native object files, LLVM/Cranelift IR (`--emit-ir`), or standalone executables (`--bin`). |
 | `trout sim [--seed U64] [--json]` | Run deterministic virtual-time async simulation checks. |
 | `trout bench [--iters N] [--json]` | Benchmark Cranelift vs. LLVM `-O3` compile latency and runtime throughput with parity verification. |
+| `trout doc [--format html\|markdown] [-o DIR] [--json]` | Generate self-contained Markdown or HTML API documentation with contracts, pools, effects, and proof badges. |
+| `trout doctor [--require-cvc5] [--json]` | Verify host target, `std/`, `libtrout_rt.a`, C compiler (`TROUT_CC`/`clang`), ThinLTO linker, and `cvc5` setup. |
+| `trout setup cvc5 [--dir DIR] [--force] [--json]` | Download, SHA-256-verify, and install the pinned official `cvc5 1.3.2` binary into `~/.trout/bin/cvc5`. |
 | `trout spec lock [-o trout.lock.spec]` | Generate a transitive Merkle lockfile of all specs, ghost helpers, and trust policy. |
 | `trout query <surface\|proof\|effects\|layout\|trust-audit> [--json]` | Machine-readable semantic introspection queries. |
 | `trout lsp` / `trout mcp` | Start the multi-file Language Server (LSP) or Model Context Protocol (MCP) server over stdio. |
@@ -244,9 +259,13 @@ trout-syntax ──▶ trout-check ──▶ trout-verify ──▶ trout-kernel
 
 ## Documentation
 
+- [Trout by Example & Language Guide (CI-Verified mdBook)](docs/book/src/SUMMARY.md)
+- [Standard Library Guide](docs/standard-library.md)
 - [Trout v0.1 Language Specification](docs/spec-v0.1.md)
-- [Additive Trout v0.2 specification draft](docs/spec-v0.2.md)
+- [Additive Trout v0.2 Specification](docs/spec-v0.2.md)
+- [Specification v0.2 Conformance Audit](docs/conformance-v0.2.md)
 - [Specification v0.1 Conformance Audit](docs/conformance-v0.1.md)
+- [Official Coding Agent Skill](skills/trout/SKILL.md)
 - [Changelog](CHANGELOG.md)
 
 ---

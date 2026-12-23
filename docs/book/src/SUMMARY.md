@@ -1,0 +1,20 @@
+# Summary
+
+[Introduction & Quick Start](./introduction.md)
+
+# Core Language
+
+- [Values, Generics & MVS](./values-and-mvs.md)
+- [Stack Pools, Regions & Typed Pools](./pools-and-regions.md)
+- [Explicit Effects & Capabilities](./effects-and-capabilities.md)
+- [Formal Verification & Contracts](./formal-verification.md)
+
+# Systems & Stdlib
+
+- [Standard Library by Example](./standard-library.md)
+- [Structured Async & Deterministic Simulation](./async-and-dst.md)
+
+# Tooling & Ecosystem
+
+- [Capability-Gated Packages & Workspaces](./packages-and-workspaces.md)
+- [Editors, LSP, MCP & Coding Agents](./editor-and-agents.md)

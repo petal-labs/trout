@@ -1,0 +1,16 @@
+[book]
+title = "The Trout Programming Language"
+authors = ["Trout Contributors"]
+description = "Trout by Example and Language Guide — zero-GC MVS, deterministic pools, explicit effects, and unforgeable formal contracts."
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/petal-labs/trout"
+edit-url-template = "https://github.com/petal-labs/trout/edit/main/docs/book/{path}"

@@ -1,0 +1,29 @@
+# Editors, LSP, MCP & Coding Agents
+
+Trout treats both human editors and AI coding agents as first-class clients of the compiler database (`trout-db`).
+
+## Editor Support
+
+- **Tree-sitter Grammar (`editors/tree-sitter-trout/`):** Full Spec v0.2 grammar with `highlights.scm`, `indents.scm`, and `locals.scm` queries for Neovim, Helix, Zed, and Emacs.
+- **VS Code & Cursor Extension (`editors/vscode/`):** Launches `trout lsp` with multi-file `trout.toml` workspace sync, semantic tokens, inlay hints (inferred types, `@p` regions, `FutureFrame` sizes, inline `proven`/`refuted`/`unknown` badges), go-to-definition, find references, workspace rename, quick-fix code actions, and live proof status decorations.
+
+## 12-Tool MCP Server (`trout mcp`) & Official Agent Skill
+
+Point any MCP-compatible coding agent at `trout mcp` (stdio JSON-RPC 2.0) and load `skills/trout/SKILL.md`:
+
+| Category | MCP Tools |
+| :--- | :--- |
+| **Semantic Introspection (6)** | `trout_surface`, `trout_verify`, `trout_effects`, `trout_layout`, `trout_trust_audit`, `trout_definition` |
+| **Edit-Verify-Test Loop (6)** | `trout_check`, `trout_test`, `trout_run`, `trout_sim`, `trout_fmt`, `trout_spec_lock` |
+
+## Generating API Documentation (`trout doc`)
+
+Generate self-contained Markdown or HTML API docs including doc comments, contracts, `@stack` pools, explicit effects, and verified proof badges:
+
+```bash
+# Generate Markdown API reference for the entire standard library
+trout doc --format markdown -o docs/api-std std/*.tr
+
+# Generate HTML API documentation for a project
+trout doc --format html -o target/doc --manifest trout.toml
+```

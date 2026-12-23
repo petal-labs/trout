@@ -1,7 +1,9 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
+mod doc_cmd;
 mod native;
 mod pkg_cmd;
+mod setup_cmd;
 mod spec_lock;
 
 use std::collections::BTreeMap;
@@ -39,6 +41,10 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::SUCCESS;
     }
+    if args[0] == "-V" || args[0] == "--version" {
+        println!("trout {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
 
     match args[0].as_str() {
         "new" => cmd_new(&args[1..]),
@@ -56,6 +62,9 @@ fn main() -> ExitCode {
         "test" => cmd_test(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
+        "doc" => doc_cmd::cmd_doc(&args[1..]),
+        "doctor" => setup_cmd::cmd_doctor(&args[1..]),
+        "setup" => setup_cmd::cmd_setup(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
         "query" => cmd_query(&args[1..]),
         "lsp" => cmd_lsp(),
@@ -70,8 +79,9 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "trout 0.1.0 — Trout Agentic-First Systems Language Toolchain\n\n\
+        "trout {} — Trout Agentic-First Systems Language Toolchain\n\n\
          USAGE:\n\
+         \x20 trout --version\n\
          \x20 trout new <name> [--json]\n\
          \x20 trout init [dir] [--json]\n\
          \x20 trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--dev] [--manifest trout.toml] [--json]\n\
@@ -87,10 +97,14 @@ fn print_usage() {
          \x20 trout test [--trace] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout doc [--format html|markdown] [-o DIR] [--no-verify] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout doctor [--require-cvc5] [--json]\n\
+         \x20 trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n\
          \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
          \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
-         \x20 trout mcp"
+         \x20 trout mcp",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -108,7 +122,10 @@ fn load_db(paths: &[String]) -> Result<TroutDb, String> {
     load_db_with_options(paths, &ResolveOptions::default())
 }
 
-fn load_db_with_options(paths: &[String], opts: &ResolveOptions) -> Result<TroutDb, String> {
+pub(crate) fn load_db_with_options(
+    paths: &[String],
+    opts: &ResolveOptions,
+) -> Result<TroutDb, String> {
     if paths.is_empty() {
         return Err("no input `.tr` files or `trout.toml` manifest provided".to_string());
     }
@@ -281,7 +298,7 @@ fn has_any_bundled_proofs(package_roots: &BTreeMap<String, PathBuf>) -> bool {
     })
 }
 
-fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
+pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     let files = db.files();
     // Zero-trust rule: whenever any package ships bundled Alethe certificates, ALWAYS
     // re-check them locally through `trout-kernel` so tampered certificates can never

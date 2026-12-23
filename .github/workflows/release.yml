@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version string (e.g. 0.2.0)"
+        required: true
+        default: "0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-archives:
+    name: Build Archive (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux ThinLTO linker
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            RAW="${{ github.ref_name }}"
+          else
+            RAW="${{ inputs.version }}"
+          fi
+          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package self-contained archive
+        run: bash ci/package-release.sh "${{ steps.ver.outputs.version }}" dist release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*
+
+  smoke-test:
+    name: Clean-Runner Smoke Test (${{ matrix.target }})
+    needs: build-archives
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist
+
+      - name: Install clang and lld (no Rust/Cargo installed)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Run clean-runner install, verify, test, and ThinLTO binary smoke test
+        run: |
+          ARCHIVE="$(ls dist/trout-*.tar.gz)"
+          bash ci/smoke-release-archive.sh "$ARCHIVE"
+
+  publish:
+    name: Publish Release & Homebrew Formula
+    needs: smoke-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            RAW="${{ github.ref_name }}"
+          else
+            RAW="${{ inputs.version }}"
+          fi
+          echo "version=${RAW#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble SHA256SUMS.txt and Homebrew Formula
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          cat dist/*.sha256 | sort > dist/SHA256SUMS.txt
+          LINUX_SHA="$(awk '{print $1}' "dist/trout-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz.sha256")"
+          DARWIN_SHA="$(awk '{print $1}' "dist/trout-v${VERSION}-aarch64-apple-darwin.tar.gz.sha256")"
+          python3 ci/generate-homebrew-formula.py \
+            --version "$VERSION" \
+            --linux-sha256 "$LINUX_SHA" \
+            --darwin-sha256 "$DARWIN_SHA" \
+            -o dist/trout.rb
+          ruby -c dist/trout.rb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            dist/trout-*.tar.gz \
+            dist/SHA256SUMS.txt \
+            dist/trout.rb \
+            --title "Trout ${{ github.ref_name }}" \
+            --generate-notes
+
+      - name: Update petal-labs/homebrew-tap Formula
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.HOMEBREW_TAP_TOKEN != ''
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/petal-labs/homebrew-tap.git" tap_repo
+          mkdir -p tap_repo/Formula
+          cp dist/trout.rb tap_repo/Formula/trout.rb
+          cd tap_repo
+          git config user.name "petal-labs-bot"
+          git config user.email "bot@petal-labs.dev"
+          git add Formula/trout.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "trout ${VERSION}"
+            git push origin HEAD
+          fi

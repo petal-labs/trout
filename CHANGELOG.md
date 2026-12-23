@@ -1,14 +1,25 @@
 # Changelog
 
-## Unreleased (v0.2.0-dev)
+## v0.2.0 — Production Toolchain, Verified Stdlib, Safe Packages & Agentic Ecosystem
 
+Complete v0.2.0 release spanning Phases 9–16 (see [docs/conformance-v0.2.md](docs/conformance-v0.2.md)):
+
+- **Phase 9 — Two-Tier CI Hardening:** Automated TCB guards (`trout-kernel` `< 5k` LOC / 0 deps, `#![forbid(unsafe_code)]`), `>= 85%` core-crate coverage floors (`cargo-llvm-cov`), `cargo-deny`, CLI `--json` golden schema snapshots, strict `trout.toml` unknown-key diagnostics (`E0149`), transitive spec-lock baseline checks, and nightly differential/DST fuzzing.
+- **Phase 10 — Apple Silicon ARM64 & Multi-Target Emission:** Native `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` compilation & matrix CI with live `cvc5 1.3.2`, explicit LLVM target triples & datalayouts, `--target` cross-object/IR emission, and portable file URIs.
+- **Phase 11 — Audited Runtime ABI & Epoll/Kqueue Reactor:** Isolated `<= 350`-line `trout-rt-abi` (`libtrout_rt.a`), epoll/kqueue `OsRuntime`, and compiled `@sim_test` virtual-clock replay with `--trace`.
+- **Phases 12 & 13 — Self-Hosted Verified Standard Library (`std/`):** Additive Spec v0.2, packed UTF-8 `Str @p` / `Bytes @p`, generic `ArenaPool[T]`/`SlotPool[T]`/`SlicePool[T]` + `SharedPool`, and 14 formally verified `std/` modules (`str`, `bytes`, `fmt`, `slice`, `collections`, `math`, `json`, `io`, `env`, `fs`, `clock`, `rand`, `net`, `text`).
+- **Phase 14 — Capability-Gated Package Manager (`trout pkg` & `trout.lock`):** Multi-package `[workspace]`, `path` and commit/tag-pinned `git` dependencies with Go-style Minimal Version Selection, zero build scripts (`E0163`), declarative `[ffi.<name>]` gated behind root `[trust]`, default-deny per-dependency `allow_effects` / `[capabilities]` sandboxing (`E0317`), transitive FFI/`@unverified` root `[trust]` quarantine (`L0102`, `trout query trust-audit`, `trout.lock.spec`), unified content-addressed `trout.lock` (SHA-256 source-tree Merkle hashes, spec closures, capabilities), zero-trust local `trout-kernel` re-checking of optional bundled Alethe proof certificates (`--emit-proofs` + `~/.trout/cache` fallback), and `trout add`/`remove`/`update`/`fetch`/`vendor` CLI commands with `--json` output and 100% offline reproducible builds.
 - **Phase 15 — Editor & Agentic Ecosystem (`tree-sitter-trout`, VS Code Extension, `trout lsp`/`mcp` & Agent Skill):**
   - Added full Spec v0.2 Tree-sitter grammar (`editors/tree-sitter-trout/`) with highlight/indent/locals queries and corpus suite validated across every `.tr` example, `std/` module, and fixture.
   - Upgraded `trout lsp` with semantic tokens (`textDocument/semanticTokens/full`), inlay hints (inferred types, `@p` regions, `FutureFrame` sizes, inline `proven`/`refuted`/`unknown` proof badges), find references, prepareRename/rename with keyword validation, quick-fix code actions (missing `! Alloc(p)`/`! Mem`/`! Async`/`! FFI`/system effects, `mut @stack`, formatting), and `trout/proofStatus`.
   - Packaged VS Code / Cursor extension (`editors/vscode/`) launching `trout lsp` with TextMate grammar, live proof status decorations & status bar summary, and `trout.toml` workspace support (`vsce package` CI-verified).
   - Expanded `trout mcp` from 6 to 12 tools by adding `trout_check`, `trout_test`, `trout_run`, `trout_sim`, `trout_fmt`, and `trout_spec_lock` with multi-file `trout.toml` support and end-to-end JSON-RPC tests.
   - Shipped and CI-validated the official Trout coding agent skill (`skills/trout/SKILL.md`).
-- **Phase 14 — Capability-Gated Package Manager (`trout pkg` & `trout.lock`):** Multi-package `[workspace]`, `path` and commit/tag-pinned `git` dependencies with Go-style Minimal Version Selection, zero build scripts (`E0163`), declarative `[ffi.<name>]` gated behind root `[trust]`, default-deny per-dependency `allow_effects` / `[capabilities]` sandboxing (`E0317`), transitive FFI/`@unverified` root `[trust]` quarantine (`L0102`, `trout query trust-audit`, `trout.lock.spec`), unified content-addressed `trout.lock` (SHA-256 source-tree Merkle hashes, spec closures, capabilities), zero-trust local `trout-kernel` re-checking of optional bundled Alethe proof certificates (`--emit-proofs` + `~/.trout/cache` fallback), and `trout add`/`remove`/`update`/`fetch`/`vendor` CLI commands with `--json` output and 100% offline reproducible builds.
+- **Phase 16 — CI-Verified Docs (`trout doc` + mdBook), Setup UX & Linux/macOS Distribution:**
+  - Added `trout doc [--format html|markdown] [-o DIR]` extracting public APIs, doc comments, contracts, `@stack` pools, effects, and proof badges for `std/` and user workspaces.
+  - Authored CI-verified 9-chapter Trout by Example mdBook (`docs/book/`) with `ci/verify_book.py` enforcing `trout fmt --check`, `trout verify`, `trout test`, and `trout run` on every code listing.
+  - Added `trout --version`, `trout doctor [--require-cvc5] [--json]` (with `TROUT_CC`/`TROUT_CVC5`, ThinLTO probing, and Homebrew/`~/.trout/bin` auto-detection), and SHA-256-verified `trout setup cvc5`.
+  - Added self-contained Linux x86_64 & macOS ARM64 release packaging (`ci/package-release.sh`), Cargo-free clean-runner smoke verification (`ci/smoke-release-archive.sh`), automated Homebrew tap formula generation (`ci/generate-homebrew-formula.py`), `.github/workflows/release.yml`, and [docs/conformance-v0.2.md](docs/conformance-v0.2.md).
 
 ## v0.1.0 — Trout Agentic-First Systems Language Toolchain
 
