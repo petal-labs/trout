@@ -228,46 +228,6 @@ pub fn parse(mut p: @stack, s: Str) -> Result[Value, JsonError] @p ! Alloc(p) {
     Ok(Value { source: data })
 }
 
-// Child index is zero based. Object children are returned in source order.
-pub fn child(v: Value, index: i64) -> Option[Value] {
-    let s = v.source
-    let c = core::octet(s, 0)
-    if index < 0 || (c != 91 && c != 123) {
-        return None
-    }
-    let mut i = skip(s, 1)
-    let mut n = 0
-    while i < s.len {
-        if c == 123 {
-            if core::octet(s, i) != 34 {
-                return None
-            }
-            let key = string_end(s, i)
-            if key < 0 {
-                return None
-            }
-            i = skip(s, skip(s, key) + 1)
-        }
-        let end = value_end(s, i, 1)
-        if end < 0 {
-            return None
-        }
-        if n == index {
-            return match text::slice(s, i, end) {
-                Some(part) => Some(Value { source: part }),
-                None => None,
-            }
-        }
-        i = skip(s, end)
-        if core::octet(s, i) != 44 {
-            return None
-        }
-        i = skip(s, i + 1)
-        n += 1
-    }
-    None
-}
-
 pub fn serialize(mut p: @stack, v: Value) -> Result[Str, JsonError] @p ! Alloc(p) {
     let s = v.source
     if value_end(s, 0, 0) != s.len || s.len == 0 {
@@ -367,37 +327,1094 @@ fn key_equal(s: Str, start: i64, end: i64, key: Str) -> bool {
     j == key.len
 }
 
+// Each entry is represented by its key and value bounds. For array entries
+// the key is empty. All views share the validated document's storage.
+fn entry(s: Str, at: i64, object: bool) -> Option[(i64, i64, i64)] {
+    let mut key_end = at
+    let mut start = at
+    if object {
+        if core::octet(s, at) != 34 {
+            return None
+        }
+        key_end = string_end(s, at)
+        let colon = skip(s, key_end)
+        if key_end < 0 || core::octet(s, colon) != 58 {
+            return None
+        }
+        start = skip(s, colon + 1)
+    }
+    let end = value_end(s, start, 1)
+    if end < 0 {
+        return None
+    }
+    Some((key_end, start, end))
+}
+
+fn next_entry(s: Str, end: i64) -> i64 {
+    let sep = skip(s, end)
+    if core::octet(s, sep) == 44 {
+        skip(s, sep + 1)
+    } else {
+        s.len
+    }
+}
+
+fn view_value(s: Str, start: i64, end: i64) -> Option[Value] {
+    match text::slice(s, start, end) {
+        Some(part) => Some(Value { source: part }),
+        None => None,
+    }
+}
+
+// Object children, like array children, are indexed in source order.
+pub fn child(v: Value, index: i64) -> Option[Value] {
+    let s = v.source
+    let c = core::octet(s, 0)
+    if index < 0 || (c != 91 && c != 123) {
+        return None
+    }
+    let mut i = skip(s, 1)
+    let mut n = 0
+    while i < s.len {
+        let spans = match entry(s, i, c == 123) {
+            Some(parts) => parts,
+            None => return None,
+        }
+        let (key_end, start, end) = spans
+        if n == index {
+            return view_value(s, start, end)
+        }
+        i = next_entry(s, end)
+        n += 1
+    }
+    None
+}
+
 pub fn field(v: Value, key: Str) -> Option[Value] {
     let s = v.source
     if core::octet(s, 0) != 123 {
         return None
     }
     let mut i = skip(s, 1)
-    while core::octet(s, i) == 34 {
-        let end = string_end(s, i)
-        if end < 0 {
-            return None
+    while i < s.len {
+        let spans = match entry(s, i, true) {
+            Some(parts) => parts,
+            None => return None,
         }
-        let colon = skip(s, end)
-        if core::octet(s, colon) != 58 {
-            return None
+        let (key_end, start, end) = spans
+        if key_equal(s, i, key_end, key) {
+            return view_value(s, start, end)
         }
-        let start = skip(s, colon + 1)
-        let next = value_end(s, start, 1)
-        if next < 0 {
-            return None
-        }
-        if key_equal(s, i, end, key) {
-            return match text::slice(s, start, next) {
-                Some(x) => Some(Value { source: x }),
-                None => None,
-            }
-        }
-        let sep = skip(s, next)
-        if core::octet(s, sep) != 44 {
-            return None
-        }
-        i = skip(s, sep + 1)
+        i = next_entry(s, end)
     }
     None
+}
+
+pub enum JsonKind {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+pub fn kind(v: Value) -> JsonKind {
+    let c = core::octet(v.source, 0)
+    if c == 110 {
+        Null
+    } else if c == 116 || c == 102 {
+        Bool
+    } else if c == 34 {
+        String
+    } else if c == 91 {
+        Array
+    } else if c == 123 {
+        Object
+    } else {
+        Number
+    }
+}
+
+pub fn is_null(v: Value) -> bool {
+    core::octet(v.source, 0) == 110
+}
+
+pub fn raw(v: Value) -> Str {
+    v.source
+}
+
+pub fn as_bool(v: Value) -> Option[bool] {
+    let c = core::octet(v.source, 0)
+    if c == 116 {
+        Some(true)
+    } else if c == 102 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub fn as_i64(v: Value) -> Option[i64] {
+    fmt::parse_i64(v.source)
+}
+
+pub fn as_f64(v: Value) -> Option[f64] {
+    let c = core::octet(v.source, 0)
+    if c == 45 || digit(c) {
+        fmt::parse_f64(v.source)
+    } else {
+        None
+    }
+}
+
+fn utf8_width(scalar: i64) -> i64
+  ens ret >= 1 && ret <= 4
+{
+    if scalar < 128 {
+        1
+    } else if scalar < 2048 {
+        2
+    } else if scalar < 65536 {
+        3
+    } else {
+        4
+    }
+}
+
+fn write_scalar(mut b: Bytes, pos: i64, scalar: i64) -> i64 {
+    let width = utf8_width(scalar)
+    if width == 1 {
+        b[pos] = scalar as u8
+    } else {
+        let lead = if width == 2 {
+            192
+        } else if width == 3 {
+            224
+        } else {
+            240
+        }
+        b[pos] = (lead + (scalar >> (6 * (width - 1)))) as u8
+        for k in 1..width {
+            b[pos + k] = (128 + (scalar >> (6 * (width - k - 1))) % 64) as u8
+        }
+    }
+    pos + width
+}
+
+fn decoded_bytes(mut b: Bytes, s: Str, start: i64, end: i64) {
+    let mut i = start
+    let mut pos = 0
+    while i < end {
+        let c = core::octet(s, i)
+        if c == 92 {
+            let scalar = escaped(s, i + 1)
+            pos = write_scalar(mut b, pos, scalar)
+            i = escape_end(s, i + 1)
+        } else {
+            b[pos] = c as u8
+            pos += 1
+            i += 1
+        }
+    }
+}
+
+// Input is the interior of a string already checked by string_end. Size the
+// UTF-8 result before writing it so long escape sequences only cost their
+// decoded length. Short escaped strings use function-local scratch storage.
+fn decode_string(mut p: @stack, s: Str, start: i64, end: i64) -> Result[Str, JsonError] @p ! Alloc(p) {
+    let mut i = start
+    let mut n = 0
+    while i < end {
+        if core::octet(s, i) == 92 {
+            n += utf8_width(escaped(s, i + 1))
+            i = escape_end(s, i + 1)
+        } else {
+            n += 1
+            i += 1
+        }
+    }
+    if n == end - start {
+        return match core::build_text(mut p, n, |j| core::octet(s, start + j)) {
+            Ok(out) => Ok(out),
+            Err(_) => Err(JsonPoolFull),
+        }
+    }
+    pool scratch = StackPool::fixed(272)
+    let mut bytes = if n <= 256 {
+        match Bytes::try_alloc(mut scratch, n, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(JsonPoolFull),
+        }
+    } else {
+        // Reserve room for both the mutable staging bytes and the immutable
+        // result before consuming any of the caller's pool.
+        if n > p.remaining() / 2 - layout_of[u8](0) {
+            return Err(JsonPoolFull)
+        }
+        match Bytes::try_alloc(mut p, n, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(JsonPoolFull),
+        }
+    }
+    decoded_bytes(mut bytes, s, start, end)
+    match Str::from_bytes(mut p, bytes) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(JsonPoolFull),
+    }
+}
+
+pub fn as_str(mut p: @stack, v: Value) -> Result[Option[Str], JsonError] @p ! Alloc(p) {
+    let s = v.source
+    if core::octet(s, 0) != 34 {
+        return Ok(None)
+    }
+    let decoded = decode_string(mut p, s, 1, s.len - 1)?
+    Ok(Some(decoded))
+}
+
+fn scan_entries(s: Str, object: bool) -> i64 {
+    let mut i = skip(s, 1)
+    let mut n = 0
+    while i < s.len {
+        let parts = match entry(s, i, object) {
+            Some(bounds) => bounds,
+            None => break,
+        }
+        let (key_end, start, end) = parts
+        i = next_entry(s, end)
+        n += 1
+    }
+    n
+}
+
+// A validated entry occupies at least one byte. Bound the scalar count
+// before placing it in Some, which also keeps its postcondition in the
+// verifier's integer fragment.
+fn count_entries(s: Str, object: bool) -> i64
+  ens ret >= 0 && (s.len < 0 || ret <= s.len)
+{
+    let n = scan_entries(s, object)
+    if n < 0 || n > s.len {
+        0
+    } else {
+        n
+    }
+}
+
+// Some contains the nonnegative count established by count_entries.
+pub fn array_len(v: Value) -> Option[i64] {
+    if core::octet(v.source, 0) == 91 {
+        Some(count_entries(v.source, false))
+    } else {
+        None
+    }
+}
+
+pub fn object_len(v: Value) -> Option[i64] {
+    if core::octet(v.source, 0) == 123 {
+        Some(count_entries(v.source, true))
+    } else {
+        None
+    }
+}
+
+pub fn has_field(v: Value, key: Str) -> bool {
+    match field(v, key) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn field_at(mut p: @stack, v: Value, index: i64) -> Result[Option[(Str, Value)], JsonError] @p ! Alloc(p) {
+    let s = v.source
+    if index < 0 || core::octet(s, 0) != 123 {
+        return Ok(None)
+    }
+    let mut i = skip(s, 1)
+    let mut n = 0
+    while i < s.len {
+        let bounds = match entry(s, i, true) {
+            Some(parts) => parts,
+            None => return Ok(None),
+        }
+        let (key_end, start, end) = bounds
+        if n == index {
+            let part = match view_value(s, start, end) {
+                Some(value) => value,
+                None => return Err(InvalidJson),
+            }
+            let name = decode_string(mut p, s, i + 1, key_end - 1)?
+            return Ok(Some((name, part)))
+        }
+        i = next_entry(s, end)
+        n += 1
+    }
+    Ok(None)
+}
+
+enum WriterNumber {
+    Signed(i64),
+    Unsigned(u64),
+    Floating(f64),
+}
+
+// One bit per open container records whether it is an object. Two words
+// cover the parser's 128-level nesting limit without a second allocation.
+// Closing a child always leaves its parent immediately after a value.
+pub struct JsonWriter @p {
+    buffer: Bytes,
+    used: i64,
+    depth: i64,
+    lower: u64,
+    upper: u64,
+    has_value: bool,
+    after_key: bool,
+}
+
+pub fn writer(mut p: @stack, capacity: i64) -> Result[JsonWriter, JsonError] @p ! Alloc(p) {
+    let buffer = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(JsonPoolFull),
+    }
+    Ok(JsonWriter { buffer: buffer, used: 0, depth: 0, lower: 0, upper: 0, has_value: false, after_key: false })
+}
+
+fn top_object(w: JsonWriter) -> bool {
+    if w.depth > 64 {
+        w.upper % 2 == 1
+    } else {
+        w.depth > 0 && w.lower % 2 == 1
+    }
+}
+
+fn room(capacity: i64, used: i64) -> i64
+  req used >= 0 && used <= capacity
+  ens ret == capacity - used && ret >= 0
+{
+    capacity - used
+}
+
+fn remaining(w: JsonWriter) -> i64 {
+    let used = w.used
+    let capacity = w.buffer.len
+    if used < 0 || used > capacity {
+        0
+    } else {
+        room(capacity, used)
+    }
+}
+
+// Negative means a value is illegal here. One means prepend an array comma.
+fn value_prefix(w: JsonWriter) -> i64 {
+    if w.depth == 0 {
+        if w.has_value {
+            -1
+        } else {
+            0
+        }
+    } else if top_object(w) {
+        if w.after_key {
+            0
+        } else {
+            -1
+        }
+    } else if w.has_value {
+        1
+    } else {
+        0
+    }
+}
+
+fn fits(w: JsonWriter, prefix: i64, count: i64) -> bool {
+    let avail = remaining(w)
+    prefix >= 0 && prefix <= avail && count >= 0 && count <= avail - prefix
+}
+
+pub fn begin_object(mut w: JsonWriter) -> bool {
+    w.begin_object()
+}
+
+pub fn end_object(mut w: JsonWriter) -> bool {
+    w.end_object()
+}
+
+pub fn begin_array(mut w: JsonWriter) -> bool {
+    w.begin_array()
+}
+
+pub fn end_array(mut w: JsonWriter) -> bool {
+    w.end_array()
+}
+
+fn short_escape(c: i64) -> i64 {
+    if c == 34 || c == 92 {
+        c
+    } else if c == 8 {
+        98
+    } else if c == 12 {
+        102
+    } else if c == 10 {
+        110
+    } else if c == 13 {
+        114
+    } else if c == 9 {
+        116
+    } else {
+        -1
+    }
+}
+
+// Includes both quotes. Compare with remaining capacity while counting to
+// prevent overflow even when nearly every input byte needs six output bytes.
+fn quoted_fits(s: Str, available: i64) -> bool {
+    if available < 2 {
+        return false
+    }
+    let mut left = available - 2
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        let n = if short_escape(c) >= 0 {
+            2
+        } else if c < 32 {
+            6
+        } else {
+            1
+        }
+        if n > left {
+            return false
+        }
+        left -= n
+    }
+    true
+}
+
+pub fn key(mut w: JsonWriter, name: Str) -> bool {
+    w.key(name)
+}
+
+pub fn write_str(mut w: JsonWriter, s: Str) -> bool {
+    w.write_str(s)
+}
+
+pub fn write_i64(mut w: JsonWriter, n: i64) -> bool {
+    w.write_i64(n)
+}
+
+pub fn write_u64(mut w: JsonWriter, n: u64) -> bool {
+    w.write_u64(n)
+}
+
+pub fn write_f64(mut w: JsonWriter, n: f64) -> bool {
+    w.write_f64(n)
+}
+
+pub fn write_bool(mut w: JsonWriter, b: bool) -> bool {
+    w.write_bool(b)
+}
+
+pub fn write_null(mut w: JsonWriter) -> bool {
+    w.write_null()
+}
+
+pub fn write_raw(mut w: JsonWriter, v: Value) -> bool {
+    w.write_raw(v)
+}
+
+pub fn finish(mut p: @stack, w: JsonWriter) -> Result[Str, JsonError] @p ! Alloc(p) {
+    if w.depth != 0 || !w.has_value {
+        return Err(InvalidJson)
+    }
+    let b = w.buffer
+    match core::build_text(mut p, w.used, |i| core::octet(b, i)) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(JsonPoolFull),
+    }
+}
+
+// Each operation checks the full token before changing the stream or state.
+impl JsonWriter {
+    fn append_octet(mut self, b: i64) {
+        let mut dest = self.buffer
+        dest[self.used] = b as u8
+        self.used += 1
+    }
+
+    fn put_prefix(mut self, prefix: i64) {
+        if prefix == 1 {
+            self.append_octet(44)
+        }
+    }
+
+    fn completed(mut self) {
+        self.has_value = true
+        self.after_key = false
+    }
+
+    fn begin_container(mut self, object: bool) -> bool {
+        let prefix = value_prefix(self)
+        if self.depth >= 128 || !fits(self, prefix, 1) {
+            return false
+        }
+        self.put_prefix(prefix)
+        let bit: u64 = if object {
+            1
+        } else {
+            0
+        }
+        if self.depth < 64 {
+            self.lower = self.lower *% 2 +% bit
+        } else {
+            self.upper = self.upper *% 2 +% bit
+        }
+        self.depth += 1
+        self.after_key = false
+        self.has_value = false
+        self.append_octet(if object {
+            123
+        } else {
+            91
+        })
+        true
+    }
+
+    fn end_container(mut self, object: bool) -> bool {
+        if self.depth == 0 || self.after_key || top_object(self) != object || !fits(self, 0, 1) {
+            return false
+        }
+        self.append_octet(if object {
+            125
+        } else {
+            93
+        })
+        if self.depth <= 64 {
+            self.lower = self.lower / 2
+        } else {
+            self.upper = self.upper / 2
+        }
+        self.depth -= 1
+        self.completed()
+        true
+    }
+
+    pub fn begin_object(mut self) -> bool {
+        self.begin_container(true)
+    }
+
+    pub fn end_object(mut self) -> bool {
+        self.end_container(true)
+    }
+
+    pub fn begin_array(mut self) -> bool {
+        self.begin_container(false)
+    }
+
+    pub fn end_array(mut self) -> bool {
+        self.end_container(false)
+    }
+
+    fn put_quoted(mut self, s: Str) {
+        self.append_octet(34)
+        for i in 0..s.len {
+            let c = core::octet(s, i)
+            let short = short_escape(c)
+            if short >= 0 {
+                self.append_octet(92)
+                self.append_octet(short)
+            } else if c < 32 {
+                self.append_octet(92)
+                self.append_octet(117)
+                self.append_octet(48)
+                self.append_octet(48)
+                self.append_octet(core::octet("0123456789abcdef", c / 16))
+                self.append_octet(core::octet("0123456789abcdef", c % 16))
+            } else {
+                self.append_octet(c)
+            }
+        }
+        self.append_octet(34)
+    }
+
+    pub fn key(mut self, name: Str) -> bool {
+        if !top_object(self) || self.after_key {
+            return false
+        }
+        let prefix = if self.has_value {
+            1
+        } else {
+            0
+        }
+        let avail = remaining(self)
+        if !quoted_fits(name, avail - prefix - 1) {
+            return false
+        }
+        self.put_prefix(prefix)
+        self.put_quoted(name)
+        self.append_octet(58)
+        self.after_key = true
+        true
+    }
+
+    pub fn write_str(mut self, s: Str) -> bool {
+        let prefix = value_prefix(self)
+        if prefix < 0 || !quoted_fits(s, remaining(self) - prefix) {
+            return false
+        }
+        self.put_prefix(prefix)
+        self.put_quoted(s)
+        self.completed()
+        true
+    }
+
+    fn start_token(mut self, size: i64) -> bool {
+        let prefix = value_prefix(self)
+        if !fits(self, prefix, size) {
+            return false
+        }
+        self.put_prefix(prefix)
+        self.completed()
+        true
+    }
+
+    fn put_token(mut self, token: Str) -> bool {
+        if !self.start_token(token.len) {
+            return false
+        }
+        for i in 0..token.len {
+            let byte = core::octet(token, i)
+            self.append_octet(byte)
+        }
+        true
+    }
+
+    fn write_number(mut self, value: WriterNumber) -> bool {
+        pool scratch = StackPool::fixed(48)
+        let formatted = match value {
+            Signed(n) => fmt::format_i64(mut scratch, n),
+            Unsigned(n) => fmt::format_u64(mut scratch, n),
+            Floating(n) => fmt::format_f64(mut scratch, n),
+        }
+        let token = match formatted {
+            Ok(s) => s,
+            Err(_) => return false,
+        }
+        // The formatter also spells infinities and NaNs. JSON requires
+        // finite numbers. Only individual bytes leave the local pool.
+        let size = token.len
+        if number_end(token, 0) != size || !self.start_token(size) {
+            return false
+        }
+        for i in 0..token.len {
+            let byte = core::octet(token, i)
+            self.append_octet(byte)
+        }
+        true
+    }
+
+    pub fn write_i64(mut self, n: i64) -> bool {
+        self.write_number(Signed(n))
+    }
+
+    pub fn write_u64(mut self, n: u64) -> bool {
+        self.write_number(Unsigned(n))
+    }
+
+    pub fn write_f64(mut self, n: f64) -> bool {
+        self.write_number(Floating(n))
+    }
+
+    pub fn write_bool(mut self, b: bool) -> bool {
+        self.put_token(fmt::format_bool(b))
+    }
+
+    pub fn write_null(mut self) -> bool {
+        self.put_token("null")
+    }
+
+    pub fn write_raw(mut self, v: Value) -> bool {
+        let s = v.source
+        if s.len == 0 || value_end(s, 0, self.depth) != s.len {
+            return false
+        }
+        self.put_token(s)
+    }
+
+    pub fn finish(self, mut p: @stack) -> Result[Str, JsonError] @p ! Alloc(p) {
+        finish(mut p, self)
+    }
+}
+
+impl Value {
+    pub fn kind(self) -> JsonKind {
+        kind(self)
+    }
+
+    pub fn is_null(self) -> bool {
+        is_null(self)
+    }
+
+    pub fn raw(self) -> Str {
+        raw(self)
+    }
+
+    pub fn as_bool(self) -> Option[bool] {
+        as_bool(self)
+    }
+
+    pub fn as_i64(self) -> Option[i64] {
+        as_i64(self)
+    }
+
+    pub fn as_f64(self) -> Option[f64] {
+        as_f64(self)
+    }
+
+    pub fn as_str(self, mut p: @stack) -> Result[Option[Str], JsonError] @p ! Alloc(p) {
+        as_str(mut p, self)
+    }
+
+    pub fn array_len(self) -> Option[i64] {
+        array_len(self)
+    }
+
+    pub fn object_len(self) -> Option[i64] {
+        object_len(self)
+    }
+
+    pub fn field_at(self, mut p: @stack, index: i64) -> Result[Option[(Str, Value)], JsonError] @p ! Alloc(p) {
+        field_at(mut p, self, index)
+    }
+
+    pub fn has_field(self, key: Str) -> bool {
+        has_field(self, key)
+    }
+
+    pub fn field(self, key: Str) -> Option[Value] {
+        field(self, key)
+    }
+
+    pub fn child(self, index: i64) -> Option[Value] {
+        child(self, index)
+    }
+
+    pub fn serialize(self, mut p: @stack) -> Result[Str, JsonError] @p ! Alloc(p) {
+        serialize(mut p, self)
+    }
+}
+
+@test
+fn json_typed_numbers() {
+    pool p = StackPool::fixed(512)
+    let a = match parse(mut p, "-9223372036854775808") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let b = match parse(mut p, "9223372036854775807") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let c = match parse(mut p, "9223372036854775808") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let d = match parse(mut p, "1.25e1") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match as_i64(a) {
+        Some(n) => n,
+        None => 0,
+    }, i64::MIN)
+    assert_eq(match b.as_i64() {
+        Some(n) => n,
+        None => 0,
+    }, i64::MAX)
+    assert(match as_i64(c) {
+        Some(_) => false,
+        None => true,
+    })
+    assert(match as_i64(d) {
+        Some(_) => false,
+        None => true,
+    })
+    assert_eq(match d.as_f64() {
+        Some(n) => n,
+        None => 0.0,
+    }, 12.5)
+    assert(match as_bool(a) {
+        Some(_) => false,
+        None => true,
+    })
+    assert(match parse(mut p, "01") {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    assert(match parse(mut p, "\"\\uD800\"") {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+}
+
+fn inspect_example(mut p: @stack) -> Result[bool, JsonError] ! Alloc(p) {
+    let v = parse(mut p, "{\"a\\u0062\": [null, true],\"🐟\": \"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u00e9\\u732b\\uD83D\\uDC1F\"}")?
+    assert_eq(match v.object_len() {
+        Some(n) => n,
+        None => -1,
+    }, 2)
+    assert(v.has_field("ab"))
+    assert(!v.has_field("absent"))
+    let arr = match field(v, "ab") {
+        Some(part) => part,
+        None => return Err(InvalidJson),
+    }
+    assert_eq(raw(arr), "[null, true]")
+    assert_eq(match array_len(arr) {
+        Some(n) => n,
+        None => -1,
+    }, 2)
+    assert(match child(arr, 0) {
+        Some(part) => part.is_null(),
+        None => false,
+    })
+    let truth = match arr.child(1) {
+        Some(part) => part,
+        None => return Err(InvalidJson),
+    }
+    assert(match truth.as_bool() {
+        Some(b) => b,
+        None => false,
+    })
+    assert(match truth.as_str(mut p)? {
+        Some(_) => false,
+        None => true,
+    })
+    let pair = match v.field_at(mut p, 0)? {
+        Some(kv) => kv,
+        None => return Err(InvalidJson),
+    }
+    let (name, value) = pair
+    assert_eq(name, "ab")
+    assert_eq(value.raw(), arr.raw())
+    let second = match field_at(mut p, v, 1)? {
+        Some(kv) => kv,
+        None => return Err(InvalidJson),
+    }
+    let (k, string) = second
+    assert_eq(k, "🐟")
+    let decoded = match as_str(mut p, string)? {
+        Some(s) => s,
+        None => return Err(InvalidJson),
+    }
+    assert_eq(decoded.len, 18)
+    assert_eq(core::octet(decoded, 0), 34)
+    assert_eq(core::octet(decoded, 1), 92)
+    assert_eq(core::octet(decoded, 2), 47)
+    assert_eq(core::octet(decoded, 3), 8)
+    assert_eq(core::octet(decoded, 4), 12)
+    assert_eq(core::octet(decoded, 5), 10)
+    assert_eq(core::octet(decoded, 6), 13)
+    assert_eq(core::octet(decoded, 7), 9)
+    assert_eq(core::octet(decoded, 8), 0)
+    assert(text::ends_with(decoded, "é猫🐟"))
+    assert(match field_at(mut p, v, 2)? {
+        Some(_) => false,
+        None => true,
+    })
+    Ok(true)
+}
+
+@test
+fn json_container_views_and_decoded_keys() {
+    pool p = StackPool::fixed(1024)
+    assert(match inspect_example(mut p) {
+        Ok(b) => b,
+        Err(_) => false,
+    })
+}
+
+fn writer_example(mut p: @stack) -> Result[bool, JsonError] ! Alloc(p) {
+    let v = parse(mut p, "\"\\u0000\\b\\f\\n\\r\\t\\\"\\\\\\uD83D\\uDC1F\"")?
+    let s = match as_str(mut p, v)? {
+        Some(x) => x,
+        None => return Err(InvalidJson),
+    }
+    let mut w = writer(mut p, 192)?
+    assert(!w.end_array())
+    assert(w.begin_object())
+    assert(!w.write_null())
+    assert(w.key("a\""))
+    assert(!w.key("b"))
+    assert(!w.end_object())
+    assert(begin_array(mut w))
+    assert(write_str(mut w, s))
+    assert(write_i64(mut w, i64::MIN))
+    assert(w.write_u64((-1) as u64))
+    assert(!w.write_f64(core::from_bits(9218868437227405312)))
+    assert(w.write_f64(-0.5))
+    assert(write_bool(mut w, true))
+    assert(write_null(mut w))
+    assert(!w.end_object())
+    assert(w.end_array())
+    assert(key(mut w, "raw"))
+    assert(write_raw(mut w, v))
+    assert(end_object(mut w))
+    assert(!w.write_bool(false))
+    let out = w.finish(mut p)?
+    assert_eq(out, "{\"a\\\"\":[\"\\u0000\\b\\f\\n\\r\\t\\\"\\\\🐟\",-9223372036854775808,18446744073709551615,-0.5,true,null],\"raw\":\"\\u0000\\b\\f\\n\\r\\t\\\"\\\\\\uD83D\\uDC1F\"}")
+    Ok(true)
+}
+
+@test
+fn json_writer_escapes_and_nests() {
+    pool p = StackPool::fixed(1024)
+    assert(match writer_example(mut p) {
+        Ok(b) => b,
+        Err(_) => false,
+    })
+}
+
+@test
+fn json_writer_boundaries() {
+    pool p = StackPool::fixed(2048)
+    let mut w = match writer(mut p, 4) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!write_str(mut w, "🐟"))
+    assert(w.write_null())
+    pool tiny = StackPool::fixed(1)
+    assert(match finish(mut tiny, w) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    assert_eq(match finish(mut p, w) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "null")
+    assert(match writer(mut tiny, 1) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    let mut nested = match writer(mut p, 256) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..128 {
+        assert(nested.begin_array())
+    }
+    assert(!nested.begin_object())
+    assert(match finish(mut p, nested) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    for i in 0..128 {
+        assert(nested.end_array())
+    }
+    let out = match finish(mut p, nested) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(out.len, 256)
+    assert(match parse(mut p, out) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+}
+
+@test
+fn json_kinds_and_large_escaped_strings() {
+    pool p = StackPool::fixed(4096)
+    let values = match parse(mut p, "[null,false,1,\"s\",[],{}]") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..6 {
+        let v = match child(values, i) {
+            Some(x) => x,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        let tag = match kind(v) {
+            Null => 0,
+            Bool => 1,
+            Number => 2,
+            String => 3,
+            Array => 4,
+            Object => 5,
+        }
+        assert_eq(tag, i)
+    }
+    let source = match core::build_text(mut p, 304, |i| if i == 0 || i == 303 {
+        34
+    } else if i == 301 {
+        92
+    } else if i == 302 {
+        110
+    } else {
+        120
+    }) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let v = match parse(mut p, source) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    pool short = StackPool::fixed(633)
+    let before = short.remaining()
+    assert(match as_str(mut short, v) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    assert_eq(short.remaining(), before)
+    pool exact = StackPool::fixed(634)
+    let decoded = match as_str(mut exact, v) {
+        Ok(opt) => opt,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let s = match decoded {
+        Some(x) => x,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(s.len, 301)
+    assert_eq(core::octet(s, 299), 120)
+    assert_eq(core::octet(s, 300), 10)
 }
