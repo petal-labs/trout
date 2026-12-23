@@ -804,6 +804,12 @@ fn extract_module_items(
             }
             TopItemKind::Impl(imp) => {
                 let prefix = imp.path.display_str();
+                let display_owner = match std_mod {
+                    Some(module) => {
+                        format!("{module}::{}", demangle_std_name(&prefix, Some(module)))
+                    }
+                    None => prefix.clone(),
+                };
                 for m in &imp.members {
                     if !m.is_pub && !show_all {
                         continue;
@@ -823,7 +829,7 @@ fn extract_module_items(
                         items.push(DocItem {
                             kind: "method",
                             name: decl.sig.name.clone(),
-                            qualified_name: qn,
+                            qualified_name: format!("{display_owner}::{}", decl.sig.name),
                             signature: format_sig(&decl.sig, m.is_pub, false, std_mod),
                             docs: clean_doc_comments(&m.comments),
                             pools: extract_pools(&decl.sig),
