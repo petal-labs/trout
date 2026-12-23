@@ -90,14 +90,35 @@ fn shown(text: &str) -> String {
     out
 }
 
-/// [`shown`] per line: for our own multi-line messages (usage text), whose line breaks are
-/// meant, with any quoted text already escaped.
-fn shown_lines(text: &str) -> String {
-    text.split('\n').map(shown).collect::<Vec<_>>().join("\n")
+/// JSON text with every [`unsafe_char`] that JSON writers pass through raw (DEL, C1 and
+/// the Unicode separators and bidi controls; the kernel writer already escapes C0) written
+/// as a JSON `\uXXXX` escape. These characters can only occur inside string values, so the
+/// parsed values stay exactly the same while the text is safe on a terminal or in a log.
+/// The canonical serializer for signed documents is untouched.
+fn json_terminal_safe(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if unsafe_char(c) && c as u32 >= 0x20 {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
+/// A failure whose message is escaped with [`shown`], so text quoted from untrusted input
+/// can never start a new line (a log line, or a CI workflow command such as `::error::`).
 fn fail<T>(message: impl Into<String>) -> Result<T, Failure> {
-    Err(Failure(format!("error: {}", message.into())))
+    Err(Failure(format!("error: {}", shown(&message.into()))))
+}
+
+/// [`fail`], followed by the usage text on its own lines.
+fn fail_usage<T>(message: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure(format!(
+        "error: {}\n{USAGE}",
+        shown(&message.into())
+    )))
 }
 
 pub fn cmd_registry(args: &[String]) -> ExitCode {
@@ -113,18 +134,19 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
         (Some("apply"), _) => apply_cmd(&args[1..]),
         (Some("refresh"), _) => refresh_cmd(&args[1..]),
         (Some("generation"), _) => generation_cmd(&args[1..]),
-        (Some("root"), Some(other)) => fail(format!(
-            "unknown subcommand `trout registry root {other}`\n{USAGE}"
-        )),
-        (Some(other), _) if other != "root" => fail(format!(
-            "unknown subcommand `trout registry {other}`\n{USAGE}"
-        )),
-        _ => fail(format!("missing subcommand\n{USAGE}")),
+        (Some("root"), Some(other)) => {
+            fail_usage(format!("unknown subcommand `trout registry root {other}`"))
+        }
+        (Some(other), _) if other != "root" => {
+            fail_usage(format!("unknown subcommand `trout registry {other}`"))
+        }
+        _ => fail_usage("missing subcommand"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        // Every `Failure` is built escaped (`fail`, `fail_usage`, `From<RegistryError>`).
         Err(Failure(line)) => {
-            eprintln!("{}", shown_lines(&line));
+            eprintln!("{line}");
             ExitCode::FAILURE
         }
     }
@@ -141,8 +163,8 @@ fn flags<'a>(
     while i < args.len() {
         let flag = args[i].as_str();
         if !allowed.contains(&flag) {
-            return fail(format!(
-                "unexpected argument `{flag}` for `trout registry {command}`\n{USAGE}"
+            return fail_usage(format!(
+                "unexpected argument `{flag}` for `trout registry {command}`"
             ));
         }
         let Some(value) = args.get(i + 1) else {
@@ -426,19 +448,18 @@ struct Verdict {
 }
 
 impl Verdict {
+    /// Records a rejection. Messages quote record, bundle and gate text, so they are
+    /// escaped here, where they enter: no later use can turn them into new lines.
     fn reject(&mut self, message: impl Into<String>) {
         self.status = "rejected";
-        self.errors.push(message.into());
+        self.errors.push(shown(&message.into()));
     }
 
-    /// The verdict as JSON. Every string from the record, bundle, feed or an error quoting
-    /// them goes through [`shown`]: JSON escapes only C0 controls, and the verdict is read
-    /// on terminals and in CI logs.
+    /// The verdict as JSON. Values are exact (errors were escaped when recorded); the text
+    /// goes through [`json_terminal_safe`], because the verdict is read on terminals and in
+    /// CI logs and the kernel writer escapes only C0 controls.
     fn to_json(&self) -> String {
-        let text = |v: &Option<String>| {
-            v.as_deref()
-                .map_or(JsonVal::Null, |t| JsonVal::Str(shown(t)))
-        };
+        let text = |v: &Option<String>| v.clone().map_or(JsonVal::Null, JsonVal::Str);
         let mut o = BTreeMap::new();
         o.insert("ok".into(), JsonVal::Bool(self.status != "rejected"));
         o.insert("status".into(), JsonVal::Str(self.status.into()));
@@ -463,11 +484,11 @@ impl Verdict {
             "signer".into(),
             self.signer.as_ref().map_or(JsonVal::Null, |ev| {
                 let mut s = BTreeMap::new();
-                s.insert("identity".into(), JsonVal::Str(shown(&ev.identity)));
-                s.insert("issuer".into(), JsonVal::Str(shown(&ev.issuer)));
+                s.insert("identity".into(), JsonVal::Str(ev.identity.clone()));
+                s.insert("issuer".into(), JsonVal::Str(ev.issuer.clone()));
                 s.insert("signed_at".into(), JsonVal::Str(format_time(ev.signed_at)));
                 s.insert("log_index".into(), JsonVal::Int(i128::from(ev.log_index)));
-                s.insert("log_origin".into(), JsonVal::Str(shown(&ev.log_origin)));
+                s.insert("log_origin".into(), JsonVal::Str(ev.log_origin.clone()));
                 JsonVal::Object(s)
             }),
         );
@@ -485,9 +506,12 @@ impl Verdict {
         );
         o.insert(
             "errors".into(),
-            JsonVal::Array(self.errors.iter().map(|e| JsonVal::Str(shown(e))).collect()),
+            JsonVal::Array(self.errors.iter().cloned().map(JsonVal::Str).collect()),
         );
-        format!("{}\n", JsonVal::Object(o).to_pretty_string())
+        format!(
+            "{}\n",
+            json_terminal_safe(&JsonVal::Object(o).to_pretty_string())
+        )
     }
 }
 
@@ -553,7 +577,7 @@ fn admit_checks(
             return Err("gates did not pass".into());
         }
         verdict.status = "rejected";
-        verdict.errors.extend(gate_errors);
+        verdict.errors.extend(gate_errors.iter().map(|e| shown(e)));
         return Ok(());
     }
     // Static admission is only as good as the comparison: without both derived values it
@@ -636,7 +660,7 @@ fn admit(args: &[String]) -> Result<(), Failure> {
     }
     if verdict.status == "rejected" {
         let what = match (&verdict.name, &verdict.version) {
-            (Some(n), Some(v)) => format!("`{n}` {v}"),
+            (Some(n), Some(v)) => format!("`{}` {}", shown(n), shown(v)),
             _ => "the release".to_string(),
         };
         return fail(format!(
@@ -843,6 +867,38 @@ mod tests {
         ] {
             assert_eq!(shown(text), text);
         }
-        assert_eq!(shown_lines("usage:\n  x\u{1b}"), "usage:\n  x\\u{1b}");
+        // A failure message cannot start a new line; the usage text keeps its own.
+        let Err(Failure(line)) = fail::<()>("bad `x\n::error::y`") else {
+            unreachable!()
+        };
+        assert_eq!(line, "error: bad `x\\u{a}::error::y`");
+        let Err(Failure(line)) = fail_usage::<()>("unknown `a\r\n::warning::b`") else {
+            unreachable!()
+        };
+        assert!(line.starts_with("error: unknown `a\\u{d}\\u{a}::warning::b`\nusage:\n"));
+        assert!(line.lines().all(|l| !l.starts_with("::")));
+    }
+
+    #[test]
+    fn json_terminal_safe_keeps_values_exact() {
+        let hostile = "a\u{7f}\u{85}\u{9b}\u{2028}\u{2029}\u{200e}\u{200f}\u{61c}\u{202a}\u{202e}\u{2066}\u{2069}\u{e9}\u{4e2d}\u{1b}\nz";
+        let mut o = BTreeMap::new();
+        o.insert("v".to_string(), JsonVal::Str(hostile.to_string()));
+        let json = json_terminal_safe(&JsonVal::Object(o).to_pretty_string());
+        // Only the pretty printer's own line breaks remain; the hostile ones are escaped.
+        assert!(
+            !json.chars().any(|c| c != '\n' && unsafe_char(c)),
+            "{json:?}"
+        );
+        assert_eq!(json.lines().count(), 3, "{json}");
+        assert!(
+            json.contains("\\u007f") && json.contains("\\u202e"),
+            "{json}"
+        );
+        let parsed = trout_lsp::json_rpc::parse_json(&json).unwrap();
+        assert_eq!(
+            trout_lsp::json_rpc::json_obj_get(&parsed, "v").and_then(trout_lsp::json_rpc::json_str),
+            Some(hostile)
+        );
     }
 }

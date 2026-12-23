@@ -2281,4 +2281,92 @@ mod admission {
         assert!(summary.lines().all(|l| !l.is_empty()));
         fs::remove_dir_all(&s.base).unwrap();
     }
+
+    /// Ruling AJ: record text quoted in a rejection can never start a log line, so it
+    /// cannot issue GitHub Actions workflow commands in the intake logs.
+    #[test]
+    fn admit_rejection_cannot_inject_log_lines() {
+        let mut s = Setup::new("admit-inject");
+        s.register("pub-demo", REPO);
+        let archive = b"pub-demo-0.1.0 archive bytes".to_vec();
+        let mut record = s.fixture.record("pub-demo", "0.1.0", &[], &archive);
+        record.effects = vec!["Net\n::error::injected\r\n::warning file=x::y".into()];
+        let files = s.sign(&s.base.join("rel"), &record.to_bytes(), &archive, "v0.1.0");
+        for gates in ["static", "test"] {
+            let out = s.admit(&files, "v0.1.0", gates, &[]);
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            let err = stderr(&out);
+            assert!(err.contains("admission rejected"), "{err}");
+            assert!(err.contains("\\u{a}::error::injected"), "{err}");
+            for text in [&err, &stdout(&out)] {
+                assert!(
+                    text.lines().all(|l| !l.trim_start().starts_with("::")),
+                    "{text}"
+                );
+            }
+            assert!(!out.stderr.contains(&b'\r'));
+            assert!(verdict_errors(&out).contains("\\u{a}::error::injected"));
+        }
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    /// Ruling AK: verdict values stay exact for machine consumers, while the JSON text
+    /// carries no raw terminal hazards.
+    #[test]
+    fn verdict_values_are_exact_and_terminal_safe() {
+        let identity = "https://github.com/petal-labs/pub-demo/.github/workflows/publish.yml@refs/tags/v0.1.0\u{7f}\u{1b}[2J";
+        let issuer = "https://issuer.example/\u{202e}\u{2028}\u{85}\u{9b}\u{7f}x";
+        let mut f = public_fixture();
+        f.root.sigstore.oidc_issuers.push(issuer.into());
+        f.files.clear();
+        f.registry_generation = 0;
+        f.write_root();
+        f.write_registry(BTreeMap::new());
+        f.set_owners(
+            "pub-demo",
+            vec![trout_registry::model::Authorization {
+                kind: trout_registry::model::IdentityKind::Uri,
+                identity: identity.into(),
+                issuer: issuer.into(),
+                not_before: 0,
+                not_after: None,
+            }],
+        );
+        let mut s = Setup::with_fixture("verdict-exact", f);
+        let (record, archive) = synthetic(&s.fixture, "pub-demo", "0.1.0");
+        let dir = s.base.join("rel");
+        fs::create_dir_all(&dir).unwrap();
+        let mut spec = BundleSpec::new(identity, signed_at());
+        spec.issuer = issuer.into();
+        let bundle = s.fixture.bundle(&record, &spec);
+        let files = [
+            ("release.record.json", record.as_slice()),
+            ("release.sigstore.json", bundle.as_slice()),
+            ("release.tar", archive.as_slice()),
+        ]
+        .map(|(name, bytes)| {
+            fs::write(dir.join(name), bytes).unwrap();
+            dir.join(name).to_str().unwrap().to_string()
+        });
+        // Authorized, so the signer is reported; the synthetic archive then fails.
+        let out = s.admit(&files, "v0.1.0", "static", &[]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let signer = json_obj_get(&json_of(&out), "signer").unwrap().clone();
+        assert_eq!(
+            json_str(json_obj_get(&signer, "identity").unwrap()).unwrap(),
+            identity
+        );
+        assert_eq!(
+            json_str(json_obj_get(&signer, "issuer").unwrap()).unwrap(),
+            issuer
+        );
+        let raw = String::from_utf8(out.stdout.clone()).unwrap();
+        for c in [
+            '\u{7f}', '\u{1b}', '\u{85}', '\u{9b}', '\u{202e}', '\u{2028}', '\r',
+        ] {
+            assert!(!raw.contains(c), "raw U+{:04X} in stdout", c as u32);
+        }
+        assert!(raw.contains("\\u202e") && raw.contains("\\u007f"), "{raw}");
+        fs::remove_dir_all(&s.base).unwrap();
+    }
 }
