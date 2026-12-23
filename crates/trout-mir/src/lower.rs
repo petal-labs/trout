@@ -330,9 +330,7 @@ impl WorkspaceIndex {
         // Pass 2: collect functions and `impl` methods
         for f in files {
             for item in &f.items {
-                let is_sim_test = item.attrs.iter().any(|a| a.name == "sim_test");
-                let is_unit_test = item.attrs.iter().any(|a| a.name == "test");
-                if (is_sim_test || is_unit_test) && !include_tests {
+                if trout_check::is_test_attrs(&item.attrs) && !include_tests {
                     continue;
                 }
                 match &item.kind {
@@ -374,6 +372,9 @@ impl WorkspaceIndex {
                                 .insert(sname.clone());
                         }
                         for m in &imp.members {
+                            if trout_check::is_test_attrs(&m.attrs) && !include_tests {
+                                continue;
+                            }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
                                 let has_recv = decl
                                     .sig

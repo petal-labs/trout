@@ -354,11 +354,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
         let mut expected_syms: Vec<(String, String)> = Vec::new();
         for f in &files {
             for item in &f.items {
-                if item
-                    .attrs
-                    .iter()
-                    .any(|a| a.name == "unverified" || a.name == "sim_test" || a.name == "test")
-                {
+                if trout_check::verifier_skips(&item.attrs) {
                     continue;
                 }
                 match &item.kind {
@@ -373,7 +369,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
                             .cloned()
                             .unwrap_or_else(|| lock.manifest_hash.clone());
                         for m in &imp.members {
-                            if m.attrs.iter().any(|a| a.name == "unverified") {
+                            if trout_check::verifier_skips(&m.attrs) {
                                 continue;
                             }
                             if let ImplMemberKind::Fn(decl) = &m.kind {

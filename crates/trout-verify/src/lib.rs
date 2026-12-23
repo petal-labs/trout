@@ -82,11 +82,7 @@ fn verify_workspace_filtered(
     let mut reports = Vec::new();
     for f in files {
         for item in &f.items {
-            if item
-                .attrs
-                .iter()
-                .any(|a| a.name == "unverified" || a.name == "sim_test" || a.name == "test")
-            {
+            if trout_check::verifier_skips(&item.attrs) {
                 continue;
             }
             match &item.kind {
@@ -106,7 +102,7 @@ fn verify_workspace_filtered(
                 TopItemKind::Impl(imp) => {
                     let sp_name = imp.path.display_str();
                     for m in &imp.members {
-                        if m.attrs.iter().any(|a| a.name == "unverified") {
+                        if trout_check::verifier_skips(&m.attrs) {
                             continue;
                         }
                         if let ImplMemberKind::Fn(decl) = &m.kind {

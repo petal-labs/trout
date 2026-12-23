@@ -3,10 +3,14 @@
 //! code is not verified, so a reference from non-test code would run unverified code.
 //!
 //! The check runs on the linked workspace, where every cross-package reference has been
-//! rewritten to the target's resolved (package-qualified) name, so names compare exactly.
-//! Method calls are resolved by member name, as the checker resolves them elsewhere: a
-//! method call whose name is a test member's in the caller's own package is refused. Test
-//! members of other packages are reachable only through `pub` items and exact paths.
+//! rewritten to the target's resolved (package-qualified) name. Lowering resolves calls by
+//! bare name (methods by member name, paths by their last segment), so the check matches
+//! the same way: within the caller's own package, any identifier, path whose last segment,
+//! or field/method access whose name is a test function or test member's is refused. Test
+//! items of other packages are reachable only through their exact (qualified) names.
+//!
+//! This check is the diagnostic; the guarantee is structural: non-test builds strip test
+//! code (`crate::test_items`), so a reference this check misses fails to compile.
 
 use crate::checker::CheckDiagnostic;
 use std::collections::BTreeSet;
@@ -19,15 +23,15 @@ struct TestItems {
     fns: BTreeSet<String>,
     /// `<impl path>::<member>` for members of test impls and test members.
     paths: BTreeSet<String>,
-    /// `(package, member name)` of those members, for method calls; `None` is the root.
+    /// `(package, member name)` of those members, for method and field access; `None` is
+    /// the root package.
     methods: BTreeSet<(Option<String>, String)>,
+    /// `(package, bare name)` of test functions and test members, for identifiers and the
+    /// last segment of paths.
+    names: BTreeSet<(Option<String>, String)>,
 }
 
-fn is_test(attrs: &[Attr]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.name == "test" || a.name == "sim_test")
-}
+use crate::test_items::is_test_attrs as is_test;
 
 fn member_name(m: &ImplMember) -> Option<&str> {
     match &m.kind {
@@ -45,6 +49,9 @@ fn collect(files: &[SourceFile]) -> TestItems {
             match &item.kind {
                 TopItemKind::Fn(d) | TopItemKind::GhostFn(d) if item_test => {
                     items.fns.insert(d.sig.name.clone());
+                    items
+                        .names
+                        .insert((file.package_id.clone(), d.sig.name.clone()));
                 }
                 TopItemKind::Impl(imp) => {
                     let path = imp.path.display_str();
@@ -54,9 +61,9 @@ fn collect(files: &[SourceFile]) -> TestItems {
                         }
                         if let Some(name) = member_name(m) {
                             items.paths.insert(format!("{path}::{name}"));
-                            items
-                                .methods
-                                .insert((file.package_id.clone(), name.to_string()));
+                            let key = (file.package_id.clone(), name.to_string());
+                            items.methods.insert(key.clone());
+                            items.names.insert(key);
                         }
                     }
                 }
@@ -159,22 +166,23 @@ fn scan_expr(
     e: &Expr,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
+    let local = |name: &str, set: &BTreeSet<(Option<String>, String)>| {
+        set.contains(&(pkg.map(str::to_string), name.to_string()))
+    };
     let target = match &e.kind {
-        ExprKind::Ident(n) if tests.fns.contains(n) => Some(n.clone()),
+        ExprKind::Ident(n) if tests.fns.contains(n) || local(n, &tests.names) => Some(n.clone()),
         ExprKind::Path(p) => {
             let d = p.display_str();
-            (tests.fns.contains(&d) || tests.paths.contains(&d)).then_some(d)
+            let last = p.last_ident();
+            (tests.fns.contains(&d)
+                || tests.paths.contains(&d)
+                || tests.fns.contains(last)
+                || local(last, &tests.names))
+            .then_some(d)
         }
-        ExprKind::Call { callee, .. } => match &callee.kind {
-            ExprKind::Field { name, .. }
-                if tests
-                    .methods
-                    .contains(&(pkg.map(str::to_string), name.clone())) =>
-            {
-                Some(format!(".{name}()"))
-            }
-            _ => None,
-        },
+        // Any field or method access by a same-package test member's name, whatever
+        // encloses it (`s.probe()`, `s.probe[T](x)`, `(s.probe)()`, a bare `s.probe`).
+        ExprKind::Field { name, .. } if local(name, &tests.methods) => Some(format!(".{name}")),
         _ => None,
     };
     if let Some(target) = target {
@@ -223,12 +231,61 @@ mod tests {
                    pub fn f(s: S) -> i64 {\n    s.probe()\n}\n";
         let errs = e0318(src);
         assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(errs[0].contains("`.probe()`"), "{errs:?}");
+        assert!(errs[0].contains("`.probe`"), "{errs:?}");
 
         let member = "struct S {\n    v: i64,\n}\n\nimpl S {\n    @test\n    fn probe(self) -> i64 {\n        self.v\n    }\n\n    fn get(self) -> i64 {\n        self.probe()\n    }\n}\n";
         let errs = e0318(member);
         assert_eq!(errs.len(), 1, "{errs:?}");
         assert!(errs[0].contains("`S::get`"), "{errs:?}");
+    }
+
+    const TEST_IMPL: &str = "struct S {\n    v: i64,\n}\n\n@test\nimpl S {\n    fn probe[T](self, x: T) -> i64 {\n        self.v\n    }\n\n    fn mk() -> i64 {\n        1\n    }\n}\n\n";
+
+    fn one_e0318(src: &str, target: &str) {
+        let errs = e0318(src);
+        assert_eq!(errs.len(), 1, "{src}\n{errs:?}");
+        assert!(errs[0].contains(target), "{errs:?}");
+    }
+
+    #[test]
+    fn generic_method_call_with_brackets_is_rejected() {
+        one_e0318(
+            &format!("{TEST_IMPL}pub fn f(s: S) -> i64 {{\n    s.probe[i64](1)\n}}\n"),
+            "`.probe`",
+        );
+    }
+
+    #[test]
+    fn grouped_or_uncalled_method_access_is_rejected() {
+        one_e0318(
+            &format!("{TEST_IMPL}pub fn f(s: S) -> i64 {{\n    (s.probe)(1)\n}}\n"),
+            "`.probe`",
+        );
+        one_e0318(
+            &format!("{TEST_IMPL}pub fn f(s: S) -> i64 {{\n    let g = s.probe;\n    1\n}}\n"),
+            "`.probe`",
+        );
+    }
+
+    #[test]
+    fn bare_name_of_a_test_member_is_rejected() {
+        let src = "impl S {\n    @test\n    fn mk() -> i64 {\n        1\n    }\n\n    fn get() -> i64 {\n        mk()\n    }\n}\n";
+        one_e0318(
+            &format!("struct S {{\n    v: i64,\n}}\n\n{src}"),
+            "test item `mk`",
+        );
+    }
+
+    #[test]
+    fn path_ending_in_a_test_item_name_is_rejected() {
+        one_e0318(
+            &format!("{TEST_FN}pub fn f() -> i64 {{\n    crate::t()\n}}\n"),
+            "test item `crate::t`",
+        );
+        one_e0318(
+            &format!("{TEST_IMPL}pub fn f() -> i64 {{\n    other::S::mk()\n}}\n"),
+            "test item `other::S::mk`",
+        );
     }
 
     #[test]

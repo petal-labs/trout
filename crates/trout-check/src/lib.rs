@@ -182,4 +182,6 @@ mod tests {
 mod linear;
 pub use linear::linear_handle;
 mod system_effects;
+pub mod test_items;
 mod test_refs;
+pub use test_items::{is_test_attrs, strip_test_items, verifier_skips};

@@ -225,7 +225,8 @@ struct Obligations {
 /// - an `@unverified` function needs the root's `[trust].unverified` for its package and
 ///   must be listed in the record's `unverified`;
 /// - an `@test` or `@sim_test` function, or a member of a test impl or a test member, needs
-///   no proven report: the checker (E0318) refuses any reference to it from non-test code.
+///   no proven report: non-test builds strip it (`trout_check::strip_test_items`) and the
+///   checker (E0318) refuses any reference to it from non-test code.
 ///   It must not be `pub`, since that would expose it to dependents' test code.
 fn registry_obligations(
     files: &[SourceFile],
@@ -290,17 +291,16 @@ fn registry_obligations(
     Ok(obligations)
 }
 
-/// Why the verifier skips an item with these attributes, if it does.
+/// Why the verifier skips an item with these attributes, if it does. Both cases come from
+/// trout-check's single definition: test code (`is_test_attrs`) is also stripped from
+/// non-test builds, so it is exempt; `@unverified` code is compiled and needs trust.
 fn skip_kind(attrs: &[Attr]) -> Option<&'static str> {
-    if attrs.iter().any(|a| a.name == "unverified") {
-        Some("unverified")
-    } else if attrs
-        .iter()
-        .any(|a| a.name == "test" || a.name == "sim_test")
-    {
+    if !trout_check::verifier_skips(attrs) {
+        None
+    } else if trout_check::is_test_attrs(attrs) {
         Some("test")
     } else {
-        None
+        Some("unverified")
     }
 }
 
@@ -603,6 +603,73 @@ mod tests {
         assert!(err.message.contains("symbol `raw`"), "{err}");
         let obl = registry_obligations(&files, &pkgs, &trusted, &listed).unwrap();
         assert!(obl.owned.is_empty());
+    }
+
+    /// The exemption for test code is exactly what lowering strips and the verifier skips:
+    /// every exempt symbol is absent from the verifier's reports and from a non-test build,
+    /// and every symbol the verifier reports on (other than `@unverified`) is an obligation.
+    #[test]
+    fn test_exemption_matches_what_lowering_strips_and_the_verifier_skips() {
+        let src = "struct S {\n    v: i64,\n}\n\n\
+                   impl S {\n    fn get(self) -> i64 {\n        self.v\n    }\n\n    \
+                   @test\n    fn peek(self) -> i64 {\n        self.v\n    }\n\n    \
+                   @sim_test\n    fn poke(self) -> i64 {\n        self.v\n    }\n}\n\n\
+                   @test\nimpl S {\n    fn probe(self) -> i64 {\n        self.v\n    }\n}\n\n\
+                   @test\nfn tst() -> i64 {\n    let s = S { v: 1 }\n    s.peek() + s.poke() + s.probe()\n}\n\n\
+                   @unverified\nfn raw() -> i64 {\n    2\n}\n\n\
+                   pub fn f() -> i64 {\n    let s = S { v: 3 }\n    s.get() + raw()\n}\n";
+        let files = [file(Some("dep"), src)];
+        let obl = registry_obligations(
+            &files,
+            &BTreeSet::from(["dep"]),
+            &BTreeSet::from(["dep"]),
+            &BTreeMap::from([("dep", vec!["raw".to_string()])]),
+        )
+        .unwrap();
+        let owned: BTreeSet<&str> = obl.owned.keys().map(String::as_str).collect();
+        assert_eq!(owned, BTreeSet::from(["S::get", "f"]));
+        let exempt: BTreeSet<&str> = obl.others.iter().map(String::as_str).collect();
+        assert_eq!(
+            exempt,
+            BTreeSet::from(["S::peek", "S::poke", "S::probe", "tst"])
+        );
+
+        let reported: BTreeSet<String> =
+            trout_verify::verify_workspace(&files, &[], &trout_check::VerifierPolicy::default())
+                .into_iter()
+                .map(|r| r.symbol)
+                .collect();
+        let reported: BTreeSet<&str> = reported.iter().map(String::as_str).collect();
+        assert_eq!(reported, BTreeSet::from(["S::get", "f"]));
+
+        let compiled = trout_mir::lower_to_mir("m", &files, &BTreeMap::new()).unwrap();
+        let with_tests = trout_mir::lower_to_mir_with_tests("m", &files, &BTreeMap::new()).unwrap();
+        for sym in &exempt {
+            let member = sym.rsplit("::").next().unwrap();
+            assert!(
+                compiled
+                    .functions
+                    .iter()
+                    .all(|f| !f.export_name.ends_with(member)),
+                "exempt `{sym}` is compiled into a non-test build"
+            );
+            assert!(
+                with_tests
+                    .functions
+                    .iter()
+                    .any(|f| f.export_name.ends_with(member)),
+                "`{sym}` is missing from the test build"
+            );
+        }
+        for sym in ["get", "trout_f", "raw"] {
+            assert!(
+                compiled
+                    .functions
+                    .iter()
+                    .any(|f| f.export_name.ends_with(sym)),
+                "`{sym}` is missing from the non-test build"
+            );
+        }
     }
 
     #[test]
