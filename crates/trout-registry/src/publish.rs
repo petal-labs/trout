@@ -1,0 +1,666 @@
+//! Staging for `trout publish`: which files ship, the publishable `trout.toml`, the
+//! deterministic archive, and the unsigned release record.
+//!
+//! Only an allowlist ships: the rewritten `trout.toml`, every `.tr` file covered by the
+//! source-tree hash, and top-level `README*`, `LICENSE*`, `NOTICE*` and `CHANGELOG*` files.
+//! Everything else is excluded by construction, so credentials and build output never ship.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use trout_check::manifest::{DependencySource, DependencySpec, TroutManifest};
+use trout_check::pkg::edit::upsert_dependency_in_toml;
+use trout_check::pkg::source::compute_tree_merkle_hash;
+use trout_check::pkg::workspace::{find_enclosing_workspace, resolve_workspace_dep_spec};
+
+use crate::archive::{ArchiveEntry, write_tar};
+use crate::error::{ErrorKind, Result, err};
+use crate::model::{Blob, Dependency, ProofCounts, ReleaseRecord};
+use crate::name::PackageName;
+
+/// The registry every published release and dependency belongs to.
+pub const PUBLIC_REGISTRY_ID: &str = "trout:public";
+
+const MANIFEST: &str = "trout.toml";
+
+/// Top-level file name prefixes that ship alongside the sources.
+const DOC_PREFIXES: &[&str] = &["README", "LICENSE", "NOTICE", "CHANGELOG"];
+
+/// Names skipped by the source-tree hash walk (and therefore never shipped as sources).
+const TREE_EXCLUDED: &[&str] = &[
+    ".git",
+    "target",
+    ".trout-cache",
+    "vendor",
+    "proofs",
+    "trout.lock",
+    "trout.lock.spec",
+];
+
+/// A package ready to publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub name: String,
+    pub version: String,
+    /// The shipped files, sorted by path; `trout.toml` is the rewritten manifest.
+    pub files: Vec<ArchiveEntry>,
+    /// Top-level names in the package directory that do not ship, sorted.
+    pub skipped: Vec<String>,
+    pub archive: Vec<u8>,
+    /// Lowercase hex SHA-256 of `archive`.
+    pub archive_sha256: String,
+    /// Registry dependencies from `[dependencies]`, sorted by name.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// Values the publisher derives by checking the extracted archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedSummary {
+    pub source_tree_hash: String,
+    pub spec_closure_hash: String,
+    pub effects: Vec<String>,
+    pub ffi: Vec<String>,
+    pub unverified: Vec<String>,
+    pub proof_counts: ProofCounts,
+    pub toolchain: String,
+    pub verifier_profile: String,
+}
+
+fn publish_err<T>(message: impl Into<String>) -> Result<T> {
+    err(ErrorKind::Publish, message)
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    fs::read_to_string(path)
+        .or_else(|e| publish_err(format!("cannot read `{}`: {e}", path.display())))
+}
+
+fn parse_manifest(src: &str, path: &Path) -> Result<TroutManifest> {
+    TroutManifest::parse_toml(src).or_else(|e| {
+        publish_err(format!(
+            "`{}` is invalid: error[{}]: {}",
+            path.display(),
+            e.code,
+            e.message
+        ))
+    })
+}
+
+/// The `[workspace.dependencies]` that `workspace = true` entries refer to: the package's
+/// own, if it is a workspace root, otherwise the enclosing workspace's.
+fn workspace_dependencies(
+    pkg_dir: &Path,
+    manifest: &TroutManifest,
+) -> Result<BTreeMap<String, DependencySpec>> {
+    if let Some(ws) = &manifest.workspace {
+        return Ok(ws.dependencies.clone());
+    }
+    let ws_path = find_enclosing_workspace(pkg_dir)
+        .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
+    let Some(ws_path) = ws_path else {
+        return Ok(BTreeMap::new());
+    };
+    let ws_manifest = parse_manifest(&read_text(&ws_path)?, &ws_path)?;
+    Ok(ws_manifest
+        .workspace
+        .map(|ws| ws.dependencies)
+        .unwrap_or_default())
+}
+
+/// Removes `[workspace]`, `[workspace.dependencies]` and `[workspace.dependencies.*]` tables.
+fn strip_workspace_tables(src: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut dropping = false;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            let header = trimmed.split('#').next().unwrap_or("").trim();
+            if let Some(name) = header.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+                let name = name.trim();
+                dropping = name == "workspace"
+                    || name == "workspace.dependencies"
+                    || name.starts_with("workspace.dependencies.");
+                if dropping {
+                    continue;
+                }
+            }
+        }
+        if !dropping {
+            out.push(line);
+        }
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+/// Returns the publishable form of `<pkg_dir>/trout.toml`.
+///
+/// Every dependency becomes a registry dependency: `workspace = true` entries take their
+/// `version` from `[workspace.dependencies]`, and `path` is dropped from entries that also
+/// pin a `version`. `allow_effects` is kept. Workspace tables are removed. A `path`-only or
+/// `git` dependency is machine-local and cannot be published.
+pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
+    let path = pkg_dir.join(MANIFEST);
+    let src = read_text(&path)?;
+    let manifest = parse_manifest(&src, &path)?;
+    if !manifest.has_package {
+        return publish_err(format!("`{}` has no `[package]` table", path.display()));
+    }
+    let ws_deps = workspace_dependencies(pkg_dir, &manifest)?;
+
+    let mut rewritten: Vec<(&str, DependencySpec)> = Vec::new();
+    let mut local: Vec<String> = Vec::new();
+    for (section, deps) in [
+        ("dependencies", &manifest.dependencies),
+        ("dev-dependencies", &manifest.dev_dependencies),
+    ] {
+        for spec in deps.values() {
+            let merged = resolve_workspace_dep_spec(spec, &ws_deps)
+                .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
+            let why = match (&merged.source, &merged.version) {
+                (DependencySource::Git { .. }, _) => Some("git"),
+                (DependencySource::Workspace, _) => Some("workspace"),
+                (_, None) => Some("path"),
+                (DependencySource::Path(_) | DependencySource::Registry, Some(_)) => None,
+            };
+            match why {
+                Some(kind) => local.push(format!("`{}` in `[{section}]` ({kind})", spec.alias)),
+                None => rewritten.push((
+                    section,
+                    DependencySpec {
+                        source: DependencySource::Registry,
+                        ..merged
+                    },
+                )),
+            }
+        }
+    }
+    if !local.is_empty() {
+        return publish_err(format!(
+            "cannot publish with machine-local dependency: {}; give each a registry `version`",
+            local.join(", ")
+        ));
+    }
+
+    let mut out = strip_workspace_tables(&src);
+    for (section, spec) in &rewritten {
+        out = upsert_dependency_in_toml(&out, section, spec);
+    }
+    Ok(out)
+}
+
+fn is_doc_file(name: &str) -> bool {
+    DOC_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn utf8_name(path: &Path) -> Result<&str> {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => Ok(n),
+        None => publish_err(format!("`{}` is not a UTF-8 file name", path.display())),
+    }
+}
+
+fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).or_else(|e| publish_err(format!("cannot read `{}`: {e}", path.display())))
+}
+
+fn sorted_children(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let listing = fs::read_dir(dir)
+        .or_else(|e| publish_err(format!("cannot read `{}`: {e}", dir.display())))?;
+    for entry in listing {
+        let entry =
+            entry.or_else(|e| publish_err(format!("cannot read `{}`: {e}", dir.display())))?;
+        out.push(entry.path());
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Collects the `.tr` files the source-tree hash covers, with the same exclusions.
+fn collect_sources(dir: &Path, rel: &str, out: &mut Vec<ArchiveEntry>) -> Result<()> {
+    for path in sorted_children(dir)? {
+        let name = utf8_name(&path)?;
+        if TREE_EXCLUDED.contains(&name) {
+            continue;
+        }
+        let child = if rel.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel}/{name}")
+        };
+        if path.is_dir() {
+            collect_sources(&path, &child, out)?;
+        } else if name.ends_with(".tr") {
+            out.push(ArchiveEntry {
+                contents: read_bytes(&path)?,
+                path: child,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Collects the shipped files of `pkg_dir`, builds the archive and the dependency list.
+pub fn stage(pkg_dir: &Path) -> Result<Staged> {
+    let manifest_text = rewrite_manifest(pkg_dir)?;
+    let manifest = parse_manifest(&manifest_text, &pkg_dir.join(MANIFEST))?;
+    PackageName::parse(&manifest.package_name)
+        .or_else(|e| publish_err(format!("cannot publish: {}", e.message)))?;
+    let root = pkg_dir
+        .canonicalize()
+        .or_else(|e| publish_err(format!("cannot open `{}`: {e}", pkg_dir.display())))?;
+    // Runs the tree walk's own checks, including symlinks that escape the package.
+    compute_tree_merkle_hash(&root)
+        .or_else(|e| publish_err(format!("error[{}]: {}", e.code, e.message)))?;
+
+    let mut files = vec![ArchiveEntry {
+        path: MANIFEST.to_string(),
+        contents: manifest_text.into_bytes(),
+    }];
+    collect_sources(&root, "", &mut files)?;
+    let mut skipped = Vec::new();
+    for path in sorted_children(&root)? {
+        let name = utf8_name(&path)?;
+        if name == MANIFEST {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)
+            .or_else(|e| publish_err(format!("cannot inspect `{}`: {e}", path.display())))?;
+        if is_doc_file(name) && meta.file_type().is_file() {
+            files.push(ArchiveEntry {
+                path: name.to_string(),
+                contents: read_bytes(&path)?,
+            });
+        }
+    }
+    let shipped_tops: BTreeSet<&str> = files
+        .iter()
+        .map(|f| f.path.split('/').next().unwrap_or(""))
+        .collect();
+    for path in sorted_children(&root)? {
+        let name = utf8_name(&path)?;
+        if !shipped_tops.contains(name) {
+            skipped.push(name.to_string());
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    skipped.sort();
+
+    let root_name = format!("{}-{}", manifest.package_name, manifest.version);
+    let archive = write_tar(&root_name, &files)?;
+    let archive_sha256 = trout_kernel::sha256_hex(&archive);
+
+    let mut dependencies: Vec<Dependency> = manifest
+        .dependencies
+        .values()
+        .map(|d| Dependency {
+            registry_id: PUBLIC_REGISTRY_ID.to_string(),
+            name: d.target_package_name().to_string(),
+            req: d.version.clone().unwrap_or_default(),
+        })
+        .collect();
+    dependencies.sort_by(|a, b| (&a.name, &a.req).cmp(&(&b.name, &b.req)));
+
+    Ok(Staged {
+        name: manifest.package_name,
+        version: manifest.version,
+        files,
+        skipped,
+        archive,
+        archive_sha256,
+        dependencies,
+    })
+}
+
+fn sorted_unique(list: &[String]) -> Vec<String> {
+    let set: BTreeSet<&String> = list.iter().collect();
+    set.into_iter().cloned().collect()
+}
+
+/// Builds the unsigned release record for a staged package and its derived summary.
+pub fn build_record(staged: &Staged, summary: &DerivedSummary) -> ReleaseRecord {
+    ReleaseRecord {
+        registry_id: PUBLIC_REGISTRY_ID.to_string(),
+        name: staged.name.clone(),
+        version: staged.version.clone(),
+        dependencies: staged.dependencies.clone(),
+        archive: Blob {
+            sha256: staged.archive_sha256.clone(),
+            size: staged.archive.len() as u64,
+        },
+        source_tree_hash: summary.source_tree_hash.clone(),
+        spec_closure_hash: summary.spec_closure_hash.clone(),
+        proof_manifest: None,
+        toolchain: summary.toolchain.clone(),
+        verifier_profile: summary.verifier_profile.clone(),
+        effects: sorted_unique(&summary.effects),
+        ffi: sorted_unique(&summary.ffi),
+        unverified: sorted_unique(&summary.unverified),
+        proof_counts: summary.proof_counts.clone(),
+    }
+}
+
+/// Checks that a signed record says exactly what the local build derived. The error names
+/// every differing field.
+pub fn compare_record(
+    record: &ReleaseRecord,
+    staged: &Staged,
+    summary: &DerivedSummary,
+) -> Result<()> {
+    let local = build_record(staged, summary);
+    let mut diffs: Vec<String> = Vec::new();
+    macro_rules! check {
+        ($($field:ident),* $(,)?) => {$(
+            if record.$field != local.$field {
+                diffs.push(format!(
+                    "`{}`: record has {:?}, local build has {:?}",
+                    stringify!($field),
+                    record.$field,
+                    local.$field
+                ));
+            }
+        )*};
+    }
+    check!(
+        registry_id,
+        name,
+        version,
+        dependencies,
+        archive,
+        source_tree_hash,
+        spec_closure_hash,
+        proof_manifest,
+        toolchain,
+        verifier_profile,
+        effects,
+        ffi,
+        unverified,
+        proof_counts,
+    );
+    if diffs.is_empty() {
+        Ok(())
+    } else {
+        publish_err(format!(
+            "signed release record for `{}@{}` differs from the local build: {}",
+            local.name,
+            local.version,
+            diffs.join("; ")
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+    use crate::model::{Blob, ProofCounts};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// A fresh, empty directory under the system temp dir owned by this test.
+    fn scratch(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("trout-publish-{}-{label}-{n}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    const APP_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nnet = { version = \"1.0.0\" }\n\n[verify]\nstrict = true\n";
+
+    fn populate(dir: &Path) {
+        write(&dir.join("trout.toml"), APP_TOML);
+        write(&dir.join("src/main.tr"), "fn main() -> Int { 0 }\n");
+        write(&dir.join("src/util/math.tr"), "fn one() -> Int { 1 }\n");
+        write(&dir.join("src/notes.md"), "not shipped\n");
+        write(&dir.join("README.md"), "# app\n");
+        write(&dir.join("LICENSE"), "MIT\n");
+        write(&dir.join(".env"), "TOKEN=secret\n");
+        write(
+            &dir.join("id_ed25519"),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+        );
+        write(&dir.join("target/x.tr"), "fn built() -> Int { 2 }\n");
+        write(&dir.join("notes.txt"), "private notes\n");
+    }
+
+    #[test]
+    fn stage_is_deterministic() {
+        let a = scratch("det-a");
+        let b = scratch("det-b");
+        populate(&a);
+        populate(&b);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        for rel in ["trout.toml", "src/main.tr", "README.md"] {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(b.join(rel))
+                .unwrap();
+            f.set_modified(old).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(b.join("src/main.tr"), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(b.join("LICENSE"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let sa = stage(&a).unwrap();
+        let sb = stage(&b).unwrap();
+        assert_eq!(sa.archive_sha256, sb.archive_sha256);
+        assert_eq!(sa.archive, sb.archive);
+        assert_eq!(sa.archive_sha256, trout_kernel::sha256_hex(&sa.archive));
+        assert_eq!(sa.name, "app");
+        assert_eq!(sa.version, "0.1.0");
+        fs::remove_dir_all(&a).unwrap();
+        fs::remove_dir_all(&b).unwrap();
+    }
+
+    #[test]
+    fn allowlist_excludes_secrets() {
+        let dir = scratch("allow");
+        populate(&dir);
+        let staged = stage(&dir).unwrap();
+        let paths: Vec<&str> = staged.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "LICENSE",
+                "README.md",
+                "src/main.tr",
+                "src/util/math.tr",
+                "trout.toml"
+            ]
+        );
+        assert_eq!(
+            staged.skipped,
+            [".env", "id_ed25519", "notes.txt", "target"]
+        );
+        for secret in [".env", "id_ed25519", "target/x.tr", "notes.txt"] {
+            assert!(!paths.contains(&secret), "{secret} must not ship");
+        }
+        // The archive holds exactly the staged files.
+        let root = format!("{}-{}", staged.name, staged.version);
+        let entries = crate::archive::read_tar(
+            &staged.archive,
+            &root,
+            &crate::archive::ArchiveLimits::DEFAULT,
+        )
+        .unwrap();
+        assert_eq!(entries, staged.files);
+        assert!(!staged.archive.windows(6).any(|w| w == b"secret"));
+        assert_eq!(
+            staged.dependencies,
+            [Dependency {
+                registry_id: "trout:public".into(),
+                name: "net".into(),
+                req: "1.0.0".into(),
+            }]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rewrite_workspace_and_path_deps() {
+        // A member of an enclosing workspace.
+        let ws = scratch("ws");
+        write(
+            &ws.join("trout.toml"),
+            "[workspace]\nmembers = [\"app\", \"util\"]\n\n[workspace.dependencies]\nutil = { version = \"1.2.0\", path = \"util\" }\n",
+        );
+        write(
+            &ws.join("app/trout.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nutil = { workspace = true, allow_effects = [\"IO\"] }\ncalc = { version = \"0.3.0\", path = \"../calc\" }\nnet = { version = \"1.0.0\" }\n\n[dev-dependencies.mock]\nversion = \"0.2.0\"\npath = \"../mock\"\n\n[verify]\nstrict = true\n",
+        );
+        let out = rewrite_manifest(&ws.join("app")).unwrap();
+        assert_eq!(
+            out,
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncalc = { version = \"0.3.0\" }\nnet = { version = \"1.0.0\" }\nutil = { version = \"1.2.0\", allow_effects = [\"IO\"] }\n\n[verify]\nstrict = true\n\n[dev-dependencies]\nmock = { version = \"0.2.0\" }\n"
+        );
+
+        // A package that is also its own workspace root: the workspace tables are dropped.
+        let root = scratch("wsroot");
+        write(
+            &root.join("trout.toml"),
+            "[package]\nname = \"lib\"\nversion = \"2.0.0\"\n\n[workspace]\nmembers = [\n  \"sub\",\n]\n\n[workspace.dependencies]\nfmt = { version = \"0.9.0\", path = \"fmt\" }\n\n[workspace.dependencies.log]\npackage = \"logger\"\nversion = \"0.1.0\"\npath = \"log\"\n\n[dependencies]\nfmt = { workspace = true }\nlog = { workspace = true }\n",
+        );
+        let out = rewrite_manifest(&root).unwrap();
+        assert_eq!(
+            out,
+            "[package]\nname = \"lib\"\nversion = \"2.0.0\"\n\n[dependencies]\nfmt = { version = \"0.9.0\" }\nlog = { package = \"logger\", version = \"0.1.0\" }\n"
+        );
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_machine_local_deps() {
+        let dir = scratch("local");
+        write(
+            &dir.join("trout.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nlocalonly = { path = \"../lp\" }\ngitdep = { git = \"https://example.com/g\", rev = \"abc123\" }\nok = { version = \"1.0.0\" }\n",
+        );
+        let e = rewrite_manifest(&dir).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        assert_eq!(e.code(), "E0520");
+        assert!(e.message.contains("machine-local"), "{}", e.message);
+        assert!(e.message.contains("`localonly`"), "{}", e.message);
+        assert!(e.message.contains("`gitdep`"), "{}", e.message);
+        assert!(!e.message.contains("`ok`"), "{}", e.message);
+        assert_eq!(stage(&dir).unwrap_err().kind, ErrorKind::Publish);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn summary() -> DerivedSummary {
+        DerivedSummary {
+            source_tree_hash: format!("sha256:{}", "a".repeat(64)),
+            spec_closure_hash: format!("sha256:{}", "b".repeat(64)),
+            effects: vec!["IO".into(), "FFI".into()],
+            ffi: vec!["z".into()],
+            unverified: vec![],
+            proof_counts: ProofCounts {
+                obligations: 10,
+                proved: 8,
+                trusted_exemptions: 1,
+            },
+            toolchain: "trout 0.3.0".into(),
+            verifier_profile: "default".into(),
+        }
+    }
+
+    #[test]
+    fn build_record_is_valid_and_round_trips() {
+        let dir = scratch("record");
+        populate(&dir);
+        let staged = stage(&dir).unwrap();
+        let record = build_record(&staged, &summary());
+        assert_eq!(record.registry_id, "trout:public");
+        assert_eq!(record.proof_manifest, None);
+        assert_eq!(record.effects, ["FFI", "IO"]);
+        assert_eq!(
+            record.archive,
+            Blob {
+                sha256: staged.archive_sha256.clone(),
+                size: staged.archive.len() as u64,
+            }
+        );
+        let reparsed = ReleaseRecord::parse(&record.to_bytes()).unwrap();
+        assert_eq!(reparsed, record);
+        compare_record(&record, &staged, &summary()).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compare_record_reports_all_fields() {
+        let dir = scratch("compare");
+        populate(&dir);
+        let staged = stage(&dir).unwrap();
+        let mut record = build_record(&staged, &summary());
+        record.registry_id = "trout:other".into();
+        record.name = "other".into();
+        record.version = "9.9.9".into();
+        record.dependencies.clear();
+        record.archive.size += 1;
+        record.source_tree_hash = format!("sha256:{}", "c".repeat(64));
+        record.spec_closure_hash = format!("sha256:{}", "d".repeat(64));
+        record.proof_manifest = Some(Blob {
+            sha256: "e".repeat(64),
+            size: 1,
+        });
+        record.toolchain = "trout 9".into();
+        record.verifier_profile = "fast".into();
+        record.effects = vec!["IO".into()];
+        record.ffi = vec![];
+        record.unverified = vec!["m".into()];
+        record.proof_counts.proved = 7;
+        let e = compare_record(&record, &staged, &summary()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish);
+        for field in [
+            "registry_id",
+            "name",
+            "version",
+            "dependencies",
+            "archive",
+            "source_tree_hash",
+            "spec_closure_hash",
+            "proof_manifest",
+            "toolchain",
+            "verifier_profile",
+            "effects",
+            "ffi",
+            "unverified",
+            "proof_counts",
+        ] {
+            assert!(
+                e.message.contains(&format!("`{field}`")),
+                "missing {field}: {}",
+                e.message
+            );
+        }
+
+        // Only the differing field is named.
+        let mut one = build_record(&staged, &summary());
+        one.toolchain = "trout 9".into();
+        let e = compare_record(&one, &staged, &summary()).unwrap_err();
+        assert!(e.message.contains("`toolchain`"));
+        assert!(!e.message.contains("`verifier_profile`"));
+        assert!(!e.message.contains("`name`"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

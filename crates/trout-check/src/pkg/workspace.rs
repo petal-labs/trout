@@ -1325,7 +1325,9 @@ impl PackageProvider for FsGitProvider {
     }
 }
 
-fn resolve_workspace_dep_spec(
+/// Merges a `workspace = true` dependency with its `[workspace.dependencies]` entry;
+/// other dependencies are returned unchanged.
+pub fn resolve_workspace_dep_spec(
     spec: &DependencySpec,
     ws_deps: &BTreeMap<String, DependencySpec>,
 ) -> Result<DependencySpec, ManifestError> {

@@ -45,6 +45,8 @@ pub enum ErrorKind {
     State,
     /// An archive is malformed, non-canonical, over a limit, or contains a disallowed entry.
     Archive,
+    /// A package cannot be published as-is, or a signed record disagrees with the local build.
+    Publish,
 }
 
 impl ErrorKind {
@@ -71,6 +73,7 @@ impl ErrorKind {
             Self::Transport => "E0517",
             Self::State => "E0518",
             Self::Archive => "E0519",
+            Self::Publish => "E0520",
         }
     }
 }
@@ -137,6 +140,7 @@ mod tests {
             ErrorKind::Transport,
             ErrorKind::State,
             ErrorKind::Archive,
+            ErrorKind::Publish,
         ];
         let mut codes: Vec<_> = kinds.iter().map(|k| k.code()).collect();
         codes.sort();

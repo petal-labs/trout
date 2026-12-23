@@ -15,6 +15,7 @@ pub mod error;
 pub mod json;
 pub mod model;
 pub mod name;
+pub mod publish;
 pub mod root;
 pub mod sig;
 pub mod sigstore;
