@@ -70,12 +70,17 @@ impl Engine<'_> {
         explicit: &[BracketItem],
         args: &[CallArg],
     ) -> Option<Types> {
+        let declared: Vec<_> = sig
+            .declared_generics()
+            .iter()
+            .filter(|g| !g.is_effect)
+            .collect();
         let params: Vec<_> = sig.generics.iter().filter(|g| !g.is_effect).collect();
-        if !explicit.is_empty() && params.len() != explicit.len() {
+        if !explicit.is_empty() && declared.len() != explicit.len() {
             return None;
         }
         let mut map = Types::new();
-        for (g, t) in params.iter().zip(explicit) {
+        for (g, t) in declared.iter().zip(explicit) {
             map.insert(g.name.clone(), type_argument(t)?.into());
         }
         let named = sig.params.iter().filter_map(|p| match p {

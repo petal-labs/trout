@@ -182,8 +182,11 @@ impl Formatter {
     }
 
     fn fmt_impl(&mut self, imp: &ImplDecl) {
-        self.out.push_str("impl ");
+        self.out.push_str("impl");
+        self.fmt_generics(&imp.generics);
+        self.out.push(' ');
         self.out.push_str(&imp.path.display_str());
+        self.fmt_type_args(&imp.path_args);
         if let Some(ft) = &imp.for_type {
             self.out.push_str(" for ");
             self.fmt_type(ft);
@@ -242,7 +245,7 @@ impl Formatter {
         }
         self.out.push_str("fn ");
         self.out.push_str(&sig.name);
-        self.fmt_generics(&sig.generics);
+        self.fmt_generics(sig.declared_generics());
         self.out.push('(');
         for (i, p) in sig.params.iter().enumerate() {
             if i > 0 {
@@ -407,6 +410,26 @@ impl Formatter {
         self.fmt_expr(&c.value);
     }
 
+    fn fmt_type_args(&mut self, args: &[TypeArg]) {
+        if args.is_empty() {
+            return;
+        }
+        self.out.push('[');
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            match a {
+                TypeArg::Type(ty) => self.fmt_type(ty),
+                TypeArg::Effect(e) => {
+                    self.out.push('!');
+                    self.out.push_str(&e.name);
+                }
+            }
+        }
+        self.out.push(']');
+    }
+
     fn fmt_type(&mut self, t: &TypeExpr) {
         match &t.kind {
             TypeKind::Named {
@@ -416,22 +439,7 @@ impl Formatter {
                 region,
             } => {
                 self.out.push_str(&path.display_str());
-                if !args.is_empty() {
-                    self.out.push('[');
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            self.out.push_str(", ");
-                        }
-                        match a {
-                            TypeArg::Type(ty) => self.fmt_type(ty),
-                            TypeArg::Effect(e) => {
-                                self.out.push('!');
-                                self.out.push_str(&e.name);
-                            }
-                        }
-                    }
-                    self.out.push(']');
-                }
+                self.fmt_type_args(args);
                 if let Some(m) = member {
                     self.out.push('.');
                     self.out.push_str(m);

@@ -118,9 +118,26 @@ pub enum SpecMemberKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImplDecl {
+    pub generics: Vec<GenericParam>,
     pub path: Path,
+    pub path_args: Vec<TypeArg>,
     pub for_type: Option<TypeExpr>,
     pub members: Vec<ImplMember>,
+}
+
+impl ImplDecl {
+    /// The type of `self` in both inherent and spec implementations.
+    pub fn receiver_type(&self) -> TypeExpr {
+        self.for_type.clone().unwrap_or_else(|| TypeExpr {
+            kind: TypeKind::Named {
+                path: self.path.clone(),
+                args: self.path_args.clone(),
+                member: None,
+                region: None,
+            },
+            span: self.path.span,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,12 +223,22 @@ pub struct ContractClause {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnSig {
     pub name: String,
+    /// All generics in scope, with parameters declared by this function first.
+    /// Consumers of standalone signatures (including verification) need the
+    /// enclosing impl's parameters even when the method declares none.
     pub generics: Vec<GenericParam>,
+    pub inherited_generics: usize,
     pub params: Vec<Param>,
     pub ret_type: Option<TypeExpr>,
     pub effects: Vec<EffectSpec>,
     pub contracts: Vec<ContractClause>,
     pub span: Span,
+}
+
+impl FnSig {
+    pub fn declared_generics(&self) -> &[GenericParam] {
+        &self.generics[..self.generics.len() - self.inherited_generics]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
