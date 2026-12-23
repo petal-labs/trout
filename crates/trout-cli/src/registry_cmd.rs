@@ -39,8 +39,8 @@ const USAGE: &str = "usage:\n\
     \x20 trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]\n\
     \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]\n\
     \x20 trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N\n\
-    \x20 trout registry refresh --feed DIR --expected-generation N\n\
-    \x20 trout registry generation --feed DIR\n\
+    \x20 trout registry refresh --feed DIR --expected-generation N [--expected-feed-digest D]\n\
+    \x20 trout registry generation --feed DIR   (prints the generation, then `feed-digest D`)\n\
     (apply and refresh sign with the index key in the TROUT_INDEX_KEY environment variable)";
 
 /// The environment variable holding the index key for `apply` and `refresh`.
@@ -688,28 +688,81 @@ fn apply_cmd(args: &[String]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Re-signs feed documents that are within half their lifetime of expiry.
+/// Re-signs feed documents that are within half their lifetime of expiry, or, after an
+/// index key rotation, every document (bound to `--expected-feed-digest`).
 fn refresh_cmd(args: &[String]) -> Result<(), Failure> {
     let cmd = "refresh";
-    let f = flags(args, cmd, &["--feed", "--expected-generation"])?;
+    let f = flags(
+        args,
+        cmd,
+        &["--feed", "--expected-generation", "--expected-feed-digest"],
+    )?;
     let feed_dir = Path::new(require(&f, "--feed", cmd)?);
     let expected = expected_generation(&f, cmd)?;
+    let digest = get(&f, "--expected-feed-digest");
     let key = admin::signing_key_from_env(INDEX_KEY_VAR)?;
-    if feed::refresh(feed_dir, &key, expected, SystemClock.now())? {
-        println!(
-            "refreshed; generation {}",
-            feed::current_generation(feed_dir)?
-        );
+    let report = feed::refresh_with_digest(feed_dir, &key, expected, digest, SystemClock.now())?;
+    if let Some(summary) = &report.rotation {
+        eprint!("{}", rotation_summary(summary));
+    }
+    if report.written {
+        println!("refreshed; generation {}", report.generation);
     } else {
         println!("nothing to refresh; generation {expected}");
     }
     Ok(())
 }
 
-/// Prints the generation of the feed's verified `registry.json`.
+/// The content a rotation re-sign put under the new index key, for review before the feed
+/// is published.
+fn rotation_summary(summary: &feed::RotationSummary) -> String {
+    let mut out = format!(
+        "re-signed with the index key of root version {} (was root version {}); review \
+         before publishing:\n",
+        summary.root, summary.previous_root
+    );
+    for list in &summary.lists {
+        out.push_str(&format!("package {}\n", list.name));
+        for o in &list.owners {
+            let until = o.not_after.map_or("open".to_string(), format_time);
+            out.push_str(&format!(
+                "  owner {} {} (issuer {}, from {} until {until})\n",
+                match o.kind {
+                    trout_registry::model::IdentityKind::Uri => "uri",
+                    trout_registry::model::IdentityKind::Email => "email",
+                },
+                o.identity,
+                o.issuer,
+                format_time(o.not_before)
+            ));
+        }
+        for v in &list.versions {
+            let yank = match (&v.yanked, &v.yank_reason) {
+                (true, Some(r)) => format!(" yanked: {r}"),
+                (true, None) => " yanked".to_string(),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "  version {} record sha256:{}{yank}\n",
+                v.version, v.record_sha256
+            ));
+        }
+    }
+    if summary.blob_routes.is_empty() {
+        out.push_str("blob_routes: none\n");
+    }
+    for (prefix, url) in &summary.blob_routes {
+        out.push_str(&format!("blob_route {prefix} -> {url}\n"));
+    }
+    out
+}
+
+/// Prints the generation of the feed's verified `registry.json`, then its feed digest
+/// (`trout_registry::feed::feed_digest`) as `feed-digest sha256:<hex>`.
 fn generation_cmd(args: &[String]) -> Result<(), Failure> {
     let f = flags(args, "generation", &["--feed"])?;
     let feed_dir = Path::new(require(&f, "--feed", "generation")?);
     println!("{}", feed::current_generation(feed_dir)?);
+    println!("feed-digest {}", feed::feed_digest(feed_dir)?);
     Ok(())
 }

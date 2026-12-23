@@ -351,7 +351,7 @@ root (threshold 1).
 ```text
 trout registry generation --feed DIR
 trout registry apply --feed DIR --registrations DIR --changes FILE --expected-generation N
-trout registry refresh --feed DIR --expected-generation N
+trout registry refresh --feed DIR --expected-generation N [--expected-feed-digest D]
 ```
 
 - **Exclusive.** A run holds the lock file `<feed>/../.feed-lock` from reading the feed
@@ -395,39 +395,68 @@ trout registry refresh --feed DIR --expected-generation N
 - **Claims.** After a successful `apply`, the CLI deletes `registrations/<name>.json` for
   each name the apply listed for the first time. It deletes the file only if it is a
   regular file inside `--registrations`.
+- **Feed digest.** `generation` prints two lines: the generation, then
+  `feed-digest sha256:<hex>`. The digest covers `registry.json` and every version list
+  under `index/` (not signatures or roots). Sort the documents by relative path in byte
+  order. For each one, write `<path>\n<lowercase hex SHA-256 of its bytes>\n`. The digest
+  is `sha256:` followed by the lowercase hex SHA-256 of the concatenation. `refresh
+  --expected-feed-digest D` recomputes it under the feed lock, over the exact bytes it
+  re-signs, and refuses with `Tampered` (writing nothing) unless they hash to `D`. On a
+  normal refresh the flag is optional; when given, it is checked.
 - **Index key rotation.** `apply` and `refresh` walk the feed's root chain the way a
   client does: `root/1.root.json` as the anchor, then each successor. The feed's signed
   documents normally verify under the current root's index keys. Right after a root that
   changes the index key, they verify only under the previous root's keys. They are
   accepted that way only when the previous root is the one the current root directly
-  succeeds in the verified chain, and when `registry.json` names an older root than the
-  current one. Documents signed by any other key are refused (`Signature`). In this state:
-  - `generation` still reports the generation, so the operator can refresh from it.
-  - `refresh` treats every signed document as due. It re-signs `registry.json` and every
-    version list with the new key in one write, each with its generation up by one.
-    Clients that cached the old signatures accept the new documents because the
-    generations went up.
+  succeeds in the verified chain, and when `registry.json` names exactly that previous
+  root's version. Documents signed by any other key are refused (`Signature`). In this
+  state:
+  - `generation` still reports the generation and the feed digest.
+  - `refresh` requires `--expected-feed-digest D`, and refuses (`Signature`) without it.
+    It treats every signed document as due. It re-signs `registry.json` and every version
+    list with the new key in one write, each with its generation up by one. Clients that
+    cached the old signatures accept the new documents because the generations went up.
+    It prints to stderr what it re-signed: each package with its owners and versions, and
+    the blob routes. Review that before publishing.
   - `apply` refuses (`Signature`) and changes nothing. Its message says to run `refresh`
     with the new key first. After the re-sign, apply from the generation `refresh` wrote.
+
+  **Trust assumption.** The re-sign puts whatever the old key signed under the new key.
+  Anyone who holds the old key and can write to the working copy before the refresh
+  could add version lists (squatting names), rewrite owners or versions, or change
+  `blob_routes`. The generation, `root_version` and expiry checks do not catch this. Only
+  the digest does, and only if `D` comes from a trusted copy:
+  - Take `D` from a working copy held since before the old key could have been exposed,
+    or check the copy against a known-good snapshot (for example a signed commit) first.
+  - Never re-sync the working copy from the feed host between the decision to rotate and
+    the refresh.
+  - If the rotation is because the index key was compromised, rebuild `D` from a trusted
+    commit made before the compromise, never from the current feed.
+  - If a rotation refresh crashes part-way, the working copy no longer hashes to `D`. Take
+    a new `D` from the same working copy only if it has stayed under your control.
 
   Between publishing the new root and the re-sign, clients refuse the feed, because its
   documents do not verify under the new root. So both go out together:
 
-  1. Generate the new index key (`trout registry keygen`). Write root `N + 1` naming it,
+  1. Run `trout registry generation --feed DIR` on the trusted working copy. Record the
+     generation `G` and the digest `D`.
+  2. Generate the new index key (`trout registry keygen`). Write root `N + 1` naming it,
      and sign it with a threshold of both the old and the new root keys
      (`trout registry root new | sign | check`).
-  2. In the feed's working copy, add `root/<N+1>.root.json` and its `.sig`. Do not
+  3. In the feed's working copy, add `root/<N+1>.root.json` and its `.sig`. Do not
      publish yet.
-  3. Run `trout registry generation --feed DIR` to read the current generation `G`.
   4. Run `TROUT_INDEX_KEY=<new key> trout registry refresh --feed DIR
-     --expected-generation G`. The old key is refused, because it is not an index key of
-     root `N + 1`.
-  5. Publish the new root and the re-signed documents in one change.
+     --expected-generation G --expected-feed-digest D`. The old key is refused, because it
+     is not an index key of root `N + 1`.
+  5. Review the summary on stderr. Then publish the new root and the re-signed documents
+     in one change.
   6. Retire the old index key.
 
   Rotate one root at a time. If two roots that each change the index key are published
   before a re-sign, the feed is still signed by root `N`'s key and root `N + 2` does not
-  directly succeed root `N`, so the feed is refused.
+  directly succeed root `N`, so the feed is refused. Likewise, if `registry.json` still
+  names an older root than the previous one, it is refused: refresh under each root
+  before publishing the next.
 
 `--changes FILE` is a canonical JSON array (§3) of change objects. Each object has exactly
 these fields; unknown and missing fields are refused:

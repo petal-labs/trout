@@ -1816,7 +1816,16 @@ mod admission {
         let generation = || {
             let out = registry(&s.base, &["generation", "--feed", &feed]);
             assert!(out.status.success(), "{}", stderr(&out));
-            stdout(&out)
+            let text = stdout(&out);
+            let (generation, digest) = text.split_once('\n').unwrap();
+            assert_eq!(
+                digest,
+                format!(
+                    "feed-digest {}\n",
+                    trout_registry::feed::feed_digest(&s.feed).unwrap()
+                )
+            );
+            format!("{generation}\n")
         };
         assert_eq!(generation(), "1\n");
         let index_path = s.feed.join("index/pu/b-/pub-demo.json");
@@ -1948,10 +1957,22 @@ mod admission {
         )
     }
 
+    /// The first line `trout registry generation` prints (the generation).
     fn feed_generation(s: &Setup) -> String {
+        format!("{}\n", generation_output(s).0)
+    }
+
+    /// `trout registry generation`: the generation and the `feed-digest` value.
+    fn generation_output(s: &Setup) -> (String, String) {
         let out = registry(&s.base, &["generation", "--feed", s.feed.to_str().unwrap()]);
         assert!(out.status.success(), "{}", stderr(&out));
-        stdout(&out)
+        let text = stdout(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let digest = lines[1]
+            .strip_prefix("feed-digest ")
+            .expect("feed-digest line");
+        (lines[0].to_string(), digest.to_string())
     }
 
     /// A client for the feed with a fresh state directory, anchored at root 1.
@@ -2121,6 +2142,85 @@ mod admission {
             let release = client.release(name, "0.1.0").unwrap();
             client.fetch_blob(&release.record.archive).unwrap();
         }
+        fs::remove_dir_all(&s.base).unwrap();
+    }
+
+    /// Ruling AH: after an index key rotation, `refresh` re-signs only with the digest
+    /// `generation` printed for the trusted working copy, and prints what it re-signed.
+    #[test]
+    fn rotation_refresh_cli_needs_the_feed_digest() {
+        let mut s = Setup::new("rotate-cli");
+        s.register("pub-demo", REPO);
+        let (record, archive) = synthetic(&s.fixture, "pub-demo", "0.1.0");
+        let dir = s.base.join("rel");
+        s.sign(&dir, &record, &archive, "v0.1.0");
+        let changes = release_changes(
+            &dir,
+            "release.record.json",
+            "release.sigstore.json",
+            "release.tar",
+            "pub-demo",
+            "v0.1.0",
+        );
+        let out = apply_changes(&s, &changes, "1");
+        assert!(out.status.success(), "{}", stderr(&out));
+        let (generation, digest) = generation_output(&s);
+        assert_eq!(generation, "2");
+
+        // Root 2 names a new index key (seed 11).
+        let new_key = trout_registry::testkit::ed_key(11);
+        s.fixture.rotate_root(None, |r| {
+            r.index_keys.keys = vec![trout_registry::testkit::ed_pub(&new_key)]
+        });
+        for rel in ["root/2.root.json", "root/2.root.json.sig"] {
+            fs::write(s.feed.join(rel), &s.fixture.files[rel]).unwrap();
+        }
+        assert_eq!(generation_output(&s), (generation, digest.clone()));
+        let feed = s.feed.to_str().unwrap().to_string();
+        let refresh = |extra: &[&str]| {
+            let mut args = vec!["refresh", "--feed", &feed, "--expected-generation", "2"];
+            args.extend_from_slice(extra);
+            registry_with_key(&s.base, Some(&seed_var(11)), &args)
+        };
+        let out = refresh(&[]);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("--expected-feed-digest"),
+            "{}",
+            stderr(&out)
+        );
+        let wrong = format!("sha256:{}", "0".repeat(64));
+        let out = refresh(&["--expected-feed-digest", &wrong]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("E0509"), "{}", stderr(&out));
+
+        let out = refresh(&["--expected-feed-digest", &digest]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out), "refreshed; generation 3\n");
+        let summary = stderr(&out);
+        assert!(summary.contains("package pub-demo\n"), "{summary}");
+        assert!(
+            summary.contains("  version 0.1.0 record sha256:"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!(
+                "  owner uri {} ",
+                trout_registry::intake::Registration {
+                    name: "pub-demo".into(),
+                    repository: REPO.into(),
+                    workflow: DEFAULT_WORKFLOW.into(),
+                    registered_at: 0,
+                }
+                .owner()
+                .identity
+            )),
+            "{summary}"
+        );
+        assert!(summary.contains("blob_routes: none\n"), "{summary}");
+        let mut client = feed_client(&s);
+        let release = client.release("pub-demo", "0.1.0").unwrap();
+        client.fetch_blob(&release.record.archive).unwrap();
         fs::remove_dir_all(&s.base).unwrap();
     }
 }

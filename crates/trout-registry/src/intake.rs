@@ -772,13 +772,25 @@ pub fn load_index(feed: &Path, root: &RootDoc, name: &str) -> Result<Option<Inde
         return Ok(None);
     };
     let sig = require_feed_file(feed, &format!("{path}.sig"))?;
+    verify_index(root, name, &path, &bytes, &sig).map(Some)
+}
+
+/// Verifies the version list `bytes` read from `path` with its `.sig` against `root`'s
+/// index keys, and checks its registry and name.
+pub(crate) fn verify_index(
+    root: &RootDoc,
+    name: &str,
+    path: &str,
+    bytes: &[u8],
+    sig: &[u8],
+) -> Result<IndexDoc> {
     verify_threshold(
         &format!("version list for `{name}`"),
-        &bytes,
-        &SigFile::parse(&sig)?,
+        bytes,
+        &SigFile::parse(sig)?,
         &root.index_keys,
     )?;
-    let index = IndexDoc::parse(&bytes)?;
+    let index = IndexDoc::parse(bytes)?;
     if index.registry_id != root.registry_id || index.name != name {
         return err(
             ErrorKind::Substitution,
@@ -788,7 +800,7 @@ pub fn load_index(feed: &Path, root: &RootDoc, name: &str) -> Result<Option<Inde
             ),
         );
     }
-    Ok(Some(index))
+    Ok(index)
 }
 
 // ---------------------------------------------------------------------------

@@ -29,7 +29,9 @@
 //! After a root that changes the index keys, the feed's documents verify only under the
 //! previous root's keys. [`refresh`] accepts them from that root alone (the one the current
 //! root directly succeeds in the verified chain) and re-signs every document with the new
-//! key in one write; [`apply`] refuses until then.
+//! key in one write, but only when the operator supplies the [`feed_digest`] of a trusted
+//! copy and the documents hash to it ([`refresh_with_digest`]); [`apply`] refuses until
+//! then.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -43,7 +45,7 @@ use crate::encoding::{FixedClock, UnixTime, format_time};
 use crate::error::{ErrorKind, RegistryError, Result, err};
 use crate::intake::{
     AdmitOutcome, Candidate, Registration, admit_signed, listed_names, load_feed_roots, load_index,
-    load_registration, read_feed_file, require_feed_file, validate_reason,
+    load_registration, read_feed_file, require_feed_file, validate_reason, verify_index,
 };
 use crate::json::{Value, parse_document};
 use crate::model::{Authorization, Blob, IndexDoc, RegistryDoc, ReleaseRecord, RootDoc};
@@ -230,8 +232,9 @@ enum Signer {
 /// index keys signed it. The signature must verify under `root`'s index keys or, failing
 /// that, under the index keys of `previous`, the root that `root` directly succeeds in the
 /// verified chain; any other signer is refused (`Signature`). A document only the
-/// previous keys signed must name an older root than `root`, since `root` took those keys
-/// out of service. Expiry is not checked, so an expired feed can still be refreshed.
+/// previous keys signed must name exactly the previous root's version: that root's index
+/// key wrote it while that root was current. Expiry is not checked, so an expired feed
+/// can still be refreshed.
 fn load_registry(
     feed: &Path,
     root: &RootDoc,
@@ -261,14 +264,15 @@ fn load_registry(
             ),
         );
     }
-    if signer == Signer::Previous && doc.root_version >= root.version {
+    if let (Signer::Previous, Some(prev)) = (signer, previous)
+        && doc.root_version != prev.version
+    {
         return err(
             ErrorKind::Signature,
             format!(
-                "registry.json names root version {}, but only the index keys of root \
-                 version {} signed it",
-                doc.root_version,
-                root.version - 1
+                "registry.json is signed only by the index keys of root version {0}, so it \
+                 must name root version {0}; it names {1}",
+                prev.version, doc.root_version
             ),
         );
     }
@@ -372,17 +376,74 @@ fn open(feed: &Path, key: &SigningKey, expected_generation: u64, now: UnixTime) 
     })
 }
 
-/// A version list from the base feed, verified against the current root's index keys or,
-/// while `registry.json` is still signed by the previous root's keys, against either:
-/// a re-sign that crashed part-way leaves some lists under each.
-fn load_list(base: &Base, name: &str) -> Result<Option<IndexDoc>> {
-    match (load_index(&base.feed, &base.root, name), &base.previous) {
+/// A version list's bytes read from `path`, verified against the current root's index
+/// keys or, while `registry.json` is still signed by the previous root's keys, against
+/// either: a re-sign that crashed part-way leaves some lists under each.
+fn verify_list(base: &Base, name: &str, path: &str, bytes: &[u8], sig: &[u8]) -> Result<IndexDoc> {
+    match (
+        verify_index(&base.root, name, path, bytes, sig),
+        &base.previous,
+    ) {
         (Err(e), Some(prev))
             if e.kind == ErrorKind::Signature && base.signer == Signer::Previous =>
         {
-            load_index(&base.feed, prev, name)
+            verify_index(prev, name, path, bytes, sig)
         }
         (result, _) => result,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feed digest
+// ---------------------------------------------------------------------------
+
+/// The digest of a set of signed documents keyed by relative path: SHA-256 over, for each
+/// document in byte order of its path, `<path>\n<lowercase hex SHA-256 of its bytes>\n`,
+/// written `sha256:<lowercase hex>`.
+fn digest_of(docs: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut text = Vec::new();
+    for (path, bytes) in docs {
+        text.extend_from_slice(path.as_bytes());
+        text.push(b'\n');
+        text.extend_from_slice(trout_kernel::sha256_hex(bytes).as_bytes());
+        text.push(b'\n');
+    }
+    format!("sha256:{}", trout_kernel::sha256_hex(&text))
+}
+
+/// The feed digest: [`digest_of`] over `registry.json` and every version list under
+/// `index/` (signatures and roots are not included). It names exactly the content a
+/// refresh re-signs, so an operator who takes it from a trusted working copy can bind a
+/// rotation re-sign to that content (see [`refresh_with_digest`]). Read-only and unlocked:
+/// [`refresh_with_digest`] recomputes it under the feed lock.
+pub fn feed_digest(feed: &Path) -> Result<String> {
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        REGISTRY_PATH.to_string(),
+        require_feed_file(feed, REGISTRY_PATH)?,
+    );
+    for name in listed_names(feed)? {
+        let path = PackageName::parse(&name)?.index_path();
+        let bytes = require_feed_file(feed, &path)?;
+        docs.insert(path, bytes);
+    }
+    Ok(digest_of(&docs))
+}
+
+/// Checks the form `sha256:<64 lowercase hex>`.
+fn check_digest_form(digest: &str) -> Result<()> {
+    let ok = digest.strip_prefix("sha256:").is_some_and(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    if ok {
+        Ok(())
+    } else {
+        err(
+            ErrorKind::Schema,
+            format!("the expected feed digest `{digest}` is not `sha256:<64 lowercase hex>`"),
+        )
     }
 }
 
@@ -817,22 +878,104 @@ fn apply_hooked(
 /// `registry.json` are re-signed with `key` (an index key of the current root) in this one
 /// write, each with generation + 1, so clients that saw the old signatures accept the new
 /// ones. Documents signed by any other key are refused.
+///
+/// `refresh` never re-signs a feed signed by the previous root's key: that needs the
+/// operator's feed digest, through [`refresh_with_digest`].
 pub fn refresh(
     feed: &Path,
     key: &SigningKey,
     expected_generation: u64,
     now: UnixTime,
 ) -> Result<bool> {
+    refresh_with_digest(feed, key, expected_generation, None, now).map(|r| r.written)
+}
+
+/// What a [`refresh_with_digest`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshReport {
+    /// Whether anything was written.
+    pub written: bool,
+    /// The `registry.json` generation afterwards.
+    pub generation: u64,
+    /// Set when this refresh re-signed a feed signed by the previous root's index key.
+    pub rotation: Option<RotationSummary>,
+}
+
+/// The content a rotation re-sign put under the new index key, for the operator to review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotationSummary {
+    /// The root whose index key signed the documents before.
+    pub previous_root: u64,
+    /// The current root, whose index key signed them now.
+    pub root: u64,
+    /// Every version list as re-signed, by package name.
+    pub lists: Vec<IndexDoc>,
+    /// `registry.json`'s blob routes as re-signed.
+    pub blob_routes: BTreeMap<String, String>,
+}
+
+/// [`refresh`], bound to the operator's feed digest (see [`feed_digest`]).
+///
+/// When `registry.json` is signed by the previous root's index key (an index key
+/// rotation), `expected_digest` is required: anyone holding the retired key could have
+/// added or rewritten documents, and this re-sign would carry them under the new key. The
+/// digest must come from a trusted copy of the feed. Without it, the refresh is refused
+/// (`Signature`); if the documents read under the feed lock do not hash to it, the refresh
+/// is refused (`Tampered`) and nothing is written. On any other refresh `expected_digest`
+/// is optional and, when given, checked the same way.
+pub fn refresh_with_digest(
+    feed: &Path,
+    key: &SigningKey,
+    expected_generation: u64,
+    expected_digest: Option<&str>,
+    now: UnixTime,
+) -> Result<RefreshReport> {
+    if let Some(d) = expected_digest {
+        check_digest_form(d)?;
+    }
     let base = open(feed, key, expected_generation, now)?;
     let rotated = base.signer == Signer::Previous;
-    let mut lists = Vec::new();
+    // The exact bytes verified here are the ones digested and re-signed.
+    let mut docs = BTreeMap::new();
+    docs.insert(REGISTRY_PATH.to_string(), base.registry_bytes.clone());
+    let mut all = Vec::new();
     for name in listed_names(&base.feed)? {
-        let Some(mut idx) = load_list(&base, &name)? else {
+        let path = PackageName::parse(&name)?.index_path();
+        let bytes = require_feed_file(&base.feed, &path)?;
+        let sig = require_feed_file(&base.feed, &format!("{path}.sig"))?;
+        all.push(verify_list(&base, &name, &path, &bytes, &sig)?);
+        docs.insert(path, bytes);
+    }
+    let digest = digest_of(&docs);
+    match expected_digest {
+        None if rotated => {
             return err(
-                ErrorKind::Transport,
-                format!("the version list of `{name}` disappeared while refreshing"),
+                ErrorKind::Signature,
+                format!(
+                    "the feed is signed by the index key of root version {}, which root \
+                     version {} replaced; re-signing it needs `--expected-feed-digest D`, \
+                     where D is what `trout registry generation` printed for a trusted copy \
+                     of the feed: a working copy held before the old key could have been \
+                     exposed, or one checked against a known-good snapshot (never a fresh \
+                     copy from the feed host)",
+                    base.root.version - 1,
+                    base.root.version
+                ),
             );
-        };
+        }
+        Some(d) if d != digest => {
+            return err(
+                ErrorKind::Tampered,
+                format!(
+                    "the feed's documents hash to {digest}, not the expected {d}; nothing was \
+                     re-signed"
+                ),
+            );
+        }
+        _ => {}
+    }
+    let mut lists = Vec::new();
+    for mut idx in all {
         if rotated || due(idx.expires, now, INDEX_LIFETIME) {
             idx.generation = next_generation(&idx.name, idx.generation)?;
             idx.expires = expiry(now, INDEX_LIFETIME)?;
@@ -843,7 +986,11 @@ pub fn refresh(
         || due(base.registry.expires, now, REGISTRY_LIFETIME)
         || base.registry.root_version < base.root.version;
     if lists.is_empty() && !registry_due {
-        return Ok(false);
+        return Ok(RefreshReport {
+            written: false,
+            generation: expected_generation,
+            rotation: None,
+        });
     }
     let doc = next_registry(&base, now)?;
     let mut plan = Plan::new(doc.generation);
@@ -852,7 +999,17 @@ pub fn refresh(
     }
     plan.registry(&doc, key);
     commit(&base, &plan, now, &Hooks::default())?;
-    Ok(true)
+    let rotation = rotated.then(|| RotationSummary {
+        previous_root: base.root.version - 1,
+        root: base.root.version,
+        lists: plan.lists.clone(),
+        blob_routes: doc.blob_routes.clone(),
+    });
+    Ok(RefreshReport {
+        written: true,
+        generation: doc.generation,
+        rotation,
+    })
 }
 
 // ---------------------------------------------------------------------------

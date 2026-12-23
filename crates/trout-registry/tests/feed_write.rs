@@ -11,7 +11,8 @@ use trout_registry::ErrorKind;
 use trout_registry::client::RegistryClient;
 use trout_registry::encoding::{FixedClock, UnixTime};
 use trout_registry::feed::{
-    ApplyFault, Change, apply, apply_with_fault, current_generation, load_changes, refresh,
+    ApplyFault, Change, apply, apply_with_fault, current_generation, feed_digest, load_changes,
+    refresh, refresh_with_digest,
 };
 use trout_registry::intake::{Candidate, DEFAULT_WORKFLOW, GITHUB_ISSUER, Registration};
 use trout_registry::model::{Authorization, IdentityKind, IndexDoc, RegistryDoc};
@@ -792,10 +793,13 @@ fn index_key_rotation_resigns_the_whole_feed() {
         client.resolve("trout-json-extra").unwrap();
     }
     let lists_before = all_lists(&env);
+    // The operator takes the digest from the trusted working copy before rotating.
+    let digest = feed_digest(&env.feed).unwrap();
     let new_key = ed_key(11);
     rotate_index_key(&mut env, &new_key);
-    // The operator can still read the generation to refresh from.
+    // The operator can still read the generation and the digest to refresh from.
     assert_eq!(current_generation(&env.feed).unwrap(), 1);
+    assert_eq!(feed_digest(&env.feed).unwrap(), digest);
 
     // apply refuses until the feed is re-signed, and says what to run.
     let before = env.snapshot();
@@ -809,8 +813,26 @@ fn index_key_rotation_resigns_the_whole_feed() {
     assert_eq!(env.snapshot(), before);
     assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
 
-    // refresh with the new key re-signs every document, due or not, in one write.
-    assert!(refresh(&env.feed, &new_key, 1, now()).unwrap());
+    // Re-signing needs the operator's digest: without it, or with a wrong one, refused.
+    let e = refresh(&env.feed, &new_key, 1, now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert!(e.message.contains("--expected-feed-digest"), "{e}");
+    assert!(e.message.contains("trusted"), "{e}");
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    let e = refresh_with_digest(&env.feed, &new_key, 1, Some(&wrong), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Tampered, "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+
+    // With it, refresh re-signs every document, due or not, in one write.
+    let report = refresh_with_digest(&env.feed, &new_key, 1, Some(&digest), now()).unwrap();
+    assert!(report.written);
+    assert_eq!(report.generation, 2);
+    let summary = report.rotation.expect("a rotation summary");
+    assert_eq!((summary.previous_root, summary.root), (1, 2));
+    let names: Vec<&str> = summary.lists.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, vec!["trout-http", "trout-json-extra"]);
+    assert!(summary.blob_routes.is_empty());
     let registry = env.registry();
     assert_eq!((registry.generation, registry.root_version), (2, 2));
     for (name, old) in &lists_before {
@@ -979,9 +1001,163 @@ fn rotation_resign_resumes_after_a_crash() {
     )
     .unwrap();
     assert_eq!(current_generation(&env.feed).unwrap(), 1);
-    assert!(refresh(&env.feed, &new_key, 1, now()).unwrap());
+    // The operator's own crashed run made this state: its digest comes from the same
+    // working copy, never from the feed host.
+    let digest = feed_digest(&env.feed).unwrap();
+    assert!(
+        refresh_with_digest(&env.feed, &new_key, 1, Some(&digest), now())
+            .unwrap()
+            .written
+    );
     assert_eq!(env.index("trout-http").generation, http.generation + 1);
     let mut client = env.client(now());
     client.release("trout-http", "0.3.0").unwrap();
     client.resolve("trout-json-extra").unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Ruling AH: rotation re-signing is bound to an operator-supplied feed digest
+// ---------------------------------------------------------------------------
+
+/// Re-signs `rel` with `key` after `edit`ing its version list.
+fn rewrite_list(
+    env: &Env,
+    name: &str,
+    key: &ed25519_dalek::SigningKey,
+    edit: impl FnOnce(&mut IndexDoc),
+) {
+    let path = PackageName::parse(name).unwrap().index_path();
+    let mut idx = env.index(name);
+    edit(&mut idx);
+    let bytes = idx.to_bytes();
+    fs::write(env.feed.join(&path), &bytes).unwrap();
+    fs::write(
+        env.feed.join(format!("{path}.sig")),
+        sign_doc(&bytes, &[key]),
+    )
+    .unwrap();
+}
+
+#[test]
+fn rotation_refuses_lists_added_with_the_old_key_after_the_digest() {
+    let mut env = Env::new("rotate-squat");
+    let digest = feed_digest(&env.feed).unwrap();
+    let new_key = ed_key(11);
+    rotate_index_key(&mut env, &new_key);
+    // The leaked old key squats a name in the working copy before the refresh.
+    let squat = IndexDoc {
+        name: "trout-squat".into(),
+        generation: 1,
+        ..env.index("trout-json-extra")
+    };
+    let path = PackageName::parse("trout-squat").unwrap().index_path();
+    let bytes = squat.to_bytes();
+    fs::create_dir_all(env.feed.join(&path).parent().unwrap()).unwrap();
+    fs::write(env.feed.join(&path), &bytes).unwrap();
+    fs::write(
+        env.feed.join(format!("{path}.sig")),
+        sign_doc(&bytes, &[&index_key()]),
+    )
+    .unwrap();
+    let before = env.snapshot();
+    let e = refresh_with_digest(&env.feed, &new_key, 1, Some(&digest), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Tampered, "{e}");
+    assert_eq!(env.snapshot(), before);
+    assert!(env.leftovers().is_empty(), "{:?}", env.leftovers());
+}
+
+#[test]
+fn rotation_refuses_owners_rewritten_with_the_old_key() {
+    let mut env = Env::new("rotate-owners");
+    let digest = feed_digest(&env.feed).unwrap();
+    let new_key = ed_key(11);
+    rotate_index_key(&mut env, &new_key);
+    rewrite_list(&env, "trout-http", &index_key(), |idx| {
+        idx.owners[0].identity = workflow_identity("mallory/trout-http", "v*");
+    });
+    let before = env.snapshot();
+    let e = refresh_with_digest(&env.feed, &new_key, 1, Some(&digest), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Tampered, "{e}");
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn rotation_resigns_an_expired_old_key_list() {
+    let mut env = Env::new("rotate-expired");
+    env.fixture.write_index("trout-json-extra", now() - DAY);
+    env.fixture.write_to(&env.feed).unwrap();
+    let digest = feed_digest(&env.feed).unwrap();
+    let new_key = ed_key(11);
+    rotate_index_key(&mut env, &new_key);
+    let old = env.index("trout-json-extra");
+    assert!(old.expires < now());
+    assert!(
+        refresh_with_digest(&env.feed, &new_key, 1, Some(&digest), now())
+            .unwrap()
+            .written
+    );
+    let new = env.index("trout-json-extra");
+    assert_eq!(new.generation, old.generation + 1);
+    assert_eq!(new.expires, now() + 30 * DAY);
+    env.client(now()).resolve("trout-json-extra").unwrap();
+}
+
+#[test]
+fn rotation_needs_registry_to_name_the_previous_root_exactly() {
+    // Root 2 keeps the index key, root 3 changes it; registry.json (old key) still names
+    // root 1, not root 2, so it is not the predecessor's document.
+    let mut env = Env::new("rotate-stale-root");
+    env.fixture.rotate_root(None, |_| {});
+    for rel in ["root/2.root.json", "root/2.root.json.sig"] {
+        fs::write(env.feed.join(rel), &env.fixture.files[rel]).unwrap();
+    }
+    let new_key = ed_key(11);
+    rotate_index_key(&mut env, &new_key);
+    let digest = feed_digest(&env.feed).unwrap();
+    let before = env.snapshot();
+    let e = refresh_with_digest(&env.feed, &new_key, 1, Some(&digest), now()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Signature, "{e}");
+    assert!(e.message.contains("root version 2"), "{e}");
+    assert_eq!(env.snapshot(), before);
+}
+
+#[test]
+fn a_normal_refresh_checks_a_given_digest() {
+    let env = Env::new("refresh-digest");
+    // The fixture's registry.json expires on 2027-01-31: due from 2027-01-28.
+    let later = now() + 38 * DAY;
+    let before = env.snapshot();
+    let wrong = format!("sha256:{}", "1".repeat(64));
+    let e = refresh_with_digest(&env.feed, &index_key(), 1, Some(&wrong), later).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Tampered, "{e}");
+    let e = refresh_with_digest(&env.feed, &index_key(), 1, Some("sha256:zz"), later).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema, "{e}");
+    assert_eq!(env.snapshot(), before);
+    let digest = feed_digest(&env.feed).unwrap();
+    let report = refresh_with_digest(&env.feed, &index_key(), 1, Some(&digest), later).unwrap();
+    assert!(report.written && report.rotation.is_none());
+    assert_eq!(report.generation, 2);
+    // Optional on a normal refresh.
+    assert!(refresh(&env.feed, &index_key(), 2, later + 8 * DAY).unwrap());
+}
+
+#[test]
+fn feed_digest_encoding_is_documented() {
+    // sha256 over "<path>\n<hex sha256 of bytes>\n" per document, sorted by path.
+    let env = Env::new("digest-encoding");
+    let mut text = String::new();
+    let mut paths = vec![
+        "registry.json".to_string(),
+        PackageName::parse("trout-http").unwrap().index_path(),
+        PackageName::parse("trout-json-extra").unwrap().index_path(),
+    ];
+    paths.sort();
+    for p in paths {
+        let bytes = fs::read(env.feed.join(&p)).unwrap();
+        text.push_str(&format!("{p}\n{}\n", trout_kernel::sha256_hex(&bytes)));
+    }
+    assert_eq!(
+        feed_digest(&env.feed).unwrap(),
+        format!("sha256:{}", trout_kernel::sha256_hex(text.as_bytes()))
+    );
 }
