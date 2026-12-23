@@ -64,9 +64,298 @@ pub fn mul_add(x: f64, y: f64, z: f64) -> f64 {
     canonical(core::mul_add(x, y, z))
 }
 
+fn with_sign(mag: u64, negative: bool) -> f64 {
+    if negative {
+        core::from_bits((mag +% (i64::MIN as u64)) as i64)
+    } else {
+        core::from_bits(mag as i64)
+    }
+}
+
+pub fn trunc(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if mag == 0 || mag == INFINITY_BITS {
+        return x
+    }
+    let mag_u = mag as u64
+    let exp = (mag_u >> 52) as i64
+    let e = exp - 1023
+    if e >= 52 {
+        return x
+    }
+    let neg = bits < 0
+    if e < 0 {
+        return if neg {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    let shift = (52 - e) as u64
+    let trunc_mag = (mag_u >> shift) << shift
+    with_sign(trunc_mag, neg)
+}
+
+pub fn floor(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if mag == 0 || mag == INFINITY_BITS {
+        return x
+    }
+    let mag_u = mag as u64
+    let exp = (mag_u >> 52) as i64
+    let e = exp - 1023
+    if e >= 52 {
+        return x
+    }
+    let neg = bits < 0
+    if e < 0 {
+        return if neg {
+            -1.0
+        } else {
+            0.0
+        }
+    }
+    let shift = (52 - e) as u64
+    let trunc_mag = (mag_u >> shift) << shift
+    let frac = mag_u -% trunc_mag
+    let res_mag = if neg && frac != 0 {
+        trunc_mag +% ((1 as u64) << shift)
+    } else {
+        trunc_mag
+    }
+    with_sign(res_mag, neg)
+}
+
+pub fn ceil(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if mag == 0 || mag == INFINITY_BITS {
+        return x
+    }
+    let mag_u = mag as u64
+    let exp = (mag_u >> 52) as i64
+    let e = exp - 1023
+    if e >= 52 {
+        return x
+    }
+    let neg = bits < 0
+    if e < 0 {
+        return if neg {
+            core::from_bits(i64::MIN)
+        } else {
+            1.0
+        }
+    }
+    let shift = (52 - e) as u64
+    let trunc_mag = (mag_u >> shift) << shift
+    let frac = mag_u -% trunc_mag
+    let res_mag = if !neg && frac != 0 {
+        trunc_mag +% ((1 as u64) << shift)
+    } else {
+        trunc_mag
+    }
+    with_sign(res_mag, neg)
+}
+
+// Rounds to the nearest integer, with halfway cases rounded away from zero.
+pub fn round(x: f64) -> f64 {
+    let bits = core::bits(x)
+    let mag = magnitude(bits)
+    if mag > INFINITY_BITS {
+        return core::from_bits(NAN_BITS)
+    }
+    if mag == 0 || mag == INFINITY_BITS {
+        return x
+    }
+    let mag_u = mag as u64
+    let exp = (mag_u >> 52) as i64
+    let e = exp - 1023
+    if e >= 52 {
+        return x
+    }
+    let neg = bits < 0
+    if e < 0 {
+        if e == -1 {
+            return if neg {
+                -1.0
+            } else {
+                1.0
+            }
+        }
+        return if neg {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    let shift = (52 - e) as u64
+    let trunc_mag = (mag_u >> shift) << shift
+    let frac = mag_u -% trunc_mag
+    let half = (1 as u64) << ((51 - e) as u64)
+    let res_mag = if frac >= half {
+        trunc_mag +% ((1 as u64) << shift)
+    } else {
+        trunc_mag
+    }
+    with_sign(res_mag, neg)
+}
+
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if is_nan(x) || is_nan(lo) || is_nan(hi) {
+        return core::from_bits(NAN_BITS)
+    }
+    min(max(x, lo), hi)
+}
+
+pub fn signum(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if core::bits(x) < 0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+pub fn min_i64(a: i64, b: i64) -> i64
+  ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64
+  ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64
+  req lo <= hi
+  ens ret >= lo && ret <= hi
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+pub fn abs_i64(x: i64) -> i64
+  req x > -9223372036854775807 - 1
+  ens ret >= 0 && (ret == x || ret == -x)
+{
+    if x < 0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn abs_u64(x: i64) -> u64 {
+    if x < 0 {
+        (0 -% x) as u64
+    } else {
+        x as u64
+    }
+}
+
+// Computes the greatest common divisor of `|a|` and `|b|` using unsigned magnitudes.
+pub fn gcd(a: i64, b: i64) -> i64 {
+    let mut x = abs_u64(a)
+    let mut y = abs_u64(b)
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x as i64
+}
+
 @test
 fn math_edges() {
     assert(is_nan(sqrt(-1.0)))
     assert(is_finite(mul_add(2.0, 3.0, 1.0)))
     assert_eq(core::bits(canonical(sqrt(-1.0))), 9221120237041090560)
+}
+
+@test
+fn ieee_rounding_clamp_and_signum() {
+    let neg_zero = core::from_bits(i64::MIN)
+    let pos_inf = core::from_bits(INFINITY_BITS)
+    let neg_inf = core::from_bits(INFINITY_BITS +% i64::MIN)
+    let non_canon_nan = core::from_bits(INFINITY_BITS + 1)
+    assert_eq(core::bits(floor(neg_zero)), i64::MIN)
+    assert_eq(core::bits(ceil(neg_zero)), i64::MIN)
+    assert_eq(core::bits(trunc(neg_zero)), i64::MIN)
+    assert_eq(core::bits(round(neg_zero)), i64::MIN)
+    assert_eq(core::bits(floor(non_canon_nan)), NAN_BITS)
+    assert_eq(core::bits(ceil(non_canon_nan)), NAN_BITS)
+    assert_eq(core::bits(trunc(non_canon_nan)), NAN_BITS)
+    assert_eq(core::bits(round(non_canon_nan)), NAN_BITS)
+    assert_eq(core::bits(clamp(non_canon_nan, 0.0, 1.0)), NAN_BITS)
+    assert_eq(core::bits(signum(non_canon_nan)), NAN_BITS)
+    assert_eq(core::bits(floor(pos_inf)), core::bits(pos_inf))
+    assert_eq(core::bits(ceil(neg_inf)), core::bits(neg_inf))
+    assert_eq(floor(2.7), 2.0)
+    assert_eq(floor(-2.1), -3.0)
+    assert_eq(floor(-0.1), -1.0)
+    assert_eq(ceil(2.1), 3.0)
+    assert_eq(ceil(-2.9), -2.0)
+    assert_eq(core::bits(ceil(-0.1)), i64::MIN)
+    assert_eq(trunc(2.9), 2.0)
+    assert_eq(trunc(-2.9), -2.0)
+    assert_eq(core::bits(trunc(-0.9)), i64::MIN)
+    assert_eq(round(0.5), 1.0)
+    assert_eq(round(-0.5), -1.0)
+    assert_eq(round(2.5), 3.0)
+    assert_eq(round(-2.5), -3.0)
+    // 0.49999999999999994 (0x3fdfffffffffffff) must round to 0.0, not 1.0.
+    let just_below_half = core::from_bits(4602678819172646911)
+    assert_eq(core::bits(round(just_below_half)), 0)
+    assert_eq(core::bits(round(-just_below_half)), i64::MIN)
+    assert_eq(clamp(5.0, 0.0, 3.0), 3.0)
+    assert_eq(clamp(-2.0, 0.0, 3.0), 0.0)
+    assert_eq(clamp(1.5, 0.0, 3.0), 1.5)
+    assert_eq(signum(0.0), 1.0)
+    assert_eq(signum(neg_zero), -1.0)
+    assert_eq(signum(pos_inf), 1.0)
+    assert_eq(signum(neg_inf), -1.0)
+}
+
+@test
+fn integer_helpers() {
+    assert_eq(min_i64(-5, 3), -5)
+    assert_eq(max_i64(-5, 3), 3)
+    assert_eq(clamp_i64(10, 0, 5), 5)
+    assert_eq(clamp_i64(-3, 0, 5), 0)
+    assert_eq(clamp_i64(3, 0, 5), 3)
+    assert_eq(abs_i64(-42), 42)
+    assert_eq(abs_i64(0), 0)
+    assert_eq(abs_i64(9223372036854775807), 9223372036854775807)
+    assert_eq(gcd(48, 18), 6)
+    assert_eq(gcd(-48, 18), 6)
+    assert_eq(gcd(0, 7), 7)
+    assert_eq(gcd(0, 0), 0)
 }

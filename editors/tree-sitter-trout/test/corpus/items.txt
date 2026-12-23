@@ -325,3 +325,42 @@ pub fn box_dyn(mut p: @stack) -> Result[Box[dyn Scorer] @p, PoolFull] ! Alloc(p)
               (struct_literal_field
                 name: (identifier)
                 value: (integer_literal)))))))))
+
+==================
+Generic Impl Blocks
+==================
+
+impl[T] Vec[T] {
+    pub fn len(self) -> i64 {
+        self.len
+    }
+}
+
+---
+
+(source_file
+  (impl_declaration
+    generics: (generic_parameters
+      (generic_parameter
+        name: (identifier)))
+    target: (path
+      (identifier))
+    arguments: (type_arguments
+      (type_argument
+        (named_type
+          path: (type_identifier))))
+    body: (impl_body
+      (function_declaration
+        (visibility)
+        (function_signature
+          name: (identifier)
+          parameters: (parameter_list
+            (parameter
+              (self_parameter)))
+          return_type: (named_type
+            path: (type_identifier)))
+        body: (block
+          (expression_statement
+            (field_expression
+              target: (self)
+              field: (identifier))))))))
