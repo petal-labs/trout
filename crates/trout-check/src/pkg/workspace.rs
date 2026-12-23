@@ -1354,6 +1354,23 @@ pub fn resolve_workspace_dep_spec(
         // Found under the alias: `base.package` (possibly `None`) is kept as is.
         if via_package_key {
             merged.package = Some(base.target_package_name().to_string());
+        } else if let Some(member_pkg) = &spec.package {
+            let identified_by_path =
+                base.package.is_none() && matches!(base.source, DependencySource::Path(_));
+            if identified_by_path {
+                // The entry is the package its path declares; `collect_dep_edges` checks the
+                // member's name against it once that manifest is loaded.
+                merged.package = Some(member_pkg.clone());
+            } else if member_pkg != base.target_package_name() {
+                return Err(ManifestError {
+                    code: "E0149",
+                    message: format!(
+                        "dependency `{}` asks for package `{member_pkg}` but its `[workspace.dependencies]` entry is package `{}`",
+                        spec.alias,
+                        base.target_package_name()
+                    ),
+                });
+            }
         }
         if spec.version.is_some() {
             merged.version = spec.version.clone();
@@ -1422,6 +1439,21 @@ fn collect_dep_edges(
                     });
                 };
                 let dep_manifest = provider.load_manifest_at(&canon_dir)?;
+                if from_ws
+                    && dep_manifest.has_package
+                    && let Some(want) = &spec.package
+                    && *want != dep_manifest.package_name
+                {
+                    return Err(ManifestError {
+                        code: "E0149",
+                        message: format!(
+                            "dependency `{}` asks for package `{want}` but its `[workspace.dependencies]` entry is package `{}` (declared at `{}`)",
+                            spec.alias,
+                            dep_manifest.package_name,
+                            canon_dir.display()
+                        ),
+                    });
+                }
                 let pkg_name = if dep_manifest.has_package {
                     dep_manifest.package_name
                 } else {

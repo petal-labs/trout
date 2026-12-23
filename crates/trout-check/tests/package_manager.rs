@@ -770,6 +770,16 @@ fn resolve_member_alias(
     dir: &str,
     target_name: &str,
 ) -> std::collections::BTreeMap<String, String> {
+    try_resolve_member_alias(label, ws_dep_line, dep_line, dir, target_name).unwrap()
+}
+
+fn try_resolve_member_alias(
+    label: &str,
+    ws_dep_line: &str,
+    dep_line: &str,
+    dir: &str,
+    target_name: &str,
+) -> Result<std::collections::BTreeMap<String, String>, trout_check::ManifestError> {
     let ws = fresh_temp_dir(label);
     fs::write(
         ws.join("trout.toml"),
@@ -796,10 +806,82 @@ fn resolve_member_alias(
         cache_dir: Some(ws.join("cache")),
         ..ResolveOptions::default()
     };
-    let resolved = resolve_workspace(&ws, &opts).unwrap();
-    let aliases = resolved.packages["app"].dep_aliases.clone();
+    let resolved = resolve_workspace(&ws, &opts);
     fs::remove_dir_all(&ws).unwrap();
-    aliases
+    resolved.map(|r| r.packages["app"].dep_aliases.clone())
+}
+
+/// Merges one member line against one `[workspace.dependencies]` line.
+fn merge_member(
+    ws_dep: &str,
+    member: &str,
+) -> Result<trout_check::manifest::DependencySpec, trout_check::ManifestError> {
+    let spec = TroutManifest::parse_toml(&format!("[dependencies]\n{member}\n")).unwrap();
+    let ws = TroutManifest::parse_toml(&format!("[workspace.dependencies]\n{ws_dep}\n")).unwrap();
+    let spec = spec.dependencies.values().next().unwrap().clone();
+    resolve_workspace_dep_spec(&spec, &ws.workspace.unwrap().dependencies)
+}
+
+fn assert_conflict(e: &trout_check::ManifestError, parts: &[&str]) {
+    assert_eq!(e.code, "E0149", "{}", e.message);
+    for part in parts {
+        assert!(e.message.contains(part), "{part}: {}", e.message);
+    }
+}
+
+#[test]
+fn member_package_conflicting_with_alias_matched_path_entry_is_rejected() {
+    // The entry names its package explicitly.
+    let e = merge_member(
+        "log = { package = \"logger\", path = \"log\" }",
+        "log = { workspace = true, package = \"evil\" }",
+    )
+    .unwrap_err();
+    assert_conflict(&e, &["`log`", "`evil`", "`logger`"]);
+    // The entry is identified by the name its path declares.
+    let e = try_resolve_member_alias(
+        "ws_pkg_conflict",
+        "util = { path = \"util\" }",
+        "util = { workspace = true, package = \"evil\" }",
+        "util",
+        "trout_util",
+    )
+    .unwrap_err();
+    assert_conflict(&e, &["`util`", "`evil`", "`trout_util`"]);
+}
+
+#[test]
+fn member_package_conflicting_with_alias_matched_registry_entry_is_rejected() {
+    let e = merge_member(
+        "net = { version = \"1.0.0\" }",
+        "net = { workspace = true, package = \"evil\" }",
+    )
+    .unwrap_err();
+    assert_conflict(&e, &["`net`", "`evil`"]);
+}
+
+#[test]
+fn member_package_agreeing_with_alias_matched_entry_resolves() {
+    let merged = merge_member(
+        "net = { version = \"1.0.0\" }",
+        "net = { workspace = true, package = \"net\" }",
+    )
+    .unwrap();
+    assert_eq!(merged.target_package_name(), "net");
+    let merged = merge_member(
+        "log = { package = \"logger\", path = \"log\" }",
+        "log = { workspace = true, package = \"logger\" }",
+    )
+    .unwrap();
+    assert_eq!(merged.package.as_deref(), Some("logger"));
+    let aliases = resolve_member_alias(
+        "ws_pkg_agree",
+        "util = { path = \"util\" }",
+        "util = { workspace = true, package = \"trout_util\" }",
+        "util",
+        "trout_util",
+    );
+    assert_eq!(aliases["util"], "trout_util");
 }
 
 #[test]
