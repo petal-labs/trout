@@ -119,6 +119,8 @@
     {
       "cache_key": "string",
       "cert_hash": "string",
+      "has_obligations": "boolean",
+      "obligation_count": "integer",
       "obligations": [
         {
           "code": "string",
@@ -241,6 +243,8 @@
       {
         "cache_key": "string",
         "cert_hash": "string",
+        "has_obligations": "boolean",
+        "obligation_count": "integer",
         "obligations": [
           {
             "code": "string",
@@ -255,6 +259,9 @@
         "tier": "string"
       }
     ],
+    "symbols_with_obligations": "integer",
+    "symbols_without_obligations": "integer",
+    "total_obligations": "integer",
     "verified": "boolean"
   },
   "verify_refuted": {
@@ -278,6 +285,8 @@
           },
           "validated": "boolean"
         },
+        "has_obligations": "boolean",
+        "obligation_count": "integer",
         "obligations": [
           {
             "code": "string",
@@ -291,6 +300,9 @@
         "symbol": "string"
       }
     ],
+    "symbols_with_obligations": "integer",
+    "symbols_without_obligations": "integer",
+    "total_obligations": "integer",
     "verified": "boolean"
   },
   "verify_unknown": {
@@ -301,6 +313,8 @@
     "reports": [
       {
         "detail": "string",
+        "has_obligations": "boolean",
+        "obligation_count": "integer",
         "obligations": [
           {
             "code": "string",
@@ -315,6 +329,9 @@
         "symbol": "string"
       }
     ],
+    "symbols_with_obligations": "integer",
+    "symbols_without_obligations": "integer",
+    "total_obligations": "integer",
     "verified": "boolean"
   }
 }

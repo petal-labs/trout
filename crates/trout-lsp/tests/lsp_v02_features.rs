@@ -154,8 +154,12 @@ pub fn fetch_async(x: u64) -> u64 ! Async {
         "expected FutureFrame inlay hint on `! Async` function, got {labels:?}"
     );
     assert!(
-        labels.contains(&"[✓ proven]"),
-        "expected proven badge inlay hint, got {labels:?}"
+        labels.iter().any(|l| l.starts_with("[✓ proven (")),
+        "expected proven (N) badge inlay hint, got {labels:?}"
+    );
+    assert!(
+        labels.contains(&"[○ no obligations]"),
+        "expected no-obligations badge inlay hint for contractless function, got {labels:?}"
     );
     assert!(
         labels.contains(&"[✗ refuted]"),
@@ -171,8 +175,19 @@ pub fn fetch_async(x: u64) -> u64 ! Async {
         entries.iter().any(|e| {
             json_obj_get(e, "symbol").and_then(json_str) == Some("clamp")
                 && json_obj_get(e, "status").and_then(json_str) == Some("proven")
+                && json_obj_get(e, "badge")
+                    .and_then(json_str)
+                    .is_some_and(|b| b.starts_with("✓ proven ("))
         }),
-        "expected clamp=proven in trout/proofStatus: {entries:?}"
+        "expected clamp=proven with count badge in trout/proofStatus: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| {
+            json_obj_get(e, "symbol").and_then(json_str) == Some("fetch_async")
+                && json_obj_get(e, "badge").and_then(json_str) == Some("○ no obligations")
+                && json_obj_get(e, "obligationCount").and_then(json_int) == Some(0)
+        }),
+        "expected fetch_async=no obligations in trout/proofStatus: {entries:?}"
     );
     assert!(
         entries.iter().any(|e| {
