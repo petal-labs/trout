@@ -30,6 +30,19 @@ pub fn stderr_text(data: Str) -> i64 ! IO {
     core::io_stderr(data, 0)
 }
 
+pub fn print(s: Str) -> i64 ! IO {
+    stdout_text(s)
+}
+
+// Returns the byte count, including the newline, or -1 on a write error.
+pub fn eprintln(s: Str) -> i64 ! IO {
+    let n = stderr_text(s)
+    if n != s.len || n == i64::MAX || stderr_text("\n") != 1 {
+        return -1
+    }
+    n + 1
+}
+
 pub fn stdin(mut p: @stack, limit: i64) -> Result[Bytes, IoError] @p ! IO, Alloc(p) {
     let mut b = match Bytes::try_alloc(mut p, limit, 0) {
         Ok(x) => x,
@@ -40,6 +53,53 @@ pub fn stdin(mut p: @stack, limit: i64) -> Result[Bytes, IoError] @p ! IO, Alloc
         Some(v) => Ok(v),
         None => Err(IoFailed),
     }
+}
+
+fn decode_text(mut p: @stack, data: Bytes, start: i64, end: i64) -> Result[Str, IoError] @p ! Alloc(p) {
+    let used = match core::view(data, start, end) {
+        Some(v) => v,
+        None => return Err(IoFailed),
+    }
+    if used.len == 0 {
+        return Ok("")
+    }
+    match Str::from_bytes(mut p, used) {
+        Ok(s) => Ok(s),
+        Err(e) => match e {
+            Utf8Error::InvalidUtf8 => Err(IoFailed),
+            Utf8Error::PoolFull => Err(IoPoolFull),
+        },
+    }
+}
+
+// Read through EOF or the byte limit, including across short OS reads.
+pub fn stdin_text(mut p: @stack, limit: i64) -> Result[Str, IoError] @p ! IO, Alloc(p) {
+    if limit < 0 {
+        return Err(IoFailed)
+    }
+    if limit == 0 {
+        return Ok("")
+    }
+    let mut data = match Bytes::try_alloc(mut p, limit, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(IoPoolFull),
+    }
+    let mut n = 0
+    while n < limit {
+        let mut tail = match core::view(data, n, limit) {
+            Some(b) => b,
+            None => return Err(IoFailed),
+        }
+        let count = core::io_stdin(mut tail, 0)
+        if count < 0 || count > limit - n {
+            return Err(IoFailed)
+        }
+        if count == 0 {
+            break
+        }
+        n += count
+    }
+    decode_text(mut p, data, 0, n)
 }
 
 pub fn reader(mut p: @stack, capacity: i64) -> Result[Reader, IoError] @p ! Alloc(p) {
@@ -55,21 +115,115 @@ pub fn reader(mut p: @stack, capacity: i64) -> Result[Reader, IoError] @p ! Allo
 
 // Returns None at EOF and preserves read errors as a separate result.
 pub fn next_byte(mut r: Reader) -> Result[Option[u8], IoError] ! IO {
-    if r.pos == r.end {
-        let mut b = r.buffer
-        let n = core::io_stdin(mut b, 0)
-        if n < 0 {
+    r.next_byte()
+}
+
+// max_len counts UTF-8 bytes, excluding LF or CRLF. On overflow consume the
+// remainder of this line so the next call starts at the next line.
+pub fn read_line(mut p: @stack, mut r: Reader, max_len: i64) -> Result[Option[Str], IoError] @p ! IO, Alloc(p) {
+    r.read_line(mut p, max_len)
+}
+
+impl Reader {
+    pub fn next_byte(mut self) -> Result[Option[u8], IoError] ! IO {
+        if self.pos == self.end {
+            let mut b = self.buffer
+            let n = core::io_stdin(mut b, 0)
+            if n < 0 {
+                return Err(IoFailed)
+            }
+            if n == 0 {
+                return Ok(None)
+            }
+            self.pos = 0
+            self.end = n
+        }
+        let x = core::get(self.buffer, self.pos)
+        self.pos += 1
+        Ok(x)
+    }
+
+    pub fn read_line(mut self, mut p: @stack, max_len: i64) -> Result[Option[Str], IoError] @p ! IO, Alloc(p) {
+        if max_len < 0 {
             return Err(IoFailed)
         }
-        if n == 0 {
-            return Ok(None)
+        let mut next = self.next_byte()?
+        match next {
+            None => return Ok(None),
+            Some(_) => {
+            },
         }
-        r.pos = 0
-        r.end = n
+        // A whole buffered line needs just its immutable result allocation.
+        let first = self.pos - 1
+        for i in first..self.end {
+            if core::octet(self.buffer, i) == 10 {
+                let end = if i > first && core::octet(self.buffer, i - 1) == 13 {
+                    i - 1
+                } else {
+                    i
+                }
+                self.pos = i + 1
+                if end - first > max_len {
+                    return Err(IoFailed)
+                }
+                return match decode_text(mut p, self.buffer, first, end) {
+                    Ok(s) => Ok(Some(s)),
+                    Err(e) => match e {
+                        IoFailed => Err(IoFailed),
+                        IoPoolFull => {
+                            self.pos = first
+                            Err(IoPoolFull)
+                        },
+                    },
+                }
+            }
+        }
+        let mut line = match Bytes::try_alloc(mut p, max_len, 0) {
+            Ok(b) => b,
+            Err(_) => {
+                self.pos = first
+                return Err(IoPoolFull)
+            },
+        }
+        let mut used = 0
+        let mut pending_cr = false
+        let mut too_long = false
+        while true {
+            let c = match next {
+                Some(b) => b as i64,
+                None => -1,
+            }
+            if c == 10 {
+                break
+            }
+            if pending_cr {
+                if used == max_len {
+                    too_long = true
+                } else {
+                    let _ = core::set(mut line, used, 13 as u8)
+                    used += 1
+                }
+            }
+            if c < 0 {
+                break
+            }
+            pending_cr = c == 13
+            if !pending_cr {
+                if used == max_len {
+                    too_long = true
+                } else {
+                    let _ = core::set(mut line, used, c as u8)
+                    used += 1
+                }
+            }
+            next = self.next_byte()?
+        }
+        if too_long {
+            return Err(IoFailed)
+        }
+        let s = decode_text(mut p, line, 0, used)?
+        Ok(Some(s))
     }
-    let x = core::get(r.buffer, r.pos)
-    r.pos += 1
-    Ok(x)
 }
 
 pub fn buffered_writer(mut p: @stack, capacity: i64) -> Result[BufferedWriter, IoError] @p ! Alloc(p) {
@@ -84,27 +238,102 @@ pub fn buffered_writer(mut p: @stack, capacity: i64) -> Result[BufferedWriter, I
 }
 
 pub fn flush(mut w: BufferedWriter) -> bool ! IO {
-    let b = match core::view(w.buffer, 0, w.used) {
-        Some(v) => v,
-        None => return false,
-    }
-    if stdout(b) != w.used {
-        return false
-    }
-    w.used = 0
-    true
+    w.flush()
 }
 
 pub fn put(mut w: BufferedWriter, byte: u8) -> bool ! IO {
-    if w.used == w.buffer.len && !flush(mut w) {
-        return false
+    w.put(byte)
+}
+
+pub fn write_str(mut w: BufferedWriter, s: Str) -> bool ! IO {
+    w.write_str(s)
+}
+
+pub fn write_line(mut w: BufferedWriter, s: Str) -> bool ! IO {
+    w.write_line(s)
+}
+
+pub fn write_bytes(mut w: BufferedWriter, data: Bytes) -> bool ! IO {
+    w.write_bytes(data)
+}
+
+impl BufferedWriter {
+    pub fn put(mut self, byte: u8) -> bool ! IO {
+        if self.used == self.buffer.len && !self.flush() {
+            return false
+        }
+        let mut b = self.buffer
+        if !core::set(mut b, self.used, byte) {
+            return false
+        }
+        self.used += 1
+        true
     }
-    let mut b = w.buffer
-    if !core::set(mut b, w.used, byte) {
-        return false
+
+    fn write_octets[T](mut self, data: T) -> bool ! IO {
+        for i in 0..data.len {
+            if !self.put(core::octet(data, i) as u8) {
+                return false
+            }
+        }
+        true
     }
-    w.used += 1
-    true
+
+    pub fn write_str(mut self, s: Str) -> bool ! IO {
+        self.write_octets[Str](s)
+    }
+
+    pub fn write_line(mut self, s: Str) -> bool ! IO {
+        self.write_str(s) && self.put(10)
+    }
+
+    pub fn write_bytes(mut self, data: Bytes) -> bool ! IO {
+        self.write_octets[Bytes](data)
+    }
+
+    pub fn flush(mut self) -> bool ! IO {
+        let b = match core::view(self.buffer, 0, self.used) {
+            Some(v) => v,
+            None => return false,
+        }
+        if stdout(b) != self.used {
+            return false
+        }
+        self.used = 0
+        true
+    }
+}
+
+@test
+fn lines_split_even_when_the_limit_is_exact() ! IO {
+    pool p = StackPool::fixed(256)
+    let b = match Bytes::from_str(mut p, "a\r\n\n") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut r = Reader { buffer: b, pos: 0, end: b.len }
+    pool empty = StackPool::fixed(0)
+    assert(match r.read_line(mut empty, 64) {
+        Err(IoPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(match read_line(mut p, mut r, 1) {
+        Ok(line) => match line {
+            Some(s) => s,
+            None => "missing",
+        },
+        Err(_) => "error",
+    }, "a")
+    assert_eq(match r.read_line(mut p, 0) {
+        Ok(line) => match line {
+            Some(s) => s,
+            None => "missing",
+        },
+        Err(_) => "error",
+    }, "")
 }
 
 @test

@@ -10,30 +10,46 @@ pub fn writer(mut p: @stack, capacity: i64) -> Result[Writer, PoolFull] ! Alloc(
     Ok(Writer { buffer: b, used: 0 })
 }
 
-pub fn remaining(w: Writer) -> i64 {
-    w.buffer.len - w.used
+fn free_capacity(capacity: i64, used: i64) -> i64
+  ens ret >= 0 && (ret == 0 || ret == capacity - used)
+{
+    if used < 0 || used >= capacity {
+        0
+    } else {
+        capacity - used
+    }
 }
 
-pub fn write_byte(mut w: Writer, byte: u8) -> bool {
-    if w.used < 0 || w.used >= w.buffer.len {
-        return false
-    }
-    let mut b = w.buffer
-    b[w.used] = byte
-    w.used += 1
-    true
+pub fn remaining(w: Writer) -> i64
+  ens ret >= 0
+{
+    free_capacity(w.buffer.len, w.used)
 }
 
-pub fn write_str(mut w: Writer, s: Str) -> bool {
-    if s.len > remaining(w) {
-        return false
-    }
-    for i in 0..s.len {
-        let _ = write_byte(mut w, core::octet(s, i) as u8)
-    }
-    true
+pub fn written(w: Writer) -> i64 {
+    w.used
 }
 
+pub fn clear(mut w: Writer) {
+    w.used = 0
+}
+
+// The byte view uses no pool space and shares the writer's storage. Clearing
+// and reusing the writer can change bytes visible through an earlier view.
+pub fn finish_view(w: Writer) -> Bytes {
+    let end = if w.used < 0 || w.used > w.buffer.len {
+        0
+    } else {
+        w.used
+    }
+    match bytes::slice(w.buffer, 0, end) {
+        Some(v) => v,
+        None => w.buffer,
+    }
+}
+
+// An immutable Str must have independent validated storage. finish_view is
+// the allocation-free alternative when the consumer accepts Bytes.
 pub fn finish(mut p: @stack, w: Writer) -> Result[Str, PoolFull] ! Alloc(p) {
     let b = match bytes::slice(w.buffer, 0, w.used) {
         Some(v) => v,
@@ -43,6 +59,185 @@ pub fn finish(mut p: @stack, w: Writer) -> Result[Str, PoolFull] ! Alloc(p) {
         Ok(s) => Ok(s),
         Err(_) => Err(PoolFull),
     }
+}
+
+fn append_digits(mut b: Bytes, off: i64, n: u64, radix: u64, negative: bool) -> i64 {
+    let mut digits = 1
+    let mut rest = n
+    while rest >= radix {
+        rest = rest / radix
+        digits += 1
+    }
+    let len = if negative {
+        digits + 1
+    } else {
+        digits
+    }
+    if len > free_capacity(b.len, off) {
+        return 0
+    }
+    let mut pos = off + len
+    rest = n
+    for i in 0..digits {
+        pos -= 1
+        let d = rest % radix
+        b[pos] = (if d < 10 {
+            48 + d
+        } else {
+            87 + d
+        }) as u8
+        rest = rest / radix
+    }
+    if negative {
+        b[off] = 45
+    }
+    len
+}
+
+fn append_text[T](mut b: Bytes, off: i64, s: T) {
+    for i in 0..s.len {
+        b[off + i] = core::octet(s, i) as u8
+    }
+}
+
+impl Writer {
+    pub fn write_byte(mut self, byte: u8) -> bool {
+        if self.used < 0 || self.used >= self.buffer.len {
+            return false
+        }
+        let mut b = self.buffer
+        b[self.used] = byte
+        self.used += 1
+        true
+    }
+
+    pub fn write_str(mut self, s: Str) -> bool {
+        if s.len > remaining(self) {
+            return false
+        }
+        let mut b = self.buffer
+        append_text[Str](mut b, self.used, s)
+        self.used += s.len
+        true
+    }
+
+    pub fn write_bytes(mut self, data: Bytes) -> bool {
+        if data.len > remaining(self) {
+            return false
+        }
+        let mut b = self.buffer
+        append_text[Bytes](mut b, self.used, data)
+        self.used += data.len
+        true
+    }
+
+    pub fn write_line(mut self, s: Str) -> bool {
+        if s.len >= remaining(self) {
+            return false
+        }
+        let _ = self.write_str(s)
+        self.write_byte(10)
+    }
+
+    pub fn write_i64(mut self, n: i64) -> bool {
+        let bits = n as u64
+        let magnitude = if n < 0 {
+            0 -% bits
+        } else {
+            bits
+        }
+        let mut b = self.buffer
+        let len = append_digits(mut b, self.used, magnitude, 10, n < 0)
+        self.used += len
+        len > 0
+    }
+
+    pub fn write_u64(mut self, n: u64) -> bool {
+        let mut b = self.buffer
+        let len = append_digits(mut b, self.used, n, 10, false)
+        self.used += len
+        len > 0
+    }
+
+    pub fn write_hex(mut self, n: u64) -> bool {
+        let mut b = self.buffer
+        let len = append_digits(mut b, self.used, n, 16, false)
+        self.used += len
+        len > 0
+    }
+
+    pub fn write_f64(mut self, n: f64) -> bool {
+        let mut tail = match core::view(self.buffer, self.used, self.buffer.len) {
+            Some(v) => v,
+            None => return false,
+        }
+        let len = core::write_decimal(mut tail, core::bits(n))
+        if len < 0 {
+            return false
+        }
+        self.used += len
+        true
+    }
+
+    pub fn write_bool(mut self, b: bool) -> bool {
+        self.write_str(format_bool(b))
+    }
+
+    pub fn written(self) -> i64 {
+        self.used
+    }
+
+    pub fn remaining(self) -> i64 {
+        remaining(self)
+    }
+
+    pub fn clear(mut self) {
+        self.used = 0
+    }
+
+    pub fn finish_view(self) -> Bytes {
+        finish_view(self)
+    }
+
+    pub fn finish(self, mut p: @stack) -> Result[Str, PoolFull] ! Alloc(p) {
+        finish(mut p, self)
+    }
+}
+
+pub fn write_byte(mut w: Writer, byte: u8) -> bool {
+    w.write_byte(byte)
+}
+
+pub fn write_str(mut w: Writer, s: Str) -> bool {
+    w.write_str(s)
+}
+
+pub fn write_bytes(mut w: Writer, data: Bytes) -> bool {
+    w.write_bytes(data)
+}
+
+pub fn write_line(mut w: Writer, s: Str) -> bool {
+    w.write_line(s)
+}
+
+pub fn write_i64(mut w: Writer, n: i64) -> bool {
+    w.write_i64(n)
+}
+
+pub fn write_u64(mut w: Writer, n: u64) -> bool {
+    w.write_u64(n)
+}
+
+pub fn write_hex(mut w: Writer, n: u64) -> bool {
+    w.write_hex(n)
+}
+
+pub fn write_f64(mut w: Writer, n: f64) -> bool {
+    w.write_f64(n)
+}
+
+pub fn write_bool(mut w: Writer, b: bool) -> bool {
+    w.write_bool(b)
 }
 
 fn decimal_digit(b: i64) -> i64
@@ -252,6 +447,44 @@ pub fn format_hex(mut p: @stack, n: u64) -> Result[Str, PoolFull] ! Alloc(p) {
     unsigned(mut p, n, 16)
 }
 
+pub fn parse_hex(s: Str) -> Option[u64] {
+    let mut at = 0
+    if core::octet(s, 0) == 48 && (core::octet(s, 1) == 120 || core::octet(s, 1) == 88) {
+        at = 2
+    }
+    if at == s.len {
+        return None
+    }
+    let mut n: u64 = 0
+    for i in at..s.len {
+        let b = core::octet(s, i)
+        let d = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 65 && b <= 70 {
+            b - 55
+        } else if b >= 97 && b <= 102 {
+            b - 87
+        } else {
+            return None
+        }
+        if n > 1152921504606846975 {
+            return None
+        }
+        n = n *% 16 +% (d as u64)
+    }
+    Some(n)
+}
+
+pub fn parse_bool(s: Str) -> Option[bool] {
+    if s.eq("true") {
+        Some(true)
+    } else if s.eq("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub fn parse_f64(s: Str) -> Option[f64] {
     let bits = core::parse_decimal(s, 0)
     if bits == 9221120237041090561 {
@@ -296,4 +529,98 @@ fn decimal_digits_accept_only_ascii() {
     assert_eq(decimal_digit(48), 0)
     assert_eq(decimal_digit(57), 9)
     assert_eq(decimal_digit(58), -1)
+}
+
+@test
+fn typed_writes_and_parsing() {
+    pool p = StackPool::fixed(512)
+    let mut w = match writer(mut p, 96) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_i64(i64::MIN))
+    assert(w.write_byte(32))
+    assert(w.write_u64((-1) as u64))
+    assert(w.write_byte(32))
+    assert(w.write_hex(254))
+    assert(w.write_byte(32))
+    assert(w.write_f64(-1.25))
+    assert(w.write_byte(32))
+    assert(w.write_bool(true))
+    assert(w.write_line("!"))
+    let s = match finish(mut p, w) {
+        Ok(v) => v,
+        Err(_) => "",
+    }
+    assert_eq(s, "-9223372036854775808 18446744073709551615 fe -1.25 true!\n")
+    assert_eq(match parse_hex("0xFf") {
+        Some(v) => v,
+        None => 0,
+    }, 255)
+    assert_eq(match parse_hex("ffffffffffffffff") {
+        Some(v) => v,
+        None => 0,
+    }, (-1) as u64)
+    assert(match parse_hex("10000000000000000") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_hex("0x") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_bool("true") {
+        Some(v) => v,
+        None => false,
+    })
+    assert(match parse_bool("false") {
+        Some(v) => !v,
+        None => false,
+    })
+    assert(match parse_bool("true ") {
+        None => true,
+        Some(_) => false,
+    })
+}
+
+@test
+fn zero_copy_view_and_immutable_snapshot_budgets() {
+    // A four-byte allocation has a sixteen-byte pool header.
+    pool p = StackPool::fixed(20)
+    let mut w = match writer(mut p, 4) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_i64(-123))
+    assert_eq(p.remaining(), 0)
+    let view = w.finish_view()
+    assert_eq(view.len, 4)
+    assert_eq(core::octet(view, 0), 45)
+    assert(!w.write_str("x"))
+    assert_eq(w.written(), 4)
+    pool short = StackPool::fixed(19)
+    assert(match finish(mut short, w) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    pool exact = StackPool::fixed(20)
+    let s = match finish(mut exact, w) {
+        Ok(v) => v,
+        Err(_) => "",
+    }
+    assert_eq(exact.remaining(), 0)
+    w.clear()
+    assert(!w.write_line("abcd"))
+    assert(!w.write_f64(123.25))
+    assert_eq(w.written(), 0)
+    assert(!w.write_line("🐟"))
+    assert(w.write_u64(9))
+    assert_eq(core::octet(view, 0), 57)
+    assert_eq(s, "-123")
 }
