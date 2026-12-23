@@ -1454,7 +1454,47 @@ fn sym_exec_expr(
                     let val = match (op, lv.clone(), rv) {
                         (BinOp::Add, SymVal::Int(l), SymVal::Int(r)) => SymVal::Int(l.add(&r)?),
                         (BinOp::Sub, SymVal::Int(l), SymVal::Int(r)) => SymVal::Int(l.sub(&r)?),
-                        (BinOp::Mul, SymVal::Int(l), SymVal::Int(r)) => SymVal::Int(l.mul(&r)?),
+                        (BinOp::Mul, SymVal::Int(l), SymVal::Int(r)) => match l.mul(&r) {
+                            Some(prod) => SymVal::Int(prod),
+                            None => {
+                                // Sound linear sign abstraction for nonlinear multiplication:
+                                // only introduce a bounded product when both operands have
+                                // kernel-certified sign bounds under the current path guards.
+                                let zero = LinExpr::from_const(0);
+                                let l_ge0 = ctx.is_entailed_certified(
+                                    &rs.guards,
+                                    LinIneq::int_lt(&l, &zero)?,
+                                    "mul_lhs_nonneg",
+                                );
+                                let r_ge0 = ctx.is_entailed_certified(
+                                    &rs.guards,
+                                    LinIneq::int_lt(&r, &zero)?,
+                                    "mul_rhs_nonneg",
+                                );
+                                let l_le0 = !l_ge0
+                                    && ctx.is_entailed_certified(
+                                        &rs.guards,
+                                        LinIneq::int_lt(&zero, &l)?,
+                                        "mul_lhs_nonpos",
+                                    );
+                                let r_le0 = !r_ge0
+                                    && ctx.is_entailed_certified(
+                                        &rs.guards,
+                                        LinIneq::int_lt(&zero, &r)?,
+                                        "mul_rhs_nonpos",
+                                    );
+                                let prod = LinExpr::from_var(format!("__mul_{}", ctx.next_id()));
+                                if (l_ge0 && r_ge0) || (l_le0 && r_le0) {
+                                    rs.guards.push(LinIneq::le(&zero, &prod)?);
+                                    SymVal::Int(prod)
+                                } else if (l_ge0 && r_le0) || (l_le0 && r_ge0) {
+                                    rs.guards.push(LinIneq::le(&prod, &zero)?);
+                                    SymVal::Int(prod)
+                                } else {
+                                    return None;
+                                }
+                            }
+                        },
                         (BinOp::Rem, SymVal::Int(l), SymVal::Int(r)) => {
                             // Sound linear abstraction of remainder: requires proving divisor > 0!
                             let div_nonpos = LinIneq::le(&r, &LinExpr::from_const(0))?;

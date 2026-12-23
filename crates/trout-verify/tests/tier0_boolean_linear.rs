@@ -786,3 +786,54 @@ pub fn contract_call_mutant(a: bool, b: bool) -> bool
         assert!(trout_verify::vc_gen::check_relational_vacuity(&decl.sig.contracts).is_some());
     }
 }
+
+#[test]
+fn positive_certified_mul_sign_bounds_and_book_total_cents_prove_on_tier0() {
+    let src = r#"
+pub fn total_cents(unit_price: i64, qty: i64) -> i64
+  req unit_price >= 0 && unit_price <= 10_000
+  req qty >= 0 && qty <= 1_000
+  ens ret >= 0
+{
+    unit_price * qty
+}
+
+pub fn nonpos_product(a: i64, b: i64) -> i64
+  req a <= 0 && b <= 0
+  ens ret >= 0
+{
+    a * b
+}
+
+pub fn mixed_sign_product(a: i64, b: i64) -> i64
+  req a >= 0 && b <= 0
+  ens ret <= 0
+{
+    a * b
+}
+
+pub fn total_cents_mutant(unit_price: i64, qty: i64) -> i64
+  req unit_price >= 0 && unit_price <= 10_000
+  req qty >= 0 && qty <= 1_000
+  ens ret >= 1
+{
+    unit_price * qty
+}
+"#;
+    let reports = verify_tier0_only(src);
+    for sym in ["total_cents", "nonpos_product", "mixed_sign_product"] {
+        let rep = reports.iter().find(|r| r.symbol == sym).unwrap();
+        assert_proven_tier0(rep);
+    }
+    let mutant = reports
+        .iter()
+        .find(|r| r.symbol == "total_cents_mutant")
+        .unwrap();
+    assert!(
+        matches!(
+            &mutant.overall,
+            ProofStatus::Refuted { counterexample } if counterexample.validated
+        ),
+        "expected validated Refuted for total_cents_mutant, got {mutant:?}"
+    );
+}
