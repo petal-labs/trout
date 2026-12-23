@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (v0.2.0-dev)
+
+- **Phase 14 — Capability-Gated Package Manager (`trout pkg` & `trout.lock`):** Multi-package `[workspace]`, `path` and commit/tag-pinned `git` dependencies with Go-style Minimal Version Selection, zero build scripts (`E0163`), declarative `[ffi.<name>]` gated behind root `[trust]`, default-deny per-dependency `allow_effects` / `[capabilities]` sandboxing (`E0317`), transitive FFI/`@unverified` root `[trust]` quarantine (`L0102`, `trout query trust-audit`, `trout.lock.spec`), unified content-addressed `trout.lock` (SHA-256 source-tree Merkle hashes, spec closures, capabilities), zero-trust local `trout-kernel` re-checking of optional bundled Alethe proof certificates (`--emit-proofs` + `~/.trout/cache` fallback), and `trout add`/`remove`/`update`/`fetch`/`vendor` CLI commands with `--json` output and 100% offline reproducible builds.
+
 ## v0.1.0 — Trout Agentic-First Systems Language Toolchain
 
 Complete zero-GC, `#![forbid(unsafe_code)]` Rust compiler workspace (12 crates) implementing the frozen Trout v0.1 Specification across 8 iterative milestones:

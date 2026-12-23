@@ -148,9 +148,14 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 | Command | Description |
 | :--- | :--- |
 | `trout new <name>` / `trout init [dir]` | Scaffold a Trout project with `trout.toml`, `src/main.tr`, and starter tests. |
+| `trout add <name> [--path DIR \| --git URL (--rev SHA \| --tag TAG \| --version VER)] [--allow-effect EFF] [--dev] [--json]` | Add a `path` or commit/tag-pinned `git` dependency to `trout.toml` and update `trout.lock` via Minimal Version Selection. |
+| `trout remove <name> [--dev] [--json]` | Remove a dependency from `trout.toml` and prune `trout.lock`. |
+| `trout update [pkg...] [--offline] [--json]` | Explicitly advance compatible SemVer dependency pins and refresh `trout.lock`. |
+| `trout fetch [--locked] [--offline] [--cache-dir DIR] [--json]` | Resolve workspace dependencies via MVS into `~/.trout/cache` and write or verify `trout.lock`. |
+| `trout vendor [-o DIR] [--locked] [--offline] [--json]` | Vendor all external dependencies with verified SHA-256 Merkle hashes for 100% offline reproducible builds. |
 | `trout fmt [--check] <files...>` | Zero-config canonical formatter and formatting check. |
-| `trout check [--strict] [--json]` | Run static MVS, `@stack` pool, effect, and `[trust]` checks. |
-| `trout verify [--cache-dir DIR] [--lock-baseline FILE] [--json]` | Formally verify contracts and check transitive spec locks. |
+| `trout check [--strict] [--locked] [--offline] [--package PKG] [--json]` | Run static MVS, `@stack` pool, effect, capability-sandbox, and `[trust]` checks. |
+| `trout verify [--cache-dir DIR] [--emit-proofs DIR] [--locked] [--offline] [--lock-baseline FILE] [--json]` | Formally verify contracts, zero-trust re-check bundled Alethe certificates in `trout-kernel`, and check transitive spec locks. |
 | `trout test [--release] [--seed U64] [--trace] [--json]` | Run native `@test` unit tests and deterministic `@sim_test` suites. |
 | `trout run [--backend cranelift\|llvm] [--release] [--json]` | Compile and execute `fn main()`. |
 | `trout build [--target TRIPLE] [--bin] [--release] [--lto=thin] [--cache-dir DIR] [-o OUT]` | Emit native object files, LLVM/Cranelift IR (`--emit-ir`), or standalone executables (`--bin`). |
@@ -171,7 +176,7 @@ trout build --target aarch64-apple-darwin -o app.o --manifest trout.toml
 trout build --release --target x86_64-unknown-linux-gnu --emit-ir --manifest trout.toml > app.ll
 ```
 
-All workspace commands accept either explicit `.tr` files or `--manifest trout.toml`. The manifest accepts `[package]` (`name`, `version`, `entry`), `[verify]` (`rlimit`, `strict`), and `[trust]` (`modules`). An unknown section or key produces `E0149` with the source line. For projects created by the v0.1 scaffold, rename `[verifier]` to `[verify]` and remove `timeout_ms`. The verifier measures its budget in `rlimit` units.
+All workspace commands accept either explicit `.tr` files or `--manifest trout.toml`. The manifest accepts `[package]` (`name`, `version`, `entry`), `[workspace]` (`members`, `[workspace.dependencies]`), `[dependencies]`, `[dev-dependencies]`, `[capabilities]`, `[verify]` (`rlimit`, `strict`), `[trust]` (`modules`, `packages`, `unverified`, `ffi`), and declarative `[ffi.<name>]` library descriptors. Arbitrary build scripts (`E0163`) and floating git branches (`E0160`) are forbidden. Dependencies are limited to pure computation and `Alloc` by default unless granted ambient effects via root `allow_effects` or `[capabilities]` (`E0317`), and transitive `trusted extern "C"`, `[ffi]`, or `@unverified` dependencies require explicit root `[trust]` approval (`L0102`, surfaced in `trout query trust-audit` and locked in `trout.lock.spec`). An unknown section or key produces `E0149` with the source line. For projects created by the v0.1 scaffold, rename `[verifier]` to `[verify]` and remove `timeout_ms`. The verifier measures its budget in `rlimit` units.
 
 ---
 

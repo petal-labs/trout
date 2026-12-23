@@ -1,6 +1,7 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
 mod native;
+mod pkg_cmd;
 mod spec_lock;
 
 use std::collections::BTreeMap;
@@ -10,8 +11,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
+use trout_check::pkg::global_cache_dir;
 use trout_check::{
-    CheckOptions, TargetProfile, compute_spec_lock, resolve_project, verify_against_baseline,
+    CheckOptions, ResolveOptions, TargetProfile, compute_spec_lock, resolve_project_with_options,
+    verify_against_baseline,
 };
 use trout_cranelift::{compile_mir_to_object, compile_mir_to_object_for_target};
 use trout_db::TroutDb;
@@ -26,7 +29,9 @@ use trout_syntax::{
     ast::{ImplMemberKind, TopItemKind},
     format_file, parse_source,
 };
-use trout_verify::{VerificationReport, verify_workspace};
+use trout_verify::{
+    VerificationReport, export_proof_bundle, verify_workspace, verify_workspace_with_bundles,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -38,6 +43,11 @@ fn main() -> ExitCode {
     match args[0].as_str() {
         "new" => cmd_new(&args[1..]),
         "init" => cmd_init(&args[1..]),
+        "add" => pkg_cmd::cmd_add(&args[1..]),
+        "remove" => pkg_cmd::cmd_remove(&args[1..]),
+        "update" => pkg_cmd::cmd_update(&args[1..]),
+        "fetch" => pkg_cmd::cmd_fetch(&args[1..]),
+        "vendor" => pkg_cmd::cmd_vendor(&args[1..]),
         "fmt" => cmd_fmt(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -64,16 +74,21 @@ fn print_usage() {
          USAGE:\n\
          \x20 trout new <name> [--json]\n\
          \x20 trout init [dir] [--json]\n\
+         \x20 trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--dev] [--manifest trout.toml] [--json]\n\
+         \x20 trout remove <name> [--dev] [--manifest trout.toml] [--json]\n\
+         \x20 trout update [pkg...] [--manifest trout.toml] [--offline] [--json]\n\
+         \x20 trout fetch [--manifest trout.toml] [--locked] [--offline] [--cache-dir DIR] [--json]\n\
+         \x20 trout vendor [--manifest trout.toml] [-o DIR] [--locked] [--offline] [--json]\n\
          \x20 trout fmt [--check] <files...>\n\
-         \x20 trout check [--json] [--strict] [--manifest trout.toml | <files...>]\n\
-         \x20 trout verify [--json] [--strict] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
-         \x20 trout build [--target TRIPLE] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
-         \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
-         \x20 trout test [--trace] [--backend cranelift|llvm] [--release] [--seed U64] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
+         \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
+         \x20 trout build [--target TRIPLE] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
+         \x20 trout run [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout test [--trace] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
-         \x20 trout spec lock [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
-         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
+         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
          \x20 trout mcp"
     );
@@ -90,15 +105,28 @@ fn input_manifest(paths: &[String]) -> Option<PathBuf> {
 }
 
 fn load_db(paths: &[String]) -> Result<TroutDb, String> {
+    load_db_with_options(paths, &ResolveOptions::default())
+}
+
+fn load_db_with_options(paths: &[String], opts: &ResolveOptions) -> Result<TroutDb, String> {
     if paths.is_empty() {
         return Err("no input `.tr` files or `trout.toml` manifest provided".to_string());
     }
     if let Some(manifest) = input_manifest(paths) {
-        let proj = resolve_project(&manifest).map_err(|e| e.to_string())?;
+        let proj = resolve_project_with_options(&manifest, opts).map_err(|e| e.to_string())?;
+        let has_deps = proj
+            .package_policy
+            .packages
+            .values()
+            .any(|p| p.is_dependency);
+        let ws_root = proj.workspace_root.clone();
         let mut db = TroutDb::new();
-        db.policy = proj.manifest.verifier_policy();
-        db.trust_modules = proj.manifest.trust_modules;
-        db.set_resolved_files(proj.files);
+        db.set_resolved_project(proj);
+        if let Some(cd) = &opts.cache_dir {
+            db.set_disk_cache(Some(cd.clone()));
+        } else if has_deps {
+            db.set_disk_cache(Some(global_cache_dir(Some(&ws_root))));
+        }
         return Ok(db);
     }
     let mut db = TroutDb::new();
@@ -167,6 +195,7 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut strict = true;
+    let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -174,6 +203,17 @@ fn cmd_check(args: &[String]) -> ExitCode {
             "--json" => json = true,
             "--no-strict" => strict = false,
             "--strict" => strict = true,
+            "--offline" => resolve_opts.offline = true,
+            "--locked" => resolve_opts.locked = true,
+            "--package" | "-p" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    resolve_opts.target_package = Some(p.clone());
+                } else {
+                    eprintln!("error: `--package` requires a workspace member name");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--manifest" => {
                 i += 1;
                 if let Some(m) = args.get(i) {
@@ -187,7 +227,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let db = match load_db(&paths) {
+    let db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -227,8 +267,41 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
+fn has_any_bundled_proofs(package_roots: &BTreeMap<String, PathBuf>) -> bool {
+    package_roots.values().any(|dir| {
+        let p = dir.join("proofs");
+        p.is_dir()
+            && fs::read_dir(&p).ok().is_some_and(|mut it| {
+                it.any(|e| {
+                    e.ok()
+                        .and_then(|x| x.path().extension().map(|ext| ext == "alethe"))
+                        .unwrap_or(false)
+                })
+            })
+    })
+}
+
 fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     let files = db.files();
+    // Zero-trust rule: whenever any package ships bundled Alethe certificates, ALWAYS
+    // re-check them locally through `trout-kernel` so tampered certificates can never
+    // be bypassed by a warm disk cache!
+    if has_any_bundled_proofs(&db.package_roots) {
+        let (reports, _stats) =
+            verify_workspace_with_bundles(&files, &db.trust_modules, &db.policy, &db.package_roots);
+        if db.disk_cache_dir().is_some() {
+            let ws_fp = db.workspace_fingerprint();
+            for r in &reports {
+                db.store_cached_verified_symbol(
+                    &r.symbol,
+                    &r.spec_closure_hash,
+                    &ws_fp,
+                    &r.overall,
+                );
+            }
+        }
+        return reports;
+    }
     if db.disk_cache_dir().is_some() {
         let ws_fp = db.workspace_fingerprint();
         let lock = compute_spec_lock(&files, &db.trust_modules, &db.policy);
@@ -467,6 +540,8 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let mut rlimit_override: Option<u64> = None;
     let mut lock_baseline: Option<String> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut emit_proofs_dir: Option<PathBuf> = None;
+    let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
 
     let mut i = 0;
@@ -475,6 +550,26 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             "--json" => json = true,
             "--strict" => strict = true,
             "--no-strict" => strict = false,
+            "--offline" => resolve_opts.offline = true,
+            "--locked" => resolve_opts.locked = true,
+            "--package" | "-p" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    resolve_opts.target_package = Some(p.clone());
+                } else {
+                    eprintln!("error: `--package` requires a workspace member name");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--emit-proofs" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    emit_proofs_dir = Some(PathBuf::from(d));
+                } else {
+                    eprintln!("error: `--emit-proofs` requires a directory path");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--rlimit" => {
                 i += 1;
                 if let Some(v) = args.get(i).and_then(|s| s.parse::<u64>().ok()) {
@@ -515,7 +610,8 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let mut db = match load_db(&paths) {
+    resolve_opts.cache_dir = cache_dir.clone();
+    let mut db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -550,12 +646,28 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         strict_verify: strict,
     });
 
-    // 3. Formal verification (with persistent disk proof cache when `--cache-dir` is enabled)
+    // 3. Formal verification (zero-trust bundled Alethe kernel checking + disk proof cache fallback)
     let reports = verify_with_cache(&mut db);
 
     let all_ok = lock_violations.is_empty()
         && checked.diagnostics.is_empty()
         && reports.iter().all(|r| r.overall.is_proven());
+
+    if all_ok
+        && let Some(out_dir) = &emit_proofs_dir
+        && let Some(manifest) = input_manifest(&paths)
+    {
+        let pkg_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+        let pkg_name = fs::read_to_string(&manifest)
+            .ok()
+            .and_then(|s| trout_check::TroutManifest::parse_toml(&s).ok())
+            .map(|m| m.package_name)
+            .unwrap_or_else(|| "trout_pkg".to_string());
+        if let Err(e) = export_proof_bundle(pkg_dir, &pkg_name, &policy, out_dir) {
+            eprintln!("error exporting bundled Alethe proofs: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     if json {
         let mut root = BTreeMap::new();
@@ -642,11 +754,22 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut cache_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--offline" => resolve_opts.offline = true,
+            "--locked" => resolve_opts.locked = true,
+            "--package" | "-p" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    eprintln!("error: `--package` requires a workspace member name");
+                    return ExitCode::FAILURE;
+                };
+                resolve_opts.target_package = Some(p.clone());
+            }
             "--target" => {
                 i += 1;
                 let Some(triple) = args.get(i) else {
@@ -730,7 +853,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let mut db = match load_db(&paths) {
+    resolve_opts.cache_dir = cache_dir.clone();
+    let mut db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -907,11 +1031,23 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut backend = "cranelift".to_string();
     let mut allow_unverified = false;
     let mut json = false;
+    let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--offline" => resolve_opts.offline = true,
+            "--locked" => resolve_opts.locked = true,
+            "--package" | "-p" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    resolve_opts.target_package = Some(p.clone());
+                } else {
+                    eprintln!("error: `--package` requires a workspace member name");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--backend" => {
                 i += 1;
                 if let Some(b) = args.get(i) {
@@ -938,7 +1074,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let db = match load_db(&paths) {
+    let mut db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -956,7 +1092,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let reports = verify_with_cache(&mut db);
     let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
@@ -1078,11 +1214,26 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut allow_unverified = false;
     let mut json = false;
     let mut trace = false;
+    let mut resolve_opts = ResolveOptions {
+        include_dev_deps: true,
+        ..ResolveOptions::default()
+    };
     let mut paths = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--offline" => resolve_opts.offline = true,
+            "--locked" => resolve_opts.locked = true,
+            "--package" | "-p" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    resolve_opts.target_package = Some(p.clone());
+                } else {
+                    eprintln!("error: `--package` requires a workspace member name");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--backend" => {
                 i += 1;
                 if let Some(b) = args.get(i) {
@@ -1124,7 +1275,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let db = match load_db(&paths) {
+    let mut db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1142,7 +1293,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    let reports = verify_with_cache(&mut db);
     let mut proven = BTreeMap::new();
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
@@ -1709,12 +1860,20 @@ fn cmd_spec(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let mut out_path: Option<String> = None;
+    let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
     let mut i = 1;
     while i < args.len() {
         if args[i] == "-o" {
             i += 1;
             out_path = args.get(i).cloned();
+        } else if args[i] == "--offline" {
+            resolve_opts.offline = true;
+        } else if args[i] == "--locked" {
+            resolve_opts.locked = true;
+        } else if args[i] == "--package" || args[i] == "-p" {
+            i += 1;
+            resolve_opts.target_package = args.get(i).cloned();
         } else if args[i] == "--manifest" {
             i += 1;
             if let Some(m) = args.get(i) {
@@ -1726,7 +1885,7 @@ fn cmd_spec(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let db = match load_db(&paths) {
+    let db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1759,11 +1918,19 @@ fn cmd_query(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let mut json = false;
+    let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
     let mut qi = 1;
     while qi < args.len() {
         if args[qi] == "--json" {
             json = true;
+        } else if args[qi] == "--offline" {
+            resolve_opts.offline = true;
+        } else if args[qi] == "--locked" {
+            resolve_opts.locked = true;
+        } else if args[qi] == "--package" || args[qi] == "-p" {
+            qi += 1;
+            resolve_opts.target_package = args.get(qi).cloned();
         } else if args[qi] == "--manifest" {
             qi += 1;
             if let Some(m) = args.get(qi) {
@@ -1774,7 +1941,7 @@ fn cmd_query(args: &[String]) -> ExitCode {
         }
         qi += 1;
     }
-    let db = match load_db(&paths) {
+    let db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");

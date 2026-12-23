@@ -5,9 +5,12 @@
 use crate::layout::{
     AsyncFrameLayout, StructLayoutInfo, compute_async_frame_layout, compute_struct_layout,
 };
+use crate::manifest::TroutManifest;
+use crate::pkg::{PackagePolicy, display_pkg_symbol};
 use std::collections::{BTreeMap, BTreeSet};
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
+use trout_syntax::visit;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckDiagnostic {
@@ -64,6 +67,20 @@ pub fn check_workspace(
     approved_trust_modules: &[String],
     opts: CheckOptions,
 ) -> CheckOutput {
+    check_workspace_with_policy(
+        files,
+        approved_trust_modules,
+        &PackagePolicy::default(),
+        opts,
+    )
+}
+
+pub fn check_workspace_with_policy(
+    files: &[SourceFile],
+    approved_trust_modules: &[String],
+    pkg_policy: &PackagePolicy,
+    opts: CheckOptions,
+) -> CheckOutput {
     let mut diagnostics = Vec::new();
     let mut surface = Vec::new();
     let mut struct_layouts = BTreeMap::new();
@@ -71,13 +88,57 @@ pub fn check_workspace(
     let mut trust_audit = Vec::new();
     let mut effect_map = BTreeMap::new();
 
+    // 0. Report unauthorized transitive capability widening and declarative [ffi] descriptors
+    for w in &pkg_policy.widening_violations {
+        diagnostics.push(CheckDiagnostic {
+            code: "E0317",
+            severity: "error",
+            symbol: format!("{}->{}", w.requester, w.target),
+            message: format!(
+                "transitive capability widening denied: dependency `{}` cannot grant `! {}` to `{}` without explicit root `allow_effects` or `[capabilities]`",
+                w.requester, w.effect, w.target
+            ),
+            span: Span::default(),
+        });
+    }
+    for (pkg_name, dp) in &pkg_policy.packages {
+        for ffi in &dp.ffi_libs {
+            let sym = format!("{pkg_name}::ffi::{}", ffi.name);
+            trust_audit.push(TrustAuditEntry {
+                symbol: sym.clone(),
+                kind: "ffi_lib".to_string(),
+                detail: format!(
+                    "package `{pkg_name}`: declarative C FFI library `{}` ({})",
+                    ffi.lib, ffi.kind
+                ),
+            });
+            if !dp.trusted_ffi {
+                diagnostics.push(CheckDiagnostic {
+                    code: "L0102",
+                    severity: "error",
+                    symbol: sym,
+                    message: format!(
+                        "package `{pkg_name}` declares C FFI library `{}` without root `[trust]` approval",
+                        ffi.lib
+                    ),
+                    span: Span::default(),
+                });
+            }
+        }
+    }
+
     // Pass 1: Collect ghost functions, unverified functions, structs, and spec signatures
     let mut ghost_names: BTreeSet<String> = BTreeSet::new();
     let mut unverified_fns: BTreeSet<String> = BTreeSet::new();
+    let mut approved_unverified_fns: BTreeSet<String> = BTreeSet::new();
     let mut fn_sigs: BTreeMap<String, FnSig> = BTreeMap::new();
     let mut struct_decls: Vec<StructDecl> = Vec::new();
 
     for file in files {
+        let pkg_name = file.package_id.as_deref();
+        let dep_pol = pkg_name.and_then(|p| pkg_policy.packages.get(p));
+        let is_dep = file.std_module.is_none() && dep_pol.is_some_and(|d| d.is_dependency);
+
         for item in &file.items {
             let is_unverified = has_attr(&item.attrs, "unverified");
             match &item.kind {
@@ -87,6 +148,9 @@ pub fn check_workspace(
                 TopItemKind::Fn(f) => {
                     if is_unverified {
                         unverified_fns.insert(f.sig.name.clone());
+                        if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
+                            approved_unverified_fns.insert(f.sig.name.clone());
+                        }
                     }
                     fn_sigs.insert(f.sig.name.clone(), f.sig.clone());
                 }
@@ -106,6 +170,14 @@ pub fn check_workspace(
                             SpecMemberKind::FnSig(sig) => {
                                 fn_sigs.insert(sig.name.clone(), sig.clone());
                                 surface.push(build_surface_fn(&prefix, sig, true, false));
+                                if is_dep && let Some(dp) = dep_pol {
+                                    check_dep_declared_effects(
+                                        dp,
+                                        &format!("{prefix}::{}", sig.name),
+                                        &sig.effects,
+                                        &mut diagnostics,
+                                    );
+                                }
                             }
                             _ => {}
                         }
@@ -121,6 +193,9 @@ pub fn check_workspace(
                             ImplMemberKind::Fn(f) => {
                                 if m_unverified {
                                     unverified_fns.insert(f.sig.name.clone());
+                                    if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
+                                        approved_unverified_fns.insert(f.sig.name.clone());
+                                    }
                                 }
                                 fn_sigs
                                     .entry(f.sig.name.clone())
@@ -132,16 +207,26 @@ pub fn check_workspace(
                 }
                 TopItemKind::ExternBlock(ex) => {
                     for sig in &ex.fns {
+                        let audit_sym = if is_dep {
+                            display_pkg_symbol(&sig.name, pkg_name)
+                        } else {
+                            sig.name.clone()
+                        };
+                        let audit_detail = if let Some(pkg) = pkg_name.filter(|_| is_dep) {
+                            format!("package `{pkg}`: trusted extern \"{}\"", ex.abi)
+                        } else {
+                            format!("trusted extern \"{}\"", ex.abi)
+                        };
                         trust_audit.push(TrustAuditEntry {
-                            symbol: sig.name.clone(),
+                            symbol: audit_sym.clone(),
                             kind: "trusted_ffi".to_string(),
-                            detail: format!("trusted extern \"{}\"", ex.abi),
+                            detail: audit_detail,
                         });
                         if !sig.effects.iter().any(|e| e.name == "FFI") {
                             diagnostics.push(CheckDiagnostic {
                                 code: "E0314",
                                 severity: "error",
-                                symbol: sig.name.clone(),
+                                symbol: audit_sym.clone(),
                                 message: format!(
                                     "trusted extern function `{}` must declare `! FFI` effect",
                                     sig.name
@@ -149,7 +234,40 @@ pub fn check_workspace(
                                 span: sig.span,
                             });
                         }
-                        if approved_trust_modules.is_empty() {
+                        if is_dep && let Some(dp) = dep_pol {
+                            if !dp.trusted_ffi {
+                                diagnostics.push(CheckDiagnostic {
+                                    code: "L0102",
+                                    severity: "error",
+                                    symbol: audit_sym.clone(),
+                                    message: format!(
+                                        "transitive dependency `{}` contains `trusted extern \"{}\"` (`{}`) without root `[trust]` approval",
+                                        dp.package, ex.abi, sig.name
+                                    ),
+                                    span: sig.span,
+                                });
+                            }
+                            if !dp.allow_effects.contains("FFI") {
+                                diagnostics.push(CheckDiagnostic {
+                                    code: "E0317",
+                                    severity: "error",
+                                    symbol: audit_sym.clone(),
+                                    message: format!(
+                                        "dependency `{}` uses `! FFI` via `trusted extern`, which is denied by default; grant `allow_effects = [\"FFI\"]` in root `trout.toml`",
+                                        dp.package
+                                    ),
+                                    span: sig.span,
+                                });
+                            }
+                            check_dep_declared_effects(
+                                dp,
+                                &audit_sym,
+                                &sig.effects,
+                                &mut diagnostics,
+                            );
+                        } else if approved_trust_modules.is_empty()
+                            && !dep_pol.is_some_and(|d| d.trusted_ffi)
+                        {
                             diagnostics.push(CheckDiagnostic {
                                 code: "L0102",
                                 severity: "error",
@@ -181,22 +299,55 @@ pub fn check_workspace(
     }
 
     // Pass 2: Check all function implementations and top-level functions
-    let mut all_impl_fns: Vec<(String, bool, &FnDecl)> = Vec::new();
+    let mut all_impl_fns: Vec<(String, bool, Option<&str>, &FnDecl)> = Vec::new();
     for file in files {
+        let pkg_name = file.package_id.as_deref();
+        let dep_pol = pkg_name.and_then(|p| pkg_policy.packages.get(p));
+        let is_dep = file.std_module.is_none() && dep_pol.is_some_and(|d| d.is_dependency);
+
         for item in &file.items {
             let item_unverified = has_attr(&item.attrs, "unverified");
             match &item.kind {
                 TopItemKind::Fn(f) => {
                     let is_ver = !item_unverified;
+                    let pretty = if is_dep {
+                        display_pkg_symbol(&f.sig.name, pkg_name)
+                    } else {
+                        f.sig.name.clone()
+                    };
                     if item_unverified {
+                        let detail = if let Some(pkg) = pkg_name.filter(|_| is_dep) {
+                            format!("package `{pkg}`: marked @unverified")
+                        } else {
+                            "marked @unverified".to_string()
+                        };
                         trust_audit.push(TrustAuditEntry {
-                            symbol: f.sig.name.clone(),
+                            symbol: pretty.clone(),
                             kind: "unverified".to_string(),
-                            detail: "marked @unverified".to_string(),
+                            detail,
                         });
+                        if is_dep
+                            && opts.strict_verify
+                            && let Some(dp) = dep_pol
+                            && !dp.trusted_unverified
+                        {
+                            diagnostics.push(CheckDiagnostic {
+                                code: "L0102",
+                                severity: "error",
+                                symbol: pretty.clone(),
+                                message: format!(
+                                    "transitive dependency `{}` contains `@unverified` function `{pretty}` without root `[trust]` approval under --strict",
+                                    dp.package
+                                ),
+                                span: f.sig.span,
+                            });
+                        }
+                    }
+                    if is_dep && let Some(dp) = dep_pol {
+                        check_dep_fn_capabilities(dp, &pretty, f, &fn_sigs, &mut diagnostics);
                     }
                     surface.push(build_surface_fn("", &f.sig, is_ver, false));
-                    all_impl_fns.push((f.sig.name.clone(), is_ver, f));
+                    all_impl_fns.push((f.sig.name.clone(), is_ver, pkg_name, f));
                 }
                 TopItemKind::Impl(imp) => {
                     let prefix = imp.path.display_str();
@@ -204,14 +355,49 @@ pub fn check_workspace(
                         if let ImplMemberKind::Fn(f) = &m.kind {
                             let is_ver = !(item_unverified || has_attr(&m.attrs, "unverified"));
                             let qname = format!("{prefix}::{}", f.sig.name);
+                            let pretty = if is_dep {
+                                display_pkg_symbol(&qname, pkg_name)
+                            } else {
+                                qname.clone()
+                            };
                             if !is_ver {
+                                let detail = if let Some(pkg) = pkg_name.filter(|_| is_dep) {
+                                    format!("package `{pkg}`: marked @unverified")
+                                } else {
+                                    "marked @unverified".to_string()
+                                };
                                 trust_audit.push(TrustAuditEntry {
-                                    symbol: qname.clone(),
+                                    symbol: pretty.clone(),
                                     kind: "unverified".to_string(),
-                                    detail: "marked @unverified".to_string(),
+                                    detail,
                                 });
+                                if is_dep
+                                    && opts.strict_verify
+                                    && let Some(dp) = dep_pol
+                                    && !dp.trusted_unverified
+                                {
+                                    diagnostics.push(CheckDiagnostic {
+                                        code: "L0102",
+                                        severity: "error",
+                                        symbol: pretty.clone(),
+                                        message: format!(
+                                            "transitive dependency `{}` contains `@unverified` method `{pretty}` without root `[trust]` approval under --strict",
+                                            dp.package
+                                        ),
+                                        span: f.sig.span,
+                                    });
+                                }
                             }
-                            all_impl_fns.push((qname, is_ver, f));
+                            if is_dep && let Some(dp) = dep_pol {
+                                check_dep_fn_capabilities(
+                                    dp,
+                                    &pretty,
+                                    f,
+                                    &fn_sigs,
+                                    &mut diagnostics,
+                                );
+                            }
+                            all_impl_fns.push((qname, is_ver, pkg_name, f));
                         }
                     }
                 }
@@ -220,7 +406,7 @@ pub fn check_workspace(
         }
     }
 
-    for (qname, is_verified, f) in &all_impl_fns {
+    for (qname, is_verified, _pkg_name, f) in &all_impl_fns {
         let effs: Vec<String> = f.sig.effects.iter().map(format_effect).collect();
         effect_map.insert(qname.clone(), effs);
 
@@ -230,6 +416,7 @@ pub fn check_workspace(
             f,
             &ghost_names,
             &unverified_fns,
+            &approved_unverified_fns,
             opts,
             &mut diagnostics,
             &mut trust_audit,
@@ -239,7 +426,7 @@ pub fn check_workspace(
     // Two-pass Async FutureFrame layout calculation:
     // Pass A: compute base frame sizes for all `! Async` functions (order-independent).
     let mut short_frames: BTreeMap<String, AsyncFrameLayout> = BTreeMap::new();
-    for (qname, _, f) in &all_impl_fns {
+    for (qname, _, _, f) in &all_impl_fns {
         if f.sig.effects.iter().any(|e| e.name == "Async") {
             let base = compute_async_frame_layout(f, &struct_layouts, &BTreeMap::new());
             short_frames.insert(f.sig.name.clone(), base.clone());
@@ -247,7 +434,7 @@ pub fn check_workspace(
         }
     }
     // Pass B: incorporate embedded callee sub-frames so caller layouts track callee await locals.
-    for (qname, _, f) in &all_impl_fns {
+    for (qname, _, _, f) in &all_impl_fns {
         if f.sig.effects.iter().any(|e| e.name == "Async") {
             let full = compute_async_frame_layout(f, &struct_layouts, &short_frames);
             async_frames.insert(qname.clone(), full);
@@ -264,6 +451,125 @@ pub fn check_workspace(
     }
 }
 
+fn check_dep_declared_effects(
+    dp: &crate::pkg::DependencyPolicy,
+    symbol: &str,
+    effects: &[EffectSpec],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    for eff in effects {
+        if TroutManifest::is_ambient_effect(&eff.name) && !dp.allow_effects.contains(&eff.name) {
+            diagnostics.push(CheckDiagnostic {
+                code: "E0317",
+                severity: "error",
+                symbol: symbol.to_string(),
+                message: format!(
+                    "dependency `{}` uses `! {}`, which is denied by default; grant `allow_effects = [\"{}\"]` in root `trout.toml`",
+                    dp.package, eff.name, eff.name
+                ),
+                span: eff.span,
+            });
+        }
+    }
+}
+
+fn check_dep_fn_capabilities(
+    dp: &crate::pkg::DependencyPolicy,
+    symbol: &str,
+    f: &FnDecl,
+    sigs: &BTreeMap<String, FnSig>,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    for eff in &f.sig.effects {
+        if TroutManifest::is_ambient_effect(&eff.name)
+            && !dp.allow_effects.contains(&eff.name)
+            && reported.insert(eff.name.clone())
+        {
+            diagnostics.push(CheckDiagnostic {
+                code: "E0317",
+                severity: "error",
+                symbol: symbol.to_string(),
+                message: format!(
+                    "dependency `{}` uses `! {}`, which is denied by default; grant `allow_effects = [\"{}\"]` in root `trout.toml`",
+                    dp.package, eff.name, eff.name
+                ),
+                span: eff.span,
+            });
+        }
+    }
+
+    // Also inspect the body so omitting `! Net` / `! FS` from a signature cannot bypass E0317.
+    visit::block(&f.body, &mut |e| {
+        let mut needed: Vec<(&str, Span)> = Vec::new();
+        match &e.kind {
+            ExprKind::Await(_) | ExprKind::AsyncScope { .. } => needed.push(("Async", e.span)),
+            ExprKind::Call { callee, .. } => {
+                let constructor = match &callee.kind {
+                    ExprKind::Bracket { target, .. } => target.as_ref(),
+                    _ => callee,
+                };
+                let cname = match &constructor.kind {
+                    ExprKind::Ident(n) | ExprKind::Field { name: n, .. } => Some(n.clone()),
+                    ExprKind::Path(p) => Some(p.display_str()),
+                    _ => None,
+                };
+                if let Some(n) = cname {
+                    if n.starts_with("core::net_") {
+                        needed.push(("Net", e.span));
+                    } else if n.starts_with("core::fs_") {
+                        needed.push(("FS", e.span));
+                    } else if n.starts_with("core::io_") || n == "println" {
+                        needed.push(("IO", e.span));
+                    } else if n.starts_with("core::env_") {
+                        needed.push(("Env", e.span));
+                    } else if n.starts_with("core::clock_") {
+                        needed.push(("Clock", e.span));
+                        if n == "core::clock_sleep" {
+                            needed.push(("Async", e.span));
+                        }
+                    } else if n.starts_with("core::rand_") {
+                        needed.push(("Rand", e.span));
+                    } else if matches!(
+                        n.as_str(),
+                        "StackPool::virtual"
+                            | "StackPool::try_reserve"
+                            | "SlotPool::try_reserve"
+                            | "SlicePool::try_reserve"
+                            | "ArenaPool::try_reserve"
+                            | "SharedPool::try_reserve"
+                            | "TaskPool::reserve"
+                    ) {
+                        needed.push(("Mem", e.span));
+                    }
+                    if let Some(callee_sig) = sigs.get(&n) {
+                        for ce in &callee_sig.effects {
+                            if TroutManifest::is_ambient_effect(&ce.name) {
+                                needed.push((ce.name.as_str(), e.span));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        for (eff, sp) in needed {
+            if !dp.allow_effects.contains(eff) && reported.insert(eff.to_string()) {
+                diagnostics.push(CheckDiagnostic {
+                    code: "E0317",
+                    severity: "error",
+                    symbol: symbol.to_string(),
+                    message: format!(
+                        "dependency `{}` invokes `! {eff}` operation without root `allow_effects = [\"{eff}\"]` grant",
+                        dp.package
+                    ),
+                    span: sp,
+                });
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_fn_decl(
     qname: &str,
@@ -271,6 +577,7 @@ fn check_fn_decl(
     f: &FnDecl,
     ghost_names: &BTreeSet<String>,
     unverified_fns: &BTreeSet<String>,
+    approved_unverified_fns: &BTreeSet<String>,
     opts: CheckOptions,
     diagnostics: &mut Vec<CheckDiagnostic>,
     trust_audit: &mut Vec<TrustAuditEntry>,
@@ -343,6 +650,7 @@ fn check_fn_decl(
         has_async_effect,
         effect_vars: &effect_vars,
         unverified_fns,
+        approved_unverified_fns,
         opts,
         diagnostics,
         trust_audit,
@@ -363,6 +671,7 @@ struct FnCheckCtx<'a> {
     has_async_effect: bool,
     effect_vars: &'a BTreeSet<&'a str>,
     unverified_fns: &'a BTreeSet<String>,
+    approved_unverified_fns: &'a BTreeSet<String>,
     opts: CheckOptions,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
     trust_audit: &'a mut Vec<TrustAuditEntry>,
@@ -558,24 +867,25 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 }
             }
 
-            // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3)
+            // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3 + v0.2 package quarantine)
             if ctx.is_verified
                 && let ExprKind::Ident(callee_name) = &callee.kind
                 && ctx.unverified_fns.contains(callee_name)
             {
+                let pretty_callee = display_pkg_symbol(callee_name, None);
                 ctx.trust_audit.push(TrustAuditEntry {
-                    symbol: ctx.qname.to_string(),
+                    symbol: display_pkg_symbol(ctx.qname, None),
                     kind: "transitively_tainted".to_string(),
-                    detail: format!("verified function calls @unverified `{callee_name}`"),
+                    detail: format!("verified function calls @unverified `{pretty_callee}`"),
                 });
-                if ctx.opts.strict_verify {
+                if ctx.opts.strict_verify && !ctx.approved_unverified_fns.contains(callee_name) {
                     ctx.diagnostics.push(CheckDiagnostic {
                         code: "V0301",
                         severity: "error",
-                        symbol: ctx.qname.to_string(),
+                        symbol: display_pkg_symbol(ctx.qname, None),
                         message: format!(
-                            "@verified function `{}` cannot call @unverified `{callee_name}` under --strict",
-                            ctx.qname
+                            "@verified function `{}` cannot call @unverified `{pretty_callee}` under --strict",
+                            display_pkg_symbol(ctx.qname, None)
                         ),
                         span: expr.span,
                     });
@@ -998,6 +1308,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         .collect();
     let mut dummy_file = SourceFile {
         std_module: None,
+        package_id: None,
         imports: Vec::new(),
         items: vec![TopItem {
             comments: Vec::new(),

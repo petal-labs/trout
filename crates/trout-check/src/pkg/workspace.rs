@@ -1,0 +1,1628 @@
+//! Multi-package `[workspace]` & dependency graph resolver backed by Go-style MVS,
+//! `trout.lock` verification, `vendor/` offline support, and root capability/trust policy.
+
+use crate::lock::{VerifierPolicy, compute_spec_lock};
+use crate::manifest::{
+    DependencySource, DependencySpec, FfiLibDescriptor, ManifestError, ResolvedProject,
+    TroutManifest, visit_local_module,
+};
+use crate::pkg::bind::{BoundUnit, link_packages};
+use crate::pkg::lockfile::{LockedPackage, Lockfile};
+use crate::pkg::mvs::{CandidateRelease, MvsEdge, MvsMode, PackageProvider, PinKind, resolve_mvs};
+use crate::pkg::semver::{SemVer, VersionReq};
+use crate::pkg::source::{
+    GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash, copy_package_tree,
+    global_cache_dir, validate_no_build_scripts,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use trout_kernel::Sha256;
+use trout_syntax::ast::{ImplMemberKind, SourceFile, TopItem, TopItemKind};
+use trout_syntax::{format_file, parse_source};
+
+#[derive(Debug, Clone)]
+pub struct ResolveOptions {
+    pub offline: bool,
+    pub locked: bool,
+    pub include_dev_deps: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub mode: MvsMode,
+    pub upgrade_targets: BTreeSet<String>,
+    pub force_fetch: bool,
+    pub write_lock: bool,
+    pub target_package: Option<String>,
+}
+
+impl Default for ResolveOptions {
+    fn default() -> Self {
+        Self {
+            offline: false,
+            locked: false,
+            include_dev_deps: false,
+            cache_dir: None,
+            mode: MvsMode::Minimal,
+            upgrade_targets: BTreeSet::new(),
+            force_fetch: false,
+            write_lock: false,
+            target_package: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyPolicy {
+    pub package: String,
+    pub is_dependency: bool,
+    pub allow_effects: BTreeSet<String>,
+    pub trusted_ffi: bool,
+    pub trusted_unverified: bool,
+    pub ffi_libs: Vec<FfiLibDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityWideningViolation {
+    pub requester: String,
+    pub target: String,
+    pub effect: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackagePolicy {
+    pub packages: BTreeMap<String, DependencyPolicy>,
+    pub widening_violations: Vec<CapabilityWideningViolation>,
+    pub root_trust_packages: BTreeSet<String>,
+    pub root_trust_unverified: BTreeSet<String>,
+    pub root_trust_ffi: BTreeSet<String>,
+    pub root_trust_modules: Vec<String>,
+}
+
+impl PackagePolicy {
+    pub fn from_standalone_manifest(m: &TroutManifest) -> Self {
+        let mut policy = Self {
+            root_trust_packages: m.trust_packages.iter().cloned().collect(),
+            root_trust_unverified: m.trust_unverified.iter().cloned().collect(),
+            root_trust_ffi: m.trust_ffi.iter().cloned().collect(),
+            root_trust_modules: m.trust_modules.clone(),
+            ..Self::default()
+        };
+        if !m.ffi_libs.is_empty() {
+            let trusted_ffi = !m.trust_modules.is_empty()
+                || policy.root_trust_packages.contains(&m.package_name)
+                || policy.root_trust_ffi.contains(&m.package_name);
+            policy.packages.insert(
+                m.package_name.clone(),
+                DependencyPolicy {
+                    package: m.package_name.clone(),
+                    is_dependency: false,
+                    allow_effects: BTreeSet::new(),
+                    trusted_ffi,
+                    trusted_unverified: true,
+                    ffi_libs: m.ffi_libs.values().cloned().collect(),
+                },
+            );
+        }
+        policy
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty() && self.widening_violations.is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedPackage {
+    pub name: String,
+    pub version: SemVer,
+    pub root_dir: PathBuf,
+    pub manifest: TroutManifest,
+    pub is_workspace_member: bool,
+    pub source_label: String,
+    pub rel_path: Option<String>,
+    pub rev: Option<String>,
+    pub tag: Option<String>,
+    pub source_hash: String,
+    pub spec_closure_hash: String,
+    pub proof_bundle_hash: Option<String>,
+    pub allow_effects: Vec<String>,
+    pub trusted: bool,
+    pub dep_aliases: BTreeMap<String, String>,
+    pub dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedWorkspace {
+    pub root_dir: PathBuf,
+    pub root_manifest: TroutManifest,
+    pub lockfile: Lockfile,
+    pub lockfile_path: PathBuf,
+    pub cache_dir: PathBuf,
+    pub member_names: Vec<String>,
+    pub packages: BTreeMap<String, ResolvedPackage>,
+    pub topo_order: Vec<String>,
+    pub package_policy: PackagePolicy,
+}
+
+impl ResolvedWorkspace {
+    /// Builds a `ResolvedProject` compilation unit for one workspace member (or the single root package).
+    pub fn project_for_member(&self, member_name: &str) -> Result<ResolvedProject, ManifestError> {
+        let member = self
+            .packages
+            .get(member_name)
+            .ok_or_else(|| ManifestError {
+                code: "E0150",
+                message: format!("unknown workspace member `{member_name}`"),
+            })?;
+        // Collect reachable dependency packages for this member in topological order
+        let mut reachable = BTreeSet::new();
+        let mut stack: Vec<String> = member.dep_aliases.values().cloned().collect();
+        while let Some(dep) = stack.pop() {
+            if !reachable.insert(dep.clone()) {
+                continue;
+            }
+            if let Some(pkg) = self.packages.get(&dep) {
+                for next in pkg.dep_aliases.values() {
+                    stack.push(next.clone());
+                }
+            }
+        }
+
+        let mut bound_units: Vec<BoundUnit> = Vec::new();
+        for name in &self.topo_order {
+            if name == member_name || !reachable.contains(name) {
+                continue;
+            }
+            let pkg = &self.packages[name];
+            load_package_bound_units(pkg, true, &mut bound_units)?;
+        }
+        load_package_bound_units(member, false, &mut bound_units)?;
+
+        let linked_pkg = link_packages(bound_units)?;
+        let raw_units: Vec<(PathBuf, String, SourceFile)> = linked_pkg
+            .into_iter()
+            .map(|u| (u.path, u.source, u.ast))
+            .collect();
+        let linked_all = crate::stdlib::link(raw_units)?;
+
+        // Effective manifest merges member's package/entry with root's verify & trust settings
+        let mut eff_manifest = member.manifest.clone();
+        eff_manifest.trust_modules = self.root_manifest.trust_modules.clone();
+        eff_manifest.trust_packages = self.root_manifest.trust_packages.clone();
+        eff_manifest.trust_unverified = self.root_manifest.trust_unverified.clone();
+        eff_manifest.trust_ffi = self.root_manifest.trust_ffi.clone();
+        if !self.root_manifest.has_package {
+            eff_manifest.rlimit = self.root_manifest.rlimit;
+            eff_manifest.strict = self.root_manifest.strict;
+        }
+
+        Ok(ResolvedProject {
+            manifest: eff_manifest,
+            root_dir: member.root_dir.clone(),
+            workspace_root: self.root_dir.clone(),
+            files: linked_all,
+            package_policy: self.package_policy.clone(),
+            packages: self.packages.clone(),
+            lockfile: Some(self.lockfile.clone()),
+        })
+    }
+
+    /// Returns the default member to target when `--package` is omitted.
+    pub fn default_member_name(&self) -> Result<String, ManifestError> {
+        if self.member_names.len() == 1 {
+            return Ok(self.member_names[0].clone());
+        }
+        // Prefer a member not depended on by other members (typically the binary root app)
+        let depended_on: BTreeSet<&str> = self
+            .member_names
+            .iter()
+            .filter_map(|m| self.packages.get(m))
+            .flat_map(|p| p.dep_aliases.values().map(String::as_str))
+            .collect();
+        let roots: Vec<&String> = self
+            .member_names
+            .iter()
+            .filter(|m| !depended_on.contains(m.as_str()))
+            .collect();
+        if roots.len() == 1 {
+            return Ok(roots[0].clone());
+        }
+        self.member_names
+            .first()
+            .cloned()
+            .ok_or_else(|| ManifestError {
+                code: "E0149",
+                message: "workspace declares no members and no `[package]`".to_string(),
+            })
+    }
+}
+
+/// Walks ancestors of `pkg_dir` to find an enclosing `[workspace]` `trout.toml` whose
+/// `members` list contains `pkg_dir`.
+pub fn find_enclosing_workspace(pkg_dir: &Path) -> Result<Option<PathBuf>, ManifestError> {
+    let Ok(canon_pkg) = pkg_dir.canonicalize() else {
+        return Ok(None);
+    };
+    let mut cur = canon_pkg.parent();
+    while let Some(dir) = cur {
+        let candidate = dir.join("trout.toml");
+        if candidate.is_file()
+            && let Ok(src) = fs::read_to_string(&candidate)
+            && let Ok(manifest) = TroutManifest::parse_toml(&src)
+            && let Some(ws) = &manifest.workspace
+        {
+            for member in &ws.members {
+                let member_path = dir.join(member);
+                if let Ok(canon_member) = member_path.canonicalize()
+                    && canon_member == canon_pkg
+                {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    Ok(None)
+}
+
+/// Resolves an entire Trout workspace or standalone package with dependencies.
+pub fn resolve_workspace(
+    manifest_or_dir: &Path,
+    opts: &ResolveOptions,
+) -> Result<ResolvedWorkspace, ManifestError> {
+    let input_manifest = if manifest_or_dir.is_dir() {
+        manifest_or_dir.join("trout.toml")
+    } else {
+        manifest_or_dir.to_path_buf()
+    };
+    let input_dir = input_manifest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let input_canon_dir = input_dir.canonicalize().map_err(|e| ManifestError {
+        code: "E0148",
+        message: format!("failed locating `{}`: {e}", input_manifest.display()),
+    })?;
+
+    // Check if this manifest is a member inside an enclosing workspace
+    let (ws_manifest_path, ws_root_dir) =
+        if let Some(enclosing) = find_enclosing_workspace(&input_canon_dir)? {
+            let parent = enclosing
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .canonicalize()
+                .map_err(|e| ManifestError {
+                    code: "E0148",
+                    message: format!("failed locating workspace root: {e}"),
+                })?;
+            (enclosing, parent)
+        } else {
+            (input_canon_dir.join("trout.toml"), input_canon_dir.clone())
+        };
+
+    let root_src = fs::read_to_string(&ws_manifest_path).map_err(|e| ManifestError {
+        code: "E0148",
+        message: format!("failed reading `{}`: {e}", ws_manifest_path.display()),
+    })?;
+    let root_manifest = TroutManifest::parse_toml(&root_src)?;
+    validate_no_build_scripts(&ws_root_dir, &root_manifest.package_name)?;
+
+    let cache_dir = opts
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| global_cache_dir(Some(&ws_root_dir)));
+    let lockfile_path = ws_root_dir.join("trout.lock");
+
+    // Read existing trout.lock if present (always verify its top-level lock_hash!)
+    let existing_lock: Option<Lockfile> = if lockfile_path.is_file() {
+        let text = fs::read_to_string(&lockfile_path).map_err(|e| ManifestError {
+            code: "L0201",
+            message: format!("failed reading `{}`: {e}", lockfile_path.display()),
+        })?;
+        Some(Lockfile::parse_toml(&text)?)
+    } else if opts.locked {
+        return Err(ManifestError {
+            code: "L0202",
+            message: format!(
+                "`--locked` requires `{}` to exist; run `trout fetch` first",
+                lockfile_path.display()
+            ),
+        });
+    } else {
+        None
+    };
+
+    let vendor_index = load_vendor_index(&ws_root_dir)?;
+
+    // Discover workspace members (canonical paths + manifests)
+    let mut member_dirs: BTreeMap<String, (PathBuf, TroutManifest, String)> = BTreeMap::new();
+    let mut member_names: Vec<String> = Vec::new();
+    if let Some(ws_cfg) = &root_manifest.workspace {
+        for rel in &ws_cfg.members {
+            let mdir = ws_root_dir
+                .join(rel)
+                .canonicalize()
+                .map_err(|e| ManifestError {
+                    code: "E0148",
+                    message: format!("workspace member `{rel}` not found: {e}"),
+                })?;
+            let msrc = fs::read_to_string(mdir.join("trout.toml")).map_err(|e| ManifestError {
+                code: "E0148",
+                message: format!("failed reading member `{rel}/trout.toml`: {e}"),
+            })?;
+            let m = TroutManifest::parse_toml(&msrc)?;
+            validate_no_build_scripts(&mdir, &m.package_name)?;
+            if member_dirs.contains_key(&m.package_name) {
+                return Err(ManifestError {
+                    code: "E0149",
+                    message: format!("duplicate workspace member package `{}`", m.package_name),
+                });
+            }
+            member_names.push(m.package_name.clone());
+            member_dirs.insert(m.package_name.clone(), (mdir, m, rel.clone()));
+        }
+    }
+    if root_manifest.has_package && !member_dirs.contains_key(&root_manifest.package_name) {
+        member_names.push(root_manifest.package_name.clone());
+        member_dirs.insert(
+            root_manifest.package_name.clone(),
+            (ws_root_dir.clone(), root_manifest.clone(), ".".to_string()),
+        );
+    }
+    if member_names.is_empty() {
+        return Err(ManifestError {
+            code: "E0149",
+            message: "trout.toml must define `[package]` or non-empty `[workspace].members`"
+                .to_string(),
+        });
+    }
+    member_names.sort();
+
+    let ws_deps: BTreeMap<String, DependencySpec> = root_manifest
+        .workspace
+        .as_ref()
+        .map(|w| w.dependencies.clone())
+        .unwrap_or_default();
+
+    let mut provider = FsGitProvider {
+        ws_root: ws_root_dir.clone(),
+        ws_deps: ws_deps.clone(),
+        git: GitCache::new(cache_dir.clone(), opts.offline),
+        force_fetch: opts.force_fetch,
+        include_dev_deps: opts.include_dev_deps,
+        vendor_index: vendor_index.clone(),
+        existing_lock: existing_lock.clone(),
+        member_by_dir: member_dirs
+            .iter()
+            .map(|(n, (d, m, _))| (d.clone(), (n.clone(), m.clone())))
+            .collect(),
+        loaded_dirs: BTreeMap::new(),
+        loaded_manifests: BTreeMap::new(),
+    };
+
+    // Build root MVS edges from all workspace members (and root dependencies)
+    let mut root_edges: Vec<MvsEdge> = Vec::new();
+    for (name, (mdir, manifest, _)) in &member_dirs {
+        let mut edges = collect_dep_edges(
+            manifest,
+            mdir,
+            &ws_root_dir,
+            &ws_deps,
+            opts.include_dev_deps,
+            &mut provider,
+        )?;
+        root_edges.push(MvsEdge {
+            package: name.clone(),
+            source_key: format!("path:{}", mdir.display()),
+            pin: PinKind::Path {
+                canonical_dir: mdir.display().to_string(),
+                version_req: None,
+            },
+        });
+        root_edges.append(&mut edges);
+    }
+
+    let locked_map: BTreeMap<String, (SemVer, Option<String>)> = existing_lock
+        .as_ref()
+        .map(|lf| {
+            lf.packages
+                .iter()
+                .filter_map(|p| {
+                    let v = SemVer::parse(&p.version).ok()?;
+                    Some((p.name.clone(), (v, p.rev.clone())))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mvs = resolve_mvs(
+        &root_edges,
+        &mut provider,
+        opts.mode,
+        &opts.upgrade_targets,
+        &locked_map,
+    )?;
+
+    // Build root capability grants & trust policy (ONLY root manifest can grant!)
+    let mut root_grants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for dep in root_manifest.dependencies.values() {
+        let target = dep.target_package_name().to_string();
+        root_grants
+            .entry(target)
+            .or_default()
+            .extend(dep.allow_effects.iter().cloned());
+    }
+    if opts.include_dev_deps {
+        for dep in root_manifest.dev_dependencies.values() {
+            let target = dep.target_package_name().to_string();
+            root_grants
+                .entry(target)
+                .or_default()
+                .extend(dep.allow_effects.iter().cloned());
+        }
+    }
+    if let Some(ws_cfg) = &root_manifest.workspace {
+        for dep in ws_cfg.dependencies.values() {
+            let target = dep.target_package_name().to_string();
+            root_grants
+                .entry(target)
+                .or_default()
+                .extend(dep.allow_effects.iter().cloned());
+        }
+    }
+    for (pkg, effs) in &root_manifest.capabilities {
+        root_grants
+            .entry(pkg.clone())
+            .or_default()
+            .extend(effs.iter().cloned());
+    }
+
+    let root_trust_packages: BTreeSet<String> =
+        root_manifest.trust_packages.iter().cloned().collect();
+    let root_trust_unverified: BTreeSet<String> =
+        root_manifest.trust_unverified.iter().cloned().collect();
+    let root_trust_ffi: BTreeSet<String> = root_manifest.trust_ffi.iter().cloned().collect();
+    let root_trust_modules = root_manifest.trust_modules.clone();
+
+    let is_trusted_by_root = |pkg_name: &str, for_unverified: bool| -> bool {
+        if root_trust_packages.contains(pkg_name) {
+            return true;
+        }
+        if for_unverified && root_trust_unverified.contains(pkg_name) {
+            return true;
+        }
+        if !for_unverified && root_trust_ffi.contains(pkg_name) {
+            return true;
+        }
+        root_trust_modules.iter().any(|m| {
+            m == pkg_name
+                || m.starts_with(&format!("{pkg_name}::"))
+                || m.starts_with(&format!("{pkg_name}/"))
+        })
+    };
+
+    let verifier_policy = root_manifest.verifier_policy();
+    let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
+    let mut policy_map: BTreeMap<String, DependencyPolicy> = BTreeMap::new();
+    let mut widening_violations: Vec<CapabilityWideningViolation> = Vec::new();
+    let mut locked_entries: Vec<LockedPackage> = Vec::new();
+
+    for name in &mvs.topo_order {
+        let rel = &mvs.selected[name];
+        let pkg_dir = provider
+            .loaded_dirs
+            .get(&(name.clone(), rel.version.clone(), rel.rev.clone()))
+            .cloned()
+            .or_else(|| member_dirs.get(name).map(|(d, _, _)| d.clone()))
+            .ok_or_else(|| ManifestError {
+                code: "E0150",
+                message: format!("internal error: missing resolved directory for `{name}`"),
+            })?;
+        let pkg_manifest = provider
+            .loaded_manifests
+            .get(&pkg_dir)
+            .cloned()
+            .or_else(|| member_dirs.get(name).map(|(_, m, _)| m.clone()))
+            .ok_or_else(|| ManifestError {
+                code: "E0150",
+                message: format!("internal error: missing manifest for `{name}`"),
+            })?;
+
+        validate_no_build_scripts(&pkg_dir, name)?;
+        let is_member = member_dirs.contains_key(name);
+        let is_root_pkg = ws_root_dir == pkg_dir;
+
+        // Check for unauthorized capability widening in non-root manifests!
+        if !is_root_pkg {
+            for dep in pkg_manifest.dependencies.values() {
+                if !dep.allow_effects.is_empty() {
+                    let target = dep.target_package_name();
+                    let root_allowed = root_grants.get(target);
+                    for eff in &dep.allow_effects {
+                        if eff != "Alloc" && !root_allowed.is_some_and(|s| s.contains(eff)) {
+                            widening_violations.push(CapabilityWideningViolation {
+                                requester: name.clone(),
+                                target: target.to_string(),
+                                effect: eff.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let granted_set = if is_member {
+            BTreeSet::new()
+        } else {
+            root_grants.get(name).cloned().unwrap_or_default()
+        };
+        let mut allow_effects: Vec<String> = granted_set.iter().cloned().collect();
+        allow_effects.sort();
+
+        let trusted_ffi = is_trusted_by_root(name, false);
+        let trusted_unverified = is_trusted_by_root(name, true);
+        let trusted = trusted_ffi || trusted_unverified;
+
+        policy_map.insert(
+            name.clone(),
+            DependencyPolicy {
+                package: name.clone(),
+                is_dependency: !is_member,
+                allow_effects: granted_set,
+                trusted_ffi: if is_root_pkg {
+                    trusted_ffi || !root_trust_modules.is_empty()
+                } else {
+                    trusted_ffi
+                },
+                trusted_unverified: if is_member { true } else { trusted_unverified },
+                ffi_libs: pkg_manifest.ffi_libs.values().cloned().collect(),
+            },
+        );
+
+        let source_hash = compute_tree_merkle_hash(&pkg_dir)?;
+        let proof_bundle_hash = compute_proof_bundle_hash(&pkg_dir)?;
+        let spec_closure_hash = compute_package_spec_closure(&pkg_dir, &verifier_policy)?;
+
+        // Build alias map for this package's imports
+        let mut dep_aliases = BTreeMap::new();
+        for (alias, spec) in &pkg_manifest.dependencies {
+            let eff_spec = resolve_workspace_dep_spec(spec, &ws_deps)?;
+            let dep_pkg = resolve_dep_target_name(&eff_spec, &pkg_dir, &ws_root_dir, &provider);
+            dep_aliases.insert(alias.clone(), dep_pkg);
+        }
+        if opts.include_dev_deps {
+            for (alias, spec) in &pkg_manifest.dev_dependencies {
+                let eff_spec = resolve_workspace_dep_spec(spec, &ws_deps)?;
+                let dep_pkg = resolve_dep_target_name(&eff_spec, &pkg_dir, &ws_root_dir, &provider);
+                dep_aliases.insert(alias.clone(), dep_pkg);
+            }
+        }
+
+        let mut dep_edges_str: Vec<String> = rel
+            .deps
+            .iter()
+            .filter_map(|e| {
+                mvs.selected
+                    .get(&e.package)
+                    .map(|r| format!("{} {}", r.package, r.version))
+            })
+            .collect();
+        dep_edges_str.sort();
+        dep_edges_str.dedup();
+
+        let (source_label, rel_path) = if is_member {
+            let rp = member_dirs
+                .get(name)
+                .map(|(_, _, r)| r.clone())
+                .unwrap_or_else(|| ".".to_string());
+            ("workspace".to_string(), Some(rp))
+        } else if let Some(git_url) = rel.source_key.strip_prefix("git+") {
+            let rev = rel.rev.as_deref().unwrap_or("");
+            (format!("git+{git_url}#{rev}"), None)
+        } else {
+            let rp = relative_display(&ws_root_dir, &pkg_dir);
+            ("path".to_string(), Some(rp))
+        };
+
+        let mut ffi_libs_names: Vec<String> = pkg_manifest
+            .ffi_libs
+            .values()
+            .map(|f| format!("{}:{}", f.lib, f.kind))
+            .collect();
+        ffi_libs_names.sort();
+
+        locked_entries.push(LockedPackage {
+            name: name.clone(),
+            version: rel.version.to_string(),
+            source: source_label.clone(),
+            path: rel_path.clone(),
+            rev: rel.rev.clone(),
+            tag: rel.tag.clone(),
+            source_hash: source_hash.clone(),
+            spec_closure_hash: spec_closure_hash.clone(),
+            proof_bundle_hash: proof_bundle_hash.clone(),
+            allow_effects: allow_effects.clone(),
+            trusted,
+            ffi_libs: ffi_libs_names,
+            dependencies: dep_edges_str.clone(),
+        });
+
+        resolved_packages.insert(
+            name.clone(),
+            ResolvedPackage {
+                name: name.clone(),
+                version: rel.version.clone(),
+                root_dir: pkg_dir,
+                manifest: pkg_manifest,
+                is_workspace_member: is_member,
+                source_label,
+                rel_path,
+                rev: rel.rev.clone(),
+                tag: rel.tag.clone(),
+                source_hash,
+                spec_closure_hash,
+                proof_bundle_hash,
+                allow_effects,
+                trusted,
+                dep_aliases,
+                dependencies: dep_edges_str,
+            },
+        );
+    }
+
+    let computed_lock = Lockfile::from_packages(locked_entries);
+
+    // Verify existing trout.lock when not explicitly writing/updating it
+    let updating =
+        opts.write_lock || opts.mode == MvsMode::UpgradeAll || !opts.upgrade_targets.is_empty();
+    if let Some(prev_lock) = &existing_lock
+        && !updating
+    {
+        verify_resolved_against_lock(&resolved_packages, prev_lock, opts.locked)?;
+    }
+    if opts.write_lock {
+        fs::write(&lockfile_path, computed_lock.to_toml()).map_err(|e| ManifestError {
+            code: "L0201",
+            message: format!("failed writing `{}`: {e}", lockfile_path.display()),
+        })?;
+    }
+
+    let package_policy = PackagePolicy {
+        packages: policy_map,
+        widening_violations,
+        root_trust_packages,
+        root_trust_unverified,
+        root_trust_ffi,
+        root_trust_modules,
+    };
+
+    Ok(ResolvedWorkspace {
+        root_dir: ws_root_dir,
+        root_manifest,
+        lockfile: computed_lock,
+        lockfile_path,
+        cache_dir,
+        member_names,
+        packages: resolved_packages,
+        topo_order: mvs.topo_order,
+        package_policy,
+    })
+}
+
+pub(crate) fn resolve_project_via_workspace(
+    manifest_path: &Path,
+    opts: &ResolveOptions,
+) -> Result<ResolvedProject, ManifestError> {
+    let ws = resolve_workspace(manifest_path, opts)?;
+    let chosen_member = if let Some(target) = &opts.target_package {
+        target.clone()
+    } else {
+        // If `manifest_path` itself is a `[package]` member, compile that member!
+        let src = fs::read_to_string(manifest_path).map_err(|e| ManifestError {
+            code: "E0148",
+            message: format!("failed reading `{}`: {e}", manifest_path.display()),
+        })?;
+        let m = TroutManifest::parse_toml(&src)?;
+        if m.has_package && ws.packages.contains_key(&m.package_name) {
+            m.package_name
+        } else {
+            ws.default_member_name()?
+        }
+    };
+    ws.project_for_member(&chosen_member)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendoredPackage {
+    pub name: String,
+    pub version: String,
+    pub dir: PathBuf,
+    pub source_hash: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VendorResult {
+    pub workspace: ResolvedWorkspace,
+    pub vendor_dir: PathBuf,
+    pub packages: Vec<VendoredPackage>,
+}
+
+/// Materializes all external dependencies into `<out_dir>/<name>-<version>/` and writes
+/// `<out_dir>/vendor.toml` for 100% offline reproducible verification and builds.
+pub fn vendor_workspace(
+    manifest_or_dir: &Path,
+    out_dir: Option<&Path>,
+    opts: &ResolveOptions,
+) -> Result<VendorResult, ManifestError> {
+    let mut vendor_opts = opts.clone();
+    vendor_opts.write_lock = !opts.locked;
+    let ws = resolve_workspace(manifest_or_dir, &vendor_opts)?;
+    let vendor_dir = out_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws.root_dir.join("vendor"));
+    fs::create_dir_all(&vendor_dir).map_err(|e| ManifestError {
+        code: "E0150",
+        message: format!("failed creating vendor dir `{}`: {e}", vendor_dir.display()),
+    })?;
+
+    let mut vendored = Vec::new();
+    let mut index_toml = String::from("# Trout Vendor Index v1 (offline reproducible sources)\n");
+
+    for pkg in ws.packages.values() {
+        if pkg.is_workspace_member {
+            continue;
+        }
+        let slug = format!("{}-{}", pkg.name, pkg.version);
+        let dest = vendor_dir.join(&slug);
+        copy_package_tree(&pkg.root_dir, &dest)?;
+        let actual_hash = compute_tree_merkle_hash(&dest)?;
+        if actual_hash != pkg.source_hash {
+            return Err(ManifestError {
+                code: "L0201",
+                message: format!(
+                    "vendored source hash mismatch for `{}` (expected {}, got {actual_hash})",
+                    pkg.name, pkg.source_hash
+                ),
+            });
+        }
+        index_toml.push_str("\n[[vendored]]\n");
+        index_toml.push_str(&format!("name = \"{}\"\n", pkg.name));
+        index_toml.push_str(&format!("version = \"{}\"\n", pkg.version));
+        index_toml.push_str(&format!("dir = \"{slug}\"\n"));
+        index_toml.push_str(&format!("source = \"{}\"\n", pkg.source_label));
+        index_toml.push_str(&format!("source_hash = \"{}\"\n", pkg.source_hash));
+        if let Some(rev) = &pkg.rev {
+            index_toml.push_str(&format!("rev = \"{rev}\"\n"));
+        }
+        vendored.push(VendoredPackage {
+            name: pkg.name.clone(),
+            version: pkg.version.to_string(),
+            dir: dest,
+            source_hash: pkg.source_hash.clone(),
+        });
+    }
+
+    fs::write(vendor_dir.join("vendor.toml"), index_toml).map_err(|e| ManifestError {
+        code: "E0150",
+        message: format!("failed writing vendor index: {e}"),
+    })?;
+
+    Ok(VendorResult {
+        workspace: ws,
+        vendor_dir,
+        packages: vendored,
+    })
+}
+
+fn verify_resolved_against_lock(
+    resolved: &BTreeMap<String, ResolvedPackage>,
+    lock: &Lockfile,
+    strict_locked: bool,
+) -> Result<(), ManifestError> {
+    // Check external dependencies before workspace members so capability/source drift on
+    // dependencies always surfaces its most specific diagnostic first.
+    let mut ordered: Vec<&ResolvedPackage> = resolved.values().collect();
+    ordered.sort_by_key(|p| (p.is_workspace_member, p.name.as_str()));
+
+    for pkg in ordered {
+        let should_check = !pkg.is_workspace_member || strict_locked;
+        if !should_check {
+            continue;
+        }
+        let Some(locked) = lock.find_package(&pkg.name) else {
+            return Err(ManifestError {
+                code: "L0202",
+                message: format!(
+                    "package `{}` is missing from `trout.lock`; run `trout fetch` or `trout update`",
+                    pkg.name
+                ),
+            });
+        };
+        if locked.version != pkg.version.to_string() {
+            return Err(ManifestError {
+                code: "L0202",
+                message: format!(
+                    "locked version mismatch for `{}`: lockfile pins {}, workspace resolved {}",
+                    pkg.name, locked.version, pkg.version
+                ),
+            });
+        }
+        if locked.rev != pkg.rev {
+            return Err(ManifestError {
+                code: "L0202",
+                message: format!(
+                    "locked git revision mismatch for `{}`: lockfile pins {:?}, resolved {:?}",
+                    pkg.name, locked.rev, pkg.rev
+                ),
+            });
+        }
+        if strict_locked && locked.allow_effects != pkg.allow_effects {
+            return Err(ManifestError {
+                code: "L0204",
+                message: format!(
+                    "locked capability set mismatch for `{}`: manifest {:?} != locked {:?}",
+                    pkg.name, pkg.allow_effects, locked.allow_effects
+                ),
+            });
+        }
+        if locked.source_hash != pkg.source_hash {
+            return Err(ManifestError {
+                code: "L0201",
+                message: format!(
+                    "tampered dependency source detected for `{}`: SHA-256 source-tree Merkle hash {} != locked {}",
+                    pkg.name, pkg.source_hash, locked.source_hash
+                ),
+            });
+        }
+        if locked.spec_closure_hash != pkg.spec_closure_hash {
+            return Err(ManifestError {
+                code: "L0203",
+                message: format!(
+                    "locked spec closure mismatch for `{}`: computed {} != locked {}",
+                    pkg.name, pkg.spec_closure_hash, locked.spec_closure_hash
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Computes a deterministic SHA-256 spec closure hash over a package's public surface,
+/// contracts, `spec` blocks, `ghost fn`s, and verifier policy.
+pub fn compute_package_spec_closure(
+    pkg_dir: &Path,
+    policy: &VerifierPolicy,
+) -> Result<String, ManifestError> {
+    let mut tr_files = Vec::new();
+    collect_pkg_tr_files(pkg_dir, pkg_dir, &mut tr_files)?;
+    tr_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut asts = Vec::with_capacity(tr_files.len());
+    for (_, path) in &tr_files {
+        let src = fs::read_to_string(path).map_err(|e| ManifestError {
+            code: "E0150",
+            message: format!("failed reading `{}`: {e}", path.display()),
+        })?;
+        let ast = parse_source(&src).map_err(|e| ManifestError {
+            code: "E0101",
+            message: format!(
+                "parse error in `{}` ({}): {}",
+                path.display(),
+                e.code,
+                e.message
+            ),
+        })?;
+        asts.push(ast);
+    }
+
+    let spec_lock = compute_spec_lock(&asts, &[], policy);
+    let mut h = Sha256::new();
+    h.update(b"trout-pkg-spec-closure-v1\0");
+    h.update(policy.canonical_str().as_bytes());
+    h.update(b"\0");
+    h.update(spec_lock.manifest_hash.as_bytes());
+    h.update(b"\0");
+    for ((rel, _), ast) in tr_files.iter().zip(&asts) {
+        h.update(rel.as_bytes());
+        h.update(b"\0");
+        for item in &ast.items {
+            if item.is_pub || matches!(item.kind, TopItemKind::Spec(_) | TopItemKind::GhostFn(_)) {
+                let mut stripped = item.clone();
+                strip_item_bodies(&mut stripped);
+                let sf = SourceFile {
+                    std_module: None,
+                    package_id: None,
+                    imports: Vec::new(),
+                    items: vec![stripped],
+                    trailing_comments: Vec::new(),
+                };
+                h.update(format_file(&sf).as_bytes());
+                h.update(b"\0");
+            }
+        }
+    }
+    Ok(format!("sha256:{}", h.finalize_hex()))
+}
+
+fn strip_item_bodies(item: &mut TopItem) {
+    item.comments.clear();
+    match &mut item.kind {
+        TopItemKind::Fn(f) => {
+            f.body.stmts.clear();
+            f.body.tail = None;
+        }
+        TopItemKind::Impl(imp) => {
+            for m in &mut imp.members {
+                m.comments.clear();
+                if let ImplMemberKind::Fn(f) = &mut m.kind {
+                    f.body.stmts.clear();
+                    f.body.tail = None;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_pkg_tr_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), ManifestError> {
+    let entries = fs::read_dir(dir).map_err(|e| ManifestError {
+        code: "E0150",
+        message: format!("failed reading `{}`: {e}", dir.display()),
+    })?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| ManifestError {
+                code: "E0150",
+                message: format!("failed reading dir entry: {e}"),
+            })?
+            .path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git" | "target" | ".trout-cache" | "vendor" | "proofs"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            collect_pkg_tr_files(root, &path, out)?;
+        } else if name.ends_with(".tr") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn load_package_bound_units(
+    pkg: &ResolvedPackage,
+    mangle_pkg: bool,
+    out: &mut Vec<BoundUnit>,
+) -> Result<(), ManifestError> {
+    let entry_path = pkg.manifest.resolved_entry_path(&pkg.root_dir);
+    let src_root = entry_path
+        .parent()
+        .unwrap_or(pkg.root_dir.as_path())
+        .to_path_buf();
+    let dep_alias_set: BTreeSet<String> = pkg.dep_aliases.keys().cloned().collect();
+
+    let mut visited = BTreeSet::new();
+    let mut visiting = Vec::new();
+    let mut ordered = Vec::new();
+    visit_local_module(
+        &entry_path,
+        &src_root,
+        &pkg.root_dir,
+        &dep_alias_set,
+        &mut visited,
+        &mut visiting,
+        &mut ordered,
+    )?;
+
+    let canon_entry = entry_path.canonicalize().unwrap_or(entry_path);
+    // Compute local submodule keys for files other than the package entry
+    let mut local_submodules = BTreeMap::new();
+    let mut unit_keys = Vec::with_capacity(ordered.len());
+    for (fpath, _, _) in &ordered {
+        let mod_key = if !mangle_pkg {
+            None
+        } else if fpath == &canon_entry {
+            Some(pkg.name.clone())
+        } else {
+            let stem = fpath
+                .strip_prefix(&src_root)
+                .unwrap_or(fpath)
+                .with_extension("")
+                .to_string_lossy()
+                .replace(['/', '\\'], "::");
+            let clean = stem.strip_suffix(".spec").unwrap_or(&stem);
+            if clean
+                == canon_entry
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+            {
+                Some(pkg.name.clone())
+            } else {
+                let full = format!("{}::{clean}", pkg.name);
+                local_submodules.insert(clean.to_string(), full.clone());
+                Some(full)
+            }
+        };
+        unit_keys.push(mod_key);
+    }
+
+    for ((path, source, mut ast), module_key) in ordered.into_iter().zip(unit_keys) {
+        ast.package_id = Some(pkg.name.clone());
+        out.push(BoundUnit {
+            path,
+            source,
+            ast,
+            module_key,
+            dep_aliases: pkg.dep_aliases.clone(),
+            local_submodules: local_submodules.clone(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct VendoredEntry {
+    name: String,
+    version: SemVer,
+    dir: PathBuf,
+    source: String,
+    rev: Option<String>,
+}
+
+fn load_vendor_index(ws_root: &Path) -> Result<BTreeMap<String, VendoredEntry>, ManifestError> {
+    let vendor_dir = ws_root.join("vendor");
+    let index_path = vendor_dir.join("vendor.toml");
+    let mut out = BTreeMap::new();
+    if !index_path.is_file() {
+        return Ok(out);
+    }
+    let text = fs::read_to_string(&index_path).map_err(|e| ManifestError {
+        code: "E0150",
+        message: format!("failed reading `{}`: {e}", index_path.display()),
+    })?;
+    let mut cur: Option<(String, String, String, String, Option<String>)> = None;
+    let flush = |entry: Option<(String, String, String, String, Option<String>)>,
+                 out: &mut BTreeMap<String, VendoredEntry>|
+     -> Result<(), ManifestError> {
+        if let Some((name, ver_s, dir_s, source, rev)) = entry
+            && !name.is_empty()
+        {
+            let version = SemVer::parse(&ver_s).map_err(|e| ManifestError {
+                code: "E0149",
+                message: format!("vendor.toml invalid version for `{name}`: {e}"),
+            })?;
+            out.insert(
+                name.clone(),
+                VendoredEntry {
+                    name,
+                    version,
+                    dir: vendor_dir.join(dir_s),
+                    source,
+                    rev,
+                },
+            );
+        }
+        Ok(())
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[vendored]]" {
+            flush(cur.take(), &mut out)?;
+            cur = Some((
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+            ));
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && let Some(ref mut e) = cur
+        {
+            let val = v.trim().trim_matches('"').to_string();
+            match k.trim() {
+                "name" => e.0 = val,
+                "version" => e.1 = val,
+                "dir" => e.2 = val,
+                "source" => e.3 = val,
+                "rev" => e.4 = Some(val),
+                _ => {}
+            }
+        }
+    }
+    flush(cur.take(), &mut out)?;
+    Ok(out)
+}
+
+struct FsGitProvider {
+    ws_root: PathBuf,
+    ws_deps: BTreeMap<String, DependencySpec>,
+    git: GitCache,
+    force_fetch: bool,
+    include_dev_deps: bool,
+    vendor_index: BTreeMap<String, VendoredEntry>,
+    existing_lock: Option<Lockfile>,
+    member_by_dir: BTreeMap<PathBuf, (String, TroutManifest)>,
+    loaded_dirs: BTreeMap<(String, SemVer, Option<String>), PathBuf>,
+    loaded_manifests: BTreeMap<PathBuf, TroutManifest>,
+}
+
+impl FsGitProvider {
+    fn load_manifest_at(&mut self, dir: &Path) -> Result<TroutManifest, ManifestError> {
+        let canon = dir.canonicalize().map_err(|e| ManifestError {
+            code: "E0148",
+            message: format!("failed locating package `{}`: {e}", dir.display()),
+        })?;
+        if let Some(m) = self.loaded_manifests.get(&canon) {
+            return Ok(m.clone());
+        }
+        let src = fs::read_to_string(canon.join("trout.toml")).map_err(|e| ManifestError {
+            code: "E0148",
+            message: format!("failed reading `{}/trout.toml`: {e}", canon.display()),
+        })?;
+        let m = TroutManifest::parse_toml(&src)?;
+        validate_no_build_scripts(&canon, &m.package_name)?;
+        self.loaded_manifests.insert(canon, m.clone());
+        Ok(m)
+    }
+
+    fn build_candidate_from_dir(
+        &mut self,
+        expected_pkg: &str,
+        dir: &Path,
+        source_key: String,
+        rev: Option<String>,
+        tag: Option<String>,
+    ) -> Result<CandidateRelease, ManifestError> {
+        let canon = dir.canonicalize().map_err(|e| ManifestError {
+            code: "E0148",
+            message: format!("failed locating `{}`: {e}", dir.display()),
+        })?;
+        let manifest = self.load_manifest_at(&canon)?;
+        let pkg_name = if manifest.has_package {
+            manifest.package_name.clone()
+        } else {
+            expected_pkg.to_string()
+        };
+        let version = SemVer::parse(&manifest.version).map_err(|e| ManifestError {
+            code: "E0149",
+            message: format!("invalid version in `{}/trout.toml`: {e}", canon.display()),
+        })?;
+        self.loaded_dirs.insert(
+            (pkg_name.clone(), version.clone(), rev.clone()),
+            canon.clone(),
+        );
+
+        let ws_root = self.ws_root.clone();
+        let ws_deps = self.ws_deps.clone();
+        let include_dev = self.include_dev_deps && self.member_by_dir.contains_key(&canon);
+        let deps = collect_dep_edges(&manifest, &canon, &ws_root, &ws_deps, include_dev, self)?;
+
+        Ok(CandidateRelease {
+            package: pkg_name,
+            version,
+            source_key,
+            rev,
+            tag,
+            deps,
+        })
+    }
+}
+
+impl PackageProvider for FsGitProvider {
+    fn available_releases(
+        &mut self,
+        package: &str,
+        source_key: &str,
+    ) -> Result<Vec<CandidateRelease>, ManifestError> {
+        // Check vendored copy first (100% offline reproducible!)
+        if let Some(vend) = self.vendor_index.get(package).cloned() {
+            let cand = self.build_candidate_from_dir(
+                package,
+                &vend.dir,
+                source_key.to_string(),
+                vend.rev.clone(),
+                None,
+            )?;
+            return Ok(vec![cand]);
+        }
+
+        let Some(url) = source_key.strip_prefix("git+") else {
+            return Err(ManifestError {
+                code: "E0161",
+                message: format!("unsupported source `{source_key}` for package `{package}`"),
+            });
+        };
+
+        let tags = self.git.list_semver_tags(url, self.force_fetch)?;
+        let mut out = Vec::new();
+        for (_ver, tag, commit) in tags {
+            let checkout = self.git.checkout_commit(url, &commit)?;
+            let cand = self.build_candidate_from_dir(
+                package,
+                &checkout,
+                source_key.to_string(),
+                Some(commit),
+                Some(tag),
+            )?;
+            out.push(cand);
+        }
+        Ok(out)
+    }
+
+    fn resolve_exact_rev(
+        &mut self,
+        package: &str,
+        source_key: &str,
+        rev: &str,
+    ) -> Result<CandidateRelease, ManifestError> {
+        if let Some(vend) = self.vendor_index.get(package).cloned()
+            && (vend
+                .rev
+                .as_deref()
+                .is_some_and(|vr| vr == rev || vr.starts_with(rev))
+                || vend.source == source_key)
+        {
+            return self.build_candidate_from_dir(
+                package,
+                &vend.dir,
+                source_key.to_string(),
+                vend.rev.clone().or_else(|| Some(rev.to_string())),
+                None,
+            );
+        }
+        let Some(url) = source_key.strip_prefix("git+") else {
+            return Err(ManifestError {
+                code: "E0161",
+                message: format!("expected git source for rev `{rev}`, got `{source_key}`"),
+            });
+        };
+        let full_commit = self.git.resolve_commit(url, rev, self.force_fetch)?;
+        let checkout = self.git.checkout_commit(url, &full_commit)?;
+        self.build_candidate_from_dir(
+            package,
+            &checkout,
+            source_key.to_string(),
+            Some(full_commit),
+            None,
+        )
+    }
+
+    fn resolve_path(
+        &mut self,
+        package: &str,
+        canonical_dir: &str,
+    ) -> Result<CandidateRelease, ManifestError> {
+        if let Some(vend) = self.vendor_index.get(package).cloned()
+            && !Path::new(canonical_dir).exists()
+        {
+            return self.build_candidate_from_dir(
+                package,
+                &vend.dir,
+                format!("path:{canonical_dir}"),
+                None,
+                None,
+            );
+        }
+        let dir = PathBuf::from(canonical_dir);
+        self.build_candidate_from_dir(package, &dir, format!("path:{canonical_dir}"), None, None)
+    }
+}
+
+fn resolve_workspace_dep_spec(
+    spec: &DependencySpec,
+    ws_deps: &BTreeMap<String, DependencySpec>,
+) -> Result<DependencySpec, ManifestError> {
+    if spec.source == DependencySource::Workspace {
+        let base = ws_deps
+            .get(&spec.alias)
+            .or_else(|| {
+                spec.package
+                    .as_deref()
+                    .and_then(|p| ws_deps.get(p))
+            })
+            .ok_or_else(|| ManifestError {
+                code: "E0149",
+                message: format!(
+                    "dependency `{}` specifies `workspace = true` but is not defined in `[workspace.dependencies]`",
+                    spec.alias
+                ),
+            })?;
+        let mut merged = base.clone();
+        merged.alias = spec.alias.clone();
+        if spec.version.is_some() {
+            merged.version = spec.version.clone();
+        }
+        if !spec.allow_effects.is_empty() {
+            merged.allow_effects = spec.allow_effects.clone();
+        }
+        Ok(merged)
+    } else {
+        Ok(spec.clone())
+    }
+}
+
+fn collect_dep_edges(
+    manifest: &TroutManifest,
+    declaring_dir: &Path,
+    ws_root: &Path,
+    ws_deps: &BTreeMap<String, DependencySpec>,
+    include_dev_deps: bool,
+    provider: &mut FsGitProvider,
+) -> Result<Vec<MvsEdge>, ManifestError> {
+    let mut specs: Vec<DependencySpec> = manifest.dependencies.values().cloned().collect();
+    if include_dev_deps {
+        specs.extend(manifest.dev_dependencies.values().cloned());
+    }
+    let mut edges = Vec::new();
+    for raw_spec in specs {
+        let from_ws = raw_spec.source == DependencySource::Workspace;
+        let spec = resolve_workspace_dep_spec(&raw_spec, ws_deps)?;
+        let base_dir = if from_ws { ws_root } else { declaring_dir };
+        let version_req = match &spec.version {
+            Some(v) => Some(VersionReq::parse(v).map_err(|e| ManifestError {
+                code: "E0149",
+                message: e,
+            })?),
+            None => None,
+        };
+        let target_name = spec.target_package_name().to_string();
+
+        match &spec.source {
+            DependencySource::Path(rel) => {
+                // If vendored and original path is absent (air-gapped vendor build), resolve via vendor dir
+                let raw_path = base_dir.join(rel);
+                let canon_dir = if raw_path.exists() {
+                    raw_path.canonicalize().map_err(|e| ManifestError {
+                        code: "E0150",
+                        message: format!(
+                            "failed resolving path dependency `{}` at `{}`: {e}",
+                            spec.alias,
+                            raw_path.display()
+                        ),
+                    })?
+                } else if let Some(vend) = provider.vendor_index.get(&target_name) {
+                    vend.dir.canonicalize().map_err(|e| ManifestError {
+                        code: "E0150",
+                        message: format!("failed resolving vendored `{target_name}`: {e}"),
+                    })?
+                } else {
+                    return Err(ManifestError {
+                        code: "E0150",
+                        message: format!(
+                            "path dependency `{}` not found at `{}`",
+                            spec.alias,
+                            raw_path.display()
+                        ),
+                    });
+                };
+                let dep_manifest = provider.load_manifest_at(&canon_dir)?;
+                let pkg_name = if dep_manifest.has_package {
+                    dep_manifest.package_name
+                } else {
+                    target_name
+                };
+                edges.push(MvsEdge {
+                    package: pkg_name,
+                    source_key: format!("path:{}", canon_dir.display()),
+                    pin: PinKind::Path {
+                        canonical_dir: canon_dir.display().to_string(),
+                        version_req,
+                    },
+                });
+            }
+            DependencySource::Git { url, rev, tag } => {
+                let source_key = format!("git+{url}");
+                // Check if vendored first
+                if let Some(vend) = provider.vendor_index.get(&target_name).cloned() {
+                    let pin = if let Some(r) = rev.as_ref().or(vend.rev.as_ref()) {
+                        PinKind::ExactRev {
+                            rev: r.clone(),
+                            version_req,
+                        }
+                    } else {
+                        PinKind::MinVersion(version_req.unwrap_or_else(|| VersionReq {
+                            kind: crate::pkg::semver::VersionReqKind::CompatibleMin,
+                            min: vend.version.clone(),
+                        }))
+                    };
+                    edges.push(MvsEdge {
+                        package: vend.name,
+                        source_key,
+                        pin,
+                    });
+                    continue;
+                }
+
+                if let Some(r) = rev {
+                    // Commit-pinned git dependency
+                    let full_sha = provider.git.resolve_commit(url, r, provider.force_fetch)?;
+                    let checkout = provider.git.checkout_commit(url, &full_sha)?;
+                    let dep_manifest = provider.load_manifest_at(&checkout)?;
+                    let pkg_name = if dep_manifest.has_package {
+                        dep_manifest.package_name
+                    } else {
+                        target_name
+                    };
+                    edges.push(MvsEdge {
+                        package: pkg_name,
+                        source_key,
+                        pin: PinKind::ExactRev {
+                            rev: full_sha,
+                            version_req,
+                        },
+                    });
+                } else if let Some(t) = tag {
+                    if let Ok(tag_ver) = SemVer::parse(t) {
+                        // SemVer tag participates cleanly in Go-style MVS!
+                        let req = match version_req {
+                            Some(vr) if vr.min > tag_ver => vr,
+                            _ => VersionReq {
+                                kind: crate::pkg::semver::VersionReqKind::CompatibleMin,
+                                min: tag_ver,
+                            },
+                        };
+                        // Determine actual package name from this tag's checkout (or lockfile if offline)
+                        let pkg_name =
+                            resolve_git_pkg_name_for_tag(provider, url, t, &target_name)?;
+                        edges.push(MvsEdge {
+                            package: pkg_name,
+                            source_key,
+                            pin: PinKind::MinVersion(req),
+                        });
+                    } else {
+                        // Non-SemVer tag: resolve to exact commit SHA
+                        let full_sha = provider.git.resolve_commit(url, t, provider.force_fetch)?;
+                        let checkout = provider.git.checkout_commit(url, &full_sha)?;
+                        let dep_manifest = provider.load_manifest_at(&checkout)?;
+                        let pkg_name = if dep_manifest.has_package {
+                            dep_manifest.package_name
+                        } else {
+                            target_name
+                        };
+                        edges.push(MvsEdge {
+                            package: pkg_name,
+                            source_key,
+                            pin: PinKind::ExactRev {
+                                rev: full_sha,
+                                version_req,
+                            },
+                        });
+                    }
+                } else if let Some(req) = version_req {
+                    edges.push(MvsEdge {
+                        package: target_name,
+                        source_key,
+                        pin: PinKind::MinVersion(req),
+                    });
+                } else {
+                    return Err(ManifestError {
+                        code: "E0160",
+                        message: format!(
+                            "git dependency `{}` must pin `rev`, `tag`, or SemVer `version`",
+                            spec.alias
+                        ),
+                    });
+                }
+            }
+            DependencySource::Registry => {
+                // Check if vendored or locked; otherwise diagnose v0.3 registry placeholder
+                if let Some(vend) = provider.vendor_index.get(&target_name).cloned() {
+                    edges.push(MvsEdge {
+                        package: vend.name,
+                        source_key: vend.source,
+                        pin: PinKind::MinVersion(version_req.unwrap_or(VersionReq {
+                            kind: crate::pkg::semver::VersionReqKind::CompatibleMin,
+                            min: vend.version,
+                        })),
+                    });
+                } else {
+                    return Err(ManifestError {
+                        code: "E0161",
+                        message: format!(
+                            "dependency `{}` has no `path` or `git` source (sparse/OCI registries arrive in v0.3)",
+                            spec.alias
+                        ),
+                    });
+                }
+            }
+            DependencySource::Workspace => unreachable!("resolved above"),
+        }
+    }
+    Ok(edges)
+}
+
+fn resolve_git_pkg_name_for_tag(
+    provider: &mut FsGitProvider,
+    url: &str,
+    tag: &str,
+    fallback: &str,
+) -> Result<String, ManifestError> {
+    if let Some(lock) = &provider.existing_lock
+        && let Some(lp) = lock.find_package(fallback)
+        && lp.source.starts_with(&format!("git+{url}#"))
+    {
+        return Ok(lp.name.clone());
+    }
+    let sha = provider
+        .git
+        .resolve_commit(url, tag, provider.force_fetch)?;
+    let dir = provider.git.checkout_commit(url, &sha)?;
+    let m = provider.load_manifest_at(&dir)?;
+    Ok(if m.has_package {
+        m.package_name
+    } else {
+        fallback.to_string()
+    })
+}
+
+fn resolve_dep_target_name(
+    spec: &DependencySpec,
+    declaring_dir: &Path,
+    ws_root: &Path,
+    provider: &FsGitProvider,
+) -> String {
+    if let Some(p) = &spec.package {
+        return p.clone();
+    }
+    if let DependencySource::Path(rel) = &spec.source {
+        let raw = declaring_dir.join(rel);
+        if let Ok(canon) = raw.canonicalize()
+            && let Some(m) = provider.loaded_manifests.get(&canon)
+            && m.has_package
+        {
+            return m.package_name.clone();
+        }
+        let ws_raw = ws_root.join(rel);
+        if let Ok(canon) = ws_raw.canonicalize()
+            && let Some(m) = provider.loaded_manifests.get(&canon)
+            && m.has_package
+        {
+            return m.package_name.clone();
+        }
+    }
+    spec.alias.clone()
+}
+
+fn relative_display(base: &Path, target: &Path) -> String {
+    if let Ok(rel) = target.strip_prefix(base) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        return if s.is_empty() { ".".to_string() } else { s };
+    }
+    // Compute relative path with `..` when target is sibling of workspace
+    let base_comps: Vec<_> = base.components().collect();
+    let target_comps: Vec<_> = target.components().collect();
+    let common = base_comps
+        .iter()
+        .zip(&target_comps)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts = Vec::new();
+    for _ in common..base_comps.len() {
+        parts.push("..".to_string());
+    }
+    for c in &target_comps[common..] {
+        parts.push(c.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}

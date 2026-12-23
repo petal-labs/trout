@@ -369,6 +369,7 @@ fn canonical_top_item(item: &TopItem) -> String {
     };
     let sf = SourceFile {
         std_module: None,
+        package_id: None,
         imports: Vec::new(),
         items: vec![stripped],
         trailing_comments: Vec::new(),

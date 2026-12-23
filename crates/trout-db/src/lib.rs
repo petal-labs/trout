@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use trout_check::{
-    AsyncFrameLayout, CheckOptions, CheckOutput, TARGET_ARITH_PROFILE, VerifierPolicy,
-    check_workspace, compute_spec_lock,
+    AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject,
+    TARGET_ARITH_PROFILE, VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
 };
 use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier, Sha256, sha256_prefixed};
 use trout_syntax::{SourceFile, format_file, parse_source};
@@ -40,6 +40,8 @@ pub struct TroutDb {
     disk_cache_dir: Option<PathBuf>,
     pub policy: VerifierPolicy,
     pub trust_modules: Vec<String>,
+    pub package_policy: PackagePolicy,
+    pub package_roots: BTreeMap<String, PathBuf>,
     pub metrics: DbMetrics,
 }
 
@@ -100,10 +102,17 @@ impl TroutDb {
     pub fn set_resolved_files(&mut self, units: Vec<trout_check::stdlib::SourceUnit>) {
         for (path, src, ast) in units {
             let key = path.display().to_string();
-            if ast
-                .std_module
-                .as_ref()
-                .is_none_or(|name| path != trout_check::stdlib::logical_path(name))
+            let is_external_dep = ast.package_id.as_deref().is_some_and(|p| {
+                self.package_policy
+                    .packages
+                    .get(p)
+                    .is_some_and(|dp| dp.is_dependency)
+            });
+            if !is_external_dep
+                && ast
+                    .std_module
+                    .as_ref()
+                    .is_none_or(|name| path != trout_check::stdlib::logical_path(name))
             {
                 self.source_roots.insert(key.clone());
             }
@@ -111,6 +120,21 @@ impl TroutDb {
             self.sources.insert(key.clone(), src);
             self.parsed.insert(key, (hash, ast));
         }
+    }
+
+    pub fn set_resolved_project(&mut self, proj: ResolvedProject) {
+        self.policy = proj.manifest.verifier_policy();
+        self.trust_modules = proj.manifest.effective_trust_entries();
+        self.package_policy = proj.package_policy;
+        self.package_roots = proj
+            .packages
+            .iter()
+            .map(|(name, pkg)| (name.clone(), pkg.root_dir.clone()))
+            .collect();
+        self.parsed.clear();
+        self.sources.clear();
+        self.source_roots.clear();
+        self.set_resolved_files(proj.files);
     }
 
     pub fn files(&self) -> Vec<SourceFile> {
@@ -135,7 +159,7 @@ impl TroutDb {
 
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
         let files = self.files();
-        check_workspace(&files, &self.trust_modules, opts)
+        check_workspace_with_policy(&files, &self.trust_modules, &self.package_policy, opts)
     }
 
     /// Computes the Proof Graph key for `fn_symbol`.

@@ -5,6 +5,7 @@ pub mod layout;
 pub mod lock;
 pub mod manifest;
 pub mod paths;
+pub mod pkg;
 pub mod stdlib;
 pub mod target;
 
@@ -12,6 +13,7 @@ pub use target::TargetProfile;
 
 pub use checker::{
     CheckDiagnostic, CheckOptions, CheckOutput, SurfaceFn, TrustAuditEntry, check_workspace,
+    check_workspace_with_policy,
 };
 pub use layout::{
     AsyncFrameLayout, POOL_SLICE_OVERHEAD, StructLayoutInfo, TARGET_ARITH_PROFILE, TypeLayout,
@@ -21,7 +23,15 @@ pub use layout::{
 pub use lock::{
     LockViolation, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,
 };
-pub use manifest::{ManifestError, ResolvedProject, TroutManifest, resolve_project};
+pub use manifest::{
+    AMBIENT_EFFECTS, DependencySource, DependencySpec, FfiLibDescriptor, ManifestError,
+    ResolvedProject, TroutManifest, WorkspaceConfig, resolve_project, resolve_project_with_options,
+};
+pub use pkg::{
+    CapabilityWideningViolation, DependencyPolicy, LockedPackage, Lockfile, MvsMode, PackagePolicy,
+    ResolveOptions, ResolvedPackage, ResolvedWorkspace, SemVer, VersionReq, resolve_workspace,
+    vendor_workspace,
+};
 
 #[cfg(test)]
 mod tests {
