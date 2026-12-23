@@ -14,14 +14,27 @@ use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_ta
 use trout_registry::client::{RegistryClient, blob_rel_path};
 use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
 use trout_registry::encoding::{FixedClock, hex_encode};
-use trout_registry::model::{Blob, ReleaseRecord};
+use trout_registry::model::{Blob, KeySet, ReleaseRecord};
 use trout_registry::state::StateDir;
 use trout_registry::testkit::{
-    BundleSpec, Fixture, REGISTRY_ID, fixture_now, t, workflow_identity,
+    BundleSpec, Fixture, ed_key, ed_pub, fixture_now, t, workflow_identity,
 };
 use trout_registry::transport::{DirTransport, Fetched, Transport, Validators};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Archive manifests can only name `trout:public`, so the fixture registry uses that id.
+const ID: &str = "trout:public";
+
+fn public_fixture() -> Fixture {
+    let mut f = Fixture::new();
+    f.registry_id = ID.into();
+    f.root.registry_id = ID.into();
+    f.files.clear();
+    f.write_root();
+    f.write_registry(BTreeMap::new());
+    f
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -196,9 +209,7 @@ fn expect_err<T: std::fmt::Debug>(r: Result<T, ManifestError>) -> ManifestError 
 }
 
 fn release_pin(c: &RegistryConsumer<FixedClock>, name: &str, version: &str) -> RegistryPin {
-    c.release(REGISTRY_ID, name, &semver(version), None)
-        .unwrap()
-        .pin
+    c.release(ID, name, &semver(version), None).unwrap().pin
 }
 
 /// Publishes, resolves, then materializes; returns the materialize result.
@@ -216,7 +227,7 @@ fn materialize_fresh(
 
 #[test]
 fn materialize_accepts_fixture_release() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     let bundle = b"proof bundle bytes".to_vec();
     let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
         declare_bundle(r, &bundle)
@@ -234,14 +245,12 @@ fn materialize_accepts_fixture_release() {
     let cache = temp_dir("cache");
     let c = online(&f, &feed, &cache);
 
-    let versions = c.versions(REGISTRY_ID, "trout-http").unwrap();
+    let versions = c.versions(ID, "trout-http").unwrap();
     assert_eq!(versions.len(), 1);
     assert_eq!(versions[0].version, semver("0.3.0"));
     assert!(!versions[0].yanked);
 
-    let rel = c
-        .release(REGISTRY_ID, "trout-http", &semver("0.3.0"), None)
-        .unwrap();
+    let rel = c.release(ID, "trout-http", &semver("0.3.0"), None).unwrap();
     assert_eq!(
         rel.deps,
         vec![(
@@ -249,7 +258,7 @@ fn materialize_accepts_fixture_release() {
             VersionReq::parse("^1.0.0").unwrap()
         )]
     );
-    assert_eq!(rel.pin.registry_id, REGISTRY_ID);
+    assert_eq!(rel.pin.registry_id, ID);
 
     let pin = release_pin(&c, "trout-json-extra", "1.0.0");
     assert_eq!(pin.archive_sha256, sha(&archive));
@@ -286,7 +295,7 @@ fn materialize_accepts_fixture_release() {
 
 #[test]
 fn changed_archive_byte_fails_and_leaves_no_staging() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let path = blob_feed_path(&sha(&archive));
     let blob = f.files.get_mut(&path).unwrap();
@@ -304,7 +313,7 @@ fn changed_archive_byte_fails_and_leaves_no_staging() {
 
 #[test]
 fn stripped_declared_bundle_fails() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     let bundle = b"proof bundle bytes".to_vec();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
         declare_bundle(r, &bundle)
@@ -319,7 +328,7 @@ fn stripped_declared_bundle_fails() {
 
 #[test]
 fn modified_declared_bundle_fails() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     let bundle = b"proof bundle bytes".to_vec();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
         declare_bundle(r, &bundle)
@@ -344,7 +353,7 @@ fn modified_declared_bundle_fails() {
 
 #[test]
 fn wrong_signer_fails() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish_as(
         &mut f,
         "trout-json-extra",
@@ -356,7 +365,7 @@ fn wrong_signer_fails() {
     let feed = write_feed(&f);
     let cache = temp_dir("cache");
     let c = online(&f, &feed, &cache);
-    let e = expect_err(c.release(REGISTRY_ID, "trout-json-extra", &semver("1.0.0"), None));
+    let e = expect_err(c.release(ID, "trout-json-extra", &semver("1.0.0"), None));
     assert_eq!(e.code, "E0512", "{e}");
     assert!(e.message.contains("trout-json-extra"), "{e}");
     assert!(e.message.contains("mallory"), "{e}");
@@ -364,7 +373,7 @@ fn wrong_signer_fails() {
 
 #[test]
 fn modified_dependency_edge_fails() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(
         &mut f,
         "trout-http",
@@ -383,7 +392,7 @@ fn modified_dependency_edge_fails() {
 
 #[test]
 fn tree_hash_mismatch_fails() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
         r.source_tree_hash = format!("sha256:{}", "0".repeat(64))
     });
@@ -397,7 +406,7 @@ fn tree_hash_mismatch_fails() {
 
 #[test]
 fn revoked_locked_version_fails() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let pin = {
         let feed = write_feed(&f);
@@ -416,12 +425,7 @@ fn revoked_locked_version_fails() {
     let feed = write_feed(&f);
     let cache = temp_dir("cache");
     let c = online(&f, &feed, &cache);
-    let e = expect_err(c.release(
-        REGISTRY_ID,
-        "trout-json-extra",
-        &semver("1.0.0"),
-        Some(&pin),
-    ));
+    let e = expect_err(c.release(ID, "trout-json-extra", &semver("1.0.0"), Some(&pin)));
     assert_eq!(e.code, "E0514", "{e}");
     assert!(e.message.contains("compromised"), "{e}");
     let e = expect_err(c.materialize("trout-json-extra", &semver("1.0.0"), &pin));
@@ -432,25 +436,20 @@ fn revoked_locked_version_fails() {
 
 #[test]
 fn locked_digest_mismatch_names_the_field() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let feed = write_feed(&f);
     let c = online(&f, &feed, &temp_dir("cache"));
     let mut pin = release_pin(&c, "trout-json-extra", "1.0.0");
     pin.archive_sha256 = "a".repeat(64);
-    let e = expect_err(c.release(
-        REGISTRY_ID,
-        "trout-json-extra",
-        &semver("1.0.0"),
-        Some(&pin),
-    ));
+    let e = expect_err(c.release(ID, "trout-json-extra", &semver("1.0.0"), Some(&pin)));
     assert_eq!(e.code, "E0510", "{e}");
     assert!(e.message.contains("`archive_sha256`"), "{e}");
 }
 
 #[test]
 fn yanked_locked_version_materializes() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let pin = {
         let feed = write_feed(&f);
@@ -464,15 +463,10 @@ fn yanked_locked_version_materializes() {
     let feed = write_feed(&f);
     let cache = temp_dir("cache");
     let c = online(&f, &feed, &cache);
-    let versions = c.versions(REGISTRY_ID, "trout-json-extra").unwrap();
+    let versions = c.versions(ID, "trout-json-extra").unwrap();
     assert!(versions[0].yanked);
     let rel = c
-        .release(
-            REGISTRY_ID,
-            "trout-json-extra",
-            &semver("1.0.0"),
-            Some(&pin),
-        )
+        .release(ID, "trout-json-extra", &semver("1.0.0"), Some(&pin))
         .unwrap();
     assert_eq!(rel.pin, pin);
     let dir = c
@@ -484,7 +478,7 @@ fn yanked_locked_version_materializes() {
 
 #[test]
 fn concurrent_materialize_shares_cache() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let feed = write_feed(&f);
     let cache = temp_dir("cache");
@@ -508,7 +502,7 @@ fn concurrent_materialize_shares_cache() {
 
 #[test]
 fn import_from_dir_offline_then_materialize() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     let bundle = b"proof bundle bytes".to_vec();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
         declare_bundle(r, &bundle)
@@ -530,7 +524,7 @@ fn import_from_dir_offline_then_materialize() {
         .unwrap()
     };
     let c = offline(Some(vendor.clone()));
-    let versions = c.versions(REGISTRY_ID, "trout-json-extra").unwrap();
+    let versions = c.versions(ID, "trout-json-extra").unwrap();
     assert_eq!(versions[0].version, semver("1.0.0"));
     let pin = release_pin(&c, "trout-json-extra", "1.0.0");
     let dir = c
@@ -544,12 +538,7 @@ fn import_from_dir_offline_then_materialize() {
     std::fs::remove_dir_all(cache.join("registry/blobs")).unwrap();
     let c = offline(None);
     let rel = c
-        .release(
-            REGISTRY_ID,
-            "trout-json-extra",
-            &semver("1.0.0"),
-            Some(&pin),
-        )
+        .release(ID, "trout-json-extra", &semver("1.0.0"), Some(&pin))
         .unwrap();
     assert_eq!(rel.pin, pin);
     assert_eq!(
@@ -561,7 +550,7 @@ fn import_from_dir_offline_then_materialize() {
 
 #[test]
 fn import_refuses_tampered_or_unsigned_documents() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let import = |vendor: &Path| {
         consumer_cfg(
@@ -578,9 +567,11 @@ fn import_refuses_tampered_or_unsigned_documents() {
     let index = "index/tr/ou/trout-json-extra.json";
 
     let tampered = write_feed(&f);
+    // Still a well-formed document, with one digest character changed.
     let mut bytes = f.files[index].clone();
-    let i = bytes.iter().position(|b| *b == b'1').unwrap();
-    bytes[i] = b'2';
+    let key = b"\"record_sha256\":\"";
+    let i = bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len();
+    bytes[i] = if bytes[i] == b'0' { b'1' } else { b'0' };
     std::fs::write(tampered.join(index), bytes).unwrap();
     let e = import(&tampered).unwrap_err();
     assert_eq!(e.code(), "E0505", "{e}");
@@ -595,12 +586,13 @@ fn import_refuses_tampered_or_unsigned_documents() {
     let mut bytes = f.files[rp].clone();
     bytes.push(b' ');
     std::fs::write(record.join(rp), bytes).unwrap();
-    assert!(import(&record).is_err());
+    let e = import(&record).unwrap_err();
+    assert_eq!(e.code(), "E0510", "{e}");
 }
 
 #[test]
 fn import_skips_older_vendored_root() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let vendor = write_feed(&f);
     f.rotate_root(None, |_| {});
@@ -609,14 +601,14 @@ fn import_skips_older_vendored_root() {
     let cache = temp_dir("cache");
     // An online run moves the verified state to root 2.
     online(&f, &feed, &cache)
-        .versions(REGISTRY_ID, "trout-json-extra")
+        .versions(ID, "trout-json-extra")
         .unwrap();
-    let state = StateDir::new(cache.join("registry/trout-fixture/state"));
+    let state = StateDir::new(cache.join("registry/trout-public/state"));
     assert_eq!(state.load().unwrap().root_version, 2);
 
     let (root, sig) = f.root_bytes(1);
     let mut client = RegistryClient::new(
-        REGISTRY_ID,
+        ID,
         &root,
         &sig,
         vec![],
@@ -649,7 +641,7 @@ fn import_skips_older_vendored_root() {
 
 #[test]
 fn cold_and_cached_give_same_result() {
-    let mut f = Fixture::new();
+    let mut f = public_fixture();
     publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let feed = write_feed(&f);
     let v = semver("1.0.0");
@@ -678,4 +670,183 @@ fn cold_and_cached_give_same_result() {
     );
     assert_no_staging(&cold);
     assert_no_staging(&other);
+}
+
+#[test]
+fn cached_src_with_wrong_pin_fails() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    let v = semver("1.0.0");
+    c.materialize("trout-json-extra", &v, &pin).unwrap();
+
+    // Same cache directory name (first 8 hex digits), different full archive digest.
+    let mut forged = pin.clone();
+    forged.archive_sha256 = format!("{}{}", &pin.archive_sha256[..8], "0".repeat(56));
+    let e = expect_err(c.materialize("trout-json-extra", &v, &forged));
+    assert_eq!(e.code, "E0510", "{e}");
+    assert!(e.message.contains("`archive_sha256`"), "{e}");
+
+    let mut stale = pin.clone();
+    stale.record_sha256 = "b".repeat(64);
+    let e = expect_err(online(&f, &feed, &cache).materialize("trout-json-extra", &v, &stale));
+    assert_eq!(e.code, "E0510", "{e}");
+    assert!(e.message.contains("`record_sha256`"), "{e}");
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn revoked_after_cache_fails() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let cache = temp_dir("cache");
+    let v = semver("1.0.0");
+    let pin = {
+        let feed = write_feed(&f);
+        let c = online(&f, &feed, &cache);
+        let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+        c.materialize("trout-json-extra", &v, &pin).unwrap();
+        pin
+    };
+    f.revoke(
+        "trout-json-extra",
+        "1.0.0",
+        &pin.record_sha256,
+        "compromised",
+    );
+    let feed = write_feed(&f);
+    let e = expect_err(online(&f, &feed, &cache).materialize("trout-json-extra", &v, &pin));
+    assert_eq!(e.code, "E0514", "{e}");
+    assert!(e.message.contains("trout-json-extra"), "{e}");
+    // Offline, the cached newer root still revokes it.
+    let offline = consumer_cfg(
+        &f,
+        ConsumeConfig {
+            cache_dir: cache.clone(),
+            origins: vec![Box::new(Forbidden)],
+            offline: true,
+            vendor_feed: None,
+        },
+    )
+    .unwrap();
+    let e = expect_err(offline.materialize("trout-json-extra", &v, &pin));
+    assert_eq!(e.code, "E0514", "{e}");
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn dependency_on_other_registry_fails() {
+    // The fixture registry is `trout:fixture`, but an archive manifest's version-only
+    // dependency means `trout:public`.
+    let mut f = Fixture::new();
+    publish(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[("trout-json-extra", "^1.0.0")],
+        |_| {},
+    );
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+    let pin = c
+        .release("trout:fixture", "trout-http", &semver("0.3.0"), None)
+        .unwrap()
+        .pin;
+    let e = expect_err(c.materialize("trout-http", &semver("0.3.0"), &pin));
+    assert_eq!(e.code, "E0520", "{e}");
+    assert!(e.message.contains("`dependencies`"), "{e}");
+    assert!(e.message.contains("trout:fixture"), "{e}");
+    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn older_client_save_keeps_advanced_state() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let old_feed = write_feed(&f);
+    let state_root = temp_dir("state");
+    let state = StateDir::new(&state_root);
+    let client = |origins: Vec<Box<dyn Transport>>| {
+        let (root, sig) = f.root_bytes(1);
+        RegistryClient::new(
+            ID,
+            &root,
+            &sig,
+            origins,
+            state.clone(),
+            FixedClock(fixture_now()),
+        )
+        .unwrap()
+    };
+    // Seed the state, then load it into two clients; the older one still reads the old feed.
+    client(vec![]).import_from_dir(&old_feed).unwrap();
+    let mut old = client(vec![Box::new(DirTransport::new(&old_feed))]);
+    let mut new = client(vec![]);
+
+    publish(&mut f, "trout-json-extra", "1.1.0", &[], |_| {});
+    f.rotate_root(None, |_| {});
+    f.write_registry(BTreeMap::new());
+    let new_feed = write_feed(&f);
+    new.import_from_dir(&new_feed).unwrap();
+    let advanced = state.load().unwrap();
+    assert_eq!(advanced.root_version, 2);
+
+    // The older client saves after the newer one: nothing it knew less about regresses.
+    // Its `registry.json` refresh saves first; the merged state it gets back then makes it
+    // refuse the old version list as a rollback too.
+    let e = old.resolve("trout-json-extra").unwrap_err();
+    assert_eq!(e.kind, trout_registry::ErrorKind::Rollback, "{e}");
+    let after = state.load().unwrap();
+    assert_eq!(after.root_version, 2);
+    assert_eq!(after.registry, advanced.registry);
+    let pkg = &after.packages["trout-json-extra"];
+    let adv = &advanced.packages["trout-json-extra"];
+    assert_eq!(pkg.doc, adv.doc);
+    assert!(pkg.versions.contains_key("1.1.0"));
+    assert_eq!(pkg.last_signed_at, adv.last_signed_at);
+}
+
+#[test]
+fn import_skips_older_document_signed_by_rotated_key() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let vendor = write_feed(&f);
+    // Root 2 replaces the index key; the feed re-signs everything with the new key.
+    let new_key = ed_key(11);
+    f.rotate_root(None, |r| {
+        r.index_keys = KeySet {
+            threshold: 1,
+            keys: vec![ed_pub(&new_key)],
+        }
+    });
+    f.index_key = new_key;
+    f.write_registry(BTreeMap::new());
+    f.write_index("trout-json-extra", t("2027-01-31T00:00:00Z"));
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    online(&f, &feed, &cache)
+        .versions(ID, "trout-json-extra")
+        .unwrap();
+
+    let state = StateDir::new(cache.join("registry/trout-public/state"));
+    let (root, sig) = f.root_bytes(1);
+    let mut client =
+        RegistryClient::new(ID, &root, &sig, vec![], state, FixedClock(fixture_now())).unwrap();
+    let report = client.import_from_dir(&vendor).unwrap();
+    assert!(report.skipped.contains(&"registry.json".to_string()));
+    assert!(
+        report
+            .skipped
+            .contains(&"index/tr/ou/trout-json-extra.json".to_string())
+    );
+    assert!(
+        report
+            .imported
+            .contains(&"releases/trout-json-extra/1.0.0.json".to_string())
+    );
 }

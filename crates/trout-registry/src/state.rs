@@ -52,7 +52,43 @@ fn parse_doc(f: &Fields<'_>) -> Result<DocState> {
     })
 }
 
+/// The document state with the higher generation; on a tie, `kept`.
+fn newer_doc(kept: &DocState, other: &DocState) -> bool {
+    other.generation > kept.generation
+}
+
 impl ClientState {
+    /// Combines `self` (already accepted) with `other` so that nothing regresses: the
+    /// higher root version, the newer `registry.json` and version list generation (with the
+    /// owners accepted alongside it; `self` wins ties), the union of seen versions (`self`
+    /// wins on a digest conflict), sticky `override_seen` and the latest `last_signed_at`.
+    pub fn merge(mut self, other: &ClientState) -> ClientState {
+        self.root_version = self.root_version.max(other.root_version);
+        self.registry = match (self.registry.take(), &other.registry) {
+            (Some(a), Some(b)) if newer_doc(&a, b) => Some(b.clone()),
+            (Some(a), _) => Some(a),
+            (None, b) => b.clone(),
+        };
+        for (name, theirs) in &other.packages {
+            let Some(ours) = self.packages.get_mut(name) else {
+                self.packages.insert(name.clone(), theirs.clone());
+                continue;
+            };
+            if newer_doc(&ours.doc, &theirs.doc) {
+                ours.doc = theirs.doc.clone();
+                ours.owners = theirs.owners.clone();
+            }
+            for (v, sha) in &theirs.versions {
+                ours.versions
+                    .entry(v.clone())
+                    .or_insert_with(|| sha.clone());
+            }
+            ours.override_seen |= theirs.override_seen;
+            ours.last_signed_at = ours.last_signed_at.max(theirs.last_signed_at);
+        }
+        self
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let packages = self
             .packages
@@ -161,7 +197,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp-{}", crate::lock::unique_name()));
     std::fs::write(&tmp, bytes).map_err(io)?;
     std::fs::rename(&tmp, path).map_err(io)
 }
@@ -187,8 +223,14 @@ impl StateDir {
         }
     }
 
-    pub fn save(&self, state: &ClientState) -> Result<()> {
-        write_atomic(&self.root.join("state.json"), &state.to_bytes())
+    /// Saves `state` merged with the state on disk, under the state lock, and returns the
+    /// merged state. Rollback-protection values never decrease, so a client holding an
+    /// older view cannot undo what another client accepted. See [`ClientState::merge`].
+    pub fn save(&self, state: &ClientState) -> Result<ClientState> {
+        let _lock = crate::lock::LockFile::acquire(&self.root.join("state.lock"))?;
+        let merged = self.load()?.merge(state);
+        write_atomic(&self.root.join("state.json"), &merged.to_bytes())?;
+        Ok(merged)
     }
 
     /// The last verified copy of a registry file.

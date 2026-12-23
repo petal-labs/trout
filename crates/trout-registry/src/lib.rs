@@ -17,6 +17,7 @@ pub mod error;
 pub mod feed;
 pub mod intake;
 pub mod json;
+mod lock;
 pub mod model;
 pub mod name;
 pub mod publish;

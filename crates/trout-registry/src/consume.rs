@@ -15,11 +15,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use trout_check::manifest::{DependencySource, ManifestError, TroutManifest};
 use trout_check::pkg::mvs::RegistryPin;
@@ -33,17 +30,11 @@ use crate::archive::{ArchiveLimits, extract_tar};
 use crate::client::{RegistryClient, RegistryLockInput, VerifiedRelease, blob_rel_path};
 use crate::encoding::{Clock, SystemClock, is_sha256_hex};
 use crate::error::{ErrorKind, RegistryError, Result};
+use crate::lock::{LockFile, unique_name};
 use crate::model::{Blob, ReleaseRecord, RootDoc};
 use crate::name::PackageName;
 use crate::state::StateDir;
 use crate::transport::Transport;
-
-/// A lock file older than this belongs to a process that died; it is taken over.
-const LOCK_STALE_AFTER: Duration = Duration::from_secs(10 * 60);
-/// How long to wait for the lock. Longer than the stale timeout, so a stale lock is always
-/// taken over before giving up.
-const LOCK_WAIT: Duration = Duration::from_secs(11 * 60);
-const LOCK_POLL: Duration = Duration::from_millis(25);
 
 /// How a [`RegistryConsumer`] reaches its registry.
 pub struct ConsumeConfig {
@@ -96,12 +87,18 @@ impl<C: Clock + Send> RegistryConsumer<C> {
                 .join("state"),
         );
         let origins = if cfg.offline { Vec::new() } else { cfg.origins };
+        // An import holds the cache lock from before the state is loaded until it is
+        // stored, so it works from the newest state any other client saved.
+        let lock = match cfg.vendor_feed {
+            Some(_) => Some(cache_lock(&registry_dir)?),
+            None => None,
+        };
         let mut client =
             RegistryClient::new(&registry_id, anchor_root, anchor_sig, origins, state, clock)?;
         if let Some(feed) = &cfg.vendor_feed {
-            let _lock = CacheLock::acquire(&registry_dir)?;
             client.import_from_dir(feed)?;
         }
+        drop(lock);
         client.set_offline(cfg.offline);
         Ok(Self {
             inner: Mutex::new(Inner {
@@ -145,6 +142,14 @@ impl<C: Clock + Send> RegistryConsumer<C> {
         pin: &RegistryPin,
     ) -> std::result::Result<PathBuf, ManifestError> {
         let ctx = |e: RegistryError| manifest_err(name, Some(version), e);
+        let prefixed = |m: ManifestError| ManifestError {
+            code: m.code,
+            message: format!("registry package `{name}` {version}: {}", m.message),
+        };
+        // Authenticate the full pin (both digests, revocation) even when the source is
+        // cached: the cache directory name carries only 8 hex digits of the archive.
+        let mut inner = self.inner();
+        let record = inner.verified_record(name, version, pin).map_err(ctx)?;
         let dest = self
             .registry_dir
             .join("src")
@@ -152,8 +157,6 @@ impl<C: Clock + Send> RegistryConsumer<C> {
         if dest.is_dir() {
             return Ok(dest);
         }
-        let mut inner = self.inner();
-        let record = inner.verified_record(name, version, pin).map_err(ctx)?;
         let archive = inner
             .blob(&self.registry_dir, &record.archive)
             .map_err(|e| ctx(field_err("archive", e)))?;
@@ -165,8 +168,8 @@ impl<C: Clock + Send> RegistryConsumer<C> {
             staging.path(),
         )
         .map_err(|e| ctx(field_err("archive", e)))?;
-        validate_no_build_scripts(staging.path(), name)?;
-        let tree = compute_tree_merkle_hash(staging.path())?;
+        validate_no_build_scripts(staging.path(), name).map_err(prefixed)?;
+        let tree = compute_tree_merkle_hash(staging.path()).map_err(prefixed)?;
         if tree != record.source_tree_hash {
             return Err(ctx(mismatch(
                 "source_tree_hash",
@@ -357,7 +360,7 @@ impl<C: Clock + Send> RegistryBackend for RegistryConsumer<C> {
                 ),
             )));
         }
-        let _lock = CacheLock::acquire(&self.registry_dir).map_err(ctx)?;
+        let _lock = cache_lock(&self.registry_dir).map_err(ctx)?;
         self.materialize_locked(name, &v, pin)
     }
 }
@@ -439,12 +442,16 @@ fn check_manifest(dir: &Path, record: &ReleaseRecord) -> std::result::Result<(),
     }
     let mut archive_edges = BTreeSet::new();
     for d in m.dependencies.values() {
-        if !matches!(d.source, DependencySource::Registry { .. }) {
+        let same_registry = matches!(
+            &d.source,
+            DependencySource::Registry { registry_id } if *registry_id == record.registry_id
+        );
+        if !same_registry {
             return Err(ManifestCheck::Mismatch(RegistryError::new(
                 ErrorKind::Publish,
                 format!(
-                    "`dependencies`: archive dependency `{}` is not a registry dependency",
-                    d.alias
+                    "`dependencies`: archive dependency `{}` is not a dependency on registry `{}`",
+                    d.alias, record.registry_id
                 ),
             )));
         }
@@ -466,18 +473,6 @@ fn check_manifest(dir: &Path, record: &ReleaseRecord) -> std::result::Result<(),
         )));
     }
     Ok(())
-}
-
-static UNIQUE: AtomicU64 = AtomicU64::new(0);
-
-/// A name no other process or thread uses: pid, time and a counter.
-fn unique_name() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let n = UNIQUE.fetch_add(1, Ordering::Relaxed);
-    format!("{}-{nanos}-{n}", std::process::id())
 }
 
 fn io_err(what: &str, path: &Path, e: std::io::Error) -> RegistryError {
@@ -524,12 +519,17 @@ impl Staging {
         &self.path
     }
 
-    /// Renames the staging directory to `dest`, which becomes immutable cache content.
+    /// Renames the staging directory to `dest`, which becomes immutable cache content. If
+    /// another process already promoted the same content there, staging is discarded.
     fn promote(self, dest: &Path) -> Result<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
         }
-        fs::rename(&self.path, dest).map_err(|e| io_err("promote into", dest, e))
+        match fs::rename(&self.path, dest) {
+            Ok(()) => Ok(()),
+            Err(_) if dest.is_dir() => Ok(()),
+            Err(e) => Err(io_err("promote into", dest, e)),
+        }
     }
 }
 
@@ -542,57 +542,6 @@ impl Drop for Staging {
 }
 
 /// The exclusive `registry/.lock`, released when dropped.
-struct CacheLock {
-    path: PathBuf,
-}
-
-impl CacheLock {
-    fn acquire(registry_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(registry_dir).map_err(|e| io_err("create", registry_dir, e))?;
-        let path = registry_dir.join(".lock");
-        let deadline = Instant::now() + LOCK_WAIT;
-        loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "{}", std::process::id());
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_stale(&path) {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return Err(RegistryError::new(
-                            ErrorKind::State,
-                            format!(
-                                "timed out waiting for the registry cache lock `{}`",
-                                path.display()
-                            ),
-                        ));
-                    }
-                    std::thread::sleep(LOCK_POLL);
-                }
-                Err(e) => return Err(io_err("create lock", &path, e)),
-            }
-        }
-    }
-}
-
-fn is_stale(path: &Path) -> bool {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age > LOCK_STALE_AFTER)
-}
-
-impl Drop for CacheLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+fn cache_lock(registry_dir: &Path) -> Result<LockFile> {
+    LockFile::acquire(&registry_dir.join(".lock"))
 }

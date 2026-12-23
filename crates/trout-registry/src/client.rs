@@ -284,7 +284,7 @@ impl<C: Clock> RegistryClient<C> {
             self.commit(&sig)?;
             self.root = next;
             self.state.root_version = self.root.version;
-            self.state_dir.save(&self.state)?;
+            self.state = self.state_dir.save(&self.state)?;
         }
         if self.importing {
             return Ok(());
@@ -368,7 +368,7 @@ impl<C: Clock> RegistryClient<C> {
         self.commit(&doc)?;
         self.commit(&sig)?;
         self.state.registry = Some(ds);
-        self.state_dir.save(&self.state)?;
+        self.state = self.state_dir.save(&self.state)?;
         Ok(self.registry.insert(reg))
     }
 
@@ -465,7 +465,7 @@ impl<C: Clock> RegistryClient<C> {
                 last_signed_at,
             },
         );
-        self.state_dir.save(&self.state)?;
+        self.state = self.state_dir.save(&self.state)?;
         let revoked = idx
             .versions
             .iter()
@@ -537,7 +537,7 @@ impl<C: Clock> RegistryClient<C> {
             && pkg.last_signed_at.is_none_or(|t| evidence.signed_at > t)
         {
             pkg.last_signed_at = Some(evidence.signed_at);
-            self.state_dir.save(&self.state)?;
+            self.state = self.state_dir.save(&self.state)?;
         }
         Ok(VerifiedRelease {
             record,
@@ -674,22 +674,15 @@ impl<C: Clock> RegistryClient<C> {
     }
 
     fn import_feed(&mut self, feed: &Path, report: &mut ImportReport) -> Result<()> {
-        // Roots up to the current one are already trusted: skip them, but refuse a copy
-        // that differs from the verified one. Newer roots must chain from the current root.
+        // A vendored document no newer than the verified state is skipped unverified: it is
+        // never stored or used, and a newer root may have rotated the keys that signed it.
+        // Only newer documents are verified, fully. Roots up to the current one are skipped;
+        // newer roots must chain from the current root.
         for v in 1..=self.root.version {
             let path = root_path(v);
-            let Some(bytes) = read_feed(feed, &path)? else {
-                continue;
-            };
-            if let Some(ours) = self.state_dir.read_verified(&path)?
-                && ours != bytes
-            {
-                return err(
-                    ErrorKind::Tampered,
-                    format!("vendored `{path}` differs from the verified copy"),
-                );
+            if read_feed(feed, &path)?.is_some() {
+                report.skipped.push(path);
             }
-            report.skipped.push(path);
         }
         let before = self.root.version;
         self.update_root()?;
@@ -697,13 +690,7 @@ impl<C: Clock> RegistryClient<C> {
             .imported
             .extend((before + 1..=self.root.version).map(root_path));
 
-        let (doc, sig) = read_feed_signed(feed, REGISTRY_PATH)?;
-        verify_threshold(
-            "vendored registry.json",
-            &doc,
-            &SigFile::parse(&sig)?,
-            &self.root.index_keys,
-        )?;
+        let doc = read_feed_required(feed, REGISTRY_PATH)?;
         let reg = RegistryDoc::parse(&doc)?;
         if is_not_newer(self.state.registry.as_ref(), reg.generation, &doc) {
             let Some(bytes) = self.state_dir.read_verified(REGISTRY_PATH)? else {
@@ -712,25 +699,28 @@ impl<C: Clock> RegistryClient<C> {
             self.registry = Some(RegistryDoc::parse(&bytes)?);
             report.skipped.push(REGISTRY_PATH.to_string());
         } else {
+            verify_feed_sig(
+                feed,
+                "vendored registry.json",
+                REGISTRY_PATH,
+                &doc,
+                &self.root,
+            )?;
             self.refresh_registry()?;
             report.imported.push(REGISTRY_PATH.to_string());
         }
 
         let mut owners_by_pkg: BTreeMap<String, Vec<Authorization>> = BTreeMap::new();
         for (name, path) in feed_index_files(feed)? {
-            let (doc, sig) = read_feed_signed(feed, &path)?;
-            verify_threshold(
-                &format!("vendored version list for `{name}`"),
-                &doc,
-                &SigFile::parse(&sig)?,
-                &self.root.index_keys,
-            )?;
+            let doc = read_feed_required(feed, &path)?;
             let idx = IndexDoc::parse(&doc)?;
             let prev = self.state.packages.get(&name).map(|p| &p.doc);
             if is_not_newer(prev, idx.generation, &doc) {
                 report.skipped.push(path);
                 continue;
             }
+            let what = format!("vendored version list for `{name}`");
+            verify_feed_sig(feed, &what, &path, &doc, &self.root)?;
             let (_, owners) = self.resolve_index(&name)?;
             owners_by_pkg.insert(name, owners);
             report.imported.push(path);
@@ -834,20 +824,27 @@ fn read_feed(feed: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Reads a required vendored document and its `.sig`.
-fn read_feed_signed(feed: &Path, path: &str) -> Result<(Vec<u8>, Vec<u8>)> {
-    let sig = sig_path(path);
-    match (read_feed(feed, path)?, read_feed(feed, &sig)?) {
-        (Some(d), Some(s)) => Ok((d, s)),
-        (None, _) => err(
+/// Reads a vendored document the feed must have.
+fn read_feed_required(feed: &Path, path: &str) -> Result<Vec<u8>> {
+    match read_feed(feed, path)? {
+        Some(d) => Ok(d),
+        None => err(
             ErrorKind::NotFound,
             format!("vendored feed has no `{path}`"),
         ),
-        (Some(_), None) => err(
+    }
+}
+
+/// Verifies a vendored index-signed document against the current root's index keys.
+fn verify_feed_sig(feed: &Path, what: &str, path: &str, doc: &[u8], root: &RootDoc) -> Result<()> {
+    let sig = sig_path(path);
+    let Some(sig_bytes) = read_feed(feed, &sig)? else {
+        return err(
             ErrorKind::Signature,
             format!("vendored `{path}` is unsigned: `{sig}` is missing"),
-        ),
-    }
+        );
+    };
+    verify_threshold(what, doc, &SigFile::parse(&sig_bytes)?, &root.index_keys)
 }
 
 /// Sorted names of the subdirectories of `dir` (none if it does not exist).
