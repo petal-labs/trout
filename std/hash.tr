@@ -1,0 +1,222 @@
+use std::bytes
+
+// Trout v0.1 has shifts and wrapping arithmetic. This nibble table implements
+// XOR for two 4-bit inputs. Rows and columns are indexed by the two nibbles.
+fn xor_nibble(a: u32, b: u32) -> u32 {
+    let table = "ABCDEFGHIJKLMNOPBADCFEHGJILKNMPOCDABGHEFKLIJOPMNDCBAHGFELKJIPONMEFGHABCDMNOPIJKLFEHGBADCNMPOJILKGHEFCDABOPMNKLIJHGFEDCBAPONMLKJIIJKLMNOPABCDEFGHJILKNMPOBADCFEHGKLIJOPMNCDABGHEFLKJIPONMDCBAHGFEMNOPIJKLEFGHABCDNMPOJILKFEHGBADCOPMNKLIJGHEFCDABPONMLKJIHGFEDCBA"
+    (core::octet(table, (a * 16 + b) as i64) - 65) as u32
+}
+
+fn xor_word(a: u32, b: u32) -> u32 {
+    let mut x = a
+    let mut y = b
+    let mut value: u32 = 0
+    for i in 0..8 {
+        let nibble = xor_nibble(x % 16, y % 16)
+        value = value +% (nibble << (4 * i))
+        x = x >> 4
+        y = y >> 4
+    }
+    return value
+}
+
+fn xor_byte(a: u32, b: u32) -> u32 {
+    xor_nibble(a % 16, b % 16) + 16 * xor_nibble(a / 16, b / 16)
+}
+
+fn fnv[T](data: T) -> u64 {
+    let mut value = ((3421674724 as u64) << 32) +% 2216829733
+    for i in 0..data.len {
+        let low = value % 256
+        let mixed = xor_byte(low as u32, core::octet(data, i) as u32)
+        value = (value -% low +% (mixed as u64)) *% 1099511628211
+    }
+    return value
+}
+
+pub fn fnv1a64(data: Bytes) -> u64 {
+    fnv[Bytes](data)
+}
+
+pub fn fnv1a64_str(s: Str) -> u64 {
+    fnv[Str](s)
+}
+
+pub fn crc32(data: Bytes) -> u32 {
+    // IEEE 802.3, reflected polynomial 0xEDB88320.
+    let table: Slice[u32] = [0, 498536548, 997073096, 651767980, 1994146192, 1802195444, 1303535960, 1342533948, 3988292384, 4027552580, 3604390888, 3412177804, 2607071920, 2262029012, 2685067896, 3183342108]
+    let mut state: u32 = 4294967295
+    for i in 0..data.len {
+        let byte = core::octet(data, i) as u32
+        let low = xor_nibble(state % 16, byte % 16)
+        let term = match core::get(table, low as i64) {
+            Some(v) => v,
+            None => return 0,
+        }
+        state = xor_word(state >> 4, term)
+        let high = xor_nibble(state % 16, byte / 16)
+        let term = match core::get(table, high as i64) {
+            Some(v) => v,
+            None => return 0,
+        }
+        state = xor_word(state >> 4, term)
+    }
+    4294967295 - state
+}
+
+fn rotate_right(word: u32, n: i64) -> u32 {
+    (word >> n) +% (word << (32 - n))
+}
+
+fn mix(a: u32, b: u32, c: u32) -> u32 {
+    xor_word(xor_word(a, b), c)
+}
+
+// a + b == (a XOR b) + 2 * (a AND b). Widen before adding.
+fn both(a: u32, b: u32, either: u32) -> u32 {
+    (((a as u64) + (b as u64) - (either as u64)) / 2) as u32
+}
+
+// Schedule and state sizes are fixed by sha256. Keep indexed reads fallible
+// so a missing word can never be silently incorporated into a digest.
+fn word(words: Slice[u32], i: i64) -> Result[u32, PoolFull] {
+    match core::get(words, i) {
+        Some(v) => Ok(v),
+        None => Err(PoolFull),
+    }
+}
+
+fn expand(mut w: Slice[u32], i: i64) -> Result[bool, PoolFull] {
+    let x = word(w, i - 15)?
+    let y = word(w, i - 2)?
+    let s0 = mix(rotate_right(x, 7), rotate_right(x, 18), x >> 3)
+    let s1 = mix(rotate_right(y, 17), rotate_right(y, 19), y >> 10)
+    let value = word(w, i - 16)? +% s0 +% word(w, i - 7)? +% s1
+    let _ = core::set(mut w, i, value)
+    Ok(true)
+}
+
+fn compress(mut state: Slice[u32], mut w: Slice[u32]) -> Result[bool, PoolFull] {
+    let k: Slice[u32] = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+    for i in 16..64 {
+        let _ = expand(mut w, i)?
+    }
+    let mut a = word(state, 0)?
+    let mut b = word(state, 1)?
+    let mut c = word(state, 2)?
+    let mut d = word(state, 3)?
+    let mut e = word(state, 4)?
+    let mut f = word(state, 5)?
+    let mut g = word(state, 6)?
+    let mut h = word(state, 7)?
+    for i in 0..64 {
+        let sum1 = mix(rotate_right(e, 6), rotate_right(e, 11), rotate_right(e, 25))
+        let fg = xor_word(f, g)
+        let choose = xor_word(g, both(e, fg, xor_word(e, fg)))
+        let t1 = h +% sum1 +% choose +% word(k, i)? +% word(w, i)?
+        let sum0 = mix(rotate_right(a, 2), rotate_right(a, 13), rotate_right(a, 22))
+        let ab = xor_word(a, b)
+        let majority = both(a, b, ab) +% both(ab, c, xor_word(ab, c))
+        let t2 = sum0 +% majority
+        h = g
+        g = f
+        f = e
+        e = d +% t1
+        d = c
+        c = b
+        b = a
+        a = t1 +% t2
+    }
+    let sums: Slice[u32] = [a, b, c, d, e, f, g, h]
+    for i in 0..8 {
+        let value = word(state, i)? +% word(sums, i)?
+        let _ = core::set(mut state, i, value)
+    }
+    Ok(true)
+}
+
+fn clear_block(mut w: Slice[u32]) {
+    if w.len < 16 {
+        return
+    }
+    for i in 0..16 {
+        w[i] = 0
+    }
+}
+
+/// FIPS 180-4 SHA-256 with a fixed-size schedule. Only the 32-byte digest
+/// is allocated in p. The input length must fit the 64-bit bit-count field.
+pub fn sha256(mut p: @stack, data: Bytes) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    if data.len > 2305843009213693951 {
+        return Err(PoolFull)
+    }
+    let mut digest = Bytes::try_alloc(mut p, 32, 0)?
+    let mut state: Slice[u32] = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    pool scratch = StackPool::fixed(1024)
+    let mut w = scratch.try_alloc_slice[u32](64, 0)?
+    let mut off = 0
+    while data.len - off >= 64 {
+        for i in 0..16 {
+            let word = match bytes::read_u32_be(data, off + i * 4) {
+                Some(v) => v,
+                None => return Err(PoolFull),
+            }
+            w[i] = word
+        }
+        let _ = compress(mut state, mut w)?
+        off += 64
+    }
+    clear_block(mut w)
+    let n = data.len - off
+    for i in 0..n {
+        let byte = core::octet(data, off + i) as u32
+        w[i / 4] = w[i / 4] +% (byte << (24 - 8 * (i % 4)))
+    }
+    w[n / 4] = w[n / 4] +% ((128 as u32) << (24 - 8 * (n % 4)))
+    if n >= 56 {
+        let _ = compress(mut state, mut w)?
+        clear_block(mut w)
+    }
+    let bits = (data.len as u64) *% 8
+    w[14] = (bits >> 32) as u32
+    w[15] = bits as u32
+    let _ = compress(mut state, mut w)?
+    for i in 0..8 {
+        let _ = bytes::write_u32_be(mut digest, i * 4, state[i])
+    }
+    Ok(digest)
+}
+
+pub fn sha256_hex(mut p: @stack, data: Bytes) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    pool scratch = StackPool::fixed(48)
+    let digest = sha256(mut scratch, data)?
+    let digits = "0123456789abcdef"
+    core::build_text(mut p, 64, |i| core::octet(digits, if i % 2 == 0 {
+        core::octet(digest, i / 2) / 16
+    } else {
+        core::octet(digest, i / 2) % 16
+    }))
+}
+
+@test
+fn published_digests() {
+    pool p = StackPool::fixed(256)
+    let data = match Bytes::from_str(mut p, "abc") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match sha256_hex(mut p, data) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert_eq(crc32(data), 891568578)
+    assert_eq(fnv1a64(data), fnv1a64_str("abc"))
+    pool small = StackPool::fixed(47)
+    assert(match sha256(mut small, data) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+}
