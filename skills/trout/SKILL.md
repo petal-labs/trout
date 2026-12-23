@@ -185,7 +185,7 @@ Trout packages have **zero build scripts**, **deterministic Minimal Version Sele
 | `E0310` | Allocating from immutable `p: @stack` | Change parameter to `mut p: @stack` |
 | `E0311` | Missing `! Alloc(p)` effect | Add `! Alloc(p)` (or `, Alloc(p)`) to function signature |
 | `E0312` | OS memory reservation without `! Mem` | Add `! Mem` or switch to `StackPool::fixed(...)` |
-| `E0313` | `Async` used in sync-only `[!E]` generic | Separate async path; effect polymorphism is sync-only |
+| `E0313` | `Async` used in sync-bounded `[!E: Sync]` generic or contradictory `[!E: Sync + Async]` bound | Use unbounded `[!E]` or `[!E: Async]` for async-capable combinators, or pass a synchronous callback |
 | `E0314` | `trusted extern` missing `! FFI` | Declare `! FFI` on the extern signature |
 | `E0315` | `.await` or `async scope` without `! Async` | Add `! Async` to function effects |
 | `E0316` | Missing system effect or `move` on linear handle | Add required `! Net`/`! FS`/`! IO`/`! Clock`/`! Rand`/`! Env` or pass `move h` |

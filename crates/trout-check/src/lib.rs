@@ -17,8 +17,8 @@ pub use checker::{
 };
 pub use layout::{
     AsyncFrameLayout, POOL_SLICE_OVERHEAD, StructLayoutInfo, TARGET_ARITH_PROFILE, TypeLayout,
-    align_up, compute_async_frame_layout, compute_struct_layout, compute_type_layout,
-    layout_of_slice, primitive_layout,
+    align_up, compute_async_frame_layout, compute_poly_async_frame_layout, compute_struct_layout,
+    compute_type_layout, layout_of_slice, primitive_layout,
 };
 pub use lock::{
     LockViolation, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,

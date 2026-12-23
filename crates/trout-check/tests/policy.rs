@@ -47,8 +47,24 @@ fn checks_effects_aliases_and_nested_boundary_contracts() {
             "fn f(mut t: TaskPool) { async scope(mut t) |s| { s.spawn(child()) } }",
             "E0315",
         ),
-        ("fn f[!E: Async]() {}", "E0313"),
-        ("fn f() { caller[!Async]() }", "E0313"),
+        ("fn f[!E: Sync + Async]() {}", "E0313"),
+        (
+            "fn sync_only[!E: Sync]() ! E {}\nfn f() ! Async { sync_only[!Async]() }",
+            "E0313",
+        ),
+        ("fn f() { caller[!Async]() }", "E0315"),
+        (
+            "fn fetch(x: i64) -> i64 ! Async { x }\nfn apply_sync(x: i64, f: fn(i64) -> i64) -> i64 { f(x) }\nfn run(x: i64) -> i64 ! Async { apply_sync(x, |v| fetch(v).await) }",
+            "E0316",
+        ),
+        (
+            "fn fetch(x: i64) -> i64 ! Async { x }\nfn apply_sync_bound[!E: Sync](x: i64, f: fn(i64) -> i64 ! E) -> i64 ! E { f(x) }\nfn run(x: i64) -> i64 ! Async { apply_sync_bound(x, |v| fetch(v).await) }",
+            "E0313",
+        ),
+        (
+            "fn retry[!E](x: i64, f: fn(i64) -> i64 ! E) -> i64 ! E { f(x) }\nfn bad(mut tasks: TaskPool, mut p: @stack) ! Async, Alloc(p) { async scope(mut tasks) |s| { let a = s.spawn(retry[!Async](1, |x| alloc_a(mut p, x).await)) let b = s.spawn(retry[!Async](2, |x| alloc_b(mut p, x).await)) s.try_join(a, b).await } }",
+            "E0305",
+        ),
         ("fn f(mut p: @stack) { p.alloc_slice[i64](1,0) }", "E0311"),
         (
             "fn f(p: @stack) ! Alloc(p) { p.alloc_slice[i64](1,0) }",
@@ -87,4 +103,48 @@ fn layouts_include_padding_and_detect_unknown_or_overflowing_allocations() {
     }
     assert_eq!(layout_of_slice("Missing", 1), None);
     assert_eq!(layout_of_slice("i64", u64::MAX), None);
+}
+
+#[test]
+fn accepts_async_effect_polymorphism_and_computes_specialized_future_frames() {
+    let src = r#"
+        fn fetch(x: i64) -> i64 ! Async {
+            let saved: i64 = x + 1
+            let res: i64 = ping(saved).await
+            res + saved
+        }
+        fn apply_twice[!E](x: i64, f: fn(i64) -> i64 ! E) -> i64 ! E {
+            let first: i64 = f(x)
+            let second: i64 = f(first)
+            first + second
+        }
+        fn wait_then_apply[!E: Async](x: i64, f: fn(i64) -> i64 ! E) -> i64 ! E {
+            let base: i64 = ping(x).await
+            f(base)
+        }
+        fn run_pure(x: i64) -> i64 {
+            apply_twice(x, |v| v * 2)
+        }
+        fn run_async(x: i64) -> i64 ! Async {
+            let a: i64 = apply_twice[!Async](x, |v| fetch(v).await)
+            let b: i64 = wait_then_apply(a, |v| fetch(v).await)
+            a + b
+        }
+    "#;
+    let file = parse_source(src).unwrap();
+    let out = check_workspace(&[file], &[], CheckOptions::default());
+    assert!(
+        out.diagnostics.is_empty(),
+        "expected no diagnostics for valid v0.3 async effect polymorphism, got {:?}",
+        out.diagnostics
+    );
+    assert!(!out.async_frames.contains_key("run_pure"));
+    assert!(out.async_frames.contains_key("fetch"));
+    assert!(out.async_frames.contains_key("apply_twice[!Async]"));
+    assert!(out.async_frames.contains_key("wait_then_apply"));
+    assert!(out.async_frames.contains_key("run_async"));
+    assert!(
+        out.async_frames["run_async"].total_size
+            > out.async_frames["apply_twice[!Async]"].total_size
+    );
 }

@@ -10,7 +10,10 @@ mod object;
 mod scratch;
 pub use scratch::NativeScratch;
 mod types;
-pub use link::{LinkInputs, NativeEntry, clang_binary, link_native, link_native_executable};
+pub use link::{
+    CrossLinkConfig, LinkInputs, NativeEntry, clang_binary, compile_entry_object_for_target,
+    discover_lld_for_target, link_native, link_native_executable, link_native_for_target,
+};
 pub use object::{
     compile_mir_to_o3_object, compile_mir_to_o3_object_with_lto, compile_mir_to_object_for_target,
     is_llvm_bitcode,

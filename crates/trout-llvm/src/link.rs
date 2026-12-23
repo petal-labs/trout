@@ -1,17 +1,97 @@
-//! Link a native entry point, compiled Trout object, and optional prebuilt runtime.
+//! Link a native or cross-OS entry point, compiled Trout object, and optional prebuilt runtime.
 use super::{LlvmError, LtoMode, is_llvm_bitcode};
 use std::{
+    env,
     ffi::OsString,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
+use trout_check::TargetProfile;
 
 /// Returns the C compiler executable to use (`TROUT_CC` env override, defaulting to `clang`).
 pub fn clang_binary() -> OsString {
-    std::env::var_os("TROUT_CC")
+    env::var_os("TROUT_CC")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| OsString::from("clang"))
+}
+
+/// Cross-OS linking configuration (target sysroot and optional explicit `lld` path).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrossLinkConfig {
+    pub sysroot: Option<PathBuf>,
+    pub linker: Option<PathBuf>,
+}
+
+/// Discovers an `lld` linker suitable for `target` (`ld.lld` for Linux ELF, `ld64.lld` for macOS Mach-O).
+pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
+    let names: &[&str] = if target == TargetProfile::MACOS_ARM64 {
+        &["ld64.lld", "lld"]
+    } else {
+        &["ld.lld", "lld"]
+    };
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            for name in names {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    let fallback_dirs = [
+        "/opt/homebrew/opt/lld/bin",
+        "/opt/homebrew/opt/llvm/bin",
+        "/usr/local/opt/lld/bin",
+        "/usr/local/opt/llvm/bin",
+        "/usr/bin",
+        "/usr/local/bin",
+    ];
+    for dir in fallback_dirs {
+        for name in names {
+            let cand = Path::new(dir).join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Compiles `entry.c` for `target` using freestanding `clang -target <triple> -c`, requiring no
+/// target C system headers on the host.
+pub fn compile_entry_object_for_target(
+    entry_c: &str,
+    unit_main: bool,
+    target: TargetProfile,
+    dir: &Path,
+) -> Result<Vec<u8>, LlvmError> {
+    fs::create_dir_all(dir).map_err(link_io)?;
+    let work = super::NativeScratch::in_dir(dir).map_err(link_io)?;
+    let src = work.join("entry.c");
+    let obj = work.join("entry").with_extension(target.object_extension);
+    fs::write(&src, entry_c).map_err(link_io)?;
+
+    let mut cmd = Command::new(clang_binary());
+    cmd.args(["-target", target.triple, "-ffreestanding"]);
+    if target == TargetProfile::LINUX_X64 {
+        cmd.arg("-fPIC");
+    }
+    cmd.arg(if unit_main {
+        "-DTROUT_UNIT_MAIN"
+    } else {
+        "-UTROUT_UNIT_MAIN"
+    });
+    let out = cmd
+        .arg("-c")
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .map_err(link_io)?;
+    checked(out)?;
+    fs::read(&obj).map_err(link_io)
 }
 
 pub enum NativeEntry<'a> {
@@ -103,6 +183,124 @@ pub fn link_native(
             .map_err(link_io)?,
     )?;
     checked(link(&native, &[])?)
+}
+
+/// Links a standalone executable for `target` (native host OR cross-OS via `lld` + target sysroot).
+pub fn link_native_for_target(
+    inputs: LinkInputs<'_>,
+    target: TargetProfile,
+    lto: LtoMode,
+    opt: &str,
+    bin: &Path,
+    dir: &Path,
+    cross: &CrossLinkConfig,
+) -> Result<(), LlvmError> {
+    if TargetProfile::host().ok() == Some(target)
+        && cross.sysroot.is_none()
+        && cross.linker.is_none()
+    {
+        return link_native(inputs, lto, opt, bin, dir);
+    }
+
+    let lld_path = cross
+        .linker
+        .clone()
+        .or_else(|| discover_lld_for_target(target))
+        .ok_or_else(|| LlvmError {
+            message: format!(
+                "cross-OS linking for {} requires `lld` (`ld.lld`/`ld64.lld`); install `lld` (e.g. `brew install lld` on macOS or `apt install lld` on Linux) or pass `--linker PATH`",
+                target.triple
+            ),
+        })?;
+
+    fs::create_dir_all(dir).map_err(link_io)?;
+    let work = super::NativeScratch::in_dir(dir).map_err(link_io)?;
+    let (entry_name, entry_data) = match inputs.entry {
+        NativeEntry::C(src) => ("entry.c", src.as_bytes()),
+        NativeEntry::Object(bytes) => ("entry.o", bytes),
+    };
+    let entry = work.join(entry_name);
+    let obj = work.join("trout.o");
+    let archive = work.join("libtrout_rt.a");
+    fs::write(&entry, entry_data).map_err(link_io)?;
+    fs::write(&obj, inputs.object).map_err(link_io)?;
+    if let Some((bytes, _)) = inputs.runtime {
+        fs::write(&archive, bytes).map_err(link_io)?;
+    }
+
+    let cc = clang_binary();
+    let link_cross = |object: &Path, extra_flags: &[&str]| {
+        let mut cmd = Command::new(&cc);
+        cmd.arg(format!("--target={}", target.triple));
+        cmd.arg(format!("--ld-path={}", lld_path.display()));
+        if let Some(lld_dir) = lld_path.parent() {
+            let mut paths = vec![lld_dir.to_path_buf()];
+            if let Some(existing) = env::var_os("PATH") {
+                paths.extend(env::split_paths(&existing));
+            }
+            if let Ok(joined) = env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+        if let Some(ref sysroot) = cross.sysroot {
+            if target == TargetProfile::MACOS_ARM64 {
+                cmd.arg("-isysroot").arg(sysroot);
+                let usr_lib = sysroot.join("usr/lib");
+                if usr_lib.is_dir() {
+                    cmd.arg("-L").arg(&usr_lib);
+                }
+            } else {
+                cmd.arg(format!("--sysroot={}", sysroot.display()));
+                let gcc_root = sysroot.join("usr");
+                if gcc_root.join("lib/gcc").is_dir() {
+                    cmd.arg(format!("--gcc-toolchain={}", gcc_root.display()));
+                }
+                for rel in [
+                    "usr/lib/x86_64-linux-gnu",
+                    "lib/x86_64-linux-gnu",
+                    "usr/lib",
+                    "lib",
+                ] {
+                    let cand = sysroot.join(rel);
+                    if cand.is_dir() {
+                        cmd.arg("-L").arg(cand);
+                    }
+                }
+            }
+        }
+        cmd.arg(opt).args(extra_flags).arg(&entry).arg(object);
+        if let Some((_, libs)) = inputs.runtime {
+            cmd.arg(&archive).args(libs.split_whitespace());
+        }
+        cmd.arg("-o").arg(bin).output().map_err(link_io)
+    };
+
+    if lto != LtoMode::Thin && !is_llvm_bitcode(inputs.object) {
+        return checked(link_cross(&obj, &[])?);
+    }
+
+    let direct = link_cross(&obj, &["-flto=thin"])?;
+    if direct.status.success() {
+        return Ok(());
+    }
+
+    // Fallback when host clang bitcode version differs from cross `lld`: lower bitcode to target native `.o` first.
+    let lowered = work.join("lowered.o");
+    let mut lower_cmd = Command::new(&cc);
+    lower_cmd.args(["-O3", "-target", target.triple]);
+    if target == TargetProfile::LINUX_X64 {
+        lower_cmd.arg("-fPIC");
+    }
+    checked(
+        lower_cmd
+            .args(["-x", "ir", "-c"])
+            .arg(&obj)
+            .arg("-o")
+            .arg(&lowered)
+            .output()
+            .map_err(link_io)?,
+    )?;
+    checked(link_cross(&lowered, &[])?)
 }
 
 fn link_io(e: std::io::Error) -> LlvmError {

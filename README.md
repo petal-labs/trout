@@ -89,8 +89,10 @@ The toolchain ships Trout modules for text, numeric formatting, slices, collecti
 ### Quarantined C FFI
 - Foreign `trusted extern "C"` declarations require explicit module approval in `trout.toml` (`[trust]`), `! FFI` effect tracking, and compiler-synthesized executable `req`/`ens` runtime guards that trap before entering C on precondition failures and after returning from C on postcondition violations.
 
-### Fast Dev Builds, Optimized Native Releases
+### Fast Dev Builds, Optimized Native Releases & Cross-OS Linking
 - **Dual AOT backends from one shared MIR:** Compile rapidly during development with **Cranelift**, or ship standalone optimized native binaries with **LLVM `-O3` and ThinLTO** (`trout build --bin --release --lto=thin`)—with 3-way differential parity verified across the MIR interpreter, Cranelift, and LLVM `-O3`.
+- **Cross-OS standalone binaries:** Build native executables for another OS/architecture (`trout build --bin --release --target x86_64-unknown-linux-gnu`) using `lld` and managed target sysroots (`trout setup sysroot`, `--sysroot`, `--runtime-archive`).
+- **Async effect polymorphism (`[!E]` + `! Async`):** Higher-order combinators (`std::slice::map_slice`, retry wrappers, nested combinators) work across both pure/sync callbacks and `! Async` callbacks with static `FutureFrame` sizing (see [docs/spec-v0.3.md](docs/spec-v0.3.md)).
 - **Incremental, tamper-checked disk cache:** `trout-db` separates proof invalidation from layout/`FutureFrame` invalidation and persists SHA-256-authenticated proof and object artifacts via `--cache-dir`.
 
 ### Built for Humans and Coding Agents

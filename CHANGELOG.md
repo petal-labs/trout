@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (v0.3.0-dev)
+
+- **Phase 18 — Async Effect Polymorphism (`!E + Async`) & Cross-OS Binary Linking (see [docs/spec-v0.3.md](docs/spec-v0.3.md)):**
+  - Lifted v0.1/v0.2's sync-only restriction on effect polymorphism (`[!E]`) in `trout-check`, `trout-mir`, and `trout-db`: unbounded `[!E]` and async-bounded `[!E: Async]` higher-order combinators (including `std::slice::map_slice`, retry combinators, nested combinators, and named function references) now specialize cleanly for both pure/sync callbacks and `! Async` callbacks (both sequentially and inside `async scope` with disjoint subpool enforcement `E0305` and completion-before-reclaim cancellation), while strictly synchronous callbacks (`E0316`) and sync-bounded `[!E: Sync]` generics (`E0313`) remain statically enforced.
+  - Extended static `FutureFrame` layout calculation (`trout-check::layout`) and incremental Proof-vs-Layout separation (`trout-db`) so editing an async callback callee or polymorphic combinator rebuilds `<fn>[!Async]` and caller `FutureFrame` layouts with zero invalidation of cached caller proofs, while pure callers incur zero `FutureFrame` overhead.
+  - Extended `trout build --bin --target <triple>` beyond object/IR emission to full cross-OS standalone executable linking via `lld` (`ld.lld` / `ld64.lld`), freestanding target `entry.c` compilation, `--sysroot` / `--runtime-archive` / `--linker` flags, `trout setup sysroot <triple>`, and `trout doctor` cross-linking diagnostics—verified end-to-end in CI by cross-linking `x86_64-unknown-linux-gnu` binaries on Apple Silicon `macos-15` and executing them natively on `ubuntu-latest`.
+
 ## v0.2.0 — Production Toolchain, Verified Stdlib, Safe Packages & Agentic Ecosystem
 
 Complete v0.2.0 release spanning Phases 9–16 (see [docs/conformance-v0.2.md](docs/conformance-v0.2.md)):

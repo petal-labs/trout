@@ -3,7 +3,8 @@
 //! executable contract subset, and transitive `@unverified` trust auditing.
 
 use crate::layout::{
-    AsyncFrameLayout, StructLayoutInfo, compute_async_frame_layout, compute_struct_layout,
+    AsyncFrameLayout, StructLayoutInfo, compute_async_frame_layout,
+    compute_poly_async_frame_layout, compute_struct_layout,
 };
 use crate::manifest::TroutManifest;
 use crate::pkg::{PackagePolicy, display_pkg_symbol};
@@ -414,6 +415,7 @@ pub fn check_workspace_with_policy(
             qname,
             *is_verified,
             f,
+            &fn_sigs,
             &ghost_names,
             &unverified_fns,
             &approved_unverified_fns,
@@ -423,21 +425,36 @@ pub fn check_workspace_with_policy(
         );
     }
 
-    // Two-pass Async FutureFrame layout calculation:
-    // Pass A: compute base frame sizes for all `! Async` functions (order-independent).
+    // Fixed-point Async FutureFrame layout calculation (Spec v0.1 + v0.3 effect-polymorphic async):
+    // 1. Collect all concrete `! Async` / `[!E: Async]` functions and discover all `[!E]`
+    //    effect-polymorphic combinators instantiated with `Async`.
+    let poly_async_targets = discover_poly_async_instantiations(&all_impl_fns, &fn_sigs);
     let mut short_frames: BTreeMap<String, AsyncFrameLayout> = BTreeMap::new();
-    for (qname, _, _, f) in &all_impl_fns {
-        if f.sig.effects.iter().any(|e| e.name == "Async") {
-            let base = compute_async_frame_layout(f, &struct_layouts, &BTreeMap::new());
-            short_frames.insert(f.sig.name.clone(), base.clone());
-            async_frames.insert(qname.clone(), base);
+    let max_iters = (all_impl_fns.len() + 2).min(16);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for (qname, _, _, f) in &all_impl_fns {
+            if fn_has_direct_async(&f.sig) {
+                let layout = compute_async_frame_layout(f, &struct_layouts, &short_frames);
+                if short_frames.get(&f.sig.name) != Some(&layout) {
+                    short_frames.insert(f.sig.name.clone(), layout.clone());
+                    changed = true;
+                }
+                async_frames.insert(qname.clone(), layout);
+            } else if poly_async_targets.contains(qname) || poly_async_targets.contains(&f.sig.name)
+            {
+                let layout = compute_poly_async_frame_layout(f, &struct_layouts, &short_frames);
+                let short_key = format!("{}[!Async]", f.sig.name);
+                let q_key = format!("{qname}[!Async]");
+                if short_frames.get(&short_key) != Some(&layout) {
+                    short_frames.insert(short_key, layout.clone());
+                    changed = true;
+                }
+                async_frames.insert(q_key, layout);
+            }
         }
-    }
-    // Pass B: incorporate embedded callee sub-frames so caller layouts track callee await locals.
-    for (qname, _, _, f) in &all_impl_fns {
-        if f.sig.effects.iter().any(|e| e.name == "Async") {
-            let full = compute_async_frame_layout(f, &struct_layouts, &short_frames);
-            async_frames.insert(qname.clone(), full);
+        if !changed {
+            break;
         }
     }
 
@@ -575,6 +592,7 @@ fn check_fn_decl(
     qname: &str,
     is_verified: bool,
     f: &FnDecl,
+    fn_sigs: &BTreeMap<String, FnSig>,
     ghost_names: &BTreeSet<String>,
     unverified_fns: &BTreeSet<String>,
     approved_unverified_fns: &BTreeSet<String>,
@@ -582,7 +600,8 @@ fn check_fn_decl(
     diagnostics: &mut Vec<CheckDiagnostic>,
     trust_audit: &mut Vec<TrustAuditEntry>,
 ) {
-    // 1. Sync-only effect polymorphism check (Spec v0.1 §6.1): generic `!E` cannot bound/instantiate Async
+    // 1. Effect polymorphism bounds check (Spec v0.3: `[!E]` and `[!E: Async]` are allowed;
+    //    `[!E: Sync]` forbids Async instantiation; contradictory `[!E: Sync + Async]` is E0313).
     let effect_vars: BTreeSet<&str> = f
         .sig
         .generics
@@ -591,17 +610,21 @@ fn check_fn_decl(
         .map(|g| g.name.as_str())
         .collect();
     for g in &f.sig.generics {
-        if g.is_effect && g.bounds.iter().any(|b| b.last_ident() == "Async") {
-            diagnostics.push(CheckDiagnostic {
-                code: "E0313",
-                severity: "error",
-                symbol: qname.to_string(),
-                message: format!(
-                    "effect variable `!{}` cannot include `Async` in v0.1 (sync-only effect polymorphism)",
-                    g.name
-                ),
-                span: g.span,
-            });
+        if g.is_effect {
+            let has_sync = g.bounds.iter().any(|b| b.last_ident() == "Sync");
+            let has_async = g.bounds.iter().any(|b| b.last_ident() == "Async");
+            if has_sync && has_async {
+                diagnostics.push(CheckDiagnostic {
+                    code: "E0313",
+                    severity: "error",
+                    symbol: qname.to_string(),
+                    message: format!(
+                        "effect variable `!{}` cannot combine contradictory `Sync` and `Async` bounds",
+                        g.name
+                    ),
+                    span: g.span,
+                });
+            }
         }
     }
 
@@ -626,7 +649,7 @@ fn check_fn_decl(
         .filter_map(|e| e.arg.clone())
         .collect();
     let has_mem_effect = f.sig.effects.iter().any(|e| e.name == "Mem");
-    let has_async_effect = f.sig.effects.iter().any(|e| e.name == "Async");
+    let has_async_effect = fn_has_direct_async(&f.sig);
 
     // 3. If @unverified, enforce executable contract subset (Spec v0.1 §5.1)
     if !is_verified {
@@ -641,6 +664,7 @@ fn check_fn_decl(
     let mut ctx = FnCheckCtx {
         qname,
         is_verified,
+        fn_sigs,
         stack_pools: &stack_pools,
         local_pools: &mut local_pools,
         subpool_origins: &mut subpool_origins,
@@ -662,6 +686,7 @@ fn check_fn_decl(
 struct FnCheckCtx<'a> {
     qname: &'a str,
     is_verified: bool,
+    fn_sigs: &'a BTreeMap<String, FnSig>,
     stack_pools: &'a BTreeMap<String, ParamMode>,
     local_pools: &'a mut BTreeSet<String>,
     subpool_origins: &'a mut BTreeMap<String, String>,
@@ -847,22 +872,47 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                 }
             }
 
-            // 6. Check sync-only effect polymorphism instantiation with `Async`
-            if let ExprKind::Bracket { items, .. } = &callee.kind {
+            // 6. Check effect polymorphism instantiation with `Async` (Spec v0.3):
+            //    - Sync-bounded `[!E: Sync]` rejects `[!Async]` with E0313.
+            //    - Explicit `[!Async]` instantiation requires `! Async` (or `[!E: Async]`) in caller (E0315).
+            if let ExprKind::Bracket { target, items } = &callee.kind {
+                let callee_name = match &target.kind {
+                    ExprKind::Ident(n) => Some(n.as_str()),
+                    ExprKind::Path(p) => Some(p.last_ident()),
+                    _ => None,
+                };
+                let callee_sig = callee_name.and_then(|n| ctx.fn_sigs.get(n));
+                let callee_sync_bounded = callee_sig.is_some_and(|sig| {
+                    sig.generics
+                        .iter()
+                        .any(|g| g.is_effect && g.bounds.iter().any(|b| b.last_ident() == "Sync"))
+                });
                 for it in items {
                     if let BracketItem::Effect(eff) = it
                         && eff.name == "Async"
                         && !ctx.effect_vars.contains("Async")
                     {
-                        ctx.diagnostics.push(CheckDiagnostic {
-                            code: "E0313",
-                            severity: "error",
-                            symbol: ctx.qname.to_string(),
-                            message:
-                                "cannot instantiate sync-only effect variable with `!Async` in v0.1"
-                                    .to_string(),
-                            span: eff.span,
-                        });
+                        if callee_sync_bounded {
+                            ctx.diagnostics.push(CheckDiagnostic {
+                                code: "E0313",
+                                severity: "error",
+                                symbol: ctx.qname.to_string(),
+                                message:
+                                    "cannot instantiate sync-bounded effect variable with `!Async`"
+                                        .to_string(),
+                                span: eff.span,
+                            });
+                        } else if !ctx.has_async_effect {
+                            ctx.diagnostics.push(CheckDiagnostic {
+                                code: "E0315",
+                                severity: "error",
+                                symbol: ctx.qname.to_string(),
+                                message:
+                                    "instantiating `!Async` requires `! Async` in function effect set"
+                                        .to_string(),
+                                span: eff.span,
+                            });
+                        }
                     }
                 }
             }
@@ -1058,25 +1108,208 @@ fn collect_mut_pool_args(
     spawned_mut_pools: &mut BTreeMap<String, (ParamMode, Span)>,
     ctx: &mut FnCheckCtx<'_>,
 ) {
-    if let ExprKind::Call { args, .. } = &expr.kind {
-        for a in args {
-            if let Some(root) = expr_path_root(&a.expr) {
-                if let Some((prior, (_, span))) =
-                    spawned_mut_pools.iter().find(|(path, (mode, _))| {
-                        paths_overlap(&root, path)
-                            && (*mode != ParamMode::In || a.mode != ParamMode::In)
-                    })
-                {
-                    ctx.diagnostics.push(CheckDiagnostic {
-                        code:"E0305",severity:"error",symbol:ctx.qname.to_string(),
-                        message:format!("concurrent sibling tasks require disjoint mutable arguments: `{prior}` overlaps `{root}`"),
-                        span:span.merge(a.span),
-                    });
+    visit::expr(expr, &mut |e| {
+        if let ExprKind::Call { args, .. } = &e.kind {
+            for a in args {
+                if let Some(root) = expr_path_root(&a.expr) {
+                    if let Some((prior, (_, span))) =
+                        spawned_mut_pools.iter().find(|(path, (mode, _))| {
+                            paths_overlap(&root, path)
+                                && (*mode != ParamMode::In || a.mode != ParamMode::In)
+                        })
+                    {
+                        ctx.diagnostics.push(CheckDiagnostic {
+                            code: "E0305",
+                            severity: "error",
+                            symbol: ctx.qname.to_string(),
+                            message: format!(
+                                "concurrent sibling tasks require disjoint mutable arguments: `{prior}` overlaps `{root}`"
+                            ),
+                            span: span.merge(a.span),
+                        });
+                    }
+                    spawned_mut_pools.insert(root, (a.mode, a.span));
                 }
-                spawned_mut_pools.insert(root, (a.mode, a.span));
             }
         }
+    });
+}
+
+fn fn_has_direct_async(sig: &FnSig) -> bool {
+    sig.effects.iter().any(|e| {
+        e.name == "Async"
+            || sig.generics.iter().any(|g| {
+                g.is_effect
+                    && g.name == e.name
+                    && g.bounds.iter().any(|b| b.last_ident() == "Async")
+            })
+    })
+}
+
+fn fn_is_async_polymorphic(sig: &FnSig) -> bool {
+    !fn_has_direct_async(sig)
+        && sig.generics.iter().any(|g| {
+            g.is_effect
+                && !g.bounds.iter().any(|b| b.last_ident() == "Sync")
+                && sig.effects.iter().any(|e| e.name == g.name)
+        })
+}
+
+fn discover_poly_async_instantiations(
+    all_impl_fns: &[(String, bool, Option<&str>, &FnDecl)],
+    fn_sigs: &BTreeMap<String, FnSig>,
+) -> BTreeSet<String> {
+    let poly_short_to_q: BTreeMap<String, Vec<String>> = {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (qname, _, _, f) in all_impl_fns {
+            if fn_is_async_polymorphic(&f.sig) {
+                map.entry(f.sig.name.clone())
+                    .or_default()
+                    .push(qname.clone());
+            }
+        }
+        map
+    };
+    let mut async_instantiated: BTreeSet<String> = BTreeSet::new();
+    let max_iters = (all_impl_fns.len() + 2).min(12);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for (qname, _, _, f) in all_impl_fns {
+            let caller_is_async = fn_has_direct_async(&f.sig)
+                || async_instantiated.contains(qname)
+                || async_instantiated.contains(&f.sig.name);
+            if !caller_is_async {
+                continue;
+            }
+            let caller_poly_cbs: BTreeSet<&str> = f
+                .sig
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    Param::Named {
+                        name,
+                        ty:
+                            ParamType::Type(TypeExpr {
+                                kind: TypeKind::Fn { effects, .. },
+                                ..
+                            }),
+                        ..
+                    } if !effects.is_empty() => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            visit::block(&f.body, &mut |e| {
+                let ExprKind::Call { callee, args } = &e.kind else {
+                    return;
+                };
+                let (target_name, explicit_async) = match &callee.kind {
+                    ExprKind::Bracket { target, items } => {
+                        let ea = items
+                            .iter()
+                            .any(|it| matches!(it, BracketItem::Effect(ef) if ef.name == "Async"));
+                        let tn = match &target.kind {
+                            ExprKind::Ident(n) => Some(n.as_str()),
+                            ExprKind::Path(p) => Some(p.last_ident()),
+                            _ => None,
+                        };
+                        (tn, ea)
+                    }
+                    ExprKind::Ident(n) => (Some(n.as_str()), false),
+                    ExprKind::Path(p) => (Some(p.last_ident()), false),
+                    _ => (None, false),
+                };
+                let Some(tname) = target_name else {
+                    return;
+                };
+                if !poly_short_to_q.contains_key(tname) {
+                    return;
+                }
+                let has_async_arg = explicit_async
+                    || args.iter().any(|a| {
+                        expr_passes_async(&a.expr, fn_sigs, &async_instantiated, &caller_poly_cbs)
+                    });
+                if has_async_arg {
+                    if async_instantiated.insert(tname.to_string()) {
+                        changed = true;
+                    }
+                    if let Some(qnames) = poly_short_to_q.get(tname) {
+                        for q in qnames {
+                            if async_instantiated.insert(q.clone()) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        if !changed {
+            break;
+        }
     }
+    async_instantiated
+}
+
+fn expr_passes_async(
+    expr: &Expr,
+    fn_sigs: &BTreeMap<String, FnSig>,
+    async_instantiated: &BTreeSet<String>,
+    caller_poly_cbs: &BTreeSet<&str>,
+) -> bool {
+    let mut found = false;
+    visit::expr(expr, &mut |x| {
+        if found {
+            return;
+        }
+        match &x.kind {
+            ExprKind::Await(_) | ExprKind::AsyncScope { .. } => found = true,
+            ExprKind::Ident(n) => {
+                if fn_sigs.get(n).is_some_and(fn_has_direct_async)
+                    || caller_poly_cbs.contains(n.as_str())
+                {
+                    found = true;
+                }
+            }
+            ExprKind::Path(p) => {
+                if fn_sigs
+                    .get(&p.display_str())
+                    .or_else(|| fn_sigs.get(p.last_ident()))
+                    .is_some_and(fn_has_direct_async)
+                {
+                    found = true;
+                }
+            }
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Bracket { items, .. } = &callee.kind
+                    && items
+                        .iter()
+                        .any(|it| matches!(it, BracketItem::Effect(e) if e.name == "Async"))
+                {
+                    found = true;
+                    return;
+                }
+                let cn = match &callee.kind {
+                    ExprKind::Ident(n) => Some(n.as_str()),
+                    ExprKind::Path(p) => Some(p.last_ident()),
+                    ExprKind::Bracket { target, .. } => match &target.kind {
+                        ExprKind::Ident(n) => Some(n.as_str()),
+                        ExprKind::Path(p) => Some(p.last_ident()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(c) = cn
+                    && (c == "clock_sleep"
+                        || fn_sigs.get(c).is_some_and(fn_has_direct_async)
+                        || async_instantiated.contains(c)
+                        || caller_poly_cbs.contains(c))
+                {
+                    found = true;
+                }
+            }
+            _ => {}
+        }
+    });
+    found
 }
 
 fn check_executable_contracts(

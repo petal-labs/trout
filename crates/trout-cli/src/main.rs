@@ -92,7 +92,7 @@ fn print_usage() {
          \x20 trout fmt [--check] <files...>\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
-         \x20 trout build [--target TRIPLE] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
+         \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout test [--trace] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
@@ -100,6 +100,7 @@ fn print_usage() {
          \x20 trout doc [--format html|markdown] [-o DIR] [--no-verify] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout doctor [--require-cvc5] [--json]\n\
          \x20 trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n\
+         \x20 trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
          \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
          \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
@@ -771,6 +772,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut cache_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut cross_opts = native::CrossBuildOptions::default();
     let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
 
@@ -834,6 +836,33 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            "--sysroot" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    cross_opts.sysroot = Some(PathBuf::from(d));
+                } else {
+                    eprintln!("error: `--sysroot` requires a directory path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--runtime-archive" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    cross_opts.runtime_archive = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("error: `--runtime-archive` requires a path to `libtrout_rt.a`");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--linker" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    cross_opts.linker = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("error: `--linker` requires a linker binary path");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--emit-ir" => emit_ir = true,
             "--allow-unverified" => allow_unverified = true,
             "--json" => json = true,
@@ -863,13 +892,23 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if build_bin && TargetProfile::host().ok() != Some(target) {
-        eprintln!(
-            "error: binary linking requires the native host; emit an object for {}",
-            target.triple
-        );
-        return ExitCode::FAILURE;
-    }
+    let is_foreign_target = TargetProfile::host().ok() != Some(target);
+    let resolved_cross = if build_bin
+        && (is_foreign_target
+            || cross_opts.sysroot.is_some()
+            || cross_opts.runtime_archive.is_some()
+            || cross_opts.linker.is_some())
+    {
+        match native::resolve_cross_target_link(target, &cross_opts) {
+            Ok(cfg) => Some(cfg),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     resolve_opts.cache_dir = cache_dir.clone();
     let mut db = match load_db_with_options(&paths, &resolve_opts) {
         Ok(db) => db,
@@ -990,9 +1029,16 @@ fn cmd_build(args: &[String]) -> ExitCode {
         };
         let bin_out = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
         let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
-        if let Err(e) =
-            native::link_program(main_fn.ret_ty, &obj_bytes, lto, opt_flag, &bin_out, &tmp)
-        {
+        if let Err(e) = native::link_program_for_target(
+            main_fn.ret_ty,
+            target,
+            &obj_bytes,
+            lto,
+            opt_flag,
+            &bin_out,
+            &tmp,
+            resolved_cross.as_ref(),
+        ) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }

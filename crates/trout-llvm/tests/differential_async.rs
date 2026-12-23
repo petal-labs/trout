@@ -356,3 +356,164 @@ pool_full|tag=2|err=-101|st=-1
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+const POLY_ASYNC_SRC: &str = r#"
+fn apply_twice[!E](seed: i64, bonus: i64, f: fn(i64) -> i64 ! E) -> i64 ! E {
+    let step1 = f(seed)
+    let mid = step1 * 2 + bonus
+    let step2 = f(mid)
+    step1 + mid + step2
+}
+
+fn poly_async_pipeline(seed: i64, bonus: i64) -> i64 ! Async {
+    apply_twice[!Async](seed, bonus, |x| fetch_score(x).await)
+}
+"#;
+
+const POLY_ASYNC_DRIVER_C: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+
+extern void trout_poly_async_pipeline_init(int64_t *frame, int64_t seed, int64_t bonus);
+extern void trout_poly_async_pipeline_poll(int64_t *frame, int64_t resume_val, int64_t *out_poll);
+
+int main(void) {
+    int64_t frame[16] = {0};
+    int64_t poll[3] = {0};
+
+    trout_poly_async_pipeline_init(frame, 10, 7);
+
+    trout_poly_async_pipeline_poll(frame, 0, poll);
+    printf("p0|tag=%lld|op=%lld|val=%lld|state=%lld\n",
+           (long long)poll[0], (long long)poll[1], (long long)poll[2], (long long)frame[0]);
+
+    trout_poly_async_pipeline_poll(frame, 25, poll);
+    printf("p1|tag=%lld|op=%lld|val=%lld|state=%lld\n",
+           (long long)poll[0], (long long)poll[1], (long long)poll[2], (long long)frame[0]);
+
+    trout_poly_async_pipeline_poll(frame, 100, poll);
+    printf("p2|tag=%lld|op=%lld|val=%lld|state=%lld\n",
+           (long long)poll[0], (long long)poll[1], (long long)poll[2], (long long)frame[0]);
+
+    return 0;
+}
+"#;
+
+#[test]
+fn three_way_compiled_effect_polymorphic_async_combinator_future_frame() {
+    let file = parse_source(POLY_ASYNC_SRC).expect("parse poly async Trout fn");
+    let lowered =
+        lower_async_to_mir("poly_async_pipeline", &[file]).expect("poly async MIR lowering failed");
+
+    assert_eq!(lowered.frames.len(), 1);
+    let spec = &lowered.frames[0];
+    assert_eq!(spec.fn_name, "poly_async_pipeline");
+    assert_eq!(spec.await_points, 2);
+    assert!(spec.frame_bytes >= 48);
+
+    // 1. Run via MIR interpreter
+    let mut frame = vec![0i64; spec.frame_words as usize];
+    let mut out = [0i64; 3];
+    run_mir_frame_init(
+        &lowered.mir,
+        &spec.init_export,
+        &mut frame,
+        &[10, 7],
+        10_000,
+    )
+    .unwrap();
+    run_mir_frame_poll(
+        &lowered.mir,
+        &spec.poll_export,
+        &mut frame,
+        &[0],
+        &mut out,
+        10_000,
+    )
+    .unwrap();
+    let p0 = format!(
+        "p0|tag={}|op={}|val={}|state={}\n",
+        out[0], out[1], out[2], frame[0]
+    );
+    run_mir_frame_poll(
+        &lowered.mir,
+        &spec.poll_export,
+        &mut frame,
+        &[25],
+        &mut out,
+        10_000,
+    )
+    .unwrap();
+    let p1 = format!(
+        "p1|tag={}|op={}|val={}|state={}\n",
+        out[0], out[1], out[2], frame[0]
+    );
+    run_mir_frame_poll(
+        &lowered.mir,
+        &spec.poll_export,
+        &mut frame,
+        &[100],
+        &mut out,
+        10_000,
+    )
+    .unwrap();
+    let p2 = format!(
+        "p2|tag={}|op={}|val={}|state={}\n",
+        out[0], out[1], out[2], frame[0]
+    );
+    let interp_out = format!("{p0}{p1}{p2}");
+
+    // 2. Compile to Cranelift & LLVM O3 and verify bit-identical execution
+    let tmp = std::env::temp_dir().join(format!("trout_diff_poly_async_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let cl_art = compile_mir_to_object(&lowered.mir).expect("Cranelift poly async compile failed");
+    let ll_art =
+        compile_mir_to_o3_object(&lowered.mir, &tmp).expect("LLVM O3 poly async compile failed");
+    assert!(ll_art.llvm_ir.contains("ptr noalias %frame"));
+    assert!(ll_art.llvm_ir.contains("ptr noalias %out_poll"));
+
+    let driver_c = tmp.join("poly_driver.c");
+    let cl_o = tmp.join("poly_cl.o");
+    let ll_o = tmp.join("poly_ll.o");
+    let cl_bin = tmp.join("run_poly_cl");
+    let ll_bin = tmp.join("run_poly_ll");
+    std::fs::write(&driver_c, POLY_ASYNC_DRIVER_C).unwrap();
+    std::fs::write(&cl_o, &cl_art.object_bytes).unwrap();
+    std::fs::write(&ll_o, &ll_art.object_bytes).unwrap();
+
+    for (opt, obj, bin, label) in [
+        ("-O0", &cl_o, &cl_bin, "Cranelift"),
+        ("-O3", &ll_o, &ll_bin, "LLVM O3"),
+    ] {
+        let link = Command::new("clang")
+            .args([
+                opt,
+                driver_c.to_str().unwrap(),
+                obj.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("clang link failed");
+        assert!(
+            link.status.success(),
+            "{label} poly async link failed: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+    }
+
+    let cl_out = String::from_utf8(Command::new(&cl_bin).output().unwrap().stdout).unwrap();
+    let ll_out = String::from_utf8(Command::new(&ll_bin).output().unwrap().stdout).unwrap();
+
+    let expected = "\
+p0|tag=0|op=0|val=10|state=1
+p1|tag=0|op=1|val=57|state=2
+p2|tag=1|op=0|val=182|state=-1
+";
+    assert_eq!(interp_out, expected);
+    assert_eq!(cl_out, expected);
+    assert_eq!(ll_out, expected);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
