@@ -1,0 +1,48 @@
+pub struct Instant {
+    millis: i64,
+}
+
+pub struct Duration {
+    millis: i64,
+}
+
+pub fn duration_ms(ms: i64) -> Option[Duration] {
+    if ms < 0 {
+        None
+    } else {
+        Some(Duration { millis: ms })
+    }
+}
+
+pub fn now_ms() -> i64 ! Clock {
+    core::clock_now("", 0)
+}
+
+pub fn now() -> Instant ! Clock {
+    Instant { millis: now_ms() }
+}
+
+fn difference(start: i64, end: i64) -> i64
+  ens ret >= 0 && (end < 0 || ret <= end)
+{
+    if start < 0 || end < start {
+        0
+    } else {
+        end - start
+    }
+}
+
+pub fn elapsed(start: Instant, end: Instant) -> Duration {
+    Duration { millis: difference(start.millis, end.millis) }
+}
+
+pub fn sleep(dur: Duration) -> bool ! Async, Clock {
+    core::clock_sleep("", dur.millis) == 0
+}
+
+@sim_test
+fn virtual_sleep() ! Async, Clock {
+    let start = now()
+    assert(sleep(Duration { millis: 17 }).await)
+    assert_eq(elapsed(start, now()).millis, 17)
+}

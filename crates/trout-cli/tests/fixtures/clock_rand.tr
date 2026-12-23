@@ -1,0 +1,32 @@
+use std::clock
+
+use std::rand
+
+@sim_test
+fn time_and_random() ! Async, Clock, Rand {
+    let before = clock::now_ms()
+    let duration = match clock::duration_ms(25) {
+        Some(d) => d,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(clock::sleep(duration).await)
+    assert_eq(clock::now_ms() - before, 25)
+    let x = match rand::next_u64() {
+        Ok(n) => n,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let y = match rand::next_u64() {
+        Ok(n) => n,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(x != y)
+}

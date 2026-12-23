@@ -69,7 +69,7 @@ fn print_usage() {
          \x20 trout verify [--json] [--strict] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--target TRIPLE] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--backend cranelift|llvm] [--release] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
-         \x20 trout test [--backend cranelift|llvm] [--release] [--seed U64] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout test [--trace] [--backend cranelift|llvm] [--release] [--seed U64] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout spec lock [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
@@ -1077,6 +1077,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut seed: u64 = 0xA1B2_C3D4;
     let mut allow_unverified = false;
     let mut json = false;
+    let mut trace = false;
     let mut paths = Vec::new();
 
     let mut i = 0;
@@ -1094,6 +1095,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             "--release" => backend = "llvm".to_string(),
             "--allow-unverified" => allow_unverified = true,
             "--json" => json = true,
+            "--trace" => trace = true,
             "--seed" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -1262,8 +1264,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
         );
         for (idx, (name, export, rty)) in test_entries.iter().enumerate() {
             if sim_test_names.contains(name) {
+                let print_trace = if trace {
+                    "trout_rt_print_sim_trace();"
+                } else {
+                    ""
+                };
                 runner_c.push_str(&format!(
-                    "    case {idx}: {{ TroutReplayResult r = trout_rt_sim_run(UINT64_C({seed}), sim_{idx});\n\
+                    "    case {idx}: {{ TroutReplayResult r = trout_rt_sim_run(UINT64_C({seed}), sim_{idx}); {print_trace}\n\
                         printf(\"%llu %lld\\n\", (unsigned long long)r.elapsed_ms, (long long)r.deterministic);\n\
                         return r.passed ? 0 : 1; }}\n"
                 ));
@@ -1333,6 +1340,21 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         JsonVal::Str(if ok { "pass" } else { "fail" }.into()),
                     );
                     if sim {
+                        if trace {
+                            let mut lines = stdout_s.lines().collect::<Vec<_>>();
+                            lines.pop();
+                            if !json {
+                                for line in &lines {
+                                    println!("    {line}");
+                                }
+                            }
+                            entry.insert(
+                                "trace".into(),
+                                JsonVal::Array(
+                                    lines.into_iter().map(|l| JsonVal::Str(l.into())).collect(),
+                                ),
+                            );
+                        }
                         entry.insert("seed".into(), JsonVal::Str(format!("0x{seed:x}")));
                         let stats = stdout_s
                             .lines()

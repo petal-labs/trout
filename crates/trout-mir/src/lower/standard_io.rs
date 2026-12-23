@@ -3,10 +3,28 @@ use MirOperand::{ConstI64 as C, Local};
 use trout_runtime::standard_io::Op;
 
 impl FnLowerer<'_> {
+    pub(super) fn resource_base(&mut self, header: &str) -> String {
+        let base = self.fresh_local("resource_base", MirType::PtrI64);
+        self.emit(MirStmt::LoadPtr {
+            dst: base.clone(),
+            base: header.into(),
+            idx: C(0),
+        });
+        base
+    }
+
+    fn resource_owner(&mut self, arg: &CallArg) -> Result<MirOperand, LowerError> {
+        let header = self.extract_pool_arg(arg, "resource owner")?;
+        Ok(Local(self.resource_base(&header)))
+    }
+
     pub(super) fn buffer_op(&mut self, op: Op, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
         let (buf, arg, owner) = match (op, args) {
-            (Op::FileOpen | Op::FileCreate, [p, b]) => {
-                (b, C(0), Local(self.extract_pool_arg(p, "file owner")?))
+            (Op::FileOpen | Op::FileCreate | Op::NetListen | Op::NetUdpBind, [p, b]) => {
+                (b, C(0), self.resource_owner(p)?)
+            }
+            (Op::NetAccept | Op::NetConnect, [p, b, a]) => {
+                (b, self.int_expr(&a.expr)?, self.resource_owner(p)?)
             }
             (_, [b, a]) => (b, self.int_expr(&a.expr)?, C(0)),
             _ => return Err(err("invalid runtime buffer operation")),
@@ -32,7 +50,7 @@ impl FnLowerer<'_> {
             "trout_rt_input"
         };
         Ok(LoweredVal::Scalar {
-            op: self.runtime_call(name, MirType::I64, params),
+            op: self.suspendable_call(op, name, params),
             ty: ResolvedTy::Int(IntKind::I64),
         })
     }

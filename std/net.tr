@@ -1,0 +1,182 @@
+pub struct TcpListener @p {
+    handle: i64,
+}
+
+pub struct TcpStream @p {
+    handle: i64,
+}
+
+pub struct UdpSocket @p {
+    handle: i64,
+}
+
+pub enum NetError {
+    Failed,
+    TimedOut,
+}
+
+fn count(status: i64) -> Result[i64, NetError] {
+    if status == -3 {
+        return Err(TimedOut)
+    }
+    if status < 0 {
+        Err(Failed)
+    } else {
+        Ok(status)
+    }
+}
+
+fn valid_count(n: i64, capacity: i64) -> bool
+  ens ret == (n >= 0 && n <= capacity)
+{
+    n >= 0 && n <= capacity
+}
+
+fn transferred(status: i64, capacity: i64) -> Result[i64, NetError] {
+    let n = count(status)?
+    if valid_count(n, capacity) {
+        Ok(n)
+    } else {
+        Err(Failed)
+    }
+}
+
+pub fn listen(mut p: @stack, addr: Str) -> Result[TcpListener, NetError] @p ! Net, Alloc(p) {
+    let id = count(core::net_listen(mut p, addr))?
+    Ok(TcpListener { handle: id })
+}
+
+pub fn connect(mut p: @stack, addr: Str, timeout_ms: i64) -> Result[TcpStream, NetError] @p ! Async, Net, Alloc(p) {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(Failed)
+    }
+    let id = count(core::net_connect(mut p, addr, 0))?
+    Ok(TcpStream { handle: id })
+}
+
+pub fn accept(mut p: @stack, mut listener: TcpListener, timeout_ms: i64) -> Result[TcpStream, NetError] @p ! Async, Net, Alloc(p) {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(Failed)
+    }
+    let id = count(core::net_accept(mut p, "", listener.handle))?
+    Ok(TcpStream { handle: id })
+}
+
+pub fn send(mut stream: TcpStream, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(Failed)
+    }
+    transferred(core::net_send(data, stream.handle), data.len)
+}
+
+pub fn receive(mut stream: TcpStream, mut data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(Failed)
+    }
+    transferred(core::net_recv(mut data, stream.handle), data.len)
+}
+
+pub fn udp_bind(mut p: @stack, addr: Str) -> Result[UdpSocket, NetError] @p ! Net, Alloc(p) {
+    let id = count(core::net_udp_bind(mut p, addr))?
+    Ok(UdpSocket { handle: id })
+}
+
+pub fn send_to(mut socket: UdpSocket, addr: Str, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    if core::net_timeout("", timeout_ms) < 0 || core::net_target(addr, socket.handle) < 0 {
+        return Err(Failed)
+    }
+    transferred(core::net_send_to(data, socket.handle), data.len)
+}
+
+pub fn recv_from(mut socket: UdpSocket, mut data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(Failed)
+    }
+    transferred(core::net_recv_from(mut data, socket.handle), data.len)
+}
+
+pub fn listener_addr(listener: TcpListener, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+    transferred(core::net_local(mut buf, listener.handle), buf.len)
+}
+
+pub fn udp_addr(socket: UdpSocket, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+    transferred(core::net_local(mut buf, socket.handle), buf.len)
+}
+
+pub fn sender_addr(socket: UdpSocket, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+    transferred(core::net_peer(mut buf, socket.handle), buf.len)
+}
+
+pub fn close_listener(move listener: TcpListener) -> bool ! Net {
+    core::net_close("", listener.handle) == 0
+}
+
+pub fn close_stream(move stream: TcpStream) -> bool ! Net {
+    core::net_close("", stream.handle) == 0
+}
+
+pub fn close_udp(move socket: UdpSocket) -> bool ! Net {
+    core::net_close("", socket.handle) == 0
+}
+
+pub fn fail_next(addr: Str) -> bool ! Net {
+    core::net_fault(addr, 0) == 0
+}
+
+@sim_test
+fn invalid_and_truncated_datagrams() ! Net, Async {
+    pool p = StackPool::fixed(256)
+    assert(match udp_bind(mut p, "invalid") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    let mut rx = match udp_bind(mut p, "[::1]:4201") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut tx = match udp_bind(mut p, "[::1]:0") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match udp_bind(mut p, "[::1]:4201") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    let data = match Bytes::try_alloc(mut p, 4, 52) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 1, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match send_to(mut tx, "[::1]:4201", data, 0).await {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 4)
+    assert_eq(match recv_from(mut rx, mut buf, 0).await {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 1)
+    assert_eq(core::octet(buf, 0), 52)
+    assert(match sender_addr(rx, mut buf) {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    assert(match recv_from(mut rx, mut buf, 0).await {
+        Err(TimedOut) => true,
+        _ => false,
+    })
+}

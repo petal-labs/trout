@@ -19,6 +19,7 @@ typedef struct {
     int64_t passed, deterministic;
     uint64_t elapsed_ms;
 } TroutReplayResult;
+void trout_rt_print_sim_trace(void);
 TroutReplayResult trout_rt_sim_run(uint64_t seed, int64_t (*test)(void));
 int64_t trout_rt_utf8(const uint8_t *data, int64_t length);
 void *trout_rt_vm_map(void **owner, int64_t bytes);

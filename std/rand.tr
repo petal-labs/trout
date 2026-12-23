@@ -1,0 +1,58 @@
+pub enum RandError {
+    EntropyUnavailable,
+    EmptyRange,
+}
+
+pub fn fill(mut bytes: Bytes) -> bool ! Rand {
+    core::rand_fill(mut bytes, 0) == bytes.len
+}
+
+pub fn next_u64() -> Result[u64, RandError] ! Rand {
+    pool p = StackPool::fixed(32)
+    let mut bytes = match Bytes::try_alloc(mut p, 8, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(EntropyUnavailable),
+    }
+    if !fill(mut bytes) {
+        return Err(EntropyUnavailable)
+    }
+    let mut n: u64 = 0
+    for i in 0..8 {
+        n = n *% 256 +% (core::octet(bytes, 7 - i) as u64)
+    }
+    Ok(n)
+}
+
+fn reduce(value: u64, limit: u64) -> u64
+  req limit > 0
+  ens ret < limit
+{
+    value % limit
+}
+
+pub fn below(limit: u64) -> Result[u64, RandError] ! Rand {
+    if limit == 0 {
+        return Err(EmptyRange)
+    }
+    let zero: u64 = 0
+    let threshold = (zero -% limit) % limit
+    while true {
+        let value = next_u64()?
+        if value >= threshold {
+            return Ok(reduce(value, limit))
+        }
+    }
+    return Err(EmptyRange)
+}
+
+@sim_test
+fn seeded_range() ! Rand {
+    assert(match below(0) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    assert_eq(match below(1) {
+        Ok(v) => v,
+        Err(_) => 2,
+    }, 0)
+}

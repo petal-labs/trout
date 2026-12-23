@@ -49,6 +49,62 @@ impl WorkspaceIndex {
 }
 
 impl FnLowerer<'_> {
+    pub(super) fn split_stack(
+        &mut self,
+        parent: &str,
+        args: &[CallArg],
+    ) -> Result<LoweredVal, LowerError> {
+        let [a, b] = args else {
+            return Err(err("try_split requires two byte capacities"));
+        };
+        let a = self.int_expr(&a.expr)?;
+        let b = self.int_expr(&b.expr)?;
+        let used = self.word(parent, 2);
+        let capacity = self.word(parent, 1);
+        let left = self.math(MirBinOp::Sub, capacity, used.clone());
+        let room = self.math(MirBinOp::Sub, left.clone(), a.clone());
+        let checks = [
+            self.compare(a.clone(), MirCmp::Ge, C(0)),
+            self.compare(b.clone(), MirCmp::Ge, C(0)),
+            self.compare(a.clone(), MirCmp::Le, left),
+            self.compare(b.clone(), MirCmp::Le, room),
+        ];
+        let ok = checks
+            .into_iter()
+            .reduce(|x, y| self.math(MirBinOp::BitAnd, x, y))
+            .unwrap();
+        let pair = ResolvedTy::Tuple(vec![ResolvedTy::Chunk, ResolvedTy::Chunk]);
+        let result = self.tagged("Result", &pair, ok, |this| {
+            let base = this.resource_base(parent);
+            let out = this.alloc_aggregate("subpools", &pair)?;
+            let mut cursor = used;
+            for (i, cap) in [a, b].into_iter().enumerate() {
+                let hdr = this.fresh_local("subpool_header", MirType::PoolPtr);
+                this.emit(MirStmt::StackAllocWords {
+                    dst: hdr.clone(),
+                    words: 3,
+                });
+                // Empty children share the parent's cleanup identity even at the end of its storage.
+                let nonempty = this.compare(cap.clone(), MirCmp::Ne, C(0));
+                let offset = this.math(MirBinOp::Mul, cursor.clone(), nonempty);
+                let data = this.ptr_offset(&base, offset);
+                this.init_stack_header(&hdr, Local(data), cap.clone());
+                let chunk = this.chunk_handle(Local(hdr))?;
+                this.store_val_into_words(&chunk, &out, i as u64)?;
+                cursor = this.math(MirBinOp::Add, cursor, cap);
+            }
+            this.put_word(parent, 2, cursor);
+            Ok(LoweredVal::AggregatePtr {
+                ptr_local: out,
+                ty: pair.clone(),
+            })
+        })?;
+        if let LoweredVal::AggregatePtr { ptr_local, .. } = &result {
+            self.regions.mark(ptr_local, self.regions.scopes.len());
+        }
+        Ok(result)
+    }
+
     pub(super) fn pool_constructor(
         &mut self,
         callee: &Expr,
@@ -66,6 +122,13 @@ impl FnLowerer<'_> {
         let [name, method] = path.segments.as_slice() else {
             return Ok(None);
         };
+        if name.name == "TaskPool" && method.name == "fixed" {
+            let cap = self.scalar_arg(args)?;
+            return Ok(Some(LoweredVal::Scalar {
+                op: cap,
+                ty: ResolvedTy::TaskPool,
+            }));
+        }
         if name.name == "StackPool" && method.name == "try_reserve" {
             let cap = self.scalar_arg(args)?;
             return self.reserve_stack(cap).map(Some);
@@ -138,7 +201,7 @@ impl FnLowerer<'_> {
                     .file_owners
                     .last_mut()
                     .unwrap()
-                    .push((base.clone(), total * 8));
+                    .push((base.clone(), C(total * 8)));
             }
             self.init_table(
                 Storage {

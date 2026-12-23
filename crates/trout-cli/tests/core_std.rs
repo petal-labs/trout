@@ -415,6 +415,22 @@ fn effect_and_file_ownership_errors_are_static() {
             "use std::fs\nfn main() ! FS {pool p=StackPool::fixed(80) let mut f=match fs::open(mut p,\"x\"){Ok(v)=>v,Err(_)=>return} let _=fs::close(move f) let _=fs::size(f)}",
             "move",
         ),
+        (
+            "use std::net\nfn bad() ! Async,Net {let mut tasks=TaskPool::fixed(2) let _=async scope(mut tasks) |s| {let _=core::net_close(\"\",1) let a=s.spawn(foo()) let b=s.spawn(foo()) s.try_join(a,b).await}}",
+            "through std::net",
+        ),
+        (
+            "use std::net\nfn bad(mut s:net::TcpStream) ! Net {let _=net::close_stream(move s)}",
+            "borrowed",
+        ),
+        (
+            "use std::net\nfn bad()->i64 {let x=net::TcpStream{handle:1} x.handle}",
+            "opened",
+        ),
+        (
+            "use std::clock\nfn bad() ! Clock {let _=clock::sleep(clock::Duration{millis:1})}",
+            "Async",
+        ),
     ] {
         p.write("test.tr", source);
         let out = p.cmd(&["check", "test.tr"], None);

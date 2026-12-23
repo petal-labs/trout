@@ -119,3 +119,8 @@ pub extern "C" fn trout_rt_release_files(owner: *const u8, extent: usize) {
 pub extern "C" fn trout_rt_sim_run(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
     trout_runtime::standard_io::replay(seed, test)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_print_sim_trace() {
+    trout_runtime::standard_io::print_trace()
+}

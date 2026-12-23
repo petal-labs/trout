@@ -3,13 +3,18 @@
 pub mod async_sim;
 pub mod compiled_abi;
 pub mod ffi;
+mod network;
 pub mod os_runtime;
 pub mod pool_table;
 pub mod pools;
+mod reactor;
+mod scheduler;
+mod services;
 mod shared_pool;
 pub mod standard;
 pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;
+mod task_pool;
 
 pub use async_sim::{
     CompiledScopeOutcome, ContextResult, FetchErr, SIM_SCHEDULER_VERSION, SimEndpointRule, SimRng,

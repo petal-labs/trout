@@ -151,7 +151,7 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 | `trout fmt [--check] <files...>` | Zero-config canonical formatter and formatting check. |
 | `trout check [--strict] [--json]` | Run static MVS, `@stack` pool, effect, and `[trust]` checks. |
 | `trout verify [--cache-dir DIR] [--lock-baseline FILE] [--json]` | Formally verify contracts and check transitive spec locks. |
-| `trout test [--release] [--seed U64] [--json]` | Run native `@test` unit tests and deterministic `@sim_test` suites. |
+| `trout test [--release] [--seed U64] [--trace] [--json]` | Run native `@test` unit tests and deterministic `@sim_test` suites. |
 | `trout run [--backend cranelift\|llvm] [--release] [--json]` | Compile and execute `fn main()`. |
 | `trout build [--target TRIPLE] [--bin] [--release] [--lto=thin] [--cache-dir DIR] [-o OUT]` | Emit native object files, LLVM/Cranelift IR (`--emit-ir`), or standalone executables (`--bin`). |
 | `trout sim [--seed U64] [--json]` | Run deterministic virtual-time async simulation checks. |
@@ -159,6 +159,10 @@ trout build --bin --release --lto=thin -o hello_trout --manifest trout.toml
 | `trout spec lock [-o trout.lock.spec]` | Generate a transitive Merkle lockfile of all specs, ghost helpers, and trust policy. |
 | `trout query <surface\|proof\|effects\|layout\|trust-audit> [--json]` | Machine-readable semantic introspection queries. |
 | `trout lsp` / `trout mcp` | Start the multi-file Language Server (LSP) or Model Context Protocol (MCP) server over stdio. |
+
+The native runtime drives two-child `s.try_join(a, b).await` scopes with epoll on Linux and kqueue on macOS. TCP and UDP accept numeric IPv4 or IPv6 socket addresses. Port zero requests an ephemeral port. The caller supplies byte buffers and millisecond timeouts. Stream operations return the number of bytes transferred, and a zero-byte read on a nonempty buffer means EOF. [Socket APIs](std/net.tr)
+
+A compiled `@sim_test` runs twice with the same seed. The test runner compares the ordered events and checks that all handles and scopes have been released. `--trace` prints the events and includes them in each simulation's JSON result. Virtual timers advance to the next deadline, random bytes come from the seeded generator, and `net::fail_next(addr)` injects a one-shot endpoint failure. [Native and simulated scope example](crates/trout-cli/tests/fixtures/scope.tr)
 
 Both backends emit objects for `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` from either host. Pass `--target` to select an object format. LLVM IR includes the target triple and data layout. Standalone binary linking uses the host toolchain.
 

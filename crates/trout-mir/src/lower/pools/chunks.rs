@@ -109,7 +109,7 @@ impl FnLowerer<'_> {
         })
     }
 
-    fn chunk_handle(&mut self, header: MirOperand) -> Result<LoweredVal, LowerError> {
+    pub(super) fn chunk_handle(&mut self, header: MirOperand) -> Result<LoweredVal, LowerError> {
         let ptr = self.alloc_aggregate("chunk", &ResolvedTy::Chunk)?;
         self.emit(MirStmt::StorePtr {
             base: ptr.clone(),

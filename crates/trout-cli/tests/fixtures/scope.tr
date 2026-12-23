@@ -1,0 +1,201 @@
+use std::clock
+
+use std::net
+
+use std::rand
+
+fn later(ms: i64) -> Result[i64, net::NetError] ! Async, Clock {
+    let dur = match clock::duration_ms(ms) {
+        Some(d) => d,
+        None => return Err(net::Failed),
+    }
+    if !clock::sleep(dur).await {
+        return Err(net::Failed)
+    }
+    Ok(ms)
+}
+
+fn read_one(mut sock: net::UdpSocket) -> Result[i64, net::NetError] ! Async, Net {
+    pool p = StackPool::fixed(32)
+    let mut buf = match Bytes::try_alloc(mut p, 2, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let n = net::recv_from(mut sock, mut buf, 1000).await?
+    if n != 2 {
+        return Err(net::Failed)
+    }
+    Ok(core::octet(buf, 0))
+}
+
+fn send_one(addr: Str) -> Result[i64, net::NetError] ! Async, Net, Clock {
+    pool p = StackPool::fixed(64)
+    let mut sock = net::udp_bind(mut p, "127.0.0.1:0")?
+    let buf = match Bytes::try_alloc(mut p, 2, 71) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let _ = later(7).await?
+    net::send_to(mut sock, addr, buf, 100).await
+}
+
+fn fail_early() -> Result[i64, net::NetError] ! Async, Clock {
+    let _ = later(2).await?
+    Err(net::Failed)
+}
+
+fn deliver() -> Result[i64, net::NetError] ! Async, Clock, Net {
+    pool p = StackPool::fixed(256)
+    let mut recv = net::udp_bind(mut p, "127.0.0.1:0")?
+    let mut buf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let n = net::udp_addr(recv, mut buf)?
+    let bytes = match core::view(buf, 0, n) {
+        Some(v) => v,
+        None => return Err(net::Failed),
+    }
+    let addr = match Str::from_bytes(mut p, bytes) {
+        Ok(s) => s,
+        Err(_) => return Err(net::Failed),
+    }
+    let mut tasks = TaskPool::fixed(2)
+    let (value, count) = async scope(mut tasks) |s| {
+        let a = s.spawn(read_one(mut recv))
+        let b = s.spawn(send_one(addr))
+        s.try_join(a, b).await
+    }?
+    Ok(value + count)
+}
+
+@sim_test
+fn virtual_join() ! Async, Clock, Net {
+    let start = clock::now_ms()
+    assert_eq(match deliver().await {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 73)
+    assert_eq(clock::now_ms() - start, 7)
+    let mut tasks = TaskPool::fixed(2)
+    let joined = async scope(mut tasks) |s| {
+        let a = s.spawn(later(200))
+        let b = s.spawn(fail_early())
+        s.try_join(a, b).await
+    }
+    assert(match joined {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    assert_eq(clock::now_ms() - start, 9)
+}
+
+fn tcp_echo() -> Result[i64, net::NetError] ! Async, Net {
+    pool p = StackPool::fixed(256)
+    let mut listener = net::listen(mut p, "127.0.0.1:0")?
+    let mut data = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let n = net::listener_addr(listener, mut data)?
+    let bytes = match core::view(data, 0, n) {
+        Some(b) => b,
+        None => return Err(net::Failed),
+    }
+    let addr = match Str::from_bytes(mut p, bytes) {
+        Ok(s) => s,
+        Err(_) => return Err(net::Failed),
+    }
+    let mut client = net::connect(mut p, addr, 1000).await?
+    let mut server = net::accept(mut p, mut listener, 1000).await?
+    let payload = match core::view(data, 0, 1) {
+        Some(b) => b,
+        None => return Err(net::Failed),
+    }
+    let _ = net::send(mut client, payload, 1000).await?
+    net::receive(mut server, mut data, 1000).await
+}
+
+fn main() -> i64 ! Async, Clock, Net, Rand {
+    if match rand::next_u64() {
+        Err(_) => true,
+        _ => false,
+    } {
+        return 1
+    }
+    if match tcp_echo().await {
+        Ok(n) => n != 1,
+        Err(_) => true,
+    } {
+        return 1
+    }
+    match deliver().await {
+        Ok(n) => if n == 73 {
+            0
+        } else {
+            1
+        },
+        Err(_) => 1,
+    }
+}
+
+fn buffered(mut p: @stack, x: i64) -> Result[i64, net::NetError] ! Async, Clock, Alloc(p) {
+    let bytes = match Bytes::try_alloc(mut p, 2, x) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let _ = later(1).await?
+    Ok(core::octet(bytes, 0))
+}
+
+@sim_test
+fn split_child_pools() ! Async, Clock {
+    let mut tasks = TaskPool::fixed(2)
+    pool p = StackPool::fixed(256)
+    let (mut left, mut right) = match p.try_split(128, 128) {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let joined = async scope(mut tasks) |s| {
+        let a = s.spawn(buffered(mut left, 31))
+        let b = s.spawn(buffered(mut right, 42))
+        s.try_join(b, a).await
+    }
+    let (x, y) = match joined {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(x, 42)
+    assert_eq(y, 31)
+    assert_eq(p.remaining(), 0)
+}
+
+fn hold(mut p: @stack) -> Result[i64, net::NetError] ! Async, Clock, Net, Alloc(p) {
+    let _socket = net::udp_bind(mut p, "127.0.0.1:4207")?
+    later(100).await
+}
+
+@sim_test
+fn cancellation_drops_a_socket_in_borrowed_storage() ! Async, Clock, Net {
+    pool p = StackPool::fixed(128)
+    let mut tasks = TaskPool::fixed(2)
+    let joined = async scope(mut tasks) |s| {
+        let server = s.spawn(hold(mut p))
+        let error = s.spawn(fail_early())
+        s.try_join(server, error).await
+    }
+    assert(match joined {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+    assert(match net::udp_bind(mut p, "127.0.0.1:4207") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+}

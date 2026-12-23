@@ -10,10 +10,16 @@ enum State {
     Moved,
 }
 type Locals = BTreeMap<String, State>;
+pub fn linear_handle(name: &str) -> bool {
+    matches!(
+        name,
+        "std__fs__File" | "std__net__TcpListener" | "std__net__TcpStream" | "std__net__UdpSocket"
+    )
+}
 fn resource(t: &TypeExpr) -> bool {
     match &t.kind {
         TypeKind::Named { path, args, .. } => {
-            path.last_ident() == "std__fs__File"
+            linear_handle(path.last_ident())
                 || args
                     .iter()
                     .any(|a| matches!(a,TypeArg::Type(t) if resource(t)))
@@ -26,6 +32,7 @@ struct Check<'a> {
     sigs: &'a BTreeMap<String, FnSig>,
     symbol: &'a str,
     library: bool,
+    scope: Option<String>,
     out: &'a mut Vec<CheckDiagnostic>,
 }
 pub(super) fn check(
@@ -57,7 +64,8 @@ pub(super) fn check(
     Check {
         sigs,
         symbol: &d.sig.name,
-        library: module == Some("std::fs"),
+        scope: None,
+        library: matches!(module, Some("std::fs" | "std::net")),
         out,
     }
     .block(&d.body, &mut locals, true);
@@ -127,16 +135,34 @@ impl Check<'_> {
             ExprKind::Ident(n) => {
                 if let Some(s) = env.get_mut(n) {
                     if *s == State::Moved {
-                        self.fail(e.span, "use after move of a linear file");
+                        self.fail(e.span, "use after move of a linear handle");
                     } else if take && *s == State::Borrowed {
-                        self.fail(e.span, "cannot move a borrowed file");
+                        self.fail(e.span, "cannot move a borrowed handle");
                     } else if take {
                         *s = State::Moved;
                     }
                     return true;
                 }
             }
+            ExprKind::AsyncScope {
+                scope_var, body, ..
+            } => {
+                let previous = self.scope.replace(scope_var.clone());
+                let result = self.block(body, env, take);
+                self.scope = previous;
+                return result;
+            }
             ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { target, name } = &callee.kind
+                    && matches!(&target.kind,ExprKind::Ident(s) if Some(s)==self.scope.as_ref())
+                    && matches!(name.as_str(), "spawn" | "try_join")
+                {
+                    let mut linear = false;
+                    for a in args {
+                        linear |= self.expr(&a.expr, env, true);
+                    }
+                    return linear;
+                }
                 let base = match &callee.kind {
                     ExprKind::Bracket { target, .. } => target.as_ref(),
                     _ => callee,
@@ -151,6 +177,11 @@ impl Check<'_> {
                 {
                     self.fail(e.span, "file handles must be accessed through std::fs");
                 }
+                if matches!(&base.kind,ExprKind::Path(p) if p.display_str().starts_with("core::net_"))
+                    && !self.library
+                {
+                    self.fail(e.span, "socket handles must be accessed through std::net");
+                }
                 let sig = self.sigs.get(n);
                 let mut payload = false;
                 for (i, a) in args.iter().enumerate() {
@@ -158,7 +189,7 @@ impl Check<'_> {
                     let consuming = a.mode == ParamMode::Move || constructor;
                     let r = self.expr(&a.expr, env, consuming);
                     if r && !constructor && !sig.is_some_and(|s|matches!(s.params.get(i),Some(Param::Named{ty:ParamType::Type(t),..}) if resource(t))){
-                        self.fail(a.span,"linear file requires a declared File parameter");
+                        self.fail(a.span,"linear handle requires a declared resource parameter");
                     }
                     payload |= constructor && r;
                 }
@@ -166,7 +197,10 @@ impl Check<'_> {
             }
             ExprKind::Field { target, .. } => {
                 if self.expr(target, env, false) && !self.library {
-                    self.fail(e.span, "file representation is private to std::fs");
+                    self.fail(
+                        e.span,
+                        "resource representation is private to its standard module",
+                    );
                 }
             }
             ExprKind::StructLit { path, fields } => {
@@ -174,14 +208,17 @@ impl Check<'_> {
                 for f in fields {
                     r |= self.expr(&f.value, env, true);
                 }
-                if path.last_ident() == "std__fs__File" {
+                if linear_handle(path.last_ident()) {
                     if !self.library {
-                        self.fail(e.span, "files must be opened through std::fs");
+                        self.fail(
+                            e.span,
+                            "linear handles must be opened through their standard module",
+                        );
                     }
                     return true;
                 }
                 if r {
-                    self.fail(e.span, "file ownership must remain explicit");
+                    self.fail(e.span, "handle ownership must remain explicit");
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -228,22 +265,20 @@ impl Check<'_> {
                 let before = env.clone();
                 self.block(body, env, false);
                 if *env != before {
-                    self.fail(e.span, "a loop may move a file more than once");
+                    self.fail(e.span, "a loop may move a handle more than once");
                 }
             }
             ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
                 for x in es {
                     if self.expr(x, env, true) {
-                        self.fail(x.span, "file ownership must remain explicit");
+                        self.fail(x.span, "handle ownership must remain explicit");
                     }
                 }
             }
-            ExprKind::Unary { expr: x, .. }
-            | ExprKind::Cast { expr: x, .. }
-            | ExprKind::Await(x)
-            | ExprKind::Old(x) => {
+            ExprKind::Await(x) => return self.expr(x, env, take),
+            ExprKind::Unary { expr: x, .. } | ExprKind::Cast { expr: x, .. } | ExprKind::Old(x) => {
                 if self.expr(x, env, false) {
-                    self.fail(e.span, "file used as a scalar");
+                    self.fail(e.span, "linear handle used as a scalar");
                 }
             }
             ExprKind::Binary { lhs, rhs, .. } => {
@@ -254,7 +289,7 @@ impl Check<'_> {
                 let mut closed = env.clone();
                 self.expr(body, &mut closed, false);
                 if closed != *env {
-                    self.fail(e.span, "callback cannot move a captured file");
+                    self.fail(e.span, "callback cannot move a captured handle");
                 }
             }
             ExprKind::Bracket { target, items } => {

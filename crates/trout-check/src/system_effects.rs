@@ -12,10 +12,19 @@ fn name(e: &Expr) -> Option<String> {
     }
 }
 fn system(n: &str) -> bool {
-    matches!(n, "FS" | "IO" | "Env" | "FFI")
+    matches!(
+        n,
+        "FS" | "IO" | "Env" | "FFI" | "Clock" | "Rand" | "Net" | "Async"
+    )
 }
 fn host(n: &str) -> Option<&str> {
-    if n.starts_with("core::fs_") {
+    if n.starts_with("core::clock_") {
+        Some("Clock")
+    } else if n.starts_with("core::rand_") {
+        Some("Rand")
+    } else if n.starts_with("core::net_") {
+        Some("Net")
+    } else if n.starts_with("core::fs_") {
         Some("FS")
     } else if n.starts_with("core::io_") {
         Some("IO")
@@ -98,10 +107,13 @@ pub(super) fn check(
                 if let Some(effect) = host(&n) {
                     required.insert(effect);
                 }
+                if n == "core::clock_sleep" {
+                    required.insert("Async");
+                }
                 if n == "println" {
                     required.insert("IO");
                 }
-                if sim && externs.contains(n.as_str()) {
+                if externs.contains(n.as_str()) {
                     required.insert("FFI");
                 }
                 if let Some(sig) = sigs.get(&n) {
@@ -135,5 +147,29 @@ pub(super) fn check(
             });
             super::linear::check(f, file.std_module.as_deref(), sigs, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CheckOptions, check_workspace};
+    use trout_syntax::parse_source;
+
+    #[test]
+    fn helper_cannot_hide_native_ffi_from_a_simulation() {
+        let file = parse_source(
+            r#"trusted extern "C" {fn host()->i64 ! FFI}
+            fn hidden()->i64 {host()}
+            @sim_test
+            fn test(){let _=hidden()}"#,
+        )
+        .unwrap();
+        let result = check_workspace(&[file], &["host".into()], CheckOptions::default());
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0316" && d.message.contains("FFI"))
+        );
     }
 }

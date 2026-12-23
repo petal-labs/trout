@@ -165,7 +165,9 @@ impl Machine<'_> {
                 MVal::I64(count)
             }
             ("trout_rt_release_files", [owner, _extent]) => {
-                self.files.release(owner.as_ptr()?, 1);
+                let owner = owner.as_ptr()?;
+                let root = self.views.get(&owner).map_or(owner, |(root, _)| *root);
+                self.files.release(root, 1);
                 MVal::Unit
             }
             ("trout_rt_utf8", [ptr, len]) => {
