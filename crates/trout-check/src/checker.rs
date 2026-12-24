@@ -625,22 +625,12 @@ fn check_dep_fn_capabilities(
                 };
                 let callee_sig = sigs.callee(constructor);
                 if let Some(n) = cname {
-                    if n.starts_with("core::net_") {
-                        needed.push(("Net", e.span));
-                    } else if n.starts_with("core::fs_") {
-                        needed.push(("FS", e.span));
-                    } else if n.starts_with("core::io_") || n == "println" {
-                        needed.push(("IO", e.span));
-                    } else if n.starts_with("core::env_") {
-                        needed.push(("Env", e.span));
-                    } else if n.starts_with("core::clock_") {
-                        needed.push(("Clock", e.span));
-                        if n == "core::clock_sleep" {
-                            needed.push(("Async", e.span));
-                        }
-                    } else if n.starts_with("core::rand_") {
-                        needed.push(("Rand", e.span));
-                    } else if matches!(
+                    needed.extend(
+                        crate::system_effects::host_effects(&n)
+                            .iter()
+                            .map(|eff| (*eff, e.span)),
+                    );
+                    if matches!(
                         n.as_str(),
                         "StackPool::virtual"
                             | "StackPool::try_reserve"

@@ -1,0 +1,145 @@
+pub enum CryptoError {
+    EntropyUnavailable,
+}
+
+/// Fill every byte from the OS cryptographic random source. Failure clears
+/// the destination. A simulation always returns EntropyUnavailable.
+pub fn secure_fill(mut dest: Bytes) -> Result[bool, CryptoError] ! Rand {
+    if core::rand_secure_fill(mut dest, 0) == dest.len {
+        Ok(true)
+    } else {
+        Err(EntropyUnavailable)
+    }
+}
+
+pub enum KeyedCryptoError {
+    InvalidOutputLength,
+    InvalidPrkLength,
+    CryptoPoolFull,
+    CryptoProviderError,
+}
+
+fn output_buffer(mut p: @stack, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    if length < 0 || length > 8160 {
+        return Err(InvalidOutputLength)
+    }
+    match Bytes::try_alloc(mut p, length, 0) {
+        Ok(b) => Ok(b),
+        Err(_) => Err(CryptoPoolFull),
+    }
+}
+
+/// Return the full 32-byte HMAC-SHA-256 tag for the binary message.
+pub fn hmac_sha256(mut p: @stack, key: Bytes, message: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    let mut tag = output_buffer(mut p, 32)?
+    if core::hmac_sha256(key, message, mut tag) != 32 {
+        return Err(CryptoProviderError)
+    }
+    Ok(tag)
+}
+
+/// Verify a full tag using the provider's constant-time comparison.
+pub fn hmac_sha256_verify(key: Bytes, message: Bytes, tag: Bytes) -> bool {
+    tag.len == 32 && core::hmac_sha256_verify(key, message, tag) == 1
+}
+
+/// HKDF-Extract returns a 32-byte pseudorandom key. Use empty salt for the RFC default.
+pub fn hkdf_sha256_extract(mut p: @stack, salt: Bytes, ikm: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    hmac_sha256(mut p, salt, ikm)
+}
+
+/// HKDF-Expand accepts a pseudorandom key of at least 32 bytes and a binary context.
+pub fn hkdf_sha256_expand(mut p: @stack, prk: Bytes, info: Bytes, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    if prk.len < 32 {
+        return Err(InvalidPrkLength)
+    }
+    let mut out = output_buffer(mut p, length)?
+    if core::hkdf_sha256_expand(prk, info, mut out) != length {
+        return Err(CryptoProviderError)
+    }
+    Ok(out)
+}
+
+/// Extract and expand to 0 through 8160 bytes. Only the output occupies the caller's pool.
+pub fn hkdf_sha256(mut p: @stack, salt: Bytes, ikm: Bytes, info: Bytes, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    let mut out = output_buffer(mut p, length)?
+    if core::hkdf_sha256(salt, ikm, info, mut out) != length {
+        return Err(CryptoProviderError)
+    }
+    Ok(out)
+}
+
+pub enum AeadError {
+    InvalidKeyLength,
+    InvalidNonceLength,
+    MessageTooLong,
+    AuthenticationFailed,
+    AeadPoolFull,
+    AeadProviderError,
+}
+
+fn check_aead_inputs(key: Bytes, nonce: Bytes, payload_len: i64) -> Result[bool, AeadError] {
+    if key.len != 32 {
+        return Err(InvalidKeyLength)
+    }
+    if nonce.len != 12 {
+        return Err(InvalidNonceLength)
+    }
+    if payload_len < 0 {
+        return Err(AuthenticationFailed)
+    }
+    // The provider supports (2^32 - 2) payload blocks of 64 bytes.
+    if payload_len > 274877906816 {
+        return Err(MessageTooLong)
+    }
+    Ok(true)
+}
+
+fn aead_error(code: i64) -> AeadError {
+    if code == -2 {
+        return AuthenticationFailed
+    }
+    if code == -3 {
+        return AeadPoolFull
+    }
+    AeadProviderError
+}
+
+/// Seal with a 32-byte key and a unique 12-byte nonce per message under that key.
+/// The returned bytes contain the ciphertext followed by its full 16-byte tag.
+pub fn chacha20_poly1305_seal(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
+    let _ = check_aead_inputs(key, nonce, plaintext.len)?
+    match core::chacha20_poly1305_seal(mut p, key, nonce, plaintext, aad) {
+        Ok(b) => Ok(b),
+        Err(code) => Err(aead_error(code)),
+    }
+}
+
+/// Open a sealed record with the original nonce and associated data. A failure
+/// releases no plaintext and consumes no space in the destination pool.
+pub fn chacha20_poly1305_open(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
+    let _ = check_aead_inputs(key, nonce, sealed.len - 16)?
+    match core::chacha20_poly1305_open(mut p, key, nonce, sealed, aad) {
+        Ok(b) => Ok(b),
+        Err(code) => Err(aead_error(code)),
+    }
+}
+
+@sim_test
+fn live_entropy_is_unavailable_in_replay() ! Rand {
+    pool p = StackPool::fixed(32)
+    let mut dest = match Bytes::try_alloc(mut p, 4, 77) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match secure_fill(mut dest) {
+        Err(EntropyUnavailable) => true,
+        _ => false,
+    })
+    for i in 0..dest.len {
+        assert_eq(dest[i], 0)
+    }
+}

@@ -1,0 +1,76 @@
+use std::crypto
+
+use std::tls
+
+fn main() -> i64 ! Async, Net, Rand, Clock, FS, IO {
+    pool p = StackPool::fixed(128)
+    let mut buf = match Bytes::try_alloc(mut p, 32, 77) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    match crypto::secure_fill(mut buf) {
+        Ok(true) => println(1),
+        Err(crypto::EntropyUnavailable) => {
+            for i in 0..buf.len {
+                if buf[i] != 0 {
+                    return 2
+                }
+            }
+            println(0)
+        },
+        _ => return 3,
+    }
+    if !match tls::listen_with_policy(mut p, "127.0.0.1:0", buf, buf, tls::RequireHybrid) {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 5
+    }
+    if !match tls::listen_from_files(mut p, "127.0.0.1:0", "missing-cert", "missing-key", tls::PreferHybrid) {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 6
+    }
+    if !match tls::listen_mutual(mut p, "127.0.0.1:0", buf, buf, buf, tls::RequireHybrid) {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 7
+    }
+    if !match tls::listen_mutual_from_files(mut p, "127.0.0.1:0", "server", "key", "client-ca", tls::RequireHybrid) {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 8
+    }
+    if !match tls::listen_mutual_authorized_from_files(mut p, "127.0.0.1:0", "server", "key", "client-ca", tls::RequireSpiffeUri("spiffe://trout.test/worker"), tls::RequireHybrid) {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 11
+    }
+    let allowed: Slice[Str] = ["spiffe://trout.test/one", "spiffe://trout.test/two"]
+    if !match tls::listen_mutual_authorized(mut p, "127.0.0.1:0", buf, buf, buf, tls::RequireAnySpiffeUri(allowed), tls::RequireHybrid) {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 12
+    }
+    if !match tls::connect_mutual(mut p, "127.0.0.1:1", "localhost", buf, buf, buf, tls::RequireHybrid, 10).await {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 9
+    }
+    if !match tls::connect_mutual_from_files(mut p, "127.0.0.1:1", "localhost", "server-ca", "client", "key", tls::RequireHybrid, 10).await {
+        Err(tls::Unavailable) => true,
+        _ => false,
+    } {
+        return 10
+    }
+    match tls::connect_with_root(mut p, "127.0.0.1:1", "localhost", buf, tls::RequireHybrid, 10).await {
+        Err(tls::Unavailable) => 0,
+        _ => 4,
+    }
+}

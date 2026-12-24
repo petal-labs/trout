@@ -155,6 +155,7 @@ pub struct FileTable {
     virtual_fs: Option<VirtualFs>,
     // The lowering stages a path immediately before a two-buffer operation, without a suspension.
     fs_target: Option<PathBuf>,
+    crypto: crate::crypto::Pending,
 }
 impl FileTable {
     pub fn simulated() -> Self {
@@ -412,8 +413,80 @@ pub enum Op {
     FileAppend,
     FileReadDir,
     FileTarget,
+    RandSecureFill,
+    TlsSystem,
+    TlsRoot,
+    TlsName,
+    TlsConnect,
+    TlsSend,
+    TlsRecv,
+    TlsGroup,
+    TlsClose,
+    TlsPrepareListener,
+    TlsCert,
+    TlsCertFile,
+    TlsKey,
+    TlsKeyFile,
+    TlsAccept,
+    TlsMutualRoot,
+    TlsMutualRootFile,
+    TlsClientCa,
+    TlsClientCaFile,
+    TlsPeerIdentitySize,
+    TlsPeerIdentity,
+    TlsRequireSpiffeUri,
+    TlsAddSpiffeUri,
+    HmacKey,
+    HmacMessage,
+    HmacTag,
+    HmacVerify,
+    HkdfIkm,
+    HkdfPrk,
+    HkdfInfo,
+    HkdfOutput,
+    AeadKey,
+    AeadNonce,
+    AeadPlaintext,
+    AeadCiphertext,
+    AeadAad,
+    AeadOutput,
 }
 impl Op {
+    const TLS_OPS: &[(Self, &'static str)] = &[
+        (Self::TlsSystem, "core::net_tls_system"),
+        (Self::TlsRoot, "core::net_tls_root"),
+        (Self::TlsName, "core::net_tls_name"),
+        (Self::TlsConnect, "core::net_tls_connect"),
+        (Self::TlsSend, "core::net_tls_send"),
+        (Self::TlsRecv, "core::net_tls_recv"),
+        (Self::TlsGroup, "core::net_tls_group"),
+        (Self::TlsClose, "core::net_tls_close"),
+        (Self::TlsPrepareListener, "core::net_tls_prepare_listener"),
+        (Self::TlsCert, "core::net_tls_cert"),
+        (Self::TlsCertFile, "core::net_tls_cert_file"),
+        (Self::TlsKey, "core::net_tls_key"),
+        (Self::TlsKeyFile, "core::net_tls_key_file"),
+        (Self::TlsAccept, "core::net_tls_accept"),
+        (Self::TlsMutualRoot, "core::net_tls_mutual_root"),
+        (Self::TlsMutualRootFile, "core::net_tls_mutual_root_file"),
+        (Self::TlsClientCa, "core::net_tls_client_ca"),
+        (Self::TlsClientCaFile, "core::net_tls_client_ca_file"),
+        (
+            Self::TlsPeerIdentitySize,
+            "core::net_tls_peer_identity_size",
+        ),
+        (Self::TlsPeerIdentity, "core::net_tls_peer_identity"),
+        (
+            Self::TlsRequireSpiffeUri,
+            "core::net_tls_require_spiffe_uri",
+        ),
+        (Self::TlsAddSpiffeUri, "core::net_tls_add_spiffe_uri"),
+    ];
+
+    pub(crate) fn is_tls(self) -> bool {
+        (Self::TlsSystem as i64..=Self::TlsAddSpiffeUri as i64).contains(&(self as i64))
+    }
+
     // Appended after the original ABI opcodes. The names are shared with the replay trace.
     const PATH_OPS: &[(Self, &'static str)] = &[
         (Self::FileExists, "exists"),
@@ -435,6 +508,10 @@ impl Op {
     }
 
     fn service(op: i64) -> Option<Self> {
+        if op >= Self::TlsSystem as i64 {
+            let index = usize::try_from(op - Self::TlsSystem as i64).ok()?;
+            return Self::TLS_OPS.get(index).map(|x| x.0);
+        }
         [
             Self::NetListen,
             Self::NetConnect,
@@ -460,6 +537,9 @@ impl Op {
         .copied()
     }
     pub fn named(s: &str) -> Option<Self> {
+        if let Some((op, _)) = Self::TLS_OPS.iter().find(|(_, name)| *name == s) {
+            return Some(*op);
+        }
         if let Some(name) = s.strip_prefix("core::fs_")
             && let Some((op, _)) = Self::PATH_OPS
                 .iter()
@@ -485,6 +565,7 @@ impl Op {
             "core::clock_now" => Self::ClockNow,
             "core::clock_sleep" => Self::ClockSleep,
             "core::rand_fill" => Self::RandFill,
+            "core::rand_secure_fill" => Self::RandSecureFill,
             "core::parse_decimal" => Self::ParseDecimal,
             "core::write_decimal" => Self::WriteDecimal,
             "core::io_stdout" => Self::Stdout,
@@ -513,13 +594,24 @@ impl Op {
                 | Self::NetRecv
                 | Self::NetSendTo
                 | Self::NetRecvFrom
+                | Self::TlsConnect
+                | Self::TlsSend
+                | Self::TlsRecv
+                | Self::TlsClose
+                | Self::TlsAccept
         )
     }
     pub fn writes(self) -> bool {
         matches!(
             self,
             Self::WriteDecimal
+                | Self::HmacTag
+                | Self::HkdfOutput
+                | Self::AeadOutput
                 | Self::RandFill
+                | Self::RandSecureFill
+                | Self::TlsRecv
+                | Self::TlsPeerIdentity
                 | Self::NetRecv
                 | Self::NetRecvFrom
                 | Self::NetLocal
@@ -666,6 +758,9 @@ impl FileTable {
     }
 
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if let Some(op) = crate::crypto::operation(op) {
+            return self.crypto.input(op, buf, arg);
+        }
         if let Some((op, name)) = Op::path_op(op) {
             let result = self.path_operation(op, buf, owner).unwrap_or(-1);
             self.services
@@ -673,7 +768,7 @@ impl FileTable {
             return result;
         }
         if let Some(op) = Op::service(op) {
-            if op as i64 >= Op::ScopeBegin as i64 {
+            if (Op::ScopeBegin as i64..=Op::ScopeEnd as i64).contains(&(op as i64)) {
                 let result = self.services.schedule(op, arg);
                 if result == 0
                     && op == Op::ScopeCancel
@@ -747,6 +842,9 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if let Some(op) = crate::crypto::operation(op) {
+            return self.crypto.output(op, buf);
+        }
         if op == Op::FileReadDir as i64 {
             let Some(entries) = self.read_directory(buf.len()) else {
                 return -1;
@@ -759,6 +857,9 @@ impl FileTable {
         }
         if op == Op::RandFill as i64 {
             return self.services.random(buf);
+        }
+        if op == Op::RandSecureFill as i64 {
+            return self.services.secure_random(buf);
         }
         let n = match op {
             x if x == Op::WriteDecimal as i64 => decimal_text(buf, arg),

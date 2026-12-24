@@ -1,0 +1,432 @@
+use std::bytes
+
+/// A native TLS 1.3 connection owned by a pool.
+pub struct TlsStream @p {
+    handle: i64,
+}
+
+/// A native TCP listener with a configured certificate chain and signing key.
+pub struct TlsListener @p {
+    handle: i64,
+}
+
+/// PreferHybrid offers classical fallback. RequireHybrid offers only X25519MLKEM768.
+pub enum HybridPolicy {
+    PreferHybrid,
+    RequireHybrid,
+}
+
+/// Authorization applied to every client certificate verified by a mutual TLS listener.
+pub enum ClientAuthorization {
+    AnyTrustedClient,
+    RequireSpiffeUri(Str),
+    RequireAnySpiffeUri(Slice[Str]),
+}
+
+/// An identity asserted by the authenticated leaf certificate. Other carries
+/// the complete DER GeneralName for the remaining X.509 name forms.
+pub enum SubjectAltName {
+    DnsName(Str),
+    IpAddress(Str),
+    Uri(Str),
+    Email(Str),
+    RegisteredId(Str),
+    Other(Bytes),
+}
+
+/// A pool-owned snapshot. Certificates are DER, leaf first, followed by the
+/// selected intermediates. Subject alternative names are from the leaf only.
+pub struct PeerIdentity @p {
+    certificates: Slice[Bytes],
+    subject_alt_names: Slice[SubjectAltName],
+}
+
+pub enum TlsError {
+    Failed,
+    TimedOut,
+    Unavailable,
+    InvalidConfiguration,
+    CertificateRejected,
+    ProtocolError,
+    TlsPoolFull,
+    AuthorizationDenied,
+}
+
+fn status(code: i64) -> Result[i64, TlsError] {
+    if code >= 0 {
+        return Ok(code)
+    }
+    match 0 -% code {
+        3 => Err(TimedOut),
+        4 => Err(Unavailable),
+        5 => Err(InvalidConfiguration),
+        6 => Err(CertificateRejected),
+        7 => Err(ProtocolError),
+        8 => Err(AuthorizationDenied),
+        _ => Err(Failed),
+    }
+}
+
+fn policy_code(policy: HybridPolicy) -> i64 {
+    match policy {
+        PreferHybrid => 0,
+        RequireHybrid => 1,
+    }
+}
+
+fn timeout(ms: i64) -> Result[i64, TlsError] ! Net {
+    if ms < 0 {
+        return Err(InvalidConfiguration)
+    }
+    status(core::net_timeout("", ms))
+}
+
+fn handshake(id: i64, addr: Str, server_name: Str, timeout_ms: i64) -> Result[i64, TlsError] ! Async, Net, Rand, Clock {
+    if timeout_ms < 0 {
+        let _ = core::net_close("", id)
+        return Err(InvalidConfiguration)
+    }
+    let name = core::net_tls_name(server_name, id)
+    if name < 0 {
+        let _ = core::net_close("", id)
+        return status(name)
+    }
+    let _ = timeout(timeout_ms)?
+    status(core::net_tls_connect(addr, id))
+}
+
+/// Connect to a numeric IP and port and authenticate the expected server
+/// identity with platform roots. Prefer hybrid key exchange.
+pub fn connect(mut p: @stack, addr: Str, server_name: Str, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+    connect_with_policy(mut p, addr, server_name, PreferHybrid, timeout_ms).await
+}
+
+/// Authenticate with platform roots and the specified key exchange policy.
+pub fn connect_with_policy(mut p: @stack, addr: Str, server_name: Str, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+    let id = status(core::net_tls_system(mut p, "", policy_code(policy)))?
+    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    Ok(TlsStream { handle: stream })
+}
+
+/// Trust exactly the supplied DER-encoded CA certificate. The same chain,
+/// name, and validity checks apply as for connect.
+pub fn connect_with_root(mut p: @stack, addr: Str, server_name: Str, root_der: Bytes, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, Alloc(p) {
+    let id = status(core::net_tls_root(mut p, root_der, policy_code(policy)))?
+    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    Ok(TlsStream { handle: stream })
+}
+
+fn configuration_step(id: i64, result: i64) -> Result[i64, TlsError] ! Net {
+    if result < 0 {
+        let _ = core::net_close("", id)
+    }
+    status(result)
+}
+
+fn load_identity(id: i64, chain: Bytes, key: Bytes) -> Result[i64, TlsError] ! Net, Rand {
+    let _ = configuration_step(id, core::net_tls_cert(chain, id))?
+    configuration_step(id, core::net_tls_key(key, id))
+}
+
+fn load_identity_files(id: i64, certificate_path: Str, private_key_path: Str) -> Result[i64, TlsError] ! Net, Rand, FS {
+    let _ = configuration_step(id, core::net_tls_cert_file(certificate_path, id))?
+    configuration_step(id, core::net_tls_key_file(private_key_path, id))
+}
+
+/// Authenticate the server with server_ca and present the client identity when requested.
+/// Pass one DER certificate or a PEM bundle for server_ca and a leaf-first client chain.
+pub fn connect_mutual(mut p: @stack, addr: Str, server_name: Str, server_ca: Bytes, client_chain: Bytes, client_key: Bytes, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, Alloc(p) {
+    let id = status(core::net_tls_mutual_root(mut p, server_ca, policy_code(policy)))?
+    let _ = load_identity(id, client_chain, client_key)?
+    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    Ok(TlsStream { handle: stream })
+}
+
+/// Load the server trust anchors and the client's certificate chain and private key from files.
+pub fn connect_mutual_from_files(mut p: @stack, addr: Str, server_name: Str, server_ca_path: Str, client_chain_path: Str, client_key_path: Str, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, FS, Alloc(p) {
+    let id = status(core::net_tls_mutual_root_file(mut p, server_ca_path, policy_code(policy)))?
+    let _ = load_identity_files(id, client_chain_path, client_key_path)?
+    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    Ok(TlsStream { handle: stream })
+}
+
+/// Listen with a leaf-first PEM chain or one DER certificate and an
+/// unencrypted PEM or DER private key. Prefer hybrid key exchange.
+pub fn listen(mut p: @stack, addr: Str, certificate_chain: Bytes, private_key: Bytes) -> Result[TlsListener, TlsError] @p ! Net, Rand, Alloc(p) {
+    listen_with_policy(mut p, addr, certificate_chain, private_key, PreferHybrid)
+}
+
+/// Listen with an in-memory identity and the specified key exchange policy.
+pub fn listen_with_policy(mut p: @stack, addr: Str, certificate_chain: Bytes, private_key: Bytes, policy: HybridPolicy) -> Result[TlsListener, TlsError] @p ! Net, Rand, Alloc(p) {
+    let id = status(core::net_tls_prepare_listener(mut p, addr, policy_code(policy)))?
+    let _ = load_identity(id, certificate_chain, private_key)?
+    Ok(TlsListener { handle: id })
+}
+
+/// Load the identity from files once, before binding the numeric socket address.
+pub fn listen_from_files(mut p: @stack, addr: Str, certificate_path: Str, private_key_path: Str, policy: HybridPolicy) -> Result[TlsListener, TlsError] @p ! Net, Rand, FS, Alloc(p) {
+    let id = status(core::net_tls_prepare_listener(mut p, addr, policy_code(policy)))?
+    let _ = load_identity_files(id, certificate_path, private_key_path)?
+    Ok(TlsListener { handle: id })
+}
+
+/// Require a client certificate rooted in client_ca on every accepted connection.
+/// Pass one DER trust anchor or a PEM bundle of trusted client CAs.
+pub fn listen_mutual(mut p: @stack, addr: Str, server_chain: Bytes, server_key: Bytes, client_ca: Bytes, policy: HybridPolicy) -> Result[TlsListener, TlsError] @p ! Net, Rand, Alloc(p) {
+    listen_mutual_authorized(mut p, addr, server_chain, server_key, client_ca, AnyTrustedClient, policy)
+}
+
+fn set_client_authorization(id: i64, authorization: ClientAuthorization) -> Result[i64, TlsError] ! Net {
+    match authorization {
+        AnyTrustedClient => Ok(0),
+        RequireSpiffeUri(uri) => configuration_step(id, core::net_tls_require_spiffe_uri(uri, id)),
+        RequireAnySpiffeUri(uris) => {
+            if uris.len == 0 {
+                let _ = core::net_close("", id)
+                return Err(InvalidConfiguration)
+            }
+            for i in 0..uris.len {
+                let _ = configuration_step(id, core::net_tls_add_spiffe_uri(uris[i], id))?
+            }
+            Ok(0)
+        },
+    }
+}
+
+/// Require a trusted client certificate and apply authorization during the handshake.
+/// RequireAnySpiffeUri copies a nonempty list of exact URIs before binding.
+/// Any one of them may match a URI SAN in the verified leaf.
+pub fn listen_mutual_authorized(mut p: @stack, addr: Str, server_chain: Bytes, server_key: Bytes, client_ca: Bytes, authorization: ClientAuthorization, policy: HybridPolicy) -> Result[TlsListener, TlsError] @p ! Net, Rand, Alloc(p) {
+    let id = status(core::net_tls_prepare_listener(mut p, addr, policy_code(policy)))?
+    let _ = configuration_step(id, core::net_tls_client_ca(client_ca, id))?
+    let _ = set_client_authorization(id, authorization)?
+    let _ = load_identity(id, server_chain, server_key)?
+    Ok(TlsListener { handle: id })
+}
+
+/// Load the server identity and trusted client CAs before binding the listener.
+pub fn listen_mutual_from_files(mut p: @stack, addr: Str, server_chain_path: Str, server_key_path: Str, client_ca_path: Str, policy: HybridPolicy) -> Result[TlsListener, TlsError] @p ! Net, Rand, FS, Alloc(p) {
+    listen_mutual_authorized_from_files(mut p, addr, server_chain_path, server_key_path, client_ca_path, AnyTrustedClient, policy)
+}
+
+/// Load the server credentials and trusted client CAs from files and set client authorization before binding.
+pub fn listen_mutual_authorized_from_files(mut p: @stack, addr: Str, server_chain_path: Str, server_key_path: Str, client_ca_path: Str, authorization: ClientAuthorization, policy: HybridPolicy) -> Result[TlsListener, TlsError] @p ! Net, Rand, FS, Alloc(p) {
+    let id = status(core::net_tls_prepare_listener(mut p, addr, policy_code(policy)))?
+    let _ = configuration_step(id, core::net_tls_client_ca_file(client_ca_path, id))?
+    let _ = set_client_authorization(id, authorization)?
+    let _ = load_identity_files(id, server_chain_path, server_key_path)?
+    Ok(TlsListener { handle: id })
+}
+
+/// Accept one connection and complete the server handshake under one deadline.
+/// A trusted client that fails the listener's URI requirement returns AuthorizationDenied.
+pub fn accept(mut p: @stack, mut listener: TlsListener, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, Alloc(p) {
+    let _ = timeout(timeout_ms)?
+    let id = status(core::net_tls_accept(mut p, "", listener.handle))?
+    Ok(TlsStream { handle: id })
+}
+
+/// Write the bound numeric address and port into dest and return the byte count.
+pub fn listener_addr(listener: TlsListener, mut dest: Bytes) -> Result[i64, TlsError] ! Net {
+    status(core::net_local(mut dest, listener.handle))
+}
+
+pub fn close_listener(move listener: TlsListener) -> bool ! Net {
+    core::net_close("", listener.handle) == 0
+}
+
+/// The negotiated IANA NamedGroup identifier. X25519MLKEM768 is 4588.
+pub fn negotiated_group(stream: TlsStream) -> Result[i64, TlsError] ! Net {
+    status(core::net_tls_group("", stream.handle))
+}
+
+fn peer_word(data: Bytes, at: i64) -> Result[i64, TlsError] {
+    match bytes::read_u32_be(data, at) {
+        Some(n) => Ok(n as i64),
+        None => Err(ProtocolError),
+    }
+}
+
+fn peer_value(data: Bytes, at: i64) -> Result[Bytes, TlsError] {
+    let n = peer_word(data, at)?
+    let start = at + 4
+    if n > data.len - start {
+        return Err(ProtocolError)
+    }
+    match core::view(data, start, start + n) {
+        Some(v) => Ok(v),
+        None => Err(ProtocolError),
+    }
+}
+
+fn decode_name(mut p: @stack, kind: i64, value: Bytes) -> Result[SubjectAltName, TlsError] @p ! Alloc(p) {
+    if kind == 0 {
+        return Ok(Other(value))
+    }
+    let text = match Str::from_bytes(mut p, value) {
+        Ok(s) => s,
+        Err(_) => return Err(TlsPoolFull),
+    }
+    match kind {
+        1 => Ok(Email(text)),
+        2 => Ok(DnsName(text)),
+        6 => Ok(Uri(text)),
+        7 => Ok(IpAddress(text)),
+        8 => Ok(RegisteredId(text)),
+        _ => Err(ProtocolError),
+    }
+}
+
+/// Inspect the remote certificate identity after connect or accept. An
+/// authenticated leaf without SANs has an empty subject_alt_names slice.
+/// A listener that did not authenticate a client returns Ok(None).
+pub fn peer_identity(mut p: @stack, stream: TlsStream) -> Result[Option[PeerIdentity], TlsError] @p ! Net, Alloc(p) {
+    let size = status(core::net_tls_peer_identity_size("", stream.handle))?
+    if size == 0 {
+        return Ok(None)
+    }
+    let mut data = match Bytes::try_alloc(mut p, size, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(TlsPoolFull),
+    }
+    let n = status(core::net_tls_peer_identity(mut data, stream.handle))?
+    if n != size {
+        return Err(ProtocolError)
+    }
+    let cert_count = peer_word(data, 0)?
+    let name_count = peer_word(data, 4)?
+    if cert_count < 1 || 4 * cert_count + 5 * name_count > size - 8 {
+        return Err(ProtocolError)
+    }
+    let mut certs = match p.try_alloc_slice[Bytes](cert_count, data) {
+        Ok(s) => s,
+        Err(_) => return Err(TlsPoolFull),
+    }
+    let mut names = match p.try_alloc_slice[SubjectAltName](name_count, DnsName("")) {
+        Ok(s) => s,
+        Err(_) => return Err(TlsPoolFull),
+    }
+    let mut at = 8
+    for i in 0..cert_count {
+        let der = peer_value(data, at)?
+        let _ = core::set(mut certs, i, der)
+        at += 4 + der.len
+    }
+    for i in 0..name_count {
+        let kind = core::octet(data, at)
+        let value = peer_value(data, at + 1)?
+        let name = decode_name(mut p, kind, value)?
+        let _ = core::set(mut names, i, name)
+        at += 5 + value.len
+    }
+    if at != size {
+        return Err(ProtocolError)
+    }
+    Ok(Some(PeerIdentity { certificates: certs, subject_alt_names: names }))
+}
+
+/// Write application data and return the number of bytes sent.
+pub fn send(mut stream: TlsStream, data: Bytes, timeout_ms: i64) -> Result[i64, TlsError] ! Async, Net {
+    let _ = timeout(timeout_ms)?
+    status(core::net_tls_send(data, stream.handle))
+}
+
+/// Write the complete buffer. The timeout applies per underlying transfer.
+pub fn send_all(mut stream: TlsStream, data: Bytes, timeout_ms: i64) -> Result[i64, TlsError] ! Async, Net {
+    if timeout_ms < 0 {
+        return Err(InvalidConfiguration)
+    }
+    let mut sent = 0
+    while sent < data.len {
+        let tail = match core::view(data, sent, data.len) {
+            Some(v) => v,
+            None => return Err(Failed),
+        }
+        let n = send(mut stream, tail, timeout_ms).await?
+        if n <= 0 || n > tail.len {
+            return Err(Failed)
+        }
+        sent += n
+    }
+    Ok(sent)
+}
+
+/// Read authenticated application data. A clean TLS shutdown returns zero.
+pub fn receive(mut stream: TlsStream, mut dest: Bytes, timeout_ms: i64) -> Result[i64, TlsError] ! Async, Net {
+    let _ = timeout(timeout_ms)?
+    status(core::net_tls_recv(mut dest, stream.handle))
+}
+
+/// Send close_notify and release the socket, including on failure or timeout.
+pub fn close(move stream: TlsStream, timeout_ms: i64) -> Result[bool, TlsError] ! Async, Net {
+    if timeout_ms < 0 {
+        let _ = core::net_close("", stream.handle)
+        return Err(InvalidConfiguration)
+    }
+    let _ = timeout(timeout_ms)?
+    let _ = status(core::net_tls_close("", stream.handle))?
+    Ok(true)
+}
+
+@sim_test
+fn replay_reports_tls_unavailable() ! Async, Net, Rand, Clock {
+    pool p = StackPool::fixed(128)
+    let root = match Bytes::try_alloc(mut p, 1, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match connect_with_root(mut p, "127.0.0.1:1", "localhost", root, RequireHybrid, 10).await {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    assert(match listen_with_policy(mut p, "127.0.0.1:0", root, root, RequireHybrid) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    assert(match connect_mutual(mut p, "127.0.0.1:1", "localhost", root, root, root, RequireHybrid, 10).await {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    assert(match listen_mutual(mut p, "127.0.0.1:0", root, root, root, RequireHybrid) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    assert(match listen_mutual_authorized(mut p, "127.0.0.1:0", root, root, root, RequireSpiffeUri("spiffe://trout.test/worker"), RequireHybrid) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    let uris: Slice[Str] = ["spiffe://trout.test/one", "spiffe://trout.test/two"]
+    assert(match listen_mutual_authorized(mut p, "127.0.0.1:0", root, root, root, RequireAnySpiffeUri(uris), RequireHybrid) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    let stream = TlsStream { handle: 1 }
+    assert(match peer_identity(mut p, stream) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+}
+
+@sim_test
+fn replay_skips_tls_identity_files() ! Async, Net, Rand, Clock, FS {
+    pool p = StackPool::fixed(64)
+    assert(match listen_from_files(mut p, "127.0.0.1:0", "cert.pem", "key.pem", PreferHybrid) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    assert(match listen_mutual_from_files(mut p, "127.0.0.1:0", "server.pem", "key.pem", "client-ca.pem", RequireHybrid) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    assert(match listen_mutual_authorized_from_files(mut p, "127.0.0.1:0", "server.pem", "key.pem", "client-ca.pem", RequireSpiffeUri("spiffe://trout.test/worker"), RequireHybrid) {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+    assert(match connect_mutual_from_files(mut p, "127.0.0.1:1", "localhost", "server-ca.pem", "client.pem", "key.pem", RequireHybrid, 10).await {
+        Err(Unavailable) => true,
+        _ => false,
+    })
+}

@@ -3,6 +3,123 @@ use MirOperand::{ConstI64 as C, Local};
 use trout_runtime::standard_io::Op;
 
 impl FnLowerer<'_> {
+    pub(super) fn crypto_buffers(
+        &mut self,
+        args: &[CallArg],
+        ops: &[Op],
+    ) -> Result<LoweredVal, LowerError> {
+        let mut views = self.crypto_views(args, ops)?;
+        let (finish, dest, dest_len) = views.pop().expect("crypto operation has buffers");
+        Ok(LoweredVal::Scalar {
+            op: self.finish_crypto_buffers(views, finish, dest, dest_len),
+            ty: ResolvedTy::Int(IntKind::I64),
+        })
+    }
+
+    fn crypto_views(
+        &mut self,
+        args: &[CallArg],
+        ops: &[Op],
+    ) -> Result<Vec<(Op, String, MirOperand)>, LowerError> {
+        if args.len() != ops.len() {
+            return Err(err("incorrect number of crypto buffers"));
+        }
+        // Evaluate every argument first. A nested call or an await must complete
+        // before any provider state is staged in the thread-local runtime.
+        let mut views = Vec::with_capacity(args.len());
+        for (arg, &op) in args.iter().zip(ops) {
+            let (ty, ptr, len, _) = self.view_parts(&arg.expr)?;
+            let mode = if op.writes() {
+                ParamMode::Mut
+            } else {
+                ParamMode::In
+            };
+            if ty != ResolvedTy::Bytes || arg.mode != mode {
+                return Err(err(
+                    "crypto requires Bytes inputs and a mut Bytes destination",
+                ));
+            }
+            views.push((op, ptr, len));
+        }
+        Ok(views)
+    }
+
+    fn finish_crypto_buffers(
+        &mut self,
+        views: Vec<(Op, String, MirOperand)>,
+        finish: Op,
+        dest: String,
+        dest_len: MirOperand,
+    ) -> MirOperand {
+        for (op, ptr, len) in views {
+            let arg = if op == Op::HkdfInfo {
+                dest_len.clone()
+            } else {
+                C(0)
+            };
+            self.call_buffer(op, ptr, len, arg, C(0));
+        }
+        self.call_buffer(finish, dest, dest_len, C(0), C(0))
+    }
+
+    pub(super) fn aead_bytes(
+        &mut self,
+        p: &CallArg,
+        inputs: &[CallArg],
+        payload: Op,
+    ) -> Result<LoweredVal, LowerError> {
+        if p.mode != ParamMode::Mut {
+            return Err(err(
+                "authenticated encryption requires a mut destination pool",
+            ));
+        }
+        let pool = self.extract_pool_arg(p, "authenticated encryption")?;
+        // Stage the payload first so the provider can borrow AAD directly.
+        let views =
+            self.crypto_views(inputs, &[Op::AeadKey, Op::AeadNonce, payload, Op::AeadAad])?;
+        let size_op = if payload == Op::AeadPlaintext {
+            MirBinOp::Add
+        } else {
+            MirBinOp::Sub
+        };
+        let (_, _, payload_len) = &views[2];
+        let output_len = self.math(size_op, payload_len.clone(), C(16));
+        // All user expressions have completed. Only this allocation can advance
+        // the pool until the synchronous provider call returns.
+        let before = self.word(&pool, 2);
+        let (ok, ptr, len) = self.alloc_filled_bytes(pool.clone(), output_len, C(0));
+        let error = self.fresh_local("aead_error", MirType::I64);
+        self.emit(MirStmt::Assign {
+            dst: error.clone(),
+            val: C(-3),
+        });
+        let run = self.fresh_bb("aead_run");
+        let failed = self.fresh_bb("aead_failed");
+        let done = self.fresh_bb("aead_done");
+        self.branch(Local(ok.clone()), &run, &done);
+        self.start_block(run);
+        let written =
+            self.finish_crypto_buffers(views, Op::AeadOutput, ptr.clone(), Local(len.clone()));
+        let success = self.compare(written.clone(), MirCmp::Eq, Local(len.clone()));
+        self.branch(success, &done, &failed);
+        self.start_block(failed);
+        self.put_word(&pool, 2, before);
+        self.emit(MirStmt::Assign {
+            dst: ok.clone(),
+            val: C(0),
+        });
+        self.emit(MirStmt::Assign {
+            dst: error.clone(),
+            val: written,
+        });
+        self.start_block(done);
+        let result = ResolvedTy::Enum {
+            name: "Result".into(),
+            type_args: vec![ResolvedTy::Bytes, ResolvedTy::Int(IntKind::I64)],
+        };
+        self.view_result(result, ok, ptr, len, Local(error))
+    }
+
     pub(super) fn resource_base(&mut self, header: &str) -> String {
         let base = self.fresh_local("resource_base", MirType::PtrI64);
         self.emit(MirStmt::LoadPtr {
@@ -43,9 +160,17 @@ impl FnLowerer<'_> {
                 Op::FileOpen | Op::FileCreate | Op::FileAppend | Op::NetListen | Op::NetUdpBind,
                 [p, b],
             ) => (b, C(0), self.resource_owner(p)?),
-            (Op::NetAccept | Op::NetConnect, [p, b, a]) => {
-                (b, self.int_expr(&a.expr)?, self.resource_owner(p)?)
-            }
+            (
+                Op::NetAccept
+                | Op::NetConnect
+                | Op::TlsSystem
+                | Op::TlsRoot
+                | Op::TlsMutualRoot
+                | Op::TlsMutualRootFile
+                | Op::TlsPrepareListener
+                | Op::TlsAccept,
+                [p, b, a],
+            ) => (b, self.int_expr(&a.expr)?, self.resource_owner(p)?),
             (_, [b, a]) => (b, self.int_expr(&a.expr)?, C(0)),
             _ => return Err(err("invalid runtime buffer operation")),
         };
@@ -60,18 +185,22 @@ impl FnLowerer<'_> {
         // Evaluate both views before staging a path. No user code or scheduler yield can
         // interleave the two runtime calls, even when an argument itself performs I/O.
         if let Some((path, len)) = path {
-            self.suspendable_call(
-                Op::FileTarget,
-                "trout_rt_input",
-                vec![
-                    (C(Op::FileTarget as i64), MirType::I64),
-                    (Local(path), MirType::PtrI64),
-                    (len, MirType::I64),
-                    (C(0), MirType::I64),
-                    (C(0), MirType::PtrI64),
-                ],
-            );
+            self.call_buffer(Op::FileTarget, path, len, C(0), C(0));
         }
+        Ok(LoweredVal::Scalar {
+            op: self.call_buffer(op, ptr, len, arg, owner),
+            ty: ResolvedTy::Int(IntKind::I64),
+        })
+    }
+
+    fn call_buffer(
+        &mut self,
+        op: Op,
+        ptr: String,
+        len: MirOperand,
+        arg: MirOperand,
+        owner: MirOperand,
+    ) -> MirOperand {
         let mut params = vec![
             (C(op as i64), MirType::I64),
             (Local(ptr), MirType::PtrI64),
@@ -84,10 +213,7 @@ impl FnLowerer<'_> {
             params.push((owner, MirType::PtrI64));
             "trout_rt_input"
         };
-        Ok(LoweredVal::Scalar {
-            op: self.suspendable_call(op, name, params),
-            ty: ResolvedTy::Int(IntKind::I64),
-        })
+        self.suspendable_call(op, name, params)
     }
     pub(super) fn key_bytes(
         &mut self,

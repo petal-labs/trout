@@ -8,6 +8,7 @@ license.workspace = true
 trout-runtime = { path = "../trout-runtime" }
 trout-check = { path = "../trout-check" }
 trout-syntax = { path = "../trout-syntax" }
+zeroize = "1.9"
 
 [lints]
 workspace = true

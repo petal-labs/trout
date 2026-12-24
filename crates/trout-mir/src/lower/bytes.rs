@@ -196,7 +196,22 @@ impl FnLowerer<'_> {
         else {
             return Err(err("`Bytes::try_alloc` length and fill must be integers"));
         };
+        let (ok, ptr, len) = self.alloc_filled_bytes(pool_mir, len_op, fill_op);
+        self.view_result(
+            Self::result_bytes_ty(ResolvedTy::Bytes),
+            ok,
+            ptr,
+            len,
+            MirOperand::ConstI64(0),
+        )
+    }
 
+    pub(super) fn alloc_filled_bytes(
+        &mut self,
+        pool_mir: String,
+        len_op: MirOperand,
+        fill_op: MirOperand,
+    ) -> (String, String, String) {
         let len_loc = self.fresh_local("ba_len", MirType::I64);
         self.emit(MirStmt::Assign {
             dst: len_loc.clone(),
@@ -283,13 +298,7 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(fill_hdr));
 
         self.start_block(after_alloc);
-        self.view_result(
-            Self::result_bytes_ty(ResolvedTy::Bytes),
-            ok_loc,
-            ptr_loc,
-            len_loc,
-            MirOperand::ConstI64(0),
-        )
+        (ok_loc, ptr_loc, len_loc)
     }
 
     pub(super) fn copy_text(

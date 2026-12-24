@@ -98,17 +98,18 @@ impl Services {
             #[cfg(target_family = "wasm")]
             return -1;
             #[cfg(not(target_family = "wasm"))]
-            {
-                use std::{fs::File, io::Read};
-                if File::open("/dev/urandom")
-                    .and_then(|mut f| f.read_exact(buf))
-                    .is_err()
-                {
-                    return -1;
-                }
-            }
+            return self.secure_random(buf);
         }
         buf.len() as i64
+    }
+    pub fn secure_random(&self, buf: &mut [u8]) -> i64 {
+        #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
+        if !self.is_sim() && getrandom::fill(buf).is_ok() {
+            return buf.len() as i64;
+        }
+        // A failing host RNG may have partially filled the destination.
+        buf.fill(0);
+        -1
     }
     pub fn new_id(&mut self) -> Option<i64> {
         self.next_id = self.next_id.checked_add(1)?;
@@ -130,6 +131,9 @@ impl Services {
         }
     }
     pub fn input(&mut self, op: Op, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if op.is_tls() && (self.is_sim() || cfg!(target_family = "wasm")) {
+            return -4;
+        }
         if op == Op::NetTimeout {
             if arg < 0 {
                 return -1;
@@ -150,7 +154,16 @@ impl Services {
         if result >= 0
             && matches!(
                 op,
-                Op::NetListen | Op::NetUdpBind | Op::NetConnect | Op::NetAccept
+                Op::NetListen
+                    | Op::NetUdpBind
+                    | Op::NetConnect
+                    | Op::NetAccept
+                    | Op::TlsSystem
+                    | Op::TlsRoot
+                    | Op::TlsMutualRoot
+                    | Op::TlsMutualRootFile
+                    | Op::TlsPrepareListener
+                    | Op::TlsAccept
             )
             && let Some(scope) = &mut self.scope
         {
@@ -176,16 +189,45 @@ impl Services {
     ) -> io::Result<i64> {
         let sim = self.is_sim();
         match op {
+            #[cfg(not(target_family = "wasm"))]
+            Op::TlsSystem
+            | Op::TlsRoot
+            | Op::TlsMutualRoot
+            | Op::TlsMutualRootFile
+            | Op::TlsPrepareListener => {
+                let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
+                self.net.tls_config(op, buf, arg, owner, id)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Op::TlsAccept => {
+                let deadline = self.host_deadline(w)?;
+                let id = match w.pending_socket {
+                    Some(id) => id,
+                    None => {
+                        let id = self
+                            .next_id
+                            .checked_add(1)
+                            .ok_or(io::ErrorKind::OutOfMemory)?;
+                        self.net.tls_accept(arg, owner, id)?;
+                        self.next_id = id;
+                        w.pending_socket = Some(id);
+                        id
+                    }
+                };
+                self.net.tls_handshake(id, deadline)
+            }
+            #[cfg(not(target_family = "wasm"))]
+            op if op.is_tls() => self.net.tls_input(op, buf, arg, self.host_deadline(w)?),
             Op::NetListen | Op::NetUdpBind => {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
                 self.net.bind(op, buf, sim, owner, id)
             }
             Op::NetConnect => {
-                let id = match w.connecting {
+                let id = match w.pending_socket {
                     Some(id) => id,
                     None => self.new_id().ok_or(io::ErrorKind::OutOfMemory)?,
                 };
-                self.net.connect(buf, sim, owner, id, &mut w.connecting)
+                self.net.connect(buf, sim, owner, id, &mut w.pending_socket)
             }
             Op::NetAccept => {
                 let id = self
@@ -203,8 +245,15 @@ impl Services {
         }
     }
     pub fn output(&mut self, op: Op, buf: &mut [u8], arg: i64) -> i64 {
-        let result = self.drive(op, arg, self.operation_timeout(op), |s, _| {
+        if op.is_tls() && (self.is_sim() || cfg!(target_family = "wasm")) {
+            return -4;
+        }
+        let result = self.drive(op, arg, self.operation_timeout(op), |s, _wait| {
             let count = match op {
+                #[cfg(not(target_family = "wasm"))]
+                Op::TlsRecv => s.net.tls_receive(arg, buf, s.host_deadline(_wait)?),
+                #[cfg(not(target_family = "wasm"))]
+                Op::TlsPeerIdentity => s.net.tls_peer_identity(arg, buf),
                 Op::NetRecv | Op::NetRecvFrom => s.net.recv(op, arg, buf),
                 Op::NetLocal | Op::NetPeer => s.net.endpoint(arg, op == Op::NetPeer, buf),
                 _ => Err(io::ErrorKind::InvalidInput.into()),
@@ -221,6 +270,16 @@ impl Services {
         }
         result
     }
+    #[cfg(not(target_family = "wasm"))]
+    fn host_deadline(&self, wait: &Wait) -> io::Result<std::time::Instant> {
+        let Clock::Host(start) = self.clock else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        start
+            .checked_add(std::time::Duration::from_millis(wait.deadline as u64))
+            .ok_or(io::ErrorKind::InvalidInput.into())
+    }
+
     fn drive(
         &mut self,
         op: Op,
@@ -229,21 +288,21 @@ impl Services {
         mut attempt: impl FnMut(&mut Self, &mut Wait) -> io::Result<i64>,
     ) -> i64 {
         let previous = self.current_wait();
-        let mut wait = match previous {
-            Some(w) => w,
-            None => {
-                let Some(deadline) = self.millis().checked_add(timeout).filter(|_| timeout >= 0)
-                else {
-                    return -1;
-                };
-                Wait {
-                    deadline,
-                    op,
-                    id: arg,
-                    connecting: None,
+        let mut wait = previous.unwrap_or(Wait {
+            deadline: 0,
+            op,
+            id: arg,
+            pending_socket: None,
+        });
+        if previous.is_none() {
+            let Some(deadline) = self.millis().checked_add(timeout).filter(|_| timeout >= 0) else {
+                if let Some(id) = wait.abort_handle() {
+                    self.close(id);
                 }
-            }
-        };
+                return -1;
+            };
+            wait.deadline = deadline;
+        }
         let result = loop {
             match attempt(self, &mut wait) {
                 Ok(n) => break n,
@@ -259,13 +318,17 @@ impl Services {
                         break -1;
                     }
                 }
+                #[cfg(not(target_family = "wasm"))]
+                Err(e) if op.is_tls() => break crate::network::tls::error_status(op, &e),
                 Err(_) => break -1,
             }
         };
         if result < 0
-            && let Some(id) = wait.connecting
+            && let Some(id) = wait.abort_handle()
         {
             self.close(id);
+        } else if result >= 0 && op == Op::TlsClose {
+            self.close(arg);
         }
         if previous.is_some() {
             self.ack();

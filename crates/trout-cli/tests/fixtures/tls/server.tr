@@ -1,0 +1,169 @@
+use std::bytes
+
+use std::env
+
+use std::fmt
+
+use std::fs
+
+use std::tls
+
+fn serve(mut listener: tls::TlsListener, mutual: bool) -> Result[i64, tls::TlsError] ! Async, Net, Rand, Clock {
+    pool p = StackPool::fixed(40000)
+    // Both rejection codes come from accept, before any application data is sent.
+    let mut stream = match tls::accept(mut p, mut listener, 5000).await {
+        Ok(s) => s,
+        Err(tls::CertificateRejected) => return Ok(-6),
+        Err(tls::AuthorizationDenied) => return Ok(-8),
+        Err(e) => return Err(e),
+    }
+    let group = tls::negotiated_group(stream)?
+    let mut data = match Bytes::try_alloc(mut p, 32771, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(tls::Failed),
+    }
+    if mutual {
+        data[0] = 165
+        let ack = match core::view(data, 0, 1) {
+            Some(b) => b,
+            None => return Err(tls::Failed),
+        }
+        let _ = tls::send_all(mut stream, ack, 5000).await?
+    }
+    let mut received = 0
+    while received < data.len {
+        let mut tail = match core::view(data, received, data.len) {
+            Some(b) => b,
+            None => return Err(tls::Failed),
+        }
+        let n = tls::receive(mut stream, mut tail, 5000).await?
+        if n <= 0 {
+            return Err(tls::Failed)
+        }
+        received += n
+    }
+    for i in 0..data.len {
+        if data[i] != (i % 251) as u8 {
+            return Err(tls::Failed)
+        }
+    }
+    let mut reply = match core::view(data, 0, 4) {
+        Some(b) => b,
+        None => return Err(tls::Failed),
+    }
+    reply[0] = 255
+    reply[1] = 0
+    reply[2] = 1
+    reply[3] = 2
+    let _ = tls::send_all(mut stream, reply, 5000).await?
+    let _ = tls::close(move stream, 5000).await?
+    Ok(group)
+}
+
+fn main() -> i64 ! Async, Net, Rand, Clock, FS, Env, IO {
+    pool p = StackPool::fixed(65536)
+    let args = match env::args(mut p, 4096) {
+        Ok(a) => a,
+        Err(_) => return 1,
+    }
+    if args.len < 5 {
+        return 2
+    }
+    let mode = args[3]
+    let allowlist = mode.eq("spiffe-list-files") || mode.eq("spiffe-list-bytes")
+    let spiffe = allowlist || mode.eq("spiffe-files") || mode.eq("spiffe-bytes")
+    let mutual = spiffe || mode.eq("mutual-files") || mode.eq("mutual-bytes")
+    let argc = if spiffe && !allowlist {
+        7
+    } else if mutual {
+        6
+    } else {
+        5
+    }
+    if args.len < argc || (!allowlist && args.len != argc) {
+        return 2
+    }
+    let count = match fmt::parse_i64(args[4]) {
+        Some(n) => n,
+        None => return 3,
+    }
+    let authorization = if allowlist {
+        match core::view(args, 6, args.len) {
+            Some(uris) => tls::RequireAnySpiffeUri(uris),
+            None => return 2,
+        }
+    } else if spiffe {
+        tls::RequireSpiffeUri(args[6])
+    } else {
+        tls::AnyTrustedClient
+    }
+    let opened = if mode.eq("bytes-default") || mode.eq("bytes-require") || mode.eq("mutual-bytes") || mode.eq("spiffe-bytes") || mode.eq("spiffe-list-bytes") {
+        let chain = match fs::read_file(mut p, args[1]) {
+            Ok(b) => b,
+            Err(_) => return 4,
+        }
+        let mut key = match fs::read_file(mut p, args[2]) {
+            Ok(b) => b,
+            Err(_) => return 5,
+        }
+        let result = if mode.eq("bytes-default") {
+            tls::listen(mut p, "127.0.0.1:0", chain, key)
+        } else if mutual {
+            let ca = match fs::read_file(mut p, args[5]) {
+                Ok(b) => b,
+                Err(_) => return 4,
+            }
+            if spiffe {
+                tls::listen_mutual_authorized(mut p, "127.0.0.1:0", chain, key, ca, authorization, tls::RequireHybrid)
+            } else {
+                tls::listen_mutual(mut p, "127.0.0.1:0", chain, key, ca, tls::RequireHybrid)
+            }
+        } else {
+            tls::listen_with_policy(mut p, "127.0.0.1:0", chain, key, tls::RequireHybrid)
+        }
+        bytes::fill(mut key, 0)
+        result
+    } else if spiffe {
+        tls::listen_mutual_authorized_from_files(mut p, "127.0.0.1:0", args[1], args[2], args[5], authorization, tls::RequireHybrid)
+    } else if mutual {
+        tls::listen_mutual_from_files(mut p, "127.0.0.1:0", args[1], args[2], args[5], tls::RequireHybrid)
+    } else {
+        let policy = if mode.eq("files-require") {
+            tls::RequireHybrid
+        } else {
+            tls::PreferHybrid
+        }
+        tls::listen_from_files(mut p, "127.0.0.1:0", args[1], args[2], policy)
+    }
+    let mut listener = match opened {
+        Ok(l) => l,
+        Err(tls::InvalidConfiguration) => return 23,
+        Err(_) => return 24,
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 6,
+    }
+    let n = match tls::listener_addr(listener, mut buf) {
+        Ok(n) => n,
+        Err(_) => return 7,
+    }
+    let addr = match core::view(buf, 0, n) {
+        Some(b) => b,
+        None => return 8,
+    }
+    println(addr)
+    for i in 0..count {
+        println(match serve(mut listener, mutual).await {
+            Ok(group) => group,
+            Err(tls::ProtocolError) => -7,
+            Err(tls::TimedOut) => -3,
+            Err(_) => -1,
+        })
+    }
+    if tls::close_listener(move listener) {
+        0
+    } else {
+        9
+    }
+}

@@ -228,10 +228,12 @@ fn standalone_println_binary_dead_strips_unused_runtime_and_preserves_sim_when_r
                 "{label}: expected unused runtime symbol `{unused}` to be dead-stripped"
             );
         }
-        assert!(
-            !nm_out.contains("SimRuntime"),
-            "{label}: expected unused `SimRuntime` symbols to be dead-stripped"
-        );
+        for unused in ["SimRuntime", "rustls", "aws_lc_"] {
+            assert!(
+                !nm_out.contains(unused),
+                "{label}: found unused {unused} symbols in the print-only binary"
+            );
+        }
 
         let stripped_bytes = stripped_size(&bin, &scratch.join(format!("print9_{label}.stripped")));
         assert!(

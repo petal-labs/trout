@@ -20,6 +20,8 @@ use std::{
 };
 mod virtual_socket;
 use virtual_socket::Stream;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod tls;
 
 #[derive(Debug)]
 #[cfg_attr(
@@ -36,6 +38,23 @@ enum Socket {
     Stream(TcpStream),
     #[cfg(not(target_family = "wasm"))]
     Udp(UdpSocket),
+    #[cfg(not(target_family = "wasm"))]
+    TlsConfig(
+        std::sync::Arc<rustls::ClientConfig>,
+        std::sync::Arc<rustls::RootCertStore>,
+    ),
+    #[cfg(not(target_family = "wasm"))]
+    TlsPendingClient(tls::PendingClient),
+    #[cfg(not(target_family = "wasm"))]
+    Tls(Box<tls::Session>),
+    #[cfg(not(target_family = "wasm"))]
+    TlsPendingListener(tls::PendingListener),
+    #[cfg(not(target_family = "wasm"))]
+    TlsListener(
+        TcpListener,
+        std::sync::Arc<rustls::ServerConfig>,
+        Option<std::sync::Arc<rustls::RootCertStore>>,
+    ),
     VListen(SocketAddr, VecDeque<Stream>),
     VStream(Stream),
     VUdp(SocketAddr, VecDeque<(SocketAddr, Vec<u8>)>),
@@ -68,6 +87,18 @@ pub(super) fn address(buf: &[u8]) -> io::Result<SocketAddr> {
         .and_then(|s| s.parse().ok())
         .ok_or(ErrorKind::InvalidInput.into())
 }
+
+#[cfg(not(target_family = "wasm"))]
+fn check_connected(stream: &TcpStream) -> io::Result<()> {
+    if let Some(error) = stream.take_error()? {
+        return Err(error);
+    }
+    match stream.peer_addr() {
+        Err(e) if e.kind() == ErrorKind::NotConnected => Err(ErrorKind::WouldBlock.into()),
+        result => result.map(|_| ()),
+    }
+}
+
 impl Network {
     pub fn active(&self) -> usize {
         self.entries.len()
@@ -147,13 +178,7 @@ impl Network {
             let Socket::Stream(stream) = &self.entry(id)?.socket else {
                 return Err(ErrorKind::InvalidInput.into());
             };
-            if let Some(error) = stream.take_error()? {
-                return Err(error);
-            }
-            return match stream.peer_addr() {
-                Err(e) if e.kind() == ErrorKind::NotConnected => Err(ErrorKind::WouldBlock.into()),
-                other => other.map(|_| id),
-            };
+            return check_connected(stream).map(|()| id);
         }
         let addr = address(buf)?;
         self.fault(addr)?;
@@ -241,7 +266,7 @@ impl Network {
         } else {
             match &e.socket {
                 #[cfg(not(target_family = "wasm"))]
-                Socket::Listener(l) => l.local_addr()?,
+                Socket::Listener(l) | Socket::TlsListener(l, ..) => l.local_addr()?,
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Udp(s) => s.local_addr()?,
                 Socket::VListen(a, _) | Socket::VUdp(a, _) => *a,
@@ -266,9 +291,10 @@ impl Network {
     #[cfg(not(target_family = "wasm"))]
     pub fn register(&self, poll: &Reactor, id: i64, interest: Interest) -> io::Result<()> {
         let fd = match &self.entries.get(&id).ok_or(ErrorKind::NotFound)?.socket {
-            Socket::Listener(s) => s.as_raw_fd(),
+            Socket::Listener(s) | Socket::TlsListener(s, ..) => s.as_raw_fd(),
             Socket::Stream(s) => s.as_raw_fd(),
             Socket::Udp(s) => s.as_raw_fd(),
+            Socket::Tls(s) => s.socket()?.as_raw_fd(),
             _ => return Err(ErrorKind::InvalidInput.into()),
         };
         poll.register(&mut SourceFd(&fd), id as usize, interest)

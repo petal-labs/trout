@@ -3,6 +3,15 @@
 //! joins the deepest possible origin wins, including inside aggregate payloads.
 use super::*;
 
+// These standard functions copy their result into their first argument's pool.
+// Their bodies are checked with the other parameters scoped to the call.
+pub(super) fn is_std_aead_copy(name: &str) -> bool {
+    matches!(
+        name,
+        "std__crypto__chacha20_poly1305_seal" | "std__crypto__chacha20_poly1305_open"
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Regions {
     pub(super) scopes: Vec<Option<String>>,
@@ -115,10 +124,16 @@ impl FnLowerer<'_> {
                     ExprKind::Path(p) if p.last_ident() == "try_reserve" => {
                         self.regions.scopes.len()
                     }
+                    ExprKind::Ident(name) if is_std_aead_copy(name) => {
+                        args.first().map_or(0, |a| self.expression_region(&a.expr))
+                    }
                     ExprKind::Path(p)
                         if matches!(
                             p.last_ident(),
                             "from_bytes" | "from_str" | "try_alloc" | "format" | "build_text"
+                        ) || matches!(
+                            p.display_str().as_str(),
+                            "core::chacha20_poly1305_seal" | "core::chacha20_poly1305_open"
                         ) =>
                     {
                         args.first().map_or(0, |a| self.expression_region(&a.expr))
@@ -203,8 +218,10 @@ impl FnLowerer<'_> {
     }
 
     pub(super) fn records_resources(&self) -> bool {
-        self.index.structs.contains_key("std__fs__File")
-            || self.index.structs.contains_key("std__net__TcpStream")
+        self.index
+            .structs
+            .keys()
+            .any(|name| trout_check::linear_handle(name))
     }
     pub(super) fn own_stack_resources(&mut self, header: &str, cap: MirOperand) {
         if self.records_resources() {

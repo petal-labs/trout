@@ -1,4 +1,4 @@
-//! A file has one owner. Passing it by value transfers ownership, while a
+//! A linear handle has one owner. Passing it by value transfers ownership, while a
 //! borrowed function parameter can only be reborrowed.
 use crate::checker::{CallableSigs, CheckDiagnostic};
 use std::collections::BTreeMap;
@@ -13,7 +13,12 @@ type Locals = BTreeMap<String, State>;
 pub fn linear_handle(name: &str) -> bool {
     matches!(
         name,
-        "std__fs__File" | "std__net__TcpListener" | "std__net__TcpStream" | "std__net__UdpSocket"
+        "std__fs__File"
+            | "std__net__TcpListener"
+            | "std__net__TcpStream"
+            | "std__net__UdpSocket"
+            | "std__tls__TlsStream"
+            | "std__tls__TlsListener"
     )
 }
 fn resource(t: &TypeExpr) -> bool {
@@ -65,7 +70,7 @@ pub(super) fn check(
         sigs,
         symbol: &d.sig.name,
         scope: None,
-        library: matches!(module, Some("std::fs" | "std::net")),
+        library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
         out,
     }
     .block(&d.body, &mut locals, true);
@@ -180,7 +185,10 @@ impl Check<'_> {
                 if matches!(&base.kind,ExprKind::Path(p) if p.display_str().starts_with("core::net_"))
                     && !self.library
                 {
-                    self.fail(e.span, "socket handles must be accessed through std::net");
+                    self.fail(
+                        e.span,
+                        "socket handles must be accessed through std::net or std::tls",
+                    );
                 }
                 // The function the shared resolver names (the method for `x.name(..)`).
                 let sig = self.sigs.callee(base);
