@@ -263,6 +263,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     .ok_or_else(|| invalid("`assume` id must be an atom"))?
                     .to_string();
                 let expanded = expand_named(&items[2], &mut named_terms)?;
+                reject_scoped_redefinition(&id, &anchors, &env)?;
                 if let Some(scope) = anchors.last_mut() {
                     scope.assumption_ids.push(id.clone());
                     scope.assumptions.push(expanded.clone());
@@ -390,10 +391,12 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     for inner in &scope.defined_ids {
                         env.remove(inner);
                     }
+                    reject_scoped_redefinition(&id, &anchors, &env)?;
                     if let Some(parent) = anchors.last_mut() {
                         parent.defined_ids.push(id.clone());
                     }
                 } else {
+                    reject_scoped_redefinition(&id, &anchors, &env)?;
                     let mut premises = Vec::with_capacity(premise_ids.len());
                     for pid in &premise_ids {
                         let p = env.get(*pid).ok_or_else(|| {
@@ -441,6 +444,21 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
         assumption_count,
         assumptions,
     })
+}
+
+/// Inside an open `anchor`, an id may not be defined again while an earlier definition
+/// is still in scope (an anchor assumption, a step, or an enclosing id).
+fn reject_scoped_redefinition(
+    id: &str,
+    anchors: &[AnchorScope],
+    env: &BTreeMap<String, SExpr>,
+) -> Result<(), KernelError> {
+    if !anchors.is_empty() && env.contains_key(id) {
+        return Err(invalid(&format!(
+            "id `{id}` is redefined inside an open `anchor` scope"
+        )));
+    }
+    Ok(())
 }
 
 /// Expands Alethe DAG sharing macros `(! <term> :named @p_k)` into structural S-expressions.

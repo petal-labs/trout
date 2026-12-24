@@ -144,6 +144,59 @@ mod tests {
     }
 
     #[test]
+    fn inner_step_cannot_reuse_anchor_assumption_id() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h q)
+        (step h (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h))
+        (assume a2 q)
+        (step t3 (cl) :rule resolution :premises (t2 a2))
+        "#;
+        assert_invalid_naming(cert, "h");
+    }
+
+    #[test]
+    fn nested_subproof_id_cannot_be_cited_after_outer_anchor_closes() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t4)
+        (assume h1 q)
+        (anchor :step t2)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not r)) :rule subproof :discharge (h2))
+        (step t3 (cl (not r)) :rule contraction :premises (t2))
+        (step t4 (cl (not q) (not r)) :rule subproof :discharge (h1))
+        (assume a3 r)
+        (step t5 (cl) :rule resolution :premises (t2 a3))
+        "#;
+        assert_invalid_naming(cert, "t2");
+    }
+
+    #[test]
+    fn discharge_cannot_name_an_enclosing_anchors_assumption() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t4)
+        (assume h1 q)
+        (anchor :step t2)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h1))
+        (step t3 (cl (not q)) :rule contraction :premises (t2))
+        (step t4 (cl (not q)) :rule subproof :discharge (h1))
+        (assume a2 q)
+        (step t5 (cl) :rule resolution :premises (t4 a2))
+        "#;
+        assert_invalid_naming(cert, "h1");
+    }
+
+    #[test]
     fn valid_nested_subproof_still_accepted() {
         let cert = r#"
         (assume a0 p)
