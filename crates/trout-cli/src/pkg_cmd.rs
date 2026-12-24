@@ -33,8 +33,12 @@ fn resolve_with_registry(
     crate::registry_backend::with_registry(&mut opts, manifest_path);
     let ws = resolve_workspace(manifest_path, &opts).map_err(|e| e.to_string())?;
     if compare {
-        crate::registry_backend::compare_registry_packages(&ws.packages, opts.registry.as_ref())
-            .map_err(|e| e.to_string())?;
+        crate::registry_backend::compare_registry_packages(
+            &ws.packages,
+            opts.registry.as_ref(),
+            opts.cache_dir.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
     }
     Ok(ws)
 }

@@ -159,8 +159,12 @@ pub(crate) fn load_db_with_options(
         registry_backend::with_registry(&mut opts, &manifest);
         let opts = &opts;
         let proj = resolve_project_with_options(&manifest, opts).map_err(|e| e.to_string())?;
-        registry_backend::compare_registry_packages(&proj.packages, opts.registry.as_ref())
-            .map_err(|e| e.to_string())?;
+        registry_backend::compare_registry_packages(
+            &proj.packages,
+            opts.registry.as_ref(),
+            opts.cache_dir.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         let has_deps = proj
             .package_policy
             .packages

@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use trout_check::manifest::{DependencySource, TroutManifest};
 use trout_check::pkg::semver::SemVer;
 use trout_kernel::sha256_hex;
 
@@ -897,17 +898,56 @@ pub enum AdmitOutcome {
 /// the same `(name, req)` set as the record's `dependencies`, every edge a dependency on
 /// the record's registry. An archive manifest that does not parse is a [`ErrorKind::Publish`]
 /// error too: either way the release is at fault.
+///
+/// Admission resolves nothing but registry dependencies from its own feed, so it also
+/// refuses, before any resolver runs, a manifest with a `[workspace]` table or with a
+/// `[dev-dependencies]` entry that is not a dependency on the record's registry (a `git`
+/// or `path` source would make admission fetch or read outside the archive).
 pub fn check_release_manifest(dir: &Path, record: &ReleaseRecord) -> Result<()> {
     crate::consume::check_manifest(dir, record).map_err(|e| match e {
         crate::consume::ManifestCheck::Mismatch(e) => e,
-        crate::consume::ManifestCheck::Invalid(m) => RegistryError::new(
+        crate::consume::ManifestCheck::Invalid(m) => invalid_manifest(&m),
+    })?;
+    // `check_manifest` read and parsed this file a moment ago.
+    let text = fs::read_to_string(dir.join("trout.toml")).or_else(|e| {
+        err(
+            ErrorKind::Archive,
+            format!("archive has no readable `trout.toml`: {e}"),
+        )
+    })?;
+    let manifest = TroutManifest::parse_toml(&text).map_err(|m| invalid_manifest(&m))?;
+    if manifest.workspace.is_some() {
+        return err(
             ErrorKind::Publish,
-            format!(
-                "archive `trout.toml` is invalid: error[{}]: {}",
-                m.code, m.message
-            ),
+            "archive `trout.toml` has a `[workspace]` table; a published package cannot",
+        );
+    }
+    for d in manifest.dev_dependencies.values() {
+        let same_registry = matches!(
+            &d.source,
+            DependencySource::Registry { registry_id } if *registry_id == record.registry_id
+        );
+        if !same_registry {
+            return err(
+                ErrorKind::Publish,
+                format!(
+                    "`dev-dependencies`: archive dependency `{}` is not a dependency on registry `{}`",
+                    d.alias, record.registry_id
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn invalid_manifest(m: &trout_check::ManifestError) -> RegistryError {
+    RegistryError::new(
+        ErrorKind::Publish,
+        format!(
+            "archive `trout.toml` is invalid: error[{}]: {}",
+            m.code, m.message
         ),
-    })
+    )
 }
 
 /// Checks a candidate release before anything is extracted or run.

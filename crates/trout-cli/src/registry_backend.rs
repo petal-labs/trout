@@ -209,10 +209,12 @@ impl RegistryBackend for LazyRegistry {
 /// Compares every resolved registry package with its signed release record. Each
 /// package's own registry dependencies are loaded through `registry`, pinned to exactly
 /// the releases this resolution selected. A registry package with no record surface
-/// fails (E0176): the comparison is never skipped.
+/// fails (E0176): the comparison is never skipped. The packages load with `cache_dir` as
+/// their cache (the global cache directory when `None`).
 pub fn compare_registry_packages(
     packages: &BTreeMap<String, ResolvedPackage>,
     registry: Option<&Arc<dyn RegistryBackend>>,
+    cache_dir: Option<&Path>,
 ) -> Result<(), ManifestError> {
     let pins: BTreeMap<String, (SemVer, RegistryPin)> = packages
         .values()
@@ -231,29 +233,39 @@ pub fn compare_registry_packages(
                 ),
             });
         };
-        compare_with_record(&pkg.name, &pkg.root_dir, declared, registry.cloned(), &pins)?;
+        compare_with_record(
+            &pkg.name,
+            &pkg.root_dir,
+            declared,
+            registry.cloned(),
+            &pins,
+            cache_dir,
+        )?;
     }
     Ok(())
 }
 
 /// E0176 unless the `effects`, `ffi` and `unverified` the package's own code declares
 /// (recomputed from the source in `dir`, its registry dependencies served by `registry`
-/// at the releases in `pins`) equal what its release record declares.
+/// at the releases in `pins`, with `cache_dir` as its cache) equal what its release record
+/// declares.
 pub fn compare_with_record(
     pkg: &str,
     dir: &Path,
     declared: &DeclaredSurface,
     registry: Option<Arc<dyn RegistryBackend>>,
     pins: &BTreeMap<String, (SemVer, RegistryPin)>,
+    cache_dir: Option<&Path>,
 ) -> Result<(), ManifestError> {
-    let local = own_surface_with(dir, registry, pins.clone()).map_err(|e| ManifestError {
-        code: e.code(),
-        message: format!(
-            "registry package `{pkg}`: cannot derive its effect summary from `{}`: {}",
-            dir.display(),
-            e.message
-        ),
-    })?;
+    let local =
+        own_surface_with(dir, registry, pins.clone(), cache_dir).map_err(|e| ManifestError {
+            code: e.code(),
+            message: format!(
+                "registry package `{pkg}`: cannot derive its effect summary from `{}`: {}",
+                dir.display(),
+                e.message
+            ),
+        })?;
     for (field, record, source) in [
         ("effects", &declared.effects, &local.effects),
         ("ffi", &declared.ffi, &local.ffi),
@@ -441,7 +453,7 @@ mod tests {
             declared: None,
         };
         let packages = BTreeMap::from([(pkg.name.clone(), pkg)]);
-        let err = compare_registry_packages(&packages, None).unwrap_err();
+        let err = compare_registry_packages(&packages, None, None).unwrap_err();
         assert_eq!(err.code, "E0176", "{err}");
         assert!(err.message.contains("`trout-http`"), "{err}");
         assert!(

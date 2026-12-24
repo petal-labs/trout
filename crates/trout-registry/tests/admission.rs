@@ -699,5 +699,30 @@ fn admission_compares_record_dependencies_with_archive() {
     manifest("\n[dependencies]\ntrout-json-extra = { path = \"../x\" }\n");
     let e = check_release_manifest(&dir, &record(&[("trout-json-extra", "^1.0.0")])).unwrap_err();
     assert!(e.message.contains("not a dependency on registry"), "{e}");
+
+    // Admission resolves nothing outside its feed: a git or path dev-dependency and a
+    // `[workspace]` table are refused. A registry dev-dependency is fine.
+    let leaf = "\n[dependencies]\ntrout-json-extra = \"^1.0.0\"\n";
+    let edges = record(&[("trout-json-extra", "^1.0.0")]);
+    manifest(&format!(
+        "{leaf}\n[dev-dependencies]\ntrout-http = \"^0.3.0\"\n"
+    ));
+    check_release_manifest(&dir, &edges).unwrap();
+    for (tail, named) in [
+        (
+            "\n[dev-dependencies]\nremote = { git = \"https://127.0.0.1:9/r.git\", tag = \"v1.0.0\" }\n",
+            "`remote`",
+        ),
+        (
+            "\n[dev-dependencies]\nlocal = { path = \"../local\" }\n",
+            "`local`",
+        ),
+        ("\n[workspace]\nmembers = []\n", "[workspace]"),
+    ] {
+        manifest(&format!("{leaf}{tail}"));
+        let e = check_release_manifest(&dir, &edges).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish, "{named}: {e}");
+        assert!(e.message.contains(named), "{named}: {e}");
+    }
     fs::remove_dir_all(&dir).unwrap();
 }

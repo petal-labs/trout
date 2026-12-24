@@ -29,7 +29,7 @@ use trout_registry::summary::own_surface_counted_with;
 use trout_verify::smt::discover_cvc5;
 
 use crate::grants::publish_grant_review;
-use crate::registry_accept::{Accepted, resolve_and_accept, write_lock};
+use crate::registry_accept::{AcceptError, Accepted, accept_resolution, write_lock};
 use crate::registry_backend::{ORIGIN_ENV, feed_registry, lazy_registry};
 
 use trout_registry::intake::{
@@ -284,9 +284,45 @@ pub enum DependencyOrigin {
     /// `TROUT_REGISTRY_ORIGIN` or the default origin, with the configured cache, as
     /// `trout fetch` resolves (`trout publish`).
     Configured,
-    /// Only this feed directory, with a fresh cache, never the network (admission, from
-    /// the index's checked-out `feed/`).
+    /// Only this feed directory, offline otherwise (no git fetch) and with a fresh cache
+    /// (admission, from the index's checked-out `feed/`). Failures of the feed itself are
+    /// the index's, not the package's.
     Feed(PathBuf),
+}
+
+/// What every gate runs with for an origin: the environment of the gate commands and,
+/// for a feed origin, the fresh cache that replaces the configured one for all of them.
+struct GateEnv {
+    env: Vec<(&'static str, PathBuf)>,
+    /// The fresh cache of a feed origin, removed when the gates are done.
+    cache: Option<TempDir>,
+}
+
+impl GateEnv {
+    fn new(origin: &DependencyOrigin) -> Result<Self, String> {
+        Ok(match origin {
+            DependencyOrigin::Configured => Self {
+                env: Vec::new(),
+                cache: None,
+            },
+            DependencyOrigin::Feed(feed) => {
+                let cache = TempDir::new()?;
+                Self {
+                    env: vec![
+                        ("TROUT_CACHE_DIR", cache.0.clone()),
+                        (ORIGIN_ENV, feed.clone()),
+                    ],
+                    cache: Some(cache),
+                }
+            }
+        })
+    }
+
+    /// The cache in-process loading uses: the feed origin's own, or `None` for the
+    /// configured one.
+    fn cache_dir(&self) -> Option<&Path> {
+        self.cache.as_ref().map(|c| c.0.as_path())
+    }
 }
 
 /// The accepted registry dependencies of an extracted package.
@@ -294,29 +330,48 @@ struct GateDeps {
     registry: Arc<dyn RegistryBackend>,
     /// The selected registry releases, by name.
     pins: BTreeMap<String, (SemVer, RegistryPin)>,
-    /// Environment for the gate commands, so they use the same origin and cache.
-    env: Vec<(&'static str, PathBuf)>,
-    /// The fresh cache of a feed origin, removed when the gates are done.
-    _cache: Option<TempDir>,
 }
 
 /// Why the registry dependencies were not accepted.
 enum DepsFailure {
     /// The package or a dependency fails a check: the gate fails.
     Rejected(String),
-    /// Not the package's fault (local IO, cache state, transport): the gates could not
-    /// decide.
+    /// Not the package's fault: the registry could not be reached or used here. The gates
+    /// could not decide.
     Undecided(String),
 }
 
+/// Codes of registry failures that are never the package's fault: transport and local
+/// state.
+const LOCAL_FAILURES: &[ErrorKind] = &[ErrorKind::Transport, ErrorKind::State];
+
+/// Codes that, under a feed origin, are failures of the index's own feed documents or
+/// blobs: malformed, badly signed, rolled back, expired or not matching their digests.
+const FEED_FAILURES: &[ErrorKind] = &[
+    ErrorKind::Json,
+    ErrorKind::Schema,
+    ErrorKind::Signature,
+    ErrorKind::Root,
+    ErrorKind::Expired,
+    ErrorKind::Rollback,
+    ErrorKind::Tampered,
+    ErrorKind::Digest,
+];
+
 impl DepsFailure {
-    /// Classifies a resolution error by its code: transport and local registry state
-    /// failures (E0517, E0518) are not the package's fault.
-    fn from_resolution(message: String) -> Self {
-        let local = [ErrorKind::Transport, ErrorKind::State]
-            .iter()
-            .any(|k| message.starts_with(&format!("[{}]", k.code())));
-        if local {
+    /// Classifies a failure by its code. Transport and local state failures are never the
+    /// package's fault; under a feed origin neither are failures of the feed itself.
+    /// Everything else (an unlisted, yanked or revoked dependency, no matching version, a
+    /// missing grant, checker or verification failures) rejects.
+    fn classify(code: Option<&str>, message: String, origin: &DependencyOrigin) -> Self {
+        let feed = matches!(origin, DependencyOrigin::Feed(_));
+        let undecided = code.is_some_and(|code| {
+            LOCAL_FAILURES
+                .iter()
+                .chain(if feed { FEED_FAILURES } else { &[] })
+                .any(|k| k.code() == code)
+        });
+        if undecided {
             Self::Undecided(message)
         } else {
             Self::Rejected(message)
@@ -326,54 +381,54 @@ impl DepsFailure {
 
 /// Resolves and accepts the registry dependencies of the package in `extracted` exactly as
 /// `trout fetch` does (signed metadata, MVS, integrity, the checker, the record comparison
-/// and local verification), with the grants of the package's own `trout.toml`. A missing
-/// grant fails with the grant review (E0179) before any archive is fetched. The accepted
-/// selection is written to `extracted/trout.lock` for the gate commands.
+/// and local verification), with the grants of the package's own `trout.toml`. With
+/// `include_dev_deps`, registry dev-dependencies are resolved, reviewed and accepted too.
+/// A missing grant fails with the grant review (E0179) before any archive is fetched. The
+/// accepted selection is written to `extracted/trout.lock` for the gate commands.
+///
+/// Under a feed origin, resolution is offline (no git fetch) apart from the feed itself,
+/// and uses only the gates' fresh cache.
 fn accept_dependencies(
     extracted: &Path,
     origin: &DependencyOrigin,
+    gate_env: &GateEnv,
+    include_dev_deps: bool,
     log: &mut String,
 ) -> Result<GateDeps, DepsFailure> {
     let manifest = extracted.join("trout.toml");
-    let (registry, env, cache): (Arc<dyn RegistryBackend>, _, _) = match origin {
-        DependencyOrigin::Configured => (
-            lazy_registry(&ResolveOptions::default(), &manifest),
-            Vec::new(),
-            None,
-        ),
-        DependencyOrigin::Feed(feed) => {
-            let cache = TempDir::new().map_err(DepsFailure::Undecided)?;
-            let env = vec![
-                ("TROUT_CACHE_DIR", cache.0.clone()),
-                (ORIGIN_ENV, feed.clone()),
-            ];
-            (feed_registry(&cache.0, feed), env, Some(cache))
-        }
-    };
-    let opts = ResolveOptions {
-        registry: Some(registry.clone()),
+    let mut opts = ResolveOptions {
+        include_dev_deps,
         ..ResolveOptions::default()
     };
+    let registry: Arc<dyn RegistryBackend> = match (origin, gate_env.cache_dir()) {
+        (DependencyOrigin::Feed(feed), Some(cache)) => {
+            opts.offline = true;
+            opts.cache_dir = Some(cache.to_path_buf());
+            feed_registry(cache, feed)
+        }
+        _ => lazy_registry(&opts, &manifest),
+    };
+    opts.registry = Some(registry.clone());
     log.push_str("$ (in process) resolve and accept registry dependencies, as `trout fetch`\n");
     match publish_grant_review(&manifest, &opts) {
         Ok(None) => {}
         Ok(Some(review)) => return Err(DepsFailure::Rejected(review)),
-        Err(e) => return Err(DepsFailure::from_resolution(e.to_string())),
+        Err(e) => return Err(DepsFailure::classify(Some(e.code), e.to_string(), origin)),
     }
-    let Accepted { ws, .. } =
-        resolve_and_accept(&manifest, opts).map_err(DepsFailure::from_resolution)?;
+    let Accepted { ws, .. } = accept_resolution(&manifest, opts).map_err(|e| {
+        let code = match &e {
+            AcceptError::Coded(m) => Some(m.code),
+            AcceptError::Other(_) => None,
+        };
+        DepsFailure::classify(code, e.to_string(), origin)
+    })?;
     write_lock(&ws).map_err(DepsFailure::Undecided)?;
     let pins = ws
         .packages
         .values()
         .filter_map(|p| Some((p.name.clone(), (p.version.clone(), p.registry.clone()?))))
         .collect();
-    Ok(GateDeps {
-        registry,
-        pins,
-        env,
-        _cache: cache,
-    })
+    Ok(GateDeps { registry, pins })
 }
 
 /// The manifest the gate commands load. A bare `trout.toml` has an empty parent, which
@@ -381,9 +436,12 @@ fn accept_dependencies(
 const GATE_MANIFEST: &str = "./trout.toml";
 
 /// Runs the publish gates on an extracted archive. Gates spawn this trout binary inside
-/// `extracted` and never look at a working copy. Registry dependencies are first resolved
-/// and accepted from `origin`, and every gate sees that selection. The derived summary is
-/// computed only when `fmt`, `check` and `verify` all pass.
+/// `extracted` and never look at a working copy. `fmt` runs first; then registry
+/// dependencies (and, when the test gate runs, registry dev-dependencies) are resolved and
+/// accepted from `origin`, and every later gate sees that selection. Under a feed origin
+/// every gate uses a fresh cache, never the configured one. A resolution that fails for a
+/// reason that is not the package's fault sets [`GateReport::undecided`] and fails no
+/// gate. The derived summary is computed only when `fmt`, `check` and `verify` all pass.
 pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> GateReport {
     let mut report = GateReport {
         fmt: None,
@@ -432,38 +490,15 @@ pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> G
             return report;
         }
     };
-    let deps = if has_registry_dependencies(&manifest) {
-        match accept_dependencies(extracted, origin, &mut report.log) {
-            Ok(deps) => Some(deps),
-            Err(failure) => {
-                let message = match failure {
-                    DepsFailure::Rejected(m) => m,
-                    DepsFailure::Undecided(m) => {
-                        report.undecided = Some(m.clone());
-                        m
-                    }
-                };
-                report.log.push_str(message.trim_end());
-                report.log.push('\n');
-                let summary = first_and_last_line(&message);
-                let gate = if wants_static { "check" } else { "test" };
-                fail(
-                    &mut report,
-                    format!("{gate}: registry dependencies: {summary}"),
-                );
-                if wants_static {
-                    report.check = Some(false);
-                }
-                if wants_test {
-                    report.test = Some(false);
-                }
-                return report;
-            }
+    let gate_env = match GateEnv::new(origin) {
+        Ok(g) => g,
+        Err(e) => {
+            fail(&mut report, format!("could not reach the registry: {e}"));
+            report.undecided = Some(e);
+            return report;
         }
-    } else {
-        None
     };
-    let env = deps.as_ref().map_or(&[][..], |d| d.env.as_slice());
+    let env = gate_env.env.as_slice();
 
     if wants_static {
         let mut files = Vec::new();
@@ -486,7 +521,49 @@ pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> G
                 false
             }
         });
+    }
 
+    let deps = if has_registry_dependencies(&manifest) {
+        match accept_dependencies(extracted, origin, &gate_env, wants_test, &mut report.log) {
+            Ok(deps) => Some(deps),
+            Err(DepsFailure::Undecided(message)) => {
+                report.log.push_str(message.trim_end());
+                report.log.push('\n');
+                fail(
+                    &mut report,
+                    format!(
+                        "could not reach the registry: {}",
+                        first_and_last_line(&message)
+                    ),
+                );
+                report.undecided = Some(message);
+                return report;
+            }
+            Err(DepsFailure::Rejected(message)) => {
+                report.log.push_str(message.trim_end());
+                report.log.push('\n');
+                let gate = if wants_static { "check" } else { "test" };
+                fail(
+                    &mut report,
+                    format!(
+                        "{gate}: registry dependencies: {}",
+                        first_and_last_line(&message)
+                    ),
+                );
+                if wants_static {
+                    report.check = Some(false);
+                }
+                if wants_test {
+                    report.test = Some(false);
+                }
+                return report;
+            }
+        }
+    } else {
+        None
+    };
+
+    if wants_static {
         let run = run_trout(
             &exe,
             extracted,
@@ -548,6 +625,7 @@ pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> G
                 &policy,
                 &verify_stdout,
                 deps.as_ref(),
+                gate_env.cache_dir(),
                 &mut report.log,
             ) {
                 Ok(mut summary) => {
@@ -589,6 +667,7 @@ fn derive_summary(
     policy: &VerifierPolicy,
     verify_stdout: &str,
     deps: Option<&GateDeps>,
+    cache_dir: Option<&Path>,
     log: &mut String,
 ) -> Result<DerivedSummary, String> {
     let source_tree_hash = compute_tree_merkle_hash(extracted)
@@ -600,6 +679,7 @@ fn derive_summary(
         extracted,
         deps.map(|d| d.registry.clone()),
         deps.map(|d| d.pins.clone()).unwrap_or_default(),
+        cache_dir,
     )
     .map_err(|e| e.message)?;
     Ok(DerivedSummary {

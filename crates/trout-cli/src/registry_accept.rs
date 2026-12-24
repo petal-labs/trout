@@ -32,20 +32,44 @@ pub(crate) struct Accepted {
 /// afterwards.
 pub(crate) fn resolve_and_accept(
     manifest_path: &Path,
-    mut opts: ResolveOptions,
+    opts: ResolveOptions,
 ) -> Result<Accepted, String> {
+    accept_resolution(manifest_path, opts).map_err(|e| e.to_string())
+}
+
+/// Why [`accept_resolution`] refused: a resolver, registry or verification error with its
+/// stable code, or checker diagnostics and other failures without one.
+pub(crate) enum AcceptError {
+    Coded(ManifestError),
+    Other(String),
+}
+
+impl std::fmt::Display for AcceptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Coded(e) => e.fmt(f),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// [`resolve_and_accept`], keeping the code of a coded failure so callers can classify it.
+pub(crate) fn accept_resolution(
+    manifest_path: &Path,
+    mut opts: ResolveOptions,
+) -> Result<Accepted, AcceptError> {
     opts.write_lock = false;
     opts.relock = true;
     crate::registry_backend::with_registry(&mut opts, manifest_path);
-    let ws = resolve_workspace(manifest_path, &opts).map_err(|e| e.to_string())?;
+    let ws = resolve_workspace(manifest_path, &opts).map_err(AcceptError::Coded)?;
     let prev_lock = match fs::read_to_string(&ws.lockfile_path) {
-        Ok(text) => Some(Lockfile::parse_toml(&text).map_err(|e| e.to_string())?),
+        Ok(text) => Some(Lockfile::parse_toml(&text).map_err(AcceptError::Coded)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
-            return Err(format!(
+            return Err(AcceptError::Other(format!(
                 "failed reading `{}`: {e}",
                 ws.lockfile_path.display()
-            ));
+            )));
         }
     };
     let registry_pkgs: BTreeSet<&str> = ws
@@ -59,22 +83,28 @@ pub(crate) fn resolve_and_accept(
     }
     let mut dbs = Vec::new();
     for member in &ws.member_names {
-        let proj = ws.project_for_member(member).map_err(|e| e.to_string())?;
+        let proj = ws.project_for_member(member).map_err(AcceptError::Coded)?;
         let mut db = TroutDb::new();
         db.set_resolved_project(proj);
         let checked = db.check(CheckOptions::default());
         if !checked.diagnostics.is_empty() {
-            return Err(checked
-                .diagnostics
-                .iter()
-                .map(|d| format!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message))
-                .collect::<Vec<_>>()
-                .join("\n"));
+            return Err(AcceptError::Other(
+                checked
+                    .diagnostics
+                    .iter()
+                    .map(|d| format!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ));
         }
         dbs.push(db);
     }
-    crate::registry_backend::compare_registry_packages(&ws.packages, opts.registry.as_ref())
-        .map_err(|e| e.to_string())?;
+    crate::registry_backend::compare_registry_packages(
+        &ws.packages,
+        opts.registry.as_ref(),
+        opts.cache_dir.as_deref(),
+    )
+    .map_err(AcceptError::Coded)?;
 
     let mut pending = needs_verification(&ws.packages, &registry_pkgs, prev_lock.as_ref());
     for db in &mut dbs {
@@ -88,10 +118,10 @@ pub(crate) fn resolve_and_accept(
             continue;
         }
         verify_registry_packages(db, &in_db, &registry_pkgs, &ws.packages)
-            .map_err(|e| e.to_string())?;
+            .map_err(AcceptError::Coded)?;
         pending.retain(|name| !in_db.contains(name));
     }
-    ensure_none_pending(&pending).map_err(|e| e.to_string())?;
+    ensure_none_pending(&pending).map_err(AcceptError::Coded)?;
     Ok(Accepted { ws, prev_lock })
 }
 
