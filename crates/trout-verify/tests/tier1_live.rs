@@ -1,16 +1,22 @@
 //! Live check that real cvc5 1.3.2 Alethe certificates pass the Tier 1 assumption check:
 //! every top-level `assume` cvc5 emits must structurally equal a formula the regenerated VC
-//! asserts (anchor-local assumptions are scoped and discharged inside the kernel).
+//! asserts (anchor-local assumptions are scoped and discharged inside the kernel), and each
+//! benchmark certificate round-trips through a proof bundle export and import.
 //! Skipped when no cvc5 binary is discoverable.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use trout_check::VerifierPolicy;
-use trout_kernel::check_alethe_proof;
 use trout_syntax::ast::TopItemKind;
 use trout_syntax::parse_source;
+use trout_verify::ProofEvidence;
+use trout_verify::bundle::{export_bundle_from_certs, read_package_evidence};
 use trout_verify::smt::{SmtVcKind, discover_cvc5, emit_smtlib2_vc, run_cvc5_alethe};
-use trout_verify::tier1::{canonical_vc, check_obligation_certificate};
+use trout_verify::tier1::{
+    Tier1Evidence, canonical_vc, check_obligation_certificate, prove_tier1, vc_key,
+    with_tier1_evidence, with_tier1_scope,
+};
 use trout_verify::vc_gen::extract_monic_smtlib2_vcs;
 
 /// Monic benchmark functions from the existing live AST-to-SMT test, all of which cvc5 proves.
@@ -54,9 +60,7 @@ pub fn transitive_bound(a: i64, b: i64, c: i64) -> i64
 "#;
 
 fn monic_vcs(label: &str, src: &str) -> Vec<(String, String)> {
-    let Ok(file) = parse_source(src) else {
-        return Vec::new();
-    };
+    let file = parse_source(src).unwrap_or_else(|e| panic!("{label} must parse: {e:?}"));
     let mut out = Vec::new();
     for item in &file.items {
         if let TopItemKind::Fn(decl) = &item.kind
@@ -85,14 +89,43 @@ fn collect_tr_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Runs the production cvc5 invocation and returns the certificate text if it passes the
-/// kernel under the VC's signature.
+/// Runs the production cvc5 invocation and returns its certificate text when cvc5 says
+/// `unsat`; `None` when it does not prove the VC.
 fn cvc5_certificate(vc: &str) -> Option<String> {
-    let cvc5 = discover_cvc5()?;
-    let cert = run_cvc5_alethe(&cvc5, vc, &VerifierPolicy::default()).ok()?;
-    let sig = canonical_vc(vc).ok()?.signature().ok()?;
-    check_alethe_proof(&cert, &sig).ok()?;
-    Some(cert)
+    let cvc5 = discover_cvc5().expect("cvc5 is installed");
+    run_cvc5_alethe(&cvc5, vc, &VerifierPolicy::default()).ok()
+}
+
+/// Exports `certs` (label → VC source and certificate) as a proof bundle of package `live`,
+/// imports it, and requires each VC to be proven by its bundled certificate.
+fn assert_bundle_round_trip(certs: &[(String, String, String)]) {
+    let policy = VerifierPolicy::default();
+    let pkg = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tier1_live_bundle");
+    if pkg.exists() {
+        fs::remove_dir_all(&pkg).expect("clear the previous bundle");
+    }
+    let mut by_key = BTreeMap::new();
+    for (label, vc_src, cert) in certs {
+        let key = vc_key(&canonical_vc(vc_src).unwrap(), &policy);
+        by_key.insert(key, (label.clone(), cert.clone()));
+    }
+    let written = export_bundle_from_certs(&pkg.join("proofs"), "live", &by_key)
+        .unwrap_or_else(|e| panic!("export: {e}"));
+    assert_eq!(written.len(), by_key.len());
+
+    let (imported, diags) = read_package_evidence(&pkg);
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(imported.len(), by_key.len());
+    let evidence = Tier1Evidence {
+        by_package: BTreeMap::from([("live".to_string(), imported)]),
+    };
+    for (label, vc_src, _) in certs {
+        let (status, source) = with_tier1_evidence(evidence.clone(), || {
+            with_tier1_scope("live", label, || prove_tier1(vc_src, "spec", &policy))
+        });
+        assert!(status.is_proven(), "{label}: {status:?}");
+        assert_eq!(source, Some(ProofEvidence::Bundled), "{label}");
+    }
 }
 
 #[test]
@@ -136,15 +169,18 @@ fn live_cvc5_certificate_passes_assumption_check_when_installed() {
     ] {
         required.push((label.to_string(), emit_smtlib2_vc(&kind)));
     }
-    assert!(!required.is_empty());
+    assert_eq!(required.len(), 12, "{required:?}");
 
+    let mut proven = Vec::new();
     for (label, vc_src) in &required {
         let cert = cvc5_certificate(vc_src)
             .unwrap_or_else(|| panic!("cvc5 must prove benchmark VC {label}"));
         let vc = canonical_vc(vc_src).unwrap_or_else(|e| panic!("{label}: {e}"));
         check_obligation_certificate(&cert, &vc)
             .unwrap_or_else(|e| panic!("{label}: real certificate rejected: {e:?}\n{cert}"));
+        proven.push((label.clone(), vc_src.clone(), cert));
     }
+    assert_bundle_round_trip(&proven);
 
     // Every monic VC from `examples/` that cvc5 proves (these are the escalation shapes).
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
@@ -163,8 +199,9 @@ fn live_cvc5_certificate_passes_assumption_check_when_installed() {
             checked += 1;
         }
     }
+    assert!(checked > 0, "no example VC was proven by cvc5");
     eprintln!(
-        "tier1 live: {} benchmark VCs and {checked} example VCs passed",
+        "tier1 live: {} benchmark VCs (exported and re-imported) and {checked} example VCs passed",
         required.len()
     );
 }
