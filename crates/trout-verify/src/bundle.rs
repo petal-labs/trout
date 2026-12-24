@@ -596,7 +596,11 @@ mod tests {
             ),
         );
         let (certs, diags) = read_package_evidence(&dir);
-        assert!(certs.is_empty(), "{certs:?}");
+        assert!(
+            certs.is_empty(),
+            "expected no certs, got {}",
+            certs.len()
+        );
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].severity, Severity::Warning);
         assert_eq!(diags[0].code, "V0105");
