@@ -387,9 +387,26 @@ fn skip_kind(attrs: &[Attr]) -> Option<&'static str> {
     }
 }
 
+/// `name` (a verifier symbol of package `pkg`) as `pkg`'s own build names it: each
+/// `::`-separated part decoded, and `pkg`'s own prefix dropped from each. A spec impl's
+/// member `pkg__…__A::pkg__…__Scorer::score` is `A::Scorer::score`, as the trust audit and
+/// so the release record name it.
+fn local_symbol(pkg: &str, name: &str) -> String {
+    let own = format!("{pkg}::");
+    name.split("::")
+        .map(|part| {
+            let shown = display_pkg_symbol(part, None);
+            shown
+                .strip_prefix(&own)
+                .map_or_else(|| shown.clone(), str::to_string)
+        })
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 /// The package, module and readable symbol of the verifier symbol `name` in `pkg`.
 fn owner(pkg: &str, name: &str) -> SymbolOwner {
-    let shown = display_pkg_symbol(name, Some(pkg));
+    let shown = format!("{pkg}::{}", local_symbol(pkg, name));
     let (module, symbol) = shown
         .rsplit_once("::")
         .map(|(m, s)| (m.to_string(), s.to_string()))
@@ -403,7 +420,8 @@ fn owner(pkg: &str, name: &str) -> SymbolOwner {
 
 /// Whether the record's `unverified` entry `declared` names `owner`'s function exactly.
 /// Records name functions as the package's own build does: module-qualified relative to
-/// the package (`raw` in its root module, `Counter::bump` for an impl member).
+/// the package (`raw` in its root module, `Counter::bump` for an impl member,
+/// `A::Scorer::score` for a member of `impl Scorer for A`).
 fn unverified_name_matches(declared: &str, owner: &SymbolOwner) -> bool {
     let full = format!("{}::{}", owner.module, owner.symbol);
     let local = full

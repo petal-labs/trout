@@ -3054,3 +3054,56 @@ fn two_registry_deps_each_with_static_new_can_be_combined() {
     let run = run_ok(&["run", "--locked", m], &reg, &origin, &cache);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "1\n2\n21\n");
 }
+
+/// A registry package whose `impl Scorer for A` has an `@unverified` member, listed in the
+/// release record under the member's symbol.
+const UNVERIFIED_SPEC_MEMBER_SRC: &str = "spec Scorer {\n    fn score(self, x: i64) -> i64\n      ens ret >= 0\n}\n\n\
+    pub struct A {\n    v: i64,\n}\n\npub struct B {\n    v: i64,\n}\n\n\
+    impl Scorer for A {\n    @unverified\n    pub fn score(self, x: i64) -> i64 {\n        1\n    }\n}\n\n\
+    impl Scorer for B {\n    pub fn score(self, x: i64) -> i64 {\n        2\n    }\n}\n";
+
+#[test]
+fn unverified_spec_impl_member_accepted_with_trust_flag() {
+    if skip_in_release("unverified_spec_impl_member_accepted_with_trust_flag") {
+        return;
+    }
+    let base = fresh_dir("unverified-spec-member");
+    let mut f = fixture();
+    let (record_sha, _) = publish_record(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[],
+        UNVERIFIED_SPEC_MEMBER_SRC,
+        &[],
+        |r| r.unverified = vec!["A::Scorer::score".into()],
+    );
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = ["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert!(err.contains("unverified: A::Scorer::score"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!(
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --trust-unverified trout-http"
+        )
+    );
+
+    let mut granted = args.to_vec();
+    granted.extend(["--trust-unverified", "trout-http"]);
+    run_ok(
+        &granted,
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        toml.contains("[trust]\nunverified = [\"trout-http\"]\n"),
+        "{toml}"
+    );
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains(&record_sha), "{lock}");
+}

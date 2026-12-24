@@ -157,3 +157,20 @@ fn a_method_of_an_impl_for_a_tuple_shares_lowering_keys_with_functions() {
     assert_duplicate(&format!("{st}{imp}\n{fun}"), "get");
     assert_duplicate(&format!("{st}{fun}\n{imp}"), "get");
 }
+
+/// The trust audit (and so a release record's `unverified`) names a spec impl's member by
+/// its report symbol, so two impls of one spec stay apart there too.
+#[test]
+fn trust_audit_names_spec_impl_members_by_their_report_symbol() {
+    let src = "spec Scorer {\n    fn score(self) -> i64\n}\n\nstruct A {\n    v: i64,\n}\n\nstruct B {\n    v: i64,\n}\n\n\
+               impl Scorer for A {\n    @unverified\n    fn score(self) -> i64 {\n        1\n    }\n}\n\n\
+               impl Scorer for B {\n    fn score(self) -> i64 {\n        2\n    }\n}\n";
+    let f = parse_source(src).unwrap();
+    let audit: Vec<String> = check_workspace(&[f], &[], CheckOptions::default())
+        .trust_audit
+        .into_iter()
+        .filter(|e| e.kind == "unverified")
+        .map(|e| e.symbol)
+        .collect();
+    assert_eq!(audit, vec!["A::Scorer::score"]);
+}

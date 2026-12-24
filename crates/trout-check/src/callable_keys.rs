@@ -40,29 +40,29 @@ pub fn static_call_path(imp: &ImplDecl, name: &str) -> String {
     format!("{}::{name}", imp.path.display_str().replace('.', "::"))
 }
 
-/// The verifier's report symbol for member `name` of `imp`: `<Type as Spec>::name` for an
-/// impl of a spec for a named type, else `<impl path>::name`. Two impls of one spec for
-/// different types are two symbols, so a verdict (or a cached proof) for one never answers
-/// for the other. Lowering, the proof cache, acceptance and the bundle checker all name
-/// impl members through this function.
+/// The report symbol for member `name` of `imp`: `Type::Spec::name` for an impl of a spec
+/// for a named type, else `<impl path>::name`. Two impls of one spec for different types
+/// are two symbols, so a verdict (or a cached proof) for one never answers for the other.
+/// Type and spec paths are written with `.`, never `::`, so the form with two `::` is only
+/// ever a spec impl's member, and it is a plain name that a release record can list. The
+/// verifier, the proof cache, the bundle checker, the trust audit (and so a release
+/// record's `unverified`) and acceptance all name impl members through this function.
+/// Calls are resolved separately: a named call `Spec::name` gets the spec's contract.
 pub fn member_symbol(imp: &ImplDecl, name: &str) -> String {
     let spec = imp.path.display_str();
     match &imp.for_type {
         Some(TypeExpr {
             kind: TypeKind::Named { path, .. },
             ..
-        }) => format!("<{} as {spec}>::{name}", path.display_str()),
+        }) => format!("{}::{spec}::{name}", path.display_str()),
         _ => format!("{spec}::{name}"),
     }
 }
 
 /// The spec (or impl path) part of a [`member_symbol`] or of `<spec>::<name>`.
 pub fn symbol_spec(symbol: &str) -> Option<&str> {
-    if let Some(rest) = symbol.strip_prefix('<') {
-        let (inner, _) = rest.rsplit_once(">::")?;
-        return inner.split_once(" as ").map(|(_, spec)| spec);
-    }
-    symbol.rsplit_once("::").map(|(spec, _)| spec)
+    let (owner, _) = symbol.rsplit_once("::")?;
+    Some(owner.split_once("::").map_or(owner, |(_, spec)| spec))
 }
 
 #[cfg(test)]
@@ -86,9 +86,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(symbols, vec!["<A as Scorer>::m", "A::m"]);
-        assert_eq!(symbol_spec("<A as Scorer>::m"), Some("Scorer"));
-        assert_eq!(symbol_spec("<pkg__a__A as x.y>::m"), Some("x.y"));
+        assert_eq!(symbols, vec!["A::Scorer::m", "A::m"]);
+        assert_eq!(symbol_spec("A::Scorer::m"), Some("Scorer"));
+        assert_eq!(symbol_spec("pkg__a__A::x.y::m"), Some("x.y"));
         assert_eq!(symbol_spec("math.prefix::f"), Some("math.prefix"));
         assert_eq!(symbol_spec("f"), None);
     }

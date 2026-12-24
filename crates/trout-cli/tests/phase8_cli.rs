@@ -356,11 +356,11 @@ fn warm_proof_cache_keeps_impls_of_one_spec_apart() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(!out.status.success(), "{run} verify passed:\n{stdout}");
         assert!(
-            stdout.contains("<A as Scorer>::score -> proven"),
+            stdout.contains("A::Scorer::score -> proven"),
             "{run}:\n{stdout}"
         );
         assert!(
-            stdout.contains("<B as Scorer>::score -> refuted"),
+            stdout.contains("B::Scorer::score -> refuted"),
             "{run}:\n{stdout}"
         );
     }

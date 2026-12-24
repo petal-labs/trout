@@ -373,10 +373,13 @@ pub fn check_workspace_with_policy(
                         if let ImplMemberKind::Fn(f) = &m.kind {
                             let is_ver = !(item_unverified || has_attr(&m.attrs, "unverified"));
                             let qname = format!("{prefix}::{}", f.sig.name);
+                            // The trust audit (and so a release record) names the member by
+                            // its report symbol, which keeps impls of one spec apart.
+                            let symbol = crate::callable_keys::member_symbol(imp, &f.sig.name);
                             let pretty = if is_dep {
-                                display_pkg_symbol(&qname, pkg_name)
+                                display_pkg_symbol(&symbol, pkg_name)
                             } else {
-                                qname.clone()
+                                symbol
                             };
                             if !is_ver {
                                 let detail = if let Some(pkg) = pkg_name.filter(|_| is_dep) {
