@@ -11,8 +11,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
 use trout_kernel::{
-    CheckedCertificate, KERNEL_VERSION, KernelError, ProofCacheKeyInput, ProofStatus, ProofTier,
-    SExpr, Sha256, UnknownReason, check_alethe_proof, compute_proof_cache_key, parse_sexprs,
+    CheckedCertificate, FunSort, KERNEL_VERSION, KernelError, ProofCacheKeyInput, ProofStatus,
+    ProofTier, SExpr, Sha256, Signature, Sort, UnknownReason, check_alethe_proof,
+    compute_proof_cache_key, parse_sexprs,
 };
 
 /// A regenerated Tier 1 VC with comments and solver commands removed.
@@ -72,6 +73,57 @@ pub fn canonical_vc(smt_src: &str) -> Result<CanonicalVc, String> {
     Ok(vc)
 }
 
+impl CanonicalVc {
+    /// The sorts of the constants and functions the VC declares, for checking a certificate
+    /// against it. Supports `declare-sort` (arity 0), `declare-const` and `declare-fun` over
+    /// `Bool`, `Int`, `Real` and declared sorts; any other declaration is an error.
+    pub fn signature(&self) -> Result<Signature, String> {
+        let mut sorts: Vec<&str> = Vec::new();
+        let mut sig = Signature::default();
+        for decl in &self.decls {
+            let parse_sort = |e: &SExpr| -> Result<Sort, String> {
+                match e.as_atom() {
+                    Some("Bool") => Ok(Sort::Bool),
+                    Some("Int") => Ok(Sort::Int),
+                    Some("Real") => Ok(Sort::Real),
+                    Some(name) if sorts.contains(&name) => Ok(Sort::Uninterpreted(name.into())),
+                    _ => Err(format!("unsupported sort `{}`", e.canonical())),
+                }
+            };
+            let unsupported = || format!("unsupported declaration `{}`", decl.canonical());
+            let items = decl.as_list().unwrap_or_default();
+            let name = items
+                .get(1)
+                .and_then(SExpr::as_atom)
+                .ok_or_else(unsupported)?;
+            if sorts.contains(&name) || sig.consts.contains_key(name) || sig.funs.contains_key(name)
+            {
+                return Err(format!("`{name}` is declared more than once"));
+            }
+            match (items[0].as_atom(), &items[2..]) {
+                (Some("declare-sort"), [arity]) if arity.as_atom() == Some("0") => {
+                    sorts.push(name);
+                }
+                (Some("declare-const"), [sort]) => {
+                    sig.consts.insert(name.into(), parse_sort(sort)?);
+                }
+                (Some("declare-fun"), [args, ret]) => {
+                    let args = args.as_list().ok_or_else(unsupported)?;
+                    let ret = parse_sort(ret)?;
+                    if args.is_empty() {
+                        sig.consts.insert(name.into(), ret);
+                    } else {
+                        let args = args.iter().map(parse_sort).collect::<Result<_, _>>()?;
+                        sig.funs.insert(name.into(), FunSort { args, ret });
+                    }
+                }
+                _ => return Err(unsupported()),
+            }
+        }
+        Ok(sig)
+    }
+}
+
 /// Content key of a canonical VC under a verifier policy, as lowercase hex SHA-256.
 ///
 /// The preimage is the domain tag, `KERNEL_VERSION`, `TARGET_ARITH_PROFILE`, the policy's
@@ -97,14 +149,19 @@ pub fn vc_key(vc: &CanonicalVc, policy: &VerifierPolicy) -> String {
     h.finalize_hex()
 }
 
-/// Checks `cert_text` with `trout-kernel` and requires every top-level `assume` it makes to
-/// be a formula `vc` asserts (compared structurally after numeral normalization). The kernel
-/// scopes `anchor` assumptions to their `subproof`, so those are not compared.
+/// Checks `cert_text` with `trout-kernel` against the signature `vc` declares and requires
+/// every top-level `assume` it makes to be a formula `vc` asserts (compared structurally after
+/// numeral normalization). The kernel scopes `anchor` assumptions to their `subproof`, so
+/// those are not compared.
 pub fn check_obligation_certificate(
     cert_text: &str,
     vc: &CanonicalVc,
 ) -> Result<CheckedCertificate, KernelError> {
-    let checked = check_alethe_proof(cert_text)?;
+    let sig = vc.signature().map_err(|detail| KernelError {
+        reason: UnknownReason::CertificateInvalid,
+        message: format!("obligation signature: {detail}"),
+    })?;
+    let checked = check_alethe_proof(cert_text, &sig)?;
     let asserted: Vec<SExpr> = vc.asserts.iter().map(normalize_numeral).collect();
     for assumption in &checked.assumptions {
         if !asserted.contains(&normalize_numeral(assumption)) {
@@ -410,7 +467,8 @@ mod tests {
     }
 
     fn assert_rejected(cert: &str, vc_src: &str, formula: &str) {
-        check_alethe_proof(cert).expect("certificate must pass the kernel on its own");
+        let sig = vc(vc_src).signature().expect("VC signature");
+        check_alethe_proof(cert, &sig).expect("certificate must pass the kernel on its own");
         let err = check_obligation_certificate(cert, &vc(vc_src)).unwrap_err();
         assert_eq!(err.reason, UnknownReason::CertificateInvalid);
         assert_eq!(
@@ -460,9 +518,11 @@ mod tests {
 
     #[test]
     fn rejects_unrelated_contradiction() {
+        // `y` is declared, so the certificate is well-sorted and only its assumptions are wrong.
         let vc_src = "\
 (set-logic QF_LRA)
 (declare-const x Real)
+(declare-const y Real)
 (assert (>= x 0))
 (check-sat)
 ";
@@ -528,6 +588,71 @@ mod tests {
             (step t3 (cl) :rule resolution :premises (t2 a2))
         "#;
         assert_rejected(cert, VC_P, "q");
+    }
+
+    /// The kernel fixture: 21 steps, no assumptions, numerals used as Boolean literals.
+    const FORGERY: &str =
+        include_str!("../../trout-kernel/tests/fixtures/numeral_bool_forgery.alethe");
+
+    #[test]
+    fn forgery_rejected_by_obligation_check() {
+        let vc_src = "(set-logic QF_LIA)(declare-const x Int)(assert (>= x 0))";
+        let with_assume = format!("(assume h0 (>= x 0))\n{FORGERY}");
+        for cert in [FORGERY, with_assume.as_str()] {
+            let err = check_obligation_certificate(cert, &vc(vc_src)).unwrap_err();
+            assert_eq!(err.reason, UnknownReason::CertificateInvalid);
+            assert!(
+                err.message.contains("ill-sorted term `(not 0)`"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn signature_follows_the_declarations() {
+        let vc_src = "\
+(set-logic QF_UF)
+(declare-sort UserId 0)
+(declare-fun model_prof (UserId) Int)
+(declare-fun flag () Bool)
+(declare-const uid UserId)
+(declare-const r Real)
+";
+        let sig = vc(vc_src).signature().unwrap();
+        let user = Sort::Uninterpreted("UserId".into());
+        assert_eq!(sig.consts.get("uid"), Some(&user));
+        assert_eq!(sig.consts.get("flag"), Some(&Sort::Bool));
+        assert_eq!(sig.consts.get("r"), Some(&Sort::Real));
+        assert_eq!(
+            sig.funs.get("model_prof"),
+            Some(&FunSort {
+                args: vec![user],
+                ret: Sort::Int,
+            })
+        );
+        assert_eq!(sig.consts.len() + sig.funs.len(), 4);
+    }
+
+    #[test]
+    fn unsupported_declarations_have_no_signature() {
+        for decls in [
+            "(define-fun f () Int 1)",
+            "(declare-sort S 1)",
+            "(declare-const x S)",
+            "(declare-const x (Array Int Int))",
+            "(declare-const x Int)(declare-const x Int)",
+            "(declare-sort S 0)(declare-const S S)",
+        ] {
+            assert!(vc(decls).signature().is_err(), "{decls}");
+            let cert = "(assume h1 (<= 0 0))\n(step t1 (cl) :rule resolution :premises (h1 h1))";
+            let err = check_obligation_certificate(cert, &vc(decls)).unwrap_err();
+            assert!(
+                err.message.starts_with("obligation signature: "),
+                "{}",
+                err.message
+            );
+        }
     }
 
     #[test]

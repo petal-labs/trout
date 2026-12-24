@@ -85,11 +85,13 @@ fn collect_tr_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Runs the production cvc5 invocation and returns the kernel-valid certificate text.
+/// Runs the production cvc5 invocation and returns the certificate text if it passes the
+/// kernel under the VC's signature.
 fn cvc5_certificate(vc: &str) -> Option<String> {
     let cvc5 = discover_cvc5()?;
     let cert = run_cvc5_alethe(&cvc5, vc, &VerifierPolicy::default()).ok()?;
-    check_alethe_proof(&cert).ok()?;
+    let sig = canonical_vc(vc).ok()?.signature().ok()?;
+    check_alethe_proof(&cert, &sig).ok()?;
     Some(cert)
 }
 

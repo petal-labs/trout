@@ -126,6 +126,27 @@ fn imported<'a>(sig: &FnSig, alias: &str, files: &'a [SourceFile]) -> Option<&'a
 
 type Bindings<'a> = BTreeMap<&'a str, usize>;
 
+/// The terms [`predicate`] builds: byte-string inputs `x0`..`x{inputs - 1}` of the
+/// uninterpreted sort `Bytes`, `len : Bytes -> Int` and `hmac_eq : Bytes Bytes -> Bool`.
+fn signature(inputs: usize) -> Signature {
+    let bytes = Sort::Uninterpreted("Bytes".into());
+    let mut sig = Signature::default();
+    for i in 0..inputs {
+        sig.consts.insert(format!("x{i}"), bytes.clone());
+    }
+    let len = FunSort {
+        args: vec![bytes.clone()],
+        ret: Sort::Int,
+    };
+    let hmac_eq = FunSort {
+        args: vec![bytes.clone(), bytes],
+        ret: Sort::Bool,
+    };
+    sig.funs.insert("len".into(), len);
+    sig.funs.insert("hmac_eq".into(), hmac_eq);
+    sig
+}
+
 fn input(expr: &Expr, env: &Bindings) -> Option<usize> {
     let ExprKind::Ident(n) = &expr.kind else {
         return None;
@@ -237,7 +258,14 @@ pub(super) fn verify(
         let cert = format!(
             "(assume h (not {goal}))\n(step r {goal} :rule refl)\n(step done (cl) :rule resolution :premises (h r))"
         );
-        prove_via_alethe(&cert, &goal, hash, policy, ProofTier::Tier0Builtin)
+        prove_via_alethe(
+            &cert,
+            &signature(params.len()),
+            &goal,
+            hash,
+            policy,
+            ProofTier::Tier0Builtin,
+        )
     } else {
         // An empty byte string may make both sides executable via short-circuiting.
         // An opaque call on either path aborts replay, never guess its result.

@@ -38,6 +38,18 @@ impl Bounds {
         shape::direct(&decl.body)?;
         let (r, tolerance) = self.units()?;
         let mut obs = Vec::new();
+        // The bounds below are linear facts over these `Int` quantities.
+        let sig = int_signature([
+            "k",
+            "w",
+            "n",
+            "j",
+            "error",
+            "exact_abs",
+            "rounding",
+            "divided_error",
+            "final_round",
+        ]);
         let mut check = |kind, message: &str, assumptions: &[String], weights: &str| {
             let mut cert = String::new();
             let mut ids = Vec::new();
@@ -50,7 +62,7 @@ impl Bounds {
                 ids.join(" ")
             ));
             let vc = format!("(vc moving_avg {kind} {})", assumptions.join(" "));
-            let status = prove_via_alethe(&cert, &vc, hash, policy, ProofTier::Tier0Builtin);
+            let status = prove_via_alethe(&cert, &sig, &vc, hash, policy, ProofTier::Tier0Builtin);
             let ok = status.is_proven();
             obs.push(ObligationResult {
                 code: if ok { "V0104" } else { "V0402" },

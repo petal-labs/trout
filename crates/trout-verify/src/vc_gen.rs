@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
 use trout_kernel::{
-    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
+    ProofCacheKeyInput, ProofStatus, ProofTier, Signature, UnknownReason, ValidatedCounterexample,
     check_alethe_proof, compute_proof_cache_key,
 };
 use trout_syntax::ast::*;
@@ -1763,6 +1763,7 @@ fn sym_exec_call(
                 let status = req_status.unwrap_or_else(|| {
                     crate::prove_via_alethe(
                         "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
+                        &Signature::default(),
                         &format!("(vc call_req {}->{callee_name} tautology)", ctx.qname),
                         ctx.spec_hash,
                         ctx.policy,
@@ -2643,13 +2644,15 @@ fn emit_and_check_farkas_cert(
         arg_strs.join(" ")
     ));
     let cert_src = lines.join("\n");
+    // Every Fourier-Motzkin variable is an `Int` constant.
+    let sig = crate::int_signature(atoms.iter().flat_map(|a| a.lhs.terms.keys().cloned()));
     let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
         regenerated_vc_sexpr: vc_label,
         target_arith_profile: TARGET_ARITH_PROFILE,
         transitive_def_hashes: &[spec_hash.to_string()],
         verifier_policy: &policy.canonical_str(),
     });
-    match check_alethe_proof(&cert_src) {
+    match check_alethe_proof(&cert_src, &sig) {
         Ok(checked) => ProofStatus::Proven {
             cert_hash: checked.cert_hash,
             tier: ProofTier::Tier0Builtin,
@@ -3061,6 +3064,7 @@ pub(crate) fn verify_general_fn_with_callees(
     let st = ctx.last_proven.unwrap_or_else(|| {
         crate::prove_via_alethe(
             "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
+            &Signature::default(),
             &format!("(vc general_post {qname} tautology)"),
             spec_hash,
             policy,

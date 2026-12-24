@@ -1,5 +1,5 @@
 use std::{collections::BTreeMap, fs, process::Command};
-use trout_kernel::check_alethe_proof;
+use trout_kernel::{Signature, Sort, check_alethe_proof};
 use trout_mir::{interp::run_mir_main, lower_to_mir};
 use trout_runtime::SimRng;
 use trout_syntax::parse_source;
@@ -8,6 +8,15 @@ use trout_syntax::parse_source;
 mod cases;
 #[path = "../../../ci/generative/program.rs"]
 mod grammar;
+
+/// The certificates below use Boolean `p`, `q` and integer `x`.
+fn signature() -> Signature {
+    let mut sig = Signature::default();
+    sig.consts.insert("p".into(), Sort::Bool);
+    sig.consts.insert("q".into(), Sort::Bool);
+    sig.consts.insert("x".into(), Sort::Int);
+    sig
+}
 
 // Try resolving an implication with two unit assumptions. Enumerating the
 // four Boolean valuations gives an independent satisfiability check.
@@ -26,7 +35,11 @@ fn propositional_case(rng: &mut SimRng) {
             .iter()
             .any(|&q| (!p || q) && p == positive_p && q == positive_q)
     });
-    assert_eq!(check_alethe_proof(&cert).is_ok(), !satisfiable, "{cert}");
+    assert_eq!(
+        check_alethe_proof(&cert, &signature()).is_ok(),
+        !satisfiable,
+        "{cert}"
+    );
 }
 
 #[test]
@@ -42,14 +55,18 @@ fn fuzz_alethe_certificates() {
         );
         // Independent finite-domain oracle for this family of certificates.
         let satisfiable = (0..32).any(|x| x >= lower && x <= upper);
-        assert_eq!(check_alethe_proof(&cert).is_ok(), !satisfiable, "{cert}");
+        assert_eq!(
+            check_alethe_proof(&cert, &signature()).is_ok(),
+            !satisfiable,
+            "{cert}"
+        );
 
         let mut damaged = cert.into_bytes();
         for _ in 0..rng.range_u64(1, 6) {
             let at = rng.range_u64(0, damaged.len() as u64) as usize;
             damaged[at] = rng.next_u64() as u8;
         }
-        let _ = check_alethe_proof(&String::from_utf8_lossy(&damaged));
+        let _ = check_alethe_proof(&String::from_utf8_lossy(&damaged), &signature());
     });
 }
 

@@ -17,8 +17,8 @@ pub use tier1::ProofEvidence;
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
 use trout_kernel::{
-    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
-    check_alethe_proof, compute_proof_cache_key,
+    FunSort, ProofCacheKeyInput, ProofStatus, ProofTier, Signature, Sort, UnknownReason,
+    ValidatedCounterexample, check_alethe_proof, compute_proof_cache_key,
 };
 use trout_lir::{ExecContext, RuntimeTrap, StackPoolRuntime, Val};
 use trout_syntax::ast::*;
@@ -708,6 +708,7 @@ fn verify_fn(
         // Pure trivial function with no failing obligations -> generate reflexivity cert via kernel
         prove_via_alethe(
             "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
+            &Signature::default(),
             "(vc trivial)",
             spec_hash,
             policy,
@@ -860,6 +861,7 @@ fn check_overflow_obligations(
             );
             let status = prove_via_alethe(
                 &cert,
+                &in_range_signature(),
                 &format!("(vc mul4_no_overflow {qname})"),
                 spec_hash,
                 policy,
@@ -921,6 +923,7 @@ fn check_overflow_obligations(
             );
             let status = prove_via_alethe(
                 &cert,
+                &in_range_signature(),
                 &format!("(vc prefix_add_no_overflow {qname} [{lo}, {hi}])"),
                 spec_hash,
                 policy,
@@ -1080,6 +1083,7 @@ fn check_postcondition_obligations(
                         (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
             let status = prove_via_alethe(
                 cert,
+                &int_signature(["dep_after", "dep_old"]),
                 &format!("(vc atomic_rollback {qname})"),
                 spec_hash,
                 policy,
@@ -1201,6 +1205,7 @@ fn check_postcondition_obligations(
                     (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
         let status = prove_via_alethe(
             cert,
+            &int_signature(["ret_len", "xs_len"]),
             &format!("(vc postconditions {qname})"),
             spec_hash,
             policy,
@@ -1284,8 +1289,31 @@ fn check_postcondition_obligations(
     });
 }
 
+/// A Tier 0 signature declaring each of `names` as an `Int` constant.
+pub(crate) fn int_signature<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Signature {
+    let mut sig = Signature::default();
+    for name in names {
+        sig.consts.insert(name.into(), Sort::Int);
+    }
+    sig
+}
+
+/// The Tier 0 interval predicate `(in_range lo hi min max)` of `bounds_elim`.
+fn in_range_signature() -> Signature {
+    let mut sig = Signature::default();
+    let in_range = FunSort {
+        args: vec![Sort::Int; 4],
+        ret: Sort::Bool,
+    };
+    sig.funs.insert("in_range".into(), in_range);
+    sig
+}
+
+/// Checks a Tier 0 certificate against `sig`, the constants and functions its generator
+/// declares.
 fn prove_via_alethe(
     cert_src: &str,
+    sig: &Signature,
     vc_sexpr: &str,
     spec_hash: &str,
     policy: &VerifierPolicy,
@@ -1297,7 +1325,7 @@ fn prove_via_alethe(
         transitive_def_hashes: &[spec_hash.to_string()],
         verifier_policy: &policy.canonical_str(),
     });
-    match check_alethe_proof(cert_src) {
+    match check_alethe_proof(cert_src, sig) {
         Ok(checked) => ProofStatus::Proven {
             cert_hash: checked.cert_hash,
             tier,
@@ -1635,7 +1663,7 @@ mod tests {
         // A kernel-valid certificate about formulas the VC does not assert never counts for it.
         let canonical = tier1::canonical_vc(&vc).unwrap();
         let unrelated_cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
-        assert!(check_alethe_proof(unrelated_cert).is_ok());
+        assert!(check_alethe_proof(unrelated_cert, &canonical.signature().unwrap()).is_ok());
         let unrelated =
             tier1::check_obligation_certificate(unrelated_cert, &canonical).unwrap_err();
         assert_eq!(unrelated.reason, UnknownReason::CertificateInvalid);
