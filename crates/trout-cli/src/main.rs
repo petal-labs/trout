@@ -650,29 +650,31 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     reports
 }
 
-/// `error[V0106] <path>: <redacted>` or `warning[V0105] <path>: <redacted>`.
+/// `error[V0106] <path>: <summary>` or `warning[V0105] <path>: <summary>`.
 ///
-/// Paths and messages come from dependency files (names, certificate text). To avoid
-/// cleartext leakage of potentially sensitive message content, only stable metadata
-/// is printed and the freeform message text is redacted.
+/// The detailed message can quote dependency-controlled text (certificate formulas), so the
+/// terminal gets a fixed summary per code instead; `--json` keeps the full message. The
+/// path's control characters are escaped.
 fn format_bundle_diagnostic(d: &BundleDiagnostic) -> String {
+    let summary = match d.code {
+        "V0105" => "legacy v1 proof bundle ignored; re-export with this toolchain",
+        "V0106" => {
+            "bundled certificate rejected or unreadable; the obligation is verified without it"
+        }
+        _ => "proof bundle diagnostic",
+    };
     format!(
-        "{}[{}] {}: <redacted>",
+        "{}[{}] {}: {summary} (details in `trout verify --json`)",
         d.severity,
         d.code,
-        escape_controls(&d.path.display().to_string(), usize::MAX)
+        escape_controls(&d.path.display().to_string())
     )
 }
 
-/// Escapes control characters as `\u{..}` and keeps at most `max_chars` input characters,
-/// marking a cut with `…`.
-fn escape_controls(text: &str, max_chars: usize) -> String {
+/// Escapes control characters as `\u{..}`.
+fn escape_controls(text: &str) -> String {
     let mut out = String::new();
-    for (i, c) in text.chars().enumerate() {
-        if i == max_chars {
-            out.push('…');
-            break;
-        }
+    for c in text.chars() {
         if c.is_control() {
             out.extend(c.escape_unicode());
         } else {
@@ -3226,20 +3228,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundle_diagnostics_never_print_control_characters() {
+    fn bundle_diagnostics_print_no_dependency_text() {
         let d = BundleDiagnostic {
             package: "dep".into(),
             path: PathBuf::from("dep/proofs/\u{1b}[2Jevil.alethe"),
             severity: trout_verify::bundle::Severity::Error,
             code: "V0106",
-            message: format!("bad `\u{1b}]0;title\u{7}` {}", "x".repeat(2000)),
+            message: "certificate assumes `\u{1b}]0;title\u{7}` secret-formula".into(),
         };
         let line = format_bundle_diagnostic(&d);
         assert!(!line.chars().any(char::is_control), "{line:?}");
-        assert!(line.contains("\\u{1b}[2Jevil.alethe"), "{line}");
-        assert!(line.contains("\\u{1b}]0;title\\u{7}"), "{line}");
-        assert!(line.chars().count() < 600, "message must be truncated");
-        assert!(line.ends_with('…'), "{line}");
+        assert!(line.starts_with("error[V0106] dep/proofs/\\u{1b}[2Jevil.alethe: "));
+        assert!(line.contains("bundled certificate rejected or unreadable"));
+        assert!(
+            !line.contains("secret-formula"),
+            "message text must not be printed"
+        );
     }
 
     #[test]

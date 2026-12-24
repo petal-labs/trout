@@ -253,7 +253,9 @@ A bundle file is used only if it is a regular file (a symlink is not followed) o
 
 A version 1 file (`; trout-proof-bundle-v1`) is ignored with `warning[V0105]`. A file that
 is rejected, unreadable or in conflict with another file gives `error[V0106]`, and that
-obligation is verified locally instead.
+obligation is verified locally instead. The terminal shows the file path and a fixed summary for each
+code; the detailed reason, which can quote the dependency's certificate, appears only in
+`trout verify --json` under `bundle_diagnostics`.
 
 A package's proofs serve only that package's own obligations. The full verification always
 runs: a bundle never makes Trout skip a function. A symbol with any bundle-proven

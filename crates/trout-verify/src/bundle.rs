@@ -596,11 +596,7 @@ mod tests {
             ),
         );
         let (certs, diags) = read_package_evidence(&dir);
-        assert!(
-            certs.is_empty(),
-            "expected no certs, got {}",
-            certs.len()
-        );
+        assert!(certs.is_empty(), "expected no certs, got {}", certs.len());
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].severity, Severity::Warning);
         assert_eq!(diags[0].code, "V0105");
@@ -708,7 +704,10 @@ mod tests {
             file(UNRELATED_CERT),
             file(UNSAT_CERT),
         ]);
-        assert!(certs.is_empty(), "expected no certificates after conflicting duplicate evidence");
+        assert!(
+            certs.is_empty(),
+            "expected no certificates after conflicting duplicate evidence"
+        );
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].code, "V0106");
         assert_eq!(diags[0].severity, Severity::Error);
