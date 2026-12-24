@@ -2,8 +2,9 @@
 //!
 //! A regenerated SMT-LIB VC is parsed into a [`CanonicalVc`] (comments dropped, solver
 //! commands ignored), keyed by [`vc_key`], and an Alethe certificate counts for that VC only
-//! when it passes `trout-kernel` and every top-level `assume` it makes structurally equals a
-//! formula the VC asserts. Assumptions local to an `anchor` are discharged by its `subproof`
+//! when it passes `trout-kernel` under the VC's declared signature, makes at least one
+//! top-level `assume`, and every such `assume` structurally equals a formula the VC asserts.
+//! Assumptions local to an `anchor` are discharged by its `subproof`
 //! step, which the kernel scopes, so they are not obligation premises and are not compared.
 
 use crate::smt::{cvc5_available, discover_cvc5, run_cvc5_alethe};
@@ -149,10 +150,10 @@ pub fn vc_key(vc: &CanonicalVc, policy: &VerifierPolicy) -> String {
     h.finalize_hex()
 }
 
-/// Checks `cert_text` with `trout-kernel` against the signature `vc` declares and requires
-/// every top-level `assume` it makes to be a formula `vc` asserts (compared structurally after
-/// numeral normalization). The kernel scopes `anchor` assumptions to their `subproof`, so
-/// those are not compared.
+/// Checks `cert_text` with `trout-kernel` against the signature `vc` declares and requires it
+/// to make at least one top-level `assume`, each a formula `vc` asserts (compared structurally
+/// after numeral normalization). The kernel scopes `anchor` assumptions to their `subproof`,
+/// so those are not compared.
 pub fn check_obligation_certificate(
     cert_text: &str,
     vc: &CanonicalVc,
@@ -162,6 +163,23 @@ pub fn check_obligation_certificate(
         message: format!("obligation signature: {detail}"),
     })?;
     let checked = check_alethe_proof(cert_text, &sig)?;
+    check_assumptions_asserted(&checked, vc)?;
+    Ok(checked)
+}
+
+/// Requires a kernel-checked certificate to use at least one top-level assumption, and each
+/// of them to be a formula `vc` asserts. A refutation that uses no assertion would prove the
+/// logic itself inconsistent, so it never counts for an obligation.
+fn check_assumptions_asserted(
+    checked: &CheckedCertificate,
+    vc: &CanonicalVc,
+) -> Result<(), KernelError> {
+    if checked.assumptions.is_empty() {
+        return Err(KernelError {
+            reason: UnknownReason::CertificateInvalid,
+            message: "certificate uses no assertion of the obligation".to_string(),
+        });
+    }
     let asserted: Vec<SExpr> = vc.asserts.iter().map(normalize_numeral).collect();
     for assumption in &checked.assumptions {
         if !asserted.contains(&normalize_numeral(assumption)) {
@@ -174,7 +192,7 @@ pub fn check_obligation_certificate(
             });
         }
     }
-    Ok(checked)
+    Ok(())
 }
 
 /// Where a proven obligation's proof came from. Declaration order runs from least to most
@@ -593,6 +611,24 @@ mod tests {
     /// The kernel fixture: 21 steps, no assumptions, numerals used as Boolean literals.
     const FORGERY: &str =
         include_str!("../../trout-kernel/tests/fixtures/numeral_bool_forgery.alethe");
+
+    #[test]
+    fn zero_assumption_certificate_is_rejected() {
+        // A sound kernel never refutes with no assumptions; if it ever did, the refutation
+        // would show the logic inconsistent, not prove this obligation.
+        let checked = CheckedCertificate {
+            cert_hash: "sha256:0".into(),
+            step_count: 21,
+            assumption_count: 0,
+            assumptions: Vec::new(),
+        };
+        let err = check_assumptions_asserted(&checked, &vc(VC_X)).unwrap_err();
+        assert_eq!(err.reason, UnknownReason::CertificateInvalid);
+        assert_eq!(
+            err.message,
+            "certificate uses no assertion of the obligation"
+        );
+    }
 
     #[test]
     fn forgery_rejected_by_obligation_check() {
