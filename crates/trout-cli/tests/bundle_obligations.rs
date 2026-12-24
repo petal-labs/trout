@@ -441,3 +441,45 @@ fn package_counts_in_json() {
     );
     assert!(stdout.contains("app: "), "{stdout}");
 }
+
+#[test]
+fn workspace_members_own_their_counts_and_exemptions() {
+    let sb = Sandbox::new("members");
+    // Both members define `inc`; only `m1` has trusted code.
+    sb.package(
+        "m1",
+        "lib.tr",
+        &format!("{INC_SRC}@unverified\npub fn raw() -> i64 {{ 7 }}\n"),
+        &[],
+    );
+    sb.package("m2", "lib.tr", INC_SRC, &[]);
+    let app = sb.package(
+        "app",
+        "main.tr",
+        "use m1\nuse m2\npub fn main() -> i64 { m1::inc(1) + m2::inc(1) }\n",
+        &["m1", "m2"],
+    );
+    fs::write(
+        sb.dir.join("trout.toml"),
+        "[workspace]\nmembers = [\"app\", \"m1\", \"m2\"]\n",
+    )
+    .unwrap();
+    let (out, cold) = sb.verify_json(&app, &[]);
+    assert!(out.status.success(), "{}", cold.to_pretty_string());
+    let (_, warm) = sb.verify_json(&app, &[]);
+    assert!(
+        int(get(&warm, "disk_proof_hits")) > 0,
+        "{}",
+        warm.to_pretty_string()
+    );
+    assert_eq!(verdicts(&cold), verdicts(&warm));
+
+    let m1 = package_counts(&cold, "m1");
+    let m2 = package_counts(&cold, "m2");
+    // `raw` has no report and is exempt in `m1` only; each member proves its own `inc`.
+    assert_eq!(m1[6], 1, "{}", cold.to_pretty_string());
+    assert_eq!(m2[6], 0, "{}", cold.to_pretty_string());
+    assert_eq!((m1[0], m1[1]), (m2[0], m2[1]));
+    assert!(m1[1] >= 1);
+    assert_eq!(package_counts(&cold, "app")[6], 0);
+}

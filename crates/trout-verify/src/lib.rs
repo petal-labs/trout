@@ -34,6 +34,9 @@ pub struct VerificationReport {
     /// For a spec-gap report (`V0403`), the path of the spec with the gap. Carried as a
     /// field so no consumer recovers it from the symbol, whose parts may contain `::`.
     pub spec_gap: Option<String>,
+    /// The package of the file the symbol is defined in (`SourceFile.package_id`; the root
+    /// package is `""`), the same one its Tier 1 evidence is scoped to.
+    pub package: String,
 }
 
 impl VerificationReport {
@@ -132,12 +135,11 @@ impl PackageProofCounts {
     }
 }
 
-/// Counts the obligations of `reports` per package. `symbol_package` maps a report symbol to
-/// its package (a symbol it lacks belongs to the root, `""`); `trust_exempt` holds the
-/// `(package, symbol)` pairs the trust audit exempts from proof. Sorted by package.
+/// Counts the obligations of `reports` per package, each under the package of its report.
+/// `trust_exempt` holds the `(package, symbol)` pairs [`trust_exempt_symbols`] found. Sorted
+/// by package.
 pub fn package_proof_counts(
     reports: &[VerificationReport],
-    symbol_package: &BTreeMap<String, String>,
     trust_exempt: &BTreeSet<(String, String)>,
 ) -> Vec<PackageProofCounts> {
     let mut by_package: BTreeMap<String, PackageProofCounts> = BTreeMap::new();
@@ -156,16 +158,13 @@ pub fn package_proof_counts(
         entry(&mut by_package, package).trust_exempt += 1;
     }
     for report in reports {
-        let package = symbol_package
-            .get(&report.symbol)
-            .map_or("", String::as_str);
-        // Already counted from the audit: an exempt symbol's verdict is never evidence.
+        // Already counted as exempt: an exempt symbol's verdict is never evidence.
         if report.obligations.is_empty()
-            || trust_exempt.contains(&(package.to_string(), report.symbol.clone()))
+            || trust_exempt.contains(&(report.package.clone(), report.symbol.clone()))
         {
             continue;
         }
-        let counts = entry(&mut by_package, package);
+        let counts = entry(&mut by_package, &report.package);
         for ob in &report.obligations {
             counts.obligations += 1;
             match &ob.status {
@@ -186,52 +185,43 @@ pub fn package_proof_counts(
     by_package.into_values().collect()
 }
 
-/// The package of every symbol [`verify_workspace`] can report: a verified function, an impl
-/// member, or a spec function an impl omits (a gap). Test code and `@unverified` code have
-/// no report. A symbol of the root package maps to `""`.
-pub fn symbol_packages(files: &[SourceFile]) -> BTreeMap<String, String> {
+/// The `(package, symbol)` of every function the verifier trusts instead of proving: an
+/// `@unverified` function or impl member (or a member of an `@unverified` impl) and a
+/// trusted `extern` function, as the trust audit lists them. The package is the file's
+/// `package_id` and the symbol is the one a report would carry, so both agree with
+/// [`VerificationReport::package`]. Test code is not compiled and is left out.
+pub fn trust_exempt_symbols(files: &[SourceFile]) -> BTreeSet<(String, String)> {
     let files = trout_check::strip_test_items(files);
-    let mut spec_fns: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for item in files.iter().flat_map(|f| &f.items) {
-        if let TopItemKind::Spec(sp) = &item.kind {
-            for m in &sp.members {
-                if let SpecMemberKind::FnSig(sig) = &m.kind {
-                    spec_fns
-                        .entry(sp.path.display_str())
-                        .or_default()
-                        .push(&sig.name);
-                }
-            }
-        }
-    }
-    let mut map = BTreeMap::new();
+    let mut out = BTreeSet::new();
     for f in &files {
         let package = f.package_id.clone().unwrap_or_default();
         for item in &f.items {
+            let unverified = item.attrs.iter().any(|a| a.name == "unverified");
             match &item.kind {
-                TopItemKind::Fn(decl) if !trout_check::verifier_skips(&item.attrs) => {
-                    map.insert(decl.sig.name.clone(), package.clone());
+                TopItemKind::Fn(decl) if unverified => {
+                    out.insert((package.clone(), decl.sig.name.clone()));
                 }
                 TopItemKind::Impl(imp) => {
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(decl) = &m.kind
-                            && !trout_check::verifier_skips(&m.attrs)
+                            && (unverified || m.attrs.iter().any(|a| a.name == "unverified"))
                         {
-                            let name =
+                            let symbol =
                                 trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
-                            map.insert(name, package.clone());
+                            out.insert((package.clone(), symbol));
                         }
                     }
-                    for name in spec_fns.get(&imp.path.display_str()).into_iter().flatten() {
-                        map.entry(trout_check::callable_keys::member_symbol(imp, name))
-                            .or_insert_with(|| package.clone());
+                }
+                TopItemKind::ExternBlock(ex) => {
+                    for sig in &ex.fns {
+                        out.insert((package.clone(), sig.name.clone()));
                     }
                 }
                 _ => {}
             }
         }
     }
-    map
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,7 +452,10 @@ pub fn verify_workspace(
                             &eff_policy,
                         )
                     });
-                    reports.push(rep);
+                    reports.push(VerificationReport {
+                        package: package.to_string(),
+                        ..rep
+                    });
                 }
                 TopItemKind::Impl(imp) => {
                     let sp_name = imp.path.display_str();
@@ -490,6 +483,7 @@ pub fn verify_workspace(
                                     &lock,
                                     "spec_signature_missing",
                                     format!("spec `{sp_name}` is in the spec lock but declares no signature for `{qname}`"),
+                                    package,
                                 ));
                                 continue;
                             }
@@ -505,7 +499,10 @@ pub fn verify_workspace(
                             let rep = tier1::with_tier1_scope(package, &qname, || {
                                 verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy)
                             });
-                            reports.push(rep);
+                            reports.push(VerificationReport {
+                                package: package.to_string(),
+                                ..rep
+                            });
                         }
                     }
                 }
@@ -521,6 +518,7 @@ pub fn verify_workspace(
             &lock,
             "spec_member_missing",
             gap.detail,
+            &gap.package,
         )
     }));
 
@@ -534,6 +532,8 @@ pub struct SpecGap {
     pub symbol: String,
     pub spec: String,
     pub detail: String,
+    /// The package of the impl that omits the function (of the spec when no non-test impl exists).
+    pub package: String,
 }
 
 /// Every spec function that a non-test impl does not implement: one that an impl of its
@@ -545,8 +545,15 @@ pub struct SpecGap {
 /// so a warm cache can never hide a gap.
 pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
     let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for item in files.iter().flat_map(|f| &f.items) {
+    let mut spec_package: BTreeMap<String, String> = BTreeMap::new();
+    for (file, item) in files
+        .iter()
+        .flat_map(|f| f.items.iter().map(move |i| (f, i)))
+    {
         if let TopItemKind::Spec(sp) = &item.kind {
+            spec_package
+                .entry(sp.path.display_str())
+                .or_insert_with(|| file.package_id.clone().unwrap_or_default());
             for m in &sp.members {
                 if let SpecMemberKind::FnSig(sig) = &m.kind {
                     spec_fns
@@ -563,7 +570,10 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
     // Test code is stripped; `@unverified` impls and members still implement their spec
     // functions (as trusted code).
     let non_test = trout_check::strip_test_items(files);
-    for item in non_test.iter().flat_map(|f| &f.items) {
+    for (file, item) in non_test
+        .iter()
+        .flat_map(|f| f.items.iter().map(move |i| (f, i)))
+    {
         let TopItemKind::Impl(imp) = &item.kind else {
             continue;
         };
@@ -585,6 +595,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                     detail: format!(
                         "spec `{spec}` declares `{name}`, but this impl of it does not implement it"
                     ),
+                    package: file.package_id.clone().unwrap_or_default(),
                 });
             }
         }
@@ -613,6 +624,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                     detail: format!(
                         "spec `{spec}` declares `{name}`, but no non-test impl implements it"
                     ),
+                    package: spec_package.get(spec).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -629,6 +641,7 @@ fn spec_gap_report(
     lock: &trout_check::SpecLockManifest,
     kind: &'static str,
     detail: String,
+    package: &str,
 ) -> VerificationReport {
     let status = ProofStatus::Unknown {
         reason: UnknownReason::UnsupportedTheory,
@@ -648,6 +661,7 @@ fn spec_gap_report(
         }],
         overall: status,
         spec_gap: Some(spec.to_string()),
+        package: package.to_string(),
     }
 }
 
@@ -723,6 +737,7 @@ fn verify_fn(
             obligations,
             overall: status,
             spec_gap: None,
+            package: String::new(),
         };
     }
 
@@ -762,6 +777,7 @@ fn verify_fn(
             obligations,
             overall: status,
             spec_gap: None,
+            package: String::new(),
         };
     }
     if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig) {
@@ -794,6 +810,7 @@ fn verify_fn(
             obligations,
             overall: status,
             spec_gap: None,
+            package: String::new(),
         };
     }
 
@@ -852,6 +869,7 @@ fn verify_fn(
         obligations,
         overall,
         spec_gap: None,
+        package: String::new(),
     }
 }
 
@@ -1644,7 +1662,11 @@ mod tests {
         }
     }
 
-    fn report_of(symbol: &str, obligations: Vec<ObligationResult>) -> VerificationReport {
+    fn report_of(
+        package: &str,
+        symbol: &str,
+        obligations: Vec<ObligationResult>,
+    ) -> VerificationReport {
         VerificationReport {
             symbol: symbol.into(),
             spec_closure_hash: String::new(),
@@ -1655,20 +1677,15 @@ mod tests {
             },
             obligations,
             spec_gap: None,
+            package: package.into(),
         }
-    }
-
-    fn pkgs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(s, p)| (s.to_string(), p.to_string()))
-            .collect()
     }
 
     #[test]
     fn counts_label_by_most_external_evidence() {
         use ProofEvidence::*;
         let reports = [report_of(
+            "calc",
             "f",
             vec![
                 proven_ob(&[Tier0]),
@@ -1678,7 +1695,7 @@ mod tests {
                 unknown_ob(),
             ],
         )];
-        let counts = package_proof_counts(&reports, &pkgs(&[("f", "calc")]), &BTreeSet::new());
+        let counts = package_proof_counts(&reports, &BTreeSet::new());
         assert_eq!(
             counts,
             [PackageProofCounts {
@@ -1699,15 +1716,11 @@ mod tests {
     #[test]
     fn counts_are_per_package_and_sorted() {
         let reports = [
-            report_of("b::f", vec![proven_ob(&[ProofEvidence::Tier0])]),
-            report_of("root_fn", vec![proven_ob(&[ProofEvidence::Tier0])]),
-            report_of("a::f", vec![unknown_ob()]),
+            report_of("b", "b::f", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("", "root_fn", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("a", "a::f", vec![unknown_ob()]),
         ];
-        let counts = package_proof_counts(
-            &reports,
-            &pkgs(&[("b::f", "b"), ("a::f", "a")]),
-            &BTreeSet::new(),
-        );
+        let counts = package_proof_counts(&reports, &BTreeSet::new());
         let names: Vec<_> = counts.iter().map(|c| c.package.as_str()).collect();
         assert_eq!(names, ["", "a", "b"]);
         assert_eq!(counts[0].proven_tier0, 1);
@@ -1715,63 +1728,107 @@ mod tests {
     }
 
     #[test]
-    fn trust_exempt_never_proven() {
-        // An exempt symbol is counted as exempt even if a report claims it proven.
+    fn same_symbol_in_two_packages_counts_separately() {
         let reports = [
-            report_of("ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
-            report_of("ok", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("a", "f", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("b", "f", vec![unknown_ob(), unknown_ob()]),
+        ];
+        let counts = package_proof_counts(&reports, &BTreeSet::new());
+        assert_eq!(
+            (
+                counts[0].package.as_str(),
+                counts[0].proven_tier0,
+                counts[0].unknown
+            ),
+            ("a", 1, 0)
+        );
+        assert_eq!(
+            (
+                counts[1].package.as_str(),
+                counts[1].proven_tier0,
+                counts[1].unknown
+            ),
+            ("b", 0, 2)
+        );
+    }
+
+    #[test]
+    fn trust_exempt_never_proven() {
+        // An exempt symbol is counted as exempt even if a report claims it proven, and
+        // only in its own package: the same symbol of another package is still proven.
+        let reports = [
+            report_of("calc", "ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("calc", "ok", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("other", "ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
         ];
         let exempt = BTreeSet::from([
             ("calc".to_string(), "ext".to_string()),
             ("calc".to_string(), "legacy".to_string()),
         ]);
-        let counts =
-            package_proof_counts(&reports, &pkgs(&[("ext", "calc"), ("ok", "calc")]), &exempt);
+        let counts = package_proof_counts(&reports, &exempt);
         assert_eq!(
             counts,
-            [PackageProofCounts {
-                package: "calc".into(),
-                obligations: 1,
-                proven_tier0: 1,
-                trust_exempt: 2,
-                ..PackageProofCounts::default()
-            }]
+            [
+                PackageProofCounts {
+                    package: "calc".into(),
+                    obligations: 1,
+                    proven_tier0: 1,
+                    trust_exempt: 2,
+                    ..PackageProofCounts::default()
+                },
+                PackageProofCounts {
+                    package: "other".into(),
+                    obligations: 1,
+                    proven_tier0: 1,
+                    ..PackageProofCounts::default()
+                }
+            ]
         );
     }
 
     #[test]
     fn zero_obligation_symbol_counts_nothing() {
-        let reports = [report_of("empty", vec![])];
-        assert!(
-            package_proof_counts(&reports, &pkgs(&[("empty", "calc")]), &BTreeSet::new())
-                .is_empty()
-        );
+        let reports = [report_of("calc", "empty", vec![])];
+        assert!(package_proof_counts(&reports, &BTreeSet::new()).is_empty());
     }
 
     #[test]
-    fn symbol_packages_follow_the_reports_symbols() {
-        let mut dep = parse_source(
-            "spec S { fn run(x: i64) -> i64 }\nimpl S for T { pub fn run(x: i64) -> i64 { x } }\npub fn helper() -> i64 { 1 }\n@unverified\npub fn skipped() -> i64 { 2 }\n",
-        )
+    fn reports_carry_their_files_package_and_exemptions_agree() {
+        let src = |extra: &str| format!("pub fn dup() -> i64 ens ret == 1 {{ 1 }}\n{extra}");
+        let mut a = parse_source(&src(
+            "@unverified\npub fn raw() -> i64 { 2 }\ntrusted extern \"C\" {\n    fn c_call() -> i64 ! FFI\n}\n",
+        ))
         .unwrap();
-        dep.package_id = Some("calc".into());
+        a.package_id = Some("a".into());
+        let mut b = parse_source(&src("")).unwrap();
+        b.package_id = Some("b".into());
         let root = parse_source("pub fn main() -> i64 { 0 }\n").unwrap();
-        let reports = verify_workspace(
-            &[dep.clone(), root.clone()],
-            &[],
-            &VerifierPolicy::default(),
+        let files = [a, b, root];
+        let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+        let package_of = |sym: &str| -> Vec<&str> {
+            reports
+                .iter()
+                .filter(|r| r.symbol == sym)
+                .map(|r| r.package.as_str())
+                .collect()
+        };
+        assert_eq!(package_of("dup"), ["a", "b"]);
+        assert_eq!(package_of("main"), [""]);
+        // Neither the `@unverified` function nor the extern one is reported, and each is
+        // exempt under the package of its own file.
+        assert!(package_of("raw").is_empty() && package_of("c_call").is_empty());
+        assert_eq!(
+            trust_exempt_symbols(&files),
+            BTreeSet::from([
+                ("a".to_string(), "raw".to_string()),
+                ("a".to_string(), "c_call".to_string()),
+            ])
         );
-        let map = symbol_packages(&[dep, root]);
-        for r in &reports {
-            assert!(
-                map.contains_key(&r.symbol),
-                "{} not mapped: {map:?}",
-                r.symbol
-            );
-        }
-        assert_eq!(map["main"], "");
-        assert_eq!(map["helper"], "calc");
-        assert!(!map.contains_key("skipped"));
+        let counts = package_proof_counts(&reports, &trust_exempt_symbols(&files));
+        let a_counts = counts.iter().find(|c| c.package == "a").unwrap();
+        let b_counts = counts.iter().find(|c| c.package == "b").unwrap();
+        assert_eq!((a_counts.trust_exempt, a_counts.proven()), (2, 1));
+        assert_eq!((b_counts.trust_exempt, b_counts.proven()), (0, 1));
     }
 
     #[test]

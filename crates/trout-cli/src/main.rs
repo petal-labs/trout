@@ -41,7 +41,7 @@ use trout_syntax::{
 use trout_verify::bundle::capture_certs;
 use trout_verify::{
     BundleDiagnostic, PackageProofCounts, VerificationReport, VerificationSummary,
-    export_bundle_from_certs, package_proof_counts, symbol_packages, verify_workspace,
+    export_bundle_from_certs, package_proof_counts, trust_exempt_symbols, verify_workspace,
     verify_workspace_with_bundles,
 };
 
@@ -541,15 +541,20 @@ fn cached_reports(
     ws_fp: &str,
 ) -> Option<Vec<VerificationReport>> {
     let lock = compute_spec_lock(files, &db.trust_modules, &db.policy);
-    let mut expected_syms: Vec<(String, String)> = Vec::new();
+    let mut expected_syms: Vec<(String, String, String)> = Vec::new();
     for f in files {
+        let package = f.package_id.clone().unwrap_or_default();
         for item in &f.items {
             if trout_check::verifier_skips(&item.attrs) {
                 continue;
             }
             match &item.kind {
                 TopItemKind::Fn(decl) => {
-                    expected_syms.push((decl.sig.name.clone(), lock.manifest_hash.clone()));
+                    expected_syms.push((
+                        decl.sig.name.clone(),
+                        lock.manifest_hash.clone(),
+                        package.clone(),
+                    ));
                 }
                 TopItemKind::Impl(imp) => {
                     let sp = imp.path.display_str();
@@ -566,6 +571,7 @@ fn cached_reports(
                             expected_syms.push((
                                 trout_check::callable_keys::member_symbol(imp, &decl.sig.name),
                                 sh.clone(),
+                                package.clone(),
                             ));
                         }
                     }
@@ -580,12 +586,15 @@ fn cached_reports(
     let gaps = trout_verify::spec_gaps(files);
     // Two expected symbols under one key could be answered by one cached proof: never
     // answer from the cache then.
-    let distinct: BTreeSet<&(String, String)> = expected_syms.iter().collect();
+    let distinct: BTreeSet<(&str, &str)> = expected_syms
+        .iter()
+        .map(|(sym, shash, _)| (sym.as_str(), shash.as_str()))
+        .collect();
     if expected_syms.is_empty() || !gaps.is_empty() || distinct.len() != expected_syms.len() {
         return None;
     }
     let mut reports = Vec::with_capacity(expected_syms.len());
-    for (sym, shash) in expected_syms {
+    for (sym, shash, package) in expected_syms {
         let (status, obligations) = db.load_cached_verified_symbol(&sym, &shash, ws_fp)?;
         reports.push(VerificationReport {
             symbol: sym,
@@ -593,6 +602,7 @@ fn cached_reports(
             obligations: trout_verify::cache::decode_obligations(&obligations)?,
             overall: status,
             spec_gap: None,
+            package,
         });
     }
     Some(reports)
@@ -1360,15 +1370,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     }
 
     let summary = VerificationSummary::from_reports(&reports);
-    // `@unverified` functions and trusted FFI are what the registry's trust summary counts
-    // as exemptions; the checker's audit names the package of a dependency's entry.
-    let trust_exempt: BTreeSet<(String, String)> = checked
-        .trust_audit
-        .iter()
-        .filter(|e| matches!(e.kind.as_str(), "trusted_ffi" | "unverified"))
-        .map(|e| (e.package.clone().unwrap_or_default(), e.symbol.clone()))
-        .collect();
-    let package_counts = package_proof_counts(&reports, &symbol_packages(&files), &trust_exempt);
+    // `@unverified` functions and trusted FFI have no report: they count as exempt, under
+    // the package of their own file, as each report's `package` is.
+    let package_counts = package_proof_counts(&reports, &trust_exempt_symbols(&files));
 
     if json {
         let mut root = BTreeMap::new();
