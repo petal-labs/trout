@@ -559,7 +559,7 @@ mod tests {
                     prove_tier1(UNSAT_VC, "sha256:test", &policy())
                 })
             });
-            assert!(status.is_proven(), "{status:?}");
+            assert!(status.is_proven(), "expected proof status to be proven");
             assert_eq!(source, Some(ProofEvidence::LocalTier1));
             remove_fake_cvc5(dir);
 
