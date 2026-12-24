@@ -44,6 +44,10 @@ pub fn compile_mir_to_object_for_target(
     if target == TargetProfile::LINUX_X64 {
         clang.arg("-fPIC");
     }
+    if target.is_wasi() {
+        // Clang expands the profile's wasm32-wasip1 spelling to wasm32-unknown-wasip1.
+        clang.arg("-Wno-override-module");
+    }
     if lto == LtoMode::Thin {
         clang.arg("-flto=thin");
     }
