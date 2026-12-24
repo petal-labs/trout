@@ -1218,6 +1218,89 @@ fn add_ignores_shipped_proofs_of_registry_packages() {
     assert!(!lock_path(&manifest).exists(), "trout.lock written");
 }
 
+/// `verify --locked` or `build --locked` of a lock pinning a refuted registry package.
+fn locked_run_over_refuted(base: &Path, reg: &Registry, manifest: &Path, cmd: &str) -> Output {
+    let m = manifest.to_str().unwrap();
+    trout(
+        &[cmd, "--locked", m],
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &base.join(format!("cache-{cmd}")),
+    )
+}
+
+#[test]
+fn verify_and_build_locked_ignore_shipped_proofs_of_registry_packages() {
+    if skip_in_release("verify_and_build_locked_ignore_shipped_proofs_of_registry_packages") {
+        return;
+    }
+    let symbol = qualified_pkg_symbol("trout-http", "f");
+    let base = fresh_dir("locked-bundle");
+    let mut f = fixture();
+    let bundle = forged_bundle("trout-http", "0.3.0", REFUTED_SRC);
+    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, vec![bundle]);
+    publish_archive(&mut f, "trout-http", "0.3.0", &[], built, &[], |_| {});
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    seed_lock(&f, &reg, &manifest, &base.join("seed-cache"));
+
+    let out = locked_run_over_refuted(&base, &reg, &manifest, "verify");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "a shipped proof stood in for `verify`:\n{stdout}"
+    );
+    assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
+
+    let out = locked_run_over_refuted(&base, &reg, &manifest, "build");
+    assert!(
+        !out.status.success(),
+        "a shipped proof stood in for `build`:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains(&format!("`{symbol}` is `refuted`")),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn proofs_planted_in_the_source_cache_are_ignored() {
+    if skip_in_release("proofs_planted_in_the_source_cache_are_ignored") {
+        return;
+    }
+    let symbol = qualified_pkg_symbol("trout-http", "f");
+    let base = fresh_dir("planted-bundle");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", REFUTED_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let cache = base.join("cache");
+    seed_lock(&f, &reg, &manifest, &cache);
+    let entries = src_entries(&cache);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let proofs = cache.join("registry/src").join(&entries[0]).join("proofs");
+    fs::create_dir_all(&proofs).unwrap();
+    let planted = forged_bundle("trout-http", "0.3.0", REFUTED_SRC);
+    fs::write(proofs.join("f.alethe"), planted.contents).unwrap();
+
+    let m = manifest.to_str().unwrap();
+    let out = trout(
+        &["verify", "--locked", m],
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &cache,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success(),
+        "a planted proof stood in for local verification:\n{stdout}"
+    );
+    assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
+}
+
 #[test]
 fn remove_with_lying_registry_record_changes_nothing() {
     if skip_in_release("remove_with_lying_registry_record_changes_nothing") {

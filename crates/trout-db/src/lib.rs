@@ -30,6 +30,21 @@ pub struct DbMetrics {
     pub layout_cache_hits: usize,
 }
 
+/// The package directories whose shipped `proofs/*.alethe` the bundle checker may read.
+///
+/// Registry packages are never included: their local verification is authoritative and
+/// their shipped proofs (and anything planted in their source-cache directory) are never
+/// used to discharge an obligation.
+pub fn bundle_package_roots(
+    packages: &BTreeMap<String, trout_check::pkg::ResolvedPackage>,
+) -> BTreeMap<String, PathBuf> {
+    packages
+        .iter()
+        .filter(|(_, pkg)| pkg.registry.is_none())
+        .map(|(name, pkg)| (name.clone(), pkg.root_dir.clone()))
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct TroutDb {
     sources: BTreeMap<String, String>,
@@ -126,11 +141,7 @@ impl TroutDb {
         self.policy = proj.manifest.verifier_policy();
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
-        self.package_roots = proj
-            .packages
-            .iter()
-            .map(|(name, pkg)| (name.clone(), pkg.root_dir.clone()))
-            .collect();
+        self.package_roots = bundle_package_roots(&proj.packages);
         self.parsed.clear();
         self.sources.clear();
         self.source_roots.clear();

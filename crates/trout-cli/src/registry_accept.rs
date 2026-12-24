@@ -117,8 +117,7 @@ pub(crate) fn accept_resolution(
         if in_db.is_empty() {
             continue;
         }
-        verify_registry_packages(db, &in_db, &registry_pkgs, &ws.packages)
-            .map_err(AcceptError::Coded)?;
+        verify_registry_packages(db, &in_db, &ws.packages).map_err(AcceptError::Coded)?;
         pending.retain(|name| !in_db.contains(name));
     }
     ensure_none_pending(&pending).map_err(AcceptError::Coded)?;
@@ -197,11 +196,11 @@ fn ensure_none_pending(pending: &BTreeSet<&str>) -> Result<(), ManifestError> {
 
 /// Runs the local verifier over `db` and fails unless every obligation-bearing function of
 /// the registry packages `pkgs` has a proven report. Shipped proofs of registry packages
-/// (`proofs/*.alethe`) are never used: their roots are left out of bundle checking.
+/// (`proofs/*.alethe`) are never used: `TroutDb` leaves their roots out of bundle checking
+/// (`trout_db::bundle_package_roots`).
 fn verify_registry_packages(
     db: &mut TroutDb,
     pkgs: &BTreeSet<&str>,
-    registry_pkgs: &BTreeSet<&str>,
     packages: &BTreeMap<String, ResolvedPackage>,
 ) -> Result<(), ManifestError> {
     let files = db.files();
@@ -228,8 +227,6 @@ fn verify_registry_packages(
         .collect();
     let obligations =
         registry_obligations(&files, pkgs, &trusted_unverified, &declared_unverified)?;
-    db.package_roots
-        .retain(|name, _| !registry_pkgs.contains(name.as_str()));
     let reports = crate::verify_with_cache(db);
     check_coverage(&obligations, &reports)
 }
