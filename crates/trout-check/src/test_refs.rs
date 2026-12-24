@@ -169,14 +169,18 @@ fn scan_expr(
     let local = |name: &str, set: &BTreeSet<(Option<String>, String)>| {
         set.contains(&(pkg.map(str::to_string), name.to_string()))
     };
+    // Graph-wide, only a full package-qualified name matches: a bare name or a last
+    // segment matches only the caller's own package's test items, so a test name in one
+    // package never breaks another package's locals, fields or functions.
+    let qualified = |name: &str| name.starts_with("pkg__");
     let target = match &e.kind {
-        ExprKind::Ident(n) if tests.fns.contains(n) || local(n, &tests.names) => Some(n.clone()),
+        ExprKind::Ident(n) if (qualified(n) && tests.fns.contains(n)) || local(n, &tests.names) => {
+            Some(n.clone())
+        }
         ExprKind::Path(p) => {
             let d = p.display_str();
             let last = p.last_ident();
-            (tests.fns.contains(&d)
-                || tests.paths.contains(&d)
-                || tests.fns.contains(last)
+            ((qualified(&d) && (tests.fns.contains(&d) || tests.paths.contains(&d)))
                 || local(last, &tests.names))
             .then_some(d)
         }
@@ -316,6 +320,24 @@ mod tests {
             .filter(|d| d.code == "E0318")
             .collect();
         assert_eq!(errs.len(), 1, "{errs:?}");
+    }
+
+    #[test]
+    fn a_consumer_test_name_never_matches_inside_a_dependency() {
+        let mut dep = parse_source(
+            "struct S {\n    v: i64,\n}\n\nimpl S {\n    fn make() -> i64 {\n        1\n    }\n}\n\n\
+             pub fn f(make: i64) -> i64 {\n    S::make() + make\n}\n",
+        )
+        .unwrap();
+        dep.package_id = Some("a".into());
+        let mut app = parse_source("@test\nfn make() -> i64 {\n    2\n}\n").unwrap();
+        app.package_id = Some("app".into());
+        let errs: Vec<_> = check_workspace(&[dep, app], &[], CheckOptions::default())
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.code == "E0318")
+            .collect();
+        assert!(errs.is_empty(), "{errs:?}");
     }
 
     #[test]
