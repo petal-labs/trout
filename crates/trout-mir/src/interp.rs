@@ -535,7 +535,7 @@ impl<'a> Machine<'a> {
                     MirStmt::PrintF64 { val } => {
                         let v = eval_op(val, &env)?.as_f64()?;
                         // Matches C `printf("%.6g\n", v)` formatting used by native runtime shim!
-                        self.line(format_f64_compat(v).into_bytes());
+                        self.line(trout_runtime::compiled_abi::format_f64(v).into_bytes());
                     }
                     MirStmt::PrintStr { text } => {
                         self.line(text.as_bytes().to_vec());
@@ -587,17 +587,6 @@ impl<'a> Machine<'a> {
                 MirTerminator::ReturnVal(op) => return eval_op(op, &env),
             }
         }
-    }
-}
-
-fn format_f64_compat(v: f64) -> String {
-    if v == 0.0 {
-        return "0".to_string();
-    }
-    if v.fract() == 0.0 && v.abs() < 1e6 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
     }
 }
 

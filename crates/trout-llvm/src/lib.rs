@@ -85,25 +85,48 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     let _ = writeln!(out, "target datalayout = \"{}\"", target.llvm_datalayout);
     let _ = writeln!(out, "%struct.TroutStackPool = type {{ ptr, i64, i64 }}");
     let _ = writeln!(out, "%struct.TroutSliceRes = type {{ i64, ptr, i64 }}");
+    if target.is_freestanding_wasm() && !mir.functions.is_empty() {
+        // ThinLTO resolves symbol liveness before wasm-export-name is applied.
+        let exports = mir
+            .functions
+            .iter()
+            .map(|f| format!("ptr @{}", f.export_name))
+            .collect::<Vec<_>>();
+        let _ = writeln!(
+            out,
+            "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"",
+            exports.len(),
+            exports.join(", ")
+        );
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "declare void @llvm.assume(i1 noundef)");
     if target == TargetProfile::MACOS_ARM64 {
         let _ = writeln!(out, "declare void @trout_rt_probe_stack(i64)");
     }
-    if mir.uses_print_i64() {
-        let _ = writeln!(out, "declare void @trout_rt_print_i64(i64)");
-    }
-    if mir.uses_print_f64() {
-        let _ = writeln!(out, "declare void @trout_rt_print_f64(double)");
-    }
-    if mir.uses_print_str() {
-        let _ = writeln!(out, "declare void @trout_rt_print_str(ptr)");
-    }
-    if mir.uses_print_bytes() {
-        let _ = writeln!(out, "declare void @trout_rt_print_bytes(ptr, i64)");
+    for (used, name, params) in [
+        (mir.uses_print_i64(), "print_i64", "i64"),
+        (mir.uses_print_f64(), "print_f64", "double"),
+        (mir.uses_print_str(), "print_str", "ptr"),
+        (mir.uses_print_bytes(), "print_bytes", "ptr, i64"),
+    ] {
+        if used {
+            let _ = write!(out, "declare void @trout_rt_{name}({params})");
+            if target.is_freestanding_wasm() {
+                let _ = write!(
+                    out,
+                    r#" "wasm-import-module"="trout" "wasm-import-name"="{name}""#
+                );
+            }
+            let _ = writeln!(out);
+        }
     }
     if mir.uses_trap() {
-        let _ = writeln!(out, "declare void @trout_rt_trap(i64)");
+        if target.is_freestanding_wasm() {
+            let _ = writeln!(out, "declare void @llvm.trap()");
+        } else {
+            let _ = writeln!(out, "declare void @trout_rt_trap(i64)");
+        }
     }
     for ext in &mir.extern_fns {
         let ps: Vec<&str> = ext.params.iter().map(|t| mir_ty_to_llvm(*t)).collect();
@@ -447,7 +470,7 @@ fn emit_fn(
                     let val = next_tmp();
                     let _ = writeln!(
                         out,
-                        "  {gep} = getelementptr inbounds ptr, ptr {bptr}, i64 {i}"
+                        "  {gep} = getelementptr inbounds i64, ptr {bptr}, i64 {i}"
                     );
                     let _ = writeln!(out, "  {val} = load ptr, ptr {gep}, align 8");
                     let _ = writeln!(out, "  store ptr {val}, ptr %{dst}.slot, align 8");
@@ -463,7 +486,7 @@ fn emit_fn(
                     let gep = next_tmp();
                     let _ = writeln!(
                         out,
-                        "  {gep} = getelementptr inbounds ptr, ptr {bptr}, i64 {i}"
+                        "  {gep} = getelementptr inbounds i64, ptr {bptr}, i64 {i}"
                     );
                     let _ = writeln!(out, "  store ptr {v}, ptr {gep}, align 8");
                 }
@@ -540,7 +563,11 @@ fn emit_fn(
                     let _ = writeln!(out, "  call void @trout_rt_print_bytes(ptr {p}, i64 {n})");
                 }
                 MirStmt::Trap { code } => {
-                    let _ = writeln!(out, "  call void @trout_rt_trap(i64 {code})");
+                    if target.is_freestanding_wasm() {
+                        let _ = writeln!(out, "  call void @llvm.trap()");
+                    } else {
+                        let _ = writeln!(out, "  call void @trout_rt_trap(i64 {code})");
+                    }
                 }
                 MirStmt::LayoutOfI64 { dst, len } => {
                     let n = load_operand(out, len, &mfn.locals, &mut next_tmp);

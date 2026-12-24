@@ -60,3 +60,35 @@ Target sysroot and runtime archive discovery follows deterministic precedence:
 - The compiler cross-compiles its embedded `entry.c` stub using freestanding `clang -target <triple> -ffreestanding [-fPIC] -c` (requiring no target C headers on the host) and invokes `clang --target=<triple> --ld-path=<lld>` with `--sysroot` + `--gcc-toolchain` (Linux ELF) or `-isysroot` (Darwin Mach-O).
 - When `--lto=thin` bitcode cannot be consumed directly by a mismatched host `clang` / cross `lld` pair, `trout-llvm` lowers the bitcode to a target native object (`clang -O3 -target <triple> -x ir -c`) and completes the `lld` link transparently.
 - `trout doctor [--json]` reports `lld` (`ld.lld` / `ld64.lld`) availability and all installed `~/.trout/sysroots/<triple>` bundles under `cross_linking`.
+
+## 3. WebAssembly targets
+
+`wasm32-wasip1` produces a WASI Preview 1 command. Its CRT exports `_start` and calls the entry stub for Trout's `fn main()`. `wasm32-unknown-unknown` produces a freestanding library with exported linear `memory`. The host calls its functions directly. Both targets use the LLVM backend.
+
+Linear-memory pointers have size and alignment 4 (`p:32:32`). MIR indexes aggregate slots in **8-byte words**, including slots holding pointers. Stack alignment is 16 bytes. Trout `usize` and `i64` remain 64-bit, and `f64` retains strict IEEE-754 semantics. Both targets use the existing verifier arithmetic profile.
+
+### Freestanding host ABI
+
+A function's internal linkage symbol retains its `trout_` prefix. The compiler strips one leading `trout_` from its WebAssembly export name through LLVM's `wasm-export-name`. For example, `trout_add` exports as `add` and `trout_main` as `main`. A freestanding library may omit `main`. Wasm `i64` values cross the JavaScript boundary as `BigInt`.
+
+Printing imports functions from module `trout`. Each import returns void and writes a line. A pure compute module can have an empty import table. An assertion failure executes Wasm `unreachable` and traps in the caller.
+
+| Import | Arguments | Value |
+| --- | --- | --- |
+| `print_i64` | `i64` | Signed 64-bit integer |
+| `print_f64` | `f64` | IEEE-754 binary64. The Trout runner prints six significant digits with C `%.6g` conventions. |
+| `print_str` | `i32` | Offset of a NUL-terminated UTF-8 string in exported memory |
+| `print_bytes` | `i32, i64` | Linear-memory offset and byte count. Embedded zero bytes are data. |
+
+### Runtime capabilities
+
+| Capability | Native Linux / macOS | WASI Preview 1 | Freestanding |
+| --- | --- | --- | --- |
+| Integers, strict floats, fixed stack pools and slices | Yes | Yes | Yes |
+| UTF-8 helpers, typed pools, virtual pool allocation, float runtime helpers | Native runtime | WASI runtime archive | Freestanding runtime archive |
+| Stdio and files | OS streams and files | WASI streams and preopened directories | Host print imports. No ambient filesystem. |
+| Clock and entropy outside simulation | OS clock and entropy | Monotonic clock reads. Live timer waits and host entropy report failure. | Host clock and entropy unavailable |
+| Seeded virtual time, RNG, filesystem and sockets in `@sim_test` | Yes | Yes | Use WASI for the CLI simulation harness |
+| Live TCP/UDP and the OS reactor | Yes | Unsupported | Unsupported |
+
+Wasm virtual pools use zeroed linear-memory allocations with scope-based cleanup. The compiler can link freestanding compute and print modules without a C sysroot or Trout runtime archive. WASI commands link the target archive, command CRT and libc. The CLI reference describes installation and the runner selection order. [WebAssembly CLI workflow](cli.md#webassembly)

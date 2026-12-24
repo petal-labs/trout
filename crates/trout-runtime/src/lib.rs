@@ -4,9 +4,11 @@ pub mod async_sim;
 pub mod compiled_abi;
 pub mod ffi;
 mod network;
+#[cfg(not(target_family = "wasm"))]
 pub mod os_runtime;
 pub mod pool_table;
 pub mod pools;
+#[cfg(not(target_family = "wasm"))]
 mod reactor;
 mod scheduler;
 mod services;
@@ -21,6 +23,7 @@ pub use async_sim::{
     SimRuntime, SimTrace, TaskPool, run_canonical_planner_sim,
 };
 pub use ffi::{FfiBoundaryViolation, call_quarantined_ffi};
+#[cfg(not(target_family = "wasm"))]
 pub use os_runtime::{OsRuntime, OsTrace};
 pub use pools::{
     ArenaPool, DetachedHandle, DetachedIdx, DetachedSpan, PoolFull, PoolIdGen, SlicePool,
@@ -196,6 +199,7 @@ mod tests {
         assert_eq!(bad_ens.unwrap_err().clause, "ens");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn os_runtime_real_loopback_tcp_retry_and_success() {
         use std::io::{Read, Write};
@@ -249,6 +253,7 @@ mod tests {
         let _ = srv.join();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn os_runtime_real_loopback_tcp_eager_cancel_and_completion_before_reclaim() {
         use std::io::{Read, Write};
@@ -297,6 +302,7 @@ mod tests {
         let _ = srv.join();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn os_runtime_real_loopback_tcp_deadline_exceeded_cancels_and_reclaims() {
         use std::io::Read;
@@ -331,6 +337,7 @@ mod tests {
         let _ = srv.join();
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn os_runtime_drives_compiled_scope_state_machine_over_real_tcp() {
         use std::io::{Read, Write};

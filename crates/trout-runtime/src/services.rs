@@ -5,15 +5,20 @@ use crate::{
     scheduler::{Scope, Wait},
     standard_io::Op,
 };
-use std::{
-    fs::File,
-    io::{self, Read},
-    time::Instant,
-};
+use std::io;
+
+#[derive(Debug)]
+enum Clock {
+    Sim,
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    Host(std::time::Instant),
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    Unavailable,
+}
 
 #[derive(Debug)]
 pub(crate) struct Services {
-    epoch: Option<Instant>,
+    clock: Clock,
     pub now_ms: u64,
     pub rng: SimRng,
     pub trace: Vec<String>,
@@ -25,7 +30,10 @@ pub(crate) struct Services {
 impl Default for Services {
     fn default() -> Self {
         Self {
-            epoch: Some(Instant::now()),
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            clock: Clock::Host(std::time::Instant::now()),
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            clock: Clock::Unavailable,
             ..Self::seeded(0)
         }
     }
@@ -33,7 +41,7 @@ impl Default for Services {
 impl Services {
     pub fn seeded(seed: u64) -> Self {
         Self {
-            epoch: None,
+            clock: Clock::Sim,
             now_ms: 0,
             rng: SimRng::seeded(seed),
             trace: Vec::new(),
@@ -44,7 +52,7 @@ impl Services {
         }
     }
     pub fn is_sim(&self) -> bool {
-        self.epoch.is_none()
+        matches!(self.clock, Clock::Sim)
     }
     pub fn record(&mut self, event: impl FnOnce() -> String) {
         if self.is_sim() {
@@ -52,9 +60,13 @@ impl Services {
         }
     }
     pub fn millis(&self) -> i64 {
-        self.epoch
-            .map_or(self.now_ms as u128, |at| at.elapsed().as_millis())
-            .min(i64::MAX as u128) as i64
+        match self.clock {
+            Clock::Sim => self.now_ms.min(i64::MAX as u64) as i64,
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            Clock::Host(at) => at.elapsed().as_millis().min(i64::MAX as u128) as i64,
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            Clock::Unavailable => -1,
+        }
     }
     pub fn clock_now(&mut self) -> i64 {
         let now = self.millis();
@@ -82,11 +94,19 @@ impl Services {
                     trout_kernel::sha256_prefixed(buf)
                 )
             });
-        } else if File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(buf))
-            .is_err()
-        {
+        } else {
+            #[cfg(target_family = "wasm")]
             return -1;
+            #[cfg(not(target_family = "wasm"))]
+            {
+                use std::{fs::File, io::Read};
+                if File::open("/dev/urandom")
+                    .and_then(|mut f| f.read_exact(buf))
+                    .is_err()
+                {
+                    return -1;
+                }
+            }
         }
         buf.len() as i64
     }

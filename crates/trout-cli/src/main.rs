@@ -8,6 +8,7 @@ mod publish_cmd;
 mod registry_cmd;
 mod setup_cmd;
 mod spec_lock;
+mod wasm_run;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -117,14 +118,14 @@ fn print_usage() {
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
-         \x20 trout run [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
-         \x20 trout test [--trace] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout test [--trace] [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout doc [--format html|markdown] [-o DIR] [--no-verify] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout doctor [--require-cvc5] [--json]\n\
          \x20 trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n\
-         \x20 trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
+         \x20 trout setup sysroot <TRIPLE> [--bundle DIR | [--sysroot DIR] --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
          \x20 trout guide [topic] [--json]\n\
          \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
          \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
@@ -1274,6 +1275,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut backend = "cranelift".to_string();
+    let mut explicit_backend = None;
     let mut lto = LtoMode::None;
     let mut build_bin = false;
     let mut requested_target = None;
@@ -1310,6 +1312,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             "--backend" => {
                 i += 1;
                 if let Some(b) = args.get(i) {
+                    explicit_backend = Some(b.as_str());
                     backend = b.clone();
                 } else {
                     eprintln!("error: `--backend` requires `cranelift` or `llvm`");
@@ -1402,14 +1405,23 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    match native::wasm_backend(target, explicit_backend) {
+        Ok(Some(selected)) => backend = selected.to_owned(),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     let is_foreign_target = TargetProfile::host().ok() != Some(target);
-    let resolved_cross = if build_bin
+    let native_cross = if build_bin
+        && !target.is_wasm()
         && (is_foreign_target
             || cross_opts.sysroot.is_some()
             || cross_opts.runtime_archive.is_some()
             || cross_opts.linker.is_some())
     {
-        match native::resolve_cross_target_link(target, &cross_opts) {
+        match native::resolve_cross_target_link(target, &cross_opts, true) {
             Ok(cfg) => Some(cfg),
             Err(error) => {
                 eprintln!("error: {error}");
@@ -1461,6 +1473,34 @@ fn cmd_build(args: &[String]) -> ExitCode {
             eprintln!("MIR lowering error: {}", e.message);
             return ExitCode::FAILURE;
         }
+    };
+
+    let mut main_ret = MirType::Unit;
+    if build_bin && !target.is_freestanding_wasm() {
+        let Some(main) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {
+            eprintln!("error: `trout build --bin` requires a `fn main()` entry point");
+            return ExitCode::FAILURE;
+        };
+        if target.is_wasi() && !main.params.is_empty() {
+            eprintln!("error: the WASI command entry point `fn main()` must take no arguments");
+            return ExitCode::FAILURE;
+        }
+        main_ret = main.ret_ty;
+    }
+    let resolved_cross = if build_bin && target.is_wasm() {
+        match native::resolve_cross_target_link(
+            target,
+            &cross_opts,
+            native::requires_target_runtime(target, &mir),
+        ) {
+            Ok(cfg) => Some(cfg),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        native_cross
     };
 
     if emit_ir && !build_bin && out_path.is_none() && backend == "llvm" {
@@ -1533,14 +1573,16 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     let (artifact_kind, final_path_str, final_size) = if build_bin {
-        let Some(main_fn) = mir.functions.iter().find(|f| f.export_name == "trout_main") else {
-            eprintln!("error: `trout build --bin` requires a `fn main()` entry point");
-            return ExitCode::FAILURE;
-        };
-        let bin_out = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
+        let bin_out = out_path.unwrap_or_else(|| {
+            if target.executable_extension.is_empty() {
+                PathBuf::from("a.out")
+            } else {
+                PathBuf::from("a").with_extension(target.executable_extension)
+            }
+        });
         let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
         if let Err(e) = native::link_program_for_target(
-            main_fn.ret_ty,
+            main_ret,
             target,
             &obj_bytes,
             lto,
@@ -1600,54 +1642,132 @@ fn cmd_build(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_run(args: &[String]) -> ExitCode {
-    let mut backend = "cranelift".to_string();
-    let mut allow_unverified = false;
-    let mut json = false;
-    let mut resolve_opts = ResolveOptions::default();
-    let mut paths = Vec::new();
+struct ExecutionOptions {
+    backend: String,
+    target: TargetProfile,
+    cross: native::CrossBuildOptions,
+    paths: Vec<String>,
+    resolve: ResolveOptions,
+    allow_unverified: bool,
+    json: bool,
+    seed: u64,
+    trace: bool,
+}
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--offline" => resolve_opts.offline = true,
-            "--locked" => resolve_opts.locked = true,
-            "--package" | "-p" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    resolve_opts.target_package = Some(p.clone());
-                } else {
-                    eprintln!("error: `--package` requires a workspace member name");
-                    return ExitCode::FAILURE;
+impl ExecutionOptions {
+    fn parse(args: &[String], testing: bool) -> Result<Self, String> {
+        let mut paths = Vec::new();
+        let mut resolve = ResolveOptions {
+            include_dev_deps: testing,
+            ..ResolveOptions::default()
+        };
+        let mut cross = native::CrossBuildOptions::default();
+        let mut triple = None;
+        let mut explicit_backend = None;
+        let mut backend = "cranelift";
+        let mut allow_unverified = false;
+        let mut json = false;
+        let mut trace = false;
+        let mut seed = 0xA1B2_C3D4;
+        let mut args = args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            let mut value = |expected: &str| {
+                args.next()
+                    .ok_or_else(|| format!("`{arg}` requires {expected}"))
+            };
+            match arg {
+                "--offline" => resolve.offline = true,
+                "--locked" => resolve.locked = true,
+                "--package" | "-p" => {
+                    resolve.target_package = Some(value("a workspace member name")?.into())
                 }
-            }
-            "--backend" => {
-                i += 1;
-                if let Some(b) = args.get(i) {
-                    backend = b.clone();
-                } else {
-                    eprintln!("error: `--backend` requires `cranelift` or `llvm`");
-                    return ExitCode::FAILURE;
+                "--manifest" => paths.push(value("a path to trout.toml")?.into()),
+                "--target" => triple = Some(value("a target triple")?),
+                "--sysroot" => cross.sysroot = Some(value("a directory")?.into()),
+                "--runtime-archive" => {
+                    cross.runtime_archive = Some(value("an archive path")?.into())
                 }
-            }
-            "--release" => backend = "llvm".to_string(),
-            "--allow-unverified" => allow_unverified = true,
-            "--json" => json = true,
-            "--manifest" => {
-                i += 1;
-                if let Some(m) = args.get(i) {
-                    paths.push(m.clone());
-                } else {
-                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
-                    return ExitCode::FAILURE;
+                "--linker" => cross.linker = Some(value("a linker path")?.into()),
+                "--backend" => {
+                    backend = value("`cranelift` or `llvm`")?;
+                    explicit_backend = Some(backend);
                 }
+                "--release" => backend = "llvm",
+                "--allow-unverified" => allow_unverified = true,
+                "--json" => json = true,
+                "--trace" if testing => trace = true,
+                "--seed" if testing => seed = parse_seed_u64(value("a u64 (decimal or 0x hex)")?)?,
+                path => paths.push(path.to_string()),
             }
-            other => paths.push(other.to_string()),
         }
-        i += 1;
+        let target = triple.map_or_else(TargetProfile::host, TargetProfile::for_triple)?;
+        if !target.is_wasm() && TargetProfile::host().ok() != Some(target) {
+            return Err(format!(
+                "cannot execute {} on this host; use trout build for a cross-compiled native binary",
+                target.triple
+            ));
+        }
+        backend = native::wasm_backend(target, explicit_backend)?.unwrap_or(backend);
+        if !matches!(backend, "cranelift" | "llvm") {
+            return Err(format!(
+                "unknown backend `{backend}` (expected `cranelift` or `llvm`)"
+            ));
+        }
+        Ok(Self {
+            target,
+            backend: backend.into(),
+            cross,
+            paths,
+            resolve,
+            allow_unverified,
+            json,
+            seed,
+            trace,
+        })
     }
 
-    let mut db = match load_db_with_options(&paths, &resolve_opts) {
+    fn compile(&self, mir: &trout_mir::MirModule, dir: &Path) -> Result<Vec<u8>, String> {
+        if self.backend == "llvm" {
+            compile_llvm_for_target(mir, dir, LtoMode::None, self.target)
+                .map(|a| a.object_bytes)
+                .map_err(|e| e.to_string())
+        } else {
+            compile_mir_to_object(mir)
+                .map(|a| a.object_bytes)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn link_config(
+        &self,
+        mir: &trout_mir::MirModule,
+    ) -> Result<Option<native::ResolvedTargetLink>, String> {
+        if self.target.is_wasm()
+            || self.cross.sysroot.is_some()
+            || self.cross.runtime_archive.is_some()
+            || self.cross.linker.is_some()
+        {
+            native::resolve_cross_target_link(
+                self.target,
+                &self.cross,
+                native::requires_target_runtime(self.target, mir),
+            )
+            .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn cmd_run(args: &[String]) -> ExitCode {
+    let options = match ExecutionOptions::parse(args, false) {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut db = match load_db_with_options(&options.paths, &options.resolve) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1656,7 +1776,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let files = db.files();
     let checked = db.check(CheckOptions {
-        strict_verify: !allow_unverified,
+        strict_verify: !options.allow_unverified,
     });
     if !checked.diagnostics.is_empty() {
         for d in &checked.diagnostics {
@@ -1668,7 +1788,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let reports = verify_with_cache(&mut db);
     let mut proven = BTreeMap::new();
     for r in &reports {
-        if !r.overall.is_proven() && !allow_unverified {
+        if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(
                 "error: refusing to run unverified program — `{}` is `{}`",
                 r.symbol,
@@ -1702,36 +1822,55 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
 
     let compile_start = Instant::now();
-    let obj_bytes = match backend.as_str() {
-        "cranelift" => match compile_mir_to_object(&mir) {
-            Ok(a) => a.object_bytes,
+    let target = options.target;
+    let runner = if target.is_wasm() {
+        if !main_fn.params.is_empty()
+            || !matches!(main_ret_ty, MirType::Unit | MirType::I64 | MirType::Bool)
+        {
+            eprintln!("error: main must take no arguments and return unit or an integer exit code");
+            return ExitCode::FAILURE;
+        }
+        match wasm_run::Runner::discover(target) {
+            Ok(runner) => Some(runner),
             Err(e) => {
-                eprintln!("{e}");
+                eprintln!("error: {e}");
                 return ExitCode::FAILURE;
             }
-        },
-        "llvm" => match compile_mir_to_o3_object(&mir, &tmp) {
-            Ok(a) => a.object_bytes,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        other => {
-            eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
+        }
+    } else {
+        None
+    };
+    let config = match options.link_config(&mir) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
-
-    let bin_path = tmp.join("program");
-    let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
-    if let Err(e) = native::link_program(
+    let obj_bytes = match options.compile(&mir, &tmp) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let bin_path = tmp
+        .join("program")
+        .with_extension(target.executable_extension);
+    let opt_flag = if options.backend == "llvm" {
+        "-O3"
+    } else {
+        "-O0"
+    };
+    if let Err(e) = native::link_program_for_target(
         main_ret_ty,
+        target,
         &obj_bytes,
         LtoMode::None,
         opt_flag,
         &bin_path,
         &tmp,
+        config.as_ref(),
     ) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -1739,7 +1878,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let compile_us = compile_start.elapsed().as_micros() as i128;
 
     let run_start = Instant::now();
-    let exec = Command::new(&bin_path).output();
+    let exec = match runner {
+        Some(runner) => runner.execute(&bin_path, "main", &[]),
+        None => Command::new(&bin_path).output(),
+    };
     let run_us = run_start.elapsed().as_micros() as i128;
 
     let exec = match exec {
@@ -1750,22 +1892,34 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
     let exit_code = exec.status.code().unwrap_or(1);
-    let stdout_str = String::from_utf8_lossy(&exec.stdout).to_string();
-    let stderr_str = String::from_utf8_lossy(&exec.stderr).to_string();
 
-    if json {
+    if options.json {
         let mut obj = BTreeMap::new();
-        obj.insert("backend".into(), JsonVal::Str(backend));
+        obj.insert("backend".into(), JsonVal::Str(options.backend));
+        if target.is_wasm() {
+            obj.insert("target".into(), JsonVal::Str(target.triple.into()));
+        }
         obj.insert("exit_code".into(), JsonVal::Int(exit_code as i128));
         obj.insert("compile_us".into(), JsonVal::Int(compile_us));
         obj.insert("run_us".into(), JsonVal::Int(run_us));
-        obj.insert("stdout".into(), JsonVal::Str(stdout_str));
-        obj.insert("stderr".into(), JsonVal::Str(stderr_str));
+        obj.insert(
+            "stdout".into(),
+            JsonVal::Str(String::from_utf8_lossy(&exec.stdout).into_owned()),
+        );
+        obj.insert(
+            "stderr".into(),
+            JsonVal::Str(String::from_utf8_lossy(&exec.stderr).into_owned()),
+        );
         println!("{}", JsonVal::Object(obj).to_pretty_string());
     } else {
-        print!("{stdout_str}");
-        if !stderr_str.is_empty() {
-            eprint!("{stderr_str}");
+        use std::io::Write;
+        if let Err(e) = io::stdout()
+            .lock()
+            .write_all(&exec.stdout)
+            .and_then(|()| io::stderr().lock().write_all(&exec.stderr))
+        {
+            eprintln!("error forwarding program output: {e}");
+            return ExitCode::FAILURE;
         }
     }
 
@@ -1782,73 +1936,18 @@ fn parse_seed_u64(raw: &str) -> Result<u64, String> {
 }
 
 fn cmd_test(args: &[String]) -> ExitCode {
-    let mut backend = "cranelift".to_string();
-    let mut seed: u64 = 0xA1B2_C3D4;
-    let mut allow_unverified = false;
-    let mut json = false;
-    let mut trace = false;
-    let mut resolve_opts = ResolveOptions {
-        include_dev_deps: true,
-        ..ResolveOptions::default()
-    };
-    let mut paths = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--offline" => resolve_opts.offline = true,
-            "--locked" => resolve_opts.locked = true,
-            "--package" | "-p" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    resolve_opts.target_package = Some(p.clone());
-                } else {
-                    eprintln!("error: `--package` requires a workspace member name");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--backend" => {
-                i += 1;
-                if let Some(b) = args.get(i) {
-                    backend = b.clone();
-                } else {
-                    eprintln!("error: `--backend` requires `cranelift` or `llvm`");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--release" => backend = "llvm".to_string(),
-            "--allow-unverified" => allow_unverified = true,
-            "--json" => json = true,
-            "--trace" => trace = true,
-            "--seed" => {
-                i += 1;
-                let Some(raw) = args.get(i) else {
-                    eprintln!("error: `--seed` requires a u64 (decimal or 0x hex)");
-                    return ExitCode::FAILURE;
-                };
-                match parse_seed_u64(raw) {
-                    Ok(s) => seed = s,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            "--manifest" => {
-                i += 1;
-                if let Some(m) = args.get(i) {
-                    paths.push(m.clone());
-                } else {
-                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
-                    return ExitCode::FAILURE;
-                }
-            }
-            other => paths.push(other.to_string()),
+    let options = match ExecutionOptions::parse(args, true) {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
         }
-        i += 1;
-    }
-
-    let mut db = match load_db_with_options(&paths, &resolve_opts) {
+    };
+    let target = options.target;
+    let seed = options.seed;
+    let trace = options.trace;
+    let json = options.json;
+    let mut db = match load_db_with_options(&options.paths, &options.resolve) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1857,7 +1956,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     };
     let files = db.files();
     let checked = db.check(CheckOptions {
-        strict_verify: !allow_unverified,
+        strict_verify: !options.allow_unverified,
     });
     if !checked.diagnostics.is_empty() {
         for d in &checked.diagnostics {
@@ -1869,7 +1968,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let reports = verify_with_cache(&mut db);
     let mut proven = BTreeMap::new();
     for r in &reports {
-        if !r.overall.is_proven() && !allow_unverified {
+        if !r.overall.is_proven() && !options.allow_unverified {
             eprintln!(
                 "error: refusing to run tests — `{}` is `{}`",
                 r.symbol,
@@ -1896,6 +1995,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
         }
     }
 
+    if target.is_freestanding_wasm() && !sim_test_names.is_empty() {
+        eprintln!(
+            "error: @sim_test requires the WASI replay harness; use --target wasm32-wasip1 or run natively"
+        );
+        return ExitCode::FAILURE;
+    }
+    let backend = &options.backend;
     let total_tests = unit_test_names.len() + sim_test_names.len();
     if !json {
         println!("running {total_tests} test(s) [backend={backend}, seed=0x{seed:x}]");
@@ -1922,6 +2028,14 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 eprintln!("error: `@test fn {name}` could not be lowered to MIR");
                 return ExitCode::FAILURE;
             };
+            if !matches!(mfn.ret_ty, MirType::Unit | MirType::I64 | MirType::Bool)
+                || !mfn.params.is_empty()
+            {
+                eprintln!(
+                    "error: test function `{name}` must take no arguments and return unit or integer"
+                );
+                return ExitCode::FAILURE;
+            }
             test_entries.push((name.clone(), export, mfn.ret_ty));
         }
 
@@ -1934,95 +2048,57 @@ fn cmd_test(args: &[String]) -> ExitCode {
         };
 
         let compile_start = Instant::now();
-        let obj_bytes = match backend.as_str() {
-            "cranelift" => match compile_mir_to_object(&mir) {
-                Ok(a) => a.object_bytes,
+        let runner = if target.is_wasm() {
+            match wasm_run::Runner::discover(target) {
+                Ok(runner) => Some(runner),
                 Err(e) => {
-                    eprintln!("{e}");
+                    eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
-            },
-            "llvm" => match compile_mir_to_o3_object(&mir, &tmp) {
-                Ok(a) => a.object_bytes,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::FAILURE;
-                }
-            },
-            other => {
-                eprintln!("error: unknown backend `{other}` (expected `cranelift` or `llvm`)");
+            }
+        } else {
+            None
+        };
+        let config = match options.link_config(&mir) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let obj_bytes = match options.compile(&mir, &tmp) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
 
-        // Generate a single C test dispatcher invoking `test_entries[idx]` via argv[1].
-        let mut runner_c = String::from(include_str!("../../trout-rt-abi/include/trout_rt.h"));
-        runner_c.push_str("\n#include <stdio.h>\n#include <stdlib.h>\n");
-        for (_, export, rty) in &test_entries {
-            match rty {
-                MirType::Unit => runner_c.push_str(&format!("extern void {export}(void);\n")),
-                MirType::I64 | MirType::Bool => {
-                    runner_c.push_str(&format!("extern int64_t {export}(void);\n"))
-                }
-                _ => {
-                    eprintln!("error: `@test` function `{export}` must return unit or integer");
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        for (idx, (name, export, rty)) in test_entries.iter().enumerate() {
-            if sim_test_names.contains(name) {
-                let body = if *rty == MirType::Unit {
-                    format!("{export}(); return 0;")
-                } else {
-                    format!("return {export}();")
-                };
-                runner_c.push_str(&format!("static int64_t sim_{idx}(void) {{ {body} }}\n"));
-            }
-        }
-        runner_c.push_str(
-            "int main(int argc, char **argv) {\n\
-               if (argc < 2) return 2;\n\
-               int id = atoi(argv[1]);\n\
-               switch (id) {\n",
-        );
-        for (idx, (name, export, rty)) in test_entries.iter().enumerate() {
-            if sim_test_names.contains(name) {
-                let print_trace = if trace {
-                    "trout_rt_print_sim_trace();"
-                } else {
-                    ""
-                };
-                runner_c.push_str(&format!(
-                    "    case {idx}: {{ TroutReplayResult r = trout_rt_sim_run(UINT64_C({seed}), sim_{idx}); {print_trace}\n\
-                        printf(\"%llu %lld\\n\", (unsigned long long)r.elapsed_ms, (long long)r.deterministic);\n\
-                        return r.passed ? 0 : 1; }}\n"
-                ));
-                continue;
-            }
-            match rty {
-                MirType::Unit => {
-                    runner_c.push_str(&format!("    case {idx}: {export}(); return 0;\n"));
-                }
-                _ => {
-                    runner_c.push_str(&format!(
-                        "    case {idx}: return (int)({export}() & 0xFF);\n"
-                    ));
-                }
-            }
-        }
-        runner_c.push_str("    default: return 3;\n  }\n}\n");
-
-        let bin_path = tmp.join("test_runner");
+        let bin_path = tmp
+            .join("test_runner")
+            .with_extension(target.executable_extension);
         let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
-        if let Err(e) = native::link(
-            NativeEntry::C(&runner_c),
-            &obj_bytes,
-            LtoMode::None,
-            opt_flag,
-            &bin_path,
-            &tmp,
-        ) {
+        let runner_c;
+        let entry = if target.is_freestanding_wasm() {
+            NativeEntry::None
+        } else {
+            runner_c = test_dispatcher(&test_entries, &sim_test_names, seed, trace);
+            NativeEntry::C(&runner_c)
+        };
+        let link = match config {
+            Some(cfg) => native::link_entry_for_target(
+                entry,
+                target,
+                &obj_bytes,
+                LtoMode::None,
+                opt_flag,
+                &bin_path,
+                &tmp,
+                &cfg,
+            ),
+            None => native::link(entry, &obj_bytes, LtoMode::None, opt_flag, &bin_path, &tmp),
+        };
+        if let Err(e) = link {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
@@ -2030,7 +2106,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
 
         for (idx, (name, _, _)) in test_entries.iter().enumerate() {
             let t0 = Instant::now();
-            let exec = Command::new(&bin_path).arg(idx.to_string()).output();
+            let exec = match &runner {
+                Some(runner) => runner.execute(&bin_path, name, &[idx.to_string()]),
+                None => Command::new(&bin_path).arg(idx.to_string()).output(),
+            };
             let dur_us = t0.elapsed().as_micros() as i128;
             match exec {
                 Ok(out) => {
@@ -2122,7 +2201,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
 
     if json {
         let mut root = BTreeMap::new();
-        root.insert("backend".into(), JsonVal::Str(backend));
+        root.insert("backend".into(), JsonVal::Str(options.backend));
+        if target.is_wasm() {
+            root.insert("target".into(), JsonVal::Str(target.triple.into()));
+        }
         root.insert("seed".into(), JsonVal::Str(format!("0x{seed:x}")));
         root.insert("ok".into(), JsonVal::Bool(failed == 0));
         root.insert("passed".into(), JsonVal::Int(passed as i128));
@@ -2142,6 +2224,72 @@ fn cmd_test(args: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn test_dispatcher(
+    test_entries: &[(String, String, MirType)],
+    sim_test_names: &[String],
+    seed: u64,
+    trace: bool,
+) -> String {
+    // Generate a single C test dispatcher invoking `test_entries[idx]` via argv[1].
+    let mut runner_c = String::from(include_str!("../../trout-rt-abi/include/trout_rt.h"));
+    runner_c.push_str("\nextern int printf(const char *, ...);\nextern int atoi(const char *);\n");
+    for (_, export, rty) in test_entries {
+        let result_type = if *rty == MirType::Unit {
+            "void"
+        } else {
+            "int64_t"
+        };
+        runner_c.push_str(&format!("extern {result_type} {export}(void);\n"));
+    }
+    for (idx, (name, export, rty)) in test_entries.iter().enumerate() {
+        if sim_test_names.contains(name) {
+            let body = if *rty == MirType::Unit {
+                format!("{export}(); return 0;")
+            } else {
+                format!("return {export}();")
+            };
+            runner_c.push_str(&format!("static int64_t sim_{idx}(void) {{ {body} }}\n"));
+        }
+    }
+    // Freestanding Clang skips the hosted rename of main(argc, argv). The
+    // WASI CRT uses this symbol to fetch the command's arguments before calling it.
+    runner_c.push_str("#if defined(__wasi__)\n#define main __main_argc_argv\n#endif\n");
+    runner_c.push_str(
+        "int main(int argc, char **argv) {\n\
+               if (argc < 2) return 2;\n\
+               int id = atoi(argv[1]);\n\
+               switch (id) {\n",
+    );
+    for (idx, (name, export, rty)) in test_entries.iter().enumerate() {
+        if sim_test_names.contains(name) {
+            let print_trace = if trace {
+                "trout_rt_print_sim_trace();"
+            } else {
+                ""
+            };
+            runner_c.push_str(&format!(
+                    "    case {idx}: {{ TroutReplayResult r = trout_rt_sim_run(UINT64_C({seed}), sim_{idx}); {print_trace}\n\
+                        printf(\"%llu %lld\\n\", (unsigned long long)r.elapsed_ms, (long long)r.deterministic);\n\
+                        return r.passed ? 0 : 1; }}\n"
+                ));
+            continue;
+        }
+        match rty {
+            MirType::Unit => {
+                runner_c.push_str(&format!("    case {idx}: {export}(); return 0;\n"));
+            }
+            _ => {
+                runner_c.push_str(&format!(
+                    "    case {idx}: return (int)({export}() & 0xFF);\n"
+                ));
+            }
+        }
+    }
+    runner_c.push_str("    default: return 3;\n  }\n}\n");
+
+    runner_c
 }
 
 fn cmd_sim(args: &[String]) -> ExitCode {

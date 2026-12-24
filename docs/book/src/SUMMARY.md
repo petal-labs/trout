@@ -17,4 +17,5 @@
 # Tooling & Ecosystem
 
 - [Capability-Gated Packages & Workspaces](./packages-and-workspaces.md)
+- [Running Trout on WebAssembly](./webassembly.md)
 - [Editors, LSP, MCP & Coding Agents](./editor-and-agents.md)

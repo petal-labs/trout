@@ -14,7 +14,7 @@ double trout_rt_float(int64_t operation, double a, double b, double c);
 /* Buffers are live for one synchronous call. An output view is exclusively writable. */
 int64_t trout_rt_input(int64_t op, const uint8_t *bytes, int64_t len, int64_t arg, const void *owner);
 int64_t trout_rt_output(int64_t op, uint8_t *bytes, int64_t len, int64_t arg);
-void trout_rt_release_files(const void *owner, size_t extent);
+void trout_rt_release_files(const void *owner, int64_t extent);
 typedef struct {
     int64_t passed, deterministic;
     uint64_t elapsed_ms;

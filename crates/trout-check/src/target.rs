@@ -1,4 +1,4 @@
-//! Native object and arithmetic layouts. Only LP64 targets are enabled in v0.2.
+//! Object layouts for targets using Trout's frozen arithmetic profile.
 use crate::layout::{TARGET_ARITH_PROFILE, TypeLayout};
 
 /// Fixed-frame size at which both Darwin backends request the platform stack probe.
@@ -41,6 +41,17 @@ impl TargetProfile {
         llvm_datalayout: "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
         ..*Self::LINUX_X64.0
     });
+    pub const WASM32_WASIP1: Self = Self(&TargetLayout {
+        triple: "wasm32-wasip1",
+        llvm_datalayout: "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20",
+        pointer: TypeLayout { size: 4, align: 4 },
+        executable_extension: "wasm",
+        ..*Self::LINUX_X64.0
+    });
+    pub const WASM32_UNKNOWN: Self = Self(&TargetLayout {
+        triple: "wasm32-unknown-unknown",
+        ..*Self::WASM32_WASIP1.0
+    });
     /// Reserved for v0.3. The verifier and native linker do not support LLP64 yet.
     pub const WINDOWS_X64: TargetLayout = TargetLayout {
         triple: "x86_64-pc-windows-msvc",
@@ -52,16 +63,31 @@ impl TargetProfile {
     };
 
     pub fn for_triple(triple: &str) -> Result<Self, String> {
-        [Self::LINUX_X64, Self::MACOS_ARM64]
+        let supported = [
+            Self::LINUX_X64,
+            Self::MACOS_ARM64,
+            Self::WASM32_WASIP1,
+            Self::WASM32_UNKNOWN,
+        ];
+        supported
             .into_iter()
             .find(|profile| profile.triple == triple)
             .ok_or_else(|| {
-                format!(
-                    "unsupported target `{triple}` (supported: {}, {})",
-                    Self::LINUX_X64.triple,
-                    Self::MACOS_ARM64.triple
-                )
+                let triples = supported.map(|profile| profile.triple).join(", ");
+                format!("unsupported target `{triple}` (supported: {triples})")
             })
+    }
+
+    pub fn is_wasm(self) -> bool {
+        self.is_wasi() || self.is_freestanding_wasm()
+    }
+
+    pub fn is_wasi(self) -> bool {
+        self == Self::WASM32_WASIP1
+    }
+
+    pub fn is_freestanding_wasm(self) -> bool {
+        self == Self::WASM32_UNKNOWN
     }
 
     pub fn host() -> Result<Self, String> {

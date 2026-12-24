@@ -238,6 +238,20 @@ Trout packages have **zero build scripts**, **deterministic Minimal Version Sele
 | `V0302` | Ghost/unbounded contract on `@unverified` fn | Keep `ghost fn`, `int`, `real` on verified specs only |
 | `L0101`–`L0103` | Spec lock / `[trust]` / policy drift | Restore approved spec/ghost helpers or update `trout.lock.spec` after review |
 
+## Compiling for WebAssembly
+
+- Use `trout build --bin --target wasm32-unknown-unknown -o library.wasm library.tr` for a host-callable module. Top-level functions export their Trout names, e.g. `add`. Pure computation and printing can link without a sysroot. Supply the target runtime archive for UTF-8, typed pools and virtual pool allocation.
+- Pass JavaScript `BigInt` for Wasm `i64`. Bind the `trout` import module for any `print_i64`, `print_f64`, `print_str` or `print_bytes` imports. Read pointers from the instance's exported `memory` during the call. [Working Node.js host](../../docs/book/src/webassembly.md)
+- Use `trout run --target wasm32-wasip1` for commands and `trout test --target wasm32-wasip1 --seed 77 --trace` for deterministic simulations. A linked command can run directly with `wasmtime run --dir=. app.wasm`. Inspect `trout doctor --json` for the linker, runner and installed runtime bundles. [WebAssembly setup](../../docs/cli.md#webassembly)
+
+For a pure library that exports `fn add(a: i64, b: i64) -> i64`, this Node.js ES module calls the stripped export and prints `42`. The book example above supplies all four print callbacks when the module needs them.
+
+```js
+import { readFile } from "node:fs/promises";
+const { instance } = await WebAssembly.instantiate(await readFile("library.wasm"), {});
+console.log(instance.exports.add(19n, 23n).toString());
+```
+
 ## 7. Pre-Delivery Checklist
 
 Before declaring any Trout change complete, confirm every gate passes:
