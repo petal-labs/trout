@@ -5,7 +5,7 @@ pub mod json;
 pub mod sha256;
 pub mod verdict;
 
-pub use alethe::{CheckedCertificate, KernelError, SExpr, check_alethe_proof};
+pub use alethe::{CheckedCertificate, KernelError, SExpr, check_alethe_proof, parse_sexprs};
 pub use json::JsonVal;
 pub use sha256::{Sha256, sha256_hex, sha256_prefixed};
 pub use verdict::{
@@ -45,6 +45,52 @@ mod tests {
         assert_eq!(checked.step_count, 1);
         assert_eq!(checked.assumption_count, 2);
         assert!(checked.cert_hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn checked_certificate_lists_top_level_assumptions() {
+        let cert = r#"
+            (assume h1 (<= x 10))
+            (assume h2 (>= x 11))
+            (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))
+        "#;
+        let checked = check_alethe_proof(cert).expect("valid Farkas proof must pass");
+        let expected = parse_sexprs("(<= x 10) (>= x 11)").expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
+        assert_eq!(checked.assumptions.len(), checked.assumption_count);
+    }
+
+    #[test]
+    fn checked_certificate_lists_anchor_assumptions() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h_sub q)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h_sub))
+        (assume a2 q)
+        (step t3 (cl) :rule resolution :premises (t2 a2))
+        "#;
+        let checked = check_alethe_proof(cert).expect("anchor subproof must verify");
+        let expected = parse_sexprs("p (not p) q q").expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
+    }
+
+    #[test]
+    fn named_assumptions_are_expanded() {
+        let cert = r#"
+        (
+          (assume a0 (>= p_rem (! (+ (* n 8) 23) :named @p_1)))
+          (assume a1 (< p_rem @p_1))
+          (step t1 (cl (not (>= p_rem @p_1)) (not (< p_rem @p_1))) :rule la_generic :args ((- (/ 1 2)) (/ 1 2)))
+          (step t2 (cl) :rule resolution :premises (t1 a0 a1) :args ((>= p_rem @p_1) false (< p_rem @p_1) false))
+        )
+        "#;
+        let checked = check_alethe_proof(cert).expect("cvc5-style LIA proof must verify");
+        let expected = parse_sexprs("(>= p_rem (+ (* n 8) 23)) (< p_rem (+ (* n 8) 23))")
+            .expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
     }
 
     #[test]

@@ -53,6 +53,9 @@ pub struct CheckedCertificate {
     pub cert_hash: String,
     pub step_count: usize,
     pub assumption_count: usize,
+    /// Every `assume` formula in certificate order, after `:named` expansion. Includes
+    /// `assume`s inside `anchor` subproofs, which the kernel does not scope.
+    pub assumptions: Vec<SExpr>,
 }
 
 /// Exact reduced rational number (`den > 0`) using overflow-checked `i128` arithmetic.
@@ -228,6 +231,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
     let mut named_terms: BTreeMap<String, SExpr> = BTreeMap::new();
     let mut anchors: Vec<AnchorScope> = Vec::new();
     let mut assumption_count = 0usize;
+    let mut assumptions: Vec<SExpr> = Vec::new();
     let mut step_count = 0usize;
     let mut derived_false = false;
 
@@ -257,6 +261,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                 if let Some(scope) = anchors.last_mut() {
                     scope.assumptions.push(expanded.clone());
                 }
+                assumptions.push(expanded.clone());
                 env.insert(id, expanded);
                 assumption_count += 1;
             }
@@ -415,6 +420,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
         cert_hash: sha256_prefixed(canonical_all.as_bytes()),
         step_count,
         assumption_count,
+        assumptions,
     })
 }
 
