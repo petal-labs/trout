@@ -19,12 +19,12 @@ const TOPICS: &[GuideTopic] = &[
         content: "\
 # Trout Quick Start
 
-Trout is an agentic-first, zero-GC systems language with formal contracts,
-explicit @stack pools, explicit effects, and dual Cranelift / LLVM -O3 codegen.
+Trout compiles to native code and uses explicit memory pools. You can write
+rules for your functions and check them before the program runs.
 
 ## 1. Check Your Environment
   trout doctor             # verify Clang, libtrout_rt.a, std/, lld, and cvc5
-  trout setup cvc5         # optional: install pinned Tier 1 SMT solver (cvc5 1.3.2)
+  trout setup cvc5         # optional solver for harder proofs (see trout guide contracts)
 
 ## 2. Scaffold a Project
   trout new hello_trout                        # default: req/ens + @test + @sim_test + main
@@ -108,37 +108,64 @@ Split the pool first:
     },
     GuideTopic {
         name: "contracts",
-        title: "Formal Contracts, 3-Valued Verdicts, and Spec Locks",
-        summary: "req/ens/inv/dec, old(...), proven/refuted/unknown, Tier 0 vs cvc5, and trout.lock.spec.",
+        title: "Contracts, specs, and Alethe proofs",
+        summary: "Write a spec, verify an implementation, read results, and share Alethe proofs.",
         content: "\
-# Formal Contracts & Verification
+# Contracts, specs, and Alethe proofs
 
-Trout verifies `req` (precondition), `ens` (postcondition with `old(...)`),
-`inv` (loop/struct invariant), and `dec` (termination measure) BEFORE codegen.
+A contract says what a function requires and what it promises in return.
+Save this example as budget.tr and run `trout verify budget.tr`.
 
-## 1. Strict 3-Valued Verdict Model
-Every verified symbol receives one of three verdicts:
-- `proven`  — discharged by Tier 0 built-in prover or Tier 1 `cvc5 1.3.2` with a
-              hole-free Alethe certificate checked by zero-dependency `trout-kernel`.
-- `refuted` — contract violated, backed by an independently executed counterexample.
-- `unknown` — solver resource limit (`rlimit`) or theory exceeded (never silently accepted).
+spec Budget {
+    pub fn spend(left: i64) -> i64
+      req left >= 1
+      ens ret >= 0
+}
 
-If an obligation returns `unknown` because `cvc5` is not installed, run:
-  trout setup cvc5
+impl Budget {
+    pub fn spend(left: i64) -> i64 {
+        left - 1
+    }
+}
 
-## 2. Writing Provable Contracts
-- Keep preconditions satisfiable (contradictory `req` fails anti-vacuity `V0201`).
-- Bound integer inputs so default overflow-checked `+`, `-`, `*` prove cleanly (`V0108`),
-  or use explicit wrapping (`+%`, `-%`, `*%`), saturating (`+|`, `-|`, `*|`), or checked (`+?`, `-?`, `*?`) ops.
-- Use `old(expr)` in `ens` to relate mutated fields/pools to entry state:
-    ens self.used >= old(self.used) && self.used <= self.limit
-- Add inductive `inv` and strictly decreasing `dec` clauses to `while` loops.
+The `spec` declares the rules. The `impl` supplies the code.
+- `req` means the caller must start with at least one credit.
+- `ens` means the returned balance (`ret`) must be zero or more.
 
-## 3. Anti-Tampering Spec Locks (`trout.lock.spec`)
-Lock the transitive closure of specs, ghost helpers, `[trust]` permissions, and
-verifier policy so contracts cannot be weakened silently:
-  trout spec lock -o trout.lock.spec
-  trout verify --lock-baseline trout.lock.spec
+A test can check a balance of 10. Trout proves this rule for every allowed
+balance. Change `left - 1` to `left - 2` and verify again. Trout finds that
+a starting balance of 1 would leave -1. Restore `left - 1` to fix it.
+
+## Read the result
+Each claim Trout needs to prove is an obligation.
+- proven                  Trout proved the claims.
+- refuted                 A concrete example breaks a rule. Add --json for details.
+- unknown                 Trout could not decide. Check the reason it reports.
+- checked (0 obligations) Trout generated no claims to prove for this function.
+
+Verification fails on `refuted` or `unknown`.
+
+## Write more precise rules
+You can also place `req` and `ens` directly on a function before its body.
+- Add `ens ret == left - 1` to guarantee the exact amount spent.
+- Use `old(expr)` in `ens` to refer to a value on entry.
+- Use `inv` for a fact that stays true and `dec` for a value that decreases in a loop.
+- Check for contradictory requirements (V0201) and integer overflow (V0108).
+
+## Check and share proofs
+Alethe is a format for recording proof steps. You write the contract.
+Trout looks for a proof and `trout-kernel` checks the steps locally.
+The built-in verifier handles this example. For harder problems you can
+install the optional cvc5 solver with `trout setup cvc5`.
+
+In a package directory, `trout verify --emit-proofs proofs/` exports available
+proofs. When you verify a dependency, Trout checks its .alethe files against
+the local source and rejects invalid or mismatched proofs.
+
+## Protect a spec during a refactor
+Save the approved rules once with `trout spec lock budget.tr -o trout.lock.spec`.
+After editing the code, run `trout verify --lock-baseline trout.lock.spec budget.tr`.
+In CI, use the approved revision's lock so changes to the rules are visible.
 ",
     },
     GuideTopic {

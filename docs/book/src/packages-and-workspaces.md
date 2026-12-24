@@ -6,7 +6,7 @@ Trout's package manager (`trout add`, `remove`, `update`, `fetch`, `vendor`, `tr
 - **Deterministic Minimal Version Selection (MVS):** `trout fetch` selects the highest minimum compatible SemVer pin without silently jumping to newer major/minor versions unless you explicitly run `trout update`.
 - **Default-deny ambient capabilities (`E0317`):** Dependencies are pure (`+ Alloc`) by default. Any ambient effect (`Net`, `FS`, `IO`, `Env`, `Clock`, `Rand`, `Mem`, `Async`, `FFI`) requires an explicit grant in the root `trout.toml` via `allow_effects = [...]` or `[capabilities]`.
 - **Transitive FFI & `@unverified` quarantine (`L0102`):** Any dependency using `trusted extern "C"`, `[ffi.<name>]`, or `@unverified` requires explicit root `[trust]` approval, surfaced in `trout query trust-audit` and locked in `trout.lock.spec`.
-- **Zero-trust bundled Alethe certificates:** Packages can ship optional `proofs/*.alethe` certificates (`trout verify --emit-proofs proofs/`); downstream consumers always re-check them locally through `trout-kernel`.
+- **Optional proof files.** A package can include [Alethe proofs](./formal-verification.md#share-a-proof-with-a-package) in `proofs/`. When you verify a dependency, Trout checks each proof locally and rejects files that are invalid or out of date.
 
 ## Example `trout.toml`
 

@@ -9,7 +9,20 @@ Trout treats both human editors and AI coding agents as first-class clients of t
 
 ## 12-Tool MCP Server (`trout mcp`) & Official Agent Skill
 
-Point any MCP-compatible coding agent at `trout mcp` (stdio JSON-RPC 2.0) and load `skills/trout/SKILL.md`:
+Configure your agent to launch `trout mcp` over standard input and output. For clients that use `mcpServers`, add this entry to the client configuration.
+
+```json
+{
+  "mcpServers": {
+    "trout": {
+      "command": "trout",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Load `skills/trout/SKILL.md` from the repository or run `trout guide agents` for the offline guide.
 
 | Category | MCP Tools |
 | :--- | :--- |

@@ -7,7 +7,7 @@
 - [Values, Generics & MVS](./values-and-mvs.md)
 - [Stack Pools, Regions & Typed Pools](./pools-and-regions.md)
 - [Explicit Effects & Capabilities](./effects-and-capabilities.md)
-- [Formal Verification & Contracts](./formal-verification.md)
+- [Contracts, specs, and Alethe proofs](./formal-verification.md)
 
 # Systems & Stdlib
 
