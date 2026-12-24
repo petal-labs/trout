@@ -53,6 +53,10 @@ fn verify_workspace_filtered(
     mut verify_local: impl FnMut(&FnDecl) -> bool,
 ) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
+    // Non-test code is verified against non-test code only: test code is stripped from
+    // non-test builds, so it must never serve as a callee.
+    let non_test = trout_check::strip_test_items(files);
+    let files = non_test.as_slice();
 
     // Index spec signatures by (spec_path, fn_name) and bare fn_name
     let mut spec_sigs: BTreeMap<(String, String), (FnSig, String)> = BTreeMap::new();

@@ -300,6 +300,7 @@ pub fn check_workspace_with_policy(
 
     crate::system_effects::check(files, &fn_sigs, &mut diagnostics);
     crate::test_refs::check(files, &mut diagnostics);
+    crate::duplicates::check(files, &mut diagnostics);
     for s in &struct_decls {
         let info = compute_struct_layout(s, &struct_layouts);
         struct_layouts.insert(s.name.clone(), info);

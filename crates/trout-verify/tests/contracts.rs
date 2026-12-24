@@ -121,3 +121,31 @@ fn verifies_affine_updates_and_replays_counterexamples_at_the_boundary() {
         }
     }
 }
+
+/// A test member is never a callee: non-test builds strip it, so a caller verified against
+/// a test member's contract (here: no requirement) would run the real method, whose
+/// requirement it never checked.
+#[test]
+fn a_test_member_never_stands_in_for_the_method_callers_run() {
+    for test_code in [
+        "@test\nimpl S {\n    fn get(self) -> i64 {\n        2\n    }\n}\n",
+        "impl S {\n    @test\n    fn get(self) -> i64 {\n        2\n    }\n}\n",
+    ] {
+        let src = format!(
+            "struct S {{\n    v: i64,\n}}\n\n\
+             impl S {{\n    fn get(self) -> i64\n      req self.v >= 1\n    {{\n        1\n    }}\n}}\n\n\
+             {test_code}\n\
+             fn caller(s: S) -> i64 {{\n    s.get()\n}}\n"
+        );
+        let reports = verify_workspace(
+            &[parse_source(&src).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let caller = reports.iter().find(|r| r.symbol == "caller").unwrap();
+        assert!(
+            !caller.overall.is_proven(),
+            "caller proven against a test member:\n{src}\n{caller:?}"
+        );
+    }
+}

@@ -298,12 +298,16 @@ impl Engine<'_> {
 
 pub(crate) use exec::call_prefix;
 
+/// Callable non-test functions by name and methods by `Type::method`. Test code is left
+/// out: non-test builds strip it (`trout_check::strip_test_items`), so a caller must never
+/// be verified against a test member's contract or body. The checker refuses duplicate
+/// definitions (`E0319`), so every key names exactly one definition.
 pub(crate) fn index_callees(files: &[SourceFile]) -> BTreeMap<String, &FnDecl> {
     let mut callees = BTreeMap::new();
     for item in files
         .iter()
         .flat_map(|f| &f.items)
-        .filter(|i| !i.attrs.iter().any(|a| a.name == "unverified"))
+        .filter(|i| !trout_check::verifier_skips(&i.attrs))
     {
         match &item.kind {
             TopItemKind::Fn(f) => {
@@ -312,7 +316,7 @@ pub(crate) fn index_callees(files: &[SourceFile]) -> BTreeMap<String, &FnDecl> {
             TopItemKind::Impl(i) => {
                 for m in &i.members {
                     if let ImplMemberKind::Fn(f) = &m.kind
-                        && !m.attrs.iter().any(|a| a.name == "unverified")
+                        && !trout_check::verifier_skips(&m.attrs)
                     {
                         let name = match &i.for_type {
                             Some(TypeExpr {

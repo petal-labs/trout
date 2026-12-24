@@ -181,6 +181,7 @@ mod tests {
 
 mod linear;
 pub use linear::linear_handle;
+mod duplicates;
 mod system_effects;
 pub mod test_items;
 mod test_refs;

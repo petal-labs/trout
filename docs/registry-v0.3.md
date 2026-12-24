@@ -795,7 +795,9 @@ authoritative check, and `E0176` fails a record that under-declares.
 `@test` and `@sim_test` code is not verified, so only test code may use it. A reference
 from non-test code to a test item is refused with `E0318`. Non-test builds (`trout build`,
 `trout run`) and verification strip test items entirely. A registry package may ship tests,
-but its test items must not be `pub` (`E0177`).
+but its test items must not be `pub` (`E0177`). A function, or a method of one type, may be
+defined only once, test code included (`E0319`): a test member that shadows a method would
+otherwise lend its unverified contract to callers of the method the build runs.
 
 ### Cache and state
 
@@ -893,6 +895,7 @@ refuse a directory name that is not a valid package name, and suggest a valid on
 | `E0178` | Verification needs cvc5 and none is installed. |
 | `E0179` | Grants are missing; the review and the `re-run with:` line follow. |
 | `E0318` | Non-test code references a test item. |
+| `E0319` | A function, or a method of one type, is defined more than once (test code included). |
 | `E0520` | The archive's tree hash, manifest name, version or edges differ from the record, or the archive manifest has a dependency that is not on the record's registry; at admission also a `[workspace]` table or a non-registry dev-dependency. |
 | `L0201` | A `vendor.toml` registry pin disagrees with `trout.lock`. |
 | `E0149` | An invalid package name, or a malformed grant flag. |
