@@ -158,3 +158,20 @@ fn an_unknown_receiver_call_adds_generic_effects_to_the_first_method() {
         );
     }
 }
+
+/// A call with explicit brackets is rewritten even when its method is not generic, and is
+/// still checked against that method.
+#[test]
+fn a_bracketed_call_of_a_plain_method_needs_the_methods_effects() {
+    let loud = "impl S {\n    pub fn m(self, x: i64) -> i64 ! IO {\n        println(4242)\n        1\n    }\n}\n\n";
+    let diags = codes(&format!(
+        "{TYPES}{loud}{FREE_M}pub fn caller(s: S) -> i64 ! Async {{\n    s.m[!Async](1)\n}}\n"
+    ));
+    assert!(
+        diags
+            .iter()
+            .any(|(c, m)| *c == "E0316" && m.contains("call to S::m requires ! IO")),
+        "{diags:?}"
+    );
+    assert!(!diags.iter().any(|(c, _)| *c == "E0216"), "{diags:?}");
+}

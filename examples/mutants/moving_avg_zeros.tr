@@ -1,10 +1,6 @@
-// Mutant 2a: always-zeros moving_avg (must be refuted on [2.0, 4.0, 6.0], window=2)
+// Mutant 2a: zero output violates the absolute tolerance on [1e100, 1e100, -1e100] with window 2.
 impl math.stats {
-    pub fn moving_avg(
-        xs: Slice[f64],
-        window: usize,
-        mut p: @stack,
-    ) -> Result[Slice[f64] @p, PoolFull] ! Alloc(p) {
+    pub fn moving_avg(xs: Slice[f64], window: usize, mut p: @stack) -> Result[Slice[f64] @p, PoolFull] ! Alloc(p) {
         let out_len = xs.len - window + 1
         let out = p.try_alloc_slice[f64](out_len, 0.0)?
         Ok(out.freeze())

@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Trout's LLVM backend now builds freestanding WebAssembly modules and WASI Preview 1 commands. Use `trout build`, `run`, or `test` with `--target wasm32-unknown-unknown` or `--target wasm32-wasip1`. WASI supports file access through preopened directories and seeded simulation tests. [Examples](examples/wasm/) · [Toolchain setup](docs/cli.md#webassembly)
+
 - **Phase 17 (#31) — Signed sparse HTTPS registry protocol and portable package identity (see [docs/registry-v0.3.md](docs/registry-v0.3.md)):**
   - Added the `trout-registry` crate: versioned protocol v1 with canonical-JSON documents, a root/index/publisher trust model (Ed25519 threshold roots with double-signed rotation, Ed25519 index keys for version lists and yanks, Sigstore keyless release signing), and a client that resolves packages from static files alone.
   - Package identity is a logical registry ID plus a canonical name (`[a-z][a-z0-9-]*`, rejected rather than folded). Lock inputs carry no URLs, and index-signed blob routes let hosting move without re-signing.

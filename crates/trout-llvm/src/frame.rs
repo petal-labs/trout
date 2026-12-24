@@ -9,6 +9,19 @@ use trout_mir::{MirFn, MirType};
 pub(super) fn header(out: &mut String, f: &MirFn, params: &str, bytes: u64, target: TargetProfile) {
     let ret = mir_ty_to_llvm(f.ret_ty);
     let name = &f.export_name;
+    if target.is_wasm() {
+        let _ = write!(out, "define {ret} @{name}({params}) local_unnamed_addr");
+        if target.is_freestanding_wasm() {
+            let export = name.strip_prefix("trout_").unwrap_or(name);
+            // Keep optimized copies and fills inside linear memory without libc.
+            let _ = write!(
+                out,
+                r#" "wasm-export-name"="{export}" "target-features"="+bulk-memory""#
+            );
+        }
+        let _ = writeln!(out, " {{");
+        return;
+    }
     let probes = r#""probe-stack"="inline-asm""#;
     if target != TargetProfile::MACOS_ARM64 || bytes < DARWIN_LARGE_FRAME_BYTES {
         let _ = writeln!(

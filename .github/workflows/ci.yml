@@ -128,6 +128,75 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash ci/spec-baseline.sh "$BASE_SHA"
 
+  wasm:
+    name: WebAssembly conformance (WASI and freestanding)
+    runs-on: ubuntu-latest
+    env:
+      TROUT_REQUIRE_WASM_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "36.0.2"
+      - name: Install clang, wasm-ld and pinned cvc5
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          bash ci/install-cvc5.sh
+      - name: Build and install each target's runtime bundle
+        run: |
+          cargo build --locked -p trout-cli
+          for target in wasm32-wasip1 wasm32-unknown-unknown; do
+            bash ci/package-wasm-sysroot.sh "$target" "$RUNNER_TEMP/$target"
+            target/debug/trout setup sysroot "$target" --bundle "$RUNNER_TEMP/$target"
+          done
+          target/debug/trout doctor --json --require-cvc5 | jq -e '.cross_linking |
+            .wasm_ld_available and (.wasm_runners | has("node") and has("wasmtime")) and
+            any(.sysroots[]; .target == "wasm32-wasip1" and .has_sysroot and .has_runtime) and
+            any(.sysroots[]; .target == "wasm32-unknown-unknown" and .has_runtime)'
+      - name: Verify Wasm codegen, linking, CLI execution and differential results
+        run: |
+          cargo test --locked -p trout-llvm --test wasm_codegen --test wasm_link
+          cargo test --locked -p trout-cli --test wasm_build --test wasm_run_test --test wasm_differential
+      - name: Run standalone starter programs with Wasmtime and Node.js
+        run: |
+          for target in wasm32-wasip1 wasm32-unknown-unknown; do
+            target/debug/trout build --bin --target "$target" --lto=thin -o "$RUNNER_TEMP/$target.wasm" examples/runnable/generics_math.tr
+          done
+          printf '25\n55\n2.5\n6\n' > "$RUNNER_TEMP/expected"
+          wasmtime run "$RUNNER_TEMP/wasm32-wasip1.wasm" > "$RUNNER_TEMP/wasi.out"
+          node - "$RUNNER_TEMP/wasm32-unknown-unknown.wasm" > "$RUNNER_TEMP/free.out" <<'JS'
+          const fs = require('node:fs');
+          const print = value => console.log(String(value));
+          WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {
+            trout: { print_i64: print, print_f64: print }
+          }).then(({ instance }) => { process.exitCode = Number(instance.exports.main()); });
+          JS
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/wasi.out"
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/free.out"
+      - name: Run the documented WebAssembly examples
+        shell: bash
+        run: |
+          export PATH="$PWD/target/debug:$PATH"
+          for target in wasm32-unknown-unknown wasm32-wasip1; do
+            trout test --target "$target" examples/wasm/numbers.tr
+          done
+          trout build --bin --target wasm32-unknown-unknown -o "$RUNNER_TEMP/numbers.wasm" examples/wasm/numbers.tr
+          node examples/wasm/host.mjs "$RUNNER_TEMP/numbers.wasm" > "$RUNNER_TEMP/numbers-node.out"
+          printf '7\n42\n' | diff -u - "$RUNNER_TEMP/numbers-node.out"
+          trout build --bin --target wasm32-wasip1 -o "$RUNNER_TEMP/numbers-wasi.wasm" examples/wasm/numbers.tr
+          wasmtime run "$RUNNER_TEMP/numbers-wasi.wasm" > "$RUNNER_TEMP/numbers-wasi.out"
+          printf '42\n' | diff -u - "$RUNNER_TEMP/numbers-wasi.out"
+          cd examples/apps/tjson
+          trout build --bin --target wasm32-wasip1 -o "$RUNNER_TEMP/tjson.wasm"
+          wasmtime run --dir=sample "$RUNNER_TEMP/tjson.wasm" --file sample/events.jsonl --level error |
+            jq -se 'length == 1 and (.[0] | .matched == 3 and .max_latency_ms == 310)'
+
   quality:
     name: Trusted kernel, supply chain and coverage
     runs-on: ubuntu-latest

@@ -23,9 +23,11 @@ pub struct CrossLinkConfig {
     pub linker: Option<PathBuf>,
 }
 
-/// Discovers an `lld` linker suitable for `target` (`ld.lld` for Linux ELF, `ld64.lld` for macOS Mach-O).
+/// Finds the target's LLD driver, including rustc's bundled Wasm linker.
 pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
-    let names: &[&str] = if target == TargetProfile::MACOS_ARM64 {
+    let names: &[&str] = if target.is_wasm() {
+        &["wasm-ld"]
+    } else if target == TargetProfile::MACOS_ARM64 {
         &["ld64.lld", "lld"]
     } else {
         &["ld.lld", "lld"]
@@ -56,15 +58,38 @@ pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
             }
         }
     }
+    if target.is_wasm() {
+        if let Ok(llvm_dirs) = fs::read_dir("/usr/lib") {
+            for dir in llvm_dirs.flatten() {
+                if dir.file_name().to_string_lossy().starts_with("llvm-") {
+                    let lld = dir.path().join("bin/wasm-ld");
+                    if lld.is_file() {
+                        return Some(lld);
+                    }
+                }
+            }
+        }
+        return rust_wasm_lld();
+    }
     None
 }
 
-fn is_elf_target(target: TargetProfile) -> bool {
-    target != TargetProfile::MACOS_ARM64
+fn rust_wasm_lld() -> Option<PathBuf> {
+    // The host target libdir is <sysroot>/lib/rustlib/<host>/lib.
+    let out = Command::new("rustc")
+        .args(["--print", "target-libdir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let libdir = std::str::from_utf8(&out.stdout).ok()?.trim();
+    let lld = Path::new(libdir).parent()?.join("bin/rust-lld");
+    lld.is_file().then_some(lld)
 }
 
 fn section_compile_args_for_target(target: TargetProfile) -> &'static [&'static str] {
-    if is_elf_target(target) {
+    if target != TargetProfile::MACOS_ARM64 {
         &["-ffunction-sections", "-fdata-sections"]
     } else {
         &[]
@@ -134,6 +159,8 @@ pub fn compile_entry_object_for_target(
 }
 
 pub enum NativeEntry<'a> {
+    /// A freestanding Wasm module exports functions directly.
+    None,
     Object(&'a [u8]),
     C(&'a str),
 }
@@ -142,6 +169,21 @@ pub struct LinkInputs<'a> {
     pub entry: NativeEntry<'a>,
     pub object: &'a [u8],
     pub runtime: Option<(&'a [u8], &'a str)>,
+}
+
+fn stage_entry(entry: NativeEntry<'_>, dir: &Path) -> Result<PathBuf, LlvmError> {
+    let (name, bytes) = match entry {
+        NativeEntry::Object(bytes) => ("entry.o", bytes),
+        NativeEntry::C(source) => ("entry.c", source.as_bytes()),
+        NativeEntry::None => {
+            return Err(LlvmError {
+                message: "missing command entry point".into(),
+            });
+        }
+    };
+    let path = dir.join(name);
+    fs::write(&path, bytes).map_err(link_io)?;
+    Ok(path)
 }
 
 /// Link an independently supplied C entry point and its self-contained native object.
@@ -176,14 +218,9 @@ pub fn link_native(
     fs::create_dir_all(dir).map_err(link_io)?;
     let dir = super::NativeScratch::in_dir(dir).map_err(link_io)?;
     let is_c_entry = matches!(inputs.entry, NativeEntry::C(_));
-    let (name, data) = match inputs.entry {
-        NativeEntry::C(src) => ("entry.c", src.as_bytes()),
-        NativeEntry::Object(bytes) => ("entry.o", bytes),
-    };
-    let entry = dir.join(name);
+    let entry = stage_entry(inputs.entry, &dir)?;
     let obj = dir.join("trout.o");
     let archive = dir.join("libtrout_rt.a");
-    fs::write(&entry, data).map_err(link_io)?;
     fs::write(&obj, inputs.object).map_err(link_io)?;
     if let Some((bytes, _)) = inputs.runtime {
         fs::write(&archive, bytes).map_err(link_io)?;
@@ -256,23 +293,27 @@ pub fn link_native_for_target(
         .clone()
         .or_else(|| discover_lld_for_target(target))
         .ok_or_else(|| LlvmError {
-            message: format!(
+            message: if target.is_wasm() {
+                format!("linking {} requires wasm-ld or rust-lld; install lld or pass --linker PATH", target.triple)
+            } else { format!(
                 "cross-OS linking for {} requires `lld` (`ld.lld`/`ld64.lld`); install `lld` (e.g. `brew install lld` on macOS or `apt install lld` on Linux) or pass `--linker PATH`",
                 target.triple
-            ),
+            ) },
         })?;
 
     fs::create_dir_all(dir).map_err(link_io)?;
     let work = super::NativeScratch::in_dir(dir).map_err(link_io)?;
     let is_c_entry = matches!(inputs.entry, NativeEntry::C(_));
-    let (entry_name, entry_data) = match inputs.entry {
-        NativeEntry::C(src) => ("entry.c", src.as_bytes()),
-        NativeEntry::Object(bytes) => ("entry.o", bytes),
+    let entry = match inputs.entry {
+        NativeEntry::None if target.is_freestanding_wasm() => None,
+        NativeEntry::C(src) if target.is_wasm() => {
+            let bytes = compile_entry_object_for_target(src, false, target, &work)?;
+            Some(stage_entry(NativeEntry::Object(&bytes), &work)?)
+        }
+        entry => Some(stage_entry(entry, &work)?),
     };
-    let entry = work.join(entry_name);
     let obj = work.join("trout.o");
     let archive = work.join("libtrout_rt.a");
-    fs::write(&entry, entry_data).map_err(link_io)?;
     fs::write(&obj, inputs.object).map_err(link_io)?;
     if let Some((bytes, _)) = inputs.runtime {
         fs::write(&archive, bytes).map_err(link_io)?;
@@ -280,6 +321,33 @@ pub fn link_native_for_target(
 
     let cc = clang_binary();
     let link_cross = |object: &Path, extra_flags: &[&str]| {
+        if target.is_wasm() {
+            let link_wasm = |linker: &Path| {
+                let mut cmd = wasm_link_command(linker, target, cross.sysroot.as_deref())?;
+                cmd.args(&entry).arg(object);
+                if let Some((_, libs)) = inputs.runtime {
+                    cmd.arg(&archive).args(libs.split_whitespace());
+                }
+                if target.is_wasi()
+                    && !inputs
+                        .runtime
+                        .is_some_and(|(_, libs)| libs.split_whitespace().any(|lib| lib == "-lc"))
+                {
+                    cmd.arg("-lc");
+                }
+                cmd.arg("-o").arg(bin).output().map_err(link_io)
+            };
+            let out = link_wasm(&lld_path)?;
+            // rustc's self-contained libc and runtime archive may require features
+            // newer than the system wasm-ld. Honor an explicitly selected linker.
+            if !out.status.success()
+                && cross.linker.is_none()
+                && let Some(rust_lld) = rust_wasm_lld().filter(|path| *path != lld_path)
+            {
+                return link_wasm(&rust_lld);
+            }
+            return Ok(out);
+        }
         let mut cmd = Command::new(&cc);
         cmd.arg(format!("--target={}", target.triple));
         cmd.arg(format!("--ld-path={}", lld_path.display()));
@@ -324,7 +392,7 @@ pub fn link_native_for_target(
         }
         cmd.args(dead_strip_linker_args_for_target(target))
             .args(extra_flags)
-            .arg(&entry)
+            .args(&entry)
             .arg(object);
         if let Some((_, libs)) = inputs.runtime {
             cmd.arg(&archive).args(libs.split_whitespace());
@@ -359,6 +427,61 @@ pub fn link_native_for_target(
             .map_err(link_io)?,
     )?;
     checked(link_cross(&lowered, &[])?)
+}
+
+fn wasm_link_command(
+    linker: &Path,
+    target: TargetProfile,
+    sysroot: Option<&Path>,
+) -> Result<Command, LlvmError> {
+    let mut cmd = Command::new(linker);
+    if linker
+        .file_stem()
+        .is_some_and(|name| name == "rust-lld" || name == "lld")
+    {
+        cmd.args(["-flavor", "wasm"]);
+    }
+    // A downward-growing stack at zero traps on overflow. Reserve room for
+    // Trout's large local @stack pools, matching rustc's 1 MiB Wasm stack.
+    cmd.args([
+        "--gc-sections",
+        "--export-memory",
+        "--stack-first",
+        "-z",
+        "stack-size=1048576",
+    ]);
+    if target.is_wasi() {
+        let (crt, libdir) = wasi_command_crt(sysroot.ok_or_else(|| LlvmError {
+            message:
+                "wasm32-wasip1 needs a WASI sysroot containing the command CRT and libc.a".into(),
+        })?)?;
+        cmd.arg(crt).arg("-L").arg(libdir);
+    } else {
+        cmd.arg("--no-entry");
+    }
+    Ok(cmd)
+}
+
+/// A Rust target distributes its CRT and libc together; a wasi-sdk sysroot
+/// instead nests the same files under a target-specific library directory.
+fn wasi_command_crt(sysroot: &Path) -> Result<(PathBuf, PathBuf), LlvmError> {
+    for dir in ["", "lib/wasm32-wasip1", "lib/wasm32-wasi", "lib"] {
+        let libdir = sysroot.join(dir);
+        if libdir.join("libc.a").is_file() {
+            for name in ["crt1-command.o", "crt1.o"] {
+                let crt = libdir.join(name);
+                if crt.is_file() {
+                    return Ok((crt, libdir));
+                }
+            }
+        }
+    }
+    Err(LlvmError {
+        message: format!(
+            "could not find WASI command CRT (crt1-command.o or crt1.o) and libc.a under {}",
+            sysroot.display()
+        ),
+    })
 }
 
 fn link_io(e: std::io::Error) -> LlvmError {
@@ -399,6 +522,16 @@ mod tests {
             &["-Wl,-dead_strip"]
         );
         assert!(section_compile_args_for_target(TargetProfile::MACOS_ARM64).is_empty());
+        for target in [TargetProfile::WASM32_UNKNOWN, TargetProfile::WASM32_WASIP1] {
+            assert_eq!(
+                dead_strip_linker_args_for_target(target),
+                &["-Wl,--gc-sections"]
+            );
+            assert_eq!(
+                section_compile_args_for_target(target),
+                &["-ffunction-sections", "-fdata-sections"]
+            );
+        }
     }
 
     #[cfg(unix)]

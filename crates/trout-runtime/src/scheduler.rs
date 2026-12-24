@@ -1,11 +1,6 @@
 //! Guards and readiness for the two children of a native structured join.
-use crate::{TaskPool, reactor::Reactor, services::Services, standard_io::Op};
-use mio::Interest;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-    time::{Duration, Instant},
-};
+use crate::{TaskPool, services::Services, standard_io::Op};
+use std::{collections::BTreeSet, io};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Wait {
@@ -90,6 +85,21 @@ impl Services {
             }
             return Ok(());
         }
+        #[cfg(target_family = "wasm")]
+        {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        #[cfg(not(target_family = "wasm"))]
+        self.wait_for_host(waits, deadline)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    fn wait_for_host(&self, waits: &[Wait], deadline: i64) -> io::Result<()> {
+        use crate::reactor::Reactor;
+        use mio::Interest;
+        use std::{
+            collections::BTreeMap,
+            time::{Duration, Instant},
+        };
         let mut reactor = Reactor::new()?;
         let mut interests = BTreeMap::<i64, Interest>::new();
         for (id, write) in waits.iter().filter_map(|w| w.source()) {

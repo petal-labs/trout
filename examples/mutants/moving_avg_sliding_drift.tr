@@ -1,10 +1,6 @@
-// Mutant 2b: naive sliding-subtraction moving_avg (must be refuted on [1e16, 1.0, 1.0], window=2)
+// Mutant 2b: sliding subtraction accumulates drift on repeated [5e99, 1e100, 6e99] with window 1.
 impl math.stats {
-    pub fn moving_avg(
-        xs: Slice[f64],
-        window: usize,
-        mut p: @stack,
-    ) -> Result[Slice[f64] @p, PoolFull] ! Alloc(p) {
+    pub fn moving_avg(xs: Slice[f64], window: usize, mut p: @stack) -> Result[Slice[f64] @p, PoolFull] ! Alloc(p) {
         let out_len = xs.len - window + 1
         let mut out = p.try_alloc_slice[f64](out_len, 0.0)?
         let mut sum = 0.0

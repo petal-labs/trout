@@ -1,10 +1,11 @@
-//! Guarded POSIX mappings. Each root owns a LIFO list of mappings for lexical cleanup.
-use std::{ffi::c_void, ptr, sync::Mutex};
-use trout_runtime::pool_table;
+//! Lexically owned mappings: guarded pages on POSIX, zeroed linear memory on Wasm.
+use std::{alloc::Layout, ptr, sync::Mutex};
+use trout_runtime::{compiled_abi::mapping_layout, pool_table};
 
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "C" {
     fn getpagesize() -> i32;
-    fn mmap(a: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(a: *mut u8, n: usize, prot: i32) -> i32;
     fn munmap(a: *mut u8, n: usize) -> i32;
 }
@@ -14,7 +15,7 @@ const ANON: i32 = 0x20;
 #[cfg(target_os = "macos")]
 const ANON: i32 = 0x1000;
 
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Map {
     previous: *mut Map,
     base: *mut u8,
@@ -25,35 +26,38 @@ pub struct Map {
 /// Owner is an exclusively borrowed, initialized mapping-list head.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_vm_map(owner: *mut *mut Map, bytes: i64) -> *mut u8 {
-    if owner.is_null() || bytes < 0 {
+    if owner.is_null() {
         return ptr::null_mut();
     }
     // SAFETY: getpagesize takes no arguments; all mapping extents are checked before use.
+    #[cfg(not(target_family = "wasm"))]
     let page = unsafe { getpagesize() } as usize;
-    let Some(inner) = (bytes as usize)
-        .checked_add(size_of::<Map>())
-        .and_then(|n| n.checked_next_multiple_of(page))
-    else {
+    #[cfg(target_family = "wasm")]
+    let page = 0;
+    let Some(layout) = mapping_layout(bytes, Layout::new::<Map>(), page) else {
         return ptr::null_mut();
     };
-    let Some(total) = inner
-        .checked_add(2 * page)
-        .filter(|n| *n <= isize::MAX as usize)
-    else {
-        return ptr::null_mut();
-    };
-    // SAFETY: reserve an anonymous region and enable only its page-aligned interior.
+    let total = layout.size();
+    // SAFETY: layout covers the header and payload. Only the interior is writable on POSIX.
     unsafe {
-        let base = mmap(ptr::null_mut(), total, 0, 2 | ANON, -1, 0);
-        if base.addr() == usize::MAX {
+        #[cfg(not(target_family = "wasm"))]
+        let base = {
+            let base = mmap(ptr::null_mut(), total, 0, 2 | ANON, -1, 0);
+            if base.addr() == usize::MAX {
+                return ptr::null_mut();
+            }
+            if mprotect(base.add(page), total - 2 * page, 3) != 0 {
+                munmap(base, total);
+                return ptr::null_mut();
+            }
+            base
+        };
+        #[cfg(target_family = "wasm")]
+        let base = std::alloc::alloc_zeroed(layout);
+        if base.is_null() {
             return ptr::null_mut();
         }
-        let data = base.add(page);
-        if mprotect(data, inner, 3) != 0 {
-            munmap(base, total);
-            return ptr::null_mut();
-        }
-        let node = data.cast::<Map>();
+        let node = base.add(page).cast::<Map>();
         node.write(Map {
             previous: *owner,
             base,
@@ -73,7 +77,13 @@ pub unsafe extern "C" fn trout_rt_vm_drop(owner: *mut *mut Map) {
         while !(*owner).is_null() {
             let node = (*owner).read();
             *owner = node.previous;
-            super::trout_rt_release_files(node.base, node.total);
+            super::trout_rt_release_files(node.base, node.total as i64);
+            #[cfg(target_family = "wasm")]
+            {
+                let layout = Layout::from_size_align(node.total, align_of::<Map>()).unwrap();
+                std::alloc::dealloc(node.base, layout);
+            }
+            #[cfg(not(target_family = "wasm"))]
             if munmap(node.base, node.total) != 0 {
                 super::trout_rt_trap(106);
             }

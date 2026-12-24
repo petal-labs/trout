@@ -47,3 +47,14 @@ trout build --bin --release -o /tmp/tjson
 /tmp/tjson --file sample/events.jsonl --budget 1024
 /tmp/tjson --stdin < sample/events.jsonl
 ```
+
+## Run with WASI
+
+After installing the [WASI runtime bundle](../../../docs/cli.md#wasm-runtime-setup), run these commands from `examples/apps/tjson`. Wasmtime exposes the sample directory to the guest and passes the filter arguments to `tjson`.
+
+```sh
+trout build --bin --target wasm32-wasip1 -o /tmp/tjson.wasm
+wasmtime run --dir=sample /tmp/tjson.wasm --file sample/events.jsonl --level error
+```
+
+The JSON summary reports three matching records and a maximum latency of 310 ms. To supply the records on stdin, run `wasmtime run /tmp/tjson.wasm --stdin --level error < sample/events.jsonl`.

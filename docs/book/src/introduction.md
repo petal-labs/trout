@@ -1,6 +1,6 @@
 # Introduction & Quick Start
 
-Trout is a systems programming language that compiles to native code. You control how much memory a function can use and declare effects such as printing or reading a file. You can also write rules about the result and ask Trout to prove them before the program runs.
+Trout is a systems programming language that compiles to native code and WebAssembly. You control how much memory a function can use and declare effects such as printing or reading a file. You can also write rules about the result and ask Trout to prove them before the program runs.
 
 ## Install Trout
 
@@ -14,6 +14,8 @@ trout doctor
 ```
 
 A warning about the optional `cvc5` solver is fine for this chapter. The [guide to contracts and Alethe](./formal-verification.md#what-alethe-does) explains when it helps.
+
+To target WebAssembly, build the development CLI from source. You can call exported functions from JavaScript or run a WASI command on the same machine. [Build from source](https://github.com/petal-labs/trout/blob/main/CONTRIBUTING.md#build-from-source) · [Running Trout on WebAssembly](./webassembly.md)
 
 ## Your first project
 

@@ -19,8 +19,8 @@ const TOPICS: &[GuideTopic] = &[
         content: "\
 # Trout Quick Start
 
-Trout compiles to native code and uses explicit memory pools. You can write
-rules for your functions and check them before the program runs.
+Trout compiles to native code and WebAssembly and uses explicit memory pools.
+You can write rules for your functions and check them before the program runs.
 
 ## 1. Check Your Environment
   trout doctor             # verify Clang, libtrout_rt.a, std/, lld, and cvc5
@@ -41,6 +41,7 @@ rules for your functions and check them before the program runs.
   trout build --bin --release --lto=thin -o hello_trout
 
 Explicit `--manifest <path>` and explicit `.tr` file paths remain supported on every command.
+For WebAssembly targets, see `trout guide wasm`.
 ",
     },
     GuideTopic {
@@ -272,7 +273,45 @@ against a seeded virtual-time simulator inside `@sim_test`:
 ## 3. Running & Tracing Simulations
   trout test --seed 0xA1B2_C3D4 --trace
   trout test --release --seed 42
+  trout test --target wasm32-wasip1 --seed 42 --trace
   trout sim --seed 0xA1B2_C3D4 --json
+",
+    },
+    GuideTopic {
+        name: "wasm",
+        title: "WebAssembly modules and WASI commands",
+        summary: "Call Trout from JavaScript, run a WASI command, or replay a simulation in Wasm.",
+        content: "\
+# WebAssembly
+
+Use a Clang with wasm32 in `clang --print-targets` and a WebAssembly linker.
+Run `trout doctor --json` to see the linker, runners and installed bundles.
+Both targets select LLVM automatically.
+
+## Call an exported function
+From a Trout checkout with Node.js on PATH, run
+  trout build --bin --target wasm32-unknown-unknown -o numbers.wasm examples/wasm/numbers.tr
+  node examples/wasm/host.mjs numbers.wasm
+
+The host passes JavaScript BigInt values to add and prints 7. Calling main
+prints 42 through the trout.print_i64 import. This example needs no sysroot.
+
+## Run a WASI Preview 1 command
+Install the WASI bundle once from the root of the checkout with stable Rust.
+  rustup target add wasm32-wasip1
+  bash ci/package-wasm-sysroot.sh wasm32-wasip1 target/wasi-bundle
+  trout setup sysroot wasm32-wasip1 --bundle target/wasi-bundle
+
+Use Wasmtime, Wasmer or Node.js with WASI support to run the same program.
+  trout run --target wasm32-wasip1 examples/wasm/numbers.tr
+
+To pass guest arguments, build a command and call the runner directly.
+From examples/apps/tjson, expose the sample directory and filter by log level.
+  trout build --bin --target wasm32-wasip1 -o /tmp/tjson.wasm
+  wasmtime run --dir=sample /tmp/tjson.wasm --file sample/events.jsonl --level error
+
+From examples/apps/sim_client, replay the network tests using virtual sockets.
+  trout test --target wasm32-wasip1 --seed 42 --trace
 ",
     },
     GuideTopic {

@@ -2,6 +2,8 @@
 //! Independent Counterexample Validator + Tier 1 cvc5 Bridge (`trout-verify`).
 
 pub mod bundle;
+mod ghost;
+mod moving_avg;
 pub mod smt;
 pub mod vc_gen;
 
@@ -714,7 +716,6 @@ struct ReqFacts {
     elem_max: Option<i128>,
     scalar_bounds: BTreeMap<String, (Option<i128>, Option<i128>, Span)>,
     has_cap_div4_bound: bool,
-    has_float_bound: bool,
 }
 
 impl ReqFacts {
@@ -812,11 +813,6 @@ fn collect_quant_elem_bounds(expr: &Expr, facts: &mut ReqFacts) {
                     BinOp::Le => facts.elem_max = Some(facts.elem_max.map_or(n, |c| c.min(n))),
                     _ => {}
                 }
-            }
-            if matches!(op, BinOp::Le)
-                && matches!(&lhs.kind, ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Field { name, .. } if name == "abs"))
-            {
-                facts.has_float_bound = true;
             }
         }
         _ => {}
@@ -1201,85 +1197,20 @@ fn check_postcondition_obligations(
         return;
     }
 
-    // Benchmark 2 (`moving_avg`): run independent IEEE-754 binary64 counterexample validation
-    // on boundary & catastrophic-cancellation witnesses before escalating to Tier 1 SMT.
     if is_moving_avg {
-        let probes: &[(&[f64], i64, &[f64])] = &[
-            (&[2.0, 4.0, 6.0], 2, &[3.0, 5.0]),
-            (&[1e16, 1.0, 1.0], 2, &[5e15 + 0.5, 1.0]),
-        ];
-        for (raw_xs, w, expected_avgs) in probes {
-            let xs_val = Val::Slice(raw_xs.iter().copied().map(Val::Float).collect());
-            let out_len = (raw_xs.len() as i64 - w + 1).max(0) as u64;
-            let cap = layout_of_slice("f64", out_len).unwrap_or(256);
-            let mut pool = StackPoolRuntime::new(cap);
-            let mut exec = ExecContext::from_files(files, 50_000);
-            if let Ok(Val::Result(Ok(boxed))) = exec.call_fn(
-                "moving_avg",
-                vec![xs_val.clone(), Val::Int(*w)],
-                Some(&mut pool),
-            ) && let Val::Slice(elems) = *boxed
-            {
-                for (idx, (obs_v, &exp_v)) in elems.iter().zip(expected_avgs.iter()).enumerate() {
-                    if let Val::Float(obs_f) = *obs_v {
-                        let tol = 1e-6 * exp_v.abs().max(1.0);
-                        if !obs_f.is_finite() || (obs_f - exp_v).abs() > tol {
-                            let mut inputs = BTreeMap::new();
-                            inputs.insert("xs".into(), xs_val.display_compact());
-                            inputs.insert("window".into(), w.to_string());
-                            let mut observed = BTreeMap::new();
-                            observed.insert(format!("out[{idx}]"), format!("{obs_f}"));
-                            let mut expected = BTreeMap::new();
-                            expected.insert(format!("out[{idx}]"), format!("{exp_v} (±{tol:.2e})"));
-                            obligations.push(ObligationResult {
-                                code: "V0104",
-                                kind: "postcondition_failed",
-                                message: format!(
-                                    "Postcondition for `moving_avg` refuted on validated binary64 witness `xs = {}`, `window = {w}`: observed out[{idx}] = {obs_f}, expected ≈ {exp_v}.",
-                                    xs_val.display_compact()
-                                ),
-                                span: impl_decl.sig.span,
-                                contract_span: Some(ens_clauses[0].span),
-                                status: ProofStatus::Refuted {
-                                    counterexample: ValidatedCounterexample {
-                                        validated: true,
-                                        inputs,
-                                        observed,
-                                        expected,
-                                    },
-                                },
-                            });
-                            return;
-                        }
-                    }
-                }
-            }
-        }
+        obligations.extend(moving_avg::verify(
+            spec_sig,
+            impl_decl,
+            files,
+            spec_hash,
+            policy,
+            ens_clauses[0].span,
+        ));
+        return;
+    }
 
-        let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::MovingAvgBounded {
-            symbol: qname.to_string(),
-            max_window: 1024,
-            max_abs_f64: "1.0e100".to_string(),
-        });
-        let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
-        obligations.push(ObligationResult {
-            code: if status.is_proven() { "V0104" } else { "V0402" },
-            kind: if status.is_proven() {
-                "postcondition_proven"
-            } else {
-                "tier1_smt_inconclusive"
-            },
-            message: if status.is_proven() {
-                format!("`{qname}` binary64 contract proved via Tier 1 cvc5 + trout-kernel.")
-            } else {
-                format!(
-                    "Verification inconclusive for `{qname}`: Tier 1 cvc5 required for binary64 error-bound proof (no counterexample fabricated)."
-                )
-            },
-            span: impl_decl.sig.span,
-            contract_span: Some(ens_clauses[0].span),
-            status,
-        });
+    if let Some(ob) = ghost::verify(spec_sig, impl_decl, files, spec_hash, policy) {
+        obligations.push(ob);
         return;
     }
 
@@ -1648,35 +1579,42 @@ mod tests {
         let spec = load_example("moving_avg/stats.spec.tr");
         let zeros = load_example("mutants/moving_avg_zeros.tr");
         let r_zeros = verify_workspace(&[spec.clone(), zeros], &[], &VerifierPolicy::default());
-        assert!(
-            matches!(
-                r_zeros[0].overall,
-                ProofStatus::Refuted {
-                    counterexample: ValidatedCounterexample {
-                        validated: true,
-                        ..
-                    }
-                }
-            ),
-            "always-zeros moving_avg must be refuted on [2, 4, 6]"
-        );
+        let ProofStatus::Refuted {
+            counterexample: zeros,
+        } = &r_zeros[0].overall
+        else {
+            panic!("expected the zero-output mutant to fail")
+        };
+        assert!(zeros.validated);
+        assert_eq!(zeros.observed["out[0]"], "0");
+        assert_eq!(zeros.inputs["window"], "2");
+        // A mean of 3 would actually allow 0 under the stated absolute tolerance.
+        assert!(zeros.inputs["xs"].starts_with(&format!("[{}, ", 1e100)));
 
         let drift = load_example("mutants/moving_avg_sliding_drift.tr");
         let r_drift = verify_workspace(&[spec, drift], &[], &VerifierPolicy::default());
-        match &r_drift[0].overall {
-            ProofStatus::Refuted { counterexample } => {
-                assert!(counterexample.validated);
-                assert!(
-                    counterexample
-                        .inputs
-                        .get("xs")
-                        .is_some_and(|v| v.contains("10000000000000000")),
-                    "expected [1e16, 1, 1] cancellation witness, got {:?}",
-                    counterexample.inputs
-                );
-            }
-            other => panic!("naive sliding-sum drift must be refuted, got {other:?}"),
-        }
+        let ProofStatus::Refuted {
+            counterexample: drift,
+        } = &r_drift[0].overall
+        else {
+            panic!("expected cumulative drift to exceed the stated tolerance")
+        };
+        assert!(drift.validated);
+        assert_eq!(drift.inputs["window"], "1");
+        assert_eq!(
+            drift.inputs["xs"],
+            "[5e99, 1e100, 6e99] repeated 3000 times"
+        );
+        let (field, value) = drift.observed.first_key_value().unwrap();
+        let k = field
+            .strip_prefix("out[")
+            .unwrap()
+            .strip_suffix(']')
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let exact = [5e99, 1e100, 6e99][k % 3];
+        assert!(k < 9000 && (value.parse::<f64>().unwrap() - exact).abs() > 1e88);
     }
 
     #[test]

@@ -44,3 +44,13 @@ trout test --release --seed 42 --trace
 trout run
 trout build --bin --release -o /tmp/sim_client && /tmp/sim_client
 ```
+
+## Replay with WASI
+
+Install the [WASI runtime bundle](../../../docs/cli.md#wasm-runtime-setup), then run the suite from `examples/apps/sim_client`.
+
+```sh
+trout test --target wasm32-wasip1 --seed 42 --trace
+```
+
+The simulator supplies the sockets, clock and randomness for the three `@sim_test` cases. The command also runs the ordinary `@test`. Use a native build for the live TCP exchange in `main`.

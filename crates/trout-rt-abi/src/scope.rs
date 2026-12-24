@@ -4,8 +4,12 @@ use trout_runtime::compiled_abi::{self, Child, ScopeResult};
 
 // SAFETY contract of both exported drivers: frame is the exclusively borrowed, initialized
 // frame of poll, which writes at most five output words and retains neither pointer.
-unsafe fn step(poll: Poll, frame: *mut i64) -> impl FnMut(i64, i64, i64) -> [i64; 5] {
-    move |event, child, value| {
+unsafe fn step(
+    poll: Option<Poll>,
+    frame: *mut i64,
+) -> Option<impl FnMut(i64, i64, i64) -> [i64; 5]> {
+    let poll = poll.filter(|_| !frame.is_null() && frame.is_aligned())?;
+    Some(move |event, child, value| {
         let mut out = [0; 5];
         // SAFETY: the synchronous callback obeys the caller's frame contract above.
         unsafe { poll(frame, event, child, value, out.as_mut_ptr()) }
@@ -15,7 +19,7 @@ unsafe fn step(poll: Poll, frame: *mut i64) -> impl FnMut(i64, i64, i64) -> [i64
         } else {
             out
         }
-    }
+    })
 }
 
 /// # Safety
@@ -29,14 +33,11 @@ pub unsafe extern "C" fn trout_rt_drive_sim(
     first: Child,
     second: Child,
 ) -> ScopeResult {
-    let (Some(poll), Some(a), Some(b)) = (poll, first.spec(), second.spec()) else {
-        return ScopeResult::INVALID;
-    };
-    if frame.is_null() || !frame.is_aligned() {
-        return ScopeResult::INVALID;
-    }
     // SAFETY: the caller supplies the matching frame; the runtime calls poll synchronously.
     let step = unsafe { step(poll, frame) };
+    let (Some(step), Some(a), Some(b)) = (step, first.spec(), second.spec()) else {
+        return ScopeResult::INVALID;
+    };
     compiled_abi::sim(pool_bytes, seed, a, b, step)
 }
 
@@ -51,13 +52,8 @@ pub unsafe extern "C" fn trout_rt_drive_os(
     port: u16,
     deadline_ms: u32,
 ) -> ScopeResult {
-    let Some(poll) = poll else {
-        return ScopeResult::INVALID;
-    };
-    if frame.is_null() || !frame.is_aligned() {
-        return ScopeResult::INVALID;
-    }
     // SAFETY: the caller supplies the matching frame; the runtime calls poll synchronously.
-    let step = unsafe { step(poll, frame) };
-    compiled_abi::os(pool_bytes, ipv4, port, deadline_ms, step)
+    unsafe { step(poll, frame) }.map_or(ScopeResult::INVALID, |step| {
+        compiled_abi::os(pool_bytes, ipv4, port, deadline_ms, step)
+    })
 }

@@ -320,10 +320,11 @@ fn trout_guide_lists_topics_supports_json_and_explains_pool_overhead() {
         "effects",
         "stdlib",
         "sim",
+        "wasm",
         "agents",
     ];
 
-    // Text index lists all 7 topics
+    // Text index lists every topic
     let idx = run_in(&base, &["guide"]);
     assert!(idx.status.success());
     let idx_out = String::from_utf8_lossy(&idx.stdout);
@@ -334,7 +335,7 @@ fn trout_guide_lists_topics_supports_json_and_explains_pool_overhead() {
         );
     }
 
-    // JSON index lists all 7 topics
+    // JSON index lists every topic
     let idx_json = run_in(&base, &["guide", "--json"]);
     assert!(idx_json.status.success());
     let parsed_idx = parse_json(std::str::from_utf8(&idx_json.stdout).unwrap()).unwrap();

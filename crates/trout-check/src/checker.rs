@@ -244,7 +244,23 @@ pub fn check_workspace_with_policy(
                                             m_unverified,
                                             approved,
                                         ),
-                                        None => fn_sigs.add_method(&f.sig),
+                                        None => {
+                                            fn_sigs.add_method(&f.sig);
+                                            // A call with explicit brackets (`s.m[!Async]()`)
+                                            // is rewritten for any method on a named type.
+                                            if let TypeKind::Named { path, .. } =
+                                                imp.receiver_type().kind
+                                            {
+                                                fn_sigs
+                                                    .bracketed_methods
+                                                    .entry(format!(
+                                                        "{}::{}",
+                                                        path.last_ident(),
+                                                        f.sig.name
+                                                    ))
+                                                    .or_insert_with(|| f.sig.clone());
+                                            }
+                                        }
                                     }
                                 }
                                 for key in keys {
@@ -692,6 +708,10 @@ pub(crate) struct CallableSigs {
     /// Generic methods on a named type by `Type::name`, for the identifiers the checker
     /// rewrites their calls to. Never consulted for anything written in source.
     generic_methods: BTreeMap<String, GenericMethod>,
+    /// Non-generic methods on a named type by `Type::name`: the checker also rewrites a
+    /// call of one when it has explicit brackets (`s.m[!Async]()`). Like any non-generic
+    /// method, never tainted (as on main).
+    bracketed_methods: BTreeMap<String, FnSig>,
     /// What a `.name()` call reaches when generic methods have that name and the call was
     /// not rewritten, its receiver type being unknown (a closure parameter, a loop
     /// variable): the signature `methods` holds for the name, else the first generic
@@ -764,19 +784,20 @@ impl CallableSigs {
         }
     }
 
-    /// Refuses (E0216) a rewritten generic method call whose key names no generic method,
+    /// Refuses (E0216) a rewritten method call whose key names no method on that type,
     /// so no later check can pass by finding no signature for it.
     fn check_rewritten_calls(&self, files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
         for f in files.iter().flat_map(visit::functions) {
             let mut scan = |e: &Expr| {
                 if let Some(key) = generic_method_key(e)
                     && !self.generic_methods.contains_key(key)
+                    && !self.bracketed_methods.contains_key(key)
                 {
                     diagnostics.push(CheckDiagnostic {
                         code: "E0216",
                         severity: "error",
                         symbol: f.sig.name.clone(),
-                        message: format!("call to `{key}` does not name a generic method"),
+                        message: format!("call to `{key}` does not name a method"),
                         span: e.span,
                     });
                 }
@@ -804,7 +825,11 @@ impl CallableSigs {
     /// generic method a rewritten call names.
     pub(crate) fn value(&self, e: &Expr) -> Option<&FnSig> {
         if let Some(key) = generic_method_key(e) {
-            return self.generic_methods.get(key).map(|m| &m.sig);
+            return self
+                .generic_methods
+                .get(key)
+                .map(|m| &m.sig)
+                .or_else(|| self.bracketed_methods.get(key));
         }
         match &e.kind {
             ExprKind::Ident(n) => self.named(n),
@@ -1130,6 +1155,7 @@ struct CallDecl<'a> {
 #[derive(Default)]
 struct CallIndex<'a> {
     functions: BTreeMap<String, CallDecl<'a>>,
+    statics: BTreeMap<String, CallDecl<'a>>,
     structs: BTreeMap<String, &'a StructDecl>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
@@ -1141,7 +1167,6 @@ impl<'a> CallIndex<'a> {
         let mut index = Self::default();
         for item in files.iter().flat_map(|f| &f.items) {
             match &item.kind {
-                TopItemKind::Fn(f) => index.insert(&f.sig, None),
                 TopItemKind::Struct(s) => {
                     index.structs.insert(s.name.clone(), s);
                 }
@@ -1168,7 +1193,7 @@ impl<'a> CallIndex<'a> {
                                 for key in std::iter::once(path)
                                     .chain(crate::callable_keys::type_call_path(i, &f.sig.name))
                                 {
-                                    index.functions.entry(key).or_insert(decl.clone());
+                                    index.statics.entry(key).or_insert(decl.clone());
                                 }
                             }
                         }
@@ -1185,12 +1210,18 @@ impl<'a> CallIndex<'a> {
                 _ => {}
             }
         }
-        // A bare name means what the shared resolver says it means.
+        for item in files.iter().flat_map(|f| &f.items) {
+            if let TopItemKind::Fn(f) = &item.kind {
+                index.insert(&f.sig, None);
+            }
+        }
+        // A bare name means what the shared resolver says it means: a top-level function
+        // first, else the one static that has the name.
         index.names = crate::callable_keys::CallableNames::index(files);
         let names = &index.names;
         for name in names.bare_names() {
             if let crate::callable_keys::Resolution::Path(path) = names.resolve(name)
-                && let Some(decl) = index.functions.get(path).cloned()
+                && let Some(decl) = index.statics.get(path).cloned()
             {
                 index.functions.insert(name.to_owned(), decl);
             }
@@ -1236,7 +1267,8 @@ impl<'a> CallIndex<'a> {
 struct CallChecker<'a> {
     index: &'a CallIndex<'a>,
     symbol: &'a str,
-    locals: BTreeMap<String, ValueType>,
+    // Even a local with an unknown type shadows a static namespace.
+    locals: BTreeMap<String, Option<ValueType>>,
     types: HashMap<Span, ValueType>,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
 }
@@ -1245,11 +1277,7 @@ impl CallChecker<'_> {
     fn bind(&mut self, pat: &Pattern, ty: Option<&ValueType>) {
         match pat {
             Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
-                if let Some(ty) = ty {
-                    self.locals.insert(n.clone(), ty.clone());
-                } else {
-                    self.locals.remove(n);
-                }
+                self.locals.insert(n.clone(), ty.cloned());
             }
             Pattern::Tuple(items, _) => {
                 for (i, p) in items.iter().enumerate() {
@@ -1273,8 +1301,8 @@ impl CallChecker<'_> {
     fn value_type(&self, e: &Expr) -> Option<ValueType> {
         let known = |x: &Expr| self.types.get(&x.span).cloned();
         match &e.kind {
-            ExprKind::Ident(n) => self.locals.get(n).cloned(),
-            ExprKind::SelfRef => self.locals.get("self").cloned(),
+            ExprKind::Ident(n) => self.locals.get(n)?.clone(),
+            ExprKind::SelfRef => self.locals.get("self")?.clone(),
             ExprKind::IntLit(_) => Some(ValueType::named("i64")),
             ExprKind::FloatLit(_) => Some(ValueType::named("f64")),
             ExprKind::BoolLit(_) => Some(ValueType::named("bool")),
@@ -1373,25 +1401,56 @@ impl CallChecker<'_> {
         let name = match &target.kind {
             ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
             ExprKind::Path(p) => {
+                // The shared resolver says which static or top-level function a path
+                // names. A path that names no static but spells a method is a malformed
+                // call, whatever else has the method's name.
                 let path = p.display_str().replace('.', "::");
-                match self.index.names.resolve(&path) {
+                let resolution = self.index.names.resolve(&path);
+                if !matches!(resolution, crate::callable_keys::Resolution::Path(_))
+                    && self
+                        .index
+                        .functions
+                        .get(&path)
+                        .is_some_and(|d| d.receiver.is_some())
+                {
+                    return Err(format!(
+                        "`{path}` requires a receiver. Use `value.{}(...)`",
+                        p.last_ident()
+                    ));
+                }
+                match resolution {
                     crate::callable_keys::Resolution::Free(key)
                     | crate::callable_keys::Resolution::Path(key) => key.to_owned(),
                     crate::callable_keys::Resolution::NotCallable => p.last_ident().to_owned(),
                     crate::callable_keys::Resolution::Ambiguous => return Ok(None),
                 }
             }
-            ExprKind::Field { name, .. } => match receiver {
+            ExprKind::Field { target, name } => match receiver {
                 Some(r) => format!("{}::{name}", r.name),
-                None => return Ok(None),
+                None => {
+                    if let ExprKind::Ident(owner) = &target.kind
+                        && !self.locals.contains_key(owner)
+                    {
+                        let key = format!("{owner}::{name}");
+                        if self.index.statics.contains_key(&key) {
+                            return Err(format!("Static member `{name}` requires `{key}(...)`"));
+                        }
+                    }
+                    return Ok(None);
+                }
             },
             _ => return Ok(None),
         };
-        let Some(decl) = self.index.functions.get(&name) else {
+        let decl = if matches!(target.kind, ExprKind::Path(_)) {
+            self.index.statics.get(&name)
+        } else {
+            None
+        };
+        let Some(decl) = decl.or_else(|| self.index.functions.get(&name)) else {
             return Ok(None);
         };
         let mut bindings = BTreeMap::new();
-        if !decl.sig.generics.is_empty() {
+        if !decl.sig.generics.is_empty() || !explicit.is_empty() {
             let types = explicit
                 .iter()
                 .filter_map(|item| match item {
@@ -1542,7 +1601,7 @@ impl visit::VisitMut for CallChecker<'_> {
         } else if let ExprKind::Closure { params, body } = &mut e.kind {
             let outer = self.locals.clone();
             for p in params {
-                self.locals.remove(p);
+                self.locals.insert(p.clone(), None);
             }
             self.expr(body);
             self.locals = outer;
@@ -1589,7 +1648,11 @@ impl visit::VisitMut for CallChecker<'_> {
                     self.expr(target);
                     self.expr(value);
                 }
-                StmtKind::Pool { value, .. } | StmtKind::Expr(value) => self.expr(value),
+                StmtKind::Pool { name, value } => {
+                    self.expr(value);
+                    self.locals.insert(name.clone(), None);
+                }
+                StmtKind::Expr(value) => self.expr(value),
             }
         }
         if let Some(tail) = &mut block.tail {
@@ -1605,7 +1668,7 @@ fn resolve_calls<'a>(
 ) -> Cow<'a, [SourceFile]> {
     use visit::VisitMut;
     let index = CallIndex::new(files);
-    if index.functions.values().all(|f| f.sig.generics.is_empty()) {
+    if index.functions.is_empty() && index.statics.is_empty() {
         return Cow::Borrowed(files);
     }
     let mut checked = files.to_vec();
@@ -1621,10 +1684,10 @@ fn resolve_calls<'a>(
                 Param::Receiver { .. } => receiver.map(|t| ("self", t)),
                 _ => None,
             };
-            if let Some((n, t)) = binding
-                && let Some(ty) = ValueType::from_ast(t, &BTreeMap::new())
-            {
-                locals.insert(n.to_string(), ty);
+            if let Some((n, t)) = binding {
+                locals.insert(n.to_string(), ValueType::from_ast(t, &BTreeMap::new()));
+            } else if let Param::Named { name, .. } = p {
+                locals.insert(name.clone(), None);
             }
         }
         let mut checker = CallChecker {

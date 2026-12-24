@@ -41,7 +41,7 @@ Read [Contracts, specs, and Alethe proofs](book/src/formal-verification.md) for 
 | --- | --- |
 | `trout test [--release] [--seed U64] [--trace]` | Run `@test` and `@sim_test` functions. Set a seed to reproduce a simulation and add `--trace` to inspect the events. |
 | `trout sim --seed 42` | Replay Trout's built-in planner simulation. Use `trout test` for a project's simulations. |
-| `trout run [--release]` | Compile and run `main`. Development builds use Cranelift. Release builds use LLVM with `-O3`. |
+| `trout run [--release]` | Compile and run `main`. Native development builds use Cranelift. Release builds use LLVM with `-O3`. Both WebAssembly targets use LLVM. |
 | `trout build [-o OUT]` | Emit an object file. Use `--bin` for an executable or `--emit-ir` for the compiler's intermediate representation. |
 | `trout bench --iters 3` | Compare compile time, execution time and results across the two backends. |
 
@@ -58,7 +58,63 @@ trout build --target aarch64-apple-darwin -o app.o
 trout build --release --target x86_64-unknown-linux-gnu --emit-ir > app.ll
 ```
 
-To link an executable for another target, install `lld` and use `trout setup sysroot` to supply the target libraries and runtime. You can also pass `--sysroot` and `--runtime-archive` to `trout build --bin --target TRIPLE`. See the [cross-linking guide](spec-v0.3.md).
+To link an executable for the other native platform, install `lld` and use `trout setup sysroot` to supply the target libraries and runtime. You can also pass `--sysroot` and `--runtime-archive` to `trout build --bin --target TRIPLE`. See the [cross-linking guide](spec-v0.3.md).
+
+### WebAssembly
+
+Use the development CLI and a Clang that lists `wasm32` in `clang --print-targets`. Both targets select LLVM automatically and link with `wasm-ld` or the Rust toolchain's `rust-lld`. Run `trout doctor --json` to see the detected linker, runners and installed bundles under `cross_linking`. [Build from source](../CONTRIBUTING.md#build-from-source)
+
+| Target | Entry point | Runtime requirements |
+| --- | --- | --- |
+| `wasm32-unknown-unknown` | The host calls an exported function. A library can omit `main`. | Pure computation, assertions, fixed stack pools and `println` can link without a sysroot. UTF-8 helpers, typed pools and virtual pools need the freestanding runtime archive. |
+| `wasm32-wasip1` | The WASI Preview 1 command calls Trout's `main`. | The bundle supplies the command startup object, libc and the Trout runtime. WASI provides standard streams and access to preopened directories. |
+
+With `--bin`, the default output is `a.wasm`. Use `--emit-ir` to inspect LLVM IR, or omit `--bin` and pass `-o app.o` to write a relocatable object. From the repository root, try the freestanding FizzBuzz program with Node.js on your `PATH`.
+
+```sh
+trout build --bin --lto=thin --target wasm32-unknown-unknown -o fizzbuzz.wasm examples/runnable/fizzbuzz.tr
+trout run --target wasm32-unknown-unknown examples/runnable/fizzbuzz.tr
+```
+
+#### Wasm runtime setup
+
+To build and install the WASI bundle, run the following commands from the root of a Trout checkout with stable Rust.
+
+```sh
+rustup target add wasm32-wasip1
+bash ci/package-wasm-sysroot.sh wasm32-wasip1 target/wasi-bundle
+trout setup sysroot wasm32-wasip1 --bundle target/wasi-bundle
+```
+
+If a freestanding module uses runtime helpers, install its archive separately.
+
+```sh
+rustup target add wasm32-unknown-unknown
+bash ci/package-wasm-sysroot.sh wasm32-unknown-unknown target/freestanding-bundle
+trout setup sysroot wasm32-unknown-unknown --runtime-archive target/freestanding-bundle/lib/libtrout_rt.a
+```
+
+`build`, `run` and `test` accept `--linker PATH`, `--runtime-archive PATH` and `--sysroot DIR`. Each explicit flag takes precedence over its target-specific environment variable and the managed installation under `$TROUT_HOME/sysroots/<triple>` (default `~/.trout/sysroots/<triple>`). For instance, set `TROUT_RUNTIME_ARCHIVE_WASM32_WASIP1`, `TROUT_SYSROOT_WASM32_WASIP1`, or `TROUT_LINKER_WASM32_UNKNOWN_UNKNOWN`. With an explicit WASI archive, Trout can also discover the CRT and libc in the installed Rust WASI target.
+
+#### Run and test
+
+`trout run --target` executes `main`. `trout test --target` runs annotated tests. Both targets support `@test`. Use WASI for `@sim_test`, `--seed` and `--trace`.
+
+```sh
+trout run --target wasm32-wasip1 examples/wasm/numbers.tr
+trout test --target wasm32-wasip1 --seed 77 --trace examples/runnable/async_effect_poly.tr
+```
+
+Freestanding execution uses Node.js. WASI searches for Wasmtime, Wasmer and then Node.js with Preview 1 support. `TROUT_WASM_RUNNER` selects an executable before this search. For freestanding execution it must accept Node's command line. A custom WASI wrapper receives the module path followed by guest arguments.
+
+To pass command-line arguments to your program, build a WASI command and invoke the runner directly. For example, from `examples/apps/tjson`, run the commands below. Wasmtime gives the guest access to `sample` and passes it the file and level options.
+
+```sh
+trout build --bin --target wasm32-wasip1 -o /tmp/tjson.wasm
+wasmtime run --dir=sample /tmp/tjson.wasm --file sample/events.jsonl --level error
+```
+
+Run `trout guide wasm` for an offline walkthrough. [Runnable WebAssembly examples](../examples/wasm/) · [Calling Trout from JavaScript](book/src/webassembly.md)
 
 ## Packages and workspaces
 
