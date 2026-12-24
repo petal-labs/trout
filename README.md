@@ -10,7 +10,7 @@
 
 [![CI](https://github.com/petal-labs/trout/actions/workflows/ci.yml/badge.svg)](https://github.com/petal-labs/trout/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/petal-labs/trout)](https://github.com/petal-labs/trout/releases/latest)
-[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
 
 **Trout** is a systems programming language that lets you write rules for your code and check them before it runs. When you or an AI coding agent rewrite a function, Trout can check that it still keeps its promises.
 
@@ -95,4 +95,4 @@ With a [development build](CONTRIBUTING.md#build-from-source), you can call a Tr
 
 ## License
 
-Choose either [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT](https://opensource.org/licenses/MIT).
+Dual-licensed under your choice of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT).

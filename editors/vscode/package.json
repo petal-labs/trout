@@ -4,7 +4,7 @@
   "description": "Language support, formal verification proof badges, inlay hints, and quick-fixes for the Trout systems language powered by trout lsp.",
   "version": "0.2.0",
   "publisher": "petal-labs",
-  "license": "Apache-2.0",
+  "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/petal-labs/trout",
