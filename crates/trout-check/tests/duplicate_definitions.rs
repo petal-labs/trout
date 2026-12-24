@@ -73,3 +73,47 @@ fn distinct_methods_and_functions_are_accepted() {
     );
     assert!(!diags.iter().any(|(c, _)| *c == "E0319"), "{diags:?}");
 }
+
+/// Lowering keys a receiverless impl function by its bare name, so it shares one key
+/// space with top-level functions and with other types' receiverless functions.
+#[test]
+fn a_receiverless_impl_function_and_a_function_of_one_name_are_refused() {
+    assert_duplicate(
+        "struct S {\n    v: i64,\n}\n\nfn f() -> i64 {\n    1\n}\n\n\
+         impl S {\n    fn f() -> i64 {\n        2\n    }\n}\n",
+        "f",
+    );
+    assert_duplicate(
+        "struct S {\n    v: i64,\n}\n\nimpl S {\n    fn f() -> i64 {\n        2\n    }\n}\n\n\
+         fn f() -> i64 {\n    1\n}\n",
+        "f",
+    );
+}
+
+#[test]
+fn receiverless_functions_of_two_types_with_one_name_are_refused() {
+    assert_duplicate(
+        "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
+         impl S {\n    fn new() -> i64 {\n        1\n    }\n}\n\n\
+         impl T {\n    fn new() -> i64 {\n        2\n    }\n}\n",
+        "new",
+    );
+}
+
+/// The verifier keys every member `Type::name`, receiver or not.
+#[test]
+fn a_method_and_a_receiverless_function_of_one_type_are_refused() {
+    assert_duplicate(
+        "struct S {\n    v: i64,\n}\n\nimpl S {\n    fn g(self) -> i64 {\n        1\n    }\n}\n\n\
+         impl S {\n    fn g() -> i64 {\n        2\n    }\n}\n",
+        "S::g",
+    );
+}
+
+#[test]
+fn an_extern_function_and_a_function_of_one_name_are_refused() {
+    let ext = "trusted extern \"C\" {\n    fn hook(x: i64) -> i64 ! FFI\n}\n";
+    let fun = "fn hook(x: i64) -> i64 {\n    x\n}\n";
+    assert_duplicate(&format!("{ext}\n{fun}"), "hook");
+    assert_duplicate(&format!("{fun}\n{ext}"), "hook");
+}
