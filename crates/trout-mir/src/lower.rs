@@ -5476,6 +5476,13 @@ fn lower_single_fn(
         loop_stack: Vec::new(),
     };
 
+    if regions::is_std_aead_copy(&sig.name) {
+        for param in sig.params.iter().skip(1) {
+            if let Param::Named { name, .. } = param {
+                lowerer.regions.mark(name, 1);
+            }
+        }
+    }
     let body_val = lowerer.lower_block(&tmpl.decl.body, Some(&ret_ty))?;
     if !lowerer.terminated {
         lowerer.emit_return_val(body_val)?;

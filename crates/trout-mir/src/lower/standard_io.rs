@@ -8,6 +8,19 @@ impl FnLowerer<'_> {
         args: &[CallArg],
         ops: &[Op],
     ) -> Result<LoweredVal, LowerError> {
+        let mut views = self.crypto_views(args, ops)?;
+        let (finish, dest, dest_len) = views.pop().expect("crypto operation has buffers");
+        Ok(LoweredVal::Scalar {
+            op: self.finish_crypto_buffers(views, finish, dest, dest_len),
+            ty: ResolvedTy::Int(IntKind::I64),
+        })
+    }
+
+    fn crypto_views(
+        &mut self,
+        args: &[CallArg],
+        ops: &[Op],
+    ) -> Result<Vec<(Op, String, MirOperand)>, LowerError> {
         if args.len() != ops.len() {
             return Err(err("incorrect number of crypto buffers"));
         }
@@ -28,7 +41,16 @@ impl FnLowerer<'_> {
             }
             views.push((op, ptr, len));
         }
-        let (finish, dest, dest_len) = views.pop().expect("crypto operation has buffers");
+        Ok(views)
+    }
+
+    fn finish_crypto_buffers(
+        &mut self,
+        views: Vec<(Op, String, MirOperand)>,
+        finish: Op,
+        dest: String,
+        dest_len: MirOperand,
+    ) -> MirOperand {
         for (op, ptr, len) in views {
             let arg = if op == Op::HkdfInfo {
                 dest_len.clone()
@@ -37,10 +59,65 @@ impl FnLowerer<'_> {
             };
             self.call_buffer(op, ptr, len, arg, C(0));
         }
-        Ok(LoweredVal::Scalar {
-            op: self.call_buffer(finish, dest, dest_len, C(0), C(0)),
-            ty: ResolvedTy::Int(IntKind::I64),
-        })
+        self.call_buffer(finish, dest, dest_len, C(0), C(0))
+    }
+
+    pub(super) fn aead_bytes(
+        &mut self,
+        p: &CallArg,
+        inputs: &[CallArg],
+        payload: Op,
+    ) -> Result<LoweredVal, LowerError> {
+        if p.mode != ParamMode::Mut {
+            return Err(err(
+                "authenticated encryption requires a mut destination pool",
+            ));
+        }
+        let pool = self.extract_pool_arg(p, "authenticated encryption")?;
+        // Stage the payload first so the provider can borrow AAD directly.
+        let views =
+            self.crypto_views(inputs, &[Op::AeadKey, Op::AeadNonce, payload, Op::AeadAad])?;
+        let size_op = if payload == Op::AeadPlaintext {
+            MirBinOp::Add
+        } else {
+            MirBinOp::Sub
+        };
+        let (_, _, payload_len) = &views[2];
+        let output_len = self.math(size_op, payload_len.clone(), C(16));
+        // All user expressions have completed. Only this allocation can advance
+        // the pool until the synchronous provider call returns.
+        let before = self.word(&pool, 2);
+        let (ok, ptr, len) = self.alloc_filled_bytes(pool.clone(), output_len, C(0));
+        let error = self.fresh_local("aead_error", MirType::I64);
+        self.emit(MirStmt::Assign {
+            dst: error.clone(),
+            val: C(-3),
+        });
+        let run = self.fresh_bb("aead_run");
+        let failed = self.fresh_bb("aead_failed");
+        let done = self.fresh_bb("aead_done");
+        self.branch(Local(ok.clone()), &run, &done);
+        self.start_block(run);
+        let written =
+            self.finish_crypto_buffers(views, Op::AeadOutput, ptr.clone(), Local(len.clone()));
+        let success = self.compare(written.clone(), MirCmp::Eq, Local(len.clone()));
+        self.branch(success, &done, &failed);
+        self.start_block(failed);
+        self.put_word(&pool, 2, before);
+        self.emit(MirStmt::Assign {
+            dst: ok.clone(),
+            val: C(0),
+        });
+        self.emit(MirStmt::Assign {
+            dst: error.clone(),
+            val: written,
+        });
+        self.start_block(done);
+        let result = ResolvedTy::Enum {
+            name: "Result".into(),
+            type_args: vec![ResolvedTy::Bytes, ResolvedTy::Int(IntKind::I64)],
+        };
+        self.view_result(result, ok, ptr, len, Local(error))
     }
 
     pub(super) fn resource_base(&mut self, header: &str) -> String {
