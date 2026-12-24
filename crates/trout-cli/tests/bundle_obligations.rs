@@ -377,3 +377,67 @@ fn emit_proofs_forces_cold_run() {
     );
     assert!(!out_dir.exists());
 }
+
+/// The `package_counts` entry of `package` as `[obligations, tier0, local, bundled, refuted,
+/// unknown, trust_exempt, tier1_vcs_bundled, tier1_vcs_local]`.
+fn package_counts(json: &JsonVal, package: &str) -> [i128; 9] {
+    let entry = items(get(json, "package_counts"))
+        .iter()
+        .find(|c| text(get(c, "package")) == package)
+        .unwrap_or_else(|| panic!("no counts for `{package}`: {}", json.to_pretty_string()));
+    [
+        "obligations",
+        "proven_tier0",
+        "proven_local_tier1",
+        "proven_bundled",
+        "refuted",
+        "unknown",
+        "trust_exempt",
+        "tier1_vcs_bundled",
+        "tier1_vcs_local",
+    ]
+    .map(|k| int(get(entry, k)))
+}
+
+#[test]
+fn package_counts_in_json() {
+    let sb = Sandbox::new("counts");
+    sb.package("calc", "lib.tr", &format!("{INC_SRC}{GAP_SRC}"), &[]);
+    let app = sb.package(
+        "app",
+        "main.tr",
+        "use calc\npub fn main() -> i64 { calc::inc(1) }\n",
+        &["calc"],
+    );
+    let (_, cold) = sb.verify_json(&app, &[]);
+    let (_, warm) = sb.verify_json(&app, &[]);
+    assert_eq!(verdicts(&cold), verdicts(&warm));
+
+    let calc = package_counts(&cold, "calc");
+    // `inc` is proven by Tier 0; `gap`'s escalated postcondition stays unknown.
+    assert!(calc[1] >= 1 && calc[5] == 1, "{calc:?}");
+    assert_eq!(calc[0], calc[1] + calc[5], "{calc:?}");
+    assert_eq!(calc[2..5], [0, 0, 0]);
+    assert_eq!(calc[6..], [0, 0, 0]);
+    let app_counts = package_counts(&cold, "app");
+    assert_eq!(app_counts[0], app_counts[1], "{app_counts:?}");
+    assert!(app_counts[0] >= 1);
+    // The counts add up to the run's total.
+    let total: i128 = items(get(&cold, "package_counts"))
+        .iter()
+        .map(|c| int(get(c, "obligations")))
+        .sum();
+    assert_eq!(total, int(get(&cold, "total_obligations")));
+
+    // Text output lists each package once there is more than one.
+    let out = sb.trout(&["verify", "--manifest", app.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "calc: {}/{} proven (tier0 {}, cvc5 0, bundled 0), 0 trust-exempt",
+            calc[1], calc[0], calc[1]
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("app: "), "{stdout}");
+}

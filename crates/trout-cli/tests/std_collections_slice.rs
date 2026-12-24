@@ -622,7 +622,7 @@ fn stdlib_contracts_verify_strict_with_and_without_cvc5() {
             assert!(json.contains(sym), "{label}: missing verified symbol {sym}");
         }
         assert!(
-            !json.contains("\"unknown\"") && !json.contains("\"refuted\""),
+            !json.contains("\"status\": \"unknown\"") && !json.contains("\"status\": \"refuted\""),
             "{label}: unexpected non-proven status in stdlib verification:\n{json}"
         );
     }

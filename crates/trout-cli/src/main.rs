@@ -40,8 +40,9 @@ use trout_syntax::{
 };
 use trout_verify::bundle::capture_certs;
 use trout_verify::{
-    BundleDiagnostic, VerificationReport, VerificationSummary, export_bundle_from_certs,
-    verify_workspace, verify_workspace_with_bundles,
+    BundleDiagnostic, PackageProofCounts, VerificationReport, VerificationSummary,
+    export_bundle_from_certs, package_proof_counts, symbol_packages, verify_workspace,
+    verify_workspace_with_bundles,
 };
 
 fn main() -> ExitCode {
@@ -1359,6 +1360,15 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     }
 
     let summary = VerificationSummary::from_reports(&reports);
+    // `@unverified` functions and trusted FFI are what the registry's trust summary counts
+    // as exemptions; the checker's audit names the package of a dependency's entry.
+    let trust_exempt: BTreeSet<(String, String)> = checked
+        .trust_audit
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "trusted_ffi" | "unverified"))
+        .map(|e| (e.package.clone().unwrap_or_default(), e.symbol.clone()))
+        .collect();
+    let package_counts = package_proof_counts(&reports, &symbol_packages(&files), &trust_exempt);
 
     if json {
         let mut root = BTreeMap::new();
@@ -1426,6 +1436,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                     .collect(),
             ),
         );
+        root.insert(
+            "package_counts".into(),
+            JsonVal::Array(package_counts.iter().map(package_counts_to_json).collect()),
+        );
         println!("{}", JsonVal::Object(root).to_pretty_string());
     } else {
         for v in &lock_violations {
@@ -1451,6 +1465,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             }
         }
         println!("{}", format_verify_summary(&summary));
+        for line in format_package_counts(&package_counts) {
+            println!("{line}");
+        }
         if reports
             .iter()
             .any(|r| matches!(r.overall, ProofStatus::Unknown { .. }))
@@ -3025,6 +3042,55 @@ fn format_verify_status(r: &VerificationReport) -> String {
             }
         }
     }
+}
+
+fn package_counts_to_json(c: &PackageProofCounts) -> JsonVal {
+    let mut o = BTreeMap::new();
+    o.insert("package".into(), JsonVal::Str(c.package.clone()));
+    for (key, n) in [
+        ("obligations", c.obligations),
+        ("proven_tier0", c.proven_tier0),
+        ("proven_local_tier1", c.proven_local_tier1),
+        ("proven_bundled", c.proven_bundled),
+        ("refuted", c.refuted),
+        ("unknown", c.unknown),
+        ("trust_exempt", c.trust_exempt),
+        ("tier1_vcs_bundled", c.tier1_vcs_bundled),
+        ("tier1_vcs_local", c.tier1_vcs_local),
+    ] {
+        o.insert(key.into(), JsonVal::Int(n as i128));
+    }
+    JsonVal::Object(o)
+}
+
+/// One line per package, or none when there is a single package and every proof is Tier 0
+/// with nothing trust-exempt, which keeps the output of a plain project unchanged.
+fn format_package_counts(counts: &[PackageProofCounts]) -> Vec<String> {
+    let only_tier0 = counts
+        .iter()
+        .all(|c| c.proven_local_tier1 + c.proven_bundled + c.trust_exempt == 0);
+    if counts.len() <= 1 && only_tier0 {
+        return Vec::new();
+    }
+    counts
+        .iter()
+        .map(|c| {
+            let name = if c.package.is_empty() {
+                "(root)"
+            } else {
+                &c.package
+            };
+            format!(
+                "{name}: {}/{} proven (tier0 {}, cvc5 {}, bundled {}), {} trust-exempt",
+                c.proven(),
+                c.obligations,
+                c.proven_tier0,
+                c.proven_local_tier1,
+                c.proven_bundled,
+                c.trust_exempt
+            )
+        })
+        .collect()
 }
 
 fn format_verify_summary(summary: &VerificationSummary) -> String {

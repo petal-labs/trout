@@ -105,6 +105,135 @@ impl VerificationSummary {
     }
 }
 
+/// Proof counts of one package, by the evidence that discharged each obligation. The root
+/// package is `""`. Every proven obligation counts once, under its most external evidence
+/// (bundled > local Tier 1 > Tier 0); `tier1_vcs_*` instead count the obligations whose
+/// evidence contains that source at all (one Tier 1 VC discharges one obligation).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackageProofCounts {
+    pub package: String,
+    pub obligations: usize,
+    pub proven_tier0: usize,
+    pub proven_local_tier1: usize,
+    pub proven_bundled: usize,
+    pub refuted: usize,
+    pub unknown: usize,
+    /// Symbols the verifier trusts instead of proving: `@unverified` functions and trusted
+    /// FFI. They carry no obligations and are never counted as proven.
+    pub trust_exempt: usize,
+    pub tier1_vcs_bundled: usize,
+    pub tier1_vcs_local: usize,
+}
+
+impl PackageProofCounts {
+    /// Obligations proven by any evidence.
+    pub fn proven(&self) -> usize {
+        self.proven_tier0 + self.proven_local_tier1 + self.proven_bundled
+    }
+}
+
+/// Counts the obligations of `reports` per package. `symbol_package` maps a report symbol to
+/// its package (a symbol it lacks belongs to the root, `""`); `trust_exempt` holds the
+/// `(package, symbol)` pairs the trust audit exempts from proof. Sorted by package.
+pub fn package_proof_counts(
+    reports: &[VerificationReport],
+    symbol_package: &BTreeMap<String, String>,
+    trust_exempt: &BTreeSet<(String, String)>,
+) -> Vec<PackageProofCounts> {
+    let mut by_package: BTreeMap<String, PackageProofCounts> = BTreeMap::new();
+    fn entry<'a>(
+        by_package: &'a mut BTreeMap<String, PackageProofCounts>,
+        package: &str,
+    ) -> &'a mut PackageProofCounts {
+        by_package
+            .entry(package.to_string())
+            .or_insert_with(|| PackageProofCounts {
+                package: package.to_string(),
+                ..PackageProofCounts::default()
+            })
+    }
+    for (package, _) in trust_exempt {
+        entry(&mut by_package, package).trust_exempt += 1;
+    }
+    for report in reports {
+        let package = symbol_package
+            .get(&report.symbol)
+            .map_or("", String::as_str);
+        // Already counted from the audit: an exempt symbol's verdict is never evidence.
+        if report.obligations.is_empty()
+            || trust_exempt.contains(&(package.to_string(), report.symbol.clone()))
+        {
+            continue;
+        }
+        let counts = entry(&mut by_package, package);
+        for ob in &report.obligations {
+            counts.obligations += 1;
+            match &ob.status {
+                ProofStatus::Proven { .. } => {
+                    match ob.evidence.iter().max().unwrap_or(&ProofEvidence::Tier0) {
+                        ProofEvidence::Tier0 => counts.proven_tier0 += 1,
+                        ProofEvidence::LocalTier1 => counts.proven_local_tier1 += 1,
+                        ProofEvidence::Bundled => counts.proven_bundled += 1,
+                    }
+                }
+                ProofStatus::Refuted { .. } => counts.refuted += 1,
+                ProofStatus::Unknown { .. } => counts.unknown += 1,
+            }
+            counts.tier1_vcs_bundled += ob.evidence.contains(&ProofEvidence::Bundled) as usize;
+            counts.tier1_vcs_local += ob.evidence.contains(&ProofEvidence::LocalTier1) as usize;
+        }
+    }
+    by_package.into_values().collect()
+}
+
+/// The package of every symbol [`verify_workspace`] can report: a verified function, an impl
+/// member, or a spec function an impl omits (a gap). Test code and `@unverified` code have
+/// no report. A symbol of the root package maps to `""`.
+pub fn symbol_packages(files: &[SourceFile]) -> BTreeMap<String, String> {
+    let files = trout_check::strip_test_items(files);
+    let mut spec_fns: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for item in files.iter().flat_map(|f| &f.items) {
+        if let TopItemKind::Spec(sp) = &item.kind {
+            for m in &sp.members {
+                if let SpecMemberKind::FnSig(sig) = &m.kind {
+                    spec_fns
+                        .entry(sp.path.display_str())
+                        .or_default()
+                        .push(&sig.name);
+                }
+            }
+        }
+    }
+    let mut map = BTreeMap::new();
+    for f in &files {
+        let package = f.package_id.clone().unwrap_or_default();
+        for item in &f.items {
+            match &item.kind {
+                TopItemKind::Fn(decl) if !trout_check::verifier_skips(&item.attrs) => {
+                    map.insert(decl.sig.name.clone(), package.clone());
+                }
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(decl) = &m.kind
+                            && !trout_check::verifier_skips(&m.attrs)
+                        {
+                            let name =
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
+                            map.insert(name, package.clone());
+                        }
+                    }
+                    for name in spec_fns.get(&imp.path.display_str()).into_iter().flatten() {
+                        map.entry(trout_check::callable_keys::member_symbol(imp, name))
+                            .or_insert_with(|| package.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    map
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObligationResult {
     pub code: &'static str,
@@ -1486,6 +1615,163 @@ mod tests {
             .join(rel);
         let src = std::fs::read_to_string(&p).unwrap();
         parse_source(&src).unwrap()
+    }
+
+    fn proven_ob(evidence: &[ProofEvidence]) -> ObligationResult {
+        ObligationResult {
+            code: "V0001",
+            kind: "post",
+            message: String::new(),
+            span: Span::default(),
+            contract_span: None,
+            status: ProofStatus::Proven {
+                cert_hash: String::new(),
+                tier: ProofTier::Tier0Builtin,
+                cache_key: String::new(),
+            },
+            evidence: evidence.iter().copied().collect(),
+        }
+    }
+
+    fn unknown_ob() -> ObligationResult {
+        ObligationResult {
+            status: ProofStatus::Unknown {
+                reason: UnknownReason::UnsupportedTheory,
+                detail: String::new(),
+            },
+            evidence: BTreeSet::new(),
+            ..proven_ob(&[])
+        }
+    }
+
+    fn report_of(symbol: &str, obligations: Vec<ObligationResult>) -> VerificationReport {
+        VerificationReport {
+            symbol: symbol.into(),
+            spec_closure_hash: String::new(),
+            overall: ProofStatus::Proven {
+                cert_hash: String::new(),
+                tier: ProofTier::Tier0Builtin,
+                cache_key: String::new(),
+            },
+            obligations,
+            spec_gap: None,
+        }
+    }
+
+    fn pkgs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(s, p)| (s.to_string(), p.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn counts_label_by_most_external_evidence() {
+        use ProofEvidence::*;
+        let reports = [report_of(
+            "f",
+            vec![
+                proven_ob(&[Tier0]),
+                proven_ob(&[Tier0, Bundled]),
+                proven_ob(&[Tier0, LocalTier1]),
+                proven_ob(&[Tier0, LocalTier1, Bundled]),
+                unknown_ob(),
+            ],
+        )];
+        let counts = package_proof_counts(&reports, &pkgs(&[("f", "calc")]), &BTreeSet::new());
+        assert_eq!(
+            counts,
+            [PackageProofCounts {
+                package: "calc".into(),
+                obligations: 5,
+                proven_tier0: 1,
+                proven_local_tier1: 1,
+                proven_bundled: 2,
+                unknown: 1,
+                tier1_vcs_bundled: 2,
+                tier1_vcs_local: 2,
+                ..PackageProofCounts::default()
+            }]
+        );
+        assert_eq!(counts[0].proven(), 4);
+    }
+
+    #[test]
+    fn counts_are_per_package_and_sorted() {
+        let reports = [
+            report_of("b::f", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("root_fn", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("a::f", vec![unknown_ob()]),
+        ];
+        let counts = package_proof_counts(
+            &reports,
+            &pkgs(&[("b::f", "b"), ("a::f", "a")]),
+            &BTreeSet::new(),
+        );
+        let names: Vec<_> = counts.iter().map(|c| c.package.as_str()).collect();
+        assert_eq!(names, ["", "a", "b"]);
+        assert_eq!(counts[0].proven_tier0, 1);
+        assert_eq!(counts[1].unknown, 1);
+    }
+
+    #[test]
+    fn trust_exempt_never_proven() {
+        // An exempt symbol is counted as exempt even if a report claims it proven.
+        let reports = [
+            report_of("ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("ok", vec![proven_ob(&[ProofEvidence::Tier0])]),
+        ];
+        let exempt = BTreeSet::from([
+            ("calc".to_string(), "ext".to_string()),
+            ("calc".to_string(), "legacy".to_string()),
+        ]);
+        let counts =
+            package_proof_counts(&reports, &pkgs(&[("ext", "calc"), ("ok", "calc")]), &exempt);
+        assert_eq!(
+            counts,
+            [PackageProofCounts {
+                package: "calc".into(),
+                obligations: 1,
+                proven_tier0: 1,
+                trust_exempt: 2,
+                ..PackageProofCounts::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn zero_obligation_symbol_counts_nothing() {
+        let reports = [report_of("empty", vec![])];
+        assert!(
+            package_proof_counts(&reports, &pkgs(&[("empty", "calc")]), &BTreeSet::new())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn symbol_packages_follow_the_reports_symbols() {
+        let mut dep = parse_source(
+            "spec S { fn run(x: i64) -> i64 }\nimpl S for T { pub fn run(x: i64) -> i64 { x } }\npub fn helper() -> i64 { 1 }\n@unverified\npub fn skipped() -> i64 { 2 }\n",
+        )
+        .unwrap();
+        dep.package_id = Some("calc".into());
+        let root = parse_source("pub fn main() -> i64 { 0 }\n").unwrap();
+        let reports = verify_workspace(
+            &[dep.clone(), root.clone()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let map = symbol_packages(&[dep, root]);
+        for r in &reports {
+            assert!(
+                map.contains_key(&r.symbol),
+                "{} not mapped: {map:?}",
+                r.symbol
+            );
+        }
+        assert_eq!(map["main"], "");
+        assert_eq!(map["helper"], "calc");
+        assert!(!map.contains_key("skipped"));
     }
 
     #[test]
