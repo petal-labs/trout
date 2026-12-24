@@ -708,7 +708,7 @@ mod tests {
             file(UNRELATED_CERT),
             file(UNSAT_CERT),
         ]);
-        assert!(certs.is_empty(), "{certs:?}");
+        assert!(certs.is_empty(), "expected no certificates after conflicting duplicate evidence");
         assert_eq!(diags.len(), 1, "{diags:?}");
         assert_eq!(diags[0].code, "V0106");
         assert_eq!(diags[0].severity, Severity::Error);
