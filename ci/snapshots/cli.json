@@ -235,6 +235,7 @@
     ]
   },
   "verify": {
+    "bundle_diagnostics": [],
     "check_diagnostics": [],
     "disk_proof_hits": "integer",
     "disk_proof_writes": "integer",
@@ -265,6 +266,7 @@
     "verified": "boolean"
   },
   "verify_refuted": {
+    "bundle_diagnostics": [],
     "check_diagnostics": [],
     "disk_proof_hits": "integer",
     "disk_proof_writes": "integer",
@@ -323,6 +325,7 @@
     "verified": "boolean"
   },
   "verify_unknown": {
+    "bundle_diagnostics": [],
     "check_diagnostics": [],
     "disk_proof_hits": "integer",
     "disk_proof_writes": "integer",

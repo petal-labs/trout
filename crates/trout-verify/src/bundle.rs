@@ -863,4 +863,64 @@ mod tests {
             assert_eq!(diags.len(), 1, "{diags:?}");
         });
     }
+
+    /// Writes a package `name` at `<dir>/<name>` with `src` as its entry and `deps` as path
+    /// dependencies.
+    fn write_package(dir: &Path, name: &str, entry: &str, src: &str, deps: &[&str]) -> PathBuf {
+        let root = dir.join(name);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let mut toml =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/{entry}\"\n");
+        if !deps.is_empty() {
+            toml.push_str("\n[dependencies]\n");
+            for dep in deps {
+                toml.push_str(&format!("{dep} = {{ path = \"../{dep}\" }}\n"));
+            }
+        }
+        fs::write(root.join("trout.toml"), toml).unwrap();
+        fs::write(root.join("src").join(entry), src).unwrap();
+        root.join("trout.toml")
+    }
+
+    /// The `vc_key` of the one VC a fake cvc5 is given while the project at `manifest` is
+    /// verified, and the verified symbols.
+    fn project_vc_key(dir: &Path, manifest: &Path) -> (String, Vec<String>) {
+        let proj = trout_check::resolve_project(manifest).unwrap();
+        let policy = proj.manifest.verifier_policy();
+        let files: Vec<SourceFile> = proj.files.into_iter().map(|(_, _, f)| f).collect();
+        let _ = fs::remove_file(dir.join("vc.smt2"));
+        install_fake_cvc5(dir, "unknown\n");
+        let reports = verify_workspace(&files, &[], &policy);
+        remove_fake_cvc5(dir);
+        let vc = fs::read_to_string(dir.join("vc.smt2")).expect("`gap` must escalate to Tier 1");
+        let key = vc_key(&canonical_vc(&vc).unwrap(), &policy);
+        (key, reports.into_iter().map(|r| r.symbol).collect())
+    }
+
+    /// The key a package exports for its own VC is the key the same VC regenerates under when
+    /// the package is a dependency, whose symbols are renamed `pkg__<pkg>__…`.
+    #[test]
+    fn same_vc_key_root_and_dependency() {
+        isolated("same_vc_key_root_and_dependency", |dir| {
+            let calc = write_package(dir, "calc", "lib.tr", GAP_SRC, &[]);
+            let app = write_package(
+                dir,
+                "app",
+                "main.tr",
+                "use calc\npub fn main() -> i64 { 0 }\n",
+                &["calc"],
+            );
+            let (root_key, root_symbols) = project_vc_key(dir, &calc);
+            let (dep_key, dep_symbols) = project_vc_key(dir, &app);
+            assert!(
+                root_symbols.contains(&"gap".to_string()),
+                "{root_symbols:?}"
+            );
+            assert!(
+                dep_symbols.contains(&"pkg__calc__gap".to_string()),
+                "{dep_symbols:?}"
+            );
+            assert_eq!(root_key, dep_key);
+        });
+    }
 }

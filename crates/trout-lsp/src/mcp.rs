@@ -37,7 +37,7 @@ use trout_kernel::{JsonVal, ProofStatus};
 use trout_runtime::run_canonical_planner_sim;
 use trout_syntax::ast::*;
 use trout_syntax::{SourceFileMap, format_file, parse_source};
-use trout_verify::{VerificationSummary, verify_workspace, verify_workspace_with_bundles};
+use trout_verify::{VerificationSummary, verify_workspace_with_bundles};
 
 pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
     while let Some(msg) = read_mcp_message(reader)? {
@@ -431,20 +431,6 @@ fn load_db_from_args(args: Option<&JsonVal>) -> Result<TroutDb, String> {
         db.set_files(raw_files)?;
     }
     Ok(db)
-}
-
-fn has_bundled_proofs(package_roots: &BTreeMap<String, PathBuf>) -> bool {
-    package_roots.values().any(|dir| {
-        let p = dir.join("proofs");
-        p.is_dir()
-            && fs::read_dir(&p).ok().is_some_and(|mut it| {
-                it.any(|e| {
-                    e.ok()
-                        .and_then(|x| x.path().extension().map(|ext| ext == "alethe"))
-                        .unwrap_or(false)
-                })
-            })
-    })
 }
 
 fn parse_seed_arg(args: Option<&JsonVal>) -> Result<u64, String> {
@@ -877,17 +863,12 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 db.policy.rlimit = rl as u64;
             }
             let files = db.files();
-            let reports = if has_bundled_proofs(&db.package_roots) {
-                verify_workspace_with_bundles(
-                    &files,
-                    &db.trust_modules,
-                    &db.policy,
-                    &db.package_roots,
-                )
-                .0
-            } else {
-                verify_workspace(&files, &db.trust_modules, &db.policy)
-            };
+            let (reports, _stats, bundle_diagnostics) = verify_workspace_with_bundles(
+                &files,
+                &db.trust_modules,
+                &db.policy,
+                &db.package_roots,
+            );
             let summary = VerificationSummary::from_reports(&reports);
             let verified = reports.iter().all(|r| r.overall.is_proven());
             let report_vals: Vec<JsonVal> = reports
@@ -952,6 +933,26 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 JsonVal::Int(summary.total_obligations as i128),
             );
             root.insert("reports".into(), JsonVal::Array(report_vals));
+            root.insert(
+                "bundle_diagnostics".into(),
+                JsonVal::Array(
+                    bundle_diagnostics
+                        .iter()
+                        .map(|d| {
+                            let mut o = BTreeMap::new();
+                            o.insert("severity".into(), JsonVal::Str(d.severity.to_string()));
+                            o.insert("code".into(), JsonVal::Str(d.code.into()));
+                            o.insert("package".into(), JsonVal::Str(d.package.clone()));
+                            o.insert(
+                                "path".into(),
+                                JsonVal::Str(d.path.to_string_lossy().into_owned()),
+                            );
+                            o.insert("message".into(), JsonVal::Str(d.message.clone()));
+                            JsonVal::Object(o)
+                        })
+                        .collect(),
+                ),
+            );
             Ok(JsonVal::Object(root))
         }
         "trout_effects" => {

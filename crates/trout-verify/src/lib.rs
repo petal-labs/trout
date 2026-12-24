@@ -2,6 +2,7 @@
 //! Independent Counterexample Validator + Tier 1 cvc5 Bridge (`trout-verify`).
 
 pub mod bundle;
+pub mod cache;
 mod ghost;
 mod moving_avg;
 pub mod smt;
