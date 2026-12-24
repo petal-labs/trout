@@ -16,9 +16,19 @@ fn trout_bin() -> &'static str {
 
 #[test]
 fn strict_verification_and_native_runs_enforce_nested_call_preconditions() {
+    check_spend_calls(
+        "fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 { left - 1 }
+        fn main() -> i64 ! IO { println(spend(0))\n 0 }",
+    );
+    check_spend_calls(
+        "spec Budget { pub fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 }
+        impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
+        fn main() -> i64 ! IO { println(Budget::spend(0))\n 0 }",
+    );
+}
+
+fn check_spend_calls(program: &str) {
     let path = std::env::temp_dir().join(format!("trout_budget_{}.tr", std::process::id()));
-    let program = "fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 { left - 1 }
-        fn main() -> i64 ! IO { println(spend(0))\n 0 }";
     let trout = |args: &[&str]| {
         Command::new(trout_bin())
             .args(args)

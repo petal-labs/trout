@@ -1,7 +1,7 @@
 use trout_check::VerifierPolicy;
 use trout_kernel::ProofStatus;
 use trout_syntax::parse_source;
-use trout_verify::verify_workspace;
+use trout_verify::{VerificationReport, verify_workspace};
 
 #[test]
 fn ordinary_calls_check_the_requirement_at_the_call_site() {
@@ -12,6 +12,25 @@ fn ordinary_calls_check_the_requirement_at_the_call_site() {
         &[],
         &VerifierPolicy::default(),
     );
+    assert_invalid_spend(&reports, src, src, "spend(0)");
+}
+
+#[test]
+fn named_call_checks_the_spec_even_when_it_follows_the_impl_in_another_file() {
+    let src = "impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
+        fn main() -> i64 ! IO { println(Budget::spend(0))\n 0 }";
+    let spec = "spec Budget {
+        pub fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 ens ret == left - 1
+    }";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap(), parse_source(spec).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    assert_invalid_spend(&reports, src, spec, "Budget::spend(0)");
+}
+
+fn assert_invalid_spend(reports: &[VerificationReport], src: &str, spec: &str, expr: &str) {
     assert!(reports[0].overall.is_proven());
     let caller = &reports[1];
     let ProofStatus::Refuted { counterexample } = &caller.overall else {
@@ -19,16 +38,116 @@ fn ordinary_calls_check_the_requirement_at_the_call_site() {
     };
     assert!(counterexample.validated);
     assert_eq!(counterexample.inputs["left"], "0");
-    let obligation = caller
-        .obligations
-        .iter()
-        .find(|o| o.kind == "call_precondition")
-        .unwrap();
-    assert_eq!(obligation.code, "V0101");
-    assert_eq!(obligation.status, caller.overall);
-    assert_eq!(&src[obligation.span.start..obligation.span.end], "spend(0)");
-    let req = obligation.contract_span.unwrap();
-    assert_eq!(&src[req.start..req.end], "req left >= 1");
+    let [call] = caller.obligations.as_slice() else {
+        panic!("expected one call precondition: {caller:?}");
+    };
+    assert_eq!(call.kind, "call_precondition");
+    assert_eq!(call.code, "V0101");
+    assert_eq!(call.status, caller.overall);
+    assert_eq!(&src[call.span.start..call.span.end], expr);
+    assert!(call.message.contains(&reports[0].symbol));
+    let req = call.contract_span.unwrap();
+    assert_eq!(&spec[req.start..req.end], "req left >= 1");
+}
+
+#[test]
+fn named_calls_use_the_qualified_contract_and_caller_facts() {
+    let src = "spec Budget { pub fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 }
+        impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
+        spec savings.Budget { pub fn spend(left: i64) -> i64 req left >= 2 }
+        impl savings.Budget { pub fn spend(left: i64) -> i64 { left - 2 } }
+        fn spend(left: i64) -> i64 req left >= 0 { left }
+        fn boundary() -> i64 { Budget::spend(1) }
+        fn guarded(n: i64) -> i64 {
+            if n < 1 { return 0 }
+            Budget::spend(n)
+        }
+        fn free() -> i64 { spend(0) }
+        fn too_low() -> i64 { savings::Budget::spend(1) }";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    for caller in &reports[3..6] {
+        assert!(caller.overall.is_proven(), "{caller:?}");
+        assert!(
+            caller
+                .obligations
+                .iter()
+                .any(|o| o.kind == "call_precondition"),
+            "{caller:?}"
+        );
+    }
+    assert!(
+        matches!(reports[6].overall, ProofStatus::Refuted { .. }),
+        "{:?}",
+        reports[6]
+    );
+}
+
+#[test]
+fn named_spec_methods_still_resolve_by_receiver_type() {
+    let src = "struct Budget { id: i64 }
+        spec finance.Budget { pub fn spend(self, left: i64) -> i64 req left >= 1 }
+        impl finance.Budget { pub fn spend(self, left: i64) -> i64 { left - 1 } }
+        fn ok(b: Budget) -> i64 { b.spend(1) }
+        fn too_low(b: Budget) -> i64 { b.spend(0) }";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    assert!(reports[1].overall.is_proven(), "{:?}", reports[1]);
+    assert_eq!(reports[1].obligations[0].kind, "call_precondition");
+    assert!(
+        matches!(reports[2].overall, ProofStatus::Refuted { .. }),
+        "{:?}",
+        reports[2]
+    );
+}
+
+#[test]
+fn named_predicate_guards_a_call_and_replays_a_failing_branch() {
+    let src = "spec Budget {
+            pub fn enough(left: i64) -> bool ens ret == (left >= 1)
+            pub fn spend(left: i64) -> i64 req left >= 1 ens ret == left - 1
+        }
+        impl Budget {
+            pub fn enough(left: i64) -> bool { left >= 1 }
+            pub fn spend(left: i64) -> i64 { left - 1 }
+        }
+        fn guarded(n: i64) -> i64 ens ret >= 0 {
+            if Budget::enough(n) { Budget::spend(n) } else { 0 }
+        }
+        fn inverted(n: i64) -> i64 {
+            if !Budget::enough(n) { Budget::spend(n) } else { 0 }
+        }";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    let guarded = &reports[2];
+    assert!(guarded.overall.is_proven(), "{guarded:?}");
+    assert!(
+        guarded
+            .obligations
+            .iter()
+            .any(|o| o.kind == "call_precondition")
+    );
+    let inverted = &reports[3];
+    let ProofStatus::Refuted { counterexample } = &inverted.overall else {
+        panic!("expected the inverted guard to fail: {inverted:?}");
+    };
+    assert!(counterexample.validated);
+    assert!(counterexample.inputs["n"].parse::<i64>().unwrap() < 1);
+    assert!(
+        inverted
+            .obligations
+            .iter()
+            .any(|o| o.code == "V0101" && o.status == inverted.overall)
+    );
 }
 
 #[test]

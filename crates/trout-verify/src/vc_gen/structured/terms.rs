@@ -263,15 +263,14 @@ impl Engine<'_> {
             }
         }
         let (name, receiver) = match &target.kind {
-            ExprKind::Ident(n) => (n.clone(), None),
             ExprKind::Field { target, name } => {
                 let r = expr_place_key(target)?;
                 (format!("{}::{name}", s.types.get(&r)?), Some(r))
             }
-            _ => return None,
+            _ => (direct_call_name(target)?, None),
         };
         let f = *self.callees.get(&name)?;
-        let concrete = self.substitutions(s, &f.sig, explicit, args)?;
+        let concrete = self.substitutions(s, f.sig, explicit, args)?;
         if self.depth >= 8 || self.checking_fact {
             return None;
         }
@@ -289,7 +288,7 @@ impl Engine<'_> {
                         }
                     }
                     // Lazily materialize fields referenced for the first time inside this call.
-                    for (key, v) in self.receiver_fields(&f.body, r, s) {
+                    for (key, v) in self.receiver_fields(f.body, r, s) {
                         inner.env.insert(key, v);
                     }
                     if *mode == ParamMode::Mut {
@@ -389,7 +388,7 @@ impl Engine<'_> {
             return self.calls_only.then(|| self.fresh());
         }
         self.depth += 1;
-        let paths = self.block(&f.body, vec![inner], true);
+        let paths = self.block(f.body, vec![inner], true);
         self.depth -= 1;
         let paths = paths?;
         // Preserve concrete results for nested calls instead of introducing a

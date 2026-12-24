@@ -106,47 +106,102 @@ pub struct ObligationResult {
     pub status: ProofStatus,
 }
 
+/// A named implementation supplies the body, but its spec supplies the contract.
+#[derive(Clone, Copy)]
+struct Callee<'a> {
+    sig: &'a FnSig,
+    body: &'a Block,
+}
+
+type Callees<'a> = BTreeMap<String, Callee<'a>>;
+
+struct Contracts<'a> {
+    specs: BTreeMap<String, &'a FnSig>,
+    callees: Callees<'a>,
+}
+
+// A spec declared as `finance.Budget` is called as `finance::Budget::spend`.
+fn member_key(path: &Path, name: &str) -> String {
+    format!("{}::{name}", path.display_str().replace('.', "::"))
+}
+
+impl<'a> Contracts<'a> {
+    fn index(files: &'a [SourceFile]) -> Self {
+        // Collect specs first so an implementation can precede its spec in any file.
+        let items = files.iter().flat_map(|f| &f.items);
+        let mut specs = BTreeMap::new();
+        for item in items.clone() {
+            if let TopItemKind::Spec(sp) = &item.kind {
+                for m in &sp.members {
+                    if let SpecMemberKind::FnSig(sig) = &m.kind {
+                        specs.insert(member_key(&sp.path, &sig.name), sig);
+                        // The pool capacity pass also handles unqualified calls.
+                        specs.insert(sig.name.clone(), sig);
+                    }
+                }
+            }
+        }
+
+        let mut callees = Callees::new();
+        for item in items.filter(|i| !i.attrs.iter().any(|a| a.name == "unverified")) {
+            match &item.kind {
+                TopItemKind::Fn(f) => {
+                    callees.insert(
+                        f.sig.name.clone(),
+                        Callee {
+                            sig: &f.sig,
+                            body: &f.body,
+                        },
+                    );
+                }
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind
+                            && !m.attrs.iter().any(|a| a.name == "unverified")
+                        {
+                            let qname = member_key(&imp.path, &f.sig.name);
+                            let sig = specs.get(&qname).copied().unwrap_or(&f.sig);
+                            // Method calls resolve through the concrete receiver type.
+                            // Static calls use the entire path written by the caller.
+                            let name = match &imp.for_type {
+                                Some(TypeExpr {
+                                    kind: TypeKind::Named { path, .. },
+                                    ..
+                                }) => format!("{}::{}", path.last_ident(), f.sig.name),
+                                _ if matches!(sig.params.first(), Some(Param::Receiver { .. })) => {
+                                    format!("{}::{}", imp.path.last_ident(), f.sig.name)
+                                }
+                                _ => qname,
+                            };
+                            callees.insert(name, Callee { sig, body: &f.body });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { specs, callees }
+    }
+}
+
 /// Verifies all `@verified` functions across the workspace against their `spec` or inline contracts.
 pub fn verify_workspace(
     files: &[SourceFile],
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
-    verify_workspace_filtered(files, trust_modules, policy, |_| true)
+    verify_workspace_filtered(files, trust_modules, policy, |_, _| true)
 }
 
 fn verify_workspace_filtered(
     files: &[SourceFile],
     trust_modules: &[String],
     policy: &VerifierPolicy,
-    mut verify_local: impl FnMut(&FnDecl) -> bool,
+    mut verify_local: impl FnMut(&FnDecl, &Callees<'_>) -> bool,
 ) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
-    // Index spec signatures by (spec_path, fn_name) and bare fn_name
-    let mut spec_sigs: BTreeMap<(String, String), (FnSig, String)> = BTreeMap::new();
-    let mut bare_spec_sigs: BTreeMap<String, (FnSig, String)> = BTreeMap::new();
-    for f in files {
-        for item in &f.items {
-            if let TopItemKind::Spec(sp) = &item.kind {
-                let sname = sp.path.display_str();
-                let shash = lock
-                    .spec_closures
-                    .get(&sname)
-                    .cloned()
-                    .unwrap_or_else(|| lock.manifest_hash.clone());
-                for m in &sp.members {
-                    if let SpecMemberKind::FnSig(sig) = &m.kind {
-                        spec_sigs.insert(
-                            (sname.clone(), sig.name.clone()),
-                            (sig.clone(), shash.clone()),
-                        );
-                        bare_spec_sigs.insert(sig.name.clone(), (sig.clone(), shash.clone()));
-                    }
-                }
-            }
-        }
-    }
+    let contracts = Contracts::index(files);
 
     let mut reports = Vec::new();
     for f in files {
@@ -159,14 +214,14 @@ fn verify_workspace_filtered(
                 continue;
             }
             match &item.kind {
-                TopItemKind::Fn(decl) if verify_local(decl) => {
+                TopItemKind::Fn(decl) if verify_local(decl, &contracts.callees) => {
                     let eff_policy = effective_policy(&item.attrs, policy);
                     let rep = verify_fn(
                         &decl.sig.name,
                         &decl.sig,
                         decl,
                         &lock.manifest_hash,
-                        &bare_spec_sigs,
+                        &contracts,
                         files,
                         &eff_policy,
                     );
@@ -181,19 +236,18 @@ fn verify_workspace_filtered(
                         if let ImplMemberKind::Fn(decl) = &m.kind {
                             let eff_policy = effective_policy(&m.attrs, policy);
                             let qname = format!("{sp_name}::{}", decl.sig.name);
-                            let (sig, shash) = spec_sigs
-                                .get(&(sp_name.clone(), decl.sig.name.clone()))
-                                .cloned()
-                                .unwrap_or_else(|| (decl.sig.clone(), lock.manifest_hash.clone()));
-                            let rep = verify_fn(
-                                &qname,
-                                &sig,
-                                decl,
-                                &shash,
-                                &bare_spec_sigs,
-                                files,
-                                &eff_policy,
-                            );
+                            let key = member_key(&imp.path, &decl.sig.name);
+                            let (sig, shash) = match contracts.specs.get(&key) {
+                                Some(sig) => (
+                                    *sig,
+                                    lock.spec_closures
+                                        .get(&sp_name)
+                                        .unwrap_or(&lock.manifest_hash),
+                                ),
+                                None => (&decl.sig, &lock.manifest_hash),
+                            };
+                            let rep =
+                                verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy);
                             reports.push(rep);
                         }
                     }
@@ -227,7 +281,7 @@ fn verify_fn(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
     spec_hash: &str,
-    all_specs: &BTreeMap<String, (FnSig, String)>,
+    contracts: &Contracts<'_>,
     files: &[SourceFile],
     policy: &VerifierPolicy,
 ) -> VerificationReport {
@@ -328,7 +382,7 @@ fn verify_fn(
         spec_sig,
         impl_decl,
         &req_facts,
-        all_specs,
+        &contracts.specs,
         spec_hash,
         policy,
         &mut obligations,
@@ -351,7 +405,7 @@ fn verify_fn(
         qname,
         spec_sig,
         impl_decl,
-        &req_facts,
+        &contracts.callees,
         files,
         spec_hash,
         policy,
@@ -517,7 +571,7 @@ fn check_pool_capacity_obligations(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
     req_facts: &ReqFacts,
-    all_specs: &BTreeMap<String, (FnSig, String)>,
+    all_specs: &BTreeMap<String, &FnSig>,
     spec_hash: &str,
     policy: &VerifierPolicy,
     obligations: &mut Vec<ObligationResult>,
@@ -606,7 +660,7 @@ fn check_pool_capacity_obligations(
     let mut calls = Vec::new();
     collect_calls(&impl_decl.body, &mut calls);
     for (callee_name, call_span) in calls {
-        if let Some((callee_sig, _)) = all_specs.get(&callee_name) {
+        if let Some(callee_sig) = all_specs.get(&callee_name) {
             let callee_facts = extract_req_facts(&callee_sig.contracts);
             if callee_facts.has_pool_capacity_req
                 && !req_facts.has_pool_capacity_req
@@ -791,7 +845,7 @@ fn check_postcondition_obligations(
     qname: &str,
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
-    _req_facts: &ReqFacts,
+    callees: &Callees<'_>,
     files: &[SourceFile],
     spec_hash: &str,
     policy: &VerifierPolicy,
@@ -804,7 +858,7 @@ fn check_postcondition_obligations(
         .collect();
     if ens_clauses.is_empty() {
         if let Some(obs) =
-            vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy)
+            vc_gen::structured::verify(qname, spec_sig, impl_decl, callees, spec_hash, policy)
         {
             let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
                 && !obs
@@ -812,7 +866,7 @@ fn check_postcondition_obligations(
                     .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
             if structured_unsupported
                 && let Some(gen_obs) = vc_gen::verify_general_calls(
-                    qname, spec_sig, impl_decl, files, spec_hash, policy,
+                    qname, spec_sig, impl_decl, callees, spec_hash, policy,
                 )
             {
                 obligations.extend(gen_obs);
@@ -1086,7 +1140,7 @@ fn check_postcondition_obligations(
     }
 
     let structured_obs =
-        vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy);
+        vc_gen::structured::verify(qname, spec_sig, impl_decl, callees, spec_hash, policy);
     if let Some(obs) = &structured_obs {
         let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
             && !obs
@@ -1102,9 +1156,9 @@ fn check_postcondition_obligations(
     // branching / call-propagating / `old(...)` Trout functions (proves via exact Farkas Alethe
     // certificates checked by `trout-kernel`, or refutes with independently validated concrete
     // counterexamples).
-    if let Some(gen_obs) =
-        vc_gen::verify_general_fn_with_files(qname, spec_sig, impl_decl, files, spec_hash, policy)
-    {
+    if let Some(gen_obs) = vc_gen::verify_general_fn_with_callees(
+        qname, spec_sig, impl_decl, callees, spec_hash, policy,
+    ) {
         obligations.extend(gen_obs);
         return;
     }
@@ -1300,8 +1354,8 @@ fn collect_calls(blk: &Block, out: &mut Vec<(String, Span)>) {
 fn scan_calls_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
     match &expr.kind {
         ExprKind::Call { callee, args } => {
-            if let ExprKind::Ident(n) = &callee.kind {
-                out.push((n.clone(), expr.span));
+            if let Some(name) = vc_gen::direct_call_name(callee) {
+                out.push((name, expr.span));
             }
             for a in args {
                 scan_calls_expr(&a.expr, out);
