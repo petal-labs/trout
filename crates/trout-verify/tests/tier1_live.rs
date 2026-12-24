@@ -176,8 +176,12 @@ fn live_cvc5_certificate_passes_assumption_check_when_installed() {
         let cert = cvc5_certificate(vc_src)
             .unwrap_or_else(|| panic!("cvc5 must prove benchmark VC {label}"));
         let vc = canonical_vc(vc_src).unwrap_or_else(|e| panic!("{label}: {e}"));
-        check_obligation_certificate(&cert, &vc)
-            .unwrap_or_else(|e| panic!("{label}: real certificate rejected: {e:?}\n{cert}"));
+        check_obligation_certificate(&cert, &vc).unwrap_or_else(|e| {
+            panic!(
+                "{label}: real certificate rejected: {e:?} (certificate redacted, {} bytes)",
+                cert.len()
+            )
+        });
         proven.push((label.clone(), vc_src.clone(), cert));
     }
     assert_bundle_round_trip(&proven);
