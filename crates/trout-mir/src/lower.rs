@@ -352,17 +352,11 @@ impl WorkspaceIndex {
                     TopItemKind::Impl(imp) => {
                         let prefix = imp.path.display_str();
                         let spec_name = imp.path.last_ident().to_string();
-                        let target_struct = imp
-                            .for_type
-                            .as_ref()
-                            .and_then(|t| match &t.kind {
-                                TypeKind::Named { path, .. } => Some(path.last_ident().to_string()),
-                                _ => None,
-                            })
-                            .or_else(|| {
-                                let last = imp.path.last_ident().to_string();
-                                idx.structs.contains_key(&last).then_some(last)
-                            });
+                        // Shared with the duplicate-definition check (`E0319`).
+                        let target_struct = trout_check::callable_keys::impl_struct(imp, |s| {
+                            idx.structs.contains_key(s)
+                        })
+                        .map(str::to_string);
                         if imp.for_type.is_some()
                             && let Some(ref sname) = target_struct
                         {
@@ -376,18 +370,11 @@ impl WorkspaceIndex {
                                 continue;
                             }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
-                                let has_recv = decl
-                                    .sig
-                                    .params
-                                    .first()
-                                    .is_some_and(|p| matches!(p, Param::Receiver { .. }));
-                                let fn_key = if let Some(ref sname) = target_struct
-                                    && has_recv
-                                {
-                                    format!("{sname}__{}", decl.sig.name)
-                                } else {
-                                    decl.sig.name.clone()
-                                };
+                                let has_recv = trout_check::callable_keys::has_receiver(&decl.sig);
+                                let fn_key = trout_check::callable_keys::member_key(
+                                    target_struct.as_deref(),
+                                    &decl.sig,
+                                );
                                 let export = format!("trout_{fn_key}");
                                 if !specialized_exports.contains(&export)
                                     && is_general_lowerable(decl)

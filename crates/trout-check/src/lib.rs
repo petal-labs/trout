@@ -1,5 +1,6 @@
 //! Trout static semantic checker, layout/capacity model, and transitive spec lock.
 
+pub mod callable_keys;
 pub mod checker;
 pub mod layout;
 pub mod lock;

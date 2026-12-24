@@ -15,6 +15,7 @@
 //! The check runs on the linked workspace, where dependency names are package-qualified,
 //! so names only collide within one package.
 
+use crate::callable_keys;
 use crate::checker::CheckDiagnostic;
 use crate::pkg::display_pkg_symbol;
 use std::collections::BTreeSet;
@@ -29,21 +30,6 @@ fn impl_type_name(imp: &ImplDecl) -> &str {
             ..
         }) => path.last_ident(),
         _ => imp.path.last_ident(),
-    }
-}
-
-/// The struct an impl block's receiver methods are lowered on, as lowering decides it.
-fn lowered_struct<'a>(imp: &'a ImplDecl, structs: &BTreeSet<&str>) -> Option<&'a str> {
-    match &imp.for_type {
-        Some(TypeExpr {
-            kind: TypeKind::Named { path, .. },
-            ..
-        }) => Some(path.last_ident()),
-        Some(_) => None,
-        None => {
-            let last = imp.path.last_ident();
-            structs.contains(last).then_some(last)
-        }
     }
 }
 
@@ -97,22 +83,20 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                 }
                 TopItemKind::Impl(imp) => {
                     let ty = impl_type_name(imp);
-                    let lowered_on = lowered_struct(imp, &structs);
+                    let lowered_on = callable_keys::impl_struct(imp, |s| structs.contains(s));
                     for m in &imp.members {
                         let ImplMemberKind::Fn(d) = &m.kind else {
                             continue;
                         };
                         let name = &d.sig.name;
-                        let has_receiver = d
-                            .sig
-                            .params
-                            .first()
-                            .is_some_and(|p| matches!(p, Param::Receiver { .. }));
                         let member = format!("{ty}::{name}");
-                        let lower = match lowered_on {
-                            Some(s) if has_receiver => (format!("{s}__{name}"), member.clone()),
-                            _ => (name.clone(), name.clone()),
+                        let key = callable_keys::member_key(lowered_on, &d.sig);
+                        let shown = if key == *name {
+                            name.clone()
+                        } else {
+                            member.clone()
                         };
+                        let lower = (key, shown);
                         add(lower, Some(member), d.sig.span);
                     }
                 }

@@ -117,3 +117,15 @@ fn an_extern_function_and_a_function_of_one_name_are_refused() {
     assert_duplicate(&format!("{ext}\n{fun}"), "hook");
     assert_duplicate(&format!("{fun}\n{ext}"), "hook");
 }
+
+/// Lowering puts a receiver method of an impl whose `for` type is not a named type on the
+/// struct its path names, so `impl S for (i64, i64) { fn get(self) }` is lowered as
+/// `S__get`, which a top-level `S__get` would collide with.
+#[test]
+fn an_impl_for_a_tuple_shares_lowering_keys_with_its_path_struct() {
+    let imp = "impl S for (i64, i64) {\n    fn get(self) -> i64 {\n        1\n    }\n}\n";
+    let fun = "fn S__get() -> i64 {\n    2\n}\n";
+    let st = "struct S {\n    v: i64,\n}\n\n";
+    assert_duplicate(&format!("{st}{imp}\n{fun}"), "S__get");
+    assert_duplicate(&format!("{st}{fun}\n{imp}"), "S::get");
+}
