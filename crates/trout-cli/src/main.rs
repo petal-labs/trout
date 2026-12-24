@@ -651,14 +651,36 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
 }
 
 /// `error[V0106] <path>: <message>` or `warning[V0105] <path>: <message>`.
+///
+/// Paths and messages come from dependency files (names, certificate text), so control
+/// characters are escaped and the message is truncated before reaching the terminal.
 fn format_bundle_diagnostic(d: &BundleDiagnostic) -> String {
+    const MAX_MESSAGE_CHARS: usize = 300;
     format!(
         "{}[{}] {}: {}",
         d.severity,
         d.code,
-        d.path.display(),
-        d.message
+        escape_controls(&d.path.display().to_string(), usize::MAX),
+        escape_controls(&d.message, MAX_MESSAGE_CHARS)
     )
+}
+
+/// Escapes control characters as `\u{..}` and keeps at most `max_chars` input characters,
+/// marking a cut with `…`.
+fn escape_controls(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, c) in text.chars().enumerate() {
+        if i == max_chars {
+            out.push('…');
+            break;
+        }
+        if c.is_control() {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn bundle_diagnostic_to_json(d: &BundleDiagnostic) -> JsonVal {
@@ -3203,6 +3225,23 @@ fn report_to_json(r: &VerificationReport) -> JsonVal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_diagnostics_never_print_control_characters() {
+        let d = BundleDiagnostic {
+            package: "dep".into(),
+            path: PathBuf::from("dep/proofs/\u{1b}[2Jevil.alethe"),
+            severity: trout_verify::bundle::Severity::Error,
+            code: "V0106",
+            message: format!("bad `\u{1b}]0;title\u{7}` {}", "x".repeat(2000)),
+        };
+        let line = format_bundle_diagnostic(&d);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("\\u{1b}[2Jevil.alethe"), "{line}");
+        assert!(line.contains("\\u{1b}]0;title\\u{7}"), "{line}");
+        assert!(line.chars().count() < 600, "message must be truncated");
+        assert!(line.ends_with('…'), "{line}");
+    }
 
     #[test]
     fn root_certificates_exclude_every_dependency() {

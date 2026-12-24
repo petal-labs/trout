@@ -471,7 +471,7 @@ fn normalize_numeral(e: &SExpr) -> SExpr {
                     .and_then(|(a, b)| a.div(b)),
                 _ => None,
             };
-            folded.map_or_else(|| SExpr::List(xs), Rational::atom)
+            folded.map_or(SExpr::List(xs), Rational::atom)
         }
     }
 }
