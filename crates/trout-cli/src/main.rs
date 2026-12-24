@@ -91,8 +91,8 @@ fn print_usage() {
          \x20 trout --version\n\
          \x20 trout new <name> [--json]\n\
          \x20 trout init [dir] [--json]\n\
-         \x20 trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--manifest trout.toml] [--json]\n\
-         \x20 trout remove <name> [--dev] [--manifest trout.toml] [--json]\n\
+         \x20 trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--offline] [--manifest trout.toml] [--json]\n\
+         \x20 trout remove <name> [--dev] [--offline] [--manifest trout.toml] [--json]\n\
          \x20 trout update [pkg...] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--manifest trout.toml] [--offline] [--json]\n\
          \x20 trout fetch [--manifest trout.toml] [--locked] [--offline] [--cache-dir DIR] [--json]\n\
          \x20 trout vendor [--manifest trout.toml] [-o DIR] [--locked] [--offline] [--json]\n\

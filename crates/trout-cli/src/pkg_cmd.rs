@@ -241,7 +241,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
 
     let Some(raw_name) = name_arg else {
         eprintln!(
-            "usage: trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--manifest trout.toml] [--json]"
+            "usage: trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--offline] [--manifest trout.toml] [--json]"
         );
         return ExitCode::FAILURE;
     };
@@ -470,7 +470,9 @@ pub(crate) fn cmd_remove(args: &[String]) -> ExitCode {
     }
 
     let Some(alias) = name_arg else {
-        eprintln!("usage: trout remove <name> [--dev] [--manifest trout.toml] [--json]");
+        eprintln!(
+            "usage: trout remove <name> [--dev] [--offline] [--manifest trout.toml] [--json]"
+        );
         return ExitCode::FAILURE;
     };
 

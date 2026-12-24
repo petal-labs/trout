@@ -2989,3 +2989,18 @@ fn vendored_metadata_with_a_tampered_signature_fails_the_import() {
         fs::write(&path, original).unwrap();
     }
 }
+
+/// `trout add` and `trout remove` accept `--offline`, and their usage says so.
+#[test]
+fn add_and_remove_usage_lists_offline() {
+    for cmd in ["add", "remove"] {
+        let out = Command::new(trout_bin()).arg(cmd).output().unwrap();
+        assert!(!out.status.success());
+        let usage = stderr(&out);
+        assert!(
+            usage.contains(&format!("usage: trout {cmd} <name>")),
+            "{usage}"
+        );
+        assert!(usage.contains("[--offline]"), "{usage}");
+    }
+}
