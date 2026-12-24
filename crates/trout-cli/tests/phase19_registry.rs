@@ -1492,6 +1492,37 @@ fn add_accepts_a_package_with_private_tests() {
     assert!(lock.contains(&record_sha), "{lock}");
 }
 
+/// A test member named like the spec function it should implement never hides the gap:
+/// the spec's contract stays an obligation of the package being accepted.
+#[test]
+fn add_refuses_a_spec_function_implemented_only_by_test_code() {
+    if skip_in_release("add_refuses_a_spec_function_implemented_only_by_test_code") {
+        return;
+    }
+    let base = fresh_dir("add-spec-gap");
+    let mut f = fixture();
+    let src = "pub fn g() -> i64 {\n    1\n}\n\n\
+               spec pol {\n    pub fn f(x: i64) -> i64\n      ens ret >= 1\n}\n\n\
+               impl pol {\n    @test\n    fn f(x: i64) -> i64 {\n        1\n    }\n}\n";
+    publish(&mut f, "trout-http", "0.3.0", src, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    let out = trout(
+        &add_args(m),
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "spec gap hidden by a test member");
+    assert!(err.contains("E0177"), "{err}");
+    assert!(err.contains("spec_member_missing"), "{err}");
+    assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+    assert!(!lock_path(&manifest).exists(), "trout.lock written");
+}
+
 #[test]
 fn add_refuses_a_package_whose_code_calls_its_tests() {
     if skip_in_release("add_refuses_a_package_whose_code_calls_its_tests") {

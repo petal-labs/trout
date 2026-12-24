@@ -15,7 +15,7 @@ use trout_check::pkg::{
 use trout_check::{CheckOptions, ManifestError};
 use trout_db::TroutDb;
 use trout_kernel::ProofStatus;
-use trout_syntax::ast::{Attr, ImplMemberKind, SourceFile, TopItemKind};
+use trout_syntax::ast::{Attr, ImplMemberKind, SourceFile, SpecMemberKind, TopItemKind};
 use trout_verify::smt::cvc5_available;
 use trout_verify::{ObligationResult, VerificationReport};
 
@@ -245,7 +245,13 @@ struct SymbolOwner {
 struct Obligations {
     owned: BTreeMap<String, SymbolOwner>,
     others: BTreeSet<String>,
+    /// Specs defined or implemented by the packages, with the package: a spec-gap report
+    /// (`spec_member_missing`, `spec_signature_missing`) for one of them always refuses.
+    spec_scopes: BTreeMap<String, String>,
 }
+
+/// Obligation kinds of the verifier's spec-gap reports.
+const SPEC_GAP_KINDS: &[&str] = &["spec_member_missing", "spec_signature_missing"];
 
 /// The obligation-bearing functions of packages `pkgs` in `files`, named as the verifier
 /// names them. Functions the verifier skips must be accounted for:
@@ -262,9 +268,41 @@ fn registry_obligations(
     declared_unverified: &BTreeMap<&str, Vec<String>>,
 ) -> Result<Obligations, ManifestError> {
     let mut obligations = Obligations::default();
+    // Every spec's function names, and the specs the packages define.
+    let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for file in files {
         let pkg = file.package_id.as_deref().filter(|p| pkgs.contains(p));
         for item in &file.items {
+            if let TopItemKind::Spec(sp) = &item.kind {
+                let name = sp.path.display_str();
+                for m in &sp.members {
+                    if let SpecMemberKind::FnSig(sig) = &m.kind {
+                        spec_fns
+                            .entry(name.clone())
+                            .or_default()
+                            .push(sig.name.clone());
+                    }
+                }
+                if let Some(pkg) = pkg {
+                    obligations.spec_scopes.insert(name, pkg.to_string());
+                }
+            }
+        }
+    }
+    // Spec functions a package's impls must implement, and the members exempted as
+    // trusted `@unverified` code.
+    let mut implemented_specs: BTreeMap<String, String> = BTreeMap::new();
+    let mut exempt: BTreeSet<String> = BTreeSet::new();
+    for file in files {
+        let pkg = file.package_id.as_deref().filter(|p| pkgs.contains(p));
+        for item in &file.items {
+            if let (Some(pkg), TopItemKind::Impl(imp)) = (pkg, &item.kind) {
+                let sp = imp.path.display_str();
+                if spec_fns.contains_key(&sp) {
+                    implemented_specs.insert(sp.clone(), pkg.to_string());
+                    obligations.spec_scopes.insert(sp, pkg.to_string());
+                }
+            }
             let skipped = skip_kind(&item.attrs);
             // (verifier symbol, why the verifier skips it, whether it is `pub`)
             let mut names: Vec<(String, Option<&'static str>, bool)> = Vec::new();
@@ -301,6 +339,7 @@ fn registry_obligations(
                                 "is `@unverified` without the root's `[trust].unverified` for the package and a matching entry in the record's `unverified`",
                             ));
                         }
+                        exempt.insert(name);
                     }
                     Some(_) => {
                         if is_pub {
@@ -312,6 +351,17 @@ fn registry_obligations(
                         obligations.others.insert(name);
                     }
                 }
+            }
+        }
+    }
+    // Every function of a spec a package implements is that package's obligation, whatever
+    // test code is named like it: an omitted one gets a spec-gap report, never a pass.
+    for (spec, pkg) in &implemented_specs {
+        for f in spec_fns.get(spec).into_iter().flatten() {
+            let name = format!("{spec}::{f}");
+            if !exempt.contains(&name) {
+                let owner = owner(pkg, &name);
+                obligations.owned.insert(name, owner);
             }
         }
     }
@@ -365,6 +415,21 @@ fn check_coverage(
 ) -> Result<(), ManifestError> {
     let mut reported = BTreeSet::new();
     let mut failures: Vec<(&SymbolOwner, &VerificationReport)> = Vec::new();
+    // A spec gap of a spec the packages define or implement always refuses, even when the
+    // symbol is also the name of some test code.
+    for report in reports {
+        let gap = !report.overall.is_proven()
+            && report
+                .obligations
+                .iter()
+                .any(|o| SPEC_GAP_KINDS.contains(&o.kind));
+        if let Some((spec, _)) = report.symbol.rsplit_once("::")
+            && gap
+            && let Some(pkg) = obligations.spec_scopes.get(spec)
+        {
+            return Err(obligation_failure(&owner(pkg, &report.symbol), report));
+        }
+    }
     for report in reports {
         if let Some(owner) = obligations.owned.get(&report.symbol) {
             reported.insert(report.symbol.as_str());
