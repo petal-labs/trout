@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `trout add`, `remove`, `update`, `fetch` and `vendor` run inside a package no longer fail with E0148 ("failed locating `trout.toml`") when `--manifest` is omitted or given as a bare `trout.toml`. Previously they worked only with a path such as `./trout.toml`. (#94)
+
 - Trout's LLVM backend now builds freestanding WebAssembly modules and WASI Preview 1 commands. Use `trout build`, `run`, or `test` with `--target wasm32-unknown-unknown` or `--target wasm32-wasip1`. WASI supports file access through preopened directories and seeded simulation tests. [Examples](examples/wasm/) · [Toolchain setup](docs/cli.md#webassembly)
 
 - **Phase 17 (#31) — Signed sparse HTTPS registry protocol and portable package identity (see [docs/registry-v0.3.md](docs/registry-v0.3.md)):**

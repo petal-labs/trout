@@ -4,7 +4,7 @@
 use crate::lock::{VerifierPolicy, compute_spec_lock};
 use crate::manifest::{
     DependencySource, DependencySpec, FfiLibDescriptor, ManifestError, ResolvedProject,
-    TroutManifest, visit_local_module,
+    TroutManifest, manifest_dir, visit_local_module,
 };
 use crate::pkg::atomic::write_atomic;
 use crate::pkg::bind::{BoundUnit, link_packages};
@@ -756,10 +756,7 @@ pub fn locate_workspace(manifest_or_dir: &Path) -> Result<(PathBuf, PathBuf), Ma
     } else {
         manifest_or_dir.to_path_buf()
     };
-    let input_dir = input_manifest
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let input_dir = manifest_dir(&input_manifest).to_path_buf();
     let input_canon_dir = input_dir.canonicalize().map_err(|e| ManifestError {
         code: "E0148",
         message: format!("failed locating `{}`: {e}", input_manifest.display()),
@@ -768,9 +765,7 @@ pub fn locate_workspace(manifest_or_dir: &Path) -> Result<(PathBuf, PathBuf), Ma
     // Check if this manifest is a member inside an enclosing workspace
     let (ws_manifest_path, ws_root_dir) =
         if let Some(enclosing) = find_enclosing_workspace(&input_canon_dir)? {
-            let parent = enclosing
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
+            let parent = manifest_dir(&enclosing)
                 .canonicalize()
                 .map_err(|e| ManifestError {
                     code: "E0148",
