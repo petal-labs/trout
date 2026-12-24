@@ -373,14 +373,10 @@ impl WorkspaceIndex {
                     TopItemKind::Impl(imp) => {
                         let spec_name = imp.path.last_ident().to_string();
                         let receiver_type = imp.receiver_type();
-                        let target_struct = match &receiver_type.kind {
-                            TypeKind::Named { path, .. }
-                                if idx.structs.contains_key(path.last_ident()) =>
-                            {
-                                Some(path.last_ident().to_owned())
-                            }
-                            _ => None,
-                        };
+                        // Shared with the duplicate-definition check (`E0319`).
+                        let target_struct = trout_check::callable_keys::impl_struct(imp, |s| {
+                            idx.structs.contains_key(s)
+                        });
                         if imp.for_type.is_some()
                             && let Some(ref sname) = target_struct
                         {
@@ -432,11 +428,11 @@ impl WorkspaceIndex {
                                         idx.fns.insert(fn_key, template);
                                     } else {
                                         // Calls name a static by its source path.
-                                        let call_path = format!(
-                                            "{}::{}",
-                                            imp.path.display_str(),
-                                            decl.sig.name
-                                        );
+                                        let call_path =
+                                            trout_check::callable_keys::static_call_path(
+                                                imp,
+                                                &decl.sig.name,
+                                            );
                                         statics.push((call_path, template));
                                     }
                                 }
@@ -456,8 +452,7 @@ impl WorkspaceIndex {
                 // A dot keeps internal symbols outside the source identifier space.
                 key = format!("static.{i}.{key}");
             }
-            idx.qualified_fns
-                .insert(call_path.replace('.', "::"), key.clone());
+            idx.qualified_fns.insert(call_path, key.clone());
             idx.fns.insert(key, t);
         }
 

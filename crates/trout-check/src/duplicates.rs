@@ -1,19 +1,29 @@
-//! Refuse duplicate definitions (`E0319`): two callables that share a key in either of the
-//! indexes that pick a definition by name, test code included.
+//! Refuse duplicate definitions (`E0319`): two callables that share a key in one of the
+//! indexes that pick exactly one definition by name, test code included.
 //!
-//! - Lowering (`trout-mir`) keys a top-level function, a `trusted extern` function and a
-//!   receiverless impl function by its bare name, and a method with a receiver on a struct
-//!   as `Type__name`.
-//! - The verifier's callee index keys a top-level function by its name and every impl
-//!   member as `Type::name`, receiver or not.
+//! - Lowering (`trout-mir`) keys a top-level function by its bare name and a method with a
+//!   receiver as `Struct__name` (the bare name when its type is not a struct); a
+//!   `trusted extern` function's name takes priority over both. A receiverless impl
+//!   function gets a key of its own and is called by its path, `<impl path>::name`.
+//! - The verifier's callee index keys a top-level function by its name, a receiverless
+//!   impl function by the same `<impl path>::name`, and a method as `Type::name`.
+//!
+//! - Both resolve a call path they do not know (`S::new` for a receiverless function of
+//!   `impl Spec for S`, whose path is `Spec::new`) by its last segment alone.
+//! - Verdicts and cached proofs are keyed by the report symbol: a top-level function's
+//!   name, or `callable_keys::member_symbol` for an impl member.
 //!
 //! Each keeps one definition per key, so a duplicate would let callers be proven against
-//! one definition's contract while the build runs another's body. Test code counts: a test
-//! member shadowing a method would otherwise lend its (unverified) contract to callers of
-//! the real one.
+//! one definition's contract while the build runs another's body, or let one function's
+//! verdict answer for another. Receiverless functions of one name on different types
+//! (`S::new`, `T::new` in `impl S` and `impl T`) or next to a top-level function of that
+//! name have distinct keys and are accepted. Test code counts: a test member shadowing a
+//! method would otherwise lend its (unverified) contract to callers of the real one.
 //!
-//! The check runs on the linked workspace, where dependency names are package-qualified,
-//! so names only collide within one package.
+//! The check runs on the linked workspace, where dependency functions and types are
+//! package-qualified, so most keys only collide within one package. Member names are not
+//! qualified, so the bare-name rule for spec impls' receiverless functions spans packages,
+//! as the bare-name resolution it guards does. A diagnostic names the package it is in.
 
 use crate::callable_keys;
 use crate::checker::CheckDiagnostic;
@@ -53,32 +63,42 @@ fn struct_names(files: &[SourceFile]) -> BTreeSet<&str> {
     names
 }
 
-/// Reports every callable whose lowering key or verifier key is already taken.
+/// The keys already taken, one set per index.
+#[derive(Default)]
+struct Keys {
+    /// Lowering's function keys: top-level functions and receiver methods.
+    lowered: BTreeSet<String>,
+    /// `trusted extern` function names.
+    externs: BTreeSet<String>,
+    /// Call paths of receiverless impl functions (lowering's and the verifier's).
+    statics: BTreeSet<String>,
+    /// The verifier's method keys, `Type::name`.
+    methods: BTreeSet<String>,
+    /// Report symbols of impl members.
+    symbols: BTreeSet<String>,
+}
+
+/// Reports every callable whose key in one of the indexes is already taken.
 pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let structs = struct_names(files);
-    let mut lowered: BTreeSet<String> = BTreeSet::new();
-    let mut verified: BTreeSet<String> = BTreeSet::new();
-    // A key is shown as written: `name` for a bare lowering key, `Type::name` otherwise.
-    let mut add = |lower: (String, String), verify: Option<String>, span: Span| {
-        let (lower_key, lower_shown) = lower;
-        if !lowered.insert(lower_key) {
-            diagnostics.push(duplicate(&lower_shown, span));
-        } else if let Some(key) = verify
-            && !verified.insert(key.clone())
-        {
-            diagnostics.push(duplicate(&key, span));
-        }
-    };
+    let mut keys = Keys::default();
+    // (name, whether in an impl of a spec for a type, package, span) of receiverless impl
+    // functions.
+    let mut statics: Vec<(String, bool, Option<&str>, Span)> = Vec::new();
     for file in files {
+        let pkg = file.package_id.as_deref();
         for item in &file.items {
             match &item.kind {
                 TopItemKind::Fn(d) => {
-                    let name = &d.sig.name;
-                    add((name.clone(), name.clone()), Some(name.clone()), d.sig.span);
+                    if !keys.lowered.insert(d.sig.name.clone()) {
+                        diagnostics.push(duplicate(&d.sig.name, pkg, d.sig.span));
+                    }
                 }
                 TopItemKind::ExternBlock(ex) => {
                     for sig in &ex.fns {
-                        add((sig.name.clone(), sig.name.clone()), None, sig.span);
+                        if !keys.externs.insert(sig.name.clone()) {
+                            diagnostics.push(duplicate(&sig.name, pkg, sig.span));
+                        }
                     }
                 }
                 TopItemKind::Impl(imp) => {
@@ -89,35 +109,78 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                             continue;
                         };
                         let name = &d.sig.name;
+                        let symbol = callable_keys::member_symbol(imp, name);
+                        if !keys.symbols.insert(symbol.clone()) {
+                            diagnostics.push(duplicate(&symbol, pkg, d.sig.span));
+                            continue;
+                        }
+                        if !callable_keys::has_receiver(&d.sig) {
+                            let path = callable_keys::static_call_path(imp, name);
+                            if !keys.statics.insert(path.clone()) {
+                                diagnostics.push(duplicate(&path, pkg, d.sig.span));
+                            }
+                            statics.push((name.clone(), imp.for_type.is_some(), pkg, d.sig.span));
+                            continue;
+                        }
                         let member = format!("{ty}::{name}");
-                        let key = callable_keys::member_key(lowered_on, &d.sig);
-                        let shown = if key == *name {
-                            name.clone()
-                        } else {
-                            member.clone()
-                        };
-                        let lower = (key, shown);
-                        add(lower, Some(member), d.sig.span);
+                        let key = callable_keys::member_key(lowered_on.as_deref(), &d.sig);
+                        if !keys.lowered.insert(key.clone()) {
+                            let shown = if key == *name { key } else { member };
+                            diagnostics.push(duplicate(&shown, pkg, d.sig.span));
+                        } else if !keys.methods.insert(member.clone()) {
+                            diagnostics.push(duplicate(&member, pkg, d.sig.span));
+                        }
                     }
                 }
                 _ => {}
             }
         }
     }
+    // A call by a bare name or by a path lowering does not know resolves to an extern of
+    // that name first, so an extern may share its name with no function at all.
+    for file in files {
+        let pkg = file.package_id.as_deref();
+        for item in &file.items {
+            if let TopItemKind::ExternBlock(ex) = &item.kind {
+                for sig in &ex.fns {
+                    let named = keys.lowered.contains(&sig.name)
+                        || statics.iter().any(|(n, ..)| *n == sig.name);
+                    if named {
+                        diagnostics.push(duplicate(&sig.name, pkg, sig.span));
+                    }
+                }
+            }
+        }
+    }
+    // A receiverless function of `impl Spec for T`, called as `T::name`, resolves by its
+    // bare name, so that name must belong to it alone.
+    for (i, (name, in_spec_impl, pkg, span)) in statics.iter().enumerate() {
+        let shared = keys.lowered.contains(name)
+            || statics
+                .iter()
+                .enumerate()
+                .any(|(j, (other, ..))| j != i && other == name);
+        if *in_spec_impl && shared {
+            diagnostics.push(duplicate(name, *pkg, *span));
+        }
+    }
 }
 
-fn duplicate(key: &str, span: Span) -> CheckDiagnostic {
+/// `E0319` for `key`, defined (again) in package `pkg` (`None` outside any package).
+fn duplicate(key: &str, pkg: Option<&str>, span: Span) -> CheckDiagnostic {
     let shown = match key.split_once("::") {
         Some((ty, m)) => format!("{}::{m}", display_pkg_symbol(ty, None)),
         None => display_pkg_symbol(key, None),
     };
+    let place = pkg.map_or_else(String::new, |p| format!(" in package `{p}`"));
     CheckDiagnostic {
         code: "E0319",
         severity: "error",
         symbol: key.to_string(),
         message: format!(
-            "duplicate definition of `{shown}`: a function, or a method of one type, may be \
-             defined only once (test code included)"
+            "duplicate definition of `{shown}`{place}: a function, or a method of one type, \
+             may be defined only once where a call or a verdict picks it by name (test code \
+             included)"
         ),
         span,
     }

@@ -4,18 +4,15 @@
 
 use trout_syntax::ast::{FnSig, ImplDecl, Param, TypeExpr, TypeKind};
 
-/// The struct an impl block's receiver methods are lowered on: the last segment of a named
-/// `for` type, else the impl path's last segment when `is_struct` says it names a struct.
-pub fn impl_struct(imp: &ImplDecl, is_struct: impl Fn(&str) -> bool) -> Option<&str> {
-    match &imp.for_type {
-        Some(TypeExpr {
-            kind: TypeKind::Named { path, .. },
-            ..
-        }) => Some(path.last_ident()),
-        _ => {
-            let last = imp.path.last_ident();
-            is_struct(last).then_some(last)
+/// The struct an impl block's receiver methods are lowered on: the last segment of the
+/// impl's receiver type (its `for` type, else its path) when `is_struct` says it names a
+/// struct.
+pub fn impl_struct(imp: &ImplDecl, is_struct: impl Fn(&str) -> bool) -> Option<String> {
+    match imp.receiver_type().kind {
+        TypeKind::Named { path, .. } if is_struct(path.last_ident()) => {
+            Some(path.last_ident().to_owned())
         }
+        _ => None,
     }
 }
 
@@ -26,14 +23,21 @@ pub fn has_receiver(sig: &FnSig) -> bool {
         .is_some_and(|p| matches!(p, Param::Receiver { .. }))
 }
 
-/// Lowering's key for an impl member: `Struct__name` for a method with a receiver on a
-/// struct ([`impl_struct`]), else the bare name, which top-level and `trusted extern`
-/// functions share.
+/// Lowering's key for an impl member with a receiver: `Struct__name` on a struct
+/// ([`impl_struct`]), else the bare name, which top-level functions share. (A receiverless
+/// member is lowered under a unique key and called by [`static_call_path`].)
 pub fn member_key(struct_name: Option<&str>, sig: &FnSig) -> String {
     match struct_name {
         Some(s) if has_receiver(sig) => format!("{s}__{}", sig.name),
         _ => sig.name.clone(),
     }
+}
+
+/// The path a call names a receiverless impl function by, `<impl path>::name` with `::`
+/// separators: lowering's `qualified_fns` key and the verifier's exact callee key for it.
+/// Each such path names one definition; the bare name is only a fallback.
+pub fn static_call_path(imp: &ImplDecl, name: &str) -> String {
+    format!("{}::{name}", imp.path.display_str().replace('.', "::"))
 }
 
 /// The verifier's report symbol for member `name` of `imp`: `<Type as Spec>::name` for an

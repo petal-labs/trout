@@ -74,33 +74,62 @@ fn distinct_methods_and_functions_are_accepted() {
     assert!(!diags.iter().any(|(c, _)| *c == "E0319"), "{diags:?}");
 }
 
-/// Lowering keys a receiverless impl function by its bare name, so it shares one key
-/// space with top-level functions and with other types' receiverless functions.
-#[test]
-fn a_receiverless_impl_function_and_a_function_of_one_name_are_refused() {
-    assert_duplicate(
-        "struct S {\n    v: i64,\n}\n\nfn f() -> i64 {\n    1\n}\n\n\
-         impl S {\n    fn f() -> i64 {\n        2\n    }\n}\n",
-        "f",
-    );
-    assert_duplicate(
-        "struct S {\n    v: i64,\n}\n\nimpl S {\n    fn f() -> i64 {\n        2\n    }\n}\n\n\
-         fn f() -> i64 {\n    1\n}\n",
-        "f",
-    );
+fn assert_accepted(src: &str) {
+    let diags = codes(src);
+    assert!(!diags.iter().any(|(c, _)| *c == "E0319"), "{diags:?}");
 }
 
+/// A receiverless impl function is lowered under a key of its own and called by its path,
+/// so it may share its name with a top-level function or another type's function.
 #[test]
-fn receiverless_functions_of_two_types_with_one_name_are_refused() {
-    assert_duplicate(
+fn receiverless_impl_functions_of_one_name_on_two_types_or_next_to_a_function_are_accepted() {
+    assert_accepted(
+        "struct S {\n    v: i64,\n}\n\nfn f() -> i64 {\n    1\n}\n\n\
+         impl S {\n    fn f() -> i64 {\n        2\n    }\n}\n",
+    );
+    assert_accepted(
         "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
          impl S {\n    fn new() -> i64 {\n        1\n    }\n}\n\n\
          impl T {\n    fn new() -> i64 {\n        2\n    }\n}\n",
-        "new",
     );
 }
 
-/// The verifier keys every member `Type::name`, receiver or not.
+/// Two receiverless functions called by one path (two `impl S` blocks, or two impls of one
+/// spec) share lowering's and the verifier's key for that path.
+#[test]
+fn receiverless_functions_with_one_call_path_are_refused() {
+    assert_duplicate(
+        "struct S {\n    v: i64,\n}\n\n\
+         impl S {\n    fn new() -> i64 {\n        1\n    }\n}\n\n\
+         impl S {\n    fn new() -> i64 {\n        2\n    }\n}\n",
+        "S::new",
+    );
+    assert_duplicate(
+        "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
+         spec Make {\n    pub fn new() -> i64\n}\n\n\
+         impl Make for S {\n    pub fn new() -> i64 {\n        1\n    }\n}\n\n\
+         impl Make for T {\n    pub fn new() -> i64 {\n        2\n    }\n}\n",
+        "Make::new",
+    );
+}
+
+/// `S::new` for the receiverless `new` of `impl Make for S` is not its call path
+/// (`Make::new`), so it resolves by the bare name, which must then be its alone.
+#[test]
+fn a_spec_impl_receiverless_function_sharing_its_name_is_refused() {
+    let spec = "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
+        spec Make {\n    pub fn new() -> i64\n}\n\n\
+        impl Make for S {\n    pub fn new() -> i64 {\n        1\n    }\n}\n\n";
+    assert_duplicate(
+        &format!("{spec}impl T {{\n    fn new() -> i64 {{\n        2\n    }}\n}}\n"),
+        "new",
+    );
+    assert_duplicate(&format!("{spec}fn new() -> i64 {{\n    2\n}}\n"), "new");
+    assert_accepted(spec);
+}
+
+/// A method and a receiverless function of one type share the report symbol `S::g`, which
+/// keys verdicts and cached proofs.
 #[test]
 fn a_method_and_a_receiverless_function_of_one_type_are_refused() {
     assert_duplicate(
@@ -118,14 +147,13 @@ fn an_extern_function_and_a_function_of_one_name_are_refused() {
     assert_duplicate(&format!("{fun}\n{ext}"), "hook");
 }
 
-/// Lowering puts a receiver method of an impl whose `for` type is not a named type on the
-/// struct its path names, so `impl S for (i64, i64) { fn get(self) }` is lowered as
-/// `S__get`, which a top-level `S__get` would collide with.
+/// Lowering keys a receiver method of an impl whose receiver type is not a struct by its
+/// bare name, so `impl S for (i64, i64) { fn get(self) }` collides with a function `get`.
 #[test]
-fn an_impl_for_a_tuple_shares_lowering_keys_with_its_path_struct() {
+fn a_method_of_an_impl_for_a_tuple_shares_lowering_keys_with_functions() {
     let imp = "impl S for (i64, i64) {\n    fn get(self) -> i64 {\n        1\n    }\n}\n";
-    let fun = "fn S__get() -> i64 {\n    2\n}\n";
+    let fun = "fn get() -> i64 {\n    2\n}\n";
     let st = "struct S {\n    v: i64,\n}\n\n";
-    assert_duplicate(&format!("{st}{imp}\n{fun}"), "S__get");
-    assert_duplicate(&format!("{st}{fun}\n{imp}"), "S::get");
+    assert_duplicate(&format!("{st}{imp}\n{fun}"), "get");
+    assert_duplicate(&format!("{st}{fun}\n{imp}"), "get");
 }

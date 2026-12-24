@@ -494,8 +494,6 @@ fn test_name_collision_fails_summary() {
 }
 
 /// Two types with a method `run` each, only one using `Net`, and an `@unverified` method.
-/// Two methods named `run`, on two types: receiver methods, since receiverless functions
-/// of one name share lowering's key and are refused (`E0319`).
 const IMPLS_LIB: &str = r#"pub struct Quiet {
     x: i64,
 }

@@ -3005,3 +3005,52 @@ fn add_and_remove_usage_lists_offline() {
         assert!(usage.contains("[--offline]"), "{usage}");
     }
 }
+
+/// A registry package `name` defining `impl X { pub fn new() }` that returns `value`.
+fn static_new_src(value: i64) -> String {
+    format!(
+        "pub struct X {{\n    v: i64,\n}}\n\n\
+         impl X {{\n    pub fn new() -> i64\n      ens ret == {value}\n    {{\n        {value}\n    }}\n}}\n"
+    )
+}
+
+#[test]
+fn two_registry_deps_each_with_static_new_can_be_combined() {
+    if skip_in_release("two_registry_deps_each_with_static_new_can_be_combined") {
+        return;
+    }
+    let base = fresh_dir("two-news");
+    let mut f = fixture();
+    for (name, value) in [("a", 1), ("b", 2)] {
+        let mut owner = f.owners["trout-http"].clone();
+        owner[0].identity = workflow_identity(&format!("petal-labs/{name}"), "v*");
+        f.owners.insert(name.into(), owner);
+        publish(&mut f, name, "1.0.0", &static_new_src(value), &[]);
+    }
+    let reg = write_registry(&f, &base);
+    let app = base.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("trout.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n\
+         [dependencies]\na = \"1.0.0\"\nb = \"1.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src").join("main.tr"),
+        "use a\nuse b\n\npub fn both() -> i64\n  ens ret == 21\n{\n    a::X::new() + b::X::new() * 10\n}\n\n\
+         fn main() -> i64 ! IO {\n    println(a::X::new())\n    println(b::X::new())\n    println(both())\n    0\n}\n",
+    )
+    .unwrap();
+    let manifest = app.join("trout.toml");
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let cache = base.join("cache");
+    run_ok(&["fetch", "--manifest", m], &reg, &origin, &cache);
+    let verify = run_ok(&["verify", "--locked", m], &reg, &origin, &cache);
+    let verify = String::from_utf8_lossy(&verify.stdout);
+    assert!(verify.contains("both -> proven"), "{verify}");
+    run_ok(&["build", "--locked", m], &reg, &origin, &cache);
+    let run = run_ok(&["run", "--locked", m], &reg, &origin, &cache);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "1\n2\n21\n");
+}
