@@ -7,7 +7,7 @@ use trout_llvm::{
     CrossLinkConfig, LinkInputs, LlvmError, LtoMode, NativeEntry, compile_entry_object_for_target,
     discover_lld_for_target, link_native, link_native_for_target,
 };
-use trout_mir::MirType;
+use trout_mir::{MirModule, MirType};
 
 const ENTRY_C: &str = include_str!("../../trout-rt-abi/entry.c");
 
@@ -20,7 +20,7 @@ pub struct CrossBuildOptions {
 
 #[derive(Debug, Clone)]
 pub struct ResolvedTargetLink {
-    pub runtime_archive: PathBuf,
+    pub runtime_archive: Option<PathBuf>,
     pub link_libs: String,
     pub cross: CrossLinkConfig,
 }
@@ -77,8 +77,9 @@ pub fn list_installed_sysroots() -> Vec<InstalledSysrootInfo> {
         };
         let has_runtime =
             root.join("lib/libtrout_rt.a").is_file() || root.join("libtrout_rt.a").is_file();
-        let has_sysroot =
-            root.join("sysroot").is_dir() || root.join("usr").is_dir() || root.join("lib").is_dir();
+        let has_sysroot = root.join("sysroot").is_dir()
+            || root.join("usr").is_dir()
+            || (triple != TargetProfile::WASM32_UNKNOWN.triple && root.join("lib").is_dir());
         out.push(InstalledSysrootInfo {
             triple: triple.to_string(),
             root,
@@ -91,132 +92,159 @@ pub fn list_installed_sysroots() -> Vec<InstalledSysrootInfo> {
 }
 
 fn default_link_libs(target: TargetProfile) -> &'static str {
-    if target == TargetProfile::MACOS_ARM64 {
+    if target.is_freestanding_wasm() {
+        ""
+    } else if target.is_wasi() {
+        "-lc"
+    } else if target == TargetProfile::MACOS_ARM64 {
         "-liconv -lSystem -lc -lm"
     } else {
         "-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
     }
 }
 
-/// Resolves sysroot, prebuilt `libtrout_rt.a`, and `lld` linker for cross-OS `--bin --target` builds.
-/// Validated before object emission so misconfigured cross-links fail fast with actionable guidance.
+pub fn wasm_backend(
+    target: TargetProfile,
+    explicit_backend: Option<&str>,
+) -> Result<Option<&'static str>, String> {
+    if !target.is_wasm() {
+        return Ok(None);
+    }
+    match explicit_backend {
+        None | Some("llvm") => Ok(Some("llvm")),
+        Some("cranelift") => Err(
+            "Cranelift does not support WebAssembly targets; use --backend llvm or omit --backend"
+                .into(),
+        ),
+        Some(other) => Err(format!(
+            "unknown backend `{other}` (expected `llvm` for WebAssembly)"
+        )),
+    }
+}
+
+pub fn requires_target_runtime(target: TargetProfile, mir: &MirModule) -> bool {
+    !target.is_freestanding_wasm()
+        || mir
+            .extern_fns
+            .iter()
+            .any(|f| f.name.starts_with("trout_rt_"))
+}
+
+fn rust_wasi_sysroot() -> Option<PathBuf> {
+    let output = std::process::Command::new("rustc")
+        .args([
+            "--target",
+            TargetProfile::WASM32_WASIP1.triple,
+            "--print",
+            "target-libdir",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = Path::new(std::str::from_utf8(&output.stdout).ok()?.trim()).join("self-contained");
+    root.join("libc.a").is_file().then_some(root)
+}
+
+/// Resolve the target linker and only the libraries needed by this module.
 pub fn resolve_cross_target_link(
     target: TargetProfile,
     opts: &CrossBuildOptions,
+    runtime_required: bool,
 ) -> Result<ResolvedTargetLink, String> {
     let suffix = triple_env_suffix(target.triple);
-    let env_sysroot = env::var_os(format!("TROUT_SYSROOT_{suffix}"))
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("TROUT_SYSROOT").filter(|v| !v.is_empty()))
-        .map(PathBuf::from);
-    let env_runtime = env::var_os(format!("TROUT_RUNTIME_ARCHIVE_{suffix}"))
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("TROUT_RUNTIME_ARCHIVE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from);
-    let env_linker = env::var_os(format!("TROUT_LINKER_{suffix}"))
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var_os("TROUT_LINKER").filter(|v| !v.is_empty()))
-        .map(PathBuf::from);
-
-    let installed_bundle = default_sysroot_dir(target.triple).filter(|p| p.is_dir());
-    let raw_sysroot = opts
+    let setting = |name: &str| {
+        env::var_os(format!("{name}_{suffix}"))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                if target.is_wasm() {
+                    None
+                } else {
+                    env::var_os(name).filter(|v| !v.is_empty())
+                }
+            })
+            .map(PathBuf::from)
+    };
+    let installed = default_sysroot_dir(target.triple).filter(|p| p.is_dir());
+    let base = opts
         .sysroot
         .clone()
-        .or(env_sysroot)
-        .or_else(|| installed_bundle.clone());
-
-    let Some(base_dir) = raw_sysroot else {
-        return Err(format!(
-            "cross-OS binary linking for {} requires a target sysroot and prebuilt `libtrout_rt.a` \
-             (pass `--sysroot DIR --runtime-archive PATH`, set `TROUT_SYSROOT_{suffix}`, \
-             or run `trout setup sysroot {} ...`)",
-            target.triple, target.triple
-        ));
-    };
-    if !base_dir.is_dir() {
-        return Err(format!(
-            "cross-OS binary link sysroot `{}` does not exist or is not a directory",
-            base_dir.display()
-        ));
-    }
-
-    // Support both a Trout bundle dir (`<dir>/sysroot` + `<dir>/lib/libtrout_rt.a`) and a raw OS sysroot.
-    let effective_sysroot = if base_dir.join("sysroot").is_dir() {
-        base_dir.join("sysroot")
+        .or_else(|| setting("TROUT_SYSROOT"))
+        .or_else(|| installed.clone());
+    let sysroot = if target.is_freestanding_wasm() {
+        None
     } else {
-        base_dir.clone()
+        let root = base.clone()
+            .or_else(|| target.is_wasi().then(rust_wasi_sysroot).flatten())
+            .ok_or_else(|| format!("binary linking for {} requires a target sysroot (pass `--sysroot DIR`, set `TROUT_SYSROOT_{suffix}`, or run `trout setup sysroot {} ...`)", target.triple, target.triple))?;
+        if !root.is_dir() {
+            return Err(format!(
+                "binary link sysroot `{}` does not exist or is not a directory",
+                root.display()
+            ));
+        }
+        let bundled = root.join("sysroot");
+        Some(if bundled.is_dir() { bundled } else { root })
     };
 
-    let runtime_archive = opts
-        .runtime_archive
-        .clone()
-        .or(env_runtime)
-        .or_else(|| {
-            [
-                base_dir.join("lib/libtrout_rt.a"),
-                base_dir.join("libtrout_rt.a"),
-                effective_sysroot.join("lib/libtrout_rt.a"),
-            ]
-            .into_iter()
-            .find(|cand| cand.is_file())
-        })
-        .ok_or_else(|| {
-            format!(
-                "cross-OS binary linking for {} could not find target `libtrout_rt.a` in `{}` \
-                 (pass `--runtime-archive PATH` or place it at `{}/lib/libtrout_rt.a`)",
-                target.triple,
-                base_dir.display(),
-                base_dir.display()
-            )
-        })?;
-
-    if !runtime_archive.is_file() {
-        return Err(format!(
-            "cross-OS binary link runtime archive `{}` does not exist",
-            runtime_archive.display()
-        ));
-    }
-
-    let linker = opts.linker.clone().or(env_linker);
-    if let Some(ref lp) = linker {
-        if !lp.is_file() {
+    let runtime_archive = if runtime_required {
+        let path = opts.runtime_archive.clone().or_else(|| setting("TROUT_RUNTIME_ARCHIVE"))
+            .or_else(|| {
+                base.iter().chain(installed.iter()).chain(sysroot.iter())
+                    .flat_map(|dir| [dir.join("lib/libtrout_rt.a"), dir.join("libtrout_rt.a")])
+                    .find(|path| path.is_file())
+            })
+            .ok_or_else(|| format!("binary linking for {} requires its libtrout_rt.a (pass `--runtime-archive PATH`, set `TROUT_RUNTIME_ARCHIVE_{suffix}`, or run `trout setup sysroot {} ...`)", target.triple, target.triple))?;
+        if !path.is_file() {
             return Err(format!(
-                "cross-OS binary link `--linker` path `{}` does not exist",
-                lp.display()
+                "binary link runtime archive `{}` does not exist",
+                path.display()
+            ));
+        }
+        Some(path)
+    } else {
+        None
+    };
+
+    let linker = opts.linker.clone().or_else(|| setting("TROUT_LINKER"));
+    if let Some(path) = &linker {
+        if !path.is_file() {
+            return Err(format!(
+                "binary link `--linker` path `{}` does not exist",
+                path.display()
             ));
         }
     } else if discover_lld_for_target(target).is_none() {
+        let tool = if target.is_wasm() {
+            "wasm-ld or rust-lld"
+        } else {
+            "lld (ld.lld/ld64.lld)"
+        };
         return Err(format!(
-            "cross-OS binary linking for {} requires `lld` (`ld.lld`/`ld64.lld`); \
-             install `lld` (e.g. `brew install lld` on macOS or `apt install lld` on Linux) or pass `--linker PATH`",
+            "binary linking for {} requires {tool}; install lld or pass `--linker PATH`",
             target.triple
         ));
     }
 
-    let mut link_libs_candidates = vec![
-        base_dir.join("link-libs.txt"),
-        base_dir.join("lib/link-libs.txt"),
-    ];
-    if let Some(rt_parent) = runtime_archive.parent() {
-        link_libs_candidates.push(rt_parent.join("link-libs.txt"));
-        if let Some(rt_grand) = rt_parent.parent() {
-            link_libs_candidates.push(rt_grand.join("link-libs.txt"));
-        }
-    }
-    let link_libs = link_libs_candidates
-        .into_iter()
+    let rt_parent = runtime_archive.as_deref().and_then(Path::parent);
+    let link_libs = base
+        .iter()
+        .flat_map(|p| [p.join("link-libs.txt"), p.join("lib/link-libs.txt")])
+        .chain(
+            rt_parent
+                .into_iter()
+                .chain(rt_parent.and_then(Path::parent))
+                .map(|p| p.join("link-libs.txt")),
+        )
         .find_map(|p| fs::read_to_string(p).ok())
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_link_libs(target).to_string());
-
+        .unwrap_or_else(|| default_link_libs(target).to_owned());
     Ok(ResolvedTargetLink {
         runtime_archive,
         link_libs,
-        cross: CrossLinkConfig {
-            sysroot: Some(effective_sysroot),
-            linker,
-        },
+        cross: CrossLinkConfig { sysroot, linker },
     })
 }
 
@@ -254,26 +282,54 @@ pub fn link_program_for_target(
     let Some(cfg) = resolved_cross else {
         return link_program(ret, obj, lto, opt, bin, dir);
     };
-    let unit_main = match ret {
-        MirType::Unit => true,
-        MirType::I64 | MirType::Bool => false,
-        _ => {
-            return Err(LlvmError {
-                message: "main must return unit or an integer exit code".into(),
-            });
-        }
+    let entry_obj;
+    let entry = if target.is_freestanding_wasm() {
+        NativeEntry::None
+    } else {
+        let unit_main = match ret {
+            MirType::Unit => true,
+            MirType::I64 | MirType::Bool => false,
+            _ => {
+                return Err(LlvmError {
+                    message: "main must return unit or an integer exit code".into(),
+                });
+            }
+        };
+        entry_obj = compile_entry_object_for_target(ENTRY_C, unit_main, target, dir)?;
+        NativeEntry::Object(&entry_obj)
     };
-    let entry_obj = compile_entry_object_for_target(ENTRY_C, unit_main, target, dir)?;
-    let rt_bytes = fs::read(&cfg.runtime_archive).map_err(|e| LlvmError {
-        message: format!(
-            "failed reading target runtime archive `{}`: {e}",
-            cfg.runtime_archive.display()
-        ),
-    })?;
+    link_entry_for_target(entry, target, obj, lto, opt, bin, dir, cfg)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn link_entry_for_target(
+    entry: NativeEntry<'_>,
+    target: TargetProfile,
+    obj: &[u8],
+    lto: LtoMode,
+    opt: &str,
+    bin: &Path,
+    dir: &Path,
+    cfg: &ResolvedTargetLink,
+) -> Result<(), LlvmError> {
+    let rt_bytes = cfg
+        .runtime_archive
+        .as_deref()
+        .map(|path| {
+            fs::read(path).map_err(|e| LlvmError {
+                message: format!(
+                    "failed reading target runtime archive `{}`: {e}",
+                    path.display()
+                ),
+            })
+        })
+        .transpose()?;
     let inputs = LinkInputs {
-        entry: NativeEntry::Object(&entry_obj),
+        entry,
         object: obj,
-        runtime: Some((&rt_bytes, cfg.link_libs.as_str())),
+        runtime: rt_bytes
+            .as_deref()
+            .map(|bytes| (bytes, cfg.link_libs.as_str())),
     };
     link_native_for_target(inputs, target, lto, opt, bin, dir, &cfg.cross)
 }

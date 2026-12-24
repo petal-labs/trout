@@ -270,6 +270,11 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
     // 5. Cross-OS linker (`lld`) and installed target sysroots (`~/.trout/sysroots/<triple>`)
     let lld_elf = discover_lld_for_target(TargetProfile::LINUX_X64);
     let lld_macho = discover_lld_for_target(TargetProfile::MACOS_ARM64);
+    let wasm_ld = discover_lld_for_target(TargetProfile::WASM32_UNKNOWN);
+    let wasm_runners: Vec<_> = ["wasmtime", "wasmer", "node"]
+        .into_iter()
+        .filter_map(|name| crate::wasm_run::find_on_path(name).map(|path| (name, path)))
+        .collect();
     let installed_sysroots = crate::native::list_installed_sysroots();
 
     let overall_ok = host_ok && std_ok && rt_ok && cc_ok && (!require_cvc5 || cvc5_ok);
@@ -356,6 +361,22 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
                 JsonVal::Str(p.display().to_string()),
             );
         }
+        cross_obj.insert("wasm_ld_available".into(), JsonVal::Bool(wasm_ld.is_some()));
+        cross_obj.insert(
+            "wasm_ld_path".into(),
+            wasm_ld
+                .as_ref()
+                .map_or(JsonVal::Null, |p| JsonVal::Str(p.display().to_string())),
+        );
+        cross_obj.insert(
+            "wasm_runners".into(),
+            JsonVal::Object(
+                wasm_runners
+                    .iter()
+                    .map(|(name, p)| (name.to_string(), JsonVal::Str(p.display().to_string())))
+                    .collect(),
+            ),
+        );
         let sysroot_vals: Vec<JsonVal> = installed_sysroots
             .iter()
             .map(|s| {
@@ -422,6 +443,21 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
                 "  [info] cross linker : lld not found (optional; needed for cross-OS --bin --target)"
             );
         }
+        if let Some(path) = &wasm_ld {
+            println!("  [ok] Wasm linker    : {}", path.display());
+        } else {
+            println!(
+                "  [info] Wasm linker  : install wasm-ld or the Rust toolchain to link WebAssembly"
+            );
+        }
+        if wasm_runners.is_empty() {
+            println!(
+                "  [info] Wasm runners : install wasmtime, wasmer or Node.js to execute WebAssembly"
+            );
+        }
+        for (name, path) in &wasm_runners {
+            println!("  [ok] Wasm runner    : {name} ({})", path.display());
+        }
         if installed_sysroots.is_empty() {
             println!("  [info] sysroots     : none installed under ~/.trout/sysroots/");
         } else {
@@ -449,7 +485,7 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
 pub(crate) fn cmd_setup(args: &[String]) -> ExitCode {
     let Some(sub) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage:\n  trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n  trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]"
+            "usage:\n  trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n  trout setup sysroot <TRIPLE> [--bundle DIR | [--sysroot DIR] --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]"
         );
         return ExitCode::FAILURE;
     };
@@ -466,7 +502,7 @@ pub(crate) fn cmd_setup(args: &[String]) -> ExitCode {
 fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
     let Some(triple_arg) = args.first().map(String::as_str) else {
         eprintln!(
-            "usage: trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]"
+            "usage: trout setup sysroot <TRIPLE> [--bundle DIR | [--sysroot DIR] --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]"
         );
         return ExitCode::FAILURE;
     };
@@ -540,7 +576,7 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
     }
 
     if let Some(ref b) = bundle_dir {
-        if sysroot_src.is_none() {
+        if sysroot_src.is_none() && !target.is_freestanding_wasm() {
             let sub = b.join("sysroot");
             sysroot_src = Some(if sub.is_dir() { sub } else { b.clone() });
         }
@@ -565,17 +601,19 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         }
     }
 
-    let Some(src_sysroot) = sysroot_src else {
+    if sysroot_src.is_none() && !target.is_freestanding_wasm() {
         eprintln!("error: `trout setup sysroot` requires `--bundle DIR` or `--sysroot DIR`");
         return ExitCode::FAILURE;
-    };
+    }
     let Some(src_rt) = runtime_src else {
         eprintln!(
             "error: `trout setup sysroot` requires `--runtime-archive PATH` (or `lib/libtrout_rt.a` inside `--bundle DIR`)"
         );
         return ExitCode::FAILURE;
     };
-    if !src_sysroot.is_dir() {
+    if let Some(src_sysroot) = &sysroot_src
+        && !src_sysroot.is_dir()
+    {
         eprintln!(
             "error: sysroot source `{}` does not exist or is not a directory",
             src_sysroot.display()
@@ -597,38 +635,17 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if target_dir.exists() && !force {
+    if let Err(e) = install_sysroot(
+        &target_dir,
+        &src_rt,
+        sysroot_src.as_deref(),
+        link_libs.as_deref(),
+        force,
+    ) {
         eprintln!(
-            "error: sysroot `{}` already exists (pass `--force` to replace)",
+            "error installing sysroot in `{}`: {e}",
             target_dir.display()
         );
-        return ExitCode::FAILURE;
-    }
-    if target_dir.exists()
-        && let Err(e) = fs::remove_dir_all(&target_dir)
-    {
-        eprintln!("error clearing `{}`: {e}", target_dir.display());
-        return ExitCode::FAILURE;
-    }
-
-    let lib_dir = target_dir.join("lib");
-    let sysroot_dest = target_dir.join("sysroot");
-    if let Err(e) = fs::create_dir_all(&lib_dir) {
-        eprintln!("error creating `{}`: {e}", lib_dir.display());
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = fs::copy(&src_rt, lib_dir.join("libtrout_rt.a")) {
-        eprintln!("error copying runtime archive: {e}");
-        return ExitCode::FAILURE;
-    }
-    if let Err(e) = copy_dir_recursive(&src_sysroot, &sysroot_dest) {
-        eprintln!("error copying sysroot directory: {e}");
-        return ExitCode::FAILURE;
-    }
-    if let Some(ref libs) = link_libs
-        && let Err(e) = fs::write(target_dir.join("link-libs.txt"), format!("{libs}\n"))
-    {
-        eprintln!("error writing link-libs.txt: {e}");
         return ExitCode::FAILURE;
     }
 
@@ -642,11 +659,13 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         );
         o.insert(
             "runtime_archive".into(),
-            JsonVal::Str(lib_dir.join("libtrout_rt.a").display().to_string()),
+            JsonVal::Str(target_dir.join("lib/libtrout_rt.a").display().to_string()),
         );
         o.insert(
             "sysroot".into(),
-            JsonVal::Str(sysroot_dest.display().to_string()),
+            sysroot_src.map_or(JsonVal::Null, |_| {
+                JsonVal::Str(target_dir.join("sysroot").display().to_string())
+            }),
         );
         if let Some(libs) = link_libs {
             o.insert("link_libs".into(), JsonVal::Str(libs));
@@ -660,6 +679,67 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+fn install_sysroot(
+    dest: &Path,
+    archive: &Path,
+    sysroot: Option<&Path>,
+    libs: Option<&str>,
+    force: bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let work = NativeScratch::in_dir(parent)?;
+    let next = work.join("bundle");
+    fs::create_dir_all(next.join("lib"))?;
+    fs::copy(archive, next.join("lib/libtrout_rt.a"))?;
+    if let Some(src) = sysroot {
+        if work.canonicalize()?.starts_with(src.canonicalize()?) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "choose an install directory outside the source sysroot",
+            ));
+        }
+        copy_dir_recursive(src, &next.join("sysroot"))?;
+    }
+    if let Some(libs) = libs {
+        fs::write(next.join("link-libs.txt"), format!("{libs}\n"))?;
+    }
+
+    // Stage every input before replacing an installation, including an archive
+    // supplied from the existing bundle. Serialize the rename pair across installers.
+    let directory = fs::File::open(parent)?;
+    directory.lock()?;
+    let previous = work.join("previous");
+    if dest.exists() {
+        if !force {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "already installed (pass `--force` to replace)",
+            ));
+        }
+        fs::rename(dest, &previous)?;
+    }
+    if let Err(e) = fs::rename(next, dest) {
+        if previous.exists()
+            && let Err(restore) = fs::rename(&previous, dest)
+        {
+            // Keep the old tree available if an external change prevents restoration.
+            std::mem::forget(work);
+            return Err(Error::other(format!(
+                "{e}; previous install is at {} ({restore})",
+                previous.display()
+            )));
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
