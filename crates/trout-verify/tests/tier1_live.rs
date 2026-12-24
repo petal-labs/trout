@@ -194,8 +194,12 @@ fn live_cvc5_certificate_passes_assumption_check_when_installed() {
                 continue;
             };
             let vc = canonical_vc(&vc_src).unwrap_or_else(|e| panic!("{label}: {e}"));
-            check_obligation_certificate(&cert, &vc)
-                .unwrap_or_else(|e| panic!("{label}: real certificate rejected: {e:?}\n{cert}"));
+            check_obligation_certificate(&cert, &vc).unwrap_or_else(|e| {
+                panic!(
+                    "{label}: real certificate rejected: {e:?} (certificate redacted, {} bytes)",
+                    cert.len()
+                )
+            });
             checked += 1;
         }
     }
