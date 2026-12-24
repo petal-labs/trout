@@ -76,6 +76,7 @@ fn collect(files: &[SourceFile]) -> TestItems {
 
 /// Reports every reference from non-test code to a test item.
 pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
+    test_specs(files, diagnostics);
     let tests = collect(files);
     if tests.fns.is_empty() && tests.paths.is_empty() {
         return;
@@ -135,6 +136,27 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                 }
                 TopItemKind::Enum(_) | TopItemKind::TypeAlias(_) => {}
             }
+        }
+    }
+}
+
+/// A spec is a contract, never test code: it is never stripped and the spec lock covers
+/// it, so `@test` / `@sim_test` on one is refused rather than silently meaningless.
+fn test_specs(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
+    for item in files.iter().flat_map(|f| &f.items) {
+        if let TopItemKind::Spec(sp) = &item.kind
+            && is_test(&item.attrs)
+        {
+            let name = sp.path.display_str();
+            diagnostics.push(CheckDiagnostic {
+                code: "E0318",
+                severity: "error",
+                symbol: name.clone(),
+                message: format!(
+                    "spec `{name}` is marked `@test` / `@sim_test`: a spec is a contract that non-test code is verified against, never test code"
+                ),
+                span: item.span,
+            });
         }
     }
 }
@@ -338,6 +360,33 @@ mod tests {
             .filter(|d| d.code == "E0318")
             .collect();
         assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn a_test_attribute_on_a_spec_is_rejected() {
+        for attr in ["@test", "@sim_test"] {
+            let errs = e0318(&format!(
+                "{attr}\nspec pol {{\n    pub fn f(x: i64) -> i64\n      ens ret >= 1\n}}\n"
+            ));
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            assert!(errs[0].contains("spec `pol`"), "{errs:?}");
+        }
+        assert!(e0318("spec pol {\n    pub fn f(x: i64) -> i64\n}\n").is_empty());
+    }
+
+    #[test]
+    fn spec_attributes_are_part_of_the_spec_lock() {
+        let lock = |src: &str| {
+            crate::compute_spec_lock(
+                &[parse_source(src).unwrap()],
+                &[],
+                &crate::VerifierPolicy::default(),
+            )
+            .spec_closures["pol"]
+                .clone()
+        };
+        let spec = "spec pol {\n    pub fn f(x: i64) -> i64\n}\n";
+        assert_ne!(lock(spec), lock(&format!("@test\n{spec}")));
     }
 
     #[test]

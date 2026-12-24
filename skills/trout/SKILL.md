@@ -191,7 +191,7 @@ Trout packages have **zero build scripts**, **deterministic Minimal Version Sele
 | `E0315` | `.await` or `async scope` without `! Async` | Add `! Async` to function effects |
 | `E0316` | Missing system effect or `move` on linear handle | Add required `! Net`/`! FS`/`! IO`/`! Clock`/`! Rand`/`! Env` or pass `move h` |
 | `E0317` | Dependency capability denied | Grant minimal `allow_effects` in root `trout.toml` or remove side effect |
-| `E0318` | Non-test code references an `@test`/`@sim_test` item | Move the use into test code or make the item non-test |
+| `E0318` | Non-test code references an `@test`/`@sim_test` item, or a `spec` is marked `@test`/`@sim_test` | Move the use into test code or make the item non-test; never mark a spec as test code |
 | `E0319` | A callable is defined twice (test code included): two fns, extern fns or receiverless impl fns of one name, or two members of one type | Rename or remove one definition; give receiverless constructors distinct names or a `self` receiver |
 | `V0108` | Unproven integer overflow | Add tight `req` bounds or use `+%` / `+|` / `+?` |
 | `V0201` | Vacuous precondition | Fix contradictory `req` clauses |

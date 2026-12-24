@@ -28,7 +28,10 @@ pub fn strip_test_items(files: &[SourceFile]) -> Vec<SourceFile> {
         .iter()
         .map(|file| {
             let mut file = file.clone();
-            file.items.retain(|item| !is_test_attrs(&item.attrs));
+            // A spec is never stripped: it is a contract, and the spec lock covers it.
+            file.items.retain(|item| {
+                matches!(item.kind, TopItemKind::Spec(_)) || !is_test_attrs(&item.attrs)
+            });
             for item in &mut file.items {
                 if let TopItemKind::Impl(imp) = &mut item.kind {
                     imp.members.retain(|m| !is_test_attrs(&m.attrs));

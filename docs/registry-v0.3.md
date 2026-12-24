@@ -896,7 +896,7 @@ refuse a directory name that is not a valid package name, and suggest a valid on
 | `E0177` | Local verification failed (an `unknown` or `refuted` obligation, a `pub` test item, or a package no member loads). |
 | `E0178` | Verification needs cvc5 and none is installed. |
 | `E0179` | Grants are missing; the review and the `re-run with:` line follow. |
-| `E0318` | Non-test code references a test item. |
+| `E0318` | Non-test code references a test item, or a `spec` is marked as test code. |
 | `E0319` | A function or method name is defined more than once (test code included): two functions, `trusted extern` functions or receiverless impl functions of one name, or two members of one type. |
 | `E0520` | The archive's tree hash, manifest name, version or edges differ from the record, or the archive manifest has a dependency that is not on the record's registry; at admission also a `[workspace]` table or a non-registry dev-dependency. |
 | `L0201` | A `vendor.toml` registry pin disagrees with `trout.lock`. |

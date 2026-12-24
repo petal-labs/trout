@@ -53,14 +53,12 @@ fn verify_workspace_filtered(
     mut verify_local: impl FnMut(&FnDecl) -> bool,
 ) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
-    // Non-test code is verified against non-test code only: test code is stripped from
-    // non-test builds, so it must never serve as a callee.
-    let non_test = trout_check::strip_test_items(files);
-    let files = non_test.as_slice();
 
-    // Index spec signatures by (spec_path, fn_name) and bare fn_name
+    // Index spec signatures by (spec_path, fn_name) and bare fn_name, from the same files
+    // the lock covers: no attribute removes a spec the lock claims.
     let mut spec_sigs: BTreeMap<(String, String), (FnSig, String)> = BTreeMap::new();
     let mut bare_spec_sigs: BTreeMap<String, (FnSig, String)> = BTreeMap::new();
+    let mut indexed_specs: std::collections::BTreeSet<String> = Default::default();
     for f in files {
         for item in &f.items {
             if let TopItemKind::Spec(sp) = &item.kind {
@@ -72,6 +70,7 @@ fn verify_workspace_filtered(
                     .unwrap_or_else(|| lock.manifest_hash.clone());
                 for m in &sp.members {
                     if let SpecMemberKind::FnSig(sig) = &m.kind {
+                        indexed_specs.insert(sname.clone());
                         spec_sigs.insert(
                             (sname.clone(), sig.name.clone()),
                             (sig.clone(), shash.clone()),
@@ -82,6 +81,11 @@ fn verify_workspace_filtered(
             }
         }
     }
+
+    // Non-test code is verified against non-test code only: test code is stripped from
+    // non-test builds, so it must never serve as a callee.
+    let non_test = trout_check::strip_test_items(files);
+    let files = non_test.as_slice();
 
     let mut reports = Vec::new();
     for f in files {
@@ -112,6 +116,12 @@ fn verify_workspace_filtered(
                         if let ImplMemberKind::Fn(decl) = &m.kind {
                             let eff_policy = effective_policy(&m.attrs, policy);
                             let qname = format!("{sp_name}::{}", decl.sig.name);
+                            if lock.spec_closures.contains_key(&sp_name)
+                                && !indexed_specs.contains(&sp_name)
+                            {
+                                reports.push(unindexed_spec_report(&qname, &sp_name, &lock));
+                                continue;
+                            }
                             let (sig, shash) = spec_sigs
                                 .get(&(sp_name.clone(), decl.sig.name.clone()))
                                 .cloned()
@@ -135,6 +145,34 @@ fn verify_workspace_filtered(
     }
 
     reports
+}
+
+/// An impl of a spec the lock covers whose signatures were not indexed: never verified
+/// against the impl's own signature, which would drop the spec's contract.
+fn unindexed_spec_report(
+    qname: &str,
+    spec: &str,
+    lock: &trout_check::SpecLockManifest,
+) -> VerificationReport {
+    let status = ProofStatus::Unknown {
+        reason: UnknownReason::UnsupportedTheory,
+        detail: format!("spec `{spec}` is locked but declares no signature for `{qname}`"),
+    };
+    VerificationReport {
+        symbol: qname.to_string(),
+        spec_closure_hash: lock.spec_closures[spec].clone(),
+        obligations: vec![ObligationResult {
+            code: "V0402",
+            kind: "spec_signature_missing",
+            message: format!(
+                "Verification inconclusive for `{qname}`: spec `{spec}` is in the spec lock but no signature of it was indexed, so its contract cannot be checked."
+            ),
+            span: Span::default(),
+            contract_span: None,
+            status: status.clone(),
+        }],
+        overall: status,
+    }
 }
 
 fn effective_policy(attrs: &[Attr], base: &VerifierPolicy) -> VerifierPolicy {

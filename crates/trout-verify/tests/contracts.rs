@@ -149,3 +149,50 @@ fn a_test_member_never_stands_in_for_the_method_callers_run() {
         );
     }
 }
+
+fn report<'a>(
+    reports: &'a [trout_verify::VerificationReport],
+    symbol: &str,
+) -> &'a trout_verify::VerificationReport {
+    reports
+        .iter()
+        .find(|r| r.symbol == symbol)
+        .unwrap_or_else(|| panic!("no report for `{symbol}`: {reports:?}"))
+}
+
+/// A test attribute on a spec never removes its contract: the impl is still verified
+/// against the spec the lock covers.
+#[test]
+fn a_test_attribute_never_removes_a_spec_from_verification() {
+    for attr in ["@test\n", "@sim_test\n", ""] {
+        let src = format!(
+            "{attr}spec pol {{\n    pub fn f(x: i64) -> i64\n      ens ret >= 1\n}}\n\n\
+             impl pol {{\n    fn f(x: i64) -> i64 {{\n        0\n    }}\n}}\n"
+        );
+        let reports = verify_workspace(
+            &[parse_source(&src).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let imp = report(&reports, "pol::f");
+        assert!(
+            !imp.overall.is_proven(),
+            "impl proven without its spec:\n{src}\n{imp:?}"
+        );
+    }
+}
+
+/// An impl of a spec the lock covers, for which no signature was indexed, is never
+/// verified against its own (weaker) signature.
+#[test]
+fn an_impl_of_a_locked_spec_without_signatures_is_unproven() {
+    let src = "spec pol {\n    ghost fn g(x: i64) -> i64 {\n        x\n    }\n}\n\n\
+               impl pol {\n    fn f(x: i64) -> i64 {\n        x\n    }\n}\n";
+    let reports = verify_workspace(
+        &[parse_source(src).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    let imp = report(&reports, "pol::f");
+    assert!(!imp.overall.is_proven(), "{imp:?}");
+}
