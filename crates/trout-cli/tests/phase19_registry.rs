@@ -1492,6 +1492,36 @@ fn add_accepts_a_package_with_private_tests() {
     assert!(lock.contains(&record_sha), "{lock}");
 }
 
+/// An `unknown` obligation (here deterministic: a solver budget of 0, with or without
+/// cvc5) refuses acceptance with E0177, as a refuted one does.
+#[test]
+fn add_refuses_an_unknown_obligation() {
+    if skip_in_release("add_refuses_an_unknown_obligation") {
+        return;
+    }
+    let base = fresh_dir("add-unknown");
+    let mut f = fixture();
+    let src = "@rlimit(0)\npub fn f() -> i64 {\n    1\n}\n";
+    publish(&mut f, "trout-http", "0.3.0", src, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    let out = trout(
+        &add_args(m),
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "an unknown obligation was accepted");
+    assert!(err.contains("E0177"), "{err}");
+    assert!(err.contains("is unknown"), "{err}");
+    assert!(err.contains("symbol `f`"), "{err}");
+    assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+    assert!(!lock_path(&manifest).exists(), "trout.lock written");
+}
+
 /// A test member named like the spec function it should implement never hides the gap:
 /// the spec's contract stays an obligation of the package being accepted.
 #[test]

@@ -926,7 +926,7 @@ Consumption (§10) is covered by `crates/trout-registry/tests/consume.rs`,
 They use fixture feeds served through `TROUT_REGISTRY_ORIGIN` as a local directory, so no
 test needs the network. The cases include the MVS example above, a changed archive byte, a
 stripped or modified declared bundle, a record signed by the wrong identity, a modified
-dependency edge, an inconsistent effect summary, a refuted obligation, an obligation that needs cvc5 when none is installed (`E0178`), a
+dependency edge, an inconsistent effect summary, a refuted obligation, an `unknown` obligation (`E0177`), an obligation that needs cvc5 when none is installed (`E0178`), a spec function implemented only by test code (`E0177`), shipped or source-cache `proofs/*.alethe` of a registry package (ignored by `add`, `verify --locked` and `build --locked`), a
 transitive `Net` escalation, unapproved FFI and `@unverified`, a revoked locked version, and
 a yanked locked version, which succeeds. Each failing case leaves `trout.lock`,
 `trout.toml` and the source cache unchanged and removes its staging directory.
