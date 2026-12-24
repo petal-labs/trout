@@ -59,9 +59,18 @@ impl Budget {
         left - 1
     }
 }
+
+pub fn main() -> i64 ! IO {
+    println(Budget::spend(1))
+    0
+}
 ```
 
-Run `trout verify budget.tr` and look for `Budget::spend -> proven`. You can also put the blocks in separate files and pass both paths to `trout verify`. The [prefix sums example](https://github.com/petal-labs/trout/tree/main/examples/prefix_sums) does this.
+Run `trout verify budget.tr`. Look for two results. `Budget::spend -> proven` means the implementation keeps both promises when the balance is at least one. `main -> proven` means the caller supplies enough credit.
+
+Change the call to `Budget::spend(0)` and verify again. Trout still proves `Budget::spend`, but reports `V0101` in `main` because zero breaks `req left >= 1`. Restore the argument to `1` before continuing.
+
+You can also put the `spec` and `impl` blocks in separate files and pass both paths to `trout verify`. The [prefix sums example](https://github.com/petal-labs/trout/tree/main/examples/prefix_sums) does this.
 
 ## Read verification results
 
@@ -75,8 +84,6 @@ Trout calls each claim it needs to check an **obligation**. A function may have 
 | `checked (0 obligations)` | Trout generated no claims to prove for this function. This line gives no proof of its behavior. |
 
 `trout verify` fails on `refuted` or `unknown`. Use `trout verify --json spend.tr` to inspect each function's `obligations` list.
-
-**Check the caller too.** The proof for `Budget::spend` assumes `left >= 1`. Trout can currently miss that requirement at a call such as `Budget::spend(0)` in `main`. If `main` has an empty `obligations` list, Trout hasn't proved the call is valid. Check the balance before spending.
 
 ## What Alethe does
 

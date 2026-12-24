@@ -439,24 +439,24 @@ pub fn verify_workspace_with_bundles(
 
     // Skip covered proofs, not declarations: even a bundled callee's requirements
     // must remain visible to every caller. Older bundles did not prove these calls.
-    let callees = crate::vc_gen::structured::index_callees(files);
     let mut covered_symbols: Vec<VerificationReport> = Vec::new();
     let mut seen_covered = std::collections::BTreeSet::new();
 
-    let mut reports = crate::verify_workspace_filtered(files, trust_modules, policy, |decl| {
-        let Some(rep) = bundled_results.get(&decl.sig.name) else {
-            return true;
-        };
-        if rep.overall.is_proven()
-            && crate::vc_gen::structured::call_prefix(&decl.body, &callees).is_some()
-        {
-            return true;
-        }
-        if seen_covered.insert(decl.sig.name.clone()) {
-            covered_symbols.push(rep.clone());
-        }
-        false
-    });
+    let mut reports =
+        crate::verify_workspace_filtered(files, trust_modules, policy, |decl, callees| {
+            let Some(rep) = bundled_results.get(&decl.sig.name) else {
+                return true;
+            };
+            if rep.overall.is_proven()
+                && crate::vc_gen::structured::call_prefix(&decl.body, callees).is_some()
+            {
+                return true;
+            }
+            if seen_covered.insert(decl.sig.name.clone()) {
+                covered_symbols.push(rep.clone());
+            }
+            false
+        });
     reports.extend(covered_symbols);
     // Include any bundled rejections whose symbol didn't match an item in `files`
     for (sym, rep) in bundled_results {

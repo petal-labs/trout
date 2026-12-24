@@ -14,8 +14,8 @@
 
 pub(crate) mod structured;
 
-use crate::ObligationResult;
 use crate::smt::{cvc5_available, solve_with_cvc5_alethe};
+use crate::{Callees, ObligationResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
@@ -967,7 +967,7 @@ fn lower_bool_form(
     env: &BTreeMap<String, SymVal>,
     old_env: &BTreeMap<String, SymVal>,
     ret_val: Option<&SymVal>,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     depth: usize,
 ) -> Option<BoolForm> {
     match &expr.kind {
@@ -1057,10 +1057,8 @@ fn lower_bool_form(
             BoolForm::ite(&c, &t, &e)
         }
         ExprKind::Call { callee, args } if depth < 4 => {
-            let ExprKind::Ident(name) = &unwrap_grouped(callee).kind else {
-                return None;
-            };
-            let f = *callees.get(name)?;
+            let name = direct_call_name(callee)?;
+            let f = *callees.get(&name)?;
             if !f.sig.generics.is_empty()
                 || !f.sig.effects.is_empty()
                 || !f.sig.ret_type.as_ref().is_some_and(is_bool_type)
@@ -1107,6 +1105,15 @@ fn lower_bool_form(
     }
 }
 
+/// Keep the entire path so that `Budget::spend` cannot pick up `spend`'s contract.
+pub(crate) fn direct_call_name(callee: &Expr) -> Option<String> {
+    match &unwrap_grouped(callee).kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::Path(path) => Some(path.display_str()),
+        _ => None,
+    }
+}
+
 fn unwrap_grouped(mut expr: &Expr) -> &Expr {
     while let ExprKind::Grouped(inner) = &expr.kind {
         expr = inner;
@@ -1143,7 +1150,7 @@ struct SymExecCtx<'a> {
     spec_sig: &'a FnSig,
     impl_decl: &'a FnDecl,
     sig_env: &'a SigEnv,
-    callees: &'a BTreeMap<String, &'a FnDecl>,
+    callees: &'a Callees<'a>,
     spec_hash: &'a str,
     policy: &'a VerifierPolicy,
     certify: bool,
@@ -1590,10 +1597,8 @@ fn sym_exec_call(
     state: SymState,
     ctx: &mut SymExecCtx<'_>,
 ) -> Option<Vec<(SymState, SymVal)>> {
-    let ExprKind::Ident(callee_name) = &unwrap_grouped(callee).kind else {
-        return None;
-    };
-    let f = *ctx.callees.get(callee_name)?;
+    let callee_name = direct_call_name(callee)?;
+    let f = *ctx.callees.get(&callee_name)?;
     if !f.sig.generics.is_empty()
         || !f.sig.effects.is_empty()
         || f.sig.ret_type.as_ref().is_some_and(is_float_type)
@@ -1720,7 +1725,7 @@ fn sym_exec_call(
                             ctx.callees,
                             &ctx.rem_hints,
                             call_span,
-                            f,
+                            &callee_name,
                             &req.expr,
                             &rat_assign,
                         ) {
@@ -1859,7 +1864,7 @@ impl ConcreteVal {
 
 struct ConcreteCallCheck<'a> {
     span: Span,
-    callee: &'a FnDecl,
+    callee: &'a str,
     req: &'a Expr,
     violated: bool,
 }
@@ -1954,7 +1959,7 @@ fn validate_concrete_counterexample(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
     sig_env: &SigEnv,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     rem_hints: &[(String, String)],
     ens_expr: &Expr,
     rat_assign: &BTreeMap<String, Rat>,
@@ -1972,10 +1977,10 @@ fn validate_call_precondition_counterexample(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
     sig_env: &SigEnv,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     rem_hints: &[(String, String)],
     call_span: Span,
-    callee_decl: &FnDecl,
+    callee_name: &str,
     req_expr: &Expr,
     rat_assign: &BTreeMap<String, Rat>,
 ) -> Option<ValidatedCounterexample> {
@@ -1993,7 +1998,7 @@ fn validate_call_precondition_counterexample(
         let mut post = cand.clone();
         let mut check = ConcreteCallCheck {
             span: call_span,
-            callee: callee_decl,
+            callee: callee_name,
             req: req_expr,
             violated: false,
         };
@@ -2017,7 +2022,7 @@ fn validate_call_precondition_counterexample(
 fn eval_concrete_witness(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     ens_expr: &Expr,
     init_vals: &BTreeMap<String, ConcreteVal>,
 ) -> Option<ValidatedCounterexample> {
@@ -2090,7 +2095,7 @@ fn eval_concrete_bool(
     env: &BTreeMap<String, ConcreteVal>,
     old_env: &BTreeMap<String, ConcreteVal>,
     ret: Option<ConcreteVal>,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     depth: usize,
 ) -> Option<bool> {
     match eval_concrete_pure(expr, env, old_env, ret, callees, depth)? {
@@ -2104,7 +2109,7 @@ fn eval_concrete_pure(
     env: &BTreeMap<String, ConcreteVal>,
     old_env: &BTreeMap<String, ConcreteVal>,
     ret: Option<ConcreteVal>,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     depth: usize,
 ) -> Option<ConcreteVal> {
     match &expr.kind {
@@ -2174,10 +2179,8 @@ fn eval_concrete_pure(
             }
         }
         ExprKind::Call { callee, args } if depth < 8 => {
-            let ExprKind::Ident(name) = &unwrap_grouped(callee).kind else {
-                return None;
-            };
-            let f = *callees.get(name)?;
+            let name = direct_call_name(callee)?;
+            let f = *callees.get(&name)?;
             if f.sig.params.len() != args.len() {
                 return None;
             }
@@ -2189,7 +2192,7 @@ fn eval_concrete_pure(
                 let v = eval_concrete_pure(&a.expr, env, old_env, ret, callees, depth)?;
                 cenv.insert(pname.clone(), v);
             }
-            let (v, _) = eval_block_concrete(&f.body, &mut cenv, callees, depth + 1, None)?;
+            let (v, _) = eval_block_concrete(f.body, &mut cenv, callees, depth + 1, None)?;
             Some(v)
         }
         _ => None,
@@ -2236,7 +2239,7 @@ fn eval_concrete_binop(op: BinOp, l: ConcreteVal, r: ConcreteVal) -> Option<Conc
 fn eval_block_concrete(
     block: &Block,
     env: &mut BTreeMap<String, ConcreteVal>,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     depth: usize,
     mut call_check: Option<&mut ConcreteCallCheck<'_>>,
 ) -> Option<(ConcreteVal, bool)> {
@@ -2301,7 +2304,7 @@ fn eval_block_concrete(
 fn eval_expr_concrete(
     expr: &Expr,
     env: &mut BTreeMap<String, ConcreteVal>,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
     depth: usize,
     mut call_check: Option<&mut ConcreteCallCheck<'_>>,
 ) -> Option<(ConcreteVal, bool)> {
@@ -2371,10 +2374,8 @@ fn eval_expr_concrete(
             Some((eval_concrete_binop(*op, lv, rv)?, false))
         }
         ExprKind::Call { callee, args } if depth < 8 => {
-            let ExprKind::Ident(name) = &unwrap_grouped(callee).kind else {
-                return None;
-            };
-            let f = *callees.get(name)?;
+            let name = direct_call_name(callee)?;
+            let f = *callees.get(&name)?;
             if f.sig.params.len() != args.len() {
                 return None;
             }
@@ -2392,12 +2393,12 @@ fn eval_expr_concrete(
             }
             if let Some(cc) = call_check
                 && cc.span == expr.span
-                && cc.callee.sig.name == f.sig.name
+                && cc.callee == name
                 && eval_concrete_bool(cc.req, &cenv, &cenv, None, callees, depth + 1) == Some(false)
             {
                 cc.violated = true;
             }
-            let (v, _) = eval_block_concrete(&f.body, &mut cenv, callees, depth + 1, None)?;
+            let (v, _) = eval_block_concrete(f.body, &mut cenv, callees, depth + 1, None)?;
             Some((v, false))
         }
         _ => Some((
@@ -2651,16 +2652,23 @@ pub fn verify_general_fn(
     spec_hash: &str,
     policy: &VerifierPolicy,
 ) -> Option<Vec<ObligationResult>> {
-    verify_general_fn_with_files(qname, spec_sig, impl_decl, &[], spec_hash, policy)
+    verify_general_fn_with_callees(
+        qname,
+        spec_sig,
+        impl_decl,
+        &Callees::new(),
+        spec_hash,
+        policy,
+    )
 }
 
 /// General AST-to-SMT symbolic verifier with workspace callee lookup for call-site
 /// precondition verification and proved boolean predicate propagation.
-pub(crate) fn verify_general_fn_with_files(
+pub(crate) fn verify_general_fn_with_callees(
     qname: &str,
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
-    files: &[SourceFile],
+    callees: &Callees<'_>,
     spec_hash: &str,
     policy: &VerifierPolicy,
 ) -> Option<Vec<ObligationResult>> {
@@ -2674,7 +2682,6 @@ pub(crate) fn verify_general_fn_with_files(
     }
 
     let sig_env = seed_sig_env(spec_sig)?;
-    let callees = structured::index_callees(files);
     let mut req_dnf: Vec<Vec<LinIneq>> = vec![sig_env.type_guards.clone()];
     for c in &spec_sig.contracts {
         if c.kind == ContractKind::Req {
@@ -2683,7 +2690,7 @@ pub(crate) fn verify_general_fn_with_files(
                 &sig_env.init_env,
                 &sig_env.init_env,
                 None,
-                &callees,
+                callees,
                 0,
             )?;
             req_dnf = dnf_and(&req_dnf, &bf.pos)?;
@@ -2695,7 +2702,7 @@ pub(crate) fn verify_general_fn_with_files(
         spec_sig,
         impl_decl,
         sig_env: &sig_env,
-        callees: &callees,
+        callees,
         spec_hash,
         policy,
         certify: true,
@@ -2738,7 +2745,7 @@ pub(crate) fn verify_general_fn_with_files(
                 &p.env,
                 &sig_env.init_env,
                 Some(ret_v),
-                &callees,
+                callees,
                 0,
             )?;
             for n_conj in &ens_bf.neg {
@@ -2772,7 +2779,7 @@ pub(crate) fn verify_general_fn_with_files(
                             spec_sig,
                             impl_decl,
                             &sig_env,
-                            &callees,
+                            callees,
                             &ctx.rem_hints,
                             &ens.expr,
                             &rat_assign,
@@ -2855,12 +2862,11 @@ pub(crate) fn verify_general_calls(
     qname: &str,
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
-    files: &[SourceFile],
+    callees: &Callees<'_>,
     spec_hash: &str,
     policy: &VerifierPolicy,
 ) -> Option<Vec<ObligationResult>> {
     let sig_env = seed_sig_env(spec_sig)?;
-    let callees = structured::index_callees(files);
     let mut req_dnf: Vec<Vec<LinIneq>> = vec![sig_env.type_guards.clone()];
     for c in &spec_sig.contracts {
         if c.kind == ContractKind::Req {
@@ -2869,7 +2875,7 @@ pub(crate) fn verify_general_calls(
                 &sig_env.init_env,
                 &sig_env.init_env,
                 None,
-                &callees,
+                callees,
                 0,
             )?;
             req_dnf = dnf_and(&req_dnf, &bf.pos)?;
@@ -2881,7 +2887,7 @@ pub(crate) fn verify_general_calls(
         spec_sig,
         impl_decl,
         sig_env: &sig_env,
-        callees: &callees,
+        callees,
         spec_hash,
         policy,
         certify: true,

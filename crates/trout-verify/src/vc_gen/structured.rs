@@ -45,7 +45,7 @@ struct Engine<'a> {
     qname: &'a str,
     hash: &'a str,
     policy: &'a VerifierPolicy,
-    callees: BTreeMap<String, &'a FnDecl>,
+    callees: &'a Callees<'a>,
     obligations: Vec<ObligationResult>,
     selects: Vec<(usize, LinExpr, LinExpr)>,
     serial: usize,
@@ -298,55 +298,21 @@ impl Engine<'_> {
 
 pub(crate) use exec::call_prefix;
 
-pub(crate) fn index_callees(files: &[SourceFile]) -> BTreeMap<String, &FnDecl> {
-    let mut callees = BTreeMap::new();
-    for item in files
-        .iter()
-        .flat_map(|f| &f.items)
-        .filter(|i| !i.attrs.iter().any(|a| a.name == "unverified"))
-    {
-        match &item.kind {
-            TopItemKind::Fn(f) => {
-                callees.insert(f.sig.name.clone(), f);
-            }
-            TopItemKind::Impl(i) => {
-                for m in &i.members {
-                    if let ImplMemberKind::Fn(f) = &m.kind
-                        && !m.attrs.iter().any(|a| a.name == "unverified")
-                    {
-                        let name = match &i.for_type {
-                            Some(TypeExpr {
-                                kind: TypeKind::Named { path, .. },
-                                ..
-                            }) => path.last_ident(),
-                            _ => i.path.last_ident(),
-                        };
-                        callees.insert(format!("{name}::{}", f.sig.name), f);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    callees
-}
-
 pub(crate) fn verify<'a>(
     qname: &'a str,
     sig: &'a FnSig,
     decl: &'a FnDecl,
-    files: &'a [SourceFile],
+    callees: &'a Callees<'a>,
     hash: &'a str,
     policy: &'a VerifierPolicy,
 ) -> Option<Vec<ObligationResult>> {
-    let callees = index_callees(files);
     let has_ens = sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
-    let full = exec::applies(sig, decl, &callees);
+    let full = exec::applies(sig, decl, callees);
     let whole = (decl.body.stmts.as_slice(), decl.body.tail.as_deref());
     let (stmts, tail) = if full {
         whole
     } else {
-        let prefix = call_prefix(&decl.body, &callees)?;
+        let prefix = call_prefix(&decl.body, callees)?;
         if has_ens { whole } else { prefix }
     };
     let mut annotated_loop = false;

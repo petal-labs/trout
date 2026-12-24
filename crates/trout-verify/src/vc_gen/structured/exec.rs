@@ -71,7 +71,21 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     }
 }
 
-pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &BTreeMap<String, &FnDecl>) -> bool {
+fn matches_callee(callee: &Expr, callees: &Callees<'_>, check: impl Fn(&FnSig) -> bool) -> bool {
+    let (target, _) = super::specialize::call_target(callee);
+    match &target.kind {
+        ExprKind::Field { name, .. } => callees.values().any(|f| {
+            f.sig.name == *name
+                && matches!(f.sig.params.first(), Some(Param::Receiver { .. }))
+                && check(f.sig)
+        }),
+        _ => direct_call_name(target)
+            .and_then(|name| callees.get(&name))
+            .is_some_and(|f| check(f.sig)),
+    }
+}
+
+pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &Callees<'_>) -> bool {
     let mut needs = false;
     let mut index = false;
     visit_block(&decl.body, &mut |e| match &e.kind {
@@ -80,32 +94,11 @@ pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &BTreeMap<String, &Fn
                 !contracts.is_empty() || sig.contracts.iter().any(|c| c.kind == ContractKind::Ens)
         }
         ExprKind::Bracket { .. } => index = true,
-        ExprKind::Call { callee, .. } => match &callee.kind {
-            ExprKind::Bracket { target, .. } => {
-                needs |= match &target.kind {
-                    ExprKind::Ident(n) => callees
-                        .get(n)
-                        .is_some_and(|f| !f.sig.generics.is_empty() && !f.sig.contracts.is_empty()),
-                    ExprKind::Field { name, .. } => callees.values().any(|f| {
-                        f.sig.name == *name
-                            && !f.sig.generics.is_empty()
-                            && !f.sig.contracts.is_empty()
-                    }),
-                    _ => false,
-                }
-            }
-            ExprKind::Ident(n) => {
-                needs |= callees
-                    .get(n)
-                    .is_some_and(|f| !f.sig.generics.is_empty() && !f.sig.contracts.is_empty())
-            }
-            ExprKind::Field { name, .. } => {
-                needs |= callees.values().any(|f| {
-                    f.sig.name == *name && !f.sig.generics.is_empty() && !f.sig.contracts.is_empty()
-                })
-            }
-            _ => {}
-        },
+        ExprKind::Call { callee, .. } => {
+            needs |= matches_callee(callee, callees, |sig| {
+                !sig.generics.is_empty() && !sig.contracts.is_empty()
+            });
+        }
         _ => {}
     });
     for c in &sig.contracts {
@@ -123,7 +116,7 @@ pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &BTreeMap<String, &Fn
 /// with no other obligations need not model unrelated code after that point.
 pub(crate) fn call_prefix<'a>(
     body: &'a Block,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
 ) -> Option<(&'a [Stmt], Option<&'a Expr>)> {
     let needs = |e: &Expr| contains_required_call(e, callees);
     if body.tail.as_deref().is_some_and(needs) {
@@ -140,8 +133,8 @@ pub(crate) fn call_prefix<'a>(
         .map(|i| (&body.stmts[..=i], None))
 }
 
-fn has_precondition(f: &FnDecl) -> bool {
-    f.sig.contracts.iter().any(|c| {
+fn has_precondition(sig: &FnSig) -> bool {
+    sig.contracts.iter().any(|c| {
         if c.kind != ContractKind::Req {
             return false;
         }
@@ -152,7 +145,7 @@ fn has_precondition(f: &FnDecl) -> bool {
     })
 }
 
-fn contains_required_call(expr: &Expr, callees: &BTreeMap<String, &FnDecl>) -> bool {
+fn contains_required_call(expr: &Expr, callees: &Callees<'_>) -> bool {
     let mut found = false;
     // Use the full syntax walker: an ordinary call can be nested in a cast,
     // an output argument, a match arm, or any other executable expression.
@@ -160,14 +153,7 @@ fn contains_required_call(expr: &Expr, callees: &BTreeMap<String, &FnDecl>) -> b
         let ExprKind::Call { callee, .. } = &e.kind else {
             return;
         };
-        let (target, _) = super::specialize::call_target(callee);
-        found |= match &target.kind {
-            ExprKind::Ident(n) => callees.get(n).copied().is_some_and(has_precondition),
-            ExprKind::Field { name, .. } => callees
-                .values()
-                .any(|f| f.sig.name == *name && has_precondition(f)),
-            _ => false,
-        };
+        found |= matches_callee(callee, callees, has_precondition);
     });
     found
 }
@@ -313,7 +299,7 @@ impl Engine<'_> {
         };
         if let ExprKind::Closure { body, .. } = &inner.kind {
             // The closure's invocation environment is not modeled here.
-            if contains_required_call(body, &self.callees) {
+            if contains_required_call(body, self.callees) {
                 return None;
             }
             s.types.insert(name.into(), "closure".into());
