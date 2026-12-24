@@ -26,6 +26,12 @@ impl FnLowerer<'_> {
                 args,
                 &[Op::HmacKey, Op::HkdfIkm, Op::HkdfInfo, Op::HkdfOutput],
             )?,
+            ("core::chacha20_poly1305_seal", [p, inputs @ ..]) => {
+                self.aead_bytes(p, inputs, Op::AeadPlaintext)?
+            }
+            ("core::chacha20_poly1305_open", [p, inputs @ ..]) => {
+                self.aead_bytes(p, inputs, Op::AeadCiphertext)?
+            }
             ("core::is_unsigned", [k]) => {
                 let ResolvedTy::Int(kind) = self.lower_expr(&k.expr, None)?.ty() else {
                     return Err(err("expected integer"));

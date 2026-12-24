@@ -1,4 +1,9 @@
 use std::{fs, process::Command};
+#[cfg(unix)]
+use std::{
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+};
 use trout_check::TargetProfile;
 use trout_llvm::{
     CrossLinkConfig, LinkInputs, LtoMode, NativeEntry, NativeScratch, clang_binary,
@@ -6,13 +11,22 @@ use trout_llvm::{
 };
 
 #[cfg(unix)]
+fn fixture_linker(dir: &Path, name: &str) -> PathBuf {
+    // A concurrently spawned child can inherit a write handle to a generated
+    // executable. Link to an existing script so Linux never sees a busy writer.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/wasm-linkers")
+        .join(name);
+    let linker = dir.join(name);
+    symlink(fixture, &linker).unwrap();
+    linker
+}
+
+#[cfg(unix)]
 #[test]
 fn freestanding_and_wasi_forward_their_own_link_inputs() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = NativeScratch::create().unwrap();
-    let linker = dir.join("rust-lld");
-    fs::write(&linker, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
-    fs::set_permissions(&linker, fs::Permissions::from_mode(0o755)).unwrap();
+    let linker = fixture_linker(&dir, "rust-lld");
     let sysroot = dir.join("sdk");
     let libdir = sysroot.join("lib/wasm32-wasi");
     fs::create_dir_all(&libdir).unwrap();
@@ -111,7 +125,6 @@ fn real_freestanding_link_accepts_wasm_objects_and_thin_bitcode() {
         assert!(fs::read(&bin).unwrap().starts_with(b"\0asm\x01\0\0\0"));
         #[cfg(unix)]
         if lto == LtoMode::Thin {
-            use std::os::unix::fs::{PermissionsExt, symlink};
             // Model an LLD that cannot read this Clang's bitcode. It must
             // receive a real lowered object on the second invocation.
             fs::create_dir(dir.join("real")).unwrap();
@@ -120,20 +133,8 @@ fn real_freestanding_link_accepts_wasm_objects_and_thin_bitcode() {
                 dir.join("real/wasm-ld"),
             )
             .unwrap();
-            let wrapper = dir.join("wasm-ld");
-            fs::write(
-                &wrapper,
-                r#"#!/bin/sh
-for arg do
-  case "$arg" in */trout.o) exit 1;; esac
-done
-exec "$(dirname "$0")/real/wasm-ld" "$@"
-"#,
-            )
-            .unwrap();
-            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
             let config = CrossLinkConfig {
-                linker: Some(wrapper),
+                linker: Some(fixture_linker(&dir, "wasm-ld")),
                 sysroot: None,
             };
             let fallback_bin = dir.join("fallback.wasm");

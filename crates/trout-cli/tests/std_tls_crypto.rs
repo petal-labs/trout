@@ -33,18 +33,18 @@ fn run_cli(args: &[&str]) -> Output {
 
 #[test]
 fn keyed_crypto_rfc_vectors_and_boundaries_on_both_native_backends() {
-    let fixture = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/crypto/sha256.tr"
-    );
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crypto");
     for backend in ["cranelift", "llvm"] {
-        let out = run_cli(&["test", "--backend", backend, fixture]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("4 passed; 0 failed"),
-            "{backend}: {stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        for (name, expected) in [("sha256.tr", 4), ("chacha20_poly1305.tr", 6)] {
+            let fixture = dir.join(name);
+            let out = run_cli(&["test", "--backend", backend, fixture.to_str().unwrap()]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(&format!("{expected} passed; 0 failed")),
+                "{backend} {name}: {stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }
 
