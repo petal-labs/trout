@@ -2361,12 +2361,17 @@ fn vendored_offline_clean_machine() {
             ReleaseRecord::parse(&feed[&format!("releases/{name}/{version}.json")]).unwrap();
         want.push(blob_rel(&record.archive.sha256));
         let entry = format!(
-            "name = \"{name}\"\nversion = \"{version}\"\ndir = \"{name}-{version}\"\n\
+            "name = \"{name}\"\nversion = \"{version}\"\n\
              source = \"registry+trout:public\"\n"
         );
-        let index_toml =
-            fs::read_to_string(clean.parent().unwrap().join("vendor/vendor.toml")).unwrap();
+        let vendor = clean.parent().unwrap().join("vendor");
+        let index_toml = fs::read_to_string(vendor.join("vendor.toml")).unwrap();
         assert!(index_toml.contains(&entry), "{index_toml}");
+        assert!(!index_toml.contains("dir = "), "{index_toml}");
+        assert!(
+            !vendor.join(format!("{name}-{version}")).exists(),
+            "a registry release is vendored as its archive only"
+        );
         for field in [
             "registry_id = \"trout:public\"".to_string(),
             format!("archive_sha256 = \"{}\"", record.archive.sha256),
@@ -2398,7 +2403,7 @@ fn vendored_offline_clean_machine() {
             stderr(&out)
         );
         assert!(
-            stderr(&out).contains("revocations as of root 1 ("),
+            stderr(&out).contains("revocations as of root 1 (expires "),
             "{args:?}: {}",
             stderr(&out)
         );
@@ -2500,7 +2505,7 @@ fn offline_reports_root_age() {
     assert!(out.status.success(), "{}", stderr(&out));
     let err = stderr(&out);
     assert_eq!(
-        err.matches("revocations as of root 2 (2099-01-01T00:00:00Z)")
+        err.matches("revocations as of root 2 (expires 2099-01-01T00:00:00Z)")
             .count(),
         1,
         "{err}"
@@ -2577,45 +2582,37 @@ fn vendored_registry_pins_are_never_downgraded() {
     // A run that writes the lock, with the version unchanged.
     let relock = ["fetch", "--offline", "--manifest", m];
 
-    // The vendored copy keeps its registry pin: the lock entry still matches.
+    // The vendored pin matches the lock entry.
     for args in [&locked[..], &relock[..]] {
         let out = offline_run(args, &reg, &cache);
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
         assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
     }
+    assert!(
+        !app.join("vendor/trout-http-0.3.0").exists(),
+        "no source tree is vendored for a registry release"
+    );
 
-    // A changed vendored source fails against vendor.toml, the signed record and the lock,
-    // even when vendor.toml is changed to match it.
-    let src = app.join("vendor/trout-http-0.3.0/src/lib.tr");
-    let original = fs::read_to_string(&src).unwrap();
-    fs::write(&src, "pub fn f() -> i64 {\n    2\n}\n").unwrap();
-    let tree = compute_tree_merkle_hash(&app.join("vendor/trout-http-0.3.0")).unwrap();
-    let old_tree = index
+    // A vendored pin that disagrees with the lock is refused.
+    let archive_sha = index
         .lines()
-        .find_map(|l| l.strip_prefix("source_hash = \""))
+        .find_map(|l| l.strip_prefix("archive_sha256 = \""))
         .map(|h| h.trim_end_matches('"').to_string())
         .unwrap();
-    for (case, toml) in [
-        ("vendor.toml", index.clone()),
-        ("record", index.replace(&old_tree, &tree)),
-    ] {
-        fs::write(&index_path, &toml).unwrap();
-        for args in [&locked[..], &relock[..]] {
-            let out = offline_run(args, &reg, &cache);
-            let err = stderr(&out);
-            assert!(
-                !out.status.success(),
-                "{case} {args:?}: tampered vendored source accepted"
-            );
-            assert!(err.contains("L0201"), "{case} {args:?}: {err}");
-            assert!(err.contains("`trout-http`"), "{case} {args:?}: {err}");
-            if case == "record" {
-                assert!(err.contains("source_tree_hash"), "{case} {args:?}: {err}");
-            }
-            assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
-        }
+    let forged = "0".repeat(64);
+    fs::write(&index_path, index.replace(&archive_sha, &forged)).unwrap();
+    for args in [&locked[..], &relock[..]] {
+        let out = offline_run(args, &reg, &cache);
+        let err = stderr(&out);
+        assert!(
+            !out.status.success(),
+            "{args:?}: forged vendored pin accepted"
+        );
+        assert!(err.contains("L0201"), "{args:?}: {err}");
+        assert!(err.contains("`trout-http` 0.3.0"), "{args:?}: {err}");
+        assert!(err.contains(&forged), "{args:?}: {err}");
+        assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
     }
-    fs::write(&src, original).unwrap();
 
     // A registry entry without its pin is refused, never taken as a path package.
     for field in ["registry_id", "record_sha256", "archive_sha256"] {
@@ -2673,11 +2670,170 @@ fn failed_vendor_leaves_lock_and_vendor_unchanged() {
         assert!(!out.status.success(), "vendor accepted a tampered feed");
         assert_eq!(tree_files(&app.join("vendor")), vendor, "vendor/ changed");
         assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
-        let leftovers: Vec<String> = fs::read_dir(app)
+        let leftovers: Vec<String> = fs::read_dir(app.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with('.'))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+/// A signed record whose `dependencies` disagree with its archive, vendored with pins that
+/// name it (as a hostile checkout could): the offline build extracts the archive from the
+/// vendored feed and runs every materialize check, so it fails naming the field.
+#[test]
+fn vendored_lying_record_fails_offline() {
+    if skip_in_release("vendored_lying_record_fails_offline") {
+        return;
+    }
+    let base = fresh_dir("vendor-liar");
+    let mut f = fixture();
+    let (honest_record, archive_sha) = publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+
+    // The same keys sign a record claiming no dependencies for an archive that has one.
+    let mut liar = fixture();
+    let (lying_record, lying_archive) = publish_record(
+        &mut liar,
+        "trout-http",
+        "0.3.0",
+        &[("trout-json-extra", "^1.0.0")],
+        PLAIN_SRC,
+        &[],
+        |r| r.dependencies.clear(),
+    );
+    assert_ne!(lying_record, honest_record);
+    let feed = feed_dir(&clean);
+    let index = trout_registry::name::PackageName::parse("trout-http")
+        .unwrap()
+        .index_path();
+    for file in [
+        index.clone(),
+        format!("{index}.sig"),
+        "releases/trout-http/0.3.0.json".to_string(),
+        "releases/trout-http/0.3.0.sigstore.json".to_string(),
+        blob_rel(&lying_archive),
+    ] {
+        fs::create_dir_all(feed.join(&file).parent().unwrap()).unwrap();
+        fs::write(feed.join(&file), &liar.files[&file]).unwrap();
+    }
+    let vendor_toml = clean.parent().unwrap().join("vendor/vendor.toml");
+    let text = fs::read_to_string(&vendor_toml).unwrap();
+    let text = text
+        .replace(&honest_record, &lying_record)
+        .replace(&archive_sha, &lying_archive);
+    fs::write(&vendor_toml, text).unwrap();
+    // Re-pin and re-seal the lock, as a hostile checkout would.
+    let mut lock =
+        trout_check::pkg::Lockfile::parse_toml(&fs::read_to_string(lock_path(&clean)).unwrap())
+            .unwrap();
+    for p in &mut lock.packages {
+        if let Some(pin) = &mut p.registry {
+            pin.record_sha256 = lying_record.clone();
+            pin.archive_sha256 = lying_archive.clone();
+        }
+    }
+    fs::write(
+        lock_path(&clean),
+        trout_check::pkg::Lockfile::from_packages(lock.packages).to_toml(),
+    )
+    .unwrap();
+
+    let cache = base.join("clean").join("cache");
+    let m = clean.to_str().unwrap();
+    let out = offline_run(
+        &["build", "--locked", "--offline", "--manifest", m],
+        &reg,
+        &cache,
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "lying vendored record accepted");
+    assert!(err.contains("`dependencies`"), "{err}");
+    assert!(src_entries(&cache).is_empty(), "nothing extracted");
+}
+
+/// A release that declares a `proof_manifest` is vendored with that blob and builds
+/// offline; without the blob the offline build fails naming the field.
+#[test]
+fn vendored_proof_manifest_works_offline_and_stripped_fails() {
+    if skip_in_release("vendored_proof_manifest_works_offline_and_stripped_fails") {
+        return;
+    }
+    let base = fresh_dir("vendor-proofs");
+    let mut f = fixture();
+    let proofs = b"fixture proof manifest\n".to_vec();
+    let proofs_sha = trout_kernel::sha256_hex(&proofs);
+    publish_record(&mut f, "trout-http", "0.3.0", &[], PLAIN_SRC, &[], |r| {
+        r.proof_manifest = Some(trout_registry::model::Blob {
+            sha256: proofs_sha.clone(),
+            size: proofs.len() as u64,
+        });
+    });
+    f.files.insert(blob_rel(&proofs_sha), proofs.clone());
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let blob = feed_dir(&clean).join(blob_rel(&proofs_sha));
+    assert_eq!(fs::read(&blob).unwrap(), proofs);
+
+    let m = clean.to_str().unwrap();
+    let build = ["build", "--locked", "--offline", "--manifest", m];
+    let out = offline_run(&build, &reg, &base.join("clean").join("cache"));
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    fs::remove_file(&blob).unwrap();
+    let out = offline_run(&build, &reg, &base.join("clean").join("cache2"));
+    let err = stderr(&out);
+    assert!(!out.status.success(), "stripped proof manifest accepted");
+    assert!(err.contains("`proof_manifest`"), "{err}");
+}
+
+/// The vendored version list and `registry.json` are imported only under their signatures.
+#[test]
+fn vendored_metadata_with_a_tampered_signature_fails_the_import() {
+    if skip_in_release("vendored_metadata_with_a_tampered_signature_fails_the_import") {
+        return;
+    }
+    let base = fresh_dir("vendor-sigs");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let feed = feed_dir(&clean);
+    let index = trout_registry::name::PackageName::parse("trout-http")
+        .unwrap()
+        .index_path();
+    let m = clean.to_str().unwrap();
+    for (n, file) in [format!("{index}.sig"), "registry.json.sig".to_string()]
+        .iter()
+        .enumerate()
+    {
+        let path = feed.join(file);
+        let original = fs::read(&path).unwrap();
+        let mut sig = original.clone();
+        // Change one character inside the signature value, keeping the file well formed.
+        let key = original
+            .windows(5)
+            .position(|w| w == b"\"sig\"")
+            .expect("a `sig` field");
+        let open = key + 5 + original[key + 5..].iter().position(|b| *b == b'"').unwrap();
+        let at = open + 8;
+        sig[at] = if sig[at] == b'0' { b'1' } else { b'0' };
+        fs::write(&path, &sig).unwrap();
+        let cache = base.join("clean").join(format!("cache{n}"));
+        let out = offline_run(
+            &["fetch", "--locked", "--offline", "--manifest", m],
+            &reg,
+            &cache,
+        );
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{file}: tampered signature accepted");
+        assert!(err.contains("signature"), "{file}: {err}");
+        assert!(src_entries(&cache).is_empty(), "{file}: extracted anyway");
+        fs::write(&path, original).unwrap();
     }
 }

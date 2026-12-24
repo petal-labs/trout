@@ -912,9 +912,15 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
         );
         println!("{}", JsonVal::Object(root).to_pretty_string());
     } else {
+        let registry_releases = ws
+            .packages
+            .values()
+            .filter(|p| p.registry.is_some())
+            .count();
         println!(
-            "vendored {} external dependency package(s) into {} ({})",
+            "vendored {} external source package(s) and {} signed registry release(s) into {} ({})",
             vendored.len(),
+            registry_releases,
             vendor_dir.display(),
             ws.lockfile.lock_hash
         );
@@ -922,9 +928,10 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Builds the vendor directory of the accepted resolution `ws` beside its destination: the
-/// external packages, `vendor.toml`, and for registry packages the signed metadata and
-/// blobs an offline run needs, in feed layout under `registry/trout-public/`. Then, with
+/// Builds the vendor directory of the accepted resolution `ws` in a staging directory: the
+/// external path and git packages, `vendor.toml`, and for registry packages (never copied
+/// as source trees) the signed metadata and blobs an offline run needs, in feed layout
+/// under `registry/trout-public/`. Then, with
 /// `relock`, writes `trout.lock`, and renames the vendor directory into place. If that
 /// rename fails, the previous `trout.lock` is restored. Returns the vendor directory and
 /// the vendored packages.

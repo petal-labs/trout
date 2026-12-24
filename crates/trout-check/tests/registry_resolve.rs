@@ -11,8 +11,8 @@ use trout_check::pkg::registry::{
     DeclaredSurface, RegistryBackend, RegistryRelease, RegistryVersion,
 };
 use trout_check::pkg::{
-    MvsMode, RegistryPin, ResolveOptions, ResolvedWorkspace, SemVer, VersionReq,
-    compute_tree_merkle_hash, resolve_workspace, vendor_workspace,
+    MvsMode, RegistryPin, ResolveOptions, ResolvedWorkspace, SemVer, VersionReq, resolve_workspace,
+    vendor_workspace,
 };
 
 const REGISTRY: &str = "trout:public";
@@ -156,20 +156,7 @@ impl RegistryBackend for FakeBackend {
                 code: "E0162",
                 message: format!("fake registry has no `{name}` {version}"),
             })?;
-        // The record's tree hash: that of the directory `materialize` writes.
-        let record_tree = self
-            .src_root
-            .join("records")
-            .join(format!("{name}-{version}"));
-        write_pkg(
-            &record_tree,
-            name,
-            &version.to_string(),
-            &dep_lines(&rel.deps),
-        );
-        let source_tree_hash = compute_tree_merkle_hash(&record_tree).unwrap();
         Ok(RegistryRelease {
-            source_tree_hash,
             pin: RegistryPin {
                 registry_id: registry_id.to_string(),
                 record_sha256: rel.record_sha256.clone(),
@@ -452,15 +439,21 @@ fn registry_pins_select_like_a_lock_without_a_lock_file() {
 }
 
 /// `setup` with `a ^1.1.0` alone, resolved and vendored through the backend (which writes
-/// `trout.lock`). Returns the vendor directory too.
+/// `trout.lock`). A registry release is listed in `vendor.toml` by its pin and never copied
+/// as a source tree. Returns the vendor directory too.
 fn vendored(label: &str) -> (PathBuf, PathBuf, Arc<FakeBackend>, PathBuf) {
     let (base, ws, backend) = setup(label, "a = \"^1.1.0\"\n");
     let res = vendor_workspace(&ws, None, &opts(&base, &backend)).unwrap();
-    assert_eq!(res.packages.len(), 1);
+    assert!(
+        res.packages.is_empty(),
+        "no source copy of a registry release"
+    );
     let vendor = ws.join("vendor");
     let index = fs::read_to_string(vendor.join("vendor.toml")).unwrap();
     let pin = backend.pin("a", "1.1.0");
     for line in [
+        "name = \"a\"".to_string(),
+        "version = \"1.1.0\"".to_string(),
         "source = \"registry+trout:public\"".to_string(),
         "registry_id = \"trout:public\"".to_string(),
         format!("record_sha256 = \"{}\"", pin.record_sha256),
@@ -468,6 +461,8 @@ fn vendored(label: &str) -> (PathBuf, PathBuf, Arc<FakeBackend>, PathBuf) {
     ] {
         assert!(index.contains(&line), "{line}: {index}");
     }
+    assert!(!index.contains("dir = "), "{index}");
+    assert!(!vendor.join("a-1.1.0").exists());
     (base, ws, backend, vendor)
 }
 
@@ -478,76 +473,64 @@ fn no_backend(base: &Path) -> ResolveOptions {
     }
 }
 
+/// A vendored registry release always goes through the backend, which extracts and checks
+/// the archive; without a backend there is no source for it.
 #[test]
-fn vendored_registry_release_keeps_its_pin_and_record() {
-    let (base, ws, backend, vendor) = vendored("vend_pin");
-    let materialized = backend.materialize_calls.lock().unwrap().len();
+fn vendored_registry_release_goes_through_the_backend() {
+    let (base, ws, backend, _vendor) = vendored("vend_backend");
     let pin = backend.pin("a", "1.1.0");
+    let before = backend.materialize_calls.lock().unwrap().len();
     let locked = ResolveOptions {
         locked: true,
         ..opts(&base, &backend)
     };
-    for (run, opts) in [("backend", locked), ("no backend", no_backend(&base))] {
-        let resolved = resolve(&ws, &opts);
-        let a = &resolved.packages["a"];
-        assert_eq!(a.source_label, "registry+trout:public", "{run}");
-        assert_eq!(a.registry, Some(pin.clone()), "{run}");
-        assert!(
-            a.root_dir.starts_with(vendor.canonicalize().unwrap()),
-            "{run}"
-        );
-        assert_eq!(a.declared.is_some(), run == "backend", "{run}");
-    }
+    let resolved = resolve(&ws, &locked);
+    let a = &resolved.packages["a"];
+    assert_eq!(a.source_label, "registry+trout:public");
+    assert_eq!(a.registry, Some(pin));
+    assert!(a.declared.is_some());
     assert_eq!(
         backend.materialize_calls.lock().unwrap().len(),
-        materialized,
-        "the vendored copy stands in for the archive"
+        before + 1,
+        "the archive is materialized, never a vendored tree"
     );
+    let err = resolve_workspace(&ws, &no_backend(&base)).unwrap_err();
+    assert_eq!(err.code, "E0161", "{}", err.message);
 }
 
+/// The `vendor.toml` pin stands in for a missing lock entry, and must agree with the lock.
 #[test]
-fn vendored_registry_tree_is_checked_against_vendor_toml_record_and_lock() {
-    let (base, ws, backend, vendor) = vendored("vend_tree");
+fn vendored_registry_pin_is_a_fallback_and_must_match_the_lock() {
+    let (base, ws, backend, vendor) = vendored("vend_pin");
+    let pin = backend.pin("a", "1.1.0");
+    // Newer releases: without a lock, the vendored pin still keeps 1.1.0.
+    backend.publish("a", "1.1.5", &[]);
+    fs::remove_file(ws.join("trout.lock")).unwrap();
+    backend.release_calls.lock().unwrap().clear();
+    let resolved = resolve(&ws, &opts(&base, &backend));
+    assert_eq!(resolved.packages["a"].version.to_string(), "1.1.0");
+    assert!(backend.release_calls.lock().unwrap().contains(&(
+        "a".to_string(),
+        "1.1.0".to_string(),
+        Some(pin.clone())
+    )));
+
+    // Write the lock, then tamper the vendored pin: L0201 naming both pins.
+    let write = ResolveOptions {
+        write_lock: true,
+        ..opts(&base, &backend)
+    };
+    resolve(&ws, &write);
     let index_path = vendor.join("vendor.toml");
     let index = fs::read_to_string(&index_path).unwrap();
-    let copy = vendor.join("a-1.1.0");
-    let old = compute_tree_merkle_hash(&copy).unwrap();
-    fs::write(
-        copy.join("src/lib.tr"),
-        "pub fn one() -> i64 ens ret == 1 { 1 }\n\n",
-    )
-    .unwrap();
-    let new = compute_tree_merkle_hash(&copy).unwrap();
-    let relock = |opts: ResolveOptions| ResolveOptions {
-        write_lock: true,
-        ..opts
-    };
-    let cases = [
-        (
-            "vendor.toml",
-            index.clone(),
-            relock(opts(&base, &backend)),
-            "vendor.toml `source_hash`",
-        ),
-        (
-            "record",
-            index.replace(&old, &new),
-            relock(opts(&base, &backend)),
-            "the signed record's `source_tree_hash`",
-        ),
-        (
-            "lock",
-            index.replace(&old, &new),
-            relock(no_backend(&base)),
-            "`trout.lock` source_hash",
-        ),
-    ];
-    for (case, toml, opts, want) in cases {
-        fs::write(&index_path, toml).unwrap();
-        let err = resolve_workspace(&ws, &opts).unwrap_err();
-        assert_eq!(err.code, "L0201", "{case}: {}", err.message);
-        assert!(err.message.contains("`a` 1.1.0"), "{case}: {}", err.message);
-        assert!(err.message.contains(want), "{case}: {}", err.message);
+    let forged = format!("{:064x}", 0xdead);
+    fs::write(&index_path, index.replace(&pin.archive_sha256, &forged)).unwrap();
+    for o in [opts(&base, &backend), write] {
+        let err = resolve_workspace(&ws, &o).unwrap_err();
+        assert_eq!(err.code, "L0201", "{}", err.message);
+        assert!(err.message.contains("`a` 1.1.0"), "{}", err.message);
+        assert!(err.message.contains(&forged), "{}", err.message);
+        assert!(err.message.contains(&pin.archive_sha256), "{}", err.message);
     }
 }
 
@@ -556,12 +539,7 @@ fn vendored_registry_entry_without_its_pin_is_refused() {
     let (base, ws, backend, vendor) = vendored("vend_unpinned");
     let index_path = vendor.join("vendor.toml");
     let index = fs::read_to_string(&index_path).unwrap();
-    for field in [
-        "registry_id",
-        "record_sha256",
-        "archive_sha256",
-        "source_hash",
-    ] {
+    for field in ["registry_id", "record_sha256", "archive_sha256"] {
         let stripped: String = index
             .lines()
             .filter(|l| !l.starts_with(field))

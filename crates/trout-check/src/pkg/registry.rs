@@ -23,9 +23,6 @@ pub struct RegistryRelease {
     pub pin: RegistryPin,
     /// Same-registry dependency edges, taken from the signed record.
     pub deps: Vec<(String, VersionReq)>,
-    /// The record's `source_tree_hash`: the source-tree hash of the extracted archive. A
-    /// vendored copy of the release must have it.
-    pub source_tree_hash: String,
     /// Record claims, for review and the early policy check.
     pub declared: DeclaredSurface,
 }

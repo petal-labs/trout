@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use trout_check::pkg::workspace::resolve_workspace_dep_spec;
 use trout_check::pkg::{
-    Lockfile, MvsMode, ResolveOptions, compute_tree_merkle_hash, find_enclosing_workspace,
-    resolve_workspace, vendor_workspace,
+    Lockfile, MvsMode, ResolveOptions, VendorStage, compute_tree_merkle_hash,
+    find_enclosing_workspace, resolve_workspace, vendor_workspace,
 };
 use trout_check::{
     CheckOptions, TroutManifest, check_workspace_with_policy, compute_spec_lock,
@@ -1120,4 +1120,108 @@ fn registry_entry_requires_both_digests() {
         let err = Lockfile::parse_toml(&bad).unwrap_err();
         assert_eq!(err.code, "E0171", "{label}: {}", err.message);
     }
+}
+
+/// Every file and directory under `dir`, relative to it.
+fn tree_entries(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            out.insert(p.strip_prefix(dir).unwrap().to_path_buf());
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Package names become vendor directory names, so a name that is not a plain identifier
+/// is refused when its manifest is parsed, and vendoring writes nothing anywhere.
+#[test]
+fn package_names_that_could_leave_vendor_are_refused() {
+    for bad in [
+        "../evil", "a/b", "..", "Evil", "-a", "a-", "a--b", "a b", "",
+    ] {
+        let toml = format!("[package]\nname = \"{}\"\n", bad);
+        let err = TroutManifest::parse_toml(&toml).unwrap_err();
+        assert_eq!(err.code, "E0149", "{bad}: {}", err.message);
+        assert!(err.message.contains("invalid"), "{bad}: {}", err.message);
+        let dep = format!(
+            "[package]\nname = \"app\"\n[dependencies]\nx = {{ path = \"../x\", package = \"{bad}\" }}\n"
+        );
+        let err = TroutManifest::parse_toml(&dep).unwrap_err();
+        assert_eq!(err.code, "E0149", "{bad}: {}", err.message);
+    }
+    for good in ["a", "shared_math", "trout-http", "a1-b2", "0day"] {
+        TroutManifest::parse_toml(&format!("[package]\nname = \"{good}\"\n")).unwrap();
+    }
+
+    // A path dependency whose own manifest names it `../evil`.
+    let base = fresh_temp_dir("evil_name");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nevil = { path = \"../evil\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("evil"),
+        "[package]\nname = \"../evil\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let before = tree_entries(&base);
+    let err = vendor_workspace(&ws, None, &ResolveOptions::default()).unwrap_err();
+    assert_eq!(err.code, "E0149", "{}", err.message);
+    assert!(err.message.contains("../evil"), "{}", err.message);
+    assert_eq!(tree_entries(&base), before, "nothing written anywhere");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A vendor stage lives outside every package tree, so a crash that leaves it behind does
+/// not change any `source_hash`; a finished vendor leaves no staging behind.
+#[test]
+fn vendor_staging_is_outside_the_package_tree() {
+    let base = fresh_temp_dir("stage_out");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("leaf"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let opts = ResolveOptions::default();
+    let resolved = resolve_workspace(&ws, &opts).unwrap();
+    let root_hash = resolved.packages["app"].source_hash.clone();
+    let root = resolved.root_dir.clone();
+
+    // Simulate a crash mid-vendor: the stage is never committed nor dropped.
+    let stage = VendorStage::build(&resolved, &root.join("vendor")).unwrap();
+    let staging = stage.path().to_path_buf();
+    std::mem::forget(stage);
+    assert!(staging.join("leaf-0.1.0").is_dir());
+    assert!(!staging.starts_with(&root), "{}", staging.display());
+    let again = resolve_workspace(&ws, &opts).unwrap();
+    assert_eq!(again.packages["app"].source_hash, root_hash);
+    fs::remove_dir_all(&staging).unwrap();
+
+    let before = tree_entries(&base);
+    vendor_workspace(&ws, None, &opts).unwrap();
+    let added: Vec<PathBuf> = tree_entries(&base)
+        .difference(&before)
+        .filter(|p| !p.starts_with("ws/vendor") && *p != Path::new("ws/trout.lock"))
+        .cloned()
+        .collect();
+    assert!(added.is_empty(), "{added:?}");
+    let _ = fs::remove_dir_all(&base);
 }

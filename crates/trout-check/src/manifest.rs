@@ -484,8 +484,39 @@ impl TroutManifest {
             let desc = builder.finalize()?;
             manifest.ffi_libs.insert(name, desc);
         }
+        manifest.validate_package_names()?;
 
         Ok(manifest)
+    }
+
+    /// E0149 unless the package name and every dependency's alias and target package name
+    /// are [`valid_package_name`]s: they name directories (`vendor/<name>-<version>/`).
+    fn validate_package_names(&self) -> Result<(), ManifestError> {
+        if let Err(why) = valid_package_name(&self.package_name) {
+            return Err(ManifestError {
+                code: "E0149",
+                message: format!(
+                    "trout.toml: invalid `[package] name` `{}`: {why}",
+                    self.package_name
+                ),
+            });
+        }
+        let ws = self.workspace.as_ref().map(|w| &w.dependencies);
+        let all = [Some(&self.dependencies), Some(&self.dev_dependencies), ws];
+        for spec in all.into_iter().flatten().flat_map(|d| d.values()) {
+            for (what, name) in [
+                ("alias", spec.alias.as_str()),
+                ("package", spec.target_package_name()),
+            ] {
+                if let Err(why) = valid_package_name(name) {
+                    return Err(manifest_error(
+                        spec.line,
+                        format!("invalid dependency {what} `{name}`: {why}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_key(
@@ -928,6 +959,28 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     parts
 }
 
+/// Package names (and dependency aliases) are lowercase ASCII letters, digits, `-` and `_`,
+/// 1 to 64 characters, starting with a letter or digit, not ending with `-` or `_`, and
+/// without `--`. The registry's own names are the subset without `_` that start with a
+/// letter; `_` is kept here because path and git packages already use it.
+pub fn valid_package_name(name: &str) -> Result<(), &'static str> {
+    let b = name.as_bytes();
+    if b.is_empty() || b.len() > 64 {
+        Err("must be 1 to 64 characters")
+    } else if !b
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+    {
+        Err("may contain only lowercase ASCII letters, digits, `-` and `_`")
+    } else if !b[0].is_ascii_alphanumeric() {
+        Err("must start with a lowercase ASCII letter or a digit")
+    } else if b.ends_with(b"-") || b.ends_with(b"_") || name.contains("--") {
+        Err("may not end with `-` or `_` or contain `--`")
+    } else {
+        Ok(())
+    }
+}
+
 fn manifest_error(line: usize, message: impl std::fmt::Display) -> ManifestError {
     ManifestError {
         code: "E0149",
@@ -1178,7 +1231,7 @@ pub(crate) fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_toml_string(val: &str, line: usize) -> Result<String, ManifestError> {
+pub(crate) fn parse_toml_string(val: &str, line: usize) -> Result<String, ManifestError> {
     let trimmed = val.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];

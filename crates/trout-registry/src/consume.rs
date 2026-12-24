@@ -353,7 +353,7 @@ impl<C: Clock> Inner<C> {
         self.reported_root = true;
         let root = self.client.root();
         eprintln!(
-            "revocations as of root {} ({})",
+            "revocations as of root {} (expires {})",
             root.version,
             format_time(root.expires)
         );
@@ -529,7 +529,6 @@ impl<C: Clock + Send> RegistryBackend for RegistryConsumer<C> {
                 archive_sha256: record.archive.sha256.clone(),
             },
             deps,
-            source_tree_hash: record.source_tree_hash.clone(),
             declared: DeclaredSurface {
                 effects: record.effects.clone(),
                 ffi: record.ffi.clone(),
