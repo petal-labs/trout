@@ -25,6 +25,8 @@ test -s "${PREFIX}/lib/libtrout_rt.a"
 test -s "${PREFIX}/include/trout_rt.h"
 test -s "${PREFIX}/share/trout/std/str.tr"
 test -s "${PREFIX}/share/trout/skills/trout/SKILL.md"
+test -s "${PREFIX}/LICENSE-APACHE"
+test -s "${PREFIX}/LICENSE-MIT"
 
 # Build a clean PATH containing standard system tools + the extracted Trout bin,
 # explicitly stripping any ~/.cargo/bin or rustup toolchain paths so Cargo cannot be invoked.
