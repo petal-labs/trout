@@ -6,11 +6,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use trout_check::VerifierPolicy;
-use trout_kernel::ProofStatus;
+use trout_kernel::check_alethe_proof;
 use trout_syntax::ast::TopItemKind;
 use trout_syntax::parse_source;
-use trout_verify::bundle::capture_certs;
-use trout_verify::smt::{SmtVcKind, discover_cvc5, emit_smtlib2_vc, solve_with_cvc5_alethe};
+use trout_verify::smt::{SmtVcKind, discover_cvc5, emit_smtlib2_vc, run_cvc5_alethe};
 use trout_verify::tier1::{canonical_vc, check_obligation_certificate};
 use trout_verify::vc_gen::extract_monic_smtlib2_vcs;
 
@@ -86,15 +85,12 @@ fn collect_tr_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Runs the production cvc5 invocation and returns the kernel-checked certificate text.
+/// Runs the production cvc5 invocation and returns the kernel-valid certificate text.
 fn cvc5_certificate(vc: &str) -> Option<String> {
-    let (status, certs) = capture_certs(|| {
-        solve_with_cvc5_alethe(vc, "sha256:tier1-live", &VerifierPolicy::default())
-    });
-    match status {
-        ProofStatus::Proven { cert_hash, .. } => certs.get(&cert_hash).cloned(),
-        _ => None,
-    }
+    let cvc5 = discover_cvc5()?;
+    let cert = run_cvc5_alethe(&cvc5, vc, &VerifierPolicy::default()).ok()?;
+    check_alethe_proof(&cert).ok()?;
+    Some(cert)
 }
 
 #[test]

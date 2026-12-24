@@ -62,6 +62,7 @@ impl Bounds {
                 },
                 span: decl.sig.span,
                 contract_span: None,
+                evidence: crate::tier0_evidence(&status),
                 status,
             });
         };
@@ -150,6 +151,7 @@ pub(super) fn verify(
                 ),
                 span: decl.sig.span,
                 contract_span: Some(span),
+                evidence: BTreeSet::new(),
                 status: ProofStatus::Refuted { counterexample: ce },
             }];
         }
@@ -162,6 +164,7 @@ pub(super) fn verify(
         message: detail.into(),
         span: decl.sig.span,
         contract_span: Some(span),
+        evidence: BTreeSet::new(),
         status: ProofStatus::Unknown {
             reason: UnknownReason::UnsupportedTheory,
             detail: detail.into(),

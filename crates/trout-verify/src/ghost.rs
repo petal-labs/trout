@@ -300,6 +300,7 @@ pub(super) fn verify(
         message,
         span: decl.sig.span,
         contract_span: Some(ens.span),
+        evidence: crate::tier0_evidence(&status),
         status,
     })
 }

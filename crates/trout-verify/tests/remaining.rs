@@ -33,7 +33,7 @@ fn verify(sources: &[&str], limit: u64) -> VerificationReport {
         {
             assert_eq!(*tier, ProofTier::Tier0Builtin);
             assert_eq!(
-                &check_alethe_proof(&certs[cert_hash]).unwrap().cert_hash,
+                &check_alethe_proof(&certs[cert_hash].2).unwrap().cert_hash,
                 cert_hash
             );
         }

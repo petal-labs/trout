@@ -1,18 +1,15 @@
 //! Tier 1 SMT-LIB2 Verification Condition Emitter & `cvc5` Alethe Subprocess Bridge.
 //!
 //! Translates verification conditions into deterministic SMT-LIB2 scripts, invokes
-//! `cvc5 --produce-proofs --proof-format-mode=alethe --rlimit=<N>` when present,
-//! and routes EVERY solver certificate directly through `trout-kernel::check_alethe_proof`
-//! (never trusting raw solver `unsat` verdicts or `hole` steps).
+//! `cvc5 --produce-proofs --proof-format-mode=alethe --rlimit=<N>` when present, and hands
+//! the certificate to `tier1::prove_tier1`, which checks it with `trout-kernel` against the
+//! VC (never trusting raw solver `unsat` verdicts or `hole` steps).
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use trout_check::{POOL_SLICE_OVERHEAD, TARGET_ARITH_PROFILE, VerifierPolicy};
-use trout_kernel::{
-    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, check_alethe_proof,
-    compute_proof_cache_key,
-};
+use trout_check::{POOL_SLICE_OVERHEAD, VerifierPolicy};
+use trout_kernel::{ProofStatus, UnknownReason};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmtVcKind {
@@ -243,22 +240,22 @@ pub fn cvc5_available() -> bool {
     discover_cvc5().is_some()
 }
 
-/// Runs `cvc5` with strict deterministic `rlimit` (never wall-clock timeout) and verifies
-/// the resulting Alethe proof certificate through `trout-kernel::check_alethe_proof`.
-pub fn solve_with_cvc5_alethe(
+/// Runs `cvc5` at `cvc5_bin` with a strict deterministic `rlimit` (never a wall-clock
+/// timeout) and returns the Alethe proof text it prints after `unsat`. The text is not checked
+/// here: only `tier1::prove_tier1` turns it into a verdict.
+pub fn run_cvc5_alethe(
+    cvc5_bin: &std::path::Path,
     smt_src: &str,
-    spec_hash: &str,
     policy: &VerifierPolicy,
-) -> ProofStatus {
+) -> Result<String, ProofStatus> {
     if policy.rlimit == 0 {
-        return ProofStatus::Unknown {
+        return Err(ProofStatus::Unknown {
             reason: UnknownReason::RlimitExceeded,
             detail: "rlimit 0 exhausted before invoking cvc5".to_string(),
-        };
+        });
     }
 
-    let cvc5_bin = discover_cvc5().unwrap_or_else(|| PathBuf::from("cvc5"));
-    let mut child = match Command::new(&cvc5_bin)
+    let mut child = match Command::new(cvc5_bin)
         .args([
             "--lang",
             "smt2",
@@ -278,29 +275,29 @@ pub fn solve_with_cvc5_alethe(
     {
         Ok(c) => c,
         Err(_) => {
-            return ProofStatus::Unknown {
+            return Err(ProofStatus::Unknown {
                 reason: UnknownReason::UnsupportedTheory,
                 detail: "Tier 1 SMT solver `cvc5` not found on PATH".to_string(),
-            };
+            });
         }
     };
 
     if let Some(mut stdin) = child.stdin.take()
         && stdin.write_all(smt_src.as_bytes()).is_err()
     {
-        return ProofStatus::Unknown {
+        return Err(ProofStatus::Unknown {
             reason: UnknownReason::CertificateInvalid,
             detail: "failed writing SMT-LIB2 payload to cvc5 stdin".to_string(),
-        };
+        });
     }
 
     let output = match child.wait_with_output() {
         Ok(o) => o,
         Err(e) => {
-            return ProofStatus::Unknown {
+            return Err(ProofStatus::Unknown {
                 reason: UnknownReason::CertificateInvalid,
                 detail: format!("failed waiting on cvc5: {e}"),
-            };
+            });
         }
     };
 
@@ -309,58 +306,27 @@ pub fn solve_with_cvc5_alethe(
     let verdict = lines.next().unwrap_or("").trim();
 
     match verdict {
-        "unsat" => {
-            let proof_text: String = lines.collect::<Vec<_>>().join("\n");
-            verify_solver_alethe_certificate(&proof_text, smt_src, spec_hash, policy)
-        }
-        "unknown" => ProofStatus::Unknown {
+        "unsat" => Ok(lines.collect::<Vec<_>>().join("\n")),
+        "unknown" => Err(ProofStatus::Unknown {
             reason: UnknownReason::RlimitExceeded,
             detail: format!("cvc5 returned `unknown` under rlimit {}", policy.rlimit),
-        },
-        "sat" => ProofStatus::Unknown {
+        }),
+        "sat" => Err(ProofStatus::Unknown {
             reason: UnknownReason::CounterexampleSpurious,
             detail: "cvc5 returned `sat` without independently validated concrete witness"
                 .to_string(),
-        },
-        other => ProofStatus::Unknown {
+        }),
+        other => Err(ProofStatus::Unknown {
             reason: UnknownReason::CertificateInvalid,
             detail: format!("unexpected cvc5 output header `{other}`"),
-        },
-    }
-}
-
-/// Validates any Tier 1 Alethe proof certificate through `trout-kernel` (strictly hole-free!).
-pub fn verify_solver_alethe_certificate(
-    alethe_cert: &str,
-    vc_smt: &str,
-    spec_hash: &str,
-    policy: &VerifierPolicy,
-) -> ProofStatus {
-    let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
-        regenerated_vc_sexpr: vc_smt,
-        target_arith_profile: TARGET_ARITH_PROFILE,
-        transitive_def_hashes: &[spec_hash.to_string()],
-        verifier_policy: &policy.canonical_str(),
-    });
-    match check_alethe_proof(alethe_cert) {
-        Ok(checked) => {
-            crate::bundle::record_verified_cert(&checked.cert_hash, alethe_cert);
-            ProofStatus::Proven {
-                cert_hash: checked.cert_hash,
-                tier: ProofTier::Tier1AletheKernel,
-                cache_key,
-            }
-        }
-        Err(err) => ProofStatus::Unknown {
-            reason: err.reason,
-            detail: err.message,
-        },
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trout_kernel::ProofTier;
 
     #[test]
     fn exact_sum_lemma_uses_smt_real_literals() {
@@ -418,7 +384,8 @@ mod tests {
         ];
 
         for (label, vc) in vcs {
-            let status = solve_with_cvc5_alethe(&vc, "sha256:ci-live", &VerifierPolicy::default());
+            let (status, _) =
+                crate::tier1::prove_tier1(&vc, "sha256:ci-live", &VerifierPolicy::default());
             assert!(
                 !matches!(status, ProofStatus::Refuted { .. }),
                 "valid VC `{label}` must never be refuted by cvc5 bridge: {status:?}"

@@ -27,21 +27,30 @@ use trout_syntax::ast::{FnDecl, ImplMemberKind, SourceFile, TopItem, TopItemKind
 use trout_syntax::span::Span;
 use trout_syntax::{format_file, parse_source};
 
+/// A captured certificate: `(package, symbol, certificate text)`, where package is `""` for
+/// the root package.
+pub type CapturedCert = (String, String, String);
+
 thread_local! {
-    static CERT_CAPTURE: RefCell<Option<BTreeMap<String, String>>> = const { RefCell::new(None) };
+    static CERT_CAPTURE: RefCell<Option<BTreeMap<String, CapturedCert>>> = const { RefCell::new(None) };
 }
 
-/// Records a kernel-checked Alethe certificate text if a capture scope is active.
-pub(crate) fn record_verified_cert(cert_hash: &str, cert_src: &str) {
+/// Records a kernel-checked Alethe certificate under `key`, attributed to the current package
+/// and symbol (`tier1::with_tier1_scope`), if a capture scope is active. Tier 1 certificates
+/// are keyed by `vc_key`, and only those produced by local cvc5 are recorded. Tier 0
+/// certificates are keyed by their `cert_hash`.
+pub(crate) fn record_verified_cert(key: &str, cert_src: &str) {
     CERT_CAPTURE.with(|cell| {
         if let Some(map) = cell.borrow_mut().as_mut() {
-            map.insert(cert_hash.to_string(), cert_src.to_string());
+            let (package, symbol) = crate::tier1::current_scope();
+            map.insert(key.to_string(), (package, symbol, cert_src.to_string()));
         }
     });
 }
 
-/// Runs `f` while capturing all kernel-checked Alethe certificate bodies indexed by `cert_hash`.
-pub fn capture_certs<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<String, String>) {
+/// Runs `f` while capturing every kernel-checked Alethe certificate it records (see
+/// [`record_verified_cert`]): key → `(package, symbol, certificate)`.
+pub fn capture_certs<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<String, CapturedCert>) {
     CERT_CAPTURE.with(|cell| {
         *cell.borrow_mut() = Some(BTreeMap::new());
     });
@@ -201,7 +210,7 @@ pub fn export_proof_bundle(
                 report.overall.tag()
             ));
         };
-        let Some(alethe_body) = certs.get(cert_hash) else {
+        let Some((_, _, alethe_body)) = certs.get(cert_hash) else {
             continue;
         };
         let Some(fn_decl) = local_fns.get(&report.symbol) else {
@@ -422,6 +431,7 @@ pub fn verify_workspace_with_bundles(
                     ),
                     span: Span::default(),
                     contract_span: None,
+                    evidence: [crate::ProofEvidence::Bundled].into(),
                     status: status.clone(),
                 }],
                 overall: status,
@@ -488,6 +498,7 @@ fn reject_bundle_report(
             message: detail,
             span: Span::default(),
             contract_span: None,
+            evidence: Default::default(),
             status: status.clone(),
         }],
         overall: status,

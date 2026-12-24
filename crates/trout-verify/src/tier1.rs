@@ -6,10 +6,13 @@
 //! formula the VC asserts. Assumptions local to an `anchor` are discharged by its `subproof`
 //! step, which the kernel scopes, so they are not obligation premises and are not compared.
 
+use crate::smt::{cvc5_available, discover_cvc5, run_cvc5_alethe};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
 use trout_kernel::{
-    CheckedCertificate, KERNEL_VERSION, KernelError, SExpr, Sha256, UnknownReason,
-    check_alethe_proof, parse_sexprs,
+    CheckedCertificate, KERNEL_VERSION, KernelError, ProofCacheKeyInput, ProofStatus, ProofTier,
+    SExpr, Sha256, UnknownReason, check_alethe_proof, compute_proof_cache_key, parse_sexprs,
 };
 
 /// A regenerated Tier 1 VC with comments and solver commands removed.
@@ -115,6 +118,181 @@ pub fn check_obligation_certificate(
         }
     }
     Ok(checked)
+}
+
+/// Where a proven obligation's proof came from. Declaration order runs from least to most
+/// external, so the most external source of a set is its `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProofEvidence {
+    /// The built-in Tier 0 solver.
+    Tier0,
+    /// A local cvc5 run whose certificate passed the obligation-certificate check.
+    LocalTier1,
+    /// A certificate a package shipped in its proof bundle.
+    Bundled,
+}
+
+/// Bundled Tier 1 certificates: package id → `vc_key` → certificate text. The root package's
+/// id is `""` (a `SourceFile` without `package_id`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tier1Evidence {
+    pub by_package: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+thread_local! {
+    static EVIDENCE: RefCell<Option<Tier1Evidence>> = const { RefCell::new(None) };
+    /// The package id and symbol whose obligations are being verified.
+    static SCOPE: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+    static REJECTIONS: RefCell<Vec<(String, String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Restores a thread-local to its previous value when the scope that replaced it ends.
+struct Restore<T: 'static> {
+    key: &'static std::thread::LocalKey<RefCell<T>>,
+    prev: Option<T>,
+}
+
+impl<T: 'static> Restore<T> {
+    fn replace(key: &'static std::thread::LocalKey<RefCell<T>>, value: T) -> Self {
+        let prev = key.with(|cell| cell.replace(value));
+        Self {
+            key,
+            prev: Some(prev),
+        }
+    }
+}
+
+impl<T: 'static> Drop for Restore<T> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.key.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
+}
+
+/// Runs `f` with `ev` as the bundled Tier 1 evidence that [`prove_tier1`] may use.
+pub fn with_tier1_evidence<R>(ev: Tier1Evidence, f: impl FnOnce() -> R) -> R {
+    let _restore = Restore::replace(&EVIDENCE, Some(ev));
+    f()
+}
+
+/// Runs `f` with `package` (`""` for the root) and `symbol` as the owner of the obligations
+/// [`prove_tier1`] proves: only `package`'s evidence is used, and captured certificates are
+/// attributed to both.
+pub fn with_tier1_scope<R>(package: &str, symbol: &str, f: impl FnOnce() -> R) -> R {
+    let _restore = Restore::replace(&SCOPE, (package.to_string(), symbol.to_string()));
+    f()
+}
+
+/// The current package id and symbol, as set by [`with_tier1_scope`].
+pub(crate) fn current_scope() -> (String, String) {
+    SCOPE.with(|cell| cell.borrow().clone())
+}
+
+/// Takes every bundled certificate [`prove_tier1`] rejected on this thread so far, as
+/// `(package, vc_key, message)`.
+pub fn take_tier1_rejections() -> Vec<(String, String, String)> {
+    REJECTIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+fn bundled_certificate(package: &str, key: &str) -> Option<String> {
+    EVIDENCE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|ev| ev.by_package.get(package))
+            .and_then(|certs| certs.get(key))
+            .cloned()
+    })
+}
+
+/// Whether a Tier 1 obligation can be attempted: cvc5 is available, or the current package
+/// has bundled evidence.
+pub fn tier1_available() -> bool {
+    let (package, _) = current_scope();
+    let has_evidence = EVIDENCE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|ev| ev.by_package.get(&package))
+            .is_some_and(|certs| !certs.is_empty())
+    });
+    has_evidence || cvc5_available()
+}
+
+/// Proves a Tier 1 VC for the current package, and is the only way a Tier 1 proof is made.
+///
+/// 1. The VC is canonicalized and keyed by [`vc_key`].
+/// 2. A bundled certificate of the current package under that key is checked with
+///    [`check_obligation_certificate`]. If it passes, the VC is proven by `Bundled` evidence;
+///    if not, the rejection is recorded (see [`take_tier1_rejections`]) and the next step runs.
+/// 3. If cvc5 is available, its certificate gets the same check: proven by `LocalTier1`
+///    evidence (and captured for export) or `Unknown`.
+/// 4. Otherwise the VC is `Unknown` because cvc5 was not found.
+pub fn prove_tier1(
+    smt_src: &str,
+    spec_hash: &str,
+    policy: &VerifierPolicy,
+) -> (ProofStatus, Option<ProofEvidence>) {
+    let vc = match canonical_vc(smt_src) {
+        Ok(vc) => vc,
+        Err(detail) => {
+            return (
+                ProofStatus::Unknown {
+                    reason: UnknownReason::CertificateInvalid,
+                    detail,
+                },
+                None,
+            );
+        }
+    };
+    let key = vc_key(&vc, policy);
+    let (package, _) = current_scope();
+    let proven = |cert_hash: String| ProofStatus::Proven {
+        cert_hash,
+        tier: ProofTier::Tier1AletheKernel,
+        cache_key: compute_proof_cache_key(&ProofCacheKeyInput {
+            regenerated_vc_sexpr: smt_src,
+            target_arith_profile: TARGET_ARITH_PROFILE,
+            transitive_def_hashes: &[spec_hash.to_string()],
+            verifier_policy: &policy.canonical_str(),
+        }),
+    };
+
+    if let Some(cert) = bundled_certificate(&package, &key) {
+        match check_obligation_certificate(&cert, &vc) {
+            Ok(checked) => return (proven(checked.cert_hash), Some(ProofEvidence::Bundled)),
+            Err(err) => REJECTIONS.with(|cell| {
+                cell.borrow_mut()
+                    .push((package.clone(), key.clone(), err.message));
+            }),
+        }
+    }
+
+    let Some(cvc5) = discover_cvc5() else {
+        return (
+            ProofStatus::Unknown {
+                reason: UnknownReason::UnsupportedTheory,
+                detail: "Tier 1 SMT solver `cvc5` not found on PATH".to_string(),
+            },
+            None,
+        );
+    };
+    let cert = match run_cvc5_alethe(&cvc5, smt_src, policy) {
+        Ok(cert) => cert,
+        Err(status) => return (status, None),
+    };
+    match check_obligation_certificate(&cert, &vc) {
+        Ok(checked) => {
+            crate::bundle::record_verified_cert(&key, &cert);
+            (proven(checked.cert_hash), Some(ProofEvidence::LocalTier1))
+        }
+        Err(err) => (
+            ProofStatus::Unknown {
+                reason: err.reason,
+                detail: err.message,
+            },
+            None,
+        ),
+    }
 }
 
 fn is_numeral(s: &str) -> bool {

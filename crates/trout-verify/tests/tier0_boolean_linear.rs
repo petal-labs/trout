@@ -17,7 +17,7 @@ fn verify_tier0_only(src: &str) -> Vec<VerificationReport> {
     let ast = parse_source(src).expect("parse Trout source");
     let (reports, certs) =
         capture_certs(|| verify_workspace(&[ast], &[], &VerifierPolicy::default()));
-    for (hash, cert_src) in &certs {
+    for (hash, (_, _, cert_src)) in &certs {
         let checked = check_alethe_proof(cert_src)
             .unwrap_or_else(|e| panic!("captured cert {hash} failed kernel check: {e:?}"));
         assert_eq!(&checked.cert_hash, hash);
@@ -86,7 +86,7 @@ fn all_std_modules_including_net_valid_count_and_rand_reduce_verify_strictly_on_
             .unwrap_or_else(|e| panic!("failed to parse {}: {e:?}", path.display()));
         let (reports, certs) =
             capture_certs(|| verify_workspace(&[file], &[], &VerifierPolicy::default()));
-        for (hash, cert_src) in &certs {
+        for (hash, (_, _, cert_src)) in &certs {
             let checked = check_alethe_proof(cert_src).unwrap_or_else(|e| {
                 panic!(
                     "captured cert {hash} in {} failed kernel check: {e:?}",
