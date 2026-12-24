@@ -5,6 +5,7 @@ pub mod bundle;
 mod ghost;
 mod moving_avg;
 pub mod smt;
+pub mod tier1;
 pub mod vc_gen;
 
 pub use bundle::{
