@@ -51,7 +51,7 @@ cp "$RT_PATH" "${STAGE}/lib/libtrout_rt.a"
 cp crates/trout-rt-abi/include/trout_rt.h "${STAGE}/include/trout_rt.h"
 cp std/*.tr "${STAGE}/share/trout/std/"
 cp skills/trout/SKILL.md "${STAGE}/share/trout/skills/trout/SKILL.md"
-cp README.md CHANGELOG.md "${STAGE}/"
+cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT "${STAGE}/"
 
 mkdir -p "$OUT_DIR"
 ARCHIVE_NAME="${STAGE_NAME}.tar.gz"
