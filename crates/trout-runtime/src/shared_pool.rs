@@ -50,7 +50,7 @@ pub(crate) fn claim(cursor: &mut usize, capacity: usize, len: usize) -> Option<u
     Some(std::mem::replace(cursor, next))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     #[test]

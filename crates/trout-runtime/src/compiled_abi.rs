@@ -1,5 +1,15 @@
 //! Value types for the native compiled-scope interface.
 use crate::CompiledScopeOutcome;
+use std::alloc::Layout;
+
+/// Layout of a mapping and its ownership header, including optional guard pages.
+pub fn mapping_layout(bytes: i64, header: Layout, guard: usize) -> Option<Layout> {
+    let inner = usize::try_from(bytes)
+        .ok()?
+        .checked_add(header.size())?
+        .checked_next_multiple_of(guard.max(1))?;
+    Layout::from_size_align(inner.checked_add(guard.checked_mul(2)?)?, header.align()).ok()
+}
 
 #[repr(C)]
 pub struct ScopeResult {
@@ -56,6 +66,40 @@ pub fn print_i64(value: i64) {
         std::process::exit(1);
     }
 }
+/// Format with six significant digits, as in C's default `%g` conversion.
+pub fn format_f64(value: f64) -> String {
+    if value.is_nan() {
+        return if value.is_sign_negative() {
+            "-nan"
+        } else {
+            "nan"
+        }
+        .into();
+    }
+    if value.is_infinite() {
+        return value.to_string();
+    }
+    // Rounding can carry into the next exponent, changing the choice of notation.
+    let rounded = format!("{value:.5e}");
+    let (mantissa, exponent) = rounded.split_once('e').expect("finite scientific notation");
+    let exponent: i32 = exponent.parse().expect("decimal exponent");
+    if !(-4..6).contains(&exponent) {
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent:+03}");
+    }
+    let precision = (5 - exponent) as usize;
+    let fixed = format!("{value:.precision$}");
+    if precision == 0 {
+        fixed
+    } else {
+        fixed.trim_end_matches('0').trim_end_matches('.').into()
+    }
+}
+
+pub fn print_f64(value: f64) {
+    write_line(format_f64(value).as_bytes());
+}
+
 pub fn print_buffer(buf: &[u8], len: i32) {
     if let Some(bytes) = usize::try_from(len)
         .ok()
@@ -67,6 +111,11 @@ pub fn print_buffer(buf: &[u8], len: i32) {
         std::process::exit(1);
     }
 }
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn trap(_code: i64) -> ! {
+    core::arch::wasm32::unreachable()
+}
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn trap(code: i64) -> ! {
     let reason = match code {
         100 => "assertion failed",
@@ -80,9 +129,7 @@ pub fn trap(code: i64) -> ! {
     std::process::exit((code & 255) as i32);
 }
 
-use crate::{OsRuntime, SimRuntime, StackPool, TaskPool};
-use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use crate::{SimRuntime, StackPool, TaskPool};
 
 pub fn sim(
     pool_bytes: usize,
@@ -100,6 +147,7 @@ pub fn sim(
         )
         .into()
 }
+#[cfg(not(target_family = "wasm"))]
 pub fn os(
     pool_bytes: usize,
     ipv4: u32,
@@ -107,6 +155,9 @@ pub fn os(
     deadline_ms: u32,
     step: impl FnMut(i64, i64, i64) -> [i64; 5],
 ) -> ScopeResult {
+    use crate::OsRuntime;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
     let addr = SocketAddr::from((Ipv4Addr::from(ipv4), port));
     OsRuntime::new(addr)
         .drive_compiled_scope_os(
@@ -116,4 +167,55 @@ pub fn os(
             step,
         )
         .into()
+}
+
+#[cfg(target_family = "wasm")]
+pub fn os(
+    _pool_bytes: usize,
+    _ipv4: u32,
+    _port: u16,
+    _deadline_ms: u32,
+    _step: impl FnMut(i64, i64, i64) -> [i64; 5],
+) -> ScopeResult {
+    ScopeResult::INVALID
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Layout, format_f64, mapping_layout};
+
+    #[test]
+    fn mappings_account_for_headers_alignment_guards_and_overflow() {
+        let header = Layout::from_size_align(16, 8).unwrap();
+        assert_eq!(mapping_layout(7, header, 0).unwrap().size(), 23);
+        assert_eq!(mapping_layout(0, header, 4096).unwrap().size(), 3 * 4096);
+        assert!(mapping_layout(-1, header, 0).is_none());
+        assert!(mapping_layout(isize::MAX as i64, header, 0).is_none());
+        assert!(mapping_layout(0, header, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn general_float_format_uses_the_rounded_exponent_and_preserves_signs() {
+        for (value, expected) in [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (1.5, "1.5"),
+            (1e-5, "1e-05"),
+            (1e-4, "0.0001"),
+            (1e6, "1e+06"),
+            (123456.0, "123456"),
+            (1234567.0, "1.23457e+06"),
+            (123456.5, "123456"),
+            (999999.5, "1e+06"),
+            (0.00009999999, "0.0001"),
+            (f64::from_bits(1), "4.94066e-324"),
+            (f64::MAX, "1.79769e+308"),
+            (f64::NAN, "nan"),
+            (-f64::NAN, "-nan"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+        ] {
+            assert_eq!(format_f64(value), expected, "{value:?}");
+        }
+    }
 }

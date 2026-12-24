@@ -1,5 +1,8 @@
 //! Nonblocking host sockets and process-local virtual endpoints. No user buffer is retained.
-use crate::{reactor::Reactor, standard_io::Op};
+#[cfg(not(target_family = "wasm"))]
+use crate::reactor::Reactor;
+use crate::standard_io::Op;
+#[cfg(not(target_family = "wasm"))]
 use mio::{
     Interest,
     net::{TcpListener, TcpStream, UdpSocket},
@@ -7,17 +10,31 @@ use mio::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind},
     net::SocketAddr,
+};
+#[cfg(not(target_family = "wasm"))]
+use std::{
+    io::{Read, Write},
     os::fd::AsRawFd,
 };
 mod virtual_socket;
 use virtual_socket::Stream;
 
 #[derive(Debug)]
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::enum_variant_names,
+        reason = "only virtual sockets exist on Wasm"
+    )
+)]
 enum Socket {
+    #[cfg(not(target_family = "wasm"))]
     Listener(TcpListener),
+    #[cfg(not(target_family = "wasm"))]
     Stream(TcpStream),
+    #[cfg(not(target_family = "wasm"))]
     Udp(UdpSocket),
     VListen(SocketAddr, VecDeque<Stream>),
     VStream(Stream),
@@ -106,9 +123,13 @@ impl Network {
         self.fault(addr)?;
         let socket = match (op, sim) {
             (Op::NetListen, true) => Socket::VListen(self.local(addr, false)?, VecDeque::new()),
+            #[cfg(not(target_family = "wasm"))]
             (Op::NetListen, false) => Socket::Listener(TcpListener::bind(addr)?),
             (Op::NetUdpBind, true) => Socket::VUdp(self.local(addr, true)?, VecDeque::new()),
+            #[cfg(not(target_family = "wasm"))]
             (Op::NetUdpBind, false) => Socket::Udp(UdpSocket::bind(addr)?),
+            #[cfg(target_family = "wasm")]
+            (_, false) => return Err(ErrorKind::Unsupported.into()),
             _ => return Err(ErrorKind::InvalidInput.into()),
         };
         Ok(self.insert(id, owner, socket))
@@ -121,6 +142,7 @@ impl Network {
         id: i64,
         pending: &mut Option<i64>,
     ) -> io::Result<i64> {
+        #[cfg(not(target_family = "wasm"))]
         if let Some(id) = *pending {
             let Socket::Stream(stream) = &self.entry(id)?.socket else {
                 return Err(ErrorKind::InvalidInput.into());
@@ -128,24 +150,32 @@ impl Network {
             if let Some(error) = stream.take_error()? {
                 return Err(error);
             }
-            match stream.peer_addr() {
+            return match stream.peer_addr() {
                 Err(e) if e.kind() == ErrorKind::NotConnected => Err(ErrorKind::WouldBlock.into()),
                 other => other.map(|_| id),
-            }
-        } else {
-            let addr = address(buf)?;
-            self.fault(addr)?;
-            if sim {
-                let socket = self.dial(addr)?;
-                return Ok(self.insert(id, owner, socket));
-            }
+            };
+        }
+        let addr = address(buf)?;
+        self.fault(addr)?;
+        if sim {
+            let socket = self.dial(addr)?;
+            return Ok(self.insert(id, owner, socket));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
             let socket = Socket::Stream(TcpStream::connect(addr)?);
             *pending = Some(self.insert(id, owner, socket));
             Err(ErrorKind::WouldBlock.into())
         }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = pending;
+            Err(ErrorKind::Unsupported.into())
+        }
     }
     pub fn accept(&mut self, listener: i64, owner: usize, id: i64) -> io::Result<i64> {
         let socket = match &mut self.entry(listener)?.socket {
+            #[cfg(not(target_family = "wasm"))]
             Socket::Listener(l) => Socket::Stream(l.accept()?.0),
             Socket::VListen(_, q) => Socket::VStream(q.pop_front().ok_or(ErrorKind::WouldBlock)?),
             _ => return Err(ErrorKind::InvalidInput.into()),
@@ -155,8 +185,11 @@ impl Network {
     pub fn target(&mut self, id: i64, buf: &[u8]) -> io::Result<i64> {
         let addr = address(buf)?;
         let e = self.entry(id)?;
-        if !matches!(e.socket, Socket::Udp(_) | Socket::VUdp(..)) {
-            return Err(ErrorKind::InvalidInput.into());
+        match e.socket {
+            Socket::VUdp(..) => {}
+            #[cfg(not(target_family = "wasm"))]
+            Socket::Udp(_) => {}
+            _ => return Err(ErrorKind::InvalidInput.into()),
         }
         e.target = Some(addr);
         Ok(0)
@@ -164,8 +197,10 @@ impl Network {
     pub fn send(&mut self, op: Op, id: i64, buf: &[u8]) -> io::Result<usize> {
         let e = self.entry(id)?;
         match (&mut e.socket, op) {
+            #[cfg(not(target_family = "wasm"))]
             (Socket::Stream(s), Op::NetSend) => s.write(buf),
             (Socket::VStream(s), Op::NetSend) => s.send(buf),
+            #[cfg(not(target_family = "wasm"))]
             (Socket::Udp(s), Op::NetSendTo) => {
                 s.send_to(buf, e.target.ok_or(ErrorKind::AddrNotAvailable)?)
             }
@@ -180,8 +215,10 @@ impl Network {
     pub fn recv(&mut self, op: Op, id: i64, buf: &mut [u8]) -> io::Result<usize> {
         let e = self.entry(id)?;
         match (&mut e.socket, op) {
+            #[cfg(not(target_family = "wasm"))]
             (Socket::Stream(s), Op::NetRecv) => s.read(buf),
             (Socket::VStream(s), Op::NetRecv) => s.recv(buf),
+            #[cfg(not(target_family = "wasm"))]
             (Socket::Udp(s), Op::NetRecvFrom) => {
                 let (n, addr) = s.recv_from(buf)?;
                 e.peer = Some(addr);
@@ -203,7 +240,9 @@ impl Network {
             e.peer.ok_or(ErrorKind::NotConnected)?
         } else {
             match &e.socket {
+                #[cfg(not(target_family = "wasm"))]
                 Socket::Listener(l) => l.local_addr()?,
+                #[cfg(not(target_family = "wasm"))]
                 Socket::Udp(s) => s.local_addr()?,
                 Socket::VListen(a, _) | Socket::VUdp(a, _) => *a,
                 _ => return Err(ErrorKind::InvalidInput.into()),
@@ -220,9 +259,11 @@ impl Network {
             Socket::VListen(_, q) => !q.is_empty(),
             Socket::VStream(s) => s.ready(write),
             Socket::VUdp(_, q) => write || !q.is_empty(),
+            #[cfg(not(target_family = "wasm"))]
             _ => false,
         })
     }
+    #[cfg(not(target_family = "wasm"))]
     pub fn register(&self, poll: &Reactor, id: i64, interest: Interest) -> io::Result<()> {
         let fd = match &self.entries.get(&id).ok_or(ErrorKind::NotFound)?.socket {
             Socket::Listener(s) => s.as_raw_fd(),
