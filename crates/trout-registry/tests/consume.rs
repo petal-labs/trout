@@ -12,7 +12,7 @@ use trout_check::pkg::semver::{SemVer, VersionReq};
 use trout_check::pkg::source::compute_tree_merkle_hash;
 use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
 use trout_registry::client::{RegistryClient, blob_rel_path};
-use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
+use trout_registry::consume::{ConsumeConfig, FeedRelease, RegistryConsumer};
 use trout_registry::encoding::{FixedClock, UnixTime, hex_encode};
 use trout_registry::model::{Blob, KeySet, ReleaseRecord};
 use trout_registry::state::StateDir;
@@ -1002,4 +1002,183 @@ fn dead_origin_with_expired_cached_metadata_fails_with_hint() {
     offline
         .release(ID, "trout-json-extra", &v, Some(&pin))
         .unwrap();
+}
+
+/// Every file under `dir`, as sorted relative paths.
+fn feed_files(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn export_feed_carries_only_what_the_releases_need_and_imports_offline() {
+    let mut f = public_fixture();
+    let bundle = b"proof bundle bytes".to_vec();
+    let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
+        declare_bundle(r, &bundle)
+    });
+    f.files
+        .insert(blob_feed_path(&sha(&bundle)), bundle.clone());
+    publish(&mut f, "trout-json-extra", "1.1.0", &[], |_| {});
+    publish(&mut f, "trout-http", "0.3.0", &[], |_| {});
+    f.rotate_root(None, |_| {});
+    f.write_registry(BTreeMap::new());
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = online(&f, &feed, &cache);
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    c.materialize("trout-json-extra", &semver("1.0.0"), &pin)
+        .unwrap();
+
+    let dest = temp_dir("vendored");
+    c.export_feed(
+        &dest,
+        &[FeedRelease {
+            name: "trout-json-extra".into(),
+            version: "1.0.0".into(),
+            pin: pin.clone(),
+        }],
+    )
+    .unwrap();
+    let index = "index/tr/ou/trout-json-extra.json";
+    let mut want = vec![
+        "root/1.root.json".to_string(),
+        "root/1.root.json.sig".into(),
+        "root/2.root.json".into(),
+        "root/2.root.json.sig".into(),
+        "registry.json".into(),
+        "registry.json.sig".into(),
+        index.into(),
+        format!("{index}.sig"),
+        "releases/trout-json-extra/1.0.0.json".into(),
+        "releases/trout-json-extra/1.0.0.sigstore.json".into(),
+        blob_feed_path(&sha(&archive)),
+        blob_feed_path(&sha(&bundle)),
+    ];
+    want.sort();
+    assert_eq!(feed_files(&dest), want);
+    for path in &want {
+        assert_eq!(
+            std::fs::read(dest.join(path)).unwrap(),
+            f.files[path],
+            "{path}"
+        );
+    }
+
+    // A clean machine imports the exported feed and works offline from it alone.
+    let clean = temp_dir("clean-cache");
+    let offline = consumer_cfg(
+        &f,
+        ConsumeConfig {
+            cache_dir: clean.clone(),
+            origins: vec![Box::new(Forbidden)],
+            offline: true,
+            vendor_feed: Some(dest),
+        },
+    )
+    .unwrap();
+    let rel = offline
+        .release(ID, "trout-json-extra", &semver("1.0.0"), Some(&pin))
+        .unwrap();
+    assert_eq!(rel.pin, pin);
+    offline
+        .materialize("trout-json-extra", &semver("1.0.0"), &pin)
+        .unwrap();
+    assert_no_staging(&clean);
+}
+
+#[test]
+fn export_feed_refuses_a_pin_the_cache_does_not_hold() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let feed = write_feed(&f);
+    let c = online(&f, &feed, &temp_dir("cache"));
+    let mut pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    pin.record_sha256 = "0".repeat(64);
+    let e = c
+        .export_feed(
+            &temp_dir("vendored"),
+            &[FeedRelease {
+                name: "trout-json-extra".into(),
+                version: "1.0.0".into(),
+                pin,
+            }],
+        )
+        .unwrap_err();
+    assert!(e.message.contains("pinned `record_sha256`"), "{e}");
+}
+
+#[test]
+fn offline_blobs_use_relative_paths_whatever_the_routes() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    f.write_registry(BTreeMap::from([(
+        "*".to_string(),
+        "https://blobs.example/".to_string(),
+    )]));
+    let vendor = write_feed(&f);
+    let cache = temp_dir("cache");
+    let c = consumer_cfg(
+        &f,
+        ConsumeConfig {
+            cache_dir: cache.clone(),
+            origins: vec![Box::new(Forbidden)],
+            offline: true,
+            vendor_feed: Some(vendor),
+        },
+    )
+    .unwrap();
+    let pin = release_pin(&c, "trout-json-extra", "1.0.0");
+    c.materialize("trout-json-extra", &semver("1.0.0"), &pin)
+        .unwrap();
+    assert_no_staging(&cache);
+}
+
+#[test]
+fn revoked_record_missing_from_the_state_reports_its_revocation() {
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
+    let record_sha = sha(&f.files["releases/trout-json-extra/1.0.0.json"]);
+    f.revoke("trout-json-extra", "1.0.0", &record_sha, "compromised");
+    f.write_registry(BTreeMap::new());
+    let feed = write_feed(&f);
+    let cache = temp_dir("cache");
+    // The state learns root 2 and the version list, never the record.
+    online(&f, &feed, &cache)
+        .versions(ID, "trout-json-extra")
+        .unwrap();
+    let c = consumer_cfg(
+        &f,
+        ConsumeConfig {
+            cache_dir: cache,
+            origins: vec![],
+            offline: true,
+            vendor_feed: None,
+        },
+    )
+    .unwrap();
+    let pin = RegistryPin {
+        registry_id: ID.into(),
+        record_sha256: record_sha,
+        archive_sha256: "a".repeat(64),
+    };
+    let e = expect_err(c.release(ID, "trout-json-extra", &semver("1.0.0"), Some(&pin)));
+    assert!(e.message.contains("was revoked: compromised"), "{e}");
 }

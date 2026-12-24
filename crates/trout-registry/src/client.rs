@@ -514,6 +514,14 @@ impl<C: Clock> RegistryClient<C> {
         yanked: bool,
         owners: &[Authorization],
     ) -> Result<VerifiedRelease> {
+        // The record must have `expected_sha`, so a revocation of it is known before any
+        // fetch: a revoked record that was never stored still reports its revocation.
+        if let Some(r) = self.root.revocation(name.as_str(), version, expected_sha) {
+            return err(
+                ErrorKind::Revoked,
+                format!("`{name}` {version} was revoked: {}", r.reason),
+            );
+        }
         let rec_doc = self.fetch_required(&name.release_path(version))?;
         let bundle = self.fetch_required(&name.bundle_path(version))?;
         let sha = sha256_hex(&rec_doc.bytes);
@@ -534,12 +542,6 @@ impl<C: Clock> RegistryClient<C> {
                     "release record is for `{}/{}` {}, expected `{}/{name}` {version}",
                     record.registry_id, record.name, record.version, self.root.registry_id
                 ),
-            );
-        }
-        if let Some(r) = self.root.revocation(name.as_str(), version, &sha) {
-            return err(
-                ErrorKind::Revoked,
-                format!("`{name}` {version} was revoked: {}", r.reason),
             );
         }
         let evidence = verify_bundle(&bundle.bytes, &rec_doc.bytes, &self.root.sigstore)?;
@@ -640,9 +642,21 @@ impl<C: Clock> RegistryClient<C> {
         })
     }
 
-    /// Downloads a blob and checks its size and SHA-256 against the signed record.
+    /// Downloads a blob and checks its size and SHA-256 against the signed record. Offline
+    /// (and cached-only), the verified local copy at its relative path is used whatever the
+    /// blob routes say: imported vendored blobs are stored there.
     pub fn fetch_blob(&mut self, blob: &Blob) -> Result<Vec<u8>> {
-        let loc = self.blob_location(&blob.sha256)?;
+        let loc = if self.offline || self.cached_only {
+            if !crate::encoding::is_sha256_hex(&blob.sha256) {
+                return err(
+                    ErrorKind::Schema,
+                    format!("invalid blob digest `{}`", blob.sha256),
+                );
+            }
+            BlobLocation::Relative(format!("blobs/{}", blob_rel_path(&blob.sha256)))
+        } else {
+            self.blob_location(&blob.sha256)?
+        };
         let bytes = match &loc {
             BlobLocation::Relative(p) => self.fetch_required(p)?.bytes,
             BlobLocation::Absolute(url) => {

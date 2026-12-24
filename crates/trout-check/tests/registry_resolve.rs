@@ -11,7 +11,8 @@ use trout_check::pkg::registry::{
     DeclaredSurface, RegistryBackend, RegistryRelease, RegistryVersion,
 };
 use trout_check::pkg::{
-    MvsMode, RegistryPin, ResolveOptions, ResolvedWorkspace, SemVer, VersionReq, resolve_workspace,
+    MvsMode, RegistryPin, ResolveOptions, ResolvedWorkspace, SemVer, VersionReq,
+    compute_tree_merkle_hash, resolve_workspace, vendor_workspace,
 };
 
 const REGISTRY: &str = "trout:public";
@@ -39,6 +40,13 @@ fn write_pkg(dir: &Path, name: &str, version: &str, deps: &str) {
         "pub fn one() -> i64 ens ret == 1 { 1 }\n",
     )
     .unwrap();
+}
+
+/// `[dependencies]` lines for `deps` (`(name, requirement)`).
+fn dep_lines(deps: &[(String, String)]) -> String {
+    deps.iter()
+        .map(|(d, r)| format!("{d} = \"{r}\"\n"))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -148,7 +156,20 @@ impl RegistryBackend for FakeBackend {
                 code: "E0162",
                 message: format!("fake registry has no `{name}` {version}"),
             })?;
+        // The record's tree hash: that of the directory `materialize` writes.
+        let record_tree = self
+            .src_root
+            .join("records")
+            .join(format!("{name}-{version}"));
+        write_pkg(
+            &record_tree,
+            name,
+            &version.to_string(),
+            &dep_lines(&rel.deps),
+        );
+        let source_tree_hash = compute_tree_merkle_hash(&record_tree).unwrap();
         Ok(RegistryRelease {
+            source_tree_hash,
             pin: RegistryPin {
                 registry_id: registry_id.to_string(),
                 record_sha256: rel.record_sha256.clone(),
@@ -181,11 +202,7 @@ impl RegistryBackend for FakeBackend {
             .push((name.to_string(), version.to_string()));
         let deps: String = {
             let releases = self.releases.lock().unwrap();
-            releases[&(name.to_string(), version.to_string())]
-                .deps
-                .iter()
-                .map(|(d, r)| format!("{d} = \"{r}\"\n"))
-                .collect()
+            dep_lines(&releases[&(name.to_string(), version.to_string())].deps)
         };
         let dir = self.src_root.join(format!("{name}-{version}"));
         write_pkg(&dir, name, &version.to_string(), &deps);
@@ -432,4 +449,139 @@ fn registry_pins_select_like_a_lock_without_a_lock_file() {
         vec![("a".to_string(), "1.4.0".to_string(), Some(pin))]
     );
     assert!(!ws.join("trout.lock").exists());
+}
+
+/// `setup` with `a ^1.1.0` alone, resolved and vendored through the backend (which writes
+/// `trout.lock`). Returns the vendor directory too.
+fn vendored(label: &str) -> (PathBuf, PathBuf, Arc<FakeBackend>, PathBuf) {
+    let (base, ws, backend) = setup(label, "a = \"^1.1.0\"\n");
+    let res = vendor_workspace(&ws, None, &opts(&base, &backend)).unwrap();
+    assert_eq!(res.packages.len(), 1);
+    let vendor = ws.join("vendor");
+    let index = fs::read_to_string(vendor.join("vendor.toml")).unwrap();
+    let pin = backend.pin("a", "1.1.0");
+    for line in [
+        "source = \"registry+trout:public\"".to_string(),
+        "registry_id = \"trout:public\"".to_string(),
+        format!("record_sha256 = \"{}\"", pin.record_sha256),
+        format!("archive_sha256 = \"{}\"", pin.archive_sha256),
+    ] {
+        assert!(index.contains(&line), "{line}: {index}");
+    }
+    (base, ws, backend, vendor)
+}
+
+fn no_backend(base: &Path) -> ResolveOptions {
+    ResolveOptions {
+        cache_dir: Some(base.join("cache")),
+        ..ResolveOptions::default()
+    }
+}
+
+#[test]
+fn vendored_registry_release_keeps_its_pin_and_record() {
+    let (base, ws, backend, vendor) = vendored("vend_pin");
+    let materialized = backend.materialize_calls.lock().unwrap().len();
+    let pin = backend.pin("a", "1.1.0");
+    let locked = ResolveOptions {
+        locked: true,
+        ..opts(&base, &backend)
+    };
+    for (run, opts) in [("backend", locked), ("no backend", no_backend(&base))] {
+        let resolved = resolve(&ws, &opts);
+        let a = &resolved.packages["a"];
+        assert_eq!(a.source_label, "registry+trout:public", "{run}");
+        assert_eq!(a.registry, Some(pin.clone()), "{run}");
+        assert!(
+            a.root_dir.starts_with(vendor.canonicalize().unwrap()),
+            "{run}"
+        );
+        assert_eq!(a.declared.is_some(), run == "backend", "{run}");
+    }
+    assert_eq!(
+        backend.materialize_calls.lock().unwrap().len(),
+        materialized,
+        "the vendored copy stands in for the archive"
+    );
+}
+
+#[test]
+fn vendored_registry_tree_is_checked_against_vendor_toml_record_and_lock() {
+    let (base, ws, backend, vendor) = vendored("vend_tree");
+    let index_path = vendor.join("vendor.toml");
+    let index = fs::read_to_string(&index_path).unwrap();
+    let copy = vendor.join("a-1.1.0");
+    let old = compute_tree_merkle_hash(&copy).unwrap();
+    fs::write(
+        copy.join("src/lib.tr"),
+        "pub fn one() -> i64 ens ret == 1 { 1 }\n\n",
+    )
+    .unwrap();
+    let new = compute_tree_merkle_hash(&copy).unwrap();
+    let relock = |opts: ResolveOptions| ResolveOptions {
+        write_lock: true,
+        ..opts
+    };
+    let cases = [
+        (
+            "vendor.toml",
+            index.clone(),
+            relock(opts(&base, &backend)),
+            "vendor.toml `source_hash`",
+        ),
+        (
+            "record",
+            index.replace(&old, &new),
+            relock(opts(&base, &backend)),
+            "the signed record's `source_tree_hash`",
+        ),
+        (
+            "lock",
+            index.replace(&old, &new),
+            relock(no_backend(&base)),
+            "`trout.lock` source_hash",
+        ),
+    ];
+    for (case, toml, opts, want) in cases {
+        fs::write(&index_path, toml).unwrap();
+        let err = resolve_workspace(&ws, &opts).unwrap_err();
+        assert_eq!(err.code, "L0201", "{case}: {}", err.message);
+        assert!(err.message.contains("`a` 1.1.0"), "{case}: {}", err.message);
+        assert!(err.message.contains(want), "{case}: {}", err.message);
+    }
+}
+
+#[test]
+fn vendored_registry_entry_without_its_pin_is_refused() {
+    let (base, ws, backend, vendor) = vendored("vend_unpinned");
+    let index_path = vendor.join("vendor.toml");
+    let index = fs::read_to_string(&index_path).unwrap();
+    for field in [
+        "registry_id",
+        "record_sha256",
+        "archive_sha256",
+        "source_hash",
+    ] {
+        let stripped: String = index
+            .lines()
+            .filter(|l| !l.starts_with(field))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&index_path, stripped).unwrap();
+        for opts in [opts(&base, &backend), no_backend(&base)] {
+            let err = resolve_workspace(&ws, &opts).unwrap_err();
+            assert_eq!(err.code, "E0149", "{field}: {}", err.message);
+            assert!(
+                err.message.contains(&format!("`{field}`")),
+                "{field}: {}",
+                err.message
+            );
+        }
+    }
+    // A registry dependency vendored as another kind of source is refused too.
+    fs::write(&index_path, index.replace("registry+trout:public", "path")).unwrap();
+    for opts in [opts(&base, &backend), no_backend(&base)] {
+        let err = resolve_workspace(&ws, &opts).unwrap_err();
+        assert_eq!(err.code, "E0149", "{}", err.message);
+    }
 }

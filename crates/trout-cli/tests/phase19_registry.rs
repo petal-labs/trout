@@ -14,6 +14,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use trout_check::VerifierPolicy;
+use trout_check::pkg::RegistryBackend;
 use trout_check::pkg::source::compute_tree_merkle_hash;
 use trout_check::pkg::{compute_package_spec_closure, qualified_pkg_symbol};
 use trout_check::{ResolveOptions, resolve_workspace};
@@ -487,6 +488,8 @@ fn inconsistent_effect_summary_fails_on_cold_and_cached() {
         ("cached", vec!["build", "--locked", m]),
         ("check", vec!["check", m]),
         ("fetch", vec!["fetch", "--manifest", m]),
+        ("vendor", vec!["vendor", "--manifest", m]),
+        ("vendor-locked", vec!["vendor", "--locked", "--manifest", m]),
     ] {
         let out = trout(&args, &origin, Some(&reg.anchor), &cache);
         let err = stderr(&out);
@@ -510,7 +513,30 @@ fn inconsistent_effect_summary_fails_on_cold_and_cached() {
                 "the source is cached after the cold run"
             );
         }
+        assert!(
+            !manifest.parent().unwrap().join("vendor").exists(),
+            "{run}: vendor/ written"
+        );
     }
+
+    // `vendor --json` reports the failure in the JSON failure shape.
+    let out = trout(
+        &["vendor", "--json", "--manifest", m],
+        &origin,
+        Some(&reg.anchor),
+        &cache,
+    );
+    assert!(!out.status.success(), "vendor --json: accepted");
+    let doc = parse_json(&String::from_utf8_lossy(&out.stdout))
+        .unwrap_or_else(|e| panic!("vendor --json: not JSON ({e}): {}", stderr(&out)));
+    assert_eq!(json_obj_get(&doc, "ok").and_then(json_bool), Some(false));
+    let error = json_obj_get(&doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(error, "code").and_then(json_str),
+        Some("E0176")
+    );
+    assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
+    assert!(!manifest.parent().unwrap().join("vendor").exists());
 }
 
 /// `trout-http` (non-leaf) depends on registry package `trout-json-extra`. `lie` names the
@@ -2199,4 +2225,459 @@ fn quoted_capability_key_is_in_force_for_the_review_and_the_checker() {
         after.contains("trout-http = { version = \"0.3.0\", allow_effects = [\"Net\"] }"),
         "{after}"
     );
+}
+
+/// Copies the directory `src` to `dst`, recursively.
+fn copy_tree(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+/// Every file under `dir` (relative path, contents), or empty when `dir` does not exist.
+fn tree_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+                out.insert(rel.replace('\\', "/"), fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    if dir.is_dir() {
+        walk(dir, dir, &mut out);
+    }
+    out
+}
+
+/// Publishes the next root (applying `mutate`) and a `registry.json` naming it, both
+/// unexpiring.
+fn next_root(f: &mut Fixture, mutate: impl FnOnce(&mut trout_registry::model::RootDoc)) {
+    f.rotate_root(None, mutate);
+    publish_registry_doc(f);
+}
+
+/// Publishes the next unexpiring `registry.json`, naming the current root.
+fn publish_registry_doc(f: &mut Fixture) {
+    f.registry_generation += 1;
+    let doc = RegistryDoc {
+        registry_id: ID.into(),
+        generation: f.registry_generation,
+        expires: t(FAR),
+        protocol: 1,
+        root_version: f.root.version,
+        blob_routes: BTreeMap::new(),
+    };
+    let bytes = doc.to_bytes();
+    f.files.insert(
+        "registry.json.sig".into(),
+        sign_doc(&bytes, &[&f.index_key]),
+    );
+    f.files.insert("registry.json".into(), bytes);
+}
+
+/// A vendored project: `trout vendor` run online for the app at `base/app`, then the
+/// project copied to a clean machine (`base/clean/app`, nothing else shared). Returns the
+/// clean copy's manifest.
+fn vendor_then_copy(base: &Path, reg: &Registry, manifest: &Path) -> PathBuf {
+    let m = manifest.to_str().unwrap();
+    let out = run_ok(
+        &["vendor", "--manifest", m],
+        reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    assert!(
+        !stderr(&out).contains("revocations as of"),
+        "an online run reported offline revocations: {}",
+        stderr(&out)
+    );
+    let clean = base.join("clean").join("app");
+    copy_tree(manifest.parent().unwrap(), &clean);
+    clean.join("trout.toml")
+}
+
+/// Runs `trout` offline on a clean machine: every origin refuses connections.
+fn offline_run(args: &[&str], reg: &Registry, cache: &Path) -> Output {
+    trout(args, DEAD_ORIGIN, Some(&reg.anchor), cache)
+}
+
+fn feed_dir(manifest: &Path) -> PathBuf {
+    manifest
+        .parent()
+        .unwrap()
+        .join("vendor")
+        .join("registry")
+        .join("trout-public")
+}
+
+fn blob_rel(sha: &str) -> String {
+    format!("blobs/sha256/{}/{sha}", &sha[..2])
+}
+
+#[test]
+fn vendored_offline_clean_machine() {
+    if skip_in_release("vendored_offline_clean_machine") {
+        return;
+    }
+    let base = fresh_dir("vendor-clean");
+    // `trout-json-extra` 1.1.0 is published but not selected, so it is not vendored.
+    let f = non_leaf_fixture(None, &["1.1.0"]);
+    let reg = write_registry(&f, &base);
+    let manifest = non_leaf_app(&base);
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let lock = fs::read_to_string(lock_path(&clean)).unwrap();
+
+    // The vendored feed holds exactly what the selected graph needs, in feed layout.
+    let feed = tree_files(&feed_dir(&clean));
+    let mut want: Vec<String> = [
+        "root/1.root.json",
+        "root/1.root.json.sig",
+        "registry.json",
+        "registry.json.sig",
+    ]
+    .map(String::from)
+    .to_vec();
+    for (name, version) in [("trout-http", "0.3.0"), ("trout-json-extra", "1.0.0")] {
+        let index = trout_registry::name::PackageName::parse(name)
+            .unwrap()
+            .index_path();
+        want.push(format!("{index}.sig"));
+        want.push(index);
+        want.push(format!("releases/{name}/{version}.json"));
+        want.push(format!("releases/{name}/{version}.sigstore.json"));
+        let record =
+            ReleaseRecord::parse(&feed[&format!("releases/{name}/{version}.json")]).unwrap();
+        want.push(blob_rel(&record.archive.sha256));
+        let entry = format!(
+            "name = \"{name}\"\nversion = \"{version}\"\ndir = \"{name}-{version}\"\n\
+             source = \"registry+trout:public\"\n"
+        );
+        let index_toml =
+            fs::read_to_string(clean.parent().unwrap().join("vendor/vendor.toml")).unwrap();
+        assert!(index_toml.contains(&entry), "{index_toml}");
+        for field in [
+            "registry_id = \"trout:public\"".to_string(),
+            format!("archive_sha256 = \"{}\"", record.archive.sha256),
+        ] {
+            assert!(index_toml.contains(&field), "{field}: {index_toml}");
+        }
+        assert!(
+            lock.contains(&format!("archive_sha256 = \"{}\"", record.archive.sha256)),
+            "{lock}"
+        );
+    }
+    want.sort();
+    let have: Vec<String> = feed.keys().cloned().collect();
+    assert_eq!(have, want);
+
+    let cache = base.join("clean").join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let m = clean.to_str().unwrap();
+    for args in [
+        ["fetch", "--locked", "--offline", "--manifest", m],
+        ["verify", "--locked", "--offline", "--manifest", m],
+        ["build", "--locked", "--offline", "--manifest", m],
+    ] {
+        let out = offline_run(&args, &reg, &cache);
+        assert!(
+            out.status.success(),
+            "{args:?} failed offline on a clean machine:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains("revocations as of root 1 ("),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
+}
+
+#[test]
+fn vendored_tampered_archive_fails_offline() {
+    if skip_in_release("vendored_tampered_archive_fails_offline") {
+        return;
+    }
+    let base = fresh_dir("vendor-tamper");
+    let mut f = fixture();
+    let (_, archive_sha) = publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let blob = feed_dir(&clean).join(blob_rel(&archive_sha));
+    let mut bytes = fs::read(&blob).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&blob, bytes).unwrap();
+
+    let cache = base.join("clean").join("cache");
+    let m = clean.to_str().unwrap();
+    let out = offline_run(
+        &["fetch", "--locked", "--offline", "--manifest", m],
+        &reg,
+        &cache,
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "tampered vendored archive accepted");
+    assert!(err.contains(&archive_sha), "{err}");
+    assert!(err.contains("does not match its signed digest"), "{err}");
+    assert!(src_entries(&cache).is_empty());
+}
+
+#[test]
+fn vendored_stripped_bundle_fails_offline() {
+    if skip_in_release("vendored_stripped_bundle_fails_offline") {
+        return;
+    }
+    let base = fresh_dir("vendor-strip");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    fs::remove_file(feed_dir(&clean).join("releases/trout-http/0.3.0.sigstore.json")).unwrap();
+
+    let cache = base.join("clean").join("cache");
+    let m = clean.to_str().unwrap();
+    let out = offline_run(
+        &["build", "--locked", "--offline", "--manifest", m],
+        &reg,
+        &cache,
+    );
+    let err = stderr(&out);
+    assert!(
+        !out.status.success(),
+        "vendored release without a bundle accepted"
+    );
+    assert!(
+        err.contains("releases/trout-http/0.3.0.sigstore.json"),
+        "{err}"
+    );
+}
+
+#[test]
+fn offline_reports_root_age() {
+    if skip_in_release("offline_reports_root_age") {
+        return;
+    }
+    let base = fresh_dir("vendor-root-age");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    next_root(&mut f, |_| {});
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let feed = tree_files(&feed_dir(&clean));
+    for root in [
+        "root/1.root.json",
+        "root/1.root.json.sig",
+        "root/2.root.json",
+        "root/2.root.json.sig",
+    ] {
+        assert!(feed.contains_key(root), "{root} not vendored");
+    }
+
+    let cache = base.join("clean").join("cache");
+    let m = clean.to_str().unwrap();
+    let out = offline_run(
+        &["build", "--locked", "--offline", "--manifest", m],
+        &reg,
+        &cache,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert_eq!(
+        err.matches("revocations as of root 2 (2099-01-01T00:00:00Z)")
+            .count(),
+        1,
+        "{err}"
+    );
+}
+
+#[test]
+fn newer_cached_root_wins_over_vendored() {
+    if skip_in_release("newer_cached_root_wins_over_vendored") {
+        return;
+    }
+    let base = fresh_dir("vendor-newer-root");
+    let mut f = fixture();
+    let (record_sha, _) = publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let m = clean.to_str().unwrap();
+    let args = ["build", "--locked", "--offline", "--manifest", m];
+
+    // The vendored snapshot (root 1) alone builds.
+    let out = offline_run(&args, &reg, &base.join("cache-vendored-only"));
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    // Root 2, published after the snapshot, revokes the locked release. An earlier online
+    // run left it in this machine's cache.
+    f.revoke("trout-http", "0.3.0", &record_sha, "compromised");
+    publish_registry_doc(&mut f);
+    let newer = write_registry(&f, &base.join("newer"));
+    let cache = base.join("cache-newer-root");
+    let (root, sig) = f.root_bytes(1);
+    let online = RegistryConsumer::new(
+        &root,
+        &sig,
+        ConsumeConfig {
+            cache_dir: cache.clone(),
+            origins: vec![Box::new(DirTransport::new(&newer.feed))],
+            offline: false,
+            vendor_feed: None,
+        },
+    )
+    .unwrap();
+    online.versions(ID, "trout-http").unwrap();
+    drop(online);
+
+    let out = offline_run(&args, &reg, &cache);
+    let err = stderr(&out);
+    assert!(
+        !out.status.success(),
+        "revoked locked release built offline"
+    );
+    assert!(err.contains("was revoked: compromised"), "{err}");
+    assert!(err.contains("revocations as of root 2 ("), "{err}");
+}
+
+#[test]
+fn vendored_registry_pins_are_never_downgraded() {
+    if skip_in_release("vendored_registry_pins_are_never_downgraded") {
+        return;
+    }
+    let base = fresh_dir("vendor-pins");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let m = clean.to_str().unwrap();
+    let app = clean.parent().unwrap();
+    let index_path = app.join("vendor/vendor.toml");
+    let index = fs::read_to_string(&index_path).unwrap();
+    let lock = fs::read_to_string(lock_path(&clean)).unwrap();
+    let cache = base.join("clean").join("cache");
+    let locked = ["fetch", "--locked", "--offline", "--manifest", m];
+    // A run that writes the lock, with the version unchanged.
+    let relock = ["fetch", "--offline", "--manifest", m];
+
+    // The vendored copy keeps its registry pin: the lock entry still matches.
+    for args in [&locked[..], &relock[..]] {
+        let out = offline_run(args, &reg, &cache);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
+    }
+
+    // A changed vendored source fails against vendor.toml, the signed record and the lock,
+    // even when vendor.toml is changed to match it.
+    let src = app.join("vendor/trout-http-0.3.0/src/lib.tr");
+    let original = fs::read_to_string(&src).unwrap();
+    fs::write(&src, "pub fn f() -> i64 {\n    2\n}\n").unwrap();
+    let tree = compute_tree_merkle_hash(&app.join("vendor/trout-http-0.3.0")).unwrap();
+    let old_tree = index
+        .lines()
+        .find_map(|l| l.strip_prefix("source_hash = \""))
+        .map(|h| h.trim_end_matches('"').to_string())
+        .unwrap();
+    for (case, toml) in [
+        ("vendor.toml", index.clone()),
+        ("record", index.replace(&old_tree, &tree)),
+    ] {
+        fs::write(&index_path, &toml).unwrap();
+        for args in [&locked[..], &relock[..]] {
+            let out = offline_run(args, &reg, &cache);
+            let err = stderr(&out);
+            assert!(
+                !out.status.success(),
+                "{case} {args:?}: tampered vendored source accepted"
+            );
+            assert!(err.contains("L0201"), "{case} {args:?}: {err}");
+            assert!(err.contains("`trout-http`"), "{case} {args:?}: {err}");
+            if case == "record" {
+                assert!(err.contains("source_tree_hash"), "{case} {args:?}: {err}");
+            }
+            assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
+        }
+    }
+    fs::write(&src, original).unwrap();
+
+    // A registry entry without its pin is refused, never taken as a path package.
+    for field in ["registry_id", "record_sha256", "archive_sha256"] {
+        let stripped: String = index
+            .lines()
+            .filter(|l| !l.starts_with(field))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&index_path, stripped).unwrap();
+        for args in [&locked[..], &relock[..]] {
+            let out = offline_run(args, &reg, &cache);
+            let err = stderr(&out);
+            assert!(
+                !out.status.success(),
+                "{field} {args:?}: unpinned vendored entry accepted"
+            );
+            assert!(err.contains("E0149"), "{field} {args:?}: {err}");
+            assert!(
+                err.contains(&format!("`{field}`")),
+                "{field} {args:?}: {err}"
+            );
+            assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
+        }
+    }
+    fs::write(&index_path, &index).unwrap();
+    let out = offline_run(&locked, &reg, &cache);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn failed_vendor_leaves_lock_and_vendor_unchanged() {
+    if skip_in_release("failed_vendor_leaves_lock_and_vendor_unchanged") {
+        return;
+    }
+    let base = fresh_dir("vendor-atomic");
+    let mut f = fixture();
+    let (_, archive_sha) = publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_app(&base, "^0.3.0");
+    let clean = vendor_then_copy(&base, &reg, &manifest);
+    let m = clean.to_str().unwrap();
+    let app = clean.parent().unwrap();
+    let blob = feed_dir(&clean).join(blob_rel(&archive_sha));
+    let mut bytes = fs::read(&blob).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&blob, bytes).unwrap();
+    let vendor = tree_files(&app.join("vendor"));
+    let lock = fs::read_to_string(lock_path(&clean)).unwrap();
+
+    for args in [
+        &["vendor", "--offline", "--manifest", m][..],
+        &["vendor", "--locked", "--offline", "--manifest", m][..],
+    ] {
+        let out = offline_run(args, &reg, &base.join("clean").join("cache"));
+        assert!(!out.status.success(), "vendor accepted a tampered feed");
+        assert_eq!(tree_files(&app.join("vendor")), vendor, "vendor/ changed");
+        assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
+        let leftovers: Vec<String> = fs::read_dir(app)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
 }

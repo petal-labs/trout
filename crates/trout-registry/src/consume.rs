@@ -13,7 +13,7 @@
 //!   edges equal the record and no build script is present;
 //! - `.lock`: an exclusive lock file held while the blob store and source cache change.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,14 +27,17 @@ use trout_check::pkg::semver::{SemVer, VersionReq};
 use trout_check::pkg::source::{compute_tree_merkle_hash, validate_no_build_scripts};
 
 use crate::archive::{ArchiveLimits, extract_tar};
-use crate::client::{RegistryClient, RegistryLockInput, VerifiedRelease, blob_rel_path};
-use crate::encoding::{Clock, SystemClock, is_sha256_hex};
+use crate::client::{
+    REGISTRY_PATH, RegistryClient, RegistryLockInput, VerifiedRelease, blob_rel_path,
+};
+use crate::encoding::{Clock, SystemClock, format_time, is_sha256_hex};
 use crate::error::{ErrorKind, RegistryError, Result};
 use crate::lock::{LockFile, unique_name};
 use crate::model::{Blob, ReleaseRecord, RootDoc};
 use crate::name::PackageName;
+use crate::root::root_path;
 use crate::state::StateDir;
-use crate::transport::Transport;
+use crate::transport::{Transport, validate_path};
 
 /// How a [`RegistryConsumer`] reaches its registry.
 pub struct ConsumeConfig {
@@ -54,6 +57,8 @@ struct Inner<C: Clock> {
     offline: bool,
     /// Whether the unreachable-origin warning has been printed.
     warned_cached: bool,
+    /// Whether an offline run has reported the root its revocations come from.
+    reported_root: bool,
     /// Releases authenticated by `release`, reused by `materialize` when the pin matches.
     releases: HashMap<(String, String), VerifiedRelease>,
 }
@@ -65,6 +70,10 @@ pub struct RegistryConsumer<C: Clock = SystemClock> {
     registry_id: String,
     /// `<cache_dir>/registry`.
     registry_dir: PathBuf,
+    /// The client's verified state, read by [`RegistryConsumer::export_feed`].
+    state: StateDir,
+    /// The trusted root 1 and its signatures, the start of an exported root chain.
+    anchor: (Vec<u8>, Vec<u8>),
 }
 
 impl RegistryConsumer<SystemClock> {
@@ -97,8 +106,14 @@ impl<C: Clock + Send> RegistryConsumer<C> {
             Some(_) => Some(cache_lock(&registry_dir)?),
             None => None,
         };
-        let mut client =
-            RegistryClient::new(&registry_id, anchor_root, anchor_sig, origins, state, clock)?;
+        let mut client = RegistryClient::new(
+            &registry_id,
+            anchor_root,
+            anchor_sig,
+            origins,
+            state.clone(),
+            clock,
+        )?;
         if let Some(feed) = &cfg.vendor_feed {
             client.import_from_dir(feed)?;
         }
@@ -109,10 +124,13 @@ impl<C: Clock + Send> RegistryConsumer<C> {
                 client,
                 offline: cfg.offline,
                 warned_cached: false,
+                reported_root: false,
                 releases: HashMap::new(),
             }),
             registry_id,
             registry_dir,
+            state,
+            anchor: (anchor_root.to_vec(), anchor_sig.to_vec()),
         })
     }
 
@@ -155,6 +173,7 @@ impl<C: Clock + Send> RegistryConsumer<C> {
         // Authenticate the full pin (both digests, revocation) even when the source is
         // cached: the cache directory name carries only 8 hex digits of the archive.
         let mut inner = self.inner();
+        inner.report_offline_root();
         let record = inner.verified_record(name, version, pin).map_err(ctx)?;
         let dest = self
             .registry_dir
@@ -217,7 +236,129 @@ impl<C: Clock + Send> RegistryConsumer<C> {
     }
 }
 
+/// One selected release a vendored feed carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedRelease {
+    pub name: String,
+    pub version: String,
+    pub pin: RegistryPin,
+}
+
+impl<C: Clock + Send> RegistryConsumer<C> {
+    /// Writes into `dest`, in feed layout, the verified metadata and blobs `releases` need
+    /// offline: the root chain up to the newest verified root (root 1 is the trust
+    /// anchor), `registry.json`, the version list of each package, each release record
+    /// and Sigstore bundle, and each archive and declared proof bundle at its relative
+    /// `blobs/sha256/<aa>/<hex>` path. Nothing else is written and nothing is fetched:
+    /// every file comes from the verified state or the blob store. Whoever imports `dest`
+    /// verifies all of it again from the anchor.
+    pub fn export_feed(&self, dest: &Path, releases: &[FeedRelease]) -> Result<()> {
+        let _lock = cache_lock(&self.registry_dir)?;
+        let state = self.state.load()?;
+        let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let (anchor_root, anchor_sig) = &self.anchor;
+        files.insert(root_path(1), anchor_root.clone());
+        files.insert(format!("{}.sig", root_path(1)), anchor_sig.clone());
+        let mut signed = vec![REGISTRY_PATH.to_string()];
+        signed.extend((2..=state.root_version).map(root_path));
+        for rel in releases {
+            if rel.pin.registry_id != self.registry_id {
+                return Err(RegistryError::new(
+                    ErrorKind::Substitution,
+                    format!(
+                        "`{}` {} is pinned to registry `{}`, not `{}`",
+                        rel.name, rel.version, rel.pin.registry_id, self.registry_id
+                    ),
+                ));
+            }
+            let name = PackageName::parse(&rel.name)?;
+            crate::name::validate_version(&rel.version)?;
+            signed.push(name.index_path());
+            let record_path = name.release_path(&rel.version);
+            let bytes = self.verified(&record_path)?;
+            if trout_kernel::sha256_hex(&bytes) != rel.pin.record_sha256 {
+                return Err(RegistryError::new(
+                    ErrorKind::Digest,
+                    format!(
+                        "verified `{record_path}` does not have the pinned `record_sha256` {}",
+                        rel.pin.record_sha256
+                    ),
+                ));
+            }
+            let record = ReleaseRecord::parse(&bytes)?;
+            if record.archive.sha256 != rel.pin.archive_sha256 {
+                return Err(RegistryError::new(
+                    ErrorKind::Digest,
+                    format!(
+                        "`{record_path}` does not have the pinned `archive_sha256` {}",
+                        rel.pin.archive_sha256
+                    ),
+                ));
+            }
+            files.insert(record_path, bytes);
+            let bundle_path = name.bundle_path(&rel.version);
+            files.insert(bundle_path.clone(), self.verified(&bundle_path)?);
+            for blob in std::iter::once(&record.archive).chain(&record.proof_manifest) {
+                let path = format!("blobs/{}", blob_rel_path(&blob.sha256));
+                files.insert(path, self.stored_blob(blob)?);
+            }
+        }
+        for path in signed {
+            let sig = format!("{path}.sig");
+            files.insert(path.clone(), self.verified(&path)?);
+            files.insert(sig.clone(), self.verified(&sig)?);
+        }
+        for (path, bytes) in &files {
+            validate_path(path)?;
+            write_atomic(&dest.join(path), bytes)?;
+        }
+        Ok(())
+    }
+
+    /// A document from the verified state, which must hold it.
+    fn verified(&self, path: &str) -> Result<Vec<u8>> {
+        self.state.read_verified(path)?.ok_or_else(|| {
+            RegistryError::new(
+                ErrorKind::State,
+                format!("the registry cache has no verified `{path}`"),
+            )
+        })
+    }
+
+    /// A blob from the blob store or the verified state, checked against its record.
+    fn stored_blob(&self, blob: &Blob) -> Result<Vec<u8>> {
+        let rel = blob_rel_path(&blob.sha256);
+        if let Ok(bytes) = fs::read(self.registry_dir.join("blobs").join(&rel))
+            && blob_matches(blob, &bytes)
+        {
+            return Ok(bytes);
+        }
+        match self.state.read_verified(&format!("blobs/{rel}"))? {
+            Some(bytes) if blob_matches(blob, &bytes) => Ok(bytes),
+            _ => Err(RegistryError::new(
+                ErrorKind::State,
+                format!("the registry cache has no verified blob {}", blob.sha256),
+            )),
+        }
+    }
+}
+
 impl<C: Clock> Inner<C> {
+    /// Offline, revocation is known only as of the newest root available locally: says
+    /// which, once per run, before the first registry package is used.
+    fn report_offline_root(&mut self) {
+        if !self.offline || self.reported_root {
+            return;
+        }
+        self.reported_root = true;
+        let root = self.client.root();
+        eprintln!(
+            "revocations as of root {} ({})",
+            root.version,
+            format_time(root.expires)
+        );
+    }
+
     /// The authenticated record `pin` names: the one `release` verified if it matches,
     /// otherwise verified now against the pin.
     fn verified_record(
@@ -357,6 +498,7 @@ impl<C: Clock + Send> RegistryBackend for RegistryConsumer<C> {
         let v = version.to_string();
         let ctx = |e: RegistryError| manifest_err(name, Some(&v), e);
         let mut inner = self.inner();
+        inner.report_offline_root();
         let rel = match locked {
             Some(pin) => {
                 self.check_registry(&pin.registry_id, name)?;
@@ -387,6 +529,7 @@ impl<C: Clock + Send> RegistryBackend for RegistryConsumer<C> {
                 archive_sha256: record.archive.sha256.clone(),
             },
             deps,
+            source_tree_hash: record.source_tree_hash.clone(),
             declared: DeclaredSurface {
                 effects: record.effects.clone(),
                 ffi: record.ffi.clone(),

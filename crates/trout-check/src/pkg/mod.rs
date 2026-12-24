@@ -26,7 +26,7 @@ pub use source::{
 };
 pub use workspace::{
     CapabilityWideningViolation, DependencyPolicy, PackagePolicy, PlannedPackage, ResolveOptions,
-    ResolvedPackage, ResolvedWorkspace, VendorResult, VendoredPackage, WorkspacePlan,
-    compute_package_spec_closure, find_enclosing_workspace, plan_workspace, resolve_workspace,
-    vendor_workspace,
+    ResolvedPackage, ResolvedWorkspace, VendorResult, VendorStage, VendoredPackage, WorkspacePlan,
+    compute_package_spec_closure, find_enclosing_workspace, locate_workspace, plan_workspace,
+    resolve_workspace, vendor_workspace,
 };

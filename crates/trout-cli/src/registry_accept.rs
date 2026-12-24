@@ -36,7 +36,7 @@ pub(crate) fn resolve_and_accept(
 ) -> Result<Accepted, String> {
     opts.write_lock = false;
     opts.relock = true;
-    crate::registry_backend::with_registry(&mut opts);
+    crate::registry_backend::with_registry(&mut opts, manifest_path);
     let ws = resolve_workspace(manifest_path, &opts).map_err(|e| e.to_string())?;
     let prev_lock = match fs::read_to_string(&ws.lockfile_path) {
         Ok(text) => Some(Lockfile::parse_toml(&text).map_err(|e| e.to_string())?),

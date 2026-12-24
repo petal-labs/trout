@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use trout_check::ManifestError;
+use trout_check::pkg::locate_workspace;
 use trout_check::pkg::mvs::RegistryPin;
 use trout_check::pkg::registry::{
     DeclaredSurface, RegistryBackend, RegistryRelease, RegistryVersion,
@@ -13,7 +14,7 @@ use trout_check::pkg::registry::{
 use trout_check::pkg::semver::SemVer;
 use trout_check::pkg::source::global_cache_dir;
 use trout_check::{ResolveOptions, ResolvedPackage};
-use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
+use trout_registry::consume::{ConsumeConfig, FeedRelease, RegistryConsumer};
 use trout_registry::summary::own_surface_with;
 use trout_registry::transport::{CurlTransport, DirTransport, Transport};
 use trout_registry::{ErrorKind, RegistryError};
@@ -39,18 +40,23 @@ pub fn anchor_override_allowed() -> bool {
     cfg!(debug_assertions)
 }
 
+/// Where `trout vendor` puts the signed `trout:public` metadata, relative to the vendor
+/// directory: a feed an offline run imports.
+pub const VENDOR_FEED: &str = "registry/trout-public";
+
 /// The registry backend for `trout:public`, keeping its state, blobs and sources under
 /// `<cache_dir>/registry/`. Offline, only verified local state and the blob store are
 /// used. A vendored feed is imported first.
 ///
 /// The backend opens on its first call, so a workspace without registry dependencies
 /// never reads the registry cache or the origin setting; opening errors (a refused
-/// `TROUT_REGISTRY_ORIGIN`, an unreadable anchor or cache state) are reported then.
+/// `TROUT_REGISTRY_ORIGIN`, an unreadable anchor or cache state, a vendored feed that
+/// does not verify) are reported then.
 pub fn registry_backend(
     cache_dir: &Path,
     offline: bool,
     vendor_feed: Option<&Path>,
-) -> Arc<dyn RegistryBackend> {
+) -> Arc<LazyRegistry> {
     Arc::new(LazyRegistry {
         cache_dir: cache_dir.to_path_buf(),
         offline,
@@ -63,7 +69,7 @@ fn open(
     cache_dir: &Path,
     offline: bool,
     vendor_feed: Option<&Path>,
-) -> Result<Arc<dyn RegistryBackend>, RegistryError> {
+) -> Result<Arc<RegistryConsumer>, RegistryError> {
     let (root, sig) = anchor()?;
     let origins = if offline {
         Vec::new()
@@ -83,28 +89,43 @@ fn open(
     Ok(Arc::new(consumer))
 }
 
-/// Sets `opts.registry` to the `trout:public` backend, in `opts.cache_dir` or the global
-/// cache directory, unless a backend is already set.
-pub fn with_registry(opts: &mut ResolveOptions) {
+/// Sets `opts.registry` to [`lazy_registry`] for the workspace of `manifest`, unless a
+/// backend is already set.
+pub fn with_registry(opts: &mut ResolveOptions, manifest: &Path) {
     if opts.registry.is_none() {
-        let cache = opts
-            .cache_dir
-            .clone()
-            .unwrap_or_else(|| global_cache_dir(None));
-        opts.registry = Some(registry_backend(&cache, opts.offline, None));
+        opts.registry = Some(lazy_registry(opts, manifest));
     }
 }
 
+/// The `trout:public` backend for resolving the workspace of `manifest` with `opts`: in
+/// `opts.cache_dir` or the global cache directory. With `opts.offline`, the workspace's
+/// vendored feed (`vendor/registry/trout-public/`), if any, is imported first.
+pub fn lazy_registry(opts: &ResolveOptions, manifest: &Path) -> Arc<LazyRegistry> {
+    let cache = opts
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| global_cache_dir(None));
+    let feed = opts.offline.then(|| vendored_feed(manifest)).flatten();
+    registry_backend(&cache, opts.offline, feed.as_deref())
+}
+
+/// The vendored feed of the workspace `manifest` belongs to, if it has one.
+fn vendored_feed(manifest: &Path) -> Option<PathBuf> {
+    let (_, root) = locate_workspace(manifest).ok()?;
+    let feed = root.join("vendor").join(VENDOR_FEED);
+    feed.is_dir().then_some(feed)
+}
+
 /// A `trout:public` backend opened on the first call.
-struct LazyRegistry {
+pub struct LazyRegistry {
     cache_dir: PathBuf,
     offline: bool,
     vendor_feed: Option<PathBuf>,
-    backend: OnceLock<Result<Arc<dyn RegistryBackend>, ManifestError>>,
+    backend: OnceLock<Result<Arc<RegistryConsumer>, ManifestError>>,
 }
 
 impl LazyRegistry {
-    fn get(&self) -> Result<&Arc<dyn RegistryBackend>, ManifestError> {
+    fn get(&self) -> Result<&Arc<RegistryConsumer>, ManifestError> {
         self.backend
             .get_or_init(|| {
                 open(&self.cache_dir, self.offline, self.vendor_feed.as_deref()).map_err(|e| {
@@ -116,6 +137,21 @@ impl LazyRegistry {
             })
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Writes the signed metadata and blobs `releases` need offline into `dest`, in feed
+    /// layout (see [`RegistryConsumer::export_feed`]).
+    pub fn export_feed(&self, dest: &Path, releases: &[FeedRelease]) -> Result<(), String> {
+        self.get()
+            .map_err(|e| e.to_string())?
+            .export_feed(dest, releases)
+            .map_err(|e| {
+                format!(
+                    "[{}] cannot vendor registry metadata: {}",
+                    e.code(),
+                    e.message
+                )
+            })
     }
 }
 
