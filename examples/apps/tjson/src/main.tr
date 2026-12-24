@@ -208,15 +208,19 @@ fn parse_record_in_pool(mut record_pool: @stack, line: Str, cfg: Config) -> Pars
     Matched(svc, latency)
 }
 
+fn next_service_count(prev: i64) -> i64 {
+    if prev >= 0 {
+        stats::saturating_inc(prev)
+    } else {
+        1
+    }
+}
+
 fn commit_existing_service(slot_idx: i64, prev: i64, latency: i64, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) {
     match counts.entry(slot_idx) {
         Some(pair) => {
             let (existing_key, _) = pair
-            let next_count = if prev >= 0 {
-                stats::saturating_inc(prev)
-            } else {
-                1
-            }
+            let next_count = next_service_count(prev)
             let _ = counts.insert(existing_key, next_count)
             stats::note_match(mut summary, latency)
         },

@@ -2,6 +2,7 @@
 //! and an affine index. A bounded universal premise can be instantiated only under its range.
 use super::*;
 mod exec;
+pub(super) mod pool;
 mod specialize;
 mod terms;
 
@@ -24,6 +25,8 @@ struct Universal {
 #[derive(Clone, Default)]
 struct State {
     env: Env,
+    callbacks: BTreeMap<String, String>,
+    pools: Env,
     arrays: Arrays,
     types: Types,
     facts: Vec<Universal>,
@@ -240,6 +243,14 @@ impl Engine<'_> {
         for p in &sig.params {
             if let Param::Named {
                 name,
+                ty: ParamType::StackPool,
+                ..
+            } = p
+            {
+                s.pools.insert(name.clone(), self.fresh());
+            }
+            if let Param::Named {
+                name,
                 ty: ParamType::Type(t),
                 ..
             } = p
@@ -271,7 +282,7 @@ impl Engine<'_> {
                 };
                 if let Some(len) = len {
                     assume(&mut s, &integer_range(&len, "len")?)?;
-                    s.env.insert(format!("{name}__len"), len);
+                    s.env.insert(format!("{name}.len"), len);
                     self.serial += 1;
                     s.arrays.insert(name.clone(), self.serial);
                 }
@@ -281,12 +292,16 @@ impl Engine<'_> {
             self.premise(&mut s, &c.expr)?;
         }
         let old = s.env.clone();
-        for mut path in self.execute(stmts, tail, vec![s], true)? {
+        let paths = self.execute(stmts, tail, vec![s], true)?;
+        if self.calls_only {
+            return Some(());
+        }
+        for mut path in paths {
             if let Control::Return(v) = &path.control {
                 path.env.insert("ret".into(), v.clone());
             }
             for (key, v) in &old {
-                path.env.insert(format!("old__{key}"), v.clone());
+                path.env.insert(format!("old.{key}"), v.clone());
             }
             for c in sig.contracts.iter().filter(|c| c.kind == ContractKind::Ens) {
                 self.check_clause(&mut path, &c.expr, "postcondition_proven")?;
@@ -305,26 +320,30 @@ pub(crate) fn verify<'a>(
     callees: &'a Callees<'a>,
     hash: &'a str,
     policy: &'a VerifierPolicy,
+    only_calls: bool,
 ) -> Option<Vec<ObligationResult>> {
-    let has_ens = sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
-    let full = exec::applies(sig, decl, callees);
+    let has_ens = !only_calls && sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
+    let full = !only_calls && exec::applies(sig, decl, callees);
     let whole = (decl.body.stmts.as_slice(), decl.body.tail.as_deref());
+    let calls = call_prefix(&decl.body, callees);
     let (stmts, tail) = if full {
         whole
     } else {
-        let prefix = call_prefix(&decl.body, callees)?;
+        let prefix = calls?;
         if has_ens { whole } else { prefix }
     };
-    let mut annotated_loop = false;
+    // A bounds-only pass over an unannotated slice function does not promise
+    // overflow freedom. A contract or a call obligation needs machine values.
+    let mut checked_arithmetic = calls.is_some() || !sig.contracts.is_empty();
     exec::visit_block(&decl.body, &mut |e| {
         if let ExprKind::For { contracts, .. } | ExprKind::While { contracts, .. } = &e.kind {
-            annotated_loop |= !contracts.is_empty();
+            checked_arithmetic |= !contracts.is_empty();
         }
     });
     let mut engine = Engine {
         calls_only: !full && !has_ens,
         executable: false,
-        checked_arithmetic: annotated_loop || !sig.contracts.is_empty(),
+        checked_arithmetic,
         qname,
         hash,
         policy,
