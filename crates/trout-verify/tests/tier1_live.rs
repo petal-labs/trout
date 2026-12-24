@@ -123,7 +123,7 @@ fn assert_bundle_round_trip(certs: &[(String, String, String)]) {
         let (status, source) = with_tier1_evidence(evidence.clone(), || {
             with_tier1_scope("live", label, || prove_tier1(vc_src, "spec", &policy))
         });
-        assert!(status.is_proven(), "{label}: {status:?}");
+        assert!(status.is_proven(), "tier1 proof was not proven");
         assert_eq!(source, Some(ProofEvidence::Bundled), "{label}");
     }
 }
