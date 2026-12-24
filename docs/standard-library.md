@@ -59,6 +59,22 @@ Map and set keys can be integers, booleans, or immutable strings. Hashing uses a
 | `std::encoding` | `hex_encode` produces lowercase hex and `hex_decode` accepts either case. Standard Base64 uses padding and Base64url is unpadded. Use the matching `base64_encode` / `base64_decode` or `base64url_encode` / `base64url_decode` pair. `hex_encoded_len` and `base64_encoded_len` give output sizes for their documented input domains. `csv_parse_row` accepts one record with optional final CRLF. `csv_format_row` quotes fields as needed and omits the trailing CRLF. |
 | `std::hash` | `fnv1a64` and `fnv1a64_str` are non-cryptographic hashes of bytes and UTF-8 text. `crc32` returns a checksum. For a SHA-256 digest, `sha256(mut p, bytes)` returns 32 bytes and `sha256_hex(mut p, bytes)` returns 64 lowercase hex characters. |
 
+## Message authentication and key derivation
+
+`std::crypto` accepts binary `Bytes` for keys, messages, salt and context. The functions that return bytes allocate their result in the caller's pool and require `! Alloc(p)`. Verification returns a boolean and requires no effects. [Crypto API](../std/crypto.tr)
+
+| Function | Result |
+| --- | --- |
+| `hmac_sha256(mut p, key, message)` | The full 32-byte HMAC-SHA-256 tag. |
+| `hmac_sha256_verify(key, message, tag)` | `true` for a valid 32-byte tag. The provider compares full-length tags in constant time. All other lengths return `false`. |
+| `hkdf_sha256(mut p, salt, ikm, info, length)` | Extracts from input key material `ikm` and expands to exactly `length` bytes. Only the final output occupies the caller's pool. |
+| `hkdf_sha256_extract(mut p, salt, ikm)` | The 32-byte pseudorandom key (PRK) for use with Expand. |
+| `hkdf_sha256_expand(mut p, prk, info, length)` | Derives output from an existing PRK of at least 32 bytes. Use distinct `info` values for independent purposes. |
+
+For HKDF, an empty salt selects the RFC 5869 default. The context `info` may also be empty. Output lengths from 0 through 8,160 bytes are valid. A length outside that range returns `InvalidOutputLength`. A short PRK returns `InvalidPrkLength`. Both checks precede allocation. [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)
+
+The allocating functions return `Result[Bytes, crypto::KeyedCryptoError]`. An exhausted pool returns `CryptoPoolFull`. A provider failure returns `CryptoProviderError`. The caller owns the input buffers and derived keys. Each call releases its temporary provider state on return. [Crypto API](../std/crypto.tr) · [Test vectors and boundary cases](../crates/trout-cli/tests/fixtures/crypto/sha256.tr)
+
 ## Secure randomness and TLS
 
 `crypto::secure_fill(mut dest)` requires `! Rand` and returns `Ok(true)` once it has filled every byte. It uses the OS cryptographic random source on Linux and macOS, and the host's `random_get` on WASI Preview 1. If entropy is unavailable, it clears the entire destination and returns `Err(crypto::EntropyUnavailable)`. Simulation and freestanding Wasm always take this error path. Use `std::rand` for seeded, replayable randomness. [Crypto API](../std/crypto.tr)

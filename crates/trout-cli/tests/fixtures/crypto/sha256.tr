@@ -1,0 +1,200 @@
+use std::bytes
+
+use std::crypto
+
+use std::encoding
+
+fn sequence(mut p: @stack, start: i64, n: i64) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut out = Bytes::try_alloc(mut p, n, 0)?
+    for i in 0..out.len {
+        let _ = core::set(mut out, i, (start + i) as u8)
+    }
+    Ok(out)
+}
+
+fn tag_matches(key: Bytes, message: Bytes, expected_hex: Str) -> bool {
+    pool p = StackPool::fixed(256)
+    let expected = match encoding::hex_decode(mut p, expected_hex) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let tag = match crypto::hmac_sha256(mut p, key, message) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let prefix = match core::view(tag, 0, expected.len) {
+        Some(v) => v,
+        None => return false,
+    }
+    tag.len == 32 && prefix.eq(expected) && crypto::hmac_sha256_verify(key, message, tag) && crypto::hmac_sha256_verify(key, message, expected) == (expected.len == 32)
+}
+
+// RFC 4231 sections 4.2 through 4.8, in order.
+fn hmac_vectors() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(2048)
+    let hi = Bytes::from_str(mut p, "Hi There")?
+    assert(tag_matches(Bytes::try_alloc(mut p, 20, 11)?, hi, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"))
+    let jefe = Bytes::from_str(mut p, "Jefe")?
+    assert(tag_matches(jefe, Bytes::from_str(mut p, "what do ya want for nothing?")?, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    let key3 = Bytes::try_alloc(mut p, 20, 170)?
+    assert(tag_matches(key3, Bytes::try_alloc(mut p, 50, 221)?, "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"))
+    let key4 = sequence(mut p, 1, 25)?
+    assert(tag_matches(key4, Bytes::try_alloc(mut p, 50, 205)?, "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"))
+    let key5 = Bytes::try_alloc(mut p, 20, 12)?
+    assert(tag_matches(key5, Bytes::from_str(mut p, "Test With Truncation")?, "a3b6167473100ee06e0c796c2955552b"))
+    let long_key = Bytes::try_alloc(mut p, 131, 170)?
+    let msg6 = Bytes::from_str(mut p, "Test Using Larger Than Block-Size Key - Hash Key First")?
+    assert(tag_matches(long_key, msg6, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"))
+    let msg7 = Bytes::from_str(mut p, "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")?
+    assert(tag_matches(long_key, msg7, "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"))
+    Ok(true)
+}
+
+fn derivation_matches(salt: Bytes, ikm: Bytes, info: Bytes, prk_hex: Str, okm_hex: Str) -> bool {
+    pool p = StackPool::fixed(1024)
+    let prk = match encoding::hex_decode(mut p, prk_hex) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let okm = match encoding::hex_decode(mut p, okm_hex) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let extracted = match crypto::hkdf_sha256_extract(mut p, salt, ikm) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let expanded = match crypto::hkdf_sha256_expand(mut p, prk, info, okm.len) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let combined = match crypto::hkdf_sha256(mut p, salt, ikm, info, okm.len) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    extracted.eq(prk) && expanded.eq(okm) && combined.eq(okm)
+}
+
+// RFC 5869 Appendix A.1, A.2 and A.3.
+fn hkdf_vectors() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(1024)
+    let ikm = Bytes::try_alloc(mut p, 22, 11)?
+    let salt = sequence(mut p, 0, 13)?
+    let info = sequence(mut p, 240, 10)?
+    assert(derivation_matches(salt, ikm, info, "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5", "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"))
+    let long_ikm = sequence(mut p, 0, 80)?
+    let long_salt = sequence(mut p, 96, 80)?
+    let long_info = sequence(mut p, 176, 80)?
+    assert(derivation_matches(long_salt, long_ikm, long_info, "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244", "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87"))
+    let empty = Bytes::try_alloc(mut p, 0, 0)?
+    assert(derivation_matches(empty, ikm, empty, "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04", "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"))
+    Ok(true)
+}
+
+fn hmac_boundaries() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let empty = Bytes::try_alloc(mut p, 0, 0)?
+    assert(tag_matches(empty, empty, "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"))
+    let mut key = Bytes::from_str(mut p, "key")?
+    let mut tag = match crypto::hmac_sha256(mut p, key, empty) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    assert(!crypto::hmac_sha256_verify(empty, empty, tag))
+    assert(!crypto::hmac_sha256_verify(key, key, tag))
+    assert(!crypto::hmac_sha256_verify(key, empty, empty))
+    assert(!crypto::hmac_sha256_verify(key, empty, Bytes::try_alloc(mut p, 33, 0)?))
+    for i in 0..tag.len {
+        let byte = core::octet(tag, i)
+        let _ = core::set(mut tag, i, (byte + 1) as u8)
+        assert(!crypto::hmac_sha256_verify(key, empty, tag))
+        let _ = core::set(mut tag, i, byte as u8)
+    }
+    assert(crypto::hmac_sha256_verify(key, empty, tag))
+    bytes::fill(mut key, 0)
+    assert(!crypto::hmac_sha256_verify(key, empty, tag))
+    pool short = StackPool::fixed(47)
+    assert(match crypto::hmac_sha256(mut short, key, empty) {
+        Err(crypto::CryptoPoolFull) => true,
+        _ => false,
+    })
+    Ok(short.remaining() == 47)
+}
+
+fn hkdf_boundaries() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let empty = Bytes::try_alloc(mut p, 0, 0)?
+    let short_prk = Bytes::try_alloc(mut p, 31, 0)?
+    let long_prk = sequence(mut p, 0, 65)?
+    pool exact = StackPool::fixed(8176)
+    assert(match crypto::hkdf_sha256_expand(mut exact, short_prk, empty, 0) {
+        Err(crypto::InvalidPrkLength) => true,
+        _ => false,
+    })
+    assert(match crypto::hkdf_sha256_expand(mut exact, long_prk, empty, -1) {
+        Err(crypto::InvalidOutputLength) => true,
+        _ => false,
+    })
+    assert(match crypto::hkdf_sha256(mut exact, empty, empty, empty, 8161) {
+        Err(crypto::InvalidOutputLength) => true,
+        _ => false,
+    })
+    assert_eq(exact.remaining(), 8176)
+    let max = match crypto::hkdf_sha256(mut exact, empty, empty, empty, 8160) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    assert_eq(max.len, 8160)
+    assert_eq(exact.remaining(), 0)
+    let last = match core::view(max, 8128, 8160) {
+        Some(v) => v,
+        None => return Ok(false),
+    }
+    assert(match encoding::hex_encode(mut p, last) {
+        Ok(s) => s.eq("d088fc3911508c67b985be209d5e5720b9e9d4d98c145952a1aa4362caf53fce"),
+        _ => false,
+    })
+    assert(match crypto::hkdf_sha256(mut exact, empty, empty, empty, 1) {
+        Err(crypto::CryptoPoolFull) => true,
+        _ => false,
+    })
+    assert(match crypto::hkdf_sha256(mut p, empty, empty, empty, 0) {
+        Ok(v) => v.len == 0,
+        _ => false,
+    })
+    let out = match crypto::hkdf_sha256_expand(mut p, long_prk, empty, 17) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    Ok(match encoding::hex_encode(mut p, out) {
+        Ok(s) => s.eq("0e4eaad603319c6b55f2af87cb1d00dbc1"),
+        _ => false,
+    })
+}
+
+fn passed(result: Result[bool, PoolFull]) -> bool {
+    match result {
+        Ok(ok) => ok,
+        Err(_) => false,
+    }
+}
+
+@test
+fn rfc4231_sha256() {
+    assert(passed(hmac_vectors()))
+}
+
+@test
+fn rfc5869_sha256() {
+    assert(passed(hkdf_vectors()))
+}
+
+@test
+fn hmac_verification_and_pool_limits() {
+    assert(passed(hmac_boundaries()))
+}
+
+@test
+fn hkdf_length_and_pool_limits() {
+    assert(passed(hkdf_boundaries()))
+}

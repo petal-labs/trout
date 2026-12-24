@@ -1,6 +1,7 @@
 //! Sparse, zero-filled mappings and byte/word access through shared backing stores.
 use super::*;
 use trout_runtime::pool_table as table;
+use zeroize::Zeroizing;
 
 pub(super) struct VirtualMemory {
     bytes: usize,
@@ -132,9 +133,12 @@ impl Machine<'_> {
                     ptr.as_ptr()?,
                     usize::try_from(len.as_i64()?).map_err(|_| ierr("invalid buffer length"))?,
                 );
-                let buf = (0..n)
-                    .map(|i| self.byte_at(id, i))
-                    .collect::<Result<Vec<_>, _>>()?;
+                // Runtime views can carry application keys. Scrub the interpreter's copy.
+                let buf = Zeroizing::new(
+                    (0..n)
+                        .map(|i| self.byte_at(id, i))
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
                 let code = op.as_i64()?;
                 use trout_runtime::standard_io::Op;
                 if code == Op::Stdout as i64 || code == Op::Stderr as i64 {
@@ -170,6 +174,7 @@ impl Machine<'_> {
                     let count = self.files.output(code, &mut buf, arg.as_i64()?);
                     (buf, count)
                 };
+                let buf = Zeroizing::new(buf);
                 // Secure fill clears the entire destination on failure as well.
                 let written = if code == trout_runtime::standard_io::Op::RandSecureFill as i64 {
                     buf.len()
