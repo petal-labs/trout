@@ -193,6 +193,7 @@ Trout packages have **zero build scripts**, **deterministic Minimal Version Sele
 | `E0317` | Dependency capability denied | Grant minimal `allow_effects` in root `trout.toml` or remove side effect |
 | `E0318` | Non-test code references an `@test`/`@sim_test` item, or a `spec` is marked `@test`/`@sim_test` | Move the use into test code or make the item non-test; never mark a spec as test code |
 | `E0319` | A callable is defined twice (test code included): two fns, extern fns or receiverless impl fns of one name, or two members of one type | Rename or remove one definition; give receiverless constructors distinct names or a `self` receiver |
+| `V0403` | A spec function has no non-test implementation, or a `pub` impl member is not declared by its spec | Implement every spec function in a non-test impl of the spec; make helpers private |
 | `V0108` | Unproven integer overflow | Add tight `req` bounds or use `+%` / `+|` / `+?` |
 | `V0201` | Vacuous precondition | Fix contradictory `req` clauses |
 | `V0301` | Verified function calls `@unverified` under `--strict` | Verify the callee or quarantine behind approved `[trust]` |

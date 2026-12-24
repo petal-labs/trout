@@ -254,3 +254,29 @@ fn a_spec_function_missing_from_its_impl_is_unproven() {
         assert_eq!(f.obligations[0].kind, "spec_member_missing", "{f:?}");
     }
 }
+
+/// Completeness is driven by the specs: a spec whose impl is renamed, deleted or marked
+/// `@test` keeps its contract and is reported unproven.
+#[test]
+fn a_spec_without_a_non_test_impl_is_unproven() {
+    for rest in [
+        "impl pol_renamed {\n    pub fn f(x: i64) -> i64 {\n        1\n    }\n}\n",
+        "",
+        "@test\nimpl pol {\n    pub fn f(x: i64) -> i64 {\n        1\n    }\n}\n",
+    ] {
+        let reports = verify_workspace(
+            &[parse_source(&format!("{POL}{rest}")).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let f = report(&reports, "pol::f");
+        assert!(!f.overall.is_proven(), "{rest}\n{f:?}");
+        assert_eq!(f.obligations[0].kind, "spec_member_missing", "{f:?}");
+        assert_eq!(f.obligations[0].code, "V0403", "{f:?}");
+        assert_eq!(
+            reports.iter().filter(|r| r.symbol == "pol::f").count(),
+            1,
+            "{reports:?}"
+        );
+    }
+}

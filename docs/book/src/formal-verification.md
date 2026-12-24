@@ -112,4 +112,4 @@ trout spec lock --manifest trout.toml -o trout.lock.spec
 trout verify --lock-baseline trout.lock.spec --manifest trout.toml
 ```
 
-An impl of a spec is always verified against the spec's contract, never against its own signature. A spec function that the impl omits or renames, and a `pub` impl member that the spec does not declare, are reported as unproven (`V0402`). A private impl member is a helper and is verified against its own contract.
+An impl of a spec is always verified against the spec's contract, never against its own signature. Every function a spec declares must be implemented by a non-test impl of it: a spec function that no impl implements (the impl omitted, renamed, deleted or marked `@test`, or the spec has no impl at all) is reported unproven, as is a `pub` impl member that the spec does not declare (`V0403`). A private impl member is a helper and is verified against its own contract. There is no interface-only spec: a spec with no implementation does not verify.

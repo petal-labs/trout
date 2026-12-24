@@ -94,6 +94,9 @@ fn verify_workspace_filtered(
     let files = non_test.as_slice();
 
     let mut reports = Vec::new();
+    // (spec, function) pairs some non-test impl implements, and spec gaps reported so far.
+    let mut implemented: std::collections::BTreeSet<(String, String)> = Default::default();
+    let mut gaps_reported: std::collections::BTreeSet<String> = Default::default();
     for f in files {
         for item in &f.items {
             if trout_check::verifier_skips(&item.attrs) {
@@ -125,6 +128,7 @@ fn verify_workspace_filtered(
                             );
                             if !implemented {
                                 let qname = format!("{sp_name}::{name}");
+                                gaps_reported.insert(qname.clone());
                                 reports.push(spec_gap_report(
                                     &qname,
                                     &sp_name,
@@ -133,6 +137,13 @@ fn verify_workspace_filtered(
                                     format!("spec `{sp_name}` declares `{name}`, but this impl of it does not implement it"),
                                 ));
                             }
+                        }
+                    }
+                    // Test code is already stripped: an `@unverified` member still
+                    // implements its spec function (as trusted code).
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(decl) = &m.kind {
+                            implemented.insert((sp_name.clone(), decl.sig.name.clone()));
                         }
                     }
                     for m in &imp.members {
@@ -180,6 +191,26 @@ fn verify_workspace_filtered(
         }
     }
 
+    // Completeness is driven by the specs, not the impls: a spec function that no non-test
+    // impl implements (its impl renamed, deleted or marked `@test`) keeps its contract.
+    for (spec, names) in &spec_fns {
+        for name in names {
+            let qname = format!("{spec}::{name}");
+            if implemented.contains(&(spec.clone(), name.clone())) || gaps_reported.contains(&qname)
+            {
+                continue;
+            }
+            gaps_reported.insert(qname.clone());
+            reports.push(spec_gap_report(
+                &qname,
+                spec,
+                &lock,
+                "spec_member_missing",
+                format!("spec `{spec}` declares `{name}`, but no non-test impl implements it"),
+            ));
+        }
+    }
+
     reports
 }
 
@@ -201,7 +232,7 @@ fn spec_gap_report(
         symbol: qname.to_string(),
         spec_closure_hash: lock.spec_closures[spec].clone(),
         obligations: vec![ObligationResult {
-            code: "V0402",
+            code: "V0403",
             kind,
             message: format!("Verification inconclusive for `{qname}`: {detail}."),
             span: Span::default(),
