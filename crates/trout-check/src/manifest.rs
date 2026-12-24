@@ -401,13 +401,20 @@ impl TroutManifest {
                                     format!("invalid section [{hdr}]"),
                                 ));
                             }
-                            pending_ffi
-                                .entry(name.to_string())
-                                .or_insert_with(|| RawFfiBuilder {
+                            if pending_ffi.contains_key(name) {
+                                return Err(manifest_error(
+                                    line_no,
+                                    format!("duplicate table [ffi.{name}]"),
+                                ));
+                            }
+                            pending_ffi.insert(
+                                name.to_string(),
+                                RawFfiBuilder {
                                     name: name.to_string(),
                                     line: line_no,
                                     ..RawFfiBuilder::default()
-                                });
+                                },
+                            );
                         }
                     }
                 }
@@ -678,8 +685,10 @@ fn toml_key(raw: &str, line: usize) -> Result<String, ManifestError> {
     Ok(raw.to_string())
 }
 
-/// A section header with a quoted last segment unquoted, so `[dependencies."foo"]` names
-/// the same subtable as `[dependencies.foo]`.
+/// The canonical name of a section header: a subtable's last segment trimmed and unquoted,
+/// so `[dependencies."foo"]` and `[dependencies. foo ]` name the same subtable as
+/// `[dependencies.foo]`. Duplicate-table detection, duplicate-key detection and the
+/// pending builders are all keyed on this name.
 fn normalize_header(hdr: &str, line: usize) -> Result<String, ManifestError> {
     for prefix in [
         "workspace.dependencies.",
@@ -688,11 +697,7 @@ fn normalize_header(hdr: &str, line: usize) -> Result<String, ManifestError> {
         "ffi.",
     ] {
         if let Some(rest) = hdr.strip_prefix(prefix) {
-            let rest = rest.trim();
-            if rest.starts_with('"') || rest.starts_with('\'') {
-                return Ok(format!("{prefix}{}", toml_key(rest, line)?));
-            }
-            return Ok(hdr.to_string());
+            return Ok(format!("{prefix}{}", toml_key(rest, line)?));
         }
     }
     Ok(hdr.to_string())
@@ -711,13 +716,21 @@ fn ensure_subtable_dep(
             format!("invalid dependency section [{section}.{rest}]"),
         ));
     }
-    pending
-        .entry((section.to_string(), alias.to_string()))
-        .or_insert_with(|| RawDepBuilder {
+    let key = (section.to_string(), alias.to_string());
+    if pending.contains_key(&key) {
+        return Err(manifest_error(
+            line,
+            format!("duplicate table [{section}.{alias}]"),
+        ));
+    }
+    pending.insert(
+        key,
+        RawDepBuilder {
             alias: alias.to_string(),
             line,
             ..RawDepBuilder::default()
-        });
+        },
+    );
     Ok(())
 }
 
@@ -1334,6 +1347,37 @@ mod tests {
             let err = TroutManifest::parse_toml(&format!("{base}{dup}")).unwrap_err();
             assert!(err.message.contains("duplicate"), "{dup}: {err}");
         }
+    }
+
+    #[test]
+    fn whitespace_in_subtable_headers_names_the_same_table() {
+        let base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
+        let ffi = "lib = \"z\"\nkind = \"dylib\"\n";
+        for dup in [
+            "[dependencies. foo]\npath = \"../a\"\n\n[dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[dependencies.foo ]\npath = \"../a\"\n\n[dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[dev-dependencies.  foo]\npath = \"../a\"\n\n[dev-dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[workspace.dependencies. foo]\npath = \"../a\"\n\n\
+             [workspace.dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[dependencies. \"foo\"]\npath = \"../a\"\n\n[dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            format!("[ffi. z]\n{ffi}\n[ffi.z]\n{ffi}"),
+            format!("[ffi.z ]\n{ffi}\n[ffi.z]\n{ffi}"),
+            format!("[ffi. 'z']\n{ffi}\n[ffi.z]\n{ffi}"),
+        ] {
+            let err = TroutManifest::parse_toml(&format!("{base}{dup}")).unwrap_err();
+            assert!(err.message.contains("duplicate"), "{dup}: {err}");
+        }
+        let m = TroutManifest::parse_toml(&format!(
+            "{base}[dependencies. foo ]\npath = \"../a\"\n\n[ffi. z ]\n{ffi}"
+        ))
+        .unwrap();
+        assert_eq!(m.dependencies["foo"].alias, "foo");
+        assert!(m.ffi_libs.contains_key("z"));
     }
 
     #[test]
