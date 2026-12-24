@@ -50,6 +50,9 @@ impl Child {
 }
 
 use std::io::{self, Write};
+
+// The scalar C ABI can embed these helpers without loading a host-services object.
+#[inline]
 pub fn write_line(bytes: &[u8]) {
     let mut out = io::stdout().lock();
     if out
@@ -61,12 +64,14 @@ pub fn write_line(bytes: &[u8]) {
     }
 }
 
+#[inline]
 pub fn print_i64(value: i64) {
     if writeln!(io::stdout().lock(), "{value}").is_err() {
         std::process::exit(1);
     }
 }
 /// Format with six significant digits, as in C's default `%g` conversion.
+#[inline]
 pub fn format_f64(value: f64) -> String {
     if value.is_nan() {
         return if value.is_sign_negative() {
@@ -96,6 +101,7 @@ pub fn format_f64(value: f64) -> String {
     }
 }
 
+#[inline]
 pub fn print_f64(value: f64) {
     write_line(format_f64(value).as_bytes());
 }
@@ -116,6 +122,7 @@ pub fn trap(_code: i64) -> ! {
     core::arch::wasm32::unreachable()
 }
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline]
 pub fn trap(code: i64) -> ! {
     let reason = match code {
         100 => "assertion failed",
