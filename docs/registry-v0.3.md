@@ -799,8 +799,10 @@ but its test items must not be `pub` (`E0177`).
 
 ### Cache and state
 
-Everything lives under `<cache>/registry/`, where `<cache>` is `TROUT_CACHE_DIR`,
-otherwise `~/.trout/cache`:
+Everything lives under `<cache>/registry/`. `<cache>` is `--cache-dir` (on commands that
+accept it), else `TROUT_CACHE_DIR`, else `~/.trout/cache` (under `HOME`, or `USERPROFILE`).
+If that directory cannot be created, `<cache>` is `trout-cache` in the system temporary
+directory:
 
 | Path | Contents |
 | --- | --- |
@@ -829,7 +831,8 @@ and the blob store. If the workspace has a vendored feed (`vendor/registry/trout
 that feed is imported first. Each document is verified from the anchor as an online fetch
 would be, except for expiry. A vendored document no newer than the cached state is
 skipped, so a newer cached root, and its revocations, still apply. Records, bundles and
-blobs are imported by digest.
+blobs are imported by digest. Only the default `<workspace root>/vendor/registry/trout-public/`
+is imported: a tree written with `trout vendor -o elsewhere/` is not.
 
 Offline, revocation is known only as of the newest root available locally. Before the
 first registry package is used, the run says which one:
@@ -890,7 +893,7 @@ refuse a directory name that is not a valid package name, and suggest a valid on
 | `E0178` | Verification needs cvc5 and none is installed. |
 | `E0179` | Grants are missing; the review and the `re-run with:` line follow. |
 | `E0318` | Non-test code references a test item. |
-| `E0520` | The archive's tree hash, manifest name, version or edges differ from the record; at admission also a `[workspace]` table or a non-registry dependency. |
+| `E0520` | The archive's tree hash, manifest name, version or edges differ from the record, or the archive manifest has a dependency that is not on the record's registry; at admission also a `[workspace]` table or a non-registry dev-dependency. |
 | `L0201` | A `vendor.toml` registry pin disagrees with `trout.lock`. |
 | `E0149` | An invalid package name, or a malformed grant flag. |
 
@@ -915,7 +918,7 @@ Consumption (§10) is covered by `crates/trout-registry/tests/consume.rs`,
 They use fixture feeds served through `TROUT_REGISTRY_ORIGIN` as a local directory, so no
 test needs the network. The cases include the MVS example above, a changed archive byte, a
 stripped or modified declared bundle, a record signed by the wrong identity, a modified
-dependency edge, an inconsistent effect summary, a refuted or unknown obligation, a
+dependency edge, an inconsistent effect summary, a refuted obligation, an obligation that needs cvc5 when none is installed (`E0178`), a
 transitive `Net` escalation, unapproved FFI and `@unverified`, a revoked locked version, and
 a yanked locked version, which succeeds. Each failing case leaves `trout.lock`,
 `trout.toml` and the source cache unchanged and removes its staging directory.

@@ -169,6 +169,7 @@ fn test_counter_and_pool() {
 Trout packages have **zero build scripts**, **deterministic Minimal Version Selection (MVS)** via `trout.lock`, and **default-deny ambient capabilities**:
 
 - Dependencies are pure by default. Any ambient effect (`Net`, `FS`, `IO`, `Env`, `Clock`, `Rand`, `Mem`, `Async`, `FFI`) used by a dependency triggers `E0317` unless the root `trout.toml` explicitly grants it via `allow_effects = [...]`.
+- A version-only dependency (`name = "1.2.0"`) comes from the signed `trout:public` registry and is accepted only after local checking and verification. Missing grants refuse `trout add`/`trout update` with a review; grant them explicitly with `--allow <pkg>:<Effect>`, `--trust-ffi <pkg>` or `--trust-unverified <pkg>`. Registry diagnostics are `E0170`–`E0179` (see `docs/registry-v0.3.md` §10).
 - Transitive dependencies cannot widen capabilities beyond what the root manifest grants.
 - Native C FFI (`trusted extern "C"` or `[ffi]` descriptors) and `@unverified` dependency functions require explicit `[trust]` approval in the root `trout.toml` (`L0102`).
 - Use `trout add <name> --path <dir>` (or `--git <url> --rev <sha>`), `trout fetch --locked`, and `trout vendor` for offline/air-gapped builds.
@@ -190,6 +191,7 @@ Trout packages have **zero build scripts**, **deterministic Minimal Version Sele
 | `E0315` | `.await` or `async scope` without `! Async` | Add `! Async` to function effects |
 | `E0316` | Missing system effect or `move` on linear handle | Add required `! Net`/`! FS`/`! IO`/`! Clock`/`! Rand`/`! Env` or pass `move h` |
 | `E0317` | Dependency capability denied | Grant minimal `allow_effects` in root `trout.toml` or remove side effect |
+| `E0318` | Non-test code references an `@test`/`@sim_test` item | Move the use into test code or make the item non-test |
 | `V0108` | Unproven integer overflow | Add tight `req` bounds or use `+%` / `+|` / `+?` |
 | `V0201` | Vacuous precondition | Fix contradictory `req` clauses |
 | `V0301` | Verified function calls `@unverified` under `--strict` | Verify the callee or quarantine behind approved `[trust]` |
