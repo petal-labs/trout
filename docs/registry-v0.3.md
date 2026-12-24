@@ -865,8 +865,9 @@ registry package, these pins act as the lock. A `vendor.toml` pin that disagrees
 `trout.lock` is refused as tampered (`L0201`).
 
 The new vendor directory is staged under `<workspace>/target/` (or beside the output
-directory when it is outside the workspace), then replaces `vendor/`. A failed vendor
-leaves `trout.lock` and `vendor/` unchanged.
+directory when it is outside the workspace), then replaces `vendor/`. A `target` that is
+not a real directory of the workspace (for example a symlink) is refused with `E0150`. A
+failed vendor leaves `trout.lock` and `vendor/` unchanged.
 
 On a clean machine with no network and an empty cache, these succeed from vendored
 material: `trout fetch --locked --offline`, `trout verify --locked --offline` (with cvc5

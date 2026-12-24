@@ -1224,7 +1224,8 @@ impl Drop for VendorStage {
 }
 
 /// The directory a vendor stage and the moved-aside old directory are created in:
-/// `<workspace>/target/` (created if missing) when `vendor_dir` is inside the workspace,
+/// `<workspace>/target/` (created if missing; E0150 unless it is a real directory of the
+/// workspace) when `vendor_dir` is inside the workspace,
 /// since `target/` is excluded from every tree hash and copy at any depth and is normally
 /// on the filesystem of `<workspace>/vendor`; else the parent of `vendor_dir`, the
 /// directory the caller chose to write into.
@@ -1240,13 +1241,38 @@ fn scratch_dir(ws_root: &Path, vendor_dir: &Path) -> Result<PathBuf, ManifestErr
     let parent = parent
         .canonicalize()
         .map_err(|e| failed("locating", parent, e))?;
-    if parent.starts_with(ws_root) {
-        let target = ws_root.join("target");
-        fs::create_dir_all(&target).map_err(|e| failed("creating", &target, e))?;
-        Ok(target)
-    } else {
-        Ok(parent)
+    let ws_root = ws_root
+        .canonicalize()
+        .map_err(|e| failed("locating", ws_root, e))?;
+    if !parent.starts_with(&ws_root) {
+        return Ok(parent);
     }
+    // `target` must be a real directory of the workspace: a cloned repository can ship
+    // `target` as a symlink to anywhere, and the stage is created, renamed into and
+    // removed there.
+    let target = ws_root.join("target");
+    let not_a_dir = || ManifestError {
+        code: "E0150",
+        message: format!(
+            "refusing to vendor: `{}` is not a directory of the workspace (a symlink or a file)",
+            target.display()
+        ),
+    };
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err(not_a_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&target).map_err(|e| failed("creating", &target, e))?;
+        }
+        Err(e) => return Err(failed("inspecting", &target, e)),
+    }
+    let canonical = target
+        .canonicalize()
+        .map_err(|e| failed("locating", &target, e))?;
+    if canonical != target {
+        return Err(not_a_dir());
+    }
+    Ok(canonical)
 }
 
 /// A `vendor.toml` string: quoted, with backslashes and `"` escaped. Control characters are refused,

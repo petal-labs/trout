@@ -1235,6 +1235,46 @@ fn vendor_staging_is_under_target_and_outside_every_tree_hash() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// A cloned workspace may ship `target` as a symlink to anywhere: vendoring refuses it
+/// (`E0150`) and creates, renames or removes nothing outside the workspace.
+#[cfg(unix)]
+#[test]
+fn vendor_refuses_a_symlinked_target() {
+    let base = fresh_temp_dir("stage_symlink");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("leaf"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let elsewhere = base.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, ws.join("target")).unwrap();
+    let opts = ResolveOptions::default();
+    let err = vendor_workspace(&ws, None, &opts).unwrap_err();
+    assert_eq!(err.code, "E0150", "{}", err.message);
+    assert!(err.message.contains("target"), "{}", err.message);
+    let left: Vec<_> = fs::read_dir(&elsewhere).unwrap().collect();
+    assert!(left.is_empty(), "created outside the workspace: {left:?}");
+    assert!(!ws.join("vendor").exists());
+
+    // A dangling symlink is refused too, and never followed to create its target.
+    fs::remove_file(ws.join("target")).unwrap();
+    let missing = base.join("missing");
+    std::os::unix::fs::symlink(&missing, ws.join("target")).unwrap();
+    let err = vendor_workspace(&ws, None, &opts).unwrap_err();
+    assert_eq!(err.code, "E0150", "{}", err.message);
+    assert!(!missing.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
 /// A path or git entry's `dir` in vendor.toml must name one directory inside `vendor/`.
 #[test]
 fn vendored_dir_outside_vendor_is_refused() {
