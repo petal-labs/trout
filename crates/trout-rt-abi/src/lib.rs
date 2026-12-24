@@ -2,43 +2,40 @@
 mod memory;
 mod scope;
 
-use std::ffi::{CStr, c_char, c_int};
-use trout_runtime::compiled_abi::{self, write_line};
+use trout_runtime::compiled_abi;
+use trout_runtime::standard_io::{ReplayResult, process};
 
-unsafe extern "C" {
-    fn snprintf(buf: *mut c_char, len: usize, format: *const c_char, ...) -> c_int;
-}
-
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn trout_rt_print_i64(value: i64) {
     compiled_abi::print_i64(value);
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn trout_rt_print_f64(value: f64) {
-    let mut buf = [0u8; 64];
-    // SAFETY: snprintf receives the buffer's size and one double for the fixed %g conversion.
-    let len = unsafe { snprintf(buf.as_mut_ptr().cast(), buf.len(), c"%.6g".as_ptr(), value) };
-    compiled_abi::print_buffer(&buf, len);
+    compiled_abi::print_f64(value);
 }
 
 /// # Safety
 /// A non-null pointer must refer to a readable NUL-terminated string for this call.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn trout_rt_print_str(text: *const c_char) {
+pub unsafe extern "C" fn trout_rt_print_str(text: *const std::ffi::c_char) {
     if text.is_null() {
         trout_rt_trap(100);
     }
     // SAFETY: the caller supplies a terminated string, and the borrow ends before returning.
-    write_line(unsafe { CStr::from_ptr(text) }.to_bytes());
+    compiled_abi::write_line(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes());
 }
 
 /// # Safety
 /// For positive lengths, data must reference that many readable bytes for the call.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_print_bytes(data: *const u8, len: i64) {
     // SAFETY: the caller guarantees the lifetime and extent of this borrow.
-    write_line(unsafe { byte_slice(data, len) });
+    compiled_abi::write_line(unsafe { byte_slice(data, len) });
 }
 
 /// # Safety
@@ -46,16 +43,15 @@ pub unsafe extern "C" fn trout_rt_print_bytes(data: *const u8, len: i64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_utf8(data: *const u8, len: i64) -> i64 {
     // SAFETY: this call only reads the caller-owned slice.
-    std::str::from_utf8(unsafe { byte_slice(data, len) })
-        .is_ok()
-        .into()
+    let bytes = unsafe { byte_slice(data, len) };
+    std::str::from_utf8(bytes).is_ok().into()
 }
 
 unsafe fn byte_slice<'a>(data: *const u8, len: i64) -> &'a [u8] {
     if len == 0 {
         return &[];
     }
-    if data.is_null() || len < 0 {
+    if data.is_null() || !(0..=isize::MAX as i64).contains(&len) {
         trout_rt_trap(100);
     }
     // SAFETY: the caller guarantees len initialized bytes, and len fits isize on supported targets.
@@ -81,7 +77,6 @@ pub extern "C" fn trout_rt_float(op: i64, a: f64, b: f64, c: f64) -> f64 {
     trout_runtime::standard::float(op, a, b, c)
 }
 
-use trout_runtime::standard_io::{ReplayResult, process};
 /// # Safety
 /// The buffer must contain len readable bytes. The owner is an opaque identity.
 #[unsafe(no_mangle)]
@@ -102,7 +97,7 @@ pub unsafe extern "C" fn trout_rt_input(
 pub unsafe extern "C" fn trout_rt_output(op: i64, data: *mut u8, len: i64, arg: i64) -> i64 {
     let buf = if len == 0 {
         &mut []
-    } else if len < 0 || data.is_null() {
+    } else if !(0..=isize::MAX as i64).contains(&len) || data.is_null() {
         return -1;
     } else {
         // SAFETY: lowering accepts only a live mutable Bytes view of this extent.
@@ -111,8 +106,8 @@ pub unsafe extern "C" fn trout_rt_output(op: i64, data: *mut u8, len: i64, arg: 
     process(|p| p.output(op, buf, arg))
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_release_files(owner: *const u8, extent: usize) {
-    process(|p| p.release(owner as usize, extent));
+pub extern "C" fn trout_rt_release_files(owner: *const u8, extent: i64) {
+    process(|p| p.release(owner as usize, usize::try_from(extent).unwrap_or(0)));
 }
 
 #[unsafe(no_mangle)]
