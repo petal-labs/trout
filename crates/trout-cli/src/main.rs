@@ -387,7 +387,11 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
                 }
             }
         }
-        if !expected_syms.is_empty() {
+        // A spec gap is never proven, so never cached: with one, the cache cannot answer
+        // and the whole workspace is verified (a gap's symbol may also name a cached
+        // implementation of the same spec elsewhere, so it is not looked up).
+        let gaps = trout_verify::spec_gaps(&files);
+        if !expected_syms.is_empty() && gaps.is_empty() {
             let mut cached_reports = Vec::with_capacity(expected_syms.len());
             let mut all_hit = true;
             for (sym, shash) in &expected_syms {

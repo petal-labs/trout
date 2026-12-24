@@ -281,3 +281,41 @@ fn scaffolds_refuse_directory_names_that_are_not_package_names() {
     assert_eq!(std::fs::read_dir(&init_dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A warm proof cache never hides a spec gap: a spec function without a non-test
+/// implementation fails `verify` on every run, cold or warm.
+#[test]
+fn warm_proof_cache_never_hides_a_spec_gap() {
+    let base = std::env::temp_dir().join(format!("trout_p8_gap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("app/src")).unwrap();
+    let manifest = base.join("app/trout.toml");
+    std::fs::write(
+        &manifest,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("app/src/main.tr"),
+        "spec pol {\n    pub fn f(x: i64) -> i64\n      ens ret >= 1\n}\n\n\
+         pub fn g() -> i64 {\n    1\n}\n",
+    )
+    .unwrap();
+    let cache_dir = base.join("disk_cache");
+    for run in ["cold", "warm"] {
+        let out = Command::new(trout_bin())
+            .args([
+                "verify",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{run} verify passed:\n{stdout}");
+        assert!(stdout.contains("pol::f -> unknown"), "{run}:\n{stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

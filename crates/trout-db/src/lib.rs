@@ -395,8 +395,9 @@ impl TroutDb {
 
     fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
         let mut h = Sha256::new();
-        // v2 verdicts could omit preconditions on non-generic calls.
-        h.update(b"trout-sym-proof-v3\0");
+        // v2 verdicts could omit preconditions on non-generic calls; v3 verdicts could
+        // verify a spec impl against its own signature or a test member as a callee.
+        h.update(b"trout-sym-proof-v4\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());

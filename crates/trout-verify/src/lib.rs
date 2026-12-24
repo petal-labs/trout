@@ -59,8 +59,6 @@ fn verify_workspace_filtered(
     let mut spec_sigs: BTreeMap<(String, String), (FnSig, String)> = BTreeMap::new();
     let mut bare_spec_sigs: BTreeMap<String, (FnSig, String)> = BTreeMap::new();
     let mut indexed_specs: std::collections::BTreeSet<String> = Default::default();
-    // Each spec's function names, to report the ones an impl of it omits.
-    let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in files {
         for item in &f.items {
             if let TopItemKind::Spec(sp) = &item.kind {
@@ -73,10 +71,6 @@ fn verify_workspace_filtered(
                 for m in &sp.members {
                     if let SpecMemberKind::FnSig(sig) = &m.kind {
                         indexed_specs.insert(sname.clone());
-                        spec_fns
-                            .entry(sname.clone())
-                            .or_default()
-                            .push(sig.name.clone());
                         spec_sigs.insert(
                             (sname.clone(), sig.name.clone()),
                             (sig.clone(), shash.clone()),
@@ -90,13 +84,11 @@ fn verify_workspace_filtered(
 
     // Non-test code is verified against non-test code only: test code is stripped from
     // non-test builds, so it must never serve as a callee.
+    let all_files = files;
     let non_test = trout_check::strip_test_items(files);
     let files = non_test.as_slice();
 
     let mut reports = Vec::new();
-    // (spec, function) pairs some non-test impl implements, and spec gaps reported so far.
-    let mut implemented: std::collections::BTreeSet<(String, String)> = Default::default();
-    let mut gaps_reported: std::collections::BTreeSet<String> = Default::default();
     for f in files {
         for item in &f.items {
             if trout_check::verifier_skips(&item.attrs) {
@@ -119,33 +111,6 @@ fn verify_workspace_filtered(
                 TopItemKind::Impl(imp) => {
                     let sp_name = imp.path.display_str();
                     let spec_locked = lock.spec_closures.contains_key(&sp_name);
-                    if spec_locked {
-                        // Every function of the spec must be implemented here: an omitted
-                        // or renamed one keeps its contract and is reported unproven.
-                        for name in spec_fns.get(&sp_name).into_iter().flatten() {
-                            let implemented = imp.members.iter().any(
-                                |m| matches!(&m.kind, ImplMemberKind::Fn(d) if d.sig.name == *name),
-                            );
-                            if !implemented {
-                                let qname = format!("{sp_name}::{name}");
-                                gaps_reported.insert(qname.clone());
-                                reports.push(spec_gap_report(
-                                    &qname,
-                                    &sp_name,
-                                    &lock,
-                                    "spec_member_missing",
-                                    format!("spec `{sp_name}` declares `{name}`, but this impl of it does not implement it"),
-                                ));
-                            }
-                        }
-                    }
-                    // Test code is already stripped: an `@unverified` member still
-                    // implements its spec function (as trusted code).
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(decl) = &m.kind {
-                            implemented.insert((sp_name.clone(), decl.sig.name.clone()));
-                        }
-                    }
                     for m in &imp.members {
                         if trout_check::verifier_skips(&m.attrs) {
                             continue;
@@ -191,27 +156,99 @@ fn verify_workspace_filtered(
         }
     }
 
-    // Completeness is driven by the specs, not the impls: a spec function that no non-test
-    // impl implements (its impl renamed, deleted or marked `@test`) keeps its contract.
-    for (spec, names) in &spec_fns {
-        for name in names {
-            let qname = format!("{spec}::{name}");
-            if implemented.contains(&(spec.clone(), name.clone())) || gaps_reported.contains(&qname)
-            {
-                continue;
-            }
-            gaps_reported.insert(qname.clone());
-            reports.push(spec_gap_report(
-                &qname,
-                spec,
-                &lock,
-                "spec_member_missing",
-                format!("spec `{spec}` declares `{name}`, but no non-test impl implements it"),
-            ));
-        }
-    }
+    reports.extend(spec_gaps(all_files).into_iter().map(|gap| {
+        spec_gap_report(
+            &gap.symbol,
+            &gap.spec,
+            &lock,
+            "spec_member_missing",
+            gap.detail,
+        )
+    }));
 
     reports
+}
+
+/// A spec function without a non-test implementation, reported as `symbol`
+/// (`<spec>::<function>`) under the spec's closure hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecGap {
+    pub symbol: String,
+    pub spec: String,
+    pub detail: String,
+}
+
+/// Every spec function that a non-test impl does not implement: one that an impl of its
+/// spec omits, or that no non-test impl implements at all (the impl renamed, deleted or
+/// marked `@test`, or never written). Completeness is driven by the specs, not by the
+/// impls. Each symbol is reported once. Used by the verifier and by every cached
+/// verification path, so a warm cache can never hide a gap.
+pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
+    let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in files.iter().flat_map(|f| &f.items) {
+        if let TopItemKind::Spec(sp) = &item.kind {
+            for m in &sp.members {
+                if let SpecMemberKind::FnSig(sig) = &m.kind {
+                    spec_fns
+                        .entry(sp.path.display_str())
+                        .or_default()
+                        .push(sig.name.clone());
+                }
+            }
+        }
+    }
+    let mut gaps = Vec::new();
+    let mut reported = std::collections::BTreeSet::new();
+    let mut implemented = std::collections::BTreeSet::new();
+    // Test code is stripped; `@unverified` impls and members still implement their spec
+    // functions (as trusted code).
+    let non_test = trout_check::strip_test_items(files);
+    for item in non_test.iter().flat_map(|f| &f.items) {
+        let TopItemKind::Impl(imp) = &item.kind else {
+            continue;
+        };
+        let spec = imp.path.display_str();
+        let members: Vec<&str> = imp
+            .members
+            .iter()
+            .filter_map(|m| match &m.kind {
+                ImplMemberKind::Fn(d) => Some(d.sig.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for name in spec_fns.get(&spec).into_iter().flatten() {
+            let symbol = format!("{spec}::{name}");
+            if !members.contains(&name.as_str()) && reported.insert(symbol.clone()) {
+                gaps.push(SpecGap {
+                    symbol,
+                    spec: spec.clone(),
+                    detail: format!(
+                        "spec `{spec}` declares `{name}`, but this impl of it does not implement it"
+                    ),
+                });
+            }
+        }
+        for name in members {
+            implemented.insert((spec.clone(), name.to_string()));
+        }
+    }
+    for (spec, names) in &spec_fns {
+        for name in names {
+            let symbol = format!("{spec}::{name}");
+            if !implemented.contains(&(spec.clone(), name.clone()))
+                && reported.insert(symbol.clone())
+            {
+                gaps.push(SpecGap {
+                    symbol,
+                    spec: spec.clone(),
+                    detail: format!(
+                        "spec `{spec}` declares `{name}`, but no non-test impl implements it"
+                    ),
+                });
+            }
+        }
+    }
+    gaps
 }
 
 /// A non-proven report for a gap between a locked spec and its impl: a spec function the
