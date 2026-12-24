@@ -802,7 +802,7 @@ but its test items must not be `pub` (`E0177`). Every callable is defined once w
 a call or a verdict picks one definition by name, test code included (`E0319`): top-level
 functions, `trusted extern` functions, a type's members, and receiverless impl functions
 called by one path (`S::new` in two `impl S` blocks). Receiverless functions of one name on
-different types (`S::new`, `T::new`) are distinct. A test member that shadows a method would
+different types (`S::new`, `T::new`) are distinct, and a call by their shared bare name alone is refused. A test member that shadows a method would
 otherwise lend its unverified contract to callers of the method the build runs.
 
 ### Cache and state
