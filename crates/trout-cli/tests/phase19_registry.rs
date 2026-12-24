@@ -2159,3 +2159,44 @@ fn json_reports_grant_flag_errors_in_the_failure_shape() {
         assert!(!lock_path(&manifest).exists());
     }
 }
+
+#[test]
+fn quoted_capability_key_is_in_force_for_the_review_and_the_checker() {
+    if skip_in_release("quoted_capability_key_is_in_force_for_the_review_and_the_checker") {
+        return;
+    }
+    let base = fresh_dir("review-quoted");
+    let reg = write_registry(&non_leaf_fixture(None, &[]), &base);
+    let manifest = write_plain_app(&base);
+    let mut toml = fs::read_to_string(&manifest).unwrap();
+    toml.push_str("\n[capabilities]\n\"trout-json-extra\" = [\"Net\"]\n");
+    fs::write(&manifest, &toml).unwrap();
+    let m = manifest.to_str().unwrap();
+    // Only the direct dependency's grant is missing: the quoted entry is in force.
+    let args = ["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert!(!err.contains("for `trout-json-extra`"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!(
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:Net"
+        )
+    );
+    let mut granted = args.to_vec();
+    granted.extend(["--allow", "trout-http:Net"]);
+    run_ok(
+        &granted,
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let after = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        after.contains("\"trout-json-extra\" = [\"Net\"]"),
+        "{after}"
+    );
+    assert!(
+        after.contains("trout-http = { version = \"0.3.0\", allow_effects = [\"Net\"] }"),
+        "{after}"
+    );
+}

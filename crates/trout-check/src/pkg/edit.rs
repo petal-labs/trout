@@ -163,13 +163,8 @@ pub fn grant_capabilities_in_toml(
     effects: &[String],
 ) -> Result<String, ManifestError> {
     let manifest = TroutManifest::parse_toml(src)?;
-    // The manifest parser keeps a quoted key's quotes; both spellings name `pkg`.
-    let current: Vec<String> = [pkg.to_string(), format!("\"{pkg}\""), format!("'{pkg}'")]
-        .iter()
-        .filter_map(|k| manifest.capabilities.get(k))
-        .flatten()
-        .cloned()
-        .collect();
+    // The parser reads `"pkg"`, `'pkg'` and `pkg` as one key; this is its single entry.
+    let current = manifest.capabilities.get(pkg).cloned().unwrap_or_default();
     set_table_key(
         src,
         "capabilities",
@@ -358,7 +353,41 @@ mod tests {
         );
         let m = TroutManifest::parse_toml(&out).unwrap();
         assert_eq!(m.capabilities["c"], vec!["FS", "Net"]);
-        // (The manifest parser accepts quoted keys only in `[capabilities]`.)
+        let src = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[trust]\n'ffi' = [\"z\"]\n";
+        let out = grant_trust_in_toml(src, false, &["a".into()]).unwrap();
+        assert!(out.ends_with("[trust]\nffi = [\"a\", \"z\"]\n"), "{out}");
+    }
+
+    /// A flag edit writes exactly what is in force plus what is flagged: the result never
+    /// grants an effect that was neither.
+    #[test]
+    fn grant_edits_add_only_flagged_effects_to_what_is_in_force() {
+        let base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
+        for caps in [
+            "[capabilities]\n\"c\" = [\"FS\"]\nd = [\"IO\"]\n",
+            "[capabilities]\n'c' = [\"FS\"] # note\n",
+            "[capabilities] # grants\nc = [\"FS\"]\n",
+            "",
+        ] {
+            let src = format!("{base}{caps}");
+            let before = TroutManifest::parse_toml(&src).unwrap();
+            let out = grant_capabilities_in_toml(&src, "c", &["Net".into()]).unwrap();
+            let after = TroutManifest::parse_toml(&out).unwrap();
+            let mut want: Vec<String> = before.capabilities.get("c").cloned().unwrap_or_default();
+            want.push("Net".into());
+            want.sort();
+            assert_eq!(after.capabilities["c"], want, "{caps}");
+            for (pkg, effs) in &before.capabilities {
+                if pkg != "c" {
+                    assert_eq!(&after.capabilities[pkg], effs, "{caps}");
+                }
+            }
+            assert_eq!(
+                after.capabilities.len(),
+                before.capabilities.len().max(1),
+                "{caps}"
+            );
+        }
     }
 
     #[test]

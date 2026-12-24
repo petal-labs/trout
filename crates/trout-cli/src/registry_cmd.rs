@@ -87,14 +87,18 @@ pub(crate) fn shown(text: &str) -> String {
 
 /// JSON text with every [`unsafe_char`] that JSON writers pass through raw (DEL, C1 and
 /// the Unicode separators and bidi controls; the kernel writer already escapes C0) written
-/// as a JSON `\uXXXX` escape. These characters can only occur inside string values, so the
+/// as a JSON `\uXXXX` escape (a surrogate pair above U+FFFF). These characters can only occur inside string values, so the
 /// parsed values stay exactly the same while the text is safe on a terminal or in a log.
 /// The canonical serializer for signed documents is untouched.
 pub(crate) fn json_terminal_safe(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         if unsafe_char(c) && c as u32 >= 0x20 {
-            out.push_str(&format!("\\u{:04x}", c as u32));
+            // Characters above U+FFFF are written as a UTF-16 surrogate pair, as JSON requires.
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
         } else {
             out.push(c);
         }
@@ -1092,7 +1096,7 @@ mod tests {
 
     #[test]
     fn json_terminal_safe_keeps_values_exact() {
-        let hostile = "a\u{7f}\u{85}\u{9b}\u{2028}\u{2029}\u{200e}\u{200f}\u{61c}\u{202a}\u{202e}\u{2066}\u{2069}\u{e9}\u{4e2d}\u{1b}\nz";
+        let hostile = "a\u{7f}\u{85}\u{9b}\u{2028}\u{2029}\u{200e}\u{200f}\u{61c}\u{202a}\u{202e}\u{2066}\u{2069}\u{e9}\u{4e2d}\u{1b}\u{e0041}\u{1d173}\u{feff}\nz";
         let mut o = BTreeMap::new();
         o.insert("v".to_string(), JsonVal::Str(hostile.to_string()));
         let json = json_terminal_safe(&JsonVal::Object(o).to_pretty_string());
@@ -1103,7 +1107,10 @@ mod tests {
         );
         assert_eq!(json.lines().count(), 3, "{json}");
         assert!(
-            json.contains("\\u007f") && json.contains("\\u202e"),
+            json.contains("\\u007f")
+                && json.contains("\\u202e")
+                && json.contains("\\udb40\\udc41")
+                && json.contains("\\ud834\\udd73"),
             "{json}"
         );
         let parsed = trout_lsp::json_rpc::parse_json(&json).unwrap();

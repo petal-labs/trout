@@ -1,7 +1,7 @@
 //! Package management CLI commands: `trout add`, `trout remove`, `trout update`,
 //! `trout fetch`, and `trout vendor` (all supporting structured `--json` output).
 
-use crate::grants::{GrantFlags, Reviewed, report_error, review_grants};
+use crate::grants::{GrantFlags, Reviewed, report_error, report_failure, review_grants};
 use crate::registry_accept::{
     Accepted, commit_manifest_and_lock, manifest_override, resolve_and_accept, write_lock,
 };
@@ -291,12 +291,15 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     let orig_toml = match fs::read_to_string(&manifest_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error reading `{}`: {e}", manifest_path.display());
+            report_failure(
+                json,
+                &format!("failed reading `{}`: {e}", manifest_path.display()),
+            );
             return ExitCode::FAILURE;
         }
     };
     if let Err(e) = TroutManifest::parse_toml(&orig_toml) {
-        eprintln!("error: {e}");
+        report_failure(json, &e.to_string());
         return ExitCode::FAILURE;
     }
 
@@ -307,7 +310,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     };
     let updated_toml = upsert_dependency_in_toml(&orig_toml, section, &spec);
     if let Err(e) = TroutManifest::parse_toml(&updated_toml) {
-        eprintln!("error: {e}");
+        report_failure(json, &e.to_string());
         return ExitCode::FAILURE;
     }
     let mut opts = ResolveOptions {
@@ -340,7 +343,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     let ws = match accept_manifest_edit(&manifest_path, &orig_toml, &updated_toml, opts) {
         Ok(ws) => ws,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -469,14 +472,17 @@ pub(crate) fn cmd_remove(args: &[String]) -> ExitCode {
     let orig_toml = match fs::read_to_string(&manifest_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error reading `{}`: {e}", manifest_path.display());
+            report_failure(
+                json,
+                &format!("failed reading `{}`: {e}", manifest_path.display()),
+            );
             return ExitCode::FAILURE;
         }
     };
     let (updated_toml, section) = match remove_dependency_from_toml(&orig_toml, &alias, dev) {
         Ok(pair) => pair,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -492,7 +498,7 @@ pub(crate) fn cmd_remove(args: &[String]) -> ExitCode {
     ) {
         Ok(ws) => ws,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -599,7 +605,10 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
     let orig_toml = match fs::read_to_string(&manifest_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error reading `{}`: {e}", manifest_path.display());
+            report_failure(
+                json,
+                &format!("failed reading `{}`: {e}", manifest_path.display()),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -635,7 +644,7 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
     let Accepted { ws, prev_lock } = match accepted {
         Ok(accepted) => accepted,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -755,7 +764,7 @@ pub(crate) fn cmd_fetch(args: &[String]) -> ExitCode {
     let ws = match resolved {
         Ok(ws) => ws,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };

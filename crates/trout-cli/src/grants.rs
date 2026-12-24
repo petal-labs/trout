@@ -291,6 +291,37 @@ pub fn report_error(json: bool, e: &ManifestError) {
     }
 }
 
+/// Reports a command failure whose text may quote package-derived strings: with `json`,
+/// as [`failure_json`] on stdout; otherwise as an escaped `error:` line on stderr.
+pub fn report_failure(json: bool, message: &str) {
+    if json {
+        print_json(&failure_json(message));
+    } else {
+        eprintln!("error: {}", shown(message));
+    }
+}
+
+/// The `--json` failure shape for `message`, its code taken from a leading `[Exxxx] ` or
+/// `[Lxxxx] ` (else `null`).
+fn failure_json(message: &str) -> JsonVal {
+    let split = message
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+        .filter(|(code, _)| code.starts_with('E') || code.starts_with('L'));
+    match split {
+        Some((code, text)) => error_json(code, text),
+        None => {
+            let JsonVal::Object(mut root) = error_json("", message) else {
+                unreachable!("error_json builds an object")
+            };
+            if let Some(JsonVal::Object(error)) = root.get_mut("error") {
+                error.insert("code".into(), JsonVal::Null);
+            }
+            JsonVal::Object(root)
+        }
+    }
+}
+
 fn sorted(v: &[String]) -> Vec<String> {
     let mut out = v.to_vec();
     out.sort();
@@ -643,6 +674,38 @@ mod tests {
             .parse(&["--trust-ffi".to_string()], &mut 0)
             .unwrap_err();
         assert!(err.message.contains("requires a package name"), "{err}");
+    }
+
+    #[test]
+    fn failures_carry_their_code_and_print_terminal_safe() {
+        let message = "[E0176] registry package `x\u{1b}[2K\u{202e}`: bad";
+        let json = json_terminal_safe(&failure_json(message).to_pretty_string());
+        assert!(
+            json.chars()
+                .all(|c| c == '\n' || !trout_registry::intake::is_display_unsafe(c)),
+            "{json}"
+        );
+        let doc = trout_lsp::json_rpc::parse_json(&json).unwrap();
+        let error = trout_lsp::json_rpc::json_obj_get(&doc, "error").unwrap();
+        let get = |k| trout_lsp::json_rpc::json_obj_get(error, k);
+        assert_eq!(
+            get("code").and_then(trout_lsp::json_rpc::json_str),
+            Some("E0176")
+        );
+        assert_eq!(
+            get("message").and_then(trout_lsp::json_rpc::json_str),
+            Some("registry package `x\u{1b}[2K\u{202e}`: bad")
+        );
+        let doc = failure_json("failed reading `x`");
+        let error = trout_lsp::json_rpc::json_obj_get(&doc, "error").unwrap();
+        assert_eq!(
+            trout_lsp::json_rpc::json_obj_get(error, "code"),
+            Some(&JsonVal::Null)
+        );
+        assert_eq!(
+            shown(message),
+            "[E0176] registry package `x\\u{1b}[2K\\u{202e}`: bad"
+        );
     }
 
     /// Every record-derived field is escaped: no control, line-separator, bidi or other

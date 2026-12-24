@@ -355,10 +355,16 @@ impl TroutManifest {
         let mut pending_ffi: BTreeMap<String, RawFfiBuilder> = BTreeMap::new();
 
         let statements = collect_logical_lines(src)?;
+        let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_tables: BTreeSet<String> = BTreeSet::new();
         for (line_no, line) in statements {
             if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let hdr = header.trim();
+                let hdr = normalize_header(header.trim(), line_no)?;
+                let hdr = hdr.as_str();
                 validate_section_header(hdr, line_no)?;
+                if !seen_tables.insert(hdr.to_string()) {
+                    return Err(manifest_error(line_no, format!("duplicate table [{hdr}]")));
+                }
                 section = hdr.to_string();
                 match hdr {
                     "package" => manifest.has_package = true,
@@ -410,8 +416,21 @@ impl TroutManifest {
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| manifest_error(line_no, "expected `key = value`"))?;
-            let key = key.trim();
+            // `"k"`, `'k'` and `k` are one key, as in TOML.
+            let key = toml_key(key, line_no)?;
+            let key = key.as_str();
             let value = value.trim();
+            if !seen_keys.insert((section.clone(), key.to_string())) {
+                let table = if section.is_empty() {
+                    "the top level".to_string()
+                } else {
+                    format!("[{section}]")
+                };
+                return Err(manifest_error(
+                    line_no,
+                    format!("duplicate key `{key}` in {table}"),
+                ));
+            }
 
             if let Some(alias) = section.strip_prefix("dependencies.") {
                 let b = pending_deps
@@ -613,6 +632,39 @@ fn validate_section_header(hdr: &str, line: usize) -> Result<(), ManifestError> 
         return Err(manifest_error(line, format!("unknown section [{hdr}]")));
     }
     Ok(())
+}
+
+/// A TOML key without its quotes: `"k"` (a basic string, escapes decoded), `'k'` (a
+/// literal string) or the bare `k` all name the same key.
+fn toml_key(raw: &str, line: usize) -> Result<String, ManifestError> {
+    let raw = raw.trim();
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        return parse_toml_string(raw, line);
+    }
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return Ok(raw[1..raw.len() - 1].to_string());
+    }
+    Ok(raw.to_string())
+}
+
+/// A section header with a quoted last segment unquoted, so `[dependencies."foo"]` names
+/// the same subtable as `[dependencies.foo]`.
+fn normalize_header(hdr: &str, line: usize) -> Result<String, ManifestError> {
+    for prefix in [
+        "workspace.dependencies.",
+        "dev-dependencies.",
+        "dependencies.",
+        "ffi.",
+    ] {
+        if let Some(rest) = hdr.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if rest.starts_with('"') || rest.starts_with('\'') {
+                return Ok(format!("{prefix}{}", toml_key(rest, line)?));
+            }
+            return Ok(hdr.to_string());
+        }
+    }
+    Ok(hdr.to_string())
 }
 
 fn ensure_subtable_dep(
@@ -1200,6 +1252,34 @@ mod tests {
             assert_eq!(error.code, "E0149");
             assert!(error.message.contains(&format!("trout.toml:{line}:")));
             assert!(error.message.contains(name), "{error}");
+        }
+    }
+
+    #[test]
+    fn quoted_keys_are_the_same_key_and_duplicates_are_refused() {
+        let base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
+        let m = TroutManifest::parse_toml(&format!(
+            "{base}[dependencies]\n\"dq\" = {{ path = \"../dq\" }}\n\n[dependencies.'sub']\npath = \"../sub\"\n\n\
+             [capabilities]\n\"c\" = [\"Net\"]\n'd' = [\"FS\"]\n\n[trust]\n\"ffi\" = [\"c\"]\n'unverified' = [\"d\"]\n"
+        ))
+        .unwrap();
+        assert!(m.dependencies.contains_key("dq") && m.dependencies.contains_key("sub"));
+        assert_eq!(m.capabilities["c"], vec!["Net"]);
+        assert_eq!(m.capabilities["d"], vec!["FS"]);
+        assert_eq!(m.trust_ffi, vec!["c"]);
+        assert_eq!(m.trust_unverified, vec!["d"]);
+
+        for dup in [
+            "[capabilities]\nc = [\"FS\"]\n\"c\" = [\"Net\"]\n",
+            "[capabilities]\n'c' = [\"FS\"]\nc = [\"Net\"]\n",
+            "[capabilities]\nc = [\"FS\"]\nc = [\"Net\"]\n",
+            "[trust]\nffi = [\"a\"]\n\"ffi\" = [\"b\"]\n",
+            "[dependencies]\n\"x\" = { path = \"../x\" }\nx = { path = \"../y\" }\n",
+            "[dependencies]\nx = { path = \"../x\" }\n\n[dependencies.\"x\"]\npath = \"../y\"\n",
+            "[capabilities]\nc = [\"FS\"]\n\n[capabilities]\nd = [\"Net\"]\n",
+        ] {
+            let err = TroutManifest::parse_toml(&format!("{base}{dup}")).unwrap_err();
+            assert!(err.message.contains("duplicate"), "{dup}: {err}");
         }
     }
 
