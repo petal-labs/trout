@@ -61,7 +61,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_certificate_lists_anchor_assumptions() {
+    fn anchor_assumptions_are_not_top_level() {
         let cert = r#"
         (assume a0 p)
         (assume a1 (not p))
@@ -73,8 +73,97 @@ mod tests {
         (step t3 (cl) :rule resolution :premises (t2 a2))
         "#;
         let checked = check_alethe_proof(cert).expect("anchor subproof must verify");
-        let expected = parse_sexprs("p (not p) q q").expect("formulas parse");
+        let expected = parse_sexprs("p (not p) q").expect("formulas parse");
         assert_eq!(checked.assumptions, expected);
+    }
+
+    fn assert_invalid_naming(cert: &str, id: &str) {
+        let err = check_alethe_proof(cert).expect_err("certificate must be rejected");
+        assert_eq!(err.reason, UnknownReason::CertificateInvalid);
+        assert!(
+            err.message.contains(&format!("`{id}`")),
+            "message must name `{id}`: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn anchor_assumption_cannot_be_cited_after_subproof() {
+        let cert = r#"
+        (assume a0 (<= x 10))
+        (anchor :step t2)
+        (assume h (>= x 11))
+        (step t1 (cl) :rule la_generic :premises (a0 h) :args (1 1))
+        (step t2 (cl (not (>= x 11))) :rule subproof :discharge (h))
+        (step t3 (cl) :rule la_generic :premises (a0 h) :args (1 1))
+        "#;
+        assert_invalid_naming(cert, "h");
+    }
+
+    #[test]
+    fn inner_step_cannot_be_cited_after_subproof() {
+        let cert = r#"
+        (assume a0 (<= x 10))
+        (anchor :step t2)
+        (assume h (>= x 11))
+        (step t1 (cl) :rule la_generic :premises (a0 h) :args (1 1))
+        (step t2 (cl (not (>= x 11))) :rule subproof :discharge (h))
+        (step t3 (cl) :rule contraction :premises (t1))
+        "#;
+        assert_invalid_naming(cert, "t1");
+    }
+
+    #[test]
+    fn discharge_must_name_only_the_anchors_assumptions() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h_sub q)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not p)) :rule subproof :discharge (a0))
+        (step t3 (cl) :rule resolution :premises (t2 a0))
+        "#;
+        assert_invalid_naming(cert, "a0");
+    }
+
+    #[test]
+    fn discharge_must_cover_all_anchor_assumptions() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h1 q)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h1))
+        (assume a2 q)
+        (step t3 (cl) :rule resolution :premises (t2 a2))
+        "#;
+        assert_invalid_naming(cert, "h2");
+    }
+
+    #[test]
+    fn valid_nested_subproof_still_accepted() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t4)
+        (assume h1 q)
+        (anchor :step t2)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not r)) :rule subproof :discharge (h2))
+        (step t3 (cl (not r)) :rule contraction :premises (t2))
+        (step t4 (cl (not q) (not r)) :rule subproof :discharge (h1))
+        (assume a2 q)
+        (assume a3 r)
+        (step t5 (cl) :rule resolution :premises (t4 a2 a3))
+        "#;
+        let checked = check_alethe_proof(cert).expect("nested subproof must verify");
+        let expected = parse_sexprs("p (not p) q r").expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
+        assert_eq!(checked.step_count, 5);
     }
 
     #[test]

@@ -53,8 +53,9 @@ pub struct CheckedCertificate {
     pub cert_hash: String,
     pub step_count: usize,
     pub assumption_count: usize,
-    /// Every `assume` formula in certificate order, after `:named` expansion. Includes
-    /// `assume`s inside `anchor` subproofs, which the kernel does not scope.
+    /// Every top-level `assume` formula (made outside any `anchor`) in certificate order,
+    /// after `:named` expansion. An anchor's own `assume`s are discharged by its closing
+    /// `subproof` step, so they are not listed.
     pub assumptions: Vec<SExpr>,
 }
 
@@ -177,10 +178,14 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a.max(1)
 }
 
+/// One open `anchor`. Every id defined while it is open is visible only until its
+/// matching `subproof` step closes it.
 #[derive(Debug, Clone)]
 struct AnchorScope {
     step_id: String,
+    assumption_ids: Vec<String>,
     assumptions: Vec<SExpr>,
+    defined_ids: Vec<String>,
     last_clause: Option<SExpr>,
 }
 
@@ -259,9 +264,12 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     .to_string();
                 let expanded = expand_named(&items[2], &mut named_terms)?;
                 if let Some(scope) = anchors.last_mut() {
+                    scope.assumption_ids.push(id.clone());
                     scope.assumptions.push(expanded.clone());
+                    scope.defined_ids.push(id.clone());
+                } else {
+                    assumptions.push(expanded.clone());
                 }
-                assumptions.push(expanded.clone());
                 env.insert(id, expanded);
                 assumption_count += 1;
             }
@@ -279,7 +287,9 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     target_step.ok_or_else(|| invalid("`anchor` missing `:step <id>`"))?;
                 anchors.push(AnchorScope {
                     step_id,
+                    assumption_ids: Vec::new(),
                     assumptions: Vec::new(),
+                    defined_ids: Vec::new(),
                     last_clause: None,
                 });
             }
@@ -296,7 +306,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                 let clause = expand_named(&items[2], &mut named_terms)?;
                 let mut rule: Option<&str> = None;
                 let mut premise_ids: Vec<&str> = Vec::new();
-                let mut discharge_ids: Vec<&str> = Vec::new();
+                let mut discharge_ids: Option<Vec<&str>> = None;
                 let mut args: Vec<SExpr> = Vec::new();
 
                 let mut idx = 3;
@@ -326,11 +336,12 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                             let dlist = items[idx + 1]
                                 .as_list()
                                 .ok_or_else(|| invalid("`:discharge` must be a list of IDs"))?;
+                            let ids = discharge_ids.get_or_insert_with(Vec::new);
                             for d in dlist {
                                 let did = d
                                     .as_atom()
                                     .ok_or_else(|| invalid("discharge ID must be an atom"))?;
-                                discharge_ids.push(did);
+                                ids.push(did);
                             }
                         }
                         ":args" => {
@@ -374,7 +385,14 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                             scope.step_id
                         )));
                     }
-                    verify_subproof(&clause, &scope, &discharge_ids, &env)?;
+                    verify_subproof(&clause, &scope, discharge_ids.as_deref())?;
+                    // Close the scope: nothing defined inside it stays citable.
+                    for inner in &scope.defined_ids {
+                        env.remove(inner);
+                    }
+                    if let Some(parent) = anchors.last_mut() {
+                        parent.defined_ids.push(id.clone());
+                    }
                 } else {
                     let mut premises = Vec::with_capacity(premise_ids.len());
                     for pid in &premise_ids {
@@ -386,6 +404,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     verify_rule(rule_name, &clause, &premises, &args)?;
                     if let Some(scope) = anchors.last_mut() {
                         scope.last_clause = Some(clause.clone());
+                        scope.defined_ids.push(id.clone());
                     }
                 }
 
@@ -497,30 +516,49 @@ fn is_complementary(a: &SExpr, b: &SExpr) -> bool {
     is_negation_of(a, b) || is_negation_of(b, a)
 }
 
+/// Checks a `subproof` step closing `scope`. When `:discharge` is given it must name
+/// exactly the anchor's own assumption ids, each once; when absent, all of them are used.
 fn verify_subproof(
     clause: &SExpr,
     scope: &AnchorScope,
-    discharge_ids: &[&str],
-    env: &BTreeMap<String, SExpr>,
+    discharge_ids: Option<&[&str]>,
 ) -> Result<(), KernelError> {
     let derived = scope
         .last_clause
         .as_ref()
         .ok_or_else(|| invalid("`subproof` had no derived step inside anchor"))?;
-    let out_lits = clause_literals(clause);
-    let mut expected: Vec<SExpr> = Vec::new();
-    if !discharge_ids.is_empty() {
-        for did in discharge_ids {
-            let a = env
-                .get(*did)
-                .ok_or_else(|| invalid(&format!("unknown discharge assumption `{did}`")))?;
-            expected.push(make_not(unwrap_cl(a)));
+    if let Some(ids) = discharge_ids {
+        for (i, did) in ids.iter().enumerate() {
+            if !scope.assumption_ids.iter().any(|a| a == did) {
+                return Err(invalid(&format!(
+                    "`subproof` `{}` discharges `{did}`, which is not an assumption of its anchor",
+                    scope.step_id
+                )));
+            }
+            if ids[..i].contains(did) {
+                return Err(invalid(&format!(
+                    "`subproof` `{}` discharges `{did}` more than once",
+                    scope.step_id
+                )));
+            }
         }
-    } else {
-        for a in &scope.assumptions {
-            expected.push(make_not(unwrap_cl(a)));
+        if let Some(missing) = scope
+            .assumption_ids
+            .iter()
+            .find(|a| !ids.contains(&a.as_str()))
+        {
+            return Err(invalid(&format!(
+                "`subproof` `{}` does not discharge anchor assumption `{missing}`",
+                scope.step_id
+            )));
         }
     }
+    let out_lits = clause_literals(clause);
+    let mut expected: Vec<SExpr> = scope
+        .assumptions
+        .iter()
+        .map(|a| make_not(unwrap_cl(a)))
+        .collect();
     for lit in clause_literals(derived) {
         if lit.as_atom() != Some("false") {
             expected.push(lit);
