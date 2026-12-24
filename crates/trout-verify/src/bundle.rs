@@ -675,7 +675,11 @@ mod tests {
         // A file one byte over the cap is rejected; one at the cap is read.
         let len = body.len() as u64;
         let (certs, paths) = rejected(len - 1);
-        assert!(certs.is_empty(), "{certs:?}");
+        assert!(
+            certs.is_empty(),
+            "unexpected bundled cert entries: {}",
+            certs.len()
+        );
         assert!(
             paths.contains(&proofs.join(format!("{key}.alethe"))),
             "{paths:?}"
