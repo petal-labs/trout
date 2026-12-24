@@ -111,3 +111,5 @@ To prevent silent contract weakening across PRs or agent edits, lock the full tr
 trout spec lock --manifest trout.toml -o trout.lock.spec
 trout verify --lock-baseline trout.lock.spec --manifest trout.toml
 ```
+
+An impl of a spec is always verified against the spec's contract, never against its own signature. A spec function that the impl omits or renames, and a `pub` impl member that the spec does not declare, are reported as unproven (`V0402`). A private impl member is a helper and is verified against its own contract.

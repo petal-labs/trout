@@ -59,6 +59,8 @@ fn verify_workspace_filtered(
     let mut spec_sigs: BTreeMap<(String, String), (FnSig, String)> = BTreeMap::new();
     let mut bare_spec_sigs: BTreeMap<String, (FnSig, String)> = BTreeMap::new();
     let mut indexed_specs: std::collections::BTreeSet<String> = Default::default();
+    // Each spec's function names, to report the ones an impl of it omits.
+    let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in files {
         for item in &f.items {
             if let TopItemKind::Spec(sp) = &item.kind {
@@ -71,6 +73,10 @@ fn verify_workspace_filtered(
                 for m in &sp.members {
                     if let SpecMemberKind::FnSig(sig) = &m.kind {
                         indexed_specs.insert(sname.clone());
+                        spec_fns
+                            .entry(sname.clone())
+                            .or_default()
+                            .push(sig.name.clone());
                         spec_sigs.insert(
                             (sname.clone(), sig.name.clone()),
                             (sig.clone(), shash.clone()),
@@ -109,6 +115,26 @@ fn verify_workspace_filtered(
                 }
                 TopItemKind::Impl(imp) => {
                     let sp_name = imp.path.display_str();
+                    let spec_locked = lock.spec_closures.contains_key(&sp_name);
+                    if spec_locked {
+                        // Every function of the spec must be implemented here: an omitted
+                        // or renamed one keeps its contract and is reported unproven.
+                        for name in spec_fns.get(&sp_name).into_iter().flatten() {
+                            let implemented = imp.members.iter().any(
+                                |m| matches!(&m.kind, ImplMemberKind::Fn(d) if d.sig.name == *name),
+                            );
+                            if !implemented {
+                                let qname = format!("{sp_name}::{name}");
+                                reports.push(spec_gap_report(
+                                    &qname,
+                                    &sp_name,
+                                    &lock,
+                                    "spec_member_missing",
+                                    format!("spec `{sp_name}` declares `{name}`, but this impl of it does not implement it"),
+                                ));
+                            }
+                        }
+                    }
                     for m in &imp.members {
                         if trout_check::verifier_skips(&m.attrs) {
                             continue;
@@ -116,14 +142,24 @@ fn verify_workspace_filtered(
                         if let ImplMemberKind::Fn(decl) = &m.kind {
                             let eff_policy = effective_policy(&m.attrs, policy);
                             let qname = format!("{sp_name}::{}", decl.sig.name);
-                            if lock.spec_closures.contains_key(&sp_name)
-                                && !indexed_specs.contains(&sp_name)
-                            {
-                                reports.push(unindexed_spec_report(&qname, &sp_name, &lock));
+                            let spec_sig = spec_sigs.get(&(sp_name.clone(), decl.sig.name.clone()));
+                            // In an impl of a locked spec, a `pub` member is the spec's
+                            // implementation and is never verified against its own
+                            // signature instead of the spec's. A private member is a
+                            // helper: verified against its own contract, under the
+                            // workspace hash rather than the spec's closure.
+                            let no_signatures = !indexed_specs.contains(&sp_name);
+                            if spec_locked && spec_sig.is_none() && (m.is_pub || no_signatures) {
+                                reports.push(spec_gap_report(
+                                    &qname,
+                                    &sp_name,
+                                    &lock,
+                                    "spec_signature_missing",
+                                    format!("spec `{sp_name}` is in the spec lock but declares no signature for `{qname}`"),
+                                ));
                                 continue;
                             }
-                            let (sig, shash) = spec_sigs
-                                .get(&(sp_name.clone(), decl.sig.name.clone()))
+                            let (sig, shash) = spec_sig
                                 .cloned()
                                 .unwrap_or_else(|| (decl.sig.clone(), lock.manifest_hash.clone()));
                             let rep = verify_fn(
@@ -147,26 +183,27 @@ fn verify_workspace_filtered(
     reports
 }
 
-/// An impl of a spec the lock covers whose signatures were not indexed: never verified
+/// A non-proven report for a gap between a locked spec and its impl: a spec function the
+/// impl omits, or a `pub` member the spec does not declare. Neither is ever verified
 /// against the impl's own signature, which would drop the spec's contract.
-fn unindexed_spec_report(
+fn spec_gap_report(
     qname: &str,
     spec: &str,
     lock: &trout_check::SpecLockManifest,
+    kind: &'static str,
+    detail: String,
 ) -> VerificationReport {
     let status = ProofStatus::Unknown {
         reason: UnknownReason::UnsupportedTheory,
-        detail: format!("spec `{spec}` is locked but declares no signature for `{qname}`"),
+        detail: detail.clone(),
     };
     VerificationReport {
         symbol: qname.to_string(),
         spec_closure_hash: lock.spec_closures[spec].clone(),
         obligations: vec![ObligationResult {
             code: "V0402",
-            kind: "spec_signature_missing",
-            message: format!(
-                "Verification inconclusive for `{qname}`: spec `{spec}` is in the spec lock but no signature of it was indexed, so its contract cannot be checked."
-            ),
+            kind,
+            message: format!("Verification inconclusive for `{qname}`: {detail}."),
             span: Span::default(),
             contract_span: None,
             status: status.clone(),
@@ -1391,9 +1428,11 @@ mod tests {
         let spec = load_example("prefix_sums/prefix.spec.tr");
         let bad = load_example("mutants/prefix_sums_wrong_len.tr");
         let reports = verify_workspace(&[spec, bad], &[], &VerifierPolicy::default());
+        // The mutant implements only `prefix_sums`; the spec's `try_prefix_sums` is reported
+        // separately as missing.
         let rep = reports
             .iter()
-            .find(|r| r.symbol.ends_with("prefix_sums"))
+            .find(|r| r.symbol == "math.prefix::prefix_sums")
             .unwrap();
         match &rep.overall {
             ProofStatus::Refuted { counterexample } => {

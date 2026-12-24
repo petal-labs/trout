@@ -196,3 +196,61 @@ fn an_impl_of_a_locked_spec_without_signatures_is_unproven() {
     let imp = report(&reports, "pol::f");
     assert!(!imp.overall.is_proven(), "{imp:?}");
 }
+
+const POL: &str = "spec pol {\n    pub fn f(x: i64) -> i64\n      ens ret >= 1\n}\n\n";
+
+fn pol_reports(imp: &str) -> Vec<trout_verify::VerificationReport> {
+    verify_workspace(
+        &[parse_source(&format!("{POL}impl pol {{\n{imp}}}\n")).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    )
+}
+
+/// A `pub` member of a spec impl that the spec does not declare is never verified
+/// against its own signature as if it implemented the spec.
+#[test]
+fn a_pub_spec_impl_member_the_spec_does_not_declare_is_unproven() {
+    let reports = pol_reports(
+        "    pub fn f(x: i64) -> i64 {\n        1\n    }\n\n    \
+         pub fn g(x: i64) -> i64 {\n        0\n    }\n",
+    );
+    assert!(
+        report(&reports, "pol::f").overall.is_proven(),
+        "{reports:?}"
+    );
+    let g = report(&reports, "pol::g");
+    assert!(!g.overall.is_proven(), "{g:?}");
+    assert_eq!(g.obligations[0].kind, "spec_signature_missing", "{g:?}");
+}
+
+/// A private helper of a spec impl is verified against its own contract, as before, and
+/// is reported under the workspace hash, not the spec's closure.
+#[test]
+fn a_private_helper_of_a_spec_impl_keeps_its_own_contract() {
+    let reports = pol_reports(
+        "    pub fn f(x: i64) -> i64 {\n        1\n    }\n\n    \
+         fn h(x: i64) -> i64 {\n        x\n    }\n",
+    );
+    let h = report(&reports, "pol::h");
+    assert!(h.overall.is_proven(), "{h:?}");
+    assert_ne!(
+        h.spec_closure_hash,
+        report(&reports, "pol::f").spec_closure_hash
+    );
+}
+
+/// A spec function its impl omits (or renames) keeps its contract: it is reported
+/// unproven instead of silently disappearing.
+#[test]
+fn a_spec_function_missing_from_its_impl_is_unproven() {
+    for imp in [
+        "    fn h(x: i64) -> i64 {\n        x\n    }\n",
+        "    pub fn f_renamed(x: i64) -> i64 {\n        1\n    }\n",
+    ] {
+        let reports = pol_reports(imp);
+        let f = report(&reports, "pol::f");
+        assert!(!f.overall.is_proven(), "{imp}\n{f:?}");
+        assert_eq!(f.obligations[0].kind, "spec_member_missing", "{f:?}");
+    }
+}
