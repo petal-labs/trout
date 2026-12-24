@@ -5,3 +5,4 @@
 trout.cache/
 docs/book/book/
 dist/
+__pycache__/
