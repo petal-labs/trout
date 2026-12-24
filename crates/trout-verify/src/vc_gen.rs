@@ -1846,6 +1846,8 @@ fn sym_exec_call(
 enum ConcreteVal {
     Int(i128),
     Bool(bool),
+    // Only materialized while replaying the named target in ConcreteCheck::Call.
+    CheckedCallback,
 }
 
 impl ConcreteVal {
@@ -1853,15 +1855,37 @@ impl ConcreteVal {
         match self {
             Self::Int(n) => n.to_string(),
             Self::Bool(b) => b.to_string(),
+            Self::CheckedCallback => "<callback>".into(),
         }
     }
 }
 
-struct ConcreteCallCheck<'a> {
-    span: Span,
-    callee: &'a str,
-    req: &'a Expr,
-    violated: bool,
+enum ConcreteCheck<'a> {
+    Call {
+        span: Span,
+        callee: &'a str,
+        req: &'a Expr,
+        violated: bool,
+    },
+    Arithmetic {
+        span: Span,
+        result: Option<i128>,
+    },
+    ZeroDivisor {
+        span: Span,
+        reached: bool,
+    },
+}
+
+impl ConcreteCheck<'_> {
+    fn observe(&mut self, at: Span, value: ConcreteVal) {
+        if let Self::Arithmetic { span, result } = self
+            && *span == at
+            && let ConcreteVal::Int(n) = value
+        {
+            *result = Some(n);
+        }
+    }
 }
 
 fn build_concrete_candidates(
@@ -1935,7 +1959,9 @@ fn build_concrete_candidates(
         for delta in [-1i128, 1i128] {
             let mut c = base.clone();
             if let Some(ConcreteVal::Int(v)) = c.get_mut(k) {
-                let next = *v + delta;
+                let Some(next) = v.checked_add(delta) else {
+                    continue;
+                };
                 if sig_env.unsigned_params.contains(k) && next < 0 {
                     continue;
                 }
@@ -1991,14 +2017,14 @@ fn validate_call_precondition_counterexample(
         }
         // 2. Execute caller body and observe whether `call_span` is reached with `req_expr == false`.
         let mut post = cand.clone();
-        let mut check = ConcreteCallCheck {
+        let mut check = ConcreteCheck::Call {
             span: call_span,
             callee: callee_name,
             req: req_expr,
             violated: false,
         };
         let _ = eval_block_concrete(&impl_decl.body, &mut post, callees, 0, Some(&mut check));
-        if check.violated {
+        if matches!(check, ConcreteCheck::Call { violated: true, .. }) {
             let inputs = cand.iter().map(|(k, v)| (k.clone(), v.display())).collect();
             return Some(ValidatedCounterexample {
                 validated: true,
@@ -2092,7 +2118,7 @@ fn eval_concrete_bool(
 ) -> Option<bool> {
     match eval_concrete_pure(expr, env, old_env, ret, callees, depth)? {
         ConcreteVal::Bool(b) => Some(b),
-        ConcreteVal::Int(_) => None,
+        ConcreteVal::Int(_) | ConcreteVal::CheckedCallback => None,
     }
 }
 
@@ -2110,6 +2136,14 @@ fn eval_concrete_pure(
         ExprKind::Grouped(inner) => eval_concrete_pure(inner, env, old_env, ret, callees, depth),
         ExprKind::Block(b) if b.stmts.is_empty() => {
             eval_concrete_pure(b.tail.as_deref()?, env, old_env, ret, callees, depth)
+        }
+        ExprKind::Cast { expr, ty } => {
+            let TypeKind::Named { path, .. } = &ty.kind else {
+                return None;
+            };
+            let (lo, hi) = structured::integer_limits(path.last_ident())?;
+            let value = eval_concrete_pure(expr, env, old_env, ret, callees, depth)?;
+            matches!(value, ConcreteVal::Int(n) if (lo..=hi).contains(&n)).then_some(value)
         }
         ExprKind::Old(inner) => eval_concrete_pure(inner, old_env, old_env, None, callees, depth),
         ExprKind::Ident(n) => {
@@ -2256,20 +2290,33 @@ fn eval_block_concrete(
     env: &mut BTreeMap<String, ConcreteVal>,
     callees: &Callees<'_>,
     depth: usize,
-    mut call_check: Option<&mut ConcreteCallCheck<'_>>,
+    mut call_check: Option<&mut ConcreteCheck<'_>>,
 ) -> Option<(ConcreteVal, bool)> {
     for st in &block.stmts {
         match &st.kind {
             StmtKind::Let { pattern, value, .. } => {
-                let (Pattern::Ident(n, _) | Pattern::MutIdent(n, _)) = pattern else {
-                    return None;
-                };
+                if let Pattern::Ident(n, _) = pattern
+                    && let Some(ConcreteCheck::Call { callee, .. }) = call_check.as_deref()
+                    && let Some(target) =
+                        direct_call_name(structured::forwarded_target(value).unwrap_or(value))
+                    && target == *callee
+                    && !env.contains_key(&target)
+                {
+                    env.insert(n.clone(), ConcreteVal::CheckedCallback);
+                    continue;
+                }
                 let (v, early) =
                     eval_expr_concrete(value, env, callees, depth, call_check.as_deref_mut())?;
                 if early {
                     return Some((v, true));
                 }
-                env.insert(n.clone(), v);
+                match pattern {
+                    Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
+                        env.insert(n.clone(), v);
+                    }
+                    Pattern::Wildcard(_) => {}
+                    _ => return None,
+                }
             }
             StmtKind::Assign { target, op, value } => {
                 let key = expr_place_key(target)?;
@@ -2287,7 +2334,7 @@ fn eval_block_concrete(
                     let cur = match env.get(&key).copied() {
                         Some(ConcreteVal::Int(c)) => c,
                         None => 0,
-                        Some(ConcreteVal::Bool(_)) => return None,
+                        Some(ConcreteVal::Bool(_) | ConcreteVal::CheckedCallback) => return None,
                     };
                     ConcreteVal::Int(match op {
                         AssignOp::PlusEq => cur.checked_add(r)?,
@@ -2297,6 +2344,11 @@ fn eval_block_concrete(
                         AssignOp::SlashEq | AssignOp::Eq => return None,
                     })
                 };
+                if *op != AssignOp::Eq
+                    && let Some(check) = call_check.as_deref_mut()
+                {
+                    check.observe(target.span, upd);
+                }
                 env.insert(key, upd);
             }
             StmtKind::Expr(e) => {
@@ -2321,7 +2373,7 @@ fn eval_expr_concrete(
     env: &mut BTreeMap<String, ConcreteVal>,
     callees: &Callees<'_>,
     depth: usize,
-    mut call_check: Option<&mut ConcreteCallCheck<'_>>,
+    mut call_check: Option<&mut ConcreteCheck<'_>>,
 ) -> Option<(ConcreteVal, bool)> {
     match &expr.kind {
         ExprKind::Grouped(inner) => eval_expr_concrete(inner, env, callees, depth, call_check),
@@ -2330,6 +2382,70 @@ fn eval_expr_concrete(
             Some((v, true))
         }
         ExprKind::Block(b) => eval_block_concrete(b, env, callees, depth, call_check),
+        ExprKind::For {
+            var, iter, body, ..
+        } => {
+            let ExprKind::Binary {
+                op: BinOp::Range,
+                lhs,
+                rhs,
+            } = &iter.kind
+            else {
+                return None;
+            };
+            let ConcreteVal::Int(lo) = eval_concrete_pure(lhs, env, env, None, callees, depth)?
+            else {
+                return None;
+            };
+            let ConcreteVal::Int(hi) = eval_concrete_pure(rhs, env, env, None, callees, depth)?
+            else {
+                return None;
+            };
+            // A replay may observe an early failure in a long range. A
+            // partially executed loop can never witness a later statement.
+            let mut nested = false;
+            trout_syntax::visit::block(body, &mut |e| {
+                nested |= matches!(e.kind, ExprKind::For { .. })
+            });
+            if depth != 0 || nested || env.contains_key(var) {
+                return None;
+            }
+            let outer: BTreeSet<_> = env.keys().cloned().collect();
+            for (step, i) in (lo..hi).enumerate() {
+                if step == MAX_PATHS {
+                    return None;
+                }
+                env.insert(var.clone(), ConcreteVal::Int(i));
+                let (v, returned) =
+                    eval_block_concrete(body, env, callees, depth, call_check.as_deref_mut())?;
+                env.retain(|name, _| outer.contains(name));
+                if returned {
+                    return Some((v, true));
+                }
+            }
+            Some((ConcreteVal::Int(0), false))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            let (value, early) =
+                eval_expr_concrete(scrutinee, env, callees, depth, call_check.as_deref_mut())?;
+            if early {
+                return Some((value, true));
+            }
+            for arm in arms {
+                let hit = match (&arm.pattern, value) {
+                    (Pattern::IntLit(n, _), ConcreteVal::Int(v)) => {
+                        n.replace('_', "").parse::<i128>().ok()? == v
+                    }
+                    (Pattern::BoolLit(b, _), ConcreteVal::Bool(v)) => *b == v,
+                    (Pattern::Wildcard(_), _) => true,
+                    _ => return None,
+                };
+                if hit {
+                    return eval_expr_concrete(&arm.body, env, callees, depth, call_check);
+                }
+            }
+            None
+        }
         ExprKind::If {
             cond,
             then_branch,
@@ -2352,11 +2468,16 @@ fn eval_expr_concrete(
             }
         }
         ExprKind::Unary { op, expr: inner } => {
-            let (v, early) = eval_expr_concrete(inner, env, callees, depth, call_check)?;
+            let (v, early) =
+                eval_expr_concrete(inner, env, callees, depth, call_check.as_deref_mut())?;
             if early {
                 return Some((v, true));
             }
-            Some((eval_concrete_unary(*op, v)?, false))
+            let result = eval_concrete_unary(*op, v)?;
+            if let Some(check) = call_check {
+                check.observe(expr.span, result);
+            }
+            Some((result, false))
         }
         ExprKind::Binary {
             op: op @ (BinOp::And | BinOp::Or),
@@ -2382,23 +2503,75 @@ fn eval_expr_concrete(
             if early {
                 return Some((lv, true));
             }
-            let (rv, early_r) = eval_expr_concrete(rhs, env, callees, depth, call_check)?;
+            let (rv, early_r) =
+                eval_expr_concrete(rhs, env, callees, depth, call_check.as_deref_mut())?;
             if early_r {
                 return Some((rv, true));
             }
-            Some((eval_concrete_binop(*op, lv, rv)?, false))
+            if matches!(op, BinOp::Div | BinOp::Rem)
+                && rv == ConcreteVal::Int(0)
+                && let Some(ConcreteCheck::ZeroDivisor { span, reached }) =
+                    call_check.as_deref_mut()
+                && *span == expr.span
+            {
+                *reached = true;
+            }
+            let result = eval_concrete_binop(*op, lv, rv)?;
+            if let Some(check) = call_check {
+                check.observe(expr.span, result);
+            }
+            Some((result, false))
         }
         ExprKind::Call { callee, args } if depth < 8 => {
-            let name = direct_call_name(callee)?;
-            let f = *callees.get(&name)?;
-            if f.sig.params.len() != args.len() {
+            let mut cenv = BTreeMap::new();
+            let target = structured::call_target(callee).0;
+            let (name, f, params) = if let ExprKind::Field { target, name } = &target.kind {
+                // For a method precondition, replay the receiver at the exact
+                // call site using its concrete fields, including untouched ones.
+                if let Some(ConcreteCheck::Call { span, callee, .. }) = call_check.as_deref()
+                    && *span == expr.span
+                    && callee.rsplit_once("::")?.1 == name
+                {
+                    let f = callees.methods.get(*callee)?;
+                    let prefix = format!("{}.", expr_place_key(target)?);
+                    for (key, &v) in env.iter() {
+                        if let Some(field) = key.strip_prefix(&prefix) {
+                            cenv.insert(format!("self.{field}"), v);
+                        }
+                    }
+                    (callee.to_string(), f, f.sig.params.get(1..)?)
+                } else {
+                    return Some((
+                        eval_concrete_pure(expr, env, env, None, callees, depth)?,
+                        false,
+                    ));
+                }
+            } else {
+                let mut name = direct_call_name(target)?;
+                if let Some(ConcreteVal::CheckedCallback) = env.get(&name) {
+                    let Some(ConcreteCheck::Call { callee, .. }) = call_check.as_deref() else {
+                        return None;
+                    };
+                    name = callee.to_string();
+                }
+                let f = callees.get(&name)?;
+                (name, f, f.sig.params.as_slice())
+            };
+            if params.len() != args.len() {
                 return None;
             }
-            let mut cenv = BTreeMap::new();
-            for (p, a) in f.sig.params.iter().zip(args.iter()) {
-                let Param::Named { name: pname, .. } = p else {
+            for (p, a) in params.iter().zip(args.iter()) {
+                let Param::Named {
+                    name: pname, ty, ..
+                } = p
+                else {
                     return None;
                 };
+                if matches!(ty, ParamType::StackPool) {
+                    let key = format!("{}.remaining", expr_place_key(&a.expr)?);
+                    cenv.insert(format!("{pname}.remaining"), *env.get(&key)?);
+                    continue;
+                }
                 let (v, early) =
                     eval_expr_concrete(&a.expr, env, callees, depth, call_check.as_deref_mut())?;
                 if early {
@@ -2406,12 +2579,22 @@ fn eval_expr_concrete(
                 }
                 cenv.insert(pname.clone(), v);
             }
-            if let Some(cc) = call_check
-                && cc.span == expr.span
-                && cc.callee == name
-                && eval_concrete_bool(cc.req, &cenv, &cenv, None, callees, depth + 1) == Some(false)
+            if let Some(ConcreteCheck::Call {
+                span,
+                callee,
+                req,
+                violated,
+            }) = call_check
+                && *span == expr.span
+                && *callee == name
+                && eval_concrete_bool(req, &cenv, &cenv, None, callees, depth + 1) == Some(false)
             {
-                cc.violated = true;
+                *violated = true;
+            }
+            // We can replay entry conditions, but cannot carry an old pool
+            // capacity or any other mutable argument past the call.
+            if args.iter().any(|a| a.mode != ParamMode::In) {
+                return None;
             }
             let (v, _) = eval_block_concrete(f.body?, &mut cenv, callees, depth + 1, None)?;
             Some((v, false))

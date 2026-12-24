@@ -3,8 +3,10 @@
 use super::*;
 mod exec;
 pub(super) mod pool;
+mod replay;
 mod specialize;
 mod terms;
+pub(super) use specialize::{call_target, forwarded_target};
 
 type Formula = Vec<Vec<LinIneq>>;
 type Env = BTreeMap<String, LinExpr>;
@@ -44,6 +46,11 @@ enum Control {
 }
 
 struct Engine<'a> {
+    entry: &'a FnSig,
+    decl: &'a FnDecl,
+    // Only the most recent obligation can supply a candidate for replay.
+    // A missing model also covers solver limits and rejected certificates.
+    model: Option<BTreeMap<String, Rat>>,
     calls_only: bool,
     qname: &'a str,
     hash: &'a str,
@@ -52,6 +59,7 @@ struct Engine<'a> {
     obligations: Vec<ObligationResult>,
     selects: Vec<(usize, LinExpr, LinExpr)>,
     serial: usize,
+    iterations_left: usize,
     depth: usize,
     checking_fact: bool,
     has_ens: bool,
@@ -112,7 +120,7 @@ fn element_name(t: &TypeExpr) -> Option<&str> {
     }
 }
 
-fn integer_range(n: &LinExpr, ty: &str) -> Option<Formula> {
+pub(super) fn integer_limits(ty: &str) -> Option<(i128, i128)> {
     let (lo, hi): (i128, i128) = match ty {
         "i8" => (i8::MIN.into(), i8::MAX.into()),
         "i16" => (i16::MIN.into(), i16::MAX.into()),
@@ -125,6 +133,11 @@ fn integer_range(n: &LinExpr, ty: &str) -> Option<Formula> {
         "u64" | "usize" => (0, u64::MAX.into()),
         _ => return None,
     };
+    Some((lo, hi))
+}
+
+fn integer_range(n: &LinExpr, ty: &str) -> Option<Formula> {
+    let (lo, hi) = integer_limits(ty)?;
     dnf_and(
         &le(&LinExpr::from_const(lo), n)?,
         &le(n, &LinExpr::from_const(hi))?,
@@ -141,10 +154,11 @@ fn unknown(detail: &str) -> ProofStatus {
 impl Engine<'_> {
     fn fresh(&mut self) -> LinExpr {
         self.serial += 1;
-        LinExpr::from_var(format!("ssa{}", self.serial))
+        LinExpr::from_var(format!("@ssa{}", self.serial))
     }
 
     fn prove(&mut self, s: &State, goal: &Formula, kind: &'static str, span: Span) -> Option<()> {
+        self.model = None;
         let paths = dnf_and(&s.guards, &negate(goal)?)?;
         let mut status = None;
         for atoms in paths {
@@ -157,7 +171,11 @@ impl Engine<'_> {
                 FmResult::Unsat(w) => {
                     emit_and_check_farkas_cert(&atoms, &w, &vc, self.hash, self.policy)
                 }
-                _ => unknown("the path assumptions do not establish the obligation"),
+                FmResult::Sat(model) => {
+                    self.model = Some(model);
+                    unknown("the path assumptions do not establish the obligation")
+                }
+                FmResult::Inconclusive => unknown("linear solver budget exhausted"),
             };
             let proven = proof.is_proven();
             status = Some(proof);
@@ -168,6 +186,11 @@ impl Engine<'_> {
         let status=status.unwrap_or_else(||super::super::prove_via_alethe(
             "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
             &format!("(vc {} {kind} {span:?} empty-disjunction)",self.qname),self.hash,self.policy,ProofTier::Tier0Builtin));
+        let kind = if kind == "postcondition_proven" && !status.is_proven() {
+            "postcondition_unknown"
+        } else {
+            kind
+        };
         self.obligations.push(ObligationResult {
             code: if status.is_proven() { "V0104" } else { "V0402" },
             kind,
@@ -179,12 +202,7 @@ impl Engine<'_> {
         Some(())
     }
 
-    fn check_clause(
-        &mut self,
-        s: &mut State,
-        e: &Expr,
-        kind: &'static str,
-    ) -> Option<&mut ObligationResult> {
+    fn check_clause(&mut self, s: &mut State, e: &Expr, kind: &'static str) -> Option<()> {
         if let ExprKind::Quant {
             kind: QuantKind::Forall,
             var,
@@ -200,8 +218,7 @@ impl Engine<'_> {
             return self.check_clause(&mut bound, body, kind);
         }
         let formula = self.formula(s, e)?;
-        self.prove(s, &formula, kind, e.span)?;
-        self.obligations.last_mut()
+        self.prove(s, &formula, kind, e.span)
     }
 
     fn premise(&mut self, s: &mut State, e: &Expr) -> Option<()> {
@@ -247,7 +264,9 @@ impl Engine<'_> {
                 ..
             } = p
             {
-                s.pools.insert(name.clone(), self.fresh());
+                let rem = LinExpr::from_var(format!("{name}.remaining"));
+                assume(&mut s, &integer_range(&rem, "usize")?)?;
+                s.pools.insert(name.clone(), rem);
             }
             if let Param::Named {
                 name,
@@ -255,7 +274,7 @@ impl Engine<'_> {
                 ..
             } = p
             {
-                let n = self.fresh();
+                let n = LinExpr::from_var(name);
                 s.env.insert(name.clone(), n.clone());
                 if let Some(element) = element_name(t) {
                     s.types.insert(format!("{name}[]"), element.into());
@@ -266,6 +285,23 @@ impl Engine<'_> {
                         s.types.insert(name.clone(), ty.into());
                         if let Some(range) = integer_range(&n, ty) {
                             assume(&mut s, &range)?;
+                        } else if ty == "bool" {
+                            assume(
+                                &mut s,
+                                &range(&LinExpr::from_const(0), &n, &LinExpr::from_const(2))?,
+                            )?;
+                        } else if let Some(record) = self.callees.records.get(ty) {
+                            for field in &record.fields {
+                                let key = format!("{name}.{}", field.name);
+                                let value = LinExpr::from_var(&key);
+                                if let TypeKind::Named { path, .. } = &field.ty.kind
+                                    && let Some(bounds) = integer_range(&value, path.last_ident())
+                                {
+                                    assume(&mut s, &bounds)?;
+                                    s.types.insert(key.clone(), path.last_ident().into());
+                                    s.env.insert(key, value);
+                                }
+                            }
                         }
                         match ty {
                             "Slice" | "MutSlice" | "Str" | "Bytes" => Some(self.fresh()),
@@ -305,6 +341,7 @@ impl Engine<'_> {
             }
             for c in sig.contracts.iter().filter(|c| c.kind == ContractKind::Ens) {
                 self.check_clause(&mut path, &c.expr, "postcondition_proven")?;
+                self.replay_postcondition(&c.expr)?;
             }
         }
         Some(())
@@ -341,6 +378,9 @@ pub(crate) fn verify<'a>(
         }
     });
     let mut engine = Engine {
+        entry: sig,
+        decl,
+        model: None,
         calls_only: !full && !has_ens,
         executable: false,
         checked_arithmetic,
@@ -351,6 +391,7 @@ pub(crate) fn verify<'a>(
         obligations: vec![],
         selects: vec![],
         serial: 0,
+        iterations_left: MAX_PATHS,
         depth: 0,
         checking_fact: false,
         has_ens,

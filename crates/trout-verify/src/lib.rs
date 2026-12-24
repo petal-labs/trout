@@ -128,6 +128,7 @@ impl<'a> Callee<'a> {
 struct Callees<'a> {
     direct: BTreeMap<String, Callee<'a>>,
     methods: BTreeMap<String, Callee<'a>>,
+    records: BTreeMap<String, &'a StructDecl>,
 }
 
 impl<'a> Callees<'a> {
@@ -190,6 +191,13 @@ impl<'a> Contracts<'a> {
                 .any(|a| matches!(a.name.as_str(), "unverified" | "test" | "sim_test"))
         }) {
             match &item.kind {
+                TopItemKind::Struct(record)
+                    if record.generics.is_empty()
+                        && record.invariants.is_empty()
+                        && record.region.is_none() =>
+                {
+                    callees.records.insert(record.name.clone(), record);
+                }
                 TopItemKind::Fn(f) => {
                     free.insert(
                         f.sig.name.clone(),

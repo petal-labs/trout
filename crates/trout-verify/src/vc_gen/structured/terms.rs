@@ -29,7 +29,8 @@ impl Engine<'_> {
             .as_ref()
             .and_then(|k| s.types.get(k))
             .map_or("i64", String::as_str);
-        self.prove(s, &integer_range(n, ty)?, "arithmetic_range", span)
+        self.prove(s, &integer_range(n, ty)?, "arithmetic_range", span)?;
+        self.replay_arithmetic(ty, span)
     }
 
     pub(super) fn eval(&mut self, s: &mut State, e: &Expr) -> Option<LinExpr> {
@@ -114,6 +115,12 @@ impl Engine<'_> {
             }
             ExprKind::Old(x) => s.env.get(&format!("old.{}", expr_place_key(x)?)).cloned(),
             ExprKind::Grouped(x) => self.linear(s, x),
+            ExprKind::Tuple(values) if self.calls_only => {
+                for value in values {
+                    self.linear(s, value)?;
+                }
+                Some(self.fresh())
+            }
             ExprKind::Try(x) if self.calls_only && self.depth == 0 => {
                 self.linear(s, x)?;
                 // Continuing requires success. An opaque Result cannot by
@@ -138,6 +145,17 @@ impl Engine<'_> {
                     BinOp::Add => a.add(&b),
                     BinOp::Sub => a.sub(&b),
                     BinOp::Mul => a.mul(&b),
+                    BinOp::Div | BinOp::Rem if self.executable && b.as_const().is_some() => {
+                        let divisor = b.as_const()?;
+                        if divisor.den != 1 {
+                            return None;
+                        }
+                        if divisor.is_zero() {
+                            self.zero_divisor(s, e.span)?;
+                            return Some(self.fresh());
+                        }
+                        self.divide(s, &a, divisor.num, *op)
+                    }
                     BinOp::Rem if self.calls_only => Some(self.fresh()),
                     BinOp::SubSat
                     | BinOp::AddSat
@@ -147,7 +165,9 @@ impl Engine<'_> {
                     | BinOp::MulWrap => Some(self.fresh()),
                     _ => None,
                 }?;
-                if self.executable && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                if self.executable
+                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                {
                     self.check_machine_range(s, &result, lhs, e.span)?;
                 }
                 Some(result)
@@ -173,6 +193,35 @@ impl Engine<'_> {
                         "index_bounds",
                         e.span,
                     )?;
+                    if self.model.is_some()
+                        && s.concrete_path()
+                        && let (Some(index), Some(size)) = (i.as_const(), len.as_const())
+                        && index.den == 1
+                        && size.den == 1
+                        && size.num >= 0
+                        && !(0..size.num).contains(&index.num)
+                    {
+                        let ob = self.obligations.last_mut()?;
+                        ob.code = "V0101";
+                        ob.message = format!(
+                            "Index {} is outside a sequence of length {}.",
+                            index.num, size.num
+                        );
+                        ob.status = ProofStatus::Refuted {
+                            counterexample: ValidatedCounterexample {
+                                validated: true,
+                                inputs: BTreeMap::from([(
+                                    format!("{name}.len"),
+                                    size.num.to_string(),
+                                )]),
+                                observed: BTreeMap::from([("index".into(), index.num.to_string())]),
+                                expected: BTreeMap::from([(
+                                    "index".into(),
+                                    format!("0..{}", size.num),
+                                )]),
+                            },
+                        };
+                    }
                     self.instantiate(s, &i)?;
                 }
                 if let Some((_, _, v)) = self.selects.iter().find(|(a, k, _)| *a == id && k == &i) {
@@ -189,12 +238,58 @@ impl Engine<'_> {
                 self.selects.push((id, i, v.clone()));
                 Some(v)
             }
-            ExprKind::Cast { expr, .. } => {
-                self.linear(s, expr)?;
+            ExprKind::Cast { expr, ty } => {
+                let value = self.linear(s, expr)?;
+                if let TypeKind::Named { path, .. } = &ty.kind
+                    && let Some((lo, hi)) = integer_limits(path.last_ident())
+                    && let Some(from) = self
+                        .operand_type(s, expr)
+                        .as_deref()
+                        .and_then(integer_limits)
+                    && ((lo <= from.0 && from.1 <= hi)
+                        || value.as_const().is_some_and(|v| {
+                            v.den == 1
+                                && (lo..=hi).contains(&v.num)
+                                && (from.0..=from.1).contains(&v.num)
+                        }))
+                {
+                    return Some(value);
+                }
                 Some(self.fresh())
             }
             ExprKind::Call { callee, args } => self.call(s, callee, args, e.span, false),
             _ => None,
+        }
+    }
+
+    /// Integer division truncates toward zero. For a positive divisor d,
+    /// x = d*q + r and the remainder has the sign of x, with |r| < d.
+    fn divide(&mut self, s: &mut State, x: &LinExpr, divisor: i128, op: BinOp) -> Option<LinExpr> {
+        if let Some(v) = x.as_const() {
+            if v.den != 1 {
+                return None;
+            }
+            let value = if op == BinOp::Div {
+                v.num.checked_div(divisor)?
+            } else {
+                v.num.checked_rem(divisor)?
+            };
+            return Some(LinExpr::from_const(value));
+        }
+        let d = divisor.checked_abs()?;
+        let q = self.fresh();
+        let r = x.sub(&q.scale(Rat::from_int(d))?)?;
+        let zero = LinExpr::from_const(0);
+        let bound = LinExpr::from_const(d);
+        let positive = dnf_and(&le(&zero, x)?, &range(&zero, &r, &bound)?)?;
+        let negative = dnf_and(&lt(x, &zero)?, &range(&zero, &r.neg()?, &bound)?)?;
+        assume(s, &either(positive, negative)?)?;
+        if op == BinOp::Rem {
+            Some(r)
+        } else if divisor < 0 {
+            q.neg()
+        } else {
+            Some(q)
         }
     }
 
@@ -269,9 +364,9 @@ impl Engine<'_> {
         }
         if let ExprKind::Field { target: recv, name } = &target.kind
             && args.is_empty()
+            && let Some(base) = expr_place_key(recv)
             && !self.has_method(s, recv, name)
         {
-            let base = expr_place_key(recv)?;
             if name == "remaining" {
                 return s.pools.get(&base).cloned();
             }
@@ -281,10 +376,18 @@ impl Engine<'_> {
         }
         let (name, receiver) = match &target.kind {
             ExprKind::Field { target, name } => {
-                let r = expr_place_key(target)?;
+                let target = unwrap_grouped(target);
+                let r = if matches!(target.kind, ExprKind::StructLit { .. }) {
+                    self.serial += 1;
+                    let key = format!("@receiver{}", self.serial);
+                    self.binding(s, &key, target)?;
+                    key
+                } else {
+                    expr_place_key(target)?
+                };
                 (format!("{}::{name}", s.types.get(&r)?), Some(r))
             }
-            _ => (s.call_name(target)?, None),
+            _ => (self.known_function(s, target)?, None),
         };
         let f = if receiver.is_some() {
             *self.callees.methods.get(&name)?
@@ -296,16 +399,18 @@ impl Engine<'_> {
             return None;
         }
         let mut inner = State::default();
+        let mut mutable_receiver = None;
         let mut actual = args.iter();
         for p in &f.sig.params {
             match p {
-                Param::Receiver { mode, .. }
-                    if *mode == ParamMode::In || (*mode == ParamMode::Mut && self.calls_only) =>
-                {
+                Param::Receiver { mode, .. } if matches!(mode, ParamMode::In | ParamMode::Mut) => {
                     let r = receiver.as_ref()?;
                     for (key, v) in &s.env {
                         if let Some(rest) = key.strip_prefix(&format!("{r}.")) {
                             inner.env.insert(format!("self.{rest}"), v.clone());
+                            if let Some(ty) = s.types.get(key) {
+                                inner.types.insert(format!("self.{rest}"), ty.clone());
+                            }
                         }
                     }
                     // Lazily materialize fields referenced for the first time inside this call.
@@ -315,6 +420,7 @@ impl Engine<'_> {
                     if *mode == ParamMode::Mut {
                         // The callee sees the old fields. The caller cannot
                         // continue using those values after a mutable call.
+                        mutable_receiver = Some(r);
                         let prefix = format!("{r}.");
                         s.env.retain(|k, _| k != r && !k.starts_with(&prefix));
                         self.havoc_arrays(s);
@@ -349,8 +455,7 @@ impl Engine<'_> {
                             ..
                         })
                     ) {
-                        let callback = s.call_name(&arg.expr)?;
-                        self.callees.get(&callback)?;
+                        let callback = self.known_function(s, &arg.expr)?;
                         inner.callbacks.insert(name.clone(), callback);
                         continue;
                     }
@@ -402,12 +507,17 @@ impl Engine<'_> {
         let outer_exec = std::mem::replace(&mut self.executable, false);
         let old = inner.env.clone();
         for c in f.requirements() {
-            let obligation = self.check_clause(&mut inner, &c.expr, "call_precondition")?;
+            self.check_clause(&mut inner, &c.expr, "call_precondition")?;
+            let failure = self.model.as_ref().and_then(|_| {
+                validate_call(&inner, f).or_else(|| {
+                    self.replay_call(span, &name, &c.expr)
+                        .map(|ce| (c.span, ce))
+                })
+            });
+            let obligation = self.obligations.last_mut()?;
             obligation.span = span;
             obligation.contract_span = Some(c.span);
-            if !obligation.status.is_proven()
-                && let Some((clause, counterexample)) = validate_call(&inner, f)
-            {
+            if let Some((clause, counterexample)) = failure {
                 obligation.contract_span = Some(clause);
                 obligation.status = ProofStatus::Refuted { counterexample };
             }
@@ -425,10 +535,12 @@ impl Engine<'_> {
             }
             self.premise(&mut inner, &c.expr)?;
         }
-        // A discarded result needs no model of the callee's return value.
-        // Arguments, receiver updates and all entry requirements still apply.
+        // In a calls-only pass a discarded result normally needs no body.
+        // Propagate concrete receiver updates when a later call can use them.
+        let concrete_update =
+            mutable_receiver.is_some() && inner.env.values().all(|v| v.as_const().is_some());
         let opaque = !f.sig.effects.is_empty()
-            || (self.calls_only && (discarded || f.sig.ret_type.is_none()));
+            || (self.calls_only && !concrete_update && (discarded || f.sig.ret_type.is_none()));
         if f.body.is_none() || (opaque && inner.callbacks.is_empty()) {
             self.executable = outer_exec;
             // A callback's contract must be checked at each invocation in the body.
@@ -451,21 +563,20 @@ impl Engine<'_> {
             self.executable = outer_exec;
             return self.calls_only.then(|| self.fresh());
         }
-        // Preserve concrete results for nested calls instead of introducing a
-        // new symbolic equality for a single deterministic return.
-        if self.calls_only
-            && let [
-                State {
-                    control: Control::Return(v),
-                    guards,
-                    ..
-                },
-            ] = paths.as_slice()
-        {
-            self.executable = outer_exec;
-            s.guards.clone_from(guards);
-            return Some(v.clone());
+        // A unique exit carries the receiver's updated fields. Keep them
+        // forgotten when the callee has multiple possible exit states.
+        if let (Some(receiver), [path]) = (mutable_receiver, paths.as_slice()) {
+            for (key, value) in &path.env {
+                if let Some(field) = key.strip_prefix("self.") {
+                    s.env.insert(format!("{receiver}.{field}"), value.clone());
+                }
+            }
+            if discarded && matches!(path.control, Control::Next) {
+                self.executable = outer_exec;
+                return Some(self.fresh());
+            }
         }
+        let single_exit = paths.len() == 1;
         let result = self.fresh();
         let mut alternatives = vec![];
         for mut path in paths {
@@ -485,6 +596,12 @@ impl Engine<'_> {
                 {
                     self.check_clause(&mut path, &c.expr, "specialized_contract")?;
                 }
+            }
+            // Keep the actual result when there is no branch to merge.
+            if single_exit {
+                self.executable = outer_exec;
+                s.guards = path.guards;
+                return Some(v);
             }
             assume(&mut path, &dnf_and(&le(&result, &v)?, &le(&v, &result)?)?)?;
             alternatives = either(alternatives, path.guards)?;

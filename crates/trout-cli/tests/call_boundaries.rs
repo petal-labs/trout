@@ -93,5 +93,39 @@ fn strict_verification_agrees_at_the_precondition_boundary() {
         "pool p = StackPool::fixed(INPUT)\n let a = p.alloc_slice[i64](4, 0)\n a.len",
         55,
     );
+
+    // Cases that previously lost enough information to return unknown.
+    exercise(SPEND, "let f = |x| spend(x)\n f(INPUT)", 1);
+    exercise(
+        &format!("{SPEND}\n{APPLY}"),
+        "apply(|x| spend(x), INPUT)",
+        1,
+    );
+    exercise(
+        SPEND,
+        "let f = if true { spend } else { spend }\n f(INPUT)",
+        1,
+    );
+    exercise(SPEND, "let f = { spend }\n f(INPUT)", 1);
+    exercise(
+        &format!("{SPEND}\nfn choose() -> fn(i64) -> i64 {{ spend }}"),
+        "let f = choose()\n f(INPUT)",
+        1,
+    );
+    exercise(METHOD, "Budget { amount: INPUT }.spend()", 1);
+    exercise(SPEND, "match 1 { 1 => spend(INPUT), _ => 0, }", 1);
+    exercise(SPEND, "let pair = (spend(INPUT), 2)\n 0", 1);
+    exercise(SPEND, "spend((INPUT) as i64)", 1);
+    exercise(SPEND, "spend(INPUT / 2)", 2);
+    exercise(
+        SPEND,
+        "let mut n = INPUT\n for i in 0..2 { spend(n)\n n -= 1 }\n 0",
+        2,
+    );
+    exercise(
+        "",
+        "pool p = StackPool::fixed(INPUT)\n for i in 0..2 { let xs = p.alloc_slice[i64](4, 0) }\n 0",
+        110,
+    );
     std::fs::remove_file(path).unwrap();
 }
