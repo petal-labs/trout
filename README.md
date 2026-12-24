@@ -14,7 +14,7 @@
 
 **Trout** is a systems programming language that lets you write rules for your code and check them before it runs. When you or an AI coding agent rewrite a function, Trout can check that it still keeps its promises.
 
-Trout compiles to native code, uses explicit memory pools without a garbage collector, and shows effects like file and network access in function signatures.
+Trout compiles to native code and WebAssembly, uses explicit memory pools without a garbage collector, and shows effects like file and network access in function signatures.
 
 ## Quick start
 
@@ -83,6 +83,8 @@ The starter program prints `hello:100`.
 ## Examples
 
 Explore [single-file programs](examples/runnable/) or try a starter app. [tgrep](examples/apps/tgrep/) searches files, [tjson](examples/apps/tjson/) filters JSON logs, [imgfilter](examples/apps/imgfilter/) processes images, and [sim_client](examples/apps/sim_client/) reproduces network failures with a fixed seed.
+
+With a [development build](CONTRIBUTING.md#build-from-source), you can call a Trout function from Node.js or a browser (`wasm32-unknown-unknown`) or run a command with WASI Preview 1 (`wasm32-wasip1`). The same example runs both ways. [Run the WebAssembly examples](examples/wasm/)
 
 ## Documentation
 

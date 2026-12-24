@@ -1,12 +1,17 @@
 # Running Trout on WebAssembly
 
-A freestanding module exports functions to its host. A WASI command starts at `main`. Both use the same Trout source and verification rules.
+A freestanding module exports functions to its host. A WASI command starts at `main`. Both use the same Trout source and verification rules. Run this chapter's commands from the root of a checkout with a development build of Trout, a Clang with `wasm32` support, and a WebAssembly linker. [Toolchain setup](https://github.com/petal-labs/trout/blob/main/docs/cli.md#webassembly)
 
-Save this example as `numbers.tr`. Its addition wraps at the signed 64-bit boundary. JavaScript can call `add` directly or invoke `main` to print a result.
+In [examples/wasm/numbers.tr](https://github.com/petal-labs/trout/blob/main/examples/wasm/numbers.tr), addition wraps at the signed 64-bit boundary. JavaScript can call `add` directly or invoke `main` to print a result.
 
 ```trout
 pub fn add(a: i64, b: i64) -> i64 {
     a +% b
+}
+
+@test
+fn addition_wraps() {
+    assert_eq(add(i64::MAX, 1), i64::MIN)
 }
 
 fn main() ! IO {
@@ -16,52 +21,39 @@ fn main() ! IO {
 
 ## Call a function from Node.js
 
-Build the freestanding module, then save the JavaScript below as `host.mjs` in the same directory.
+Build the freestanding module and run the included Node.js host. This program can link without a sysroot or runtime archive.
 
 ```sh
-trout build --bin --target wasm32-unknown-unknown -o numbers.wasm numbers.tr
-node host.mjs
+mkdir -p target
+trout build --bin --target wasm32-unknown-unknown -o target/numbers.wasm examples/wasm/numbers.tr
+node examples/wasm/host.mjs target/numbers.wasm
 ```
+
+The host prints `7` when it adds two JavaScript `BigInt` arguments. It prints `42` when Trout's `main` calls the imported `trout.print_i64` callback. Here is all the JavaScript this particular module needs.
 
 ```js
 import { readFile } from "node:fs/promises";
 
-let instance;
-const bytes = () => new Uint8Array(instance.exports.memory.buffer);
-const line = data => {
-  process.stdout.write(data);
-  process.stdout.write("\n");
-};
-const trout = {
-  print_i64: value => line(value.toString()),
-  print_f64: value => line(value.toString()),
-  print_str(ptr) {
-    const memory = bytes();
-    const start = ptr >>> 0;
-    const end = memory.indexOf(0, start);
-    if (end < 0) throw new RangeError("Unterminated Trout string");
-    line(memory.subarray(start, end));
-  },
-  print_bytes(ptr, len) {
-    line(new Uint8Array(instance.exports.memory.buffer, ptr >>> 0, Number(len)));
-  },
-};
-
-({ instance } = await WebAssembly.instantiate(await readFile("numbers.wasm"), { trout }));
+const moduleBytes = await readFile("target/numbers.wasm");
+const { instance } = await WebAssembly.instantiate(moduleBytes, {
+  trout: { print_i64: value => console.log(value.toString()) },
+});
 console.log(instance.exports.add(3n, 4n).toString());
 instance.exports.main();
 ```
 
-This prints `7` and `42` on separate lines. Each host callback chooses how to display its argument. Trout's built-in Node runner uses six significant digits for floats. Construct memory views when a callback runs so they see the current buffer after memory growth. A freestanding library containing only `add` can instantiate with an empty import object.
+The complete host also shows how to print floats, read a NUL-terminated string, and copy a byte slice by length so embedded zeros survive. It reads the exported `memory` inside each callback so the view follows memory growth. Each host chooses how to display numbers. Trout's built-in Node runner uses six significant digits for floats. A freestanding library containing only `add` can omit `main` and instantiate with an empty import object. [Complete Node.js host](https://github.com/petal-labs/trout/blob/main/examples/wasm/host.mjs)
+
+You can call the same exports in a browser. Open the example page and select the `target/numbers.wasm` you just built. The page uses `File.arrayBuffer()` to read the module and displays the return value and printed output. [Run the browser example](https://github.com/petal-labs/trout/tree/main/examples/wasm#call-trout-from-nodejs-or-a-browser)
 
 ## Run the same source with WASI
 
-After installing the WASI runtime bundle, use either the linked command directly or the Trout runner.
+Install the WASI runtime bundle, then run the same source as a command. Wasmtime enters through WASI's `_start`, which calls Trout's `main`. The only output is `42`. [WASI bundle installation](https://github.com/petal-labs/trout/blob/main/docs/cli.md#wasm-runtime-setup)
 
 ```sh
-trout build --bin --target wasm32-wasip1 -o numbers-wasi.wasm numbers.tr
-wasmtime run --dir=. numbers-wasi.wasm
-trout run --target wasm32-wasip1 numbers.tr
+mkdir -p target
+trout build --bin --target wasm32-wasip1 -o target/numbers-wasi.wasm examples/wasm/numbers.tr
+wasmtime run target/numbers-wasi.wasm
 ```
 
-`--dir=.` makes the current directory available to the guest. Use `trout test --target wasm32-wasip1 --seed 77 --trace` on projects with `@sim_test` cases. [Runtime bundle installation and runner selection](../../cli.md#webassembly)
+Use `trout run --target wasm32-wasip1 examples/wasm/numbers.tr` to build and run in one step. For a command that takes file arguments, Wasmtime accepts a directory grant before the module path and guest arguments after it. The `tjson` example uses `--dir=sample` to read its logs. For a project with `@sim_test` cases, `trout test --target wasm32-wasip1 --seed 42 --trace` replays them under WASI. [Read files with tjson](https://github.com/petal-labs/trout/tree/main/examples/apps/tjson#run-with-wasi) · [Replay sim_client](https://github.com/petal-labs/trout/tree/main/examples/apps/sim_client#replay-with-wasi)

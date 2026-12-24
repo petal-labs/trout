@@ -51,3 +51,14 @@ trout build --bin --release -o /tmp/tgrep
 /tmp/tgrep --max-bytes=180 -i trout sample
 /tmp/tgrep --help
 ```
+
+## Run with WASI
+
+Install the [WASI runtime bundle](../../../docs/cli.md#wasm-runtime-setup), then run from `examples/apps/tgrep`. The directory preopen lets `tgrep` descend into `sample/nested`.
+
+```sh
+trout build --bin --target wasm32-wasip1 -o /tmp/tgrep.wasm
+wasmtime run --dir=sample /tmp/tgrep.wasm -i trout sample
+```
+
+The case-insensitive search finds seven matches across three files and skips one binary file.

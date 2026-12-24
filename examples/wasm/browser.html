@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Call Trout from a browser</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { max-width: 38rem; margin: 3rem auto; padding: 0 1rem; }
+    input { display: block; margin: 1rem 0; }
+  </style>
+</head>
+<body>
+  <h1>Call Trout from a browser</h1>
+  <label for="module">Choose the freestanding <code>numbers.wasm</code> you built.</label>
+  <input id="module" type="file" accept=".wasm">
+  <pre id="output" aria-live="polite"></pre>
+
+  <script type="module">
+    const picker = document.getElementById("module");
+    const output = document.getElementById("output");
+    picker.addEventListener("change", async () => {
+      const [file] = picker.files;
+      if (!file) return;
+      picker.disabled = true;
+      try {
+        const lines = [];
+        const { instance } = await WebAssembly.instantiate(await file.arrayBuffer(), {
+          trout: { print_i64: value => lines.push(`main printed ${value}`) },
+        });
+        lines.push(`add(3, 4) = ${instance.exports.add(3n, 4n)}`);
+        instance.exports.main();
+        output.textContent = lines.join("\n");
+      } catch (error) {
+        output.textContent = error.message;
+      } finally {
+        picker.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

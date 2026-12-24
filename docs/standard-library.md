@@ -73,7 +73,9 @@ Map and set keys can be integers, booleans, or immutable strings. Hashing uses a
 | `std::rand` | `fill`, `next_u64`, `next_bool`, `below`, `range_i64`, and in-place `shuffle` use `! Rand`. The upper bound in `below` and `range_i64` is exclusive. |
 | `std::testing` | In an `@sim_test` with `! Rand`, `check_i64` and `check_pair_i64` run predicates over inclusive ranges. Results report cases run, original failing inputs, and shrunk counterexamples. `check_bytes` reuses a pool-backed buffer across cases and returns whether all cases passed. |
 
-A native `@sim_test` uses an isolated in-memory filesystem. The runner repeats the body with a fresh simulator at the same seed and checks file contents, open/close order, and outstanding handles. Ordinary binaries use host files. Direct process-environment or stream access in a simulation requires a mock.
+Native and WASI `@sim_test` cases use an isolated in-memory filesystem. The runner repeats the body with a fresh simulator at the same seed and checks file contents, open/close order, and outstanding handles. Direct process-environment or stream access in a simulation requires a mock.
+
+Outside simulation, native binaries use host files and sockets. WASI Preview 1 commands can use standard streams and files under directories the runner preopens. A freestanding module sends `println` output to host callbacks and has no ambient filesystem. Live TCP and UDP require a native target. The target capability table covers clocks, entropy and pool helpers as well. [Runtime capabilities](spec-v0.3.md#runtime-capabilities) · [WASI starter apps](../examples/wasm/#run-trout-as-a-wasi-command)
 
 ## Verification
 
