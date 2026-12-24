@@ -39,9 +39,10 @@ const PLAIN_SRC: &str = "pub fn f() -> i64 {\n    1\n}\n";
 const NET_SRC: &str = "pub fn f() -> i64 ! Net {\n    1\n}\n";
 /// A contract the local verifier refutes in Tier 0 (a validated counterexample).
 const REFUTED_SRC: &str = "pub fn f() -> i64\n  ens ret >= 2\n{\n    1\n}\n";
+/// A contract Tier 0 proves: one obligation, proven without cvc5.
+const PROVEN_SRC: &str = "pub fn f() -> i64\n  ens ret >= 1\n{\n    1\n}\n";
 /// A nonlinear contract Tier 0 cannot decide: it needs Tier 1 (cvc5).
-const NONLINEAR_SRC: &str =
-    "pub fn f(x: i64) -> i64\n  req x >= 0 && x <= 100\n  ens ret >= 0\n{\n    x * x\n}\n";
+const NONLINEAR_SRC: &str = "pub fn f(x: i64, y: i64) -> i64\n  req x >= 1 && x <= 1000 && y >= 1 && y <= 1000\n  ens ret >= x\n{\n    x * y\n}\n";
 
 fn trout_bin() -> &'static str {
     env!("CARGO_BIN_EXE_trout")
@@ -1105,7 +1106,7 @@ fn verify_locked_verifies_registry_obligations_locally() {
         "trout-http",
         "0.3.0",
         &[],
-        PLAIN_SRC,
+        PROVEN_SRC,
         &[],
         claim_proved,
     );

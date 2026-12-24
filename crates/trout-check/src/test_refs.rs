@@ -220,6 +220,16 @@ fn scan_expr(
     // package never breaks another package's locals, fields or functions.
     let qualified = |name: &str| name.starts_with("pkg__");
     let target = match &e.kind {
+        // The checker rewrites a call of a generic method (`s.probe[T](x)`) to a call of
+        // `Type::probe` named by an identifier, so such an identifier is a method access.
+        ExprKind::Ident(n) if n.contains("::") => {
+            let (_, last) = n.rsplit_once("::").unwrap_or(("", n));
+            ((qualified(n) && tests.paths.contains(n))
+                || local(last, &tests.methods)
+                || (tests.methods.iter().any(|(_, m)| m == last)
+                    && !tests.non_test_members.contains(last)))
+            .then(|| format!(".{last}"))
+        }
         ExprKind::Ident(n) if (qualified(n) && tests.fns.contains(n)) || local(n, &tests.names) => {
             Some(n.clone())
         }
