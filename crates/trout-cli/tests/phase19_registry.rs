@@ -3107,3 +3107,33 @@ fn unverified_spec_impl_member_accepted_with_trust_flag() {
     let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
     assert!(lock.contains(&record_sha), "{lock}");
 }
+
+/// A spec whose path has `::` in it, implemented only by test code: its gap's symbol is
+/// also the test member's symbol, and acceptance must still refuse it.
+#[test]
+fn spec_gap_of_a_qualified_spec_implemented_only_by_test_code_is_refused() {
+    if skip_in_release("spec_gap_of_a_qualified_spec_implemented_only_by_test_code_is_refused") {
+        return;
+    }
+    let base = fresh_dir("qualified-spec-gap");
+    let mut f = fixture();
+    let src = "pub fn f() -> i64\n  ens ret >= 1\n{\n    1\n}\n\n\
+               spec x::Scorer {\n    fn score(x: i64) -> i64\n      ens ret >= 0\n}\n\n\
+               @test\nimpl x::Scorer {\n    fn score(x: i64) -> i64 {\n        0 - 1\n    }\n}\n";
+    publish(&mut f, "trout-http", "0.3.0", src, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    let out = trout(
+        &["add", "trout-http", "--version", "0.3.0", "--manifest", m],
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "spec gap accepted: {err}");
+    assert!(err.contains("E0177"), "{err}");
+    assert!(err.contains("score"), "{err}");
+    assert_eq!(snapshot(&manifest), toml);
+}

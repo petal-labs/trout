@@ -425,6 +425,7 @@ pub fn verify_workspace_with_bundles(
                     status: status.clone(),
                 }],
                 overall: status,
+                spec_gap: None,
             };
             let mut bare_rep = rep.clone();
             bare_rep.symbol = bare_sym.clone();
@@ -490,6 +491,7 @@ fn reject_bundle_report(
             status: status.clone(),
         }],
         overall: status,
+        spec_gap: None,
     }
 }
 

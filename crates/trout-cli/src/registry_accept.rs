@@ -248,6 +248,8 @@ struct Obligations {
     /// Specs defined or implemented by the packages, with the package: a spec-gap report
     /// (`spec_member_missing`, `spec_signature_missing`) for one of them always refuses.
     spec_scopes: BTreeMap<String, String>,
+    /// Specs defined or implemented only outside the registry packages.
+    non_registry_specs: BTreeSet<String>,
 }
 
 /// Obligation kinds of the verifier's spec-gap reports.
@@ -283,8 +285,13 @@ fn registry_obligations(
                             .push(sig.name.clone());
                     }
                 }
-                if let Some(pkg) = pkg {
-                    obligations.spec_scopes.insert(name, pkg.to_string());
+                match pkg {
+                    Some(pkg) => {
+                        obligations.spec_scopes.insert(name, pkg.to_string());
+                    }
+                    None => {
+                        obligations.non_registry_specs.insert(name);
+                    }
                 }
             }
         }
@@ -363,6 +370,10 @@ fn registry_obligations(
             }
         }
     }
+    let scoped = obligations.spec_scopes.clone();
+    obligations
+        .non_registry_specs
+        .retain(|s| !scoped.contains_key(s));
     // Every function of a spec a package implements is that package's obligation, whatever
     // test code is named like it: an omitted one gets a spec-gap report, never a pass.
     for (name, pkg) in implemented_specs {
@@ -439,19 +450,30 @@ fn check_coverage(
 ) -> Result<(), ManifestError> {
     let mut reported = BTreeSet::new();
     let mut failures: Vec<(&SymbolOwner, &VerificationReport)> = Vec::new();
-    // A spec gap of a spec the packages define or implement always refuses, even when the
-    // symbol is also the name of some test code.
+    // A spec gap always refuses, even when its symbol is also the name of some test code,
+    // unless its spec (carried on the report, never parsed from the symbol) is known to
+    // belong to code outside the registry packages only.
     for report in reports {
         let gap = !report.overall.is_proven()
             && report
                 .obligations
                 .iter()
                 .any(|o| SPEC_GAP_KINDS.contains(&o.kind));
-        if let Some(spec) = trout_check::callable_keys::symbol_spec(&report.symbol)
-            && gap
-            && let Some(pkg) = obligations.spec_scopes.get(spec)
-        {
+        if !gap {
+            continue;
+        }
+        let spec = report.spec_gap.as_deref();
+        if let Some(pkg) = spec.and_then(|s| obligations.spec_scopes.get(s)) {
             return Err(obligation_failure(&owner(pkg, &report.symbol), report));
+        }
+        if !spec.is_some_and(|s| obligations.non_registry_specs.contains(s)) {
+            return Err(ManifestError {
+                code: "E0177",
+                message: format!(
+                    "registry packages failed local verification: the spec-gap report for `{}` names no spec outside the registry packages, so it cannot be shown not to belong to one",
+                    report.symbol
+                ),
+            });
         }
     }
     for report in reports {
@@ -622,6 +644,7 @@ mod tests {
             spec_closure_hash: String::new(),
             obligations: vec![],
             overall,
+            spec_gap: None,
         }
     }
 

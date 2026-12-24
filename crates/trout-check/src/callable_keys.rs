@@ -43,8 +43,9 @@ pub fn static_call_path(imp: &ImplDecl, name: &str) -> String {
 /// The report symbol for member `name` of `imp`: `Type::Spec::name` for an impl of a spec
 /// for a named type, else `<impl path>::name`. Two impls of one spec for different types
 /// are two symbols, so a verdict (or a cached proof) for one never answers for the other.
-/// Type and spec paths are written with `.`, never `::`, so the form with two `::` is only
-/// ever a spec impl's member, and it is a plain name that a release record can list. The
+/// It is a plain name that a release record can list. Paths may themselves contain `::`,
+/// so a symbol is never parsed back into its parts (a spec gap carries its spec as a
+/// field), and E0319 refuses two members with one symbol. The
 /// verifier, the proof cache, the bundle checker, the trust audit (and so a release
 /// record's `unverified`) and acceptance all name impl members through this function.
 /// Calls are resolved separately: a named call `Spec::name` gets the spec's contract.
@@ -57,12 +58,6 @@ pub fn member_symbol(imp: &ImplDecl, name: &str) -> String {
         }) => format!("{}::{spec}::{name}", path.display_str()),
         _ => format!("{spec}::{name}"),
     }
-}
-
-/// The spec (or impl path) part of a [`member_symbol`] or of `<spec>::<name>`.
-pub fn symbol_spec(symbol: &str) -> Option<&str> {
-    let (owner, _) = symbol.rsplit_once("::")?;
-    Some(owner.split_once("::").map_or(owner, |(_, spec)| spec))
 }
 
 #[cfg(test)]
@@ -87,9 +82,5 @@ mod tests {
             })
             .collect();
         assert_eq!(symbols, vec!["A::Scorer::m", "A::m"]);
-        assert_eq!(symbol_spec("A::Scorer::m"), Some("Scorer"));
-        assert_eq!(symbol_spec("pkg__a__A::x.y::m"), Some("x.y"));
-        assert_eq!(symbol_spec("math.prefix::f"), Some("math.prefix"));
-        assert_eq!(symbol_spec("f"), None);
     }
 }

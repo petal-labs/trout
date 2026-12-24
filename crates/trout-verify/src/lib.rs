@@ -25,6 +25,9 @@ pub struct VerificationReport {
     pub spec_closure_hash: String,
     pub obligations: Vec<ObligationResult>,
     pub overall: ProofStatus,
+    /// For a spec-gap report (`V0403`), the path of the spec with the gap. Carried as a
+    /// field so no consumer recovers it from the symbol, whose parts may contain `::`.
+    pub spec_gap: Option<String>,
 }
 
 impl VerificationReport {
@@ -525,6 +528,7 @@ fn spec_gap_report(
             status: status.clone(),
         }],
         overall: status,
+        spec_gap: Some(spec.to_string()),
     }
 }
 
@@ -598,6 +602,7 @@ fn verify_fn(
             spec_closure_hash: spec_hash.to_string(),
             obligations,
             overall: status,
+            spec_gap: None,
         };
     }
 
@@ -635,6 +640,7 @@ fn verify_fn(
             spec_closure_hash: spec_hash.to_string(),
             obligations,
             overall: status,
+            spec_gap: None,
         };
     }
     if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig) {
@@ -665,6 +671,7 @@ fn verify_fn(
             spec_closure_hash: spec_hash.to_string(),
             obligations,
             overall: status,
+            spec_gap: None,
         };
     }
 
@@ -721,6 +728,7 @@ fn verify_fn(
         spec_closure_hash: spec_hash.to_string(),
         obligations,
         overall,
+        spec_gap: None,
     }
 }
 

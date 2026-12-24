@@ -560,6 +560,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
                         spec_closure_hash: shash.clone(),
                         obligations: Vec::new(),
                         overall: status,
+                        spec_gap: None,
                     });
                 } else {
                     all_hit = false;
