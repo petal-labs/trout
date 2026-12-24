@@ -63,6 +63,9 @@ fn manifest_resolves_portable_entry_separators_and_canonical_module_identity() {
 fn target_layouts_keep_the_frozen_lp64_policy_and_reserve_windows() {
     use trout_check::{TARGET_ARITH_PROFILE, TargetProfile, layout::primitive_layout_for_target};
     for profile in [TargetProfile::LINUX_X64, TargetProfile::MACOS_ARM64] {
+        assert!(!profile.is_wasm());
+        assert!(!profile.is_wasi());
+        assert!(!profile.is_freestanding_wasm());
         assert_eq!(
             primitive_layout_for_target("usize", profile),
             Some(profile.pointer)
@@ -87,4 +90,44 @@ fn target_layouts_keep_the_frozen_lp64_policy_and_reserve_windows() {
         (reserved.object_extension, reserved.executable_extension),
         ("obj", "exe")
     );
+}
+
+#[test]
+fn wasm_layouts_use_32_bit_pointers_and_trout_word_arithmetic() {
+    use trout_check::{
+        TARGET_ARITH_PROFILE, TargetProfile,
+        layout::{TypeLayout, primitive_layout_for_target},
+    };
+    let unsupported = TargetProfile::for_triple(TargetProfile::WINDOWS_X64.triple).unwrap_err();
+    for (triple, profile, wasi) in [
+        ("wasm32-wasip1", TargetProfile::WASM32_WASIP1, true),
+        (
+            "wasm32-unknown-unknown",
+            TargetProfile::WASM32_UNKNOWN,
+            false,
+        ),
+    ] {
+        assert_eq!(TargetProfile::for_triple(triple), Ok(profile));
+        assert!(unsupported.contains(triple));
+        assert!(profile.is_wasm());
+        assert_eq!(profile.is_wasi(), wasi);
+        assert_eq!(profile.is_freestanding_wasm(), !wasi);
+        assert_eq!(profile.pointer, TypeLayout { size: 4, align: 4 });
+        assert_eq!(profile.stack_align, 16);
+        assert_eq!(
+            profile.llvm_datalayout,
+            "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+        );
+        assert_eq!(
+            (profile.object_extension, profile.executable_extension),
+            ("o", "wasm")
+        );
+        assert_eq!(profile.arithmetic, TARGET_ARITH_PROFILE);
+        for ty in ["usize", "i64", "f64"] {
+            assert_eq!(
+                primitive_layout_for_target(ty, profile),
+                Some(TypeLayout { size: 8, align: 8 })
+            );
+        }
+    }
 }
