@@ -79,3 +79,41 @@ fn cross_package_call_to_a_shadowed_method_is_refused() {
         assert_refused(&trout(&[cmd], &manifest), "E0319", cmd);
     }
 }
+
+const WITH_PROBE: &str = "pub struct S {\n    v: i64,\n}\n\n\
+    pub fn make(v: i64) -> S {\n    S { v: v }\n}\n\n\
+    impl S {\n    pub fn get(self) -> i64 {\n        self.v\n    }\n\n    \
+    @test\n    fn probe(self) -> i64 {\n        self.v\n    }\n}\n\n\
+    @test\nimpl S {\n    fn peek(self) -> i64 {\n        self.v\n    }\n}\n";
+
+/// A call from another package to a dependency's test member is refused by `check`
+/// (`E0318`), not left to fail at build time as an unsupported call.
+#[test]
+fn cross_package_call_to_a_dependency_test_member_is_refused_by_check() {
+    for (label, call) in [
+        ("member", "s.probe()"),
+        ("test-impl", "s.peek()"),
+        ("path", "shapes::S::probe(s)"),
+    ] {
+        let app = format!("use shapes\n\npub fn caller(s: shapes::S) -> i64 {{\n    {call}\n}}\n");
+        let manifest = project(label, WITH_PROBE, &app);
+        let out = trout(&["check"], &manifest);
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "{call} accepted:\n{all}");
+        assert!(all.contains("E0318"), "{call}: expected E0318:\n{all}");
+    }
+    // A call to the dependency's non-test method is fine.
+    let app = "use shapes\n\npub fn caller(s: shapes::S) -> i64 {\n    s.get()\n}\n";
+    let manifest = project("ok", WITH_PROBE, app);
+    let out = trout(&["check"], &manifest);
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

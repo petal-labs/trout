@@ -6,8 +6,12 @@
 //! rewritten to the target's resolved (package-qualified) name. Lowering resolves calls by
 //! bare name (methods by member name, paths by their last segment), so the check matches
 //! the same way: within the caller's own package, any identifier, path whose last segment,
-//! or field/method access whose name is a test function or test member's is refused. Test
-//! items of other packages are reachable only through their exact (qualified) names.
+//! or field/method access whose name is a test function or test member's is refused.
+//! Across packages, only exact package-qualified (`pkg__…`) names match identifiers and
+//! paths, so one package's test names never match another package's code by accident; a
+//! field or method access by another package's test member name that no non-test member
+//! or struct field anywhere has is refused, since it can only resolve to the stripped test
+//! member.
 //!
 //! This check is the diagnostic; the guarantee is structural: non-test builds strip test
 //! code (`crate::test_items`), so a reference this check misses fails to compile.
@@ -29,6 +33,9 @@ struct TestItems {
     /// `(package, bare name)` of test functions and test members, for identifiers and the
     /// last segment of paths.
     names: BTreeSet<(Option<String>, String)>,
+    /// Names of non-test impl members and of struct fields, in every package: a field or
+    /// method access by one of these may resolve to non-test code.
+    non_test_members: BTreeSet<String>,
 }
 
 use crate::test_items::is_test_attrs as is_test;
@@ -53,10 +60,27 @@ fn collect(files: &[SourceFile]) -> TestItems {
                         .names
                         .insert((file.package_id.clone(), d.sig.name.clone()));
                 }
+                TopItemKind::Struct(s) => {
+                    for f in &s.fields {
+                        items.non_test_members.insert(f.name.clone());
+                    }
+                }
+                TopItemKind::Spec(sp) => {
+                    for m in &sp.members {
+                        if let SpecMemberKind::Struct(s) = &m.kind {
+                            for f in &s.fields {
+                                items.non_test_members.insert(f.name.clone());
+                            }
+                        }
+                    }
+                }
                 TopItemKind::Impl(imp) => {
                     let path = imp.path.display_str();
                     for m in &imp.members {
                         if !(item_test || is_test(&m.attrs)) {
+                            if let Some(name) = member_name(m) {
+                                items.non_test_members.insert(name.to_string());
+                            }
                             continue;
                         }
                         if let Some(name) = member_name(m) {
@@ -208,7 +232,16 @@ fn scan_expr(
         }
         // Any field or method access by a same-package test member's name, whatever
         // encloses it (`s.probe()`, `s.probe[T](x)`, `(s.probe)()`, a bare `s.probe`).
-        ExprKind::Field { name, .. } if local(name, &tests.methods) => Some(format!(".{name}")),
+        // Across packages, an access by another package's test member name that no
+        // non-test member or field anywhere has can only resolve to that test member,
+        // which non-test builds strip.
+        ExprKind::Field { name, .. }
+            if local(name, &tests.methods)
+                || (tests.methods.iter().any(|(_, m)| m == name)
+                    && !tests.non_test_members.contains(name)) =>
+        {
+            Some(format!(".{name}"))
+        }
         _ => None,
     };
     if let Some(target) = target {
