@@ -1,0 +1,132 @@
+use std::encoding
+
+use std::env
+
+use std::fmt
+
+use std::tls
+
+fn hex(mut p: @stack, value: Bytes) -> Result[Str, tls::TlsError] @p ! Alloc(p) {
+    match encoding::hex_encode(mut p, value) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(tls::TlsPoolFull),
+    }
+}
+
+fn named(kind: Str, value: Str) ! IO {
+    println(kind)
+    println(value)
+}
+
+fn report(peer: Option[tls::PeerIdentity]) -> Result[bool, tls::TlsError] ! IO {
+    pool p = StackPool::fixed(8192)
+    let identity = match peer {
+        Some(id) => id,
+        None => {
+            println("anonymous")
+            return Ok(true)
+        },
+    }
+    println(identity.certificates.len)
+    for i in 0..identity.certificates.len {
+        println(hex(mut p, identity.certificates[i])?)
+    }
+    println(identity.subject_alt_names.len)
+    for i in 0..identity.subject_alt_names.len {
+        match identity.subject_alt_names[i] {
+            tls::DnsName(s) => named("dns", s),
+            tls::IpAddress(s) => named("ip", s),
+            tls::Uri(s) => named("uri", s),
+            tls::Email(s) => named("email", s),
+            tls::RegisteredId(s) => named("oid", s),
+            tls::Other(b) => named("der", hex(mut p, b)?),
+        }
+    }
+    Ok(true)
+}
+
+fn exchange(move stream: tls::TlsStream, serving: bool) -> Result[bool, tls::TlsError] ! Async, Net, IO {
+    pool small = StackPool::fixed(1)
+    pool p = StackPool::fixed(16384)
+    let group = tls::negotiated_group(stream)?
+    let anonymous = match tls::peer_identity(mut small, stream) {
+        Ok(None) => true,
+        Err(tls::TlsPoolFull) => false,
+        _ => return Err(tls::Failed),
+    }
+    let peer = tls::peer_identity(mut p, stream)?
+    if anonymous != match peer {
+        None => true,
+        Some(_) => false,
+    } {
+        return Err(tls::Failed)
+    }
+    let mut b = match Bytes::try_alloc(mut p, 1, 42) {
+        Ok(v) => v,
+        Err(_) => return Err(tls::TlsPoolFull),
+    }
+    if serving {
+        let _ = tls::send_all(mut stream, b, 5000).await?
+    } else {
+        b[0] = 0
+        if tls::receive(mut stream, mut b, 5000).await? != 1 || b[0] != 42 {
+            return Err(tls::Failed)
+        }
+    }
+    let _ = tls::close(move stream, 5000).await?
+    // The caller's copies survive closing the stream.
+    println(group)
+    report(peer)
+}
+
+fn run() -> Result[bool, tls::TlsError] ! Async, Net, Rand, Clock, FS, IO, Env {
+    pool p = StackPool::fixed(8192)
+    let args = match env::args(mut p, 1024) {
+        Ok(a) => a,
+        Err(_) => return Err(tls::InvalidConfiguration),
+    }
+    if args.len < 5 {
+        return Err(tls::InvalidConfiguration)
+    }
+    let mode = args[3]
+    if args.len == 7 && mode.eq("client") {
+        let stream = tls::connect_mutual_from_files(mut p, args[1], args[2], args[4], args[5], args[6], tls::RequireHybrid, 5000).await?
+        return exchange(move stream, false).await
+    }
+    let count = match fmt::parse_i64(args[4]) {
+        Some(n) => n,
+        None => return Err(tls::InvalidConfiguration),
+    }
+    let mut listener = if args.len == 6 {
+        tls::listen_mutual_from_files(mut p, "127.0.0.1:0", args[1], args[2], args[5], tls::RequireHybrid)?
+    } else {
+        tls::listen_from_files(mut p, "127.0.0.1:0", args[1], args[2], tls::RequireHybrid)?
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(tls::TlsPoolFull),
+    }
+    let n = tls::listener_addr(listener, mut buf)?
+    match core::view(buf, 0, n) {
+        Some(addr) => println(addr),
+        None => return Err(tls::Failed),
+    }
+    for i in 0..count {
+        match tls::accept(mut p, mut listener, 5000).await {
+            Ok(stream) => {
+                let _ = exchange(move stream, true).await?
+            },
+            Err(tls::CertificateRejected) => println("rejected"),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(tls::close_listener(move listener))
+}
+
+fn main() -> i64 ! Async, Net, Rand, Clock, FS, IO, Env {
+    match run().await {
+        Ok(true) => 0,
+        Err(tls::CertificateRejected) => 20,
+        _ => 2,
+    }
+}

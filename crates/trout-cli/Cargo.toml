@@ -24,6 +24,7 @@ trout-verify = { path = "../trout-verify" }
 
 [dev-dependencies]
 trout-registry = { path = "../trout-registry", features = ["testkit"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 
 [lints]
 workspace = true

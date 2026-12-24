@@ -170,7 +170,13 @@ impl Machine<'_> {
                     let count = self.files.output(code, &mut buf, arg.as_i64()?);
                     (buf, count)
                 };
-                for (i, byte) in buf.iter().take(count.max(0) as usize).enumerate() {
+                // Secure fill clears the entire destination on failure as well.
+                let written = if code == trout_runtime::standard_io::Op::RandSecureFill as i64 {
+                    buf.len()
+                } else {
+                    count.max(0) as usize
+                };
+                for (i, byte) in buf.iter().take(written).enumerate() {
                     self.store_byte(id, i, *byte)?;
                 }
                 MVal::I64(count)

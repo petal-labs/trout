@@ -57,7 +57,104 @@ Map and set keys can be integers, booleans, or immutable strings. Hashing uses a
 | Module | Operations and conventions |
 | --- | --- |
 | `std::encoding` | `hex_encode` produces lowercase hex and `hex_decode` accepts either case. Standard Base64 uses padding and Base64url is unpadded. Use the matching `base64_encode` / `base64_decode` or `base64url_encode` / `base64url_decode` pair. `hex_encoded_len` and `base64_encoded_len` give output sizes for their documented input domains. `csv_parse_row` accepts one record with optional final CRLF. `csv_format_row` quotes fields as needed and omits the trailing CRLF. |
-| `std::hash` | `fnv1a64` hashes bytes, `fnv1a64_str` hashes UTF-8 text, and `crc32` returns a 32-bit checksum. `sha256(mut p, bytes)` returns 32 digest bytes and `sha256_hex(mut p, bytes)` returns 64 lowercase hex characters. |
+| `std::hash` | `fnv1a64` and `fnv1a64_str` are non-cryptographic hashes of bytes and UTF-8 text. `crc32` returns a checksum. For a SHA-256 digest, `sha256(mut p, bytes)` returns 32 bytes and `sha256_hex(mut p, bytes)` returns 64 lowercase hex characters. |
+
+## Secure randomness and TLS
+
+`crypto::secure_fill(mut dest)` requires `! Rand` and returns `Ok(true)` once it has filled every byte. It uses the OS cryptographic random source on Linux and macOS, and the host's `random_get` on WASI Preview 1. If entropy is unavailable, it clears the entire destination and returns `Err(crypto::EntropyUnavailable)`. Simulation and freestanding Wasm always take this error path. Use `std::rand` for seeded, replayable randomness. [Crypto API](../std/crypto.tr)
+
+`tls::connect(mut p, addr, server_name, timeout_ms)` opens an authenticated TLS 1.3 client stream on native targets. Pass a numeric socket address such as `"127.0.0.1:443"` and the DNS name or IP address expected on the certificate. The client validates the certificate chain, name and validity period using the host wall clock. It sends SNI for DNS names. Platform trust roots are the default. Reading them requires `FS` and `Env`, since the host can select a CA file or directory with `SSL_CERT_FILE` or `SSL_CERT_DIR`. [TLS API](../std/tls.tr)
+
+```trout
+use std::tls
+
+fn send_bytes(addr: Str, server_name: Str, payload: Bytes) -> Result[i64, tls::TlsError] ! Async, Net, Rand, Clock, FS, Env {
+    pool p = StackPool::fixed(256)
+    let mut stream = tls::connect(mut p, addr, server_name, 5000).await?
+    let sent = tls::send_all(mut stream, payload, 5000).await?
+    let _ = tls::close(move stream, 5000).await?
+    Ok(sent)
+}
+```
+
+| Operation | Behavior |
+| --- | --- |
+| `connect_with_policy(mut p, addr, server_name, policy, timeout_ms)` | Uses platform roots. The default `tls::PreferHybrid` offers X25519MLKEM768 first and accepts classical TLS 1.3 groups. `tls::RequireHybrid` offers only X25519MLKEM768 and returns an error if the peer cannot negotiate it. |
+| `connect_with_root(mut p, addr, server_name, root_der, policy, timeout_ms)` | Trusts only the supplied DER-encoded CA certificate. This form requires `Async, Net, Rand, Clock, Alloc(p)`. It also verifies the name and certificate validity. |
+| `negotiated_group(stream)` | Returns the IANA NamedGroup identifier. X25519MLKEM768 is `4588` and classical X25519 is `29`. Hybrid exchange protects session key establishment. Certificates authenticate the peers. |
+| `send(mut stream, data, timeout_ms)` and `send_all(mut stream, data, timeout_ms)` | Return a byte count. `send` can make a partial write. `send_all` applies the timeout to each underlying transfer. |
+| `receive(mut stream, mut dest, timeout_ms)` | Returns the authenticated byte count. For a nonempty buffer, zero means the peer sent TLS `close_notify`. A truncated connection returns an error. |
+| `close(move stream, timeout_ms)` | Sends `close_notify` and releases the socket. The pool also releases outstanding handles on scope exit. |
+
+The TCP connection and TLS handshake share one deadline after trust configuration. A failed or cancelled pending handshake or record transfer releases the underlying connection. The client authenticates the server before returning its stream. In simulation and on either Wasm target, a connection attempt returns `Err(tls::Unavailable)`. [Runtime capabilities](spec-v0.3.md#runtime-capabilities)
+
+### TLS servers
+
+`tls::listen_from_files` loads the server identity once and checks that the private key matches the leaf certificate before binding a numeric address. Pass the leaf certificate first in a PEM chain, followed by its intermediates, or supply one DER certificate. The private key can be unencrypted PKCS#8, PKCS#1 RSA, or SEC1 EC, encoded as PEM or DER. Missing files return `tls::Failed`. Malformed credentials and mismatched keys return `tls::InvalidConfiguration`. The certificate authenticates the server to its clients.
+
+```trout
+use std::tls
+
+fn serve_once(addr: Str, cert_path: Str, key_path: Str, reply: Bytes) -> Result[i64, tls::TlsError] ! Async, Net, Rand, Clock, FS {
+    pool p = StackPool::fixed(256)
+    let mut listener = tls::listen_from_files(mut p, addr, cert_path, key_path, tls::RequireHybrid)?
+    let mut stream = tls::accept(mut p, mut listener, 5000).await?
+    let _ = tls::close_listener(move listener)
+    let sent = tls::send_all(mut stream, reply, 5000).await?
+    let _ = tls::close(move stream, 5000).await?
+    Ok(sent)
+}
+```
+
+Use `tls::listen(mut p, addr, chain, key)` for credentials already in `Bytes`. It defaults to `tls::PreferHybrid`. Use `listen_with_policy(mut p, addr, chain, key, policy)` to choose either policy. Both memory forms require `Net, Rand, Alloc(p)`. The file form also requires `FS` and keeps the key file contents in the native runtime. For memory inputs, callers retain their buffers and can clear the private key bytes once the listener opens.
+
+`tls::accept` borrows the listener and returns a pool-owned `TlsStream` after the handshake. One timeout covers waiting for TCP and completing TLS. A timeout, rejected handshake, or cancelled accept releases the pending connection. The caller can accept another client on the same listener. With port zero, `tls::listener_addr(listener, mut dest)` writes the bound address and returns its byte count. Closing the listener leaves established streams usable. Both endpoints can inspect the negotiated group. In simulation and on Wasm, listener creation returns `tls::Unavailable` before reading credentials. [Server API](../std/tls.tr) · [End-to-end example](../crates/trout-cli/tests/fixtures/tls/server.tr)
+
+### Mutual TLS
+
+Use `listen_mutual` when every client must present a certificate. The listener trusts the client CAs you supply. During `accept`, rustls verifies the client chain, validity, client-authentication usage, and proof of possession of the private key. A missing or rejected certificate returns `Err(tls::CertificateRejected)` before the application receives a stream. The listener remains available for the next connection.
+
+On the server, load the server identity and the CAs authorized to issue client certificates.
+
+```trout
+let mut listener = tls::listen_mutual_from_files(mut p, "127.0.0.1:8443", "server-chain.pem", "server-key.pem", "client-ca.pem", tls::RequireHybrid)?
+let mut stream = tls::accept(mut p, mut listener, 5000).await?
+```
+
+On the client, supply the CA for the server and the client's own identity. The client verifies the expected server name and presents its chain when the server requests it.
+
+```trout
+let mut stream = tls::connect_mutual_from_files(mut p, "127.0.0.1:8443", "localhost", "server-ca.pem", "client-chain.pem", "client-key.pem", tls::RequireHybrid, 5000).await?
+```
+
+For credentials in memory, use `connect_mutual(mut p, addr, server_name, server_ca, client_chain, client_key, policy, timeout_ms)` and `listen_mutual(mut p, addr, server_chain, server_key, client_ca, policy)`. Both accept one DER trust anchor or a PEM bundle. Certificate chains and private keys use the same formats as `listen`. Both hybrid policies are available. Memory inputs require the same effects as `connect_with_root` and `listen_with_policy` respectively. The file forms also require `FS`.
+
+In TLS 1.3 the client can finish its side of the handshake before the server verifies the client certificate. A certificate rejection alert can therefore surface on the client's first read. An application response confirms that the server accepted the client. [Trout-to-Trout tests](../crates/trout-cli/tests/tls/mutual.rs)
+
+### Identifying an authenticated peer
+
+After `accept` or `connect`, `tls::peer_identity(mut p, stream)` copies the remote identity into `p`. It requires `Net, Alloc(p)`. A mutual TLS server gets `Some(PeerIdentity)` for its authenticated client. A server that did not request a client certificate gets `None`. On the client, the identity belongs to the server.
+
+`peer.certificates` contains the DER leaf at index zero followed by the intermediates WebPKI selected on the path to the configured trust anchor. The local trust anchor and any extra certificates supplied by the peer are excluded. `peer.subject_alt_names` preserves the order and type of the names in the leaf. A verified leaf without a SAN extension has an empty slice, even if it has a common name.
+
+`DnsName`, `Email`, and `Uri` retain the certificate's text. `IpAddress` contains a formatted IPv4 or IPv6 address, `RegisteredId` contains a dotted OID, and `Other` contains the complete DER GeneralName. The snapshot stays usable after closing the stream for the lifetime of its pool. An undersized pool returns `tls::TlsPoolFull` and leaves the stream usable. [Peer identity API](../std/tls.tr) · [Hybrid mutual TLS tests](../crates/trout-cli/tests/tls/peer.rs)
+
+### Requiring a client SPIFFE URI
+
+Set `tls::RequireSpiffeUri(uri)` for one client identity or `tls::RequireAnySpiffeUri(uris)` for a `Slice[Str]` of allowed identities. Supply the client CAs authorized to issue those identities. Each `accept` verifies the client certificate and requires an exact, case-sensitive match between a URI SAN in the leaf and one of the configured URIs before returning a stream.
+
+```trout
+use std::tls
+
+fn worker_listener(mut p: @stack, addr: Str) -> Result[tls::TlsListener, tls::TlsError] @p ! Net, Rand, FS, Alloc(p) {
+    let workers: Slice[Str] = ["spiffe://trout.test/workers/one", "spiffe://trout.test/workers/two"]
+    tls::listen_mutual_authorized_from_files(mut p, addr, "server-chain.pem", "server-key.pem", "workers-ca.pem", tls::RequireAnySpiffeUri(workers), tls::RequireHybrid)
+}
+```
+
+For credentials in memory, use `listen_mutual_authorized(mut p, addr, server_chain, server_key, client_ca, authorization, policy)`. The listener copies the allowlist during construction. Duplicate IDs count once. An empty list or any malformed entry returns `tls::InvalidConfiguration` before binding. A configured ID uses the lowercase `spiffe://` scheme, a lowercase trust domain, and an optional path. Wildcards, percent escapes, relative path segments, queries, and fragments are invalid. [SPIFFE ID syntax](https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE-ID.md)
+
+A trusted client whose leaf has only unlisted URIs or no URI SAN receives the TLS alert `access_denied`. The server's `accept` returns `Err(tls::AuthorizationDenied)` and can accept the next client. The Trout client can observe `AuthorizationDenied` during `connect` or on its first read. A missing or untrusted certificate yields `CertificateRejected`. The existing `listen_mutual` constructors use `tls::AnyTrustedClient`. [Trout-to-Trout authorization tests](../crates/trout-cli/tests/tls/mutual.rs)
 
 ## Paths, programs, and system interfaces
 
@@ -68,25 +165,27 @@ Map and set keys can be integers, booleans, or immutable strings. Hashing uses a
 | `std::io` | `stdin` and `stdin_text` take a pool and byte limit. A `Reader` exposes `next_byte()` and `read_line(mut p, max_len)`. It returns `Ok(None)` at EOF and `Err(IoFailed)` for invalid UTF-8 or an overlong line. An overlong line is consumed through its terminator. Use `stdout` / `stderr` for bytes or their `_text` variants for strings. `print` writes text and `eprintln` appends LF on stderr. A `BufferedWriter` supports `put`, `write_str`, `write_line`, and `write_bytes`. Call `flush()` for the final bytes. Stream operations require `! IO`. |
 | `std::env` | `arg_count`, `args(mut p, max_bytes_per_arg)`, `var(mut p, key, limit)`, and `current_dir(mut p, limit)` read the process environment with `! Env`. The pure `exit_code` preserves statuses from 0 to 255 and maps other values to 1. |
 | `std::fs` | `path_exists`, `is_file`, `is_dir`, `create_dir`, `create_dir_all`, `remove_file`, `remove_dir`, and `rename` require `! FS`. `open`, `create`, and `open_append` attach a linear `File` to a pool. Close it with `close(move file)` or let the pool close outstanding handles in reverse opening order. Use `read_file`, `write_file`, or `append_file` for bytes and `read_to_str` or `write_str_file` for UTF-8. `read_dir` needs room for every name plus a NUL byte per entry. The `basename` and `parent` wrappers forward to `std::path`. |
-| `std::net` | TCP `listen`, `connect`, and `accept` produce pool-owned handles. Stream methods include `send_all`, `send_text`, `receive_exact`, and `read_until`. The latter consumes through the delimiter and leaves subsequent bytes on the stream. Timeouts apply per underlying transfer. `udp_bind`, `send_to`, and `recv_from` support datagrams. Await asynchronous operations with `! Async, Net` and close handles when finished. |
+| `std::net` | TCP `listen`, `connect`, and `accept` produce pool-owned handles for plain TCP. Addresses use a numeric IP and port. Stream methods include `send_all`, `send_text`, `receive_exact`, and `read_until`. The latter consumes through the delimiter and leaves subsequent bytes on the stream. Timeouts apply per underlying transfer. `udp_bind`, `send_to`, and `recv_from` support datagrams. Await asynchronous operations with `! Async, Net` and close handles when finished. |
 | `std::clock` | `now()` reads an `Instant` with `! Clock`. Construct durations with `from_millis` or `from_secs`, inspect them with `as_millis` and `is_zero`, and use `elapsed`, `checked_add`, or `saturating_sub` for arithmetic. Checked constructors and addition return `None` for unrepresentable results. `sleep` and `sleep_ms` require `! Async, Clock`. |
-| `std::rand` | `fill`, `next_u64`, `next_bool`, `below`, `range_i64`, and in-place `shuffle` use `! Rand`. The upper bound in `below` and `range_i64` is exclusive. |
+| `std::rand` | `fill`, `next_u64`, `next_bool`, `below`, `range_i64`, and in-place `shuffle` use `! Rand`. Outside simulation, Linux and macOS read OS entropy. An `@sim_test` produces repeatable bytes from its seed. The upper bound in `below` and `range_i64` is exclusive. |
 | `std::testing` | In an `@sim_test` with `! Rand`, `check_i64` and `check_pair_i64` run predicates over inclusive ranges. Results report cases run, original failing inputs, and shrunk counterexamples. `check_bytes` reuses a pool-backed buffer across cases and returns whether all cases passed. |
 
 Native and WASI `@sim_test` cases use an isolated in-memory filesystem. The runner repeats the body with a fresh simulator at the same seed and checks file contents, open/close order, and outstanding handles. Direct process-environment or stream access in a simulation requires a mock.
 
 Outside simulation, native binaries use host files and sockets. WASI Preview 1 commands can use standard streams and files under directories the runner preopens. A freestanding module sends `println` output to host callbacks and has no ambient filesystem. Live TCP and UDP require a native target. The target capability table covers clocks, entropy and pool helpers as well. [Runtime capabilities](spec-v0.3.md#runtime-capabilities) · [WASI starter apps](../examples/wasm/#run-trout-as-a-wasi-command)
 
+The audit tracks the client, server, and remaining application cryptography work. [TLS and cryptography audit](tls-crypto-audit.md)
+
 ## Verification
 
-Strict verification of all 19 shipped modules produces the following counts. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces the current floors.
+Strict verification covers all 21 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
 
-| Measurement | Before the contract sweep | After |
+| Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
 | Symbols with proven obligations | 34 | 50 |
-| Symbols with zero obligations | 461 | 445 |
-| Proven obligations | 71 | 111 |
-| Tier 0 / Tier 1 obligations | 71 / 0 | 111 / 0 |
+| Symbols with zero obligations | 461 | 478 |
+| Proven obligations | 71 | 116 |
+| Tier 0 / Tier 1 obligations | 71 / 0 | 116 / 0 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |
 
 For example, `slice::find` proves that a successful index is in bounds and contains the key. `bytes::compare` proves its result is in `[-1, 1]` and a zero result implies equal lengths. `clock::difference` proves the nonnegative millisecond count stored by `saturating_sub`. The JSON container length accessors similarly wrap the proven scalar from `count_entries` in `Some`.

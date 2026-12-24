@@ -43,9 +43,17 @@ impl FnLowerer<'_> {
                 Op::FileOpen | Op::FileCreate | Op::FileAppend | Op::NetListen | Op::NetUdpBind,
                 [p, b],
             ) => (b, C(0), self.resource_owner(p)?),
-            (Op::NetAccept | Op::NetConnect, [p, b, a]) => {
-                (b, self.int_expr(&a.expr)?, self.resource_owner(p)?)
-            }
+            (
+                Op::NetAccept
+                | Op::NetConnect
+                | Op::TlsSystem
+                | Op::TlsRoot
+                | Op::TlsMutualRoot
+                | Op::TlsMutualRootFile
+                | Op::TlsPrepareListener
+                | Op::TlsAccept,
+                [p, b, a],
+            ) => (b, self.int_expr(&a.expr)?, self.resource_owner(p)?),
             (_, [b, a]) => (b, self.int_expr(&a.expr)?, C(0)),
             _ => return Err(err("invalid runtime buffer operation")),
         };

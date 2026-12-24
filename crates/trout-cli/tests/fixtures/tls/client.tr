@@ -1,0 +1,155 @@
+use std::bytes
+
+use std::crypto
+
+use std::env
+
+use std::fs
+
+use std::tls
+
+fn main() -> i64 ! Async, Net, Rand, Clock, FS, Env, IO {
+    pool p = StackPool::fixed(131072)
+    let args = match env::args(mut p, 4096) {
+        Ok(a) => a,
+        Err(_) => return 1,
+    }
+    if args.len < 5 {
+        return 2
+    }
+    let mode = args[3]
+    let identity = mode.eq("mutual-files") || mode.eq("mutual-bytes")
+    if (identity && args.len != 7) || (!identity && args.len != 5) {
+        return 2
+    }
+    let mut random = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => return 3,
+    }
+    if !match crypto::secure_fill(mut random) {
+        Ok(v) => v,
+        Err(_) => false,
+    } {
+        return 4
+    }
+    let mutual = identity || mode.eq("mutual-no-cert")
+    let policy = if mode.eq("require") || mutual {
+        tls::RequireHybrid
+    } else {
+        tls::PreferHybrid
+    }
+    let ms = if mode.eq("timeout") {
+        50
+    } else {
+        5000
+    }
+    let result = if mode.eq("platform") {
+        tls::connect(mut p, args[1], args[2], ms).await
+    } else if mode.eq("platform-require") {
+        tls::connect_with_policy(mut p, args[1], args[2], tls::RequireHybrid, ms).await
+    } else if mode.eq("mutual-files") {
+        tls::connect_mutual_from_files(mut p, args[1], args[2], args[4], args[5], args[6], policy, ms).await
+    } else {
+        let root = match fs::read_file(mut p, args[4]) {
+            Ok(b) => b,
+            Err(_) => return 5,
+        }
+        if mode.eq("mutual-bytes") {
+            let chain = match fs::read_file(mut p, args[5]) {
+                Ok(b) => b,
+                Err(_) => return 5,
+            }
+            let mut key = match fs::read_file(mut p, args[6]) {
+                Ok(b) => b,
+                Err(_) => return 5,
+            }
+            let opened = tls::connect_mutual(mut p, args[1], args[2], root, chain, key, policy, ms).await
+            bytes::fill(mut key, 0)
+            opened
+        } else {
+            tls::connect_with_root(mut p, args[1], args[2], root, policy, ms).await
+        }
+    }
+    let mut stream = match result {
+        Ok(s) => s,
+        Err(tls::CertificateRejected) => return 20,
+        Err(tls::AuthorizationDenied) => return 27,
+        Err(tls::ProtocolError) => return 21,
+        Err(tls::TimedOut) => return 22,
+        Err(tls::InvalidConfiguration) => return 23,
+        Err(_) => return 24,
+    }
+    println(match tls::negotiated_group(stream) {
+        Ok(n) => n,
+        Err(_) => return 6,
+    })
+    let mut data = match Bytes::try_alloc(mut p, 32771, 0) {
+        Ok(b) => b,
+        Err(_) => return 7,
+    }
+    if mutual {
+        let mut ack = match core::view(data, 0, 1) {
+            Some(b) => b,
+            None => return 9,
+        }
+        // In TLS 1.3 the server can reject the client after connect returns.
+        match tls::receive(mut stream, mut ack, ms).await {
+            Ok(1) => {
+            },
+            Err(tls::CertificateRejected) => return 20,
+            Err(tls::AuthorizationDenied) => return 27,
+            _ => return 10,
+        }
+        if ack[0] != 165 {
+            return 12
+        }
+    }
+    for i in 0..data.len {
+        data[i] = (i % 251) as u8
+    }
+    if !match tls::send_all(mut stream, data, ms).await {
+        Ok(n) => n == data.len,
+        Err(_) => false,
+    } {
+        return 8
+    }
+    let mut received = 0
+    let read_ms = if mode.eq("read-timeout") {
+        100
+    } else {
+        ms
+    }
+    while received < 4 {
+        let mut dest = match core::view(data, received, 4) {
+            Some(b) => b,
+            None => return 9,
+        }
+        let n = match tls::receive(mut stream, mut dest, read_ms).await {
+            Ok(count) => count,
+            Err(tls::TimedOut) => {
+                return match tls::negotiated_group(stream) {
+                    Err(_) => 22,
+                    Ok(_) => 26,
+                }
+            },
+            Err(_) => return 10,
+        }
+        if n <= 0 {
+            return 11
+        }
+        received += n
+    }
+    if data[0] != 255 || data[1] != 0 || data[2] != 1 || data[3] != 2 {
+        return 12
+    }
+    match tls::receive(mut stream, mut data, ms).await {
+        Ok(0) => {
+        },
+        Err(tls::Failed) => return 25,
+        _ => return 14,
+    }
+    match tls::close(move stream, ms).await {
+        Ok(_) => 0,
+        Err(_) => 13,
+    }
+}

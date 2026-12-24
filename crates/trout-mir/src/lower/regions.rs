@@ -203,8 +203,10 @@ impl FnLowerer<'_> {
     }
 
     pub(super) fn records_resources(&self) -> bool {
-        self.index.structs.contains_key("std__fs__File")
-            || self.index.structs.contains_key("std__net__TcpStream")
+        self.index
+            .structs
+            .keys()
+            .any(|name| trout_check::linear_handle(name))
     }
     pub(super) fn own_stack_resources(&mut self, header: &str, cap: MirOperand) {
         if self.records_resources() {

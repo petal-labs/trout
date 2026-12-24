@@ -17,21 +17,25 @@ fn system(n: &str) -> bool {
         "FS" | "IO" | "Env" | "FFI" | "Clock" | "Rand" | "Net" | "Async"
     )
 }
-fn host(n: &str) -> Option<&str> {
-    if n.starts_with("core::clock_") {
-        Some("Clock")
-    } else if n.starts_with("core::rand_") {
-        Some("Rand")
-    } else if n.starts_with("core::net_") {
-        Some("Net")
-    } else if n.starts_with("core::fs_") {
-        Some("FS")
-    } else if n.starts_with("core::io_") {
-        Some("IO")
-    } else if n.starts_with("core::env_") {
-        Some("Env")
-    } else {
-        None
+pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
+    match n {
+        "core::net_tls_system" => &["Net", "FS", "Env"],
+        "core::net_tls_cert_file"
+        | "core::net_tls_mutual_root_file"
+        | "core::net_tls_client_ca_file" => &["Net", "FS"],
+        "core::net_tls_key_file" => &["Net", "FS", "Rand"],
+        "core::net_tls_name" | "core::net_tls_key" => &["Net", "Rand"],
+        "core::net_tls_connect" | "core::net_tls_accept" => &["Async", "Net", "Rand", "Clock"],
+        "core::net_tls_send" | "core::net_tls_recv" | "core::net_tls_close" => &["Async", "Net"],
+        "core::clock_sleep" => &["Clock", "Async"],
+        "println" => &["IO"],
+        n if n.starts_with("core::clock_") => &["Clock"],
+        n if n.starts_with("core::rand_") => &["Rand"],
+        n if n.starts_with("core::net_") => &["Net"],
+        n if n.starts_with("core::fs_") => &["FS"],
+        n if n.starts_with("core::io_") => &["IO"],
+        n if n.starts_with("core::env_") => &["Env"],
+        _ => &[],
     }
 }
 fn sig_has_async(sig: &FnSig) -> bool {
@@ -92,7 +96,7 @@ fn expr_suspends(expr: &Expr, sigs: &CallableSigs, async_closure_vars: &BTreeSet
                     return;
                 }
                 if let Some(n) = name(callee) {
-                    if n == "core::clock_sleep"
+                    if host_effects(&n).contains(&"Async")
                         || async_closure_vars.contains(&n)
                         || sigs.callee(callee).is_some_and(sig_has_async)
                     {
@@ -204,16 +208,7 @@ pub(super) fn check(files: &[SourceFile], sigs: &CallableSigs, out: &mut Vec<Che
                 let Some(n) = name(callee) else {
                     return;
                 };
-                let mut required = BTreeSet::new();
-                if let Some(effect) = host(&n) {
-                    required.insert(effect);
-                }
-                if n == "core::clock_sleep" {
-                    required.insert("Async");
-                }
-                if n == "println" {
-                    required.insert("IO");
-                }
+                let mut required: BTreeSet<_> = host_effects(&n).iter().copied().collect();
                 if externs.contains(n.as_str()) {
                     required.insert("FFI");
                 }

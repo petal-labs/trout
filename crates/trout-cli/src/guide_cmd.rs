@@ -183,9 +183,9 @@ Functions with no `! ...` clause are statically guaranteed pure and deterministi
 - `! IO`       — stdin / stdout / stderr (`std::io`, `println`)
 - `! Env`      — process arguments, environment variables, CWD (`std::env`)
 - `! FS`       — filesystem handles and file I/O (`std::fs`)
-- `! Net`      — TCP / UDP sockets (`std::net`)
+- `! Net`      — TCP / UDP sockets (`std::net`) and TLS listeners and streams (`std::tls`)
 - `! Clock`    — wall / virtual clock and sleep (`std::clock`)
-- `! Rand`     — deterministic / host random bytes (`std::rand`)
+- `! Rand`     — seeded or host random bytes (`std::rand`) and live cryptographic randomness (`std::crypto`)
 - `! Mem`      — OS memory reservation (`StackPool::virtual`, `::try_reserve`, `E0312`)
 - `! Async`    — `.await`, `async scope`, stackless `FutureFrame`s (`E0315`)
 - `! FFI`      — quarantined `trusted extern \"C\"` calls (`E0314`, requires `[trust]`)
@@ -230,7 +230,9 @@ The CLI embeds `std/` and also discovers `share/trout/std/`, `./std/`, or `TROUT
 - `std::fs`          — `open`, `create`, `read`, `write`, `read_file`, `write_file`, `close` (`! FS`)
 - `std::clock`       — `now`, `now_ms`, `duration_ms`, `elapsed`, `sleep` (`! Clock`, `! Async`)
 - `std::rand`        — `next_u64`, `below`, `fill` (`! Rand`)
+- `std::crypto`      — `secure_fill` uses host entropy on native and WASI targets (`! Rand`)
 - `std::net`         — `listen`, `connect`, `accept`, `send`, `receive`, `udp_bind`, `send_to`, `recv_from`, `fail_next` (`! Net`, `! Async`)
+- `std::tls`         — native TLS 1.3 with preferred or required hybrid key exchange. Clients use `connect` with platform roots or `connect_with_root` with one DER CA. Servers use `listen` with credential bytes or `listen_from_files` with a certificate chain and private key, then call `accept`. For mutual TLS, `connect_mutual` presents a client identity and `listen_mutual` verifies it against the supplied client CAs. Use `listen_mutual_authorized` with `RequireSpiffeUri(uri)` or `RequireAnySpiffeUri(uris)` to match the verified client leaf against one or more exact URI SAN values. These mutual TLS constructors also have `_from_files` forms. Call `peer_identity` on a connected stream for the verified DER chain and the leaf's typed subject alternative names.
 
 Generate browsable API docs with contracts and proof badges:
   trout doc --format html -o target/doc
@@ -267,6 +269,7 @@ against a seeded virtual-time simulator inside `@sim_test`:
   event traces, zero leaked handles, and zero unacknowledged cancellations.
 - `std::clock::sleep` advances virtual time instantaneously.
 - `std::rand` draws from the seeded PRNG.
+- `std::crypto::secure_fill` clears its destination and returns `EntropyUnavailable`. Creating a TLS connection or listener returns `tls::Unavailable`.
 - `std::fs` uses an isolated in-memory filesystem.
 - `std::net` simulates loopback TCP/UDP plus one-shot fault injection (`net::fail_next(addr)`).
 
