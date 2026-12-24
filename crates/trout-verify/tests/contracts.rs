@@ -507,3 +507,30 @@ fn spec_only_file_verifies_and_constrains_callers() {
     };
     assert!(counterexample.validated, "{main:?}");
 }
+
+/// An `@unverified` receiverless function named like a spec declaration with no impl is the
+/// body a build reaches: a bare, partial-path or callback reference never borrows the
+/// declaration's contract.
+#[test]
+fn an_excluded_static_never_borrows_an_unimplemented_declarations_contract() {
+    let decl = "spec pol {\n    pub fn f(x: i64) -> i64\n      req x >= 1\n      ens ret >= 1\n}\n\n\
+        impl pol_renamed {\n    @unverified\n    pub fn f(x: i64) -> i64 {\n        0 - 7\n    }\n}\n\n\
+        fn apply(g: fn(i64) -> i64) -> i64 {\n    g(1)\n}\n\n";
+    for (label, body) in [
+        ("bare", "f(1)"),
+        ("partial path", "x::f(1)"),
+        ("callback", "apply(f)"),
+    ] {
+        let src = format!("{decl}pub fn caller() -> i64\n  ens ret >= 1\n{{\n    {body}\n}}\n");
+        let reports = verify_workspace(
+            &[parse_source(&src).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let caller = reports.iter().find(|r| r.symbol == "caller").unwrap();
+        assert!(
+            !caller.overall.is_proven(),
+            "{label}: caller proven through `pol::f`'s declaration: {caller:?}"
+        );
+    }
+}

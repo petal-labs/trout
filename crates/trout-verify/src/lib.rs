@@ -270,6 +270,7 @@ impl<'a> Contracts<'a> {
             }
         }
         let mut statics: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut excluded_names = std::collections::BTreeSet::new();
         for imp in all_files
             .iter()
             .flat_map(|f| &f.items)
@@ -285,6 +286,7 @@ impl<'a> Contracts<'a> {
                     let path = member_key(&imp.path, &f.sig.name);
                     if !callees.direct.contains_key(&path) {
                         callees.excluded.insert(path);
+                        excluded_names.insert(f.sig.name.clone());
                     }
                     *statics.entry(f.sig.name.as_str()).or_default() += 1;
                 }
@@ -295,6 +297,11 @@ impl<'a> Contracts<'a> {
             .filter(|(name, n)| *n > 1 && !free.contains_key(*name))
             .map(|(name, _)| name.to_string())
             .collect();
+        // A bare name an excluded receiverless function has (and no free function owns)
+        // reaches that body in a build, so it never borrows a spec declaration's contract.
+        callees
+            .ambiguous
+            .extend(excluded_names.into_iter().filter(|n| !free.contains_key(n)));
         for item in all_files.iter().flat_map(|f| &f.items) {
             if let TopItemKind::Fn(f) = &item.kind
                 && !free.contains_key(&f.sig.name)

@@ -259,6 +259,8 @@ struct WorkspaceIndex {
     /// that no impl defines is refused, never resolved by its last segment to some other
     /// function whose body was not checked against the declaration.
     spec_fn_paths: BTreeSet<String>,
+    /// Names of the top-level functions in the build.
+    free_fns: BTreeSet<String>,
     methods: BTreeMap<(String, String), String>,
     variant_to_enum: BTreeMap<String, String>,
     mono_queue: VecDeque<MonoInstanceKey>,
@@ -284,6 +286,7 @@ impl WorkspaceIndex {
             fns: BTreeMap::new(),
             qualified_fns: BTreeMap::new(),
             spec_fn_paths: BTreeSet::new(),
+            free_fns: BTreeSet::new(),
             methods: BTreeMap::new(),
             variant_to_enum: BTreeMap::new(),
             mono_queue: VecDeque::new(),
@@ -368,6 +371,7 @@ impl WorkspaceIndex {
                 }
                 match &item.kind {
                     TopItemKind::Fn(decl) => {
+                        idx.free_fns.insert(decl.sig.name.clone());
                         let export = format!("trout_{}", decl.sig.name);
                         if !specialized_exports.contains(&export) && is_general_lowerable(decl) {
                             let proven = *proven_symbols.get(&decl.sig.name).unwrap_or(&false);
@@ -538,8 +542,39 @@ impl WorkspaceIndex {
                 "`{shown}` is declared by a spec, but no impl in the build defines it; \
                  implement it in an impl of the spec (a declaration alone cannot be called)"
             ))),
-            None => Ok(path.last_ident()),
+            None => self.bare_key(path.last_ident(), &shown),
         }
+    }
+
+    /// The function key a reference by bare name (or by a path's last segment) reaches.
+    /// When a spec declares a receiverless function of that name, the reference may only
+    /// reach a free function or an impl of a spec declaring it: any other body (a renamed
+    /// or `@unverified` impl's) was never checked against the declaration the verifier
+    /// may have used for the call, so the reference is refused.
+    fn bare_key<'a>(&self, name: &'a str, shown: &str) -> Result<&'a str, LowerError> {
+        if self.free_fns.contains(name) {
+            return Ok(name);
+        }
+        let mut declared = self
+            .spec_fn_paths
+            .iter()
+            .filter(|p| p.rsplit_once("::").is_some_and(|(_, leaf)| leaf == name))
+            .peekable();
+        if declared.peek().is_none() {
+            return Ok(name);
+        }
+        if declared.any(|p| self.qualified_fns.get(p).is_some_and(|k| k == name)) {
+            return Ok(name);
+        }
+        let shown = if shown == name {
+            format!("`{name}`")
+        } else {
+            format!("`{shown}` (`{name}`)")
+        };
+        Err(err(format!(
+            "{shown} is declared by a spec, but this reference would reach a function that \
+             is no impl of that spec; name the function by its own path (`Type::{name}`)"
+        )))
     }
 
     fn dyn_implementors(&self, spec_name: &str) -> Vec<String> {
@@ -4084,6 +4119,9 @@ impl<'a> FnLowerer<'a> {
 
         // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
         let (fn_name, explicit_targs) = match &callee.kind {
+            ExprKind::Ident(n) if self.index.fns.contains_key(n) => {
+                (self.index.bare_key(n, n)?.to_owned(), Vec::new())
+            }
             ExprKind::Ident(n) => (n.clone(), Vec::new()),
             ExprKind::Path(p) => (self.index.function_key(p)?.to_owned(), Vec::new()),
             ExprKind::Bracket { target, items } => {
@@ -4205,8 +4243,9 @@ impl<'a> FnLowerer<'a> {
                         closure_bindings.insert(name.clone(), self.closures[cname].clone());
                     }
                     ExprKind::Ident(fname) if self.index.fns.contains_key(fname) => {
+                        let key = self.index.bare_key(fname, fname)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(fname, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(key, a.span)?);
                     }
                     ExprKind::Path(p)
                         if self.index.function_key(p).is_err()

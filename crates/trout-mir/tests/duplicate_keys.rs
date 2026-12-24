@@ -1,6 +1,7 @@
 //! The definitions the duplicate-definition check (`E0319`) refuses still collapse in
 //! lowering: one key keeps one body, so a call cannot reach the other. Same-name
-//! receiverless functions of two types stay apart.
+//! receiverless functions of two types stay apart, and a name a spec declares never
+//! reaches a body outside the spec's impls.
 
 use std::collections::BTreeMap;
 use trout_mir::{interp::run_mir_main, lower_to_mir};
@@ -43,10 +44,18 @@ fn two_receiverless_functions_with_one_call_path_collapse() {
     assert_eq!(run(&format!("{two}\n{one}"), "S::new()"), 2);
 }
 
+/// `S::new` of `impl Make for S` has no call path of its own (its static is `Make::new`),
+/// so lowering would resolve it by its last segment to `T::new`'s body. Lowering refuses
+/// it, as E0319 does before lowering.
 #[test]
-fn a_spec_impl_receiverless_function_called_by_type_reaches_another_body() {
-    let items = "spec Make {\n    pub fn new() -> i64\n}\n\n\
-                 impl Make for S {\n    pub fn new() -> i64 {\n        1\n    }\n}\n\n\
-                 impl T {\n    pub fn new() -> i64 {\n        2\n    }\n}\n";
-    assert_eq!(run(items, "S::new()"), 2);
+fn a_spec_impl_receiverless_function_called_by_type_never_reaches_another_body() {
+    let src = format!(
+        "{TYPES}spec Make {{\n    pub fn new() -> i64\n}}\n\n\
+         impl Make for S {{\n    pub fn new() -> i64 {{\n        1\n    }}\n}}\n\n\
+         impl T {{\n    pub fn new() -> i64 {{\n        2\n    }}\n}}\n\n\
+         fn main() -> i64 {{\n    S::new()\n}}\n"
+    );
+    let err = lower_to_mir("entry", &[parse_source(&src).unwrap()], &BTreeMap::new())
+        .expect_err("`S::new` lowered to another type's body");
+    assert!(err.message.contains("is declared by a spec"), "{err:?}");
 }

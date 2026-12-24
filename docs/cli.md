@@ -76,6 +76,8 @@ Use `--package PKG` to select a workspace member. Dependencies need explicit per
 
 A version-only dependency resolves from the signed `trout:public` registry. The optional `registry` key may only name `trout:public`. Trout accepts a registry package only after checking it locally, comparing it with its release record and verifying it, and reports problems as `E0170`–`E0179`. See [consuming packages](registry-v0.3.md#10-consuming-packages).
 
+`trout add` and `trout update` take the trust grants a dependency needs: `--allow-effect EFF` (on `add`), `--allow PKG:EFFECT`, `--trust-ffi PKG` and `--trust-unverified PKG`. With `--offline`, they use only verified local copies of registry metadata (see [offline use](registry-v0.3.md#7-freshness-rollback-and-offline-use)). Run `trout` with no arguments for the full usage.
+
 See the [manifest example](book/src/packages-and-workspaces.md) and [registry protocol](registry-v0.3.md) for package authors and index operators. For a v0.1 project, rename `[verifier]` to `[verify]` and replace `timeout_ms` with a resource budget in `rlimit` units.
 
 ## Inspect a project
