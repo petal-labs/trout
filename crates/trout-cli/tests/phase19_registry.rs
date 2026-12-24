@@ -17,7 +17,8 @@ use trout_check::VerifierPolicy;
 use trout_check::pkg::source::compute_tree_merkle_hash;
 use trout_check::pkg::{compute_package_spec_closure, qualified_pkg_symbol};
 use trout_check::{ResolveOptions, resolve_workspace};
-use trout_lsp::json_rpc::{json_bool, json_obj_get, parse_json};
+use trout_kernel::JsonVal;
+use trout_lsp::json_rpc::{json_bool, json_obj_get, json_str, parse_json};
 use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
 use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
 use trout_registry::model::{ProofCounts, RegistryDoc, ReleaseRecord};
@@ -1410,4 +1411,491 @@ fn add_refuses_a_package_whose_code_calls_its_tests() {
     assert!(err.contains("references test item"), "{err}");
     assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
     assert!(!lock_path(&manifest).exists(), "trout.lock written");
+}
+
+// ---- Grant review and grant flags (Option B) ----
+
+/// The number of files in the registry blob store under `cache`.
+fn blob_count(cache: &Path) -> usize {
+    fn walk(dir: &Path) -> usize {
+        match fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { walk(&p) } else { 1 })
+                .sum(),
+            Err(_) => 0,
+        }
+    }
+    walk(&cache.join("registry/blobs"))
+}
+
+/// The `re-run with:` line of a refusal, which must be the last line of `err`.
+fn rerun_line(err: &str) -> &str {
+    let last = err.trim_end().lines().last().unwrap_or_default();
+    assert!(last.starts_with("re-run with: "), "{err}");
+    last
+}
+
+/// Runs `args` and asserts it is refused with the review, and that the review fetched no
+/// archive and changed neither `trout.toml` nor `trout.lock`. Returns stderr.
+fn assert_refused_with_review(args: &[&str], reg: &Registry, manifest: &Path) -> String {
+    let toml = snapshot(manifest);
+    let lock = snapshot(&lock_path(manifest));
+    let cache = fresh_dir("review-cache");
+    let out = trout(
+        args,
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &cache,
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "missing grant accepted: {err}");
+    assert!(err.contains("E0179"), "{err}");
+    assert_eq!(snapshot(manifest), toml, "trout.toml changed");
+    assert_eq!(snapshot(&lock_path(manifest)), lock, "trout.lock changed");
+    assert_eq!(blob_count(&cache), 0, "the review downloaded an archive");
+    assert!(
+        src_entries(&cache).is_empty(),
+        "the review extracted a source"
+    );
+    err
+}
+
+#[test]
+fn add_needing_net_prints_review_and_changes_nothing() {
+    if skip_in_release("add_needing_net_prints_review_and_changes_nothing") {
+        return;
+    }
+    let base = fresh_dir("review-net");
+    let mut f = fixture();
+    publish_record(&mut f, "trout-http", "0.3.0", &[], NET_SRC, &["Net"], |r| {
+        r.proof_counts.obligations = 4;
+        r.proof_counts.proved = 3;
+    });
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = ["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert!(err.contains("trout-http 0.3.0"), "{err}");
+    assert!(err.contains("effects: Net"), "{err}");
+    assert!(
+        err.contains("proofs (publisher claim, not used for decisions): 3 of 4 obligations proved"),
+        "{err}"
+    );
+    assert!(err.contains("app → trout-http"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!(
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:Net"
+        )
+    );
+    assert_app_dir_clean(&manifest, &["trout.toml"]);
+}
+
+#[test]
+fn add_with_allow_flag_writes_grant_and_succeeds() {
+    if skip_in_release("add_with_allow_flag_writes_grant_and_succeeds") {
+        return;
+    }
+    let base = fresh_dir("grant-net");
+    let mut f = fixture();
+    let (record_sha, _) = publish(&mut f, "trout-http", "0.3.0", NET_SRC, &["Net"]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    let cache = base.join("cache");
+    run_ok(
+        &[
+            "add",
+            "trout-http",
+            "--version",
+            "0.3.0",
+            "--manifest",
+            m,
+            "--allow",
+            "trout-http:Net",
+        ],
+        &reg,
+        &origin,
+        &cache,
+    );
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        toml.contains("trout-http = { version = \"0.3.0\", allow_effects = [\"Net\"] }"),
+        "{toml}"
+    );
+    assert!(!toml.contains("[capabilities]"), "{toml}");
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains(&record_sha), "{lock}");
+    run_ok(&["build", "--locked", m], &reg, &origin, &cache);
+}
+
+/// `a` 1.0.0 → `b` 1.0.0 → `c` 1.0.0, where only `c` uses `Net`.
+fn chain_fixture() -> Fixture {
+    let mut f = fixture();
+    for name in ["a", "b", "c"] {
+        let mut owner = f.owners["trout-http"].clone();
+        owner[0].identity = workflow_identity(&format!("petal-labs/{name}"), "v*");
+        f.owners.insert(name.into(), owner);
+    }
+    publish(&mut f, "c", "1.0.0", NET_SRC, &["Net"]);
+    publish_with_deps(&mut f, "b", "1.0.0", &[("c", "^1.0.0")], PLAIN_SRC, &[]);
+    publish_with_deps(&mut f, "a", "1.0.0", &[("b", "^1.0.0")], PLAIN_SRC, &[]);
+    f
+}
+
+#[test]
+fn transitive_net_escalation_refused_with_path() {
+    if skip_in_release("transitive_net_escalation_refused_with_path") {
+        return;
+    }
+    let base = fresh_dir("review-chain");
+    let reg = write_registry(&chain_fixture(), &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = ["add", "a", "--version", "1.0.0", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    for pkg in ["a 1.0.0", "b 1.0.0", "c 1.0.0"] {
+        assert!(err.contains(pkg), "the review lists `{pkg}`: {err}");
+    }
+    assert!(err.contains("app → a → b → c"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!("re-run with: trout add a --version 1.0.0 --manifest {m} --allow c:Net")
+    );
+
+    let mut granted = args.to_vec();
+    granted.extend(["--allow", "c:Net"]);
+    run_ok(
+        &granted,
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(toml.contains("a = { version = \"1.0.0\" }"), "{toml}");
+    assert!(toml.contains("[capabilities]\nc = [\"Net\"]\n"), "{toml}");
+    assert!(!toml.contains("allow_effects"), "{toml}");
+}
+
+#[test]
+fn partial_grant_refused() {
+    if skip_in_release("partial_grant_refused") {
+        return;
+    }
+    let base = fresh_dir("review-partial");
+    // `trout-http` and its dependency `trout-json-extra` both use `Net`.
+    let reg = write_registry(&non_leaf_fixture(None, &[]), &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = [
+        "add",
+        "trout-http",
+        "--version",
+        "0.3.0",
+        "--manifest",
+        m,
+        "--allow",
+        "trout-http:Net",
+    ];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert!(err.contains("app → trout-http → trout-json-extra"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!(
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:Net --allow trout-json-extra:Net"
+        )
+    );
+
+    // A flag for a package outside the graph, or an unknown effect, is refused too.
+    for (flag, value, want) in [
+        (
+            "--allow",
+            "nope:Net",
+            "`nope` is not in the resolved dependency graph",
+        ),
+        (
+            "--trust-ffi",
+            "nope",
+            "`nope` is not in the resolved dependency graph",
+        ),
+        (
+            "--allow",
+            "trout-json-extra:Teleport",
+            "unknown effect `Teleport`",
+        ),
+        ("--allow", "trout-json-extra", "expects `<pkg>:<Effect>`"),
+    ] {
+        let mut bad = args.to_vec();
+        bad.extend(["--allow", "trout-json-extra:Net", flag, value]);
+        let toml = snapshot(&manifest);
+        let out = trout(
+            &bad,
+            &reg.feed.display().to_string(),
+            Some(&reg.anchor),
+            &base.join("cache-bad"),
+        );
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{flag} {value}: accepted");
+        assert!(err.contains(want), "{flag} {value}: {err}");
+        assert_eq!(
+            snapshot(&manifest),
+            toml,
+            "{flag} {value}: trout.toml changed"
+        );
+        assert!(
+            !lock_path(&manifest).exists(),
+            "{flag} {value}: trout.lock written"
+        );
+    }
+}
+
+#[test]
+fn unapproved_ffi_refused() {
+    if skip_in_release("unapproved_ffi_refused") {
+        return;
+    }
+    let base = fresh_dir("review-ffi");
+    let mut f = fixture();
+    publish_record(
+        &mut f,
+        "trout-http",
+        "0.3.0",
+        &[],
+        PLAIN_SRC,
+        &["FFI"],
+        |r| {
+            r.ffi = vec!["sqlite3_open".into()];
+        },
+    );
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = ["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert!(err.contains("ffi: sqlite3_open"), "{err}");
+    assert!(err.contains("FFI trust"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!(
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --allow trout-http:FFI --trust-ffi trout-http"
+        )
+    );
+}
+
+#[test]
+fn unapproved_unverified_refused() {
+    if skip_in_release("unapproved_unverified_refused") {
+        return;
+    }
+    let base = fresh_dir("review-unverified");
+    let mut f = fixture();
+    let src = "@unverified\npub fn raw() -> i64 {\n    1\n}\n";
+    publish_record(&mut f, "trout-http", "0.3.0", &[], src, &[], |r| {
+        r.unverified = vec!["raw".into()];
+    });
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = ["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert!(err.contains("unverified: raw"), "{err}");
+    assert!(err.contains("`@unverified` trust"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!(
+            "re-run with: trout add trout-http --version 0.3.0 --manifest {m} --trust-unverified trout-http"
+        )
+    );
+
+    // The flag writes exactly `[trust].unverified`, and the package is accepted.
+    let mut granted = args.to_vec();
+    granted.extend(["--trust-unverified", "trout-http"]);
+    run_ok(
+        &granted,
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        toml.contains("[trust]\nunverified = [\"trout-http\"]\n"),
+        "{toml}"
+    );
+    assert!(!toml.contains("ffi ="), "{toml}");
+}
+
+#[test]
+fn update_needing_new_grant_keeps_lock_and_suggests_update_flags() {
+    if skip_in_release("update_needing_new_grant_keeps_lock_and_suggests_update_flags") {
+        return;
+    }
+    let base = fresh_dir("review-update");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", PLAIN_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let origin = reg.feed.display().to_string();
+    run_ok(
+        &["add", "trout-http", "--version", "^0.3.0", "--manifest", m],
+        &reg,
+        &origin,
+        &base.join("cache"),
+    );
+    assert!(snapshot(&lock_path(&manifest)).is_some());
+
+    // 0.3.1 starts using `Net`.
+    publish(&mut f, "trout-http", "0.3.1", NET_SRC, &["Net"]);
+    let reg = write_registry(&f, &base);
+    let args = ["update", "trout-http", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert!(err.contains("trout-http 0.3.1"), "{err}");
+    assert!(err.contains("app → trout-http"), "{err}");
+    assert_eq!(
+        rerun_line(&err),
+        format!("re-run with: trout update trout-http --manifest {m} --allow trout-http:Net")
+    );
+
+    // Re-running with the flag writes the grant on the dependency and the new lock.
+    let mut granted = args.to_vec();
+    granted.extend(["--allow", "trout-http:Net"]);
+    run_ok(&granted, &reg, &origin, &base.join("cache"));
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        toml.contains("trout-http = { version = \"^0.3.0\", allow_effects = [\"Net\"] }"),
+        "{toml}"
+    );
+    let lock = fs::read_to_string(lock_path(&manifest)).unwrap();
+    assert!(lock.contains("version = \"0.3.1\""), "{lock}");
+
+    // No other command takes grant flags.
+    for cmd in ["fetch", "remove"] {
+        let out = trout(
+            &[cmd, "--allow", "trout-http:Net", "--manifest", m],
+            &origin,
+            Some(&reg.anchor),
+            &base.join("cache"),
+        );
+        assert!(!out.status.success(), "{cmd} took a grant flag");
+        assert!(
+            stderr(&out).contains("`--allow`"),
+            "{cmd}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
+fn review_json_matches_text() {
+    if skip_in_release("review_json_matches_text") {
+        return;
+    }
+    let base = fresh_dir("review-json");
+    let reg = write_registry(&chain_fixture(), &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = ["add", "a", "--version", "1.0.0", "--manifest", m];
+    let text = assert_refused_with_review(&args, &reg, &manifest);
+
+    let mut json_args = args.to_vec();
+    json_args.push("--json");
+    let out = trout(
+        &json_args,
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &fresh_dir("review-json-cache"),
+    );
+    assert!(!out.status.success());
+    let doc = parse_json(&String::from_utf8_lossy(&out.stdout)).expect("review JSON");
+    assert_eq!(json_obj_get(&doc, "ok").and_then(json_bool), Some(false));
+    let error = json_obj_get(&doc, "error").unwrap();
+    assert_eq!(
+        json_obj_get(error, "code").and_then(json_str),
+        Some("E0179")
+    );
+    let review = json_obj_get(&doc, "review").unwrap();
+    let JsonVal::Array(packages) = json_obj_get(review, "packages").unwrap() else {
+        panic!("packages is not an array");
+    };
+    let names: Vec<&str> = packages
+        .iter()
+        .map(|p| json_obj_get(p, "name").and_then(json_str).unwrap())
+        .collect();
+    assert_eq!(names, ["a", "b", "c"]);
+    for p in packages {
+        let name = json_obj_get(p, "name").and_then(json_str).unwrap();
+        let version = json_obj_get(p, "version").and_then(json_str).unwrap();
+        assert!(text.contains(&format!("{name} {version}")), "{text}");
+    }
+    let JsonVal::Array(missing) = json_obj_get(review, "missing").unwrap() else {
+        panic!("missing is not an array");
+    };
+    assert_eq!(missing.len(), 1);
+    let grant = &missing[0];
+    assert_eq!(json_obj_get(grant, "package").and_then(json_str), Some("c"));
+    assert_eq!(
+        json_obj_get(grant, "kind").and_then(json_str),
+        Some("effect")
+    );
+    assert_eq!(
+        json_obj_get(grant, "effect").and_then(json_str),
+        Some("Net")
+    );
+    let JsonVal::Array(path) = json_obj_get(grant, "path").unwrap() else {
+        panic!("path is not an array");
+    };
+    let path: Vec<&str> = path.iter().map(|s| json_str(s).unwrap()).collect();
+    assert_eq!(path, ["app", "a", "b", "c"]);
+    assert!(text.contains(&path.join(" → ")), "{text}");
+    let rerun = json_obj_get(&doc, "rerun").and_then(json_str).unwrap();
+    assert_eq!(
+        format!("re-run with: {}", rerun.replacen(" --json", "", 1)),
+        rerun_line(&text)
+    );
+}
+
+#[test]
+fn signing_never_adds_a_grant() {
+    if skip_in_release("signing_never_adds_a_grant") {
+        return;
+    }
+    // The record declares no effects while the code uses `Net`: the early review finds no
+    // missing grant, so nothing is reviewed or granted from the record. Without a grant the
+    // checker refuses the code (E0317); with one, the record comparison (E0176) does.
+    let base = fresh_dir("review-liar");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", NET_SRC, &[]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    for (extra, code) in [
+        (&[][..], "E0317"),
+        (&["--allow", "trout-http:Net"][..], "E0176"),
+    ] {
+        let mut args = vec!["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+        args.extend(extra);
+        let out = trout(
+            &args,
+            &reg.feed.display().to_string(),
+            Some(&reg.anchor),
+            &fresh_dir("review-liar-cache"),
+        );
+        let err = stderr(&out);
+        assert!(
+            !out.status.success(),
+            "{extra:?}: under-declared record accepted"
+        );
+        assert!(err.contains(code), "{extra:?}: {err}");
+        assert!(!err.contains("E0179"), "{extra:?}: {err}");
+        assert!(!err.contains("re-run with:"), "{extra:?}: {err}");
+        assert_eq!(snapshot(&manifest), toml, "{extra:?}: trout.toml changed");
+        assert!(
+            !lock_path(&manifest).exists(),
+            "{extra:?}: trout.lock written"
+        );
+    }
 }

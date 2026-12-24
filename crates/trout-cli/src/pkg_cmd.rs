@@ -1,6 +1,7 @@
 //! Package management CLI commands: `trout add`, `trout remove`, `trout update`,
 //! `trout fetch`, and `trout vendor` (all supporting structured `--json` output).
 
+use crate::grants::{GrantFlags, Reviewed, review_grants};
 use crate::registry_accept::{
     Accepted, commit_manifest_and_lock, manifest_override, resolve_and_accept, write_lock,
 };
@@ -105,9 +106,21 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut manifest_arg: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut grants = GrantFlags::default();
 
     let mut i = 0;
     while i < args.len() {
+        match grants.parse(args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
         match args[i].as_str() {
             "--path" => {
                 i += 1;
@@ -220,7 +233,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
 
     let Some(raw_name) = name_arg else {
         eprintln!(
-            "usage: trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--dev] [--manifest trout.toml] [--json]"
+            "usage: trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--manifest trout.toml] [--json]"
         );
         return ExitCode::FAILURE;
     };
@@ -295,20 +308,34 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
+    let mut opts = ResolveOptions {
+        offline,
+        include_dev_deps: dev,
+        cache_dir,
+        force_fetch: !offline,
+        ..ResolveOptions::default()
+    };
+    crate::registry_backend::with_registry(&mut opts);
+    // The grant review runs on release records before any archive is fetched.
+    let updated_toml = match review_grants(
+        &manifest_path,
+        &updated_toml,
+        &opts,
+        &grants,
+        "add",
+        args,
+        json,
+    ) {
+        Ok(Reviewed::Granted(text)) => text,
+        Ok(Reviewed::Refused) => return ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The edit is resolved in memory; `trout.toml` and `trout.lock` are written together
     // only once every check has passed.
-    let ws = match accept_manifest_edit(
-        &manifest_path,
-        &orig_toml,
-        &updated_toml,
-        ResolveOptions {
-            offline,
-            include_dev_deps: dev,
-            cache_dir,
-            force_fetch: !offline,
-            ..ResolveOptions::default()
-        },
-    ) {
+    let ws = match accept_manifest_edit(&manifest_path, &orig_toml, &updated_toml, opts) {
         Ok(ws) => ws,
         Err(e) => {
             eprintln!("error: {e}");
@@ -504,9 +531,21 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut manifest_arg: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut grants = GrantFlags::default();
 
     let mut i = 0;
     while i < args.len() {
+        match grants.parse(args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
         match args[i].as_str() {
             "--offline" => offline = true,
             "--json" => json = true,
@@ -544,7 +583,7 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
     } else {
         MvsMode::Minimal
     };
-    let opts = ResolveOptions {
+    let mut opts = ResolveOptions {
         offline,
         cache_dir,
         mode,
@@ -552,18 +591,50 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
         force_fetch: !offline,
         ..ResolveOptions::default()
     };
-
-    let Accepted { ws, prev_lock } = match resolve_and_accept(&manifest_path, opts) {
+    crate::registry_backend::with_registry(&mut opts);
+    let orig_toml = match fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error reading `{}`: {e}", manifest_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    // The grant review runs on release records before any archive is fetched.
+    let updated_toml = match review_grants(
+        &manifest_path,
+        &orig_toml,
+        &opts,
+        &grants,
+        "update",
+        args,
+        json,
+    ) {
+        Ok(Reviewed::Granted(text)) => text,
+        Ok(Reviewed::Refused) => return ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Grant flags edit `trout.toml`, which is then written together with the lock.
+    let accepted = if updated_toml == orig_toml {
+        resolve_and_accept(&manifest_path, opts)
+            .and_then(|accepted| write_lock(&accepted.ws).map(|()| accepted))
+    } else {
+        manifest_override(&manifest_path, &updated_toml).and_then(|over| {
+            opts.manifest_override = Some(over);
+            let accepted = resolve_and_accept(&manifest_path, opts)?;
+            commit_manifest_and_lock(&manifest_path, &updated_toml, &orig_toml, &accepted.ws)?;
+            Ok(accepted)
+        })
+    };
+    let Accepted { ws, prev_lock } = match accepted {
         Ok(accepted) => accepted,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = write_lock(&ws) {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
 
     let mut changes: Vec<JsonVal> = Vec::new();
     for pkg in ws.packages.values() {

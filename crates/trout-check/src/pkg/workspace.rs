@@ -54,6 +54,11 @@ pub struct ResolveOptions {
     /// package inside its root workspace's resolution passes the root's selections here,
     /// so the nested resolve reuses exactly those releases and needs no version lists.
     pub registry_pins: BTreeMap<String, (SemVer, RegistryPin)>,
+    /// Materializes the source of every selected registry release (default). Without it,
+    /// the resolver runs MVS and loads only the release records of selected versions, so
+    /// no archive is fetched: [`plan_workspace`] reports that selection. [`resolve_workspace`]
+    /// needs the sources and refuses `false`.
+    pub registry_materialize: bool,
 }
 
 impl std::fmt::Debug for ResolveOptions {
@@ -78,6 +83,7 @@ impl std::fmt::Debug for ResolveOptions {
                 &self.registry.as_ref().map(|_| "RegistryBackend"),
             )
             .field("registry_pins", &self.registry_pins)
+            .field("registry_materialize", &self.registry_materialize)
             .finish()
     }
 }
@@ -98,6 +104,7 @@ impl Default for ResolveOptions {
             target_package: None,
             registry: None,
             registry_pins: BTreeMap::new(),
+            registry_materialize: true,
         }
     }
 }
@@ -336,11 +343,417 @@ fn manifest_src_with(
     }
 }
 
+/// One package of a [`WorkspacePlan`]: what MVS selected, with the root's grants to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedPackage {
+    pub name: String,
+    pub version: SemVer,
+    pub is_workspace_member: bool,
+    /// Registry digests, for registry packages only.
+    pub registry: Option<RegistryPin>,
+    /// Release-record claims, for registry packages only.
+    pub declared: Option<DeclaredSurface>,
+    /// The selected packages this package depends on, sorted.
+    pub dependencies: Vec<String>,
+    /// Effects the root manifest grants this package (`allow_effects`, `[capabilities]`).
+    pub granted_effects: BTreeSet<String>,
+    /// Whether the root's `[trust]` covers this package's FFI.
+    pub trusted_ffi: bool,
+    /// Whether the root's `[trust]` covers this package's `@unverified` functions.
+    pub trusted_unverified: bool,
+}
+
+/// The dependency graph a resolution selects, computed from manifests and release records
+/// only: no registry archive is fetched when `registry_materialize` is `false`.
+#[derive(Debug, Clone)]
+pub struct WorkspacePlan {
+    /// The root `trout.toml`, which alone grants effects and trust.
+    pub root_manifest_path: PathBuf,
+    pub root_manifest: TroutManifest,
+    pub member_names: Vec<String>,
+    pub packages: BTreeMap<String, PlannedPackage>,
+}
+
+/// The selection MVS made for a workspace, and the state the rest of a resolution needs.
+struct Selection {
+    ws_manifest_path: PathBuf,
+    ws_root_dir: PathBuf,
+    root_manifest: TroutManifest,
+    cache_dir: PathBuf,
+    lockfile_path: PathBuf,
+    existing_lock: Option<Lockfile>,
+    member_dirs: BTreeMap<String, (PathBuf, TroutManifest, String)>,
+    member_names: Vec<String>,
+    ws_deps: BTreeMap<String, DependencySpec>,
+    provider: FsGitProvider,
+    mvs: MvsResolution,
+}
+
+/// Selects the dependency graph of a workspace and reports it with the root's grants to
+/// each package. With `opts.registry_materialize` set to `false`, registry packages are
+/// selected from their authenticated release records alone and no archive is fetched.
+pub fn plan_workspace(
+    manifest_or_dir: &Path,
+    opts: &ResolveOptions,
+) -> Result<WorkspacePlan, ManifestError> {
+    let sel = select_workspace(manifest_or_dir, opts)?;
+    let grants = root_grants(&sel.root_manifest, opts.include_dev_deps);
+    let mut packages = BTreeMap::new();
+    for (name, rel) in &sel.mvs.selected {
+        let is_member = sel.member_dirs.contains_key(name);
+        let mut dependencies: Vec<String> = rel
+            .deps
+            .iter()
+            .filter(|e| sel.mvs.selected.contains_key(&e.package))
+            .map(|e| e.package.clone())
+            .collect();
+        dependencies.sort();
+        dependencies.dedup();
+        packages.insert(
+            name.clone(),
+            PlannedPackage {
+                name: name.clone(),
+                version: rel.version.clone(),
+                is_workspace_member: is_member,
+                registry: rel.registry.clone(),
+                declared: sel
+                    .provider
+                    .registry_declared
+                    .get(&(name.clone(), rel.version.clone()))
+                    .cloned(),
+                dependencies,
+                granted_effects: if is_member {
+                    BTreeSet::new()
+                } else {
+                    grants.get(name).cloned().unwrap_or_default()
+                },
+                trusted_ffi: trusted_by_root(&sel.root_manifest, name, false),
+                trusted_unverified: trusted_by_root(&sel.root_manifest, name, true),
+            },
+        );
+    }
+    Ok(WorkspacePlan {
+        root_manifest_path: sel.ws_manifest_path,
+        root_manifest: sel.root_manifest,
+        member_names: sel.member_names,
+        packages,
+    })
+}
+
+/// Effects the root manifest grants, by package: `allow_effects` of its dependencies
+/// (dev-dependencies with `include_dev_deps`) and workspace dependencies, and
+/// `[capabilities]`. Only the root manifest can grant.
+fn root_grants(
+    root_manifest: &TroutManifest,
+    include_dev_deps: bool,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut grants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let dev = include_dev_deps.then_some(&root_manifest.dev_dependencies);
+    let ws = root_manifest.workspace.as_ref().map(|w| &w.dependencies);
+    for deps in [Some(&root_manifest.dependencies), dev, ws]
+        .into_iter()
+        .flatten()
+    {
+        for dep in deps.values() {
+            grants
+                .entry(dep.target_package_name().to_string())
+                .or_default()
+                .extend(dep.allow_effects.iter().cloned());
+        }
+    }
+    for (pkg, effs) in &root_manifest.capabilities {
+        grants
+            .entry(pkg.clone())
+            .or_default()
+            .extend(effs.iter().cloned());
+    }
+    grants
+}
+
+/// Whether the root's `[trust]` covers `pkg_name`'s FFI or (`for_unverified`) its
+/// `@unverified` functions.
+fn trusted_by_root(root_manifest: &TroutManifest, pkg_name: &str, for_unverified: bool) -> bool {
+    let listed = |list: &[String]| list.iter().any(|p| p == pkg_name);
+    if listed(&root_manifest.trust_packages) {
+        return true;
+    }
+    if for_unverified && listed(&root_manifest.trust_unverified) {
+        return true;
+    }
+    if !for_unverified && listed(&root_manifest.trust_ffi) {
+        return true;
+    }
+    root_manifest.trust_modules.iter().any(|m| {
+        m == pkg_name
+            || m.starts_with(&format!("{pkg_name}::"))
+            || m.starts_with(&format!("{pkg_name}/"))
+    })
+}
+
 /// Resolves an entire Trout workspace or standalone package with dependencies.
 pub fn resolve_workspace(
     manifest_or_dir: &Path,
     opts: &ResolveOptions,
 ) -> Result<ResolvedWorkspace, ManifestError> {
+    if !opts.registry_materialize {
+        return Err(ManifestError {
+            code: "E0150",
+            message: "internal error: resolving a workspace needs registry sources; use `plan_workspace` without them".to_string(),
+        });
+    }
+    let Selection {
+        ws_manifest_path: _,
+        ws_root_dir,
+        root_manifest,
+        cache_dir,
+        lockfile_path,
+        existing_lock,
+        member_dirs,
+        member_names,
+        ws_deps,
+        provider,
+        mvs,
+    } = select_workspace(manifest_or_dir, opts)?;
+    // Root capability grants & trust policy (ONLY root manifest can grant!)
+    let root_grants = root_grants(&root_manifest, opts.include_dev_deps);
+    let root_trust_packages: BTreeSet<String> =
+        root_manifest.trust_packages.iter().cloned().collect();
+    let root_trust_unverified: BTreeSet<String> =
+        root_manifest.trust_unverified.iter().cloned().collect();
+    let root_trust_ffi: BTreeSet<String> = root_manifest.trust_ffi.iter().cloned().collect();
+    let root_trust_modules = root_manifest.trust_modules.clone();
+
+    let verifier_policy = root_manifest.verifier_policy();
+    let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
+    let mut policy_map: BTreeMap<String, DependencyPolicy> = BTreeMap::new();
+    let mut widening_violations: Vec<CapabilityWideningViolation> = Vec::new();
+    let mut locked_entries: Vec<LockedPackage> = Vec::new();
+
+    for name in &mvs.topo_order {
+        let rel = &mvs.selected[name];
+        let pkg_dir = provider
+            .loaded_dirs
+            .get(&(name.clone(), rel.version.clone(), rel.rev.clone()))
+            .cloned()
+            .or_else(|| member_dirs.get(name).map(|(d, _, _)| d.clone()))
+            .ok_or_else(|| ManifestError {
+                code: "E0150",
+                message: format!("internal error: missing resolved directory for `{name}`"),
+            })?;
+        let pkg_manifest = provider
+            .loaded_manifests
+            .get(&pkg_dir)
+            .cloned()
+            .or_else(|| member_dirs.get(name).map(|(_, m, _)| m.clone()))
+            .ok_or_else(|| ManifestError {
+                code: "E0150",
+                message: format!("internal error: missing manifest for `{name}`"),
+            })?;
+
+        validate_no_build_scripts(&pkg_dir, name)?;
+        let is_member = member_dirs.contains_key(name);
+        let is_root_pkg = ws_root_dir == pkg_dir;
+
+        // Check for unauthorized capability widening in non-root manifests!
+        if !is_root_pkg {
+            for dep in pkg_manifest.dependencies.values() {
+                if !dep.allow_effects.is_empty() {
+                    let target = dep.target_package_name();
+                    let root_allowed = root_grants.get(target);
+                    for eff in &dep.allow_effects {
+                        if eff != "Alloc" && !root_allowed.is_some_and(|s| s.contains(eff)) {
+                            widening_violations.push(CapabilityWideningViolation {
+                                requester: name.clone(),
+                                target: target.to_string(),
+                                effect: eff.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let granted_set = if is_member {
+            BTreeSet::new()
+        } else {
+            root_grants.get(name).cloned().unwrap_or_default()
+        };
+        let mut allow_effects: Vec<String> = granted_set.iter().cloned().collect();
+        allow_effects.sort();
+
+        let trusted_ffi = trusted_by_root(&root_manifest, name, false);
+        let trusted_unverified = trusted_by_root(&root_manifest, name, true);
+        let trusted = trusted_ffi || trusted_unverified;
+
+        policy_map.insert(
+            name.clone(),
+            DependencyPolicy {
+                package: name.clone(),
+                is_dependency: !is_member,
+                allow_effects: granted_set,
+                trusted_ffi: if is_root_pkg {
+                    trusted_ffi || !root_trust_modules.is_empty()
+                } else {
+                    trusted_ffi
+                },
+                trusted_unverified: if is_member { true } else { trusted_unverified },
+                ffi_libs: pkg_manifest.ffi_libs.values().cloned().collect(),
+            },
+        );
+
+        let pending_manifest = opts
+            .manifest_override
+            .as_ref()
+            .filter(|(path, _)| *path == pkg_dir.join("trout.toml"))
+            .map(|(_, text)| text.as_bytes());
+        let source_hash = compute_tree_merkle_hash_with_manifest(&pkg_dir, pending_manifest)?;
+        let proof_bundle_hash = compute_proof_bundle_hash(&pkg_dir)?;
+        let spec_closure_hash = compute_package_spec_closure(&pkg_dir, &verifier_policy)?;
+
+        // Build alias map for this package's imports
+        let mut dep_aliases = BTreeMap::new();
+        for (alias, spec) in &pkg_manifest.dependencies {
+            let eff_spec = resolve_workspace_dep_spec(spec, &ws_deps)?;
+            let dep_pkg = resolve_dep_target_name(&eff_spec, &pkg_dir, &ws_root_dir, &provider);
+            dep_aliases.insert(alias.clone(), dep_pkg);
+        }
+        if opts.include_dev_deps {
+            for (alias, spec) in &pkg_manifest.dev_dependencies {
+                let eff_spec = resolve_workspace_dep_spec(spec, &ws_deps)?;
+                let dep_pkg = resolve_dep_target_name(&eff_spec, &pkg_dir, &ws_root_dir, &provider);
+                dep_aliases.insert(alias.clone(), dep_pkg);
+            }
+        }
+
+        let mut dep_edges_str: Vec<String> = rel
+            .deps
+            .iter()
+            .filter_map(|e| {
+                mvs.selected
+                    .get(&e.package)
+                    .map(|r| format!("{} {}", r.package, r.version))
+            })
+            .collect();
+        dep_edges_str.sort();
+        dep_edges_str.dedup();
+
+        let (source_label, rel_path) = if is_member {
+            let rp = member_dirs
+                .get(name)
+                .map(|(_, _, r)| r.clone())
+                .unwrap_or_else(|| ".".to_string());
+            ("workspace".to_string(), Some(rp))
+        } else if let Some(pin) = &rel.registry {
+            (format!("registry+{}", pin.registry_id), None)
+        } else if let Some(git_url) = rel.source_key.strip_prefix("git+") {
+            let rev = rel.rev.as_deref().unwrap_or("");
+            (format!("git+{git_url}#{rev}"), None)
+        } else {
+            let rp = relative_display(&ws_root_dir, &pkg_dir);
+            ("path".to_string(), Some(rp))
+        };
+
+        let mut ffi_libs_names: Vec<String> = pkg_manifest
+            .ffi_libs
+            .values()
+            .map(|f| format!("{}:{}", f.lib, f.kind))
+            .collect();
+        ffi_libs_names.sort();
+
+        locked_entries.push(LockedPackage {
+            name: name.clone(),
+            version: rel.version.to_string(),
+            source: source_label.clone(),
+            path: rel_path.clone(),
+            rev: rel.rev.clone(),
+            tag: rel.tag.clone(),
+            registry: rel.registry.clone(),
+            source_hash: source_hash.clone(),
+            spec_closure_hash: spec_closure_hash.clone(),
+            proof_bundle_hash: proof_bundle_hash.clone(),
+            allow_effects: allow_effects.clone(),
+            trusted,
+            ffi_libs: ffi_libs_names,
+            dependencies: dep_edges_str.clone(),
+        });
+
+        resolved_packages.insert(
+            name.clone(),
+            ResolvedPackage {
+                name: name.clone(),
+                version: rel.version.clone(),
+                root_dir: pkg_dir,
+                manifest: pkg_manifest,
+                is_workspace_member: is_member,
+                source_label,
+                rel_path,
+                rev: rel.rev.clone(),
+                tag: rel.tag.clone(),
+                source_hash,
+                spec_closure_hash,
+                proof_bundle_hash,
+                allow_effects,
+                trusted,
+                dep_aliases,
+                dependencies: dep_edges_str,
+                registry: rel.registry.clone(),
+                declared: provider
+                    .registry_declared
+                    .get(&(name.clone(), rel.version.clone()))
+                    .cloned(),
+            },
+        );
+    }
+
+    let computed_lock = Lockfile::from_packages(locked_entries);
+
+    // Verify existing trout.lock when not explicitly writing/updating it
+    let updating = opts.write_lock
+        || opts.relock
+        || opts.mode == MvsMode::UpgradeAll
+        || !opts.upgrade_targets.is_empty();
+    if let Some(prev_lock) = &existing_lock
+        && !updating
+    {
+        verify_resolved_against_lock(&resolved_packages, prev_lock, opts.locked)?;
+    }
+    if opts.write_lock {
+        write_atomic(&lockfile_path, computed_lock.to_toml().as_bytes()).map_err(|e| {
+            ManifestError {
+                code: "L0201",
+                message: format!("failed writing `{}`: {e}", lockfile_path.display()),
+            }
+        })?;
+    }
+
+    let package_policy = PackagePolicy {
+        packages: policy_map,
+        widening_violations,
+        root_trust_packages,
+        root_trust_unverified,
+        root_trust_ffi,
+        root_trust_modules,
+    };
+
+    Ok(ResolvedWorkspace {
+        root_dir: ws_root_dir,
+        root_manifest,
+        lockfile: computed_lock,
+        lockfile_path,
+        cache_dir,
+        member_names,
+        packages: resolved_packages,
+        topo_order: mvs.topo_order,
+        package_policy,
+    })
+}
+
+/// Reads the workspace, then runs MVS over every member's dependencies. Registry sources
+/// are materialized only with `opts.registry_materialize`.
+fn select_workspace(
+    manifest_or_dir: &Path,
+    opts: &ResolveOptions,
+) -> Result<Selection, ManifestError> {
     let input_manifest = if manifest_or_dir.is_dir() {
         manifest_or_dir.join("trout.toml")
     } else {
@@ -518,288 +931,21 @@ pub fn resolve_workspace(
         &opts.upgrade_targets,
         &locked_map,
     )?;
-    materialize_registry_packages(&mvs, &mut provider)?;
-
-    // Build root capability grants & trust policy (ONLY root manifest can grant!)
-    let mut root_grants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for dep in root_manifest.dependencies.values() {
-        let target = dep.target_package_name().to_string();
-        root_grants
-            .entry(target)
-            .or_default()
-            .extend(dep.allow_effects.iter().cloned());
+    if opts.registry_materialize {
+        materialize_registry_packages(&mvs, &mut provider)?;
     }
-    if opts.include_dev_deps {
-        for dep in root_manifest.dev_dependencies.values() {
-            let target = dep.target_package_name().to_string();
-            root_grants
-                .entry(target)
-                .or_default()
-                .extend(dep.allow_effects.iter().cloned());
-        }
-    }
-    if let Some(ws_cfg) = &root_manifest.workspace {
-        for dep in ws_cfg.dependencies.values() {
-            let target = dep.target_package_name().to_string();
-            root_grants
-                .entry(target)
-                .or_default()
-                .extend(dep.allow_effects.iter().cloned());
-        }
-    }
-    for (pkg, effs) in &root_manifest.capabilities {
-        root_grants
-            .entry(pkg.clone())
-            .or_default()
-            .extend(effs.iter().cloned());
-    }
-
-    let root_trust_packages: BTreeSet<String> =
-        root_manifest.trust_packages.iter().cloned().collect();
-    let root_trust_unverified: BTreeSet<String> =
-        root_manifest.trust_unverified.iter().cloned().collect();
-    let root_trust_ffi: BTreeSet<String> = root_manifest.trust_ffi.iter().cloned().collect();
-    let root_trust_modules = root_manifest.trust_modules.clone();
-
-    let is_trusted_by_root = |pkg_name: &str, for_unverified: bool| -> bool {
-        if root_trust_packages.contains(pkg_name) {
-            return true;
-        }
-        if for_unverified && root_trust_unverified.contains(pkg_name) {
-            return true;
-        }
-        if !for_unverified && root_trust_ffi.contains(pkg_name) {
-            return true;
-        }
-        root_trust_modules.iter().any(|m| {
-            m == pkg_name
-                || m.starts_with(&format!("{pkg_name}::"))
-                || m.starts_with(&format!("{pkg_name}/"))
-        })
-    };
-
-    let verifier_policy = root_manifest.verifier_policy();
-    let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
-    let mut policy_map: BTreeMap<String, DependencyPolicy> = BTreeMap::new();
-    let mut widening_violations: Vec<CapabilityWideningViolation> = Vec::new();
-    let mut locked_entries: Vec<LockedPackage> = Vec::new();
-
-    for name in &mvs.topo_order {
-        let rel = &mvs.selected[name];
-        let pkg_dir = provider
-            .loaded_dirs
-            .get(&(name.clone(), rel.version.clone(), rel.rev.clone()))
-            .cloned()
-            .or_else(|| member_dirs.get(name).map(|(d, _, _)| d.clone()))
-            .ok_or_else(|| ManifestError {
-                code: "E0150",
-                message: format!("internal error: missing resolved directory for `{name}`"),
-            })?;
-        let pkg_manifest = provider
-            .loaded_manifests
-            .get(&pkg_dir)
-            .cloned()
-            .or_else(|| member_dirs.get(name).map(|(_, m, _)| m.clone()))
-            .ok_or_else(|| ManifestError {
-                code: "E0150",
-                message: format!("internal error: missing manifest for `{name}`"),
-            })?;
-
-        validate_no_build_scripts(&pkg_dir, name)?;
-        let is_member = member_dirs.contains_key(name);
-        let is_root_pkg = ws_root_dir == pkg_dir;
-
-        // Check for unauthorized capability widening in non-root manifests!
-        if !is_root_pkg {
-            for dep in pkg_manifest.dependencies.values() {
-                if !dep.allow_effects.is_empty() {
-                    let target = dep.target_package_name();
-                    let root_allowed = root_grants.get(target);
-                    for eff in &dep.allow_effects {
-                        if eff != "Alloc" && !root_allowed.is_some_and(|s| s.contains(eff)) {
-                            widening_violations.push(CapabilityWideningViolation {
-                                requester: name.clone(),
-                                target: target.to_string(),
-                                effect: eff.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        let granted_set = if is_member {
-            BTreeSet::new()
-        } else {
-            root_grants.get(name).cloned().unwrap_or_default()
-        };
-        let mut allow_effects: Vec<String> = granted_set.iter().cloned().collect();
-        allow_effects.sort();
-
-        let trusted_ffi = is_trusted_by_root(name, false);
-        let trusted_unverified = is_trusted_by_root(name, true);
-        let trusted = trusted_ffi || trusted_unverified;
-
-        policy_map.insert(
-            name.clone(),
-            DependencyPolicy {
-                package: name.clone(),
-                is_dependency: !is_member,
-                allow_effects: granted_set,
-                trusted_ffi: if is_root_pkg {
-                    trusted_ffi || !root_trust_modules.is_empty()
-                } else {
-                    trusted_ffi
-                },
-                trusted_unverified: if is_member { true } else { trusted_unverified },
-                ffi_libs: pkg_manifest.ffi_libs.values().cloned().collect(),
-            },
-        );
-
-        let pending_manifest = opts
-            .manifest_override
-            .as_ref()
-            .filter(|(path, _)| *path == pkg_dir.join("trout.toml"))
-            .map(|(_, text)| text.as_bytes());
-        let source_hash = compute_tree_merkle_hash_with_manifest(&pkg_dir, pending_manifest)?;
-        let proof_bundle_hash = compute_proof_bundle_hash(&pkg_dir)?;
-        let spec_closure_hash = compute_package_spec_closure(&pkg_dir, &verifier_policy)?;
-
-        // Build alias map for this package's imports
-        let mut dep_aliases = BTreeMap::new();
-        for (alias, spec) in &pkg_manifest.dependencies {
-            let eff_spec = resolve_workspace_dep_spec(spec, &ws_deps)?;
-            let dep_pkg = resolve_dep_target_name(&eff_spec, &pkg_dir, &ws_root_dir, &provider);
-            dep_aliases.insert(alias.clone(), dep_pkg);
-        }
-        if opts.include_dev_deps {
-            for (alias, spec) in &pkg_manifest.dev_dependencies {
-                let eff_spec = resolve_workspace_dep_spec(spec, &ws_deps)?;
-                let dep_pkg = resolve_dep_target_name(&eff_spec, &pkg_dir, &ws_root_dir, &provider);
-                dep_aliases.insert(alias.clone(), dep_pkg);
-            }
-        }
-
-        let mut dep_edges_str: Vec<String> = rel
-            .deps
-            .iter()
-            .filter_map(|e| {
-                mvs.selected
-                    .get(&e.package)
-                    .map(|r| format!("{} {}", r.package, r.version))
-            })
-            .collect();
-        dep_edges_str.sort();
-        dep_edges_str.dedup();
-
-        let (source_label, rel_path) = if is_member {
-            let rp = member_dirs
-                .get(name)
-                .map(|(_, _, r)| r.clone())
-                .unwrap_or_else(|| ".".to_string());
-            ("workspace".to_string(), Some(rp))
-        } else if let Some(pin) = &rel.registry {
-            (format!("registry+{}", pin.registry_id), None)
-        } else if let Some(git_url) = rel.source_key.strip_prefix("git+") {
-            let rev = rel.rev.as_deref().unwrap_or("");
-            (format!("git+{git_url}#{rev}"), None)
-        } else {
-            let rp = relative_display(&ws_root_dir, &pkg_dir);
-            ("path".to_string(), Some(rp))
-        };
-
-        let mut ffi_libs_names: Vec<String> = pkg_manifest
-            .ffi_libs
-            .values()
-            .map(|f| format!("{}:{}", f.lib, f.kind))
-            .collect();
-        ffi_libs_names.sort();
-
-        locked_entries.push(LockedPackage {
-            name: name.clone(),
-            version: rel.version.to_string(),
-            source: source_label.clone(),
-            path: rel_path.clone(),
-            rev: rel.rev.clone(),
-            tag: rel.tag.clone(),
-            registry: rel.registry.clone(),
-            source_hash: source_hash.clone(),
-            spec_closure_hash: spec_closure_hash.clone(),
-            proof_bundle_hash: proof_bundle_hash.clone(),
-            allow_effects: allow_effects.clone(),
-            trusted,
-            ffi_libs: ffi_libs_names,
-            dependencies: dep_edges_str.clone(),
-        });
-
-        resolved_packages.insert(
-            name.clone(),
-            ResolvedPackage {
-                name: name.clone(),
-                version: rel.version.clone(),
-                root_dir: pkg_dir,
-                manifest: pkg_manifest,
-                is_workspace_member: is_member,
-                source_label,
-                rel_path,
-                rev: rel.rev.clone(),
-                tag: rel.tag.clone(),
-                source_hash,
-                spec_closure_hash,
-                proof_bundle_hash,
-                allow_effects,
-                trusted,
-                dep_aliases,
-                dependencies: dep_edges_str,
-                registry: rel.registry.clone(),
-                declared: provider
-                    .registry_declared
-                    .get(&(name.clone(), rel.version.clone()))
-                    .cloned(),
-            },
-        );
-    }
-
-    let computed_lock = Lockfile::from_packages(locked_entries);
-
-    // Verify existing trout.lock when not explicitly writing/updating it
-    let updating = opts.write_lock
-        || opts.relock
-        || opts.mode == MvsMode::UpgradeAll
-        || !opts.upgrade_targets.is_empty();
-    if let Some(prev_lock) = &existing_lock
-        && !updating
-    {
-        verify_resolved_against_lock(&resolved_packages, prev_lock, opts.locked)?;
-    }
-    if opts.write_lock {
-        write_atomic(&lockfile_path, computed_lock.to_toml().as_bytes()).map_err(|e| {
-            ManifestError {
-                code: "L0201",
-                message: format!("failed writing `{}`: {e}", lockfile_path.display()),
-            }
-        })?;
-    }
-
-    let package_policy = PackagePolicy {
-        packages: policy_map,
-        widening_violations,
-        root_trust_packages,
-        root_trust_unverified,
-        root_trust_ffi,
-        root_trust_modules,
-    };
-
-    Ok(ResolvedWorkspace {
-        root_dir: ws_root_dir,
+    Ok(Selection {
+        ws_manifest_path,
+        ws_root_dir,
         root_manifest,
-        lockfile: computed_lock,
-        lockfile_path,
         cache_dir,
+        lockfile_path,
+        existing_lock,
+        member_dirs,
         member_names,
-        packages: resolved_packages,
-        topo_order: mvs.topo_order,
-        package_policy,
+        ws_deps,
+        provider,
+        mvs,
     })
 }
 

@@ -12,7 +12,10 @@ pub mod workspace;
 
 pub use atomic::write_atomic;
 pub use bind::{display_pkg_symbol, qualified_pkg_symbol};
-pub use edit::{format_dep_entry, remove_dependency_from_toml, upsert_dependency_in_toml};
+pub use edit::{
+    format_dep_entry, grant_capabilities_in_toml, grant_trust_in_toml, remove_dependency_from_toml,
+    upsert_dependency_in_toml,
+};
 pub use lockfile::{LOCKFILE_RESOLVER, LOCKFILE_VERSION, LockedPackage, Lockfile};
 pub use mvs::{MvsMode, MvsResolution, RegistryPin};
 pub use registry::{DeclaredSurface, RegistryBackend, RegistryRelease, RegistryVersion};
@@ -22,7 +25,8 @@ pub use source::{
     copy_package_tree, global_cache_dir, validate_no_build_scripts,
 };
 pub use workspace::{
-    CapabilityWideningViolation, DependencyPolicy, PackagePolicy, ResolveOptions, ResolvedPackage,
-    ResolvedWorkspace, VendorResult, VendoredPackage, compute_package_spec_closure,
-    find_enclosing_workspace, resolve_workspace, vendor_workspace,
+    CapabilityWideningViolation, DependencyPolicy, PackagePolicy, PlannedPackage, ResolveOptions,
+    ResolvedPackage, ResolvedWorkspace, VendorResult, VendoredPackage, WorkspacePlan,
+    compute_package_spec_closure, find_enclosing_workspace, plan_workspace, resolve_workspace,
+    vendor_workspace,
 };
