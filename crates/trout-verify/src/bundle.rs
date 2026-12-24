@@ -218,11 +218,22 @@ fn collect_evidence(
 
 /// Reads a package's `proofs/*.alethe` into `vc_key` → certificate text. A file is used only
 /// if its header is v2 and its `vc_sha256` is its stem, 64 lowercase hex digits. Legacy v1
-/// files give a `V0105` warning; unreadable, malformed or misnamed files and conflicting
-/// certificates for one key (the key is dropped) give a `V0106` error. Certificates are not
-/// checked here: [`crate::tier1::prove_tier1`] checks one against the VC it is used for. The
+/// files give a `V0105` warning. Only regular files of at most 16 MiB are read (symlinks are
+/// not followed); other entries, unreadable directory entries, unreadable, malformed or
+/// misnamed files and conflicting certificates for one key (the key is dropped) give a
+/// `V0106` error. Certificates are not checked here: [`crate::tier1::prove_tier1`] checks one against the VC it is used for. The
 /// diagnostics' `package` is left empty for the caller to fill in.
 pub fn read_package_evidence(pkg_dir: &Path) -> (BTreeMap<String, String>, Vec<BundleDiagnostic>) {
+    read_evidence_dir(pkg_dir, MAX_BUNDLE_FILE_BYTES)
+}
+
+/// The largest bundle file read, in bytes.
+const MAX_BUNDLE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_evidence_dir(
+    pkg_dir: &Path,
+    max_bytes: u64,
+) -> (BTreeMap<String, String>, Vec<BundleDiagnostic>) {
     let proofs_dir = pkg_dir.join("proofs");
     if !proofs_dir.is_dir() {
         return (BTreeMap::new(), Vec::new());
@@ -239,20 +250,58 @@ pub fn read_package_evidence(pkg_dir: &Path) -> (BTreeMap<String, String>, Vec<B
             );
         }
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("alethe"))
-        .collect();
+    let mut entry_errors = Vec::new();
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("alethe") {
+                    paths.push(path);
+                }
+            }
+            Err(e) => entry_errors.push(error(
+                &proofs_dir,
+                format!("cannot read proof bundle directory entry: {e}"),
+            )),
+        }
+    }
     paths.sort();
-    collect_evidence(
+    let (certs, mut diags) = collect_evidence(
         paths
             .into_iter()
             .map(|p| {
-                let contents = fs::read_to_string(&p);
+                let contents = read_bundle_file(&p, max_bytes);
                 (p, contents)
             })
             .collect(),
-    )
+    );
+    entry_errors.append(&mut diags);
+    (certs, entry_errors)
+}
+
+/// Reads a bundle file that is a regular file (a symlink is not followed) of at most
+/// `max_bytes` bytes.
+fn read_bundle_file(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let not_regular = || Error::new(ErrorKind::InvalidInput, "not a regular file");
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(not_regular());
+    }
+    let file = fs::File::open(path)?;
+    // The entry may have been replaced since it was inspected.
+    if !file.metadata()?.file_type().is_file() {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("larger than {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))
 }
 
 /// Writes one v2 bundle file `<out_dir>/<vc_key>.alethe` per certificate
@@ -576,6 +625,53 @@ mod tests {
         let (certs, diags) = read_package_evidence(&dir);
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(certs.get(&key).map(String::as_str), Some(UNSAT_CERT));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_small_regular_files_are_read() {
+        let dir = std::env::temp_dir().join(format!("trout_bundle_files_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key = unsat_vc_key();
+        let body = format_bundled_proof_v2(&key, "calc", "f", UNSAT_CERT);
+        let target = dir.join("target.alethe");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&target, &body).unwrap();
+        write_proof(&dir, &key, &body);
+        let proofs = dir.join("proofs");
+        let link = proofs.join(format!("{}.alethe", "1".repeat(64)));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let subdir = proofs.join("x.alethe");
+        fs::create_dir_all(&subdir).unwrap();
+        let rejected = |cap: u64| {
+            let (certs, diags) = read_evidence_dir(&dir, cap);
+            assert!(
+                diags
+                    .iter()
+                    .all(|d| d.code == "V0106" && d.severity == Severity::Error),
+                "{diags:?}"
+            );
+            let mut paths: Vec<PathBuf> = diags.into_iter().map(|d| d.path).collect();
+            paths.sort();
+            (certs, paths)
+        };
+
+        let (certs, paths) = rejected(MAX_BUNDLE_FILE_BYTES);
+        assert_eq!(certs.get(&key).map(String::as_str), Some(UNSAT_CERT));
+        let mut expected = vec![link.clone(), subdir.clone()];
+        expected.sort();
+        assert_eq!(paths, expected);
+
+        // A file one byte over the cap is rejected; one at the cap is read.
+        let len = body.len() as u64;
+        let (certs, paths) = rejected(len - 1);
+        assert!(certs.is_empty(), "{certs:?}");
+        assert!(
+            paths.contains(&proofs.join(format!("{key}.alethe"))),
+            "{paths:?}"
+        );
+        let (certs, _) = rejected(len);
+        assert_eq!(certs.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
