@@ -45,7 +45,7 @@ fn a_call_by_a_shared_name_is_refused() {
     assert!(
         diags
             .iter()
-            .any(|(c, m)| *c == "E0319" && m.contains("ambiguous call of `new`")),
+            .any(|(c, m)| *c == "E0319" && m.contains("ambiguous reference to `new`")),
         "{diags:?}"
     );
 }
@@ -65,4 +65,42 @@ fn a_verified_call_by_path_of_an_unverified_function_is_tainted() {
         .collect();
     assert_eq!(v0301.len(), 1, "{diags:?}");
     assert!(v0301[0].contains("`caller`"), "{diags:?}");
+}
+
+#[test]
+fn a_shared_name_passed_as_a_value_is_refused() {
+    let apply = "fn apply(f: fn() -> i64) -> i64 {\n    f()\n}\n\n";
+    for arg in ["new", "U::new"] {
+        let diags = codes(&format!(
+            "{TYPES}{QUIET_T}{LOUD_S}{apply}pub fn caller() -> i64 ! IO {{\n    apply({arg})\n}}\n"
+        ));
+        assert!(
+            diags
+                .iter()
+                .any(|(c, m)| *c == "E0319" && m.contains("ambiguous reference to `new`")),
+            "{arg}: {diags:?}"
+        );
+    }
+    // By its own path it is fine, and a method's `Type::name` is no receiverless path.
+    let ok = codes(&format!(
+        "{TYPES}{QUIET_T}{LOUD_S}{apply}pub fn caller() -> i64 ! IO {{\n    apply(S::new)\n}}\n"
+    ));
+    assert!(!ok.iter().any(|(c, _)| *c == "E0319"), "{ok:?}");
+}
+
+#[test]
+fn a_methods_type_path_is_not_an_exact_receiverless_path() {
+    let src = format!(
+        "{TYPES}{QUIET_T}{LOUD_S}spec Mk {{\n    fn new(self) -> i64\n}}\n\n\
+         struct U {{\n    v: i64,\n}}\n\n\
+         impl Mk for U {{\n    fn new(self) -> i64 {{\n        3\n    }}\n}}\n\n\
+         pub fn caller() -> i64 {{\n    U::new()\n}}\n"
+    );
+    let diags = codes(&src);
+    assert!(
+        diags
+            .iter()
+            .any(|(c, m)| *c == "E0319" && m.contains("ambiguous reference to `new`")),
+        "{diags:?}"
+    );
 }

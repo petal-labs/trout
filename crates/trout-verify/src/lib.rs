@@ -136,7 +136,9 @@ struct Callees<'a> {
     /// test code): a call by one of these has no contract, never another function's.
     excluded: std::collections::BTreeSet<String>,
     /// Bare names shared by several receiverless impl functions and no top-level
-    /// function: a call by one of these names no single definition.
+    /// function, and bare names of top-level functions that are not callees
+    /// (`@unverified` or test code): a call by one of these names no definition whose
+    /// contract may be used.
     ambiguous: std::collections::BTreeSet<String>,
 }
 
@@ -293,6 +295,13 @@ impl<'a> Contracts<'a> {
             .filter(|(name, n)| *n > 1 && !free.contains_key(*name))
             .map(|(name, _)| name.to_string())
             .collect();
+        for item in all_files.iter().flat_map(|f| &f.items) {
+            if let TopItemKind::Fn(f) = &item.kind
+                && !free.contains_key(&f.sig.name)
+            {
+                callees.ambiguous.insert(f.sig.name.clone());
+            }
+        }
         callees.direct.extend(free);
         Self { specs, callees }
     }

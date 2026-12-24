@@ -168,10 +168,12 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
     ambiguous_calls(files, &keys, &statics, diagnostics);
 }
 
-/// Refuses a call that names a receiverless impl function only by a name several of them
-/// share: a bare `new()`, or a path that is no function's own (`U::new`). Lowering, the
-/// checker's signature index and the verifier would each pick some definition by that
-/// name, so the call is refused rather than checked against the wrong one.
+/// Refuses a reference that names a receiverless impl function only by a name several of
+/// them share: a bare `new` (called or passed as a value), or a path that is no function's
+/// own (`U::new`). Lowering, the checker's signature index and the verifier would each
+/// pick some definition by that name, so the reference is refused rather than checked
+/// against the wrong one. An identifier is refused even when it could be a local of that
+/// name: telling the two apart needs scopes, and failing closed only asks for a rename.
 fn ambiguous_calls(
     files: &[SourceFile],
     keys: &Keys,
@@ -206,7 +208,10 @@ fn ambiguous_calls(
         }) = &imp.for_type
         {
             for m in &imp.members {
-                if let ImplMemberKind::Fn(d) = &m.kind {
+                // As the checker's signature index: only receiverless functions.
+                if let ImplMemberKind::Fn(d) = &m.kind
+                    && !callable_keys::has_receiver(&d.sig)
+                {
                     exact.insert(format!(
                         "{}::{}",
                         path.display_str().replace('.', "::"),
@@ -219,14 +224,7 @@ fn ambiguous_calls(
     for file in files {
         let pkg = file.package_id.as_deref();
         for decl in visit::functions(file) {
-            let mut scan = |e: &Expr| {
-                let ExprKind::Call { callee, .. } = &e.kind else {
-                    return;
-                };
-                let target = match &callee.kind {
-                    ExprKind::Bracket { target, .. } => target.as_ref(),
-                    _ => callee.as_ref(),
-                };
+            let mut scan = |target: &Expr| {
                 let name = match &target.kind {
                     ExprKind::Ident(n) if !n.contains("::") => n.clone(),
                     ExprKind::Path(p) => {
@@ -245,8 +243,9 @@ fn ambiguous_calls(
                         severity: "error",
                         symbol: decl.sig.name.clone(),
                         message: format!(
-                            "ambiguous call of `{name}`{place}: several receiverless impl \
-                             functions are named `{name}`; call one by its path (`Type::{name}`)"
+                            "ambiguous reference to `{name}`{place}: several receiverless impl \
+                             functions are named `{name}`; name one by its path \
+                             (`Type::{name}`), and rename any local of that name"
                         ),
                         span: target.span,
                     });

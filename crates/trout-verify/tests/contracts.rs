@@ -429,3 +429,27 @@ fn a_call_of_an_excluded_static_never_borrows_another_types_contract() {
         );
     }
 }
+
+/// A bare call of an `@unverified` (or test) top-level function never resolves to a
+/// same-name receiverless function's contract.
+#[test]
+fn a_bare_call_of_an_excluded_function_never_borrows_a_static_contract() {
+    let t = "struct T {\n    v: i64,\n}\n\n\
+        impl T {\n    pub fn new() -> i64\n      ens ret == 2\n    {\n        2\n    }\n}\n\n";
+    for attr in ["@unverified", "@test"] {
+        let src = format!(
+            "{t}{attr}\nfn new() -> i64 {{\n    0 - 5\n}}\n\n\
+             pub fn caller() -> i64\n  ens ret == 2\n{{\n    new()\n}}\n"
+        );
+        let reports = verify_workspace(
+            &[parse_source(&src).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let caller = reports.iter().find(|r| r.symbol == "caller").unwrap();
+        assert!(
+            !caller.overall.is_proven(),
+            "{attr}: caller proven through `T::new`'s contract: {caller:?}"
+        );
+    }
+}
