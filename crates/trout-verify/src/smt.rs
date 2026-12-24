@@ -30,6 +30,8 @@ pub enum SmtVcKind {
     InventoryBounds {
         symbol: String,
     },
+    /// Only the magnitude of the exact sum. This lemma alone cannot establish
+    /// IEEE-754 rounding, the loop semantics or the result postcondition.
     MovingAvgBounded {
         symbol: String,
         max_window: u64,
@@ -46,6 +48,22 @@ fn smt_int(v: i128) -> String {
     } else {
         v.to_string()
     }
+}
+
+// SMT-LIB has decimal literals but no scientific notation. Preserve the
+// significand exactly, including digits beyond host floating-point precision.
+fn smt_decimal(value: &str) -> String {
+    if let Some((mantissa, exponent)) = value.split_once(['e', 'E'])
+        && let Ok(exp) = exponent.parse::<i16>()
+        && exp.unsigned_abs() <= 1024
+    {
+        let op = if exp < 0 { "/" } else { "*" };
+        return format!(
+            "({op} {mantissa} 1{}.0)",
+            "0".repeat(exp.unsigned_abs() as usize)
+        );
+    }
+    value.to_owned()
 }
 
 /// Generates a deterministic, self-contained SMT-LIB2 verification condition script.
@@ -142,6 +160,8 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
             max_window,
             max_abs_f64,
         } => {
+            let max_abs_f64 = smt_decimal(max_abs_f64);
+            let threshold = smt_decimal("1.0e300");
             format!(
                 "; Trout Tier 1 VC: MovingAvgBounded ({symbol})\n\
                  (set-logic QF_NRA)\n\
@@ -152,7 +172,7 @@ pub fn emit_smtlib2_vc(vc: &SmtVcKind) -> String {
                  (assert (= max_elem {max_abs_f64}))\n\
                  (assert (and (>= win_sum (* (- max_elem) w)) (<= win_sum (* max_elem w))))\n\
                  ; Negated finite-sum bound: |win_sum| exceeds binary64 finite threshold 1e300\n\
-                 (assert (or (> win_sum 1.0e300) (< win_sum (- 1.0e300))))\n\
+                 (assert (or (> win_sum {threshold}) (< win_sum (- {threshold}))))\n\
                  (check-sat)\n\
                  (get-proof)\n"
             )
@@ -341,6 +361,18 @@ pub fn verify_solver_alethe_certificate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_sum_lemma_uses_smt_real_literals() {
+        let vc = emit_smtlib2_vc(&SmtVcKind::MovingAvgBounded {
+            symbol: "math.stats::moving_avg".into(),
+            max_window: 1024,
+            max_abs_f64: "1.0e100".into(),
+        });
+        assert!(vc.contains(&format!("(* 1.0 1{}.0)", "0".repeat(100))));
+        assert!(!vc.contains("1.0e"));
+        assert_eq!(smt_decimal("1.23e-2"), "(/ 1.23 100.0)");
+    }
 
     #[test]
     fn discover_cvc5_is_consistent_with_cvc5_available() {

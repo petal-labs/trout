@@ -1145,7 +1145,12 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     });
 
     // 3. Formal verification (zero-trust bundled Alethe kernel checking + disk proof cache fallback)
-    let reports = verify_with_cache(&mut db);
+    // An unresolved call has no valid callee contract to send to the solver.
+    let reports = if checked.diagnostics.iter().any(|d| d.code == "E0216") {
+        Vec::new()
+    } else {
+        verify_with_cache(&mut db)
+    };
 
     let all_ok = lock_violations.is_empty()
         && checked.diagnostics.is_empty()

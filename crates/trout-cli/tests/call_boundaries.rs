@@ -129,3 +129,81 @@ fn strict_verification_agrees_at_the_precondition_boundary() {
     );
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn malformed_member_calls_are_resolution_errors_even_with_valid_inputs() {
+    let path = std::env::temp_dir().join(format!("trout_call_shape_{}.tr", std::process::id()));
+    for (decls, call, reason) in [
+        (
+            METHOD,
+            "let b = Budget { amount: N }\n Budget::spend(b)",
+            "requires a receiver",
+        ),
+        (BUDGET, "Budget.spend(N)", "Budget::spend"),
+        (
+            BUDGET,
+            "Budget::spend[i64](N)",
+            "expects 0 explicit type arguments",
+        ),
+        (SPEND, "spend[i64](N)", "expects 0 explicit type arguments"),
+    ] {
+        for n in ["0", "1"] {
+            let src = format!("{decls}\nfn main() -> i64 {{ {} }}", call.replace('N', n));
+            std::fs::write(&path, &src).unwrap();
+            for cmd in ["check", "verify"] {
+                let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+                    .args([cmd, "--strict", "--json"])
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                let json = String::from_utf8(out.stdout).unwrap();
+                assert!(
+                    !out.status.success() && json.contains("E0216") && json.contains(reason),
+                    "{src}\n{json}"
+                );
+                if cmd == "verify" {
+                    let result = parse_json(&json).unwrap();
+                    assert_eq!(
+                        json_obj_get(&result, "verified").and_then(json_bool),
+                        Some(false)
+                    );
+                    assert_eq!(
+                        json_obj_get(&result, "reports"),
+                        Some(&JsonVal::Array(vec![]))
+                    );
+                }
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_local_receiver_and_a_generic_free_function_can_shadow_a_static_member() {
+    let path = std::env::temp_dir().join(format!("trout_call_shadow_{}.tr", std::process::id()));
+    let src = format!(
+        "
+        fn spend[T](left: T) -> T {{ left }}
+        {BUDGET}
+        struct Wallet {{ coins: i64 }}
+        impl Wallet {{ fn spend(self) -> i64 {{ self.coins }} }}
+        fn apply(f: fn(Wallet) -> i64, w: Wallet) -> i64 {{ f(w) }}
+        fn main() -> i64 {{
+            let w = Wallet {{ coins: spend[i64](1) }}
+            let s = apply(|Budget| Budget.spend(), w)
+            Budget::spend(1)
+        }}"
+    );
+    std::fs::write(&path, &src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .args(["check", "--strict"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        out.status.success(),
+        "{src}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
