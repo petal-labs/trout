@@ -54,10 +54,12 @@ pub struct Signature {
     pub funs: BTreeMap<String, FunSort>,
 }
 
-/// The operators [`application_sort`] interprets.
+/// The operators [`application_sort`] interprets. `in_range` is the kernel's interval
+/// predicate `(in_range lo hi min max)` of `bounds_elim`, which matches it by name, so it is
+/// built in like the SMT-LIB operators and no signature may declare it.
 const OPERATORS: &[&str] = &[
     "not", "and", "or", "xor", "=>", "=", "ite", "<=", "<", ">=", ">", "+", "-", "*", "/",
-    "to_real", "to_int", "is_int",
+    "to_real", "to_int", "is_int", "in_range",
 ];
 
 /// Literals and syntax that are never declarable symbols (besides [`OPERATORS`]).
@@ -217,6 +219,7 @@ fn application_sort(head: &str, args: &[Sort], sig: &Signature) -> Option<Sort> 
         "to_real" if n == 1 && numeric => Some(Sort::Real),
         "to_int" if n == 1 && numeric => Some(Sort::Int),
         "is_int" if n == 1 && numeric => Some(Sort::Bool),
+        "in_range" if n == 4 && all(Sort::Int) => Some(Sort::Bool),
         _ if OPERATORS.contains(&head) => None,
         _ => sig
             .funs

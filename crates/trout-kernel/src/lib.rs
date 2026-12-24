@@ -35,13 +35,6 @@ mod tests {
                 ret: Sort::Int,
             },
         );
-        sig.funs.insert(
-            "in_range".into(),
-            FunSort {
-                args: vec![Sort::Int; 4],
-                ret: Sort::Bool,
-            },
-        );
         sig
     }
 

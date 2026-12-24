@@ -32,7 +32,9 @@ pub struct CanonicalVc {
 ///
 /// Keeps `set-logic`, `declare-*` and `define-*` commands and `assert` bodies, ignores
 /// `check-sat`, `get-proof`, `exit` and `set-option`, and rejects anything else, since an
-/// unrecognized command could change what the asserts mean.
+/// unrecognized command could change what the asserts mean. Only `get-proof` and `exit` may
+/// follow the first `check-sat`: an assert after it would belong to a second query, which
+/// the canonical form would otherwise merge into the first.
 pub fn canonical_vc(smt_src: &str) -> Result<CanonicalVc, String> {
     let commands =
         parse_sexprs(smt_src).map_err(|e| format!("malformed SMT-LIB VC: {}", e.message))?;
@@ -41,6 +43,7 @@ pub fn canonical_vc(smt_src: &str) -> Result<CanonicalVc, String> {
         decls: Vec::new(),
         asserts: Vec::new(),
     };
+    let mut checked_sat = false;
     for cmd in commands {
         let head = cmd
             .as_list()
@@ -48,6 +51,9 @@ pub fn canonical_vc(smt_src: &str) -> Result<CanonicalVc, String> {
             .and_then(SExpr::as_atom)
             .ok_or_else(|| format!("SMT-LIB VC has a non-command form `{}`", cmd.canonical()))?
             .to_string();
+        if checked_sat && !matches!(head.as_str(), "get-proof" | "exit") {
+            return Err(format!("SMT-LIB VC has `{head}` after `check-sat`"));
+        }
         match head.as_str() {
             "set-logic" => {
                 if vc.logic.is_some() {
@@ -64,7 +70,8 @@ pub fn canonical_vc(smt_src: &str) -> Result<CanonicalVc, String> {
                     ));
                 }
             },
-            "check-sat" | "get-proof" | "exit" | "set-option" => {}
+            "check-sat" => checked_sat = true,
+            "get-proof" | "exit" | "set-option" => {}
             h if h.starts_with("declare-") || h.starts_with("define-") => vc.decls.push(cmd),
             other => {
                 return Err(format!("SMT-LIB VC has an unsupported command `{other}`"));
@@ -497,6 +504,42 @@ mod tests {
         assert_eq!(
             err.message,
             format!("certificate assumes a formula the obligation does not assert: `{formula}`")
+        );
+    }
+
+    #[test]
+    fn only_get_proof_and_exit_may_follow_check_sat() {
+        let base = "(declare-const x Int)\n(assert (<= x 0))\n(check-sat)\n";
+        assert!(canonical_vc(&format!("{base}(get-proof)\n(exit)\n")).is_ok());
+        assert!(canonical_vc(&format!("{base}(exit)\n")).is_ok());
+        for (tail, head) in [
+            ("(assert (>= x 1))", "assert"),
+            ("(check-sat)", "check-sat"),
+            ("(declare-const y Int)", "declare-const"),
+            ("(set-option :produce-proofs true)", "set-option"),
+            ("(get-proof)\n(assert (>= x 1))", "assert"),
+        ] {
+            assert_eq!(
+                canonical_vc(&format!("{base}{tail}\n")).unwrap_err(),
+                format!("SMT-LIB VC has `{head}` after `check-sat`"),
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn vc_may_not_declare_the_kernel_in_range_predicate() {
+        // Declared, `in_range` is uninterpreted and `(not (in_range 0 1 0 5))` is
+        // satisfiable, but `bounds_elim` reads it as the kernel's interval predicate.
+        let vc_src = "(declare-fun in_range (Int Int Int Int) Bool)\n\
+                      (assert (not (in_range 0 1 0 5)))\n(check-sat)\n";
+        let cert = "(assume h1 (not (in_range 0 1 0 5)))\n\
+                    (step t1 (cl) :rule bounds_elim :premises (h1) :args (0 1 0 5))";
+        let err = check_obligation_certificate(cert, &vc(vc_src)).unwrap_err();
+        assert_eq!(err.reason, UnknownReason::CertificateInvalid);
+        assert_eq!(
+            err.message,
+            "signature declares `in_range`, which is a built-in"
         );
     }
 

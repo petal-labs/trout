@@ -210,6 +210,35 @@ fn signature_may_not_redeclare_builtins() {
 }
 
 #[test]
+fn in_range_is_a_builtin_interval_predicate() {
+    // `bounds_elim` matches `in_range` by name, so a signature may not give it another meaning.
+    let cert = "(assume h1 (not (in_range 0 1 0 5)))\n\
+                (step t1 (cl) :rule bounds_elim :premises (h1) :args (0 1 0 5))";
+    let mut declared = Signature::default();
+    declared.funs.insert(
+        "in_range".into(),
+        FunSort {
+            args: vec![Sort::Int; 4],
+            ret: Sort::Bool,
+        },
+    );
+    let err = check_alethe_proof(cert, &declared).unwrap_err();
+    assert_eq!(err.reason, UnknownReason::CertificateInvalid);
+    assert_eq!(
+        err.message,
+        "signature declares `in_range`, which is a built-in"
+    );
+    check_alethe_proof(cert, &Signature::default()).expect("built-in `in_range`");
+    let three_args = "(assume h1 (not (in_range 0 1 0)))\n\
+                      (step t1 (cl) :rule bounds_elim :premises (h1) :args (0 1 0 5))";
+    assert_invalid(three_args, &Signature::default(), "(in_range 0 1 0)");
+    let s = sig(&[("p", Sort::Bool)]);
+    let bool_arg = "(assume h1 (not (in_range 0 1 p 5)))\n\
+                    (step t1 (cl) :rule bounds_elim :premises (h1) :args (0 1 0 5))";
+    assert_invalid(bool_arg, &s, "(in_range 0 1 p 5)");
+}
+
+#[test]
 fn declared_name_is_never_read_as_a_numeral() {
     // `+5` is an SMT-LIB symbol, but `i128::from_str` reads it as 5: `(<= (/ +5 1) 0)` is
     // satisfiable with `+5 := -1`, yet was refuted as `5 <= 0`.

@@ -1009,7 +1009,7 @@ fn check_overflow_obligations(
             );
             let status = prove_via_alethe(
                 &cert,
-                &in_range_signature(),
+                &Signature::default(),
                 &format!("(vc mul4_no_overflow {qname})"),
                 spec_hash,
                 policy,
@@ -1071,7 +1071,7 @@ fn check_overflow_obligations(
             );
             let status = prove_via_alethe(
                 &cert,
-                &in_range_signature(),
+                &Signature::default(),
                 &format!("(vc prefix_add_no_overflow {qname} [{lo}, {hi}])"),
                 spec_hash,
                 policy,
@@ -1443,17 +1443,6 @@ pub(crate) fn int_signature<S: Into<String>>(names: impl IntoIterator<Item = S>)
     for name in names {
         sig.consts.insert(name.into(), Sort::Int);
     }
-    sig
-}
-
-/// The Tier 0 interval predicate `(in_range lo hi min max)` of `bounds_elim`.
-fn in_range_signature() -> Signature {
-    let mut sig = Signature::default();
-    let in_range = FunSort {
-        args: vec![Sort::Int; 4],
-        ret: Sort::Bool,
-    };
-    sig.funs.insert("in_range".into(), in_range);
     sig
 }
 
