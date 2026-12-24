@@ -182,7 +182,12 @@ impl Check<'_> {
                 {
                     self.fail(e.span, "socket handles must be accessed through std::net");
                 }
-                let sig = self.sigs.get(n);
+                // A path names its own function when one is known by it.
+                let sig = match &base.kind {
+                    ExprKind::Path(p) => self.sigs.get(&p.display_str()),
+                    _ => None,
+                }
+                .or_else(|| self.sigs.get(n));
                 let mut payload = false;
                 for (i, a) in args.iter().enumerate() {
                     let constructor = matches!(n, "Some" | "Ok" | "Err");

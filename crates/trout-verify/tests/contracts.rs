@@ -400,3 +400,32 @@ fn a_spec_without_a_non_test_impl_is_unproven() {
         );
     }
 }
+
+/// A call of an `@unverified` (or test) receiverless function by its path has no contract:
+/// it never falls back to another type's same-name function, nor does a bare name shared
+/// by several of them pick one.
+#[test]
+fn a_call_of_an_excluded_static_never_borrows_another_types_contract() {
+    let types = "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
+        impl T {\n    pub fn new() -> i64\n      ens ret == 2\n    {\n        2\n    }\n}\n\n";
+    for (label, member, call) in [
+        ("unverified", "@unverified\n    pub fn new", "S::new()"),
+        ("test", "@test\n    pub fn new", "S::new()"),
+        ("bare", "pub fn new", "new()"),
+    ] {
+        let src = format!(
+            "{types}impl S {{\n    {member}() -> i64 {{\n        0 - 5\n    }}\n}}\n\n\
+             pub fn caller() -> i64\n  ens ret == 2\n{{\n    {call}\n}}\n"
+        );
+        let reports = verify_workspace(
+            &[parse_source(&src).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let caller = reports.iter().find(|r| r.symbol == "caller").unwrap();
+        assert!(
+            !caller.overall.is_proven(),
+            "{label}: caller proven through `T::new`'s contract: {caller:?}"
+        );
+    }
+}

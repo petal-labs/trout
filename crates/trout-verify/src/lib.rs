@@ -129,16 +129,34 @@ struct Callees<'a> {
     direct: BTreeMap<String, Callee<'a>>,
     methods: BTreeMap<String, Callee<'a>>,
     records: BTreeMap<String, &'a StructDecl>,
+    /// Call paths of receiverless impl functions that are not callees (`@unverified` or
+    /// test code): a call by one of these has no contract, never another function's.
+    excluded: std::collections::BTreeSet<String>,
+    /// Bare names shared by several receiverless impl functions and no top-level
+    /// function: a call by one of these names no single definition.
+    ambiguous: std::collections::BTreeSet<String>,
 }
 
 impl<'a> Callees<'a> {
     // MIR accepts both bare static members and paths ending in a function name.
-    // Keep exact paths distinct and use the bare binding only as a fallback.
+    // Keep exact paths distinct and use the bare binding only as a fallback, and only when
+    // it names one definition: a path of an excluded function, or a bare name several
+    // functions share, resolves to nothing rather than to another function's contract.
     fn get(&self, name: &str) -> Option<&Callee<'a>> {
-        self.direct.get(name).or_else(|| {
-            let (_, leaf) = name.rsplit_once("::")?;
-            self.direct.get(leaf)
-        })
+        let Some((_, leaf)) = name.rsplit_once("::") else {
+            return if self.ambiguous.contains(name) {
+                None
+            } else {
+                self.direct.get(name)
+            };
+        };
+        if let Some(callee) = self.direct.get(name) {
+            return Some(callee);
+        }
+        if self.excluded.contains(name) || self.ambiguous.contains(leaf) {
+            return None;
+        }
+        self.direct.get(leaf)
     }
 }
 
@@ -153,7 +171,9 @@ fn member_key(path: &Path, name: &str) -> String {
 }
 
 impl<'a> Contracts<'a> {
-    fn index(files: &'a [SourceFile]) -> Self {
+    /// `files` are the callable (non-test) files; `all_files` also hold the test code, so
+    /// a call to an excluded function is known to be one.
+    fn index(files: &'a [SourceFile], all_files: &[SourceFile]) -> Self {
         // Collect specs first so an implementation can precede its spec in any file.
         let items = files.iter().flat_map(|f| &f.items);
         let mut specs = BTreeMap::new();
@@ -244,6 +264,32 @@ impl<'a> Contracts<'a> {
                 _ => {}
             }
         }
+        let mut statics: BTreeMap<&str, usize> = BTreeMap::new();
+        for imp in all_files
+            .iter()
+            .flat_map(|f| &f.items)
+            .filter_map(|i| match &i.kind {
+                TopItemKind::Impl(imp) => Some(imp),
+                _ => None,
+            })
+        {
+            for m in &imp.members {
+                if let ImplMemberKind::Fn(f) = &m.kind
+                    && !matches!(f.sig.params.first(), Some(Param::Receiver { .. }))
+                {
+                    let path = member_key(&imp.path, &f.sig.name);
+                    if !callees.direct.contains_key(&path) {
+                        callees.excluded.insert(path);
+                    }
+                    *statics.entry(f.sig.name.as_str()).or_default() += 1;
+                }
+            }
+        }
+        callees.ambiguous = statics
+            .into_iter()
+            .filter(|(name, n)| *n > 1 && !free.contains_key(*name))
+            .map(|(name, _)| name.to_string())
+            .collect();
         callees.direct.extend(free);
         Self { specs, callees }
     }
@@ -271,7 +317,7 @@ fn verify_workspace_filtered(
     let all_files = files;
     let non_test = trout_check::strip_test_items(files);
     let files = non_test.as_slice();
-    let contracts = Contracts::index(files);
+    let contracts = Contracts::index(files, all_files);
     // Specs that declare at least one function signature.
     let indexed_specs: std::collections::BTreeSet<String> = files
         .iter()

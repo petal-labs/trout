@@ -207,13 +207,36 @@ pub fn check_workspace_with_policy(
                                 } else {
                                     f.sig.name.clone()
                                 };
-                                if m_unverified {
-                                    unverified_fns.insert(key.clone());
-                                    if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
-                                        approved_unverified_fns.insert(key.clone());
+                                // A receiverless function is also known by the paths a call
+                                // names it by: its call path, and `Type::name` in an impl of a
+                                // spec for a type (E0319 keeps that bare name its own).
+                                let mut keys = vec![key];
+                                if !crate::callable_keys::has_receiver(&f.sig) {
+                                    keys.push(crate::callable_keys::static_call_path(
+                                        imp,
+                                        &f.sig.name,
+                                    ));
+                                    if let Some(TypeExpr {
+                                        kind: TypeKind::Named { path, .. },
+                                        ..
+                                    }) = &imp.for_type
+                                    {
+                                        keys.push(format!(
+                                            "{}::{}",
+                                            path.display_str().replace('.', "::"),
+                                            f.sig.name
+                                        ));
                                     }
                                 }
-                                fn_sigs.entry(key).or_insert_with(|| f.sig.clone());
+                                for key in keys {
+                                    if m_unverified {
+                                        unverified_fns.insert(key.clone());
+                                        if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
+                                            approved_unverified_fns.insert(key.clone());
+                                        }
+                                    }
+                                    fn_sigs.entry(key).or_insert_with(|| f.sig.clone());
+                                }
                             }
                             _ => {}
                         }
@@ -1586,8 +1609,22 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             }
 
             // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3 + v0.2 package quarantine)
+            // A path names its function exactly when it is known by that path; otherwise
+            // it resolves by its last segment, as lowering does.
+            let tainted_callee = match &constructor.kind {
+                ExprKind::Ident(n) => Some(n.clone()),
+                ExprKind::Path(p) => {
+                    let path = p.display_str().replace('.', "::");
+                    if ctx.fn_sigs.contains_key(&path) {
+                        Some(path)
+                    } else {
+                        Some(p.last_ident().to_string())
+                    }
+                }
+                _ => None,
+            };
             if ctx.is_verified
-                && let ExprKind::Ident(callee_name) = &constructor.kind
+                && let Some(callee_name) = &tainted_callee
                 && ctx.unverified_fns.contains(callee_name)
             {
                 let pretty_callee = display_pkg_symbol(callee_name, None);
