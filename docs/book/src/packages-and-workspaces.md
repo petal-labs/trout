@@ -7,7 +7,12 @@ Trout's package manager (`trout add`, `remove`, `update`, `fetch`, `vendor`, `tr
 - **Deterministic Minimal Version Selection (MVS):** `trout fetch` selects the highest minimum compatible SemVer pin without silently jumping to newer major/minor versions unless you explicitly run `trout update`.
 - **Default-deny ambient capabilities (`E0317`):** Dependencies are pure (`+ Alloc`) by default. Any ambient effect (`Net`, `FS`, `IO`, `Env`, `Clock`, `Rand`, `Mem`, `Async`, `FFI`) requires an explicit grant in the root `trout.toml` via `allow_effects = [...]` or `[capabilities]`.
 - **Transitive FFI & `@unverified` quarantine (`L0102`):** Any dependency using `trusted extern "C"`, `[ffi.<name>]`, or `@unverified` requires explicit root `[trust]` approval, surfaced in `trout query trust-audit` and locked in `trout.lock.spec`.
-- **Zero-trust bundled Alethe certificates:** Packages can ship optional `proofs/*.alethe` certificates (`trout verify --emit-proofs proofs/`); downstream consumers always re-check them locally through `trout-kernel`.
+- **Zero-trust bundled Alethe certificates:** Packages can ship optional `proofs/*.alethe` certificates (`trout verify --emit-proofs proofs/`); downstream consumers always re-check them locally through `trout-kernel`. Registry packages are accepted by local verification alone: their shipped proofs, and a release's declared proof bundle, are only integrity-checked and never discharge an obligation.
+- **Test items (`E0318`):** Non-test code may not reference an `@test` or `@sim_test` item, and non-test builds and verification strip test items. A registry package may ship tests, but not `pub` ones (`E0177`).
+- **Registry vendor and offline builds:** `trout vendor` writes registry packages only as signed metadata and archives, in feed layout under `vendor/registry/trout-public/`, never as plain source copies. `vendor/vendor.toml` records each registry package's `registry_id`, `record_sha256` and `archive_sha256`; these pins act as the lock when `trout.lock` has no entry, and a pin that disagrees with `trout.lock` is refused (`L0201`). The new `vendor/` is staged under `target/`, and a failed vendor leaves `trout.lock` and `vendor/` unchanged. With `--offline`, the vendored feed is verified from the embedded trust anchor and imported, the network is never used, and the run prints `revocations as of root <n> (expires <date>)`: a revocation published after that root is not seen until the next online run.
+- **Package names (`E0149`):** Package names and dependency aliases are 1 to 64 lowercase ASCII letters, digits, `-` and `_`, starting with a letter or digit, not ending with `-` or `_`, and without `--`. `trout new` and `trout init` refuse a directory name that breaks this rule and suggest a valid one.
+
+The full consumer behavior (resolution, acceptance by command, compared record fields, the cache layout, offline revocation and every code) is specified in the [registry protocol, §10](https://github.com/petal-labs/trout/blob/main/docs/registry-v0.3.md#10-consuming-packages).
 
 ## Example `trout.toml`
 
@@ -19,6 +24,7 @@ entry = "src/main.tr"
 
 [dependencies]
 json_helpers = { path = "../json_helpers" }
+trout-json = "0.4.0"                       # from trout:public
 http_client = { git = "https://example.com/petal-labs/http.git", rev = "0123456789abcdef0123456789abcdef01234567", allow_effects = ["Net", "Async", "Clock"] }
 
 [verify]
@@ -36,6 +42,11 @@ packages = []
 # Add a local path or commit-pinned git dependency
 trout add helpers --path ../helpers
 trout add netkit --git https://example.com/netkit.git --rev <40-char-sha> --allow-effect Net
+
+# Add a registry dependency; a missing grant prints a review and an exact re-run line
+trout add trout-http@1.3.0
+trout add trout-http@1.3.0 --allow trout-http:Net --trust-ffi trout-tls
+trout add trout-http@1.3.0 --json        # the same review for agents
 
 # Lock, fetch, and vendor for 100% offline reproducible builds
 trout fetch --locked
