@@ -69,6 +69,62 @@ pub fn hkdf_sha256(mut p: @stack, salt: Bytes, ikm: Bytes, info: Bytes, length: 
     Ok(out)
 }
 
+pub enum AeadError {
+    InvalidKeyLength,
+    InvalidNonceLength,
+    MessageTooLong,
+    AuthenticationFailed,
+    AeadPoolFull,
+    AeadProviderError,
+}
+
+fn check_aead_inputs(key: Bytes, nonce: Bytes, payload_len: i64) -> Result[bool, AeadError] {
+    if key.len != 32 {
+        return Err(InvalidKeyLength)
+    }
+    if nonce.len != 12 {
+        return Err(InvalidNonceLength)
+    }
+    if payload_len < 0 {
+        return Err(AuthenticationFailed)
+    }
+    // The provider supports (2^32 - 2) payload blocks of 64 bytes.
+    if payload_len > 274877906816 {
+        return Err(MessageTooLong)
+    }
+    Ok(true)
+}
+
+fn aead_error(code: i64) -> AeadError {
+    if code == -2 {
+        return AuthenticationFailed
+    }
+    if code == -3 {
+        return AeadPoolFull
+    }
+    AeadProviderError
+}
+
+/// Seal with a 32-byte key and a unique 12-byte nonce per message under that key.
+/// The returned bytes contain the ciphertext followed by its full 16-byte tag.
+pub fn chacha20_poly1305_seal(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
+    let _ = check_aead_inputs(key, nonce, plaintext.len)?
+    match core::chacha20_poly1305_seal(mut p, key, nonce, plaintext, aad) {
+        Ok(b) => Ok(b),
+        Err(code) => Err(aead_error(code)),
+    }
+}
+
+/// Open a sealed record with the original nonce and associated data. A failure
+/// releases no plaintext and consumes no space in the destination pool.
+pub fn chacha20_poly1305_open(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
+    let _ = check_aead_inputs(key, nonce, sealed.len - 16)?
+    match core::chacha20_poly1305_open(mut p, key, nonce, sealed, aad) {
+        Ok(b) => Ok(b),
+        Err(code) => Err(aead_error(code)),
+    }
+}
+
 @sim_test
 fn live_entropy_is_unavailable_in_replay() ! Rand {
     pool p = StackPool::fixed(32)

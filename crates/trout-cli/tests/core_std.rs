@@ -594,6 +594,8 @@ fn main()->i64 ! IO {
 fn pool_initializers_and_checked_stores_respect_layout_and_backing_lifetimes() {
     let p = Project::new();
     for src in [
+        "use std::crypto\nfn bad(key:Bytes,nonce:Bytes,data:Bytes)->Result[Bytes,crypto::AeadError]{pool p=StackPool::fixed(128) crypto::chacha20_poly1305_seal(mut p,key,nonce,data,data)} fn main(){}",
+        "use std::crypto\nfn bad(key:Bytes,nonce:Bytes,data:Bytes)->Result[Bytes,crypto::AeadError]{pool p=StackPool::fixed(128) crypto::chacha20_poly1305_open(mut p,key,nonce,data,data)} fn main(){}",
         "fn main(){pool p=StackPool::fixed(1000) let mut xs=match p.try_alloc_slice[i64](2,0){Ok(v)=>v,Err(_)=>return} let _=core::set(mut xs,0,(1,2))}",
         "fn bad(mut p:@stack)->Result[Slice[Str],PoolFull] ! Alloc(p){pool s=StackPool::fixed(100) let v=Str::from_lit(mut s,\"x\")? p.try_alloc_slice[Str](2,v)} fn main(){}",
         "fn bad(mut p:@stack)->Result[Slice[Str],PoolFull] ! Alloc(p){let mut out=p.try_alloc_slice[Str](1,\"\")? pool s=StackPool::fixed(100) let v=Str::from_lit(mut s,\"x\")? let _=core::set(mut out,0,v) Ok(out)} fn main(){}",

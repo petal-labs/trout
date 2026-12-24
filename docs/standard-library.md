@@ -75,6 +75,19 @@ For HKDF, an empty salt selects the RFC 5869 default. The context `info` may als
 
 The allocating functions return `Result[Bytes, crypto::KeyedCryptoError]`. An exhausted pool returns `CryptoPoolFull`. A provider failure returns `CryptoProviderError`. The caller owns the input buffers and derived keys. Each call releases its temporary provider state on return. [Crypto API](../std/crypto.tr) · [Test vectors and boundary cases](../crates/trout-cli/tests/fixtures/crypto/sha256.tr)
 
+## Authenticated encryption
+
+`std::crypto` implements RFC 8439 ChaCha20-Poly1305. Both operations take binary `Bytes`, require `! Alloc(p)`, and return `Result[Bytes, crypto::AeadError]`. The destination pool owns the result, so it can outlive temporary inputs. [Crypto API](../std/crypto.tr)
+
+| Function | Result |
+| --- | --- |
+| `chacha20_poly1305_seal(mut p, key, nonce, aad, plaintext)` | Encrypts the plaintext and appends the full 16-byte authentication tag. An empty plaintext produces a 16-byte record. |
+| `chacha20_poly1305_open(mut p, key, nonce, aad, sealed)` | Verifies the record with the supplied key, nonce and associated data before returning plaintext. A failed call leaves the destination pool capacity intact. |
+
+Supply a 32-byte key and a 12-byte nonce. **Every seal under the same key needs a unique nonce.** For example, assign each sender a distinct four-byte prefix and append an eight-byte counter that persists across restarts. Change keys before the counter wraps or if its value is lost. Transmit or derive the nonce separately. Both peers must supply identical associated data (`aad`), which is authenticated and stays outside the record. The plaintext and associated data can each be empty. [RFC 8439 §2.8](https://www.rfc-editor.org/rfc/rfc8439#section-2.8)
+
+An incorrect key or nonce length returns `InvalidKeyLength` or `InvalidNonceLength`. A record shorter than its tag or a failed tag check returns `AuthenticationFailed`. The provider accepts payloads up to 274,877,906,816 bytes. Larger payloads return `MessageTooLong`. Both operations reserve output space before calling the provider and return `AeadPoolFull` if the destination pool is too small. A provider resource failure returns `AeadProviderError`. [RFC vectors and rejection tests](../crates/trout-cli/tests/fixtures/crypto/chacha20_poly1305.tr)
+
 ## Secure randomness and TLS
 
 `crypto::secure_fill(mut dest)` requires `! Rand` and returns `Ok(true)` once it has filled every byte. It uses the OS cryptographic random source on Linux and macOS, and the host's `random_get` on WASI Preview 1. If entropy is unavailable, it clears the entire destination and returns `Err(crypto::EntropyUnavailable)`. Simulation and freestanding Wasm always take this error path. Use `std::rand` for seeded, replayable randomness. [Crypto API](../std/crypto.tr)

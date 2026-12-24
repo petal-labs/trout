@@ -444,6 +444,12 @@ pub enum Op {
     HkdfPrk,
     HkdfInfo,
     HkdfOutput,
+    AeadKey,
+    AeadNonce,
+    AeadPlaintext,
+    AeadCiphertext,
+    AeadAad,
+    AeadOutput,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -601,6 +607,7 @@ impl Op {
             Self::WriteDecimal
                 | Self::HmacTag
                 | Self::HkdfOutput
+                | Self::AeadOutput
                 | Self::RandFill
                 | Self::RandSecureFill
                 | Self::TlsRecv

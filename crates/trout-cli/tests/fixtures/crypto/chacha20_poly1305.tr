@@ -1,0 +1,235 @@
+use std::crypto
+
+use std::encoding
+
+fn check_vector(key_hex: Str, nonce_hex: Str, aad_hex: Str, plaintext_hex: Str, record_hex: Str) -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(2048)
+    let key = encoding::hex_decode(mut p, key_hex)?
+    let nonce = encoding::hex_decode(mut p, nonce_hex)?
+    let aad = encoding::hex_decode(mut p, aad_hex)?
+    let plaintext = encoding::hex_decode(mut p, plaintext_hex)?
+    let record = encoding::hex_decode(mut p, record_hex)?
+    let sealed = match crypto::chacha20_poly1305_seal(mut p, key, nonce, aad, plaintext) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    assert(sealed.eq(record))
+    Ok(match crypto::chacha20_poly1305_open(mut p, key, nonce, aad, record) {
+        Ok(b) => b.eq(plaintext),
+        Err(_) => false,
+    })
+}
+
+@test
+fn rfc8439_section_2_8_2() {
+    let key = "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    let nonce = "070000004041424344454647"
+    let aad = "50515253c0c1c2c3c4c5c6c7"
+    let plaintext = "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e"
+    let record = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+    assert(match check_vector(key, nonce, aad, plaintext, record) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+@test
+fn rfc8439_appendix_a_5() {
+    let key = "1c9240a5eb55d38af333888604f6b5f0473917c1402b80099dca5cbc207075c0"
+    let nonce = "000000000102030405060708"
+    let aad = "f33388860000000000004e91"
+    let plaintext = "496e7465726e65742d4472616674732061726520647261667420646f63756d656e74732076616c696420666f722061206d6178696d756d206f6620736978206d6f6e74687320616e64206d617920626520757064617465642c207265706c616365642c206f72206f62736f6c65746564206279206f7468657220646f63756d656e747320617420616e792074696d652e20497420697320696e617070726f70726961746520746f2075736520496e7465726e65742d447261667473206173207265666572656e6365206d6174657269616c206f7220746f2063697465207468656d206f74686572207468616e206173202fe2809c776f726b20696e2070726f67726573732e2fe2809d"
+    let record = "64a0861575861af460f062c79be643bd5e805cfd345cf389f108670ac76c8cb24c6cfc18755d43eea09ee94e382d26b0bdb7b73c321b0100d4f03b7f355894cf332f830e710b97ce98c8a84abd0b948114ad176e008d33bd60f982b1ff37c8559797a06ef4f0ef61c186324e2b3506383606907b6a7c02b0f9f6157b53c867e4b9166c767b804d46a59b5216cde7a4e99040c5a40433225ee282a1b0a06c523eaf4534d7f83fa1155b0047718cbc546a0d072b04b3564eea1b422273f548271a0bb2316053fa76991955ebd63159434ecebb4e466dae5a1073a6727627097a1049e617d91d361094fa68f0ff77987130305beaba2eda04df997b714d6c6f2c29a6ad5cb4022b02709beead9d67890cbb22392336fea1851f38"
+    assert(match check_vector(key, nonce, aad, plaintext, record) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn auth_rejected(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, record: Bytes) -> bool ! Alloc(p) {
+    match crypto::chacha20_poly1305_open(mut p, key, nonce, aad, record) {
+        Err(crypto::AuthenticationFailed) => true,
+        _ => false,
+    }
+}
+
+fn tampering() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let key = Bytes::try_alloc(mut p, 32, 7)?
+    let nonce = Bytes::try_alloc(mut p, 12, 8)?
+    let mut aad = Bytes::from_str(mut p, "header")?
+    let plaintext = Bytes::try_alloc(mut p, 32, 255)?
+    let mut record = match crypto::chacha20_poly1305_seal(mut p, key, nonce, aad, plaintext) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    pool exact = StackPool::fixed(72)
+    let prefix = Bytes::try_alloc(mut exact, 8, 42)?
+    assert_eq(exact.remaining(), 48)
+    // Change each ciphertext and tag byte individually, and restore it after rejection.
+    for i in 0..record.len {
+        let original = core::octet(record, i)
+        let _ = core::set(mut record, i, ((original + 128) % 256) as u8)
+        assert(auth_rejected(mut exact, key, nonce, aad, record))
+        assert_eq(exact.remaining(), 48)
+        let _ = core::set(mut record, i, original as u8)
+    }
+    for i in 0..aad.len {
+        let original = core::octet(aad, i)
+        let _ = core::set(mut aad, i, ((original + 128) % 256) as u8)
+        assert(auth_rejected(mut exact, key, nonce, aad, record))
+        let _ = core::set(mut aad, i, original as u8)
+    }
+    assert(auth_rejected(mut exact, Bytes::try_alloc(mut p, 32, 0)?, nonce, aad, record))
+    assert(auth_rejected(mut exact, key, Bytes::try_alloc(mut p, 12, 0)?, aad, record))
+    let truncated = match core::view(record, 0, record.len - 1) {
+        Some(b) => b,
+        None => return Ok(false),
+    }
+    assert(auth_rejected(mut exact, key, nonce, aad, truncated))
+    assert_eq(exact.remaining(), 48)
+    let recovered = match crypto::chacha20_poly1305_open(mut exact, key, nonce, aad, record) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    assert_eq(core::octet(prefix, 0), 42)
+    Ok(recovered.eq(plaintext) && exact.remaining() == 0)
+}
+
+fn boundaries() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let key = Bytes::try_alloc(mut p, 32, 0)?
+    let nonce = Bytes::try_alloc(mut p, 12, 0)?
+    let empty = Bytes::try_alloc(mut p, 0, 0)?
+    let short_record = Bytes::try_alloc(mut p, 15, 0)?
+    pool exact = StackPool::fixed(32)
+    for i in 0..2 {
+        let bad_key = Bytes::try_alloc(mut p, 31 + i * 2, 0)?
+        let bad_nonce = Bytes::try_alloc(mut p, 11 + i * 2, 0)?
+        assert(match crypto::chacha20_poly1305_seal(mut exact, bad_key, nonce, empty, empty) {
+            Err(crypto::InvalidKeyLength) => true,
+            _ => false,
+        })
+        assert(match crypto::chacha20_poly1305_open(mut exact, bad_key, nonce, empty, short_record) {
+            Err(crypto::InvalidKeyLength) => true,
+            _ => false,
+        })
+        assert(match crypto::chacha20_poly1305_seal(mut exact, key, bad_nonce, empty, empty) {
+            Err(crypto::InvalidNonceLength) => true,
+            _ => false,
+        })
+        assert(match crypto::chacha20_poly1305_open(mut exact, key, bad_nonce, empty, short_record) {
+            Err(crypto::InvalidNonceLength) => true,
+            _ => false,
+        })
+    }
+    assert(auth_rejected(mut exact, key, nonce, empty, empty))
+    assert(auth_rejected(mut exact, key, nonce, empty, short_record))
+    assert_eq(exact.remaining(), 32)
+    pool short = StackPool::fixed(31)
+    assert(match crypto::chacha20_poly1305_seal(mut short, key, nonce, empty, empty) {
+        Err(crypto::AeadPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(short.remaining(), 31)
+    let tag = match crypto::chacha20_poly1305_seal(mut exact, key, nonce, empty, empty) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    assert_eq(tag.len, 16)
+    assert_eq(exact.remaining(), 0)
+    assert(match encoding::hex_encode(mut p, tag) {
+        Ok(s) => s.eq("4eb972c9a8fb3a1b382bb4d36f5ffad1"),
+        _ => false,
+    })
+    assert(match crypto::chacha20_poly1305_open(mut exact, key, nonce, empty, tag) {
+        Err(crypto::AeadPoolFull) => true,
+        _ => false,
+    })
+    assert(auth_rejected(mut short, key, nonce, short_record, tag))
+    Ok(match crypto::chacha20_poly1305_open(mut short, key, nonce, empty, tag) {
+        Ok(b) => b.len == 0,
+        Err(_) => false,
+    })
+}
+
+@test
+fn rejects_modified_records_and_associated_data() {
+    assert(match tampering() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+@test
+fn empty_inputs_lengths_and_pool_limits() {
+    assert(match boundaries() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn large_payload() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(25000)
+    let key = Bytes::try_alloc(mut p, 32, 255)?
+    let nonce = Bytes::try_alloc(mut p, 12, 0)?
+    let aad = Bytes::try_alloc(mut p, 0, 0)?
+    let plaintext = Bytes::try_alloc(mut p, 8193, 128)?
+    let sealed = match crypto::chacha20_poly1305_seal(mut p, key, nonce, aad, plaintext) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    assert_eq(sealed.len, 8209)
+    Ok(match crypto::chacha20_poly1305_open(mut p, key, nonce, aad, sealed) {
+        Ok(b) => b.eq(plaintext),
+        Err(_) => false,
+    })
+}
+
+@test
+fn empty_plaintext_with_aad_and_large_payload_without_aad() {
+    // Tag-only record with a nonempty header, cross-checked with OpenSSL.
+    assert(match check_vector("0000000000000000000000000000000000000000000000000000000000000000", "000102030405060708090a0b", "686561646572", "", "9d4e9d357768f9e040d8b34f3ab09e31") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match large_payload() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn seal_local_plaintext(mut out: @stack, key: Bytes, nonce: Bytes, aad: Bytes) -> Result[Bytes, crypto::AeadError] @out ! Alloc(out) {
+    pool scratch = StackPool::fixed(32)
+    let plaintext = match Bytes::from_str(mut scratch, "temporary input") {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::AeadPoolFull),
+    }
+    crypto::chacha20_poly1305_seal(mut out, key, nonce, aad, plaintext)
+}
+
+fn open_local_record(mut out: @stack, key: Bytes, nonce: Bytes, aad: Bytes) -> Result[Bytes, crypto::AeadError] @out ! Alloc(out) {
+    pool scratch = StackPool::fixed(48)
+    let record = seal_local_plaintext(mut scratch, key, nonce, aad)?
+    crypto::chacha20_poly1305_open(mut out, key, nonce, aad, record)
+}
+
+fn check_output_lifetime() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(256)
+    let key = Bytes::try_alloc(mut p, 32, 3)?
+    let nonce = Bytes::try_alloc(mut p, 12, 4)?
+    let aad = Bytes::from_str(mut p, "header")?
+    let expected = Bytes::from_str(mut p, "temporary input")?
+    Ok(match open_local_record(mut p, key, nonce, aad) {
+        Ok(b) => b.eq(expected),
+        Err(_) => false,
+    })
+}
+
+@test
+fn output_outlives_temporary_inputs() {
+    assert(match check_output_lifetime() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
