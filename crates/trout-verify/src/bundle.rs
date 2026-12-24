@@ -721,7 +721,11 @@ mod tests {
         let message = |header_key: &str| {
             let src = format_bundled_proof_v2(header_key, "p", "s", UNSAT_CERT);
             let (certs, diags) = collect_evidence(vec![(misnamed.clone(), Ok(src))]);
-            assert!(certs.is_empty(), "{certs:?}");
+            assert!(
+                certs.is_empty(),
+                "expected no captured certs, got {}",
+                certs.len()
+            );
             assert_eq!(diags.len(), 1, "{diags:?}");
             assert_eq!(diags[0].code, "V0106");
             diags[0].message.clone()
