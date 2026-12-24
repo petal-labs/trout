@@ -8,19 +8,29 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use trout_check::ResolveOptions;
 use trout_check::lock::VerifierPolicy;
 use trout_check::manifest::{DependencySource, TroutManifest};
 use trout_check::pkg::compute_package_spec_closure;
+use trout_check::pkg::mvs::RegistryPin;
+use trout_check::pkg::registry::RegistryBackend;
+use trout_check::pkg::semver::SemVer;
 use trout_check::pkg::source::compute_tree_merkle_hash;
 use trout_kernel::JsonVal;
 use trout_lsp::json_rpc::{json_obj_get, json_str, parse_json};
+use trout_registry::ErrorKind;
 use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::model::ProofCounts;
 use trout_registry::publish::{DerivedSummary, PUBLIC_REGISTRY_ID, Staged, build_record, stage};
-use trout_registry::summary::own_surface_counted;
+use trout_registry::summary::own_surface_counted_with;
 use trout_verify::smt::discover_cvc5;
+
+use crate::grants::publish_grant_review;
+use crate::registry_accept::{Accepted, resolve_and_accept, write_lock};
+use crate::registry_backend::{ORIGIN_ENV, feed_registry, lazy_registry};
 
 use trout_registry::intake::{
     DEFAULT_WORKFLOW, GITHUB_ISSUER, YANKS_PATH, YankFile, workflow_identity,
@@ -52,6 +62,9 @@ pub struct GateReport {
     /// Commands run and their output. Each gate failure is a line starting with
     /// [`GATE_ERROR`].
     pub log: String,
+    /// Set when the registry dependencies could not be resolved for a reason that is not
+    /// the package's fault (local IO, cache state or transport): the gates could not decide.
+    pub undecided: Option<String>,
 }
 
 /// Prefix of the log lines that explain a gate failure.
@@ -182,11 +195,19 @@ struct Run {
     stdout: String,
 }
 
-/// Runs this trout binary with `args` in `dir`, appending the command and its output to `log`.
-fn run_trout(exe: &Path, dir: &Path, args: &[&str], log: &mut String) -> Run {
+/// Runs this trout binary with `args` and the extra environment `env` in `dir`, appending
+/// the command and its output to `log`.
+fn run_trout(
+    exe: &Path,
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, PathBuf)],
+    log: &mut String,
+) -> Run {
     log.push_str(&format!("$ trout {}\n", args.join(" ")));
     match Command::new(exe)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
@@ -238,21 +259,132 @@ fn proof_counts(verify_json: &str, trusted_exemptions: u64) -> Result<ProofCount
     Ok(counts)
 }
 
-/// Names of dependencies that need the registry resolver (#33), from the extracted manifest.
-fn registry_dependencies(manifest: &TroutManifest) -> Vec<String> {
+/// Whether the extracted manifest has dependencies that resolve through the registry.
+fn has_registry_dependencies(manifest: &TroutManifest) -> bool {
     manifest
         .dependencies
         .values()
         .chain(manifest.dev_dependencies.values())
-        .filter(|d| matches!(d.source, DependencySource::Registry { .. }))
-        .map(|d| d.alias.clone())
-        .collect()
+        .any(|d| matches!(d.source, DependencySource::Registry { .. }))
 }
 
+/// A multi-line message (the grant review) as its first and last non-empty lines.
+fn first_and_last_line(message: &str) -> String {
+    let mut lines = message.lines().filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    match lines.next_back() {
+        Some(last) => format!("{first}; {last}"),
+        None => first.to_string(),
+    }
+}
+
+/// Where the gates resolve a package's registry dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyOrigin {
+    /// `TROUT_REGISTRY_ORIGIN` or the default origin, with the configured cache, as
+    /// `trout fetch` resolves (`trout publish`).
+    Configured,
+    /// Only this feed directory, with a fresh cache, never the network (admission, from
+    /// the index's checked-out `feed/`).
+    Feed(PathBuf),
+}
+
+/// The accepted registry dependencies of an extracted package.
+struct GateDeps {
+    registry: Arc<dyn RegistryBackend>,
+    /// The selected registry releases, by name.
+    pins: BTreeMap<String, (SemVer, RegistryPin)>,
+    /// Environment for the gate commands, so they use the same origin and cache.
+    env: Vec<(&'static str, PathBuf)>,
+    /// The fresh cache of a feed origin, removed when the gates are done.
+    _cache: Option<TempDir>,
+}
+
+/// Why the registry dependencies were not accepted.
+enum DepsFailure {
+    /// The package or a dependency fails a check: the gate fails.
+    Rejected(String),
+    /// Not the package's fault (local IO, cache state, transport): the gates could not
+    /// decide.
+    Undecided(String),
+}
+
+impl DepsFailure {
+    /// Classifies a resolution error by its code: transport and local registry state
+    /// failures (E0517, E0518) are not the package's fault.
+    fn from_resolution(message: String) -> Self {
+        let local = [ErrorKind::Transport, ErrorKind::State]
+            .iter()
+            .any(|k| message.starts_with(&format!("[{}]", k.code())));
+        if local {
+            Self::Undecided(message)
+        } else {
+            Self::Rejected(message)
+        }
+    }
+}
+
+/// Resolves and accepts the registry dependencies of the package in `extracted` exactly as
+/// `trout fetch` does (signed metadata, MVS, integrity, the checker, the record comparison
+/// and local verification), with the grants of the package's own `trout.toml`. A missing
+/// grant fails with the grant review (E0179) before any archive is fetched. The accepted
+/// selection is written to `extracted/trout.lock` for the gate commands.
+fn accept_dependencies(
+    extracted: &Path,
+    origin: &DependencyOrigin,
+    log: &mut String,
+) -> Result<GateDeps, DepsFailure> {
+    let manifest = extracted.join("trout.toml");
+    let (registry, env, cache): (Arc<dyn RegistryBackend>, _, _) = match origin {
+        DependencyOrigin::Configured => (
+            lazy_registry(&ResolveOptions::default(), &manifest),
+            Vec::new(),
+            None,
+        ),
+        DependencyOrigin::Feed(feed) => {
+            let cache = TempDir::new().map_err(DepsFailure::Undecided)?;
+            let env = vec![
+                ("TROUT_CACHE_DIR", cache.0.clone()),
+                (ORIGIN_ENV, feed.clone()),
+            ];
+            (feed_registry(&cache.0, feed), env, Some(cache))
+        }
+    };
+    let opts = ResolveOptions {
+        registry: Some(registry.clone()),
+        ..ResolveOptions::default()
+    };
+    log.push_str("$ (in process) resolve and accept registry dependencies, as `trout fetch`\n");
+    match publish_grant_review(&manifest, &opts) {
+        Ok(None) => {}
+        Ok(Some(review)) => return Err(DepsFailure::Rejected(review)),
+        Err(e) => return Err(DepsFailure::from_resolution(e.to_string())),
+    }
+    let Accepted { ws, .. } =
+        resolve_and_accept(&manifest, opts).map_err(DepsFailure::from_resolution)?;
+    write_lock(&ws).map_err(DepsFailure::Undecided)?;
+    let pins = ws
+        .packages
+        .values()
+        .filter_map(|p| Some((p.name.clone(), (p.version.clone(), p.registry.clone()?))))
+        .collect();
+    Ok(GateDeps {
+        registry,
+        pins,
+        env,
+        _cache: cache,
+    })
+}
+
+/// The manifest the gate commands load. A bare `trout.toml` has an empty parent, which
+/// the resolver cannot locate once the package has dependencies.
+const GATE_MANIFEST: &str = "./trout.toml";
+
 /// Runs the publish gates on an extracted archive. Gates spawn this trout binary inside
-/// `extracted` and never look at a working copy. The derived summary is computed only when
-/// `fmt`, `check` and `verify` all pass.
-pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
+/// `extracted` and never look at a working copy. Registry dependencies are first resolved
+/// and accepted from `origin`, and every gate sees that selection. The derived summary is
+/// computed only when `fmt`, `check` and `verify` all pass.
+pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> GateReport {
     let mut report = GateReport {
         fmt: None,
         check: None,
@@ -260,6 +392,7 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
         test: None,
         summary: None,
         log: String::new(),
+        undecided: None,
     };
     let fail = |report: &mut GateReport, message: String| {
         report.log.push_str(&format!("{GATE_ERROR}{message}\n"));
@@ -299,10 +432,39 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
             return report;
         }
     };
-    let needs_registry = registry_dependencies(&manifest);
-    let resolvable = needs_registry.is_empty();
+    let deps = if has_registry_dependencies(&manifest) {
+        match accept_dependencies(extracted, origin, &mut report.log) {
+            Ok(deps) => Some(deps),
+            Err(failure) => {
+                let message = match failure {
+                    DepsFailure::Rejected(m) => m,
+                    DepsFailure::Undecided(m) => {
+                        report.undecided = Some(m.clone());
+                        m
+                    }
+                };
+                report.log.push_str(message.trim_end());
+                report.log.push('\n');
+                let summary = first_and_last_line(&message);
+                let gate = if wants_static { "check" } else { "test" };
+                fail(
+                    &mut report,
+                    format!("{gate}: registry dependencies: {summary}"),
+                );
+                if wants_static {
+                    report.check = Some(false);
+                }
+                if wants_test {
+                    report.test = Some(false);
+                }
+                return report;
+            }
+        }
+    } else {
+        None
+    };
+    let env = deps.as_ref().map_or(&[][..], |d| d.env.as_slice());
 
-    let mut verify_stdout = String::new();
     if wants_static {
         let mut files = Vec::new();
         report.fmt = Some(match tr_files(extracted, "", &mut files) {
@@ -310,7 +472,7 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
             Ok(()) => {
                 let mut args = vec!["fmt", "--check"];
                 args.extend(files.iter().map(String::as_str));
-                let run = run_trout(&exe, extracted, &args, &mut report.log);
+                let run = run_trout(&exe, extracted, &args, env, &mut report.log);
                 if !run.ok {
                     fail(
                         &mut report,
@@ -325,57 +487,44 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
             }
         });
 
-        if resolvable {
-            let run = run_trout(
-                &exe,
-                extracted,
-                &[
-                    "check",
-                    "--strict",
-                    "--json",
-                    "--offline",
-                    "--manifest",
-                    "trout.toml",
-                ],
-                &mut report.log,
-            );
-            if !run.ok {
-                fail(&mut report, "check: `trout check --strict` failed".into());
-            }
-            report.check = Some(run.ok);
-
-            let run = run_trout(
-                &exe,
-                extracted,
-                &[
-                    "verify",
-                    "--strict",
-                    "--json",
-                    "--offline",
-                    "--manifest",
-                    "trout.toml",
-                ],
-                &mut report.log,
-            );
-            if !run.ok {
-                fail(&mut report, "verify: `trout verify --strict` failed".into());
-            }
-            verify_stdout = run.stdout;
-            report.verify = Some(run.ok);
-        } else {
-            fail(
-                &mut report,
-                format!(
-                    "check: dependency {} requires registry resolution (#33)",
-                    needs_registry
-                        .iter()
-                        .map(|n| format!("`{n}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            );
-            report.check = Some(false);
+        let run = run_trout(
+            &exe,
+            extracted,
+            &[
+                "check",
+                "--strict",
+                "--json",
+                "--offline",
+                "--manifest",
+                GATE_MANIFEST,
+            ],
+            env,
+            &mut report.log,
+        );
+        if !run.ok {
+            fail(&mut report, "check: `trout check --strict` failed".into());
         }
+        report.check = Some(run.ok);
+
+        let run = run_trout(
+            &exe,
+            extracted,
+            &[
+                "verify",
+                "--strict",
+                "--json",
+                "--offline",
+                "--manifest",
+                GATE_MANIFEST,
+            ],
+            env,
+            &mut report.log,
+        );
+        if !run.ok {
+            fail(&mut report, "verify: `trout verify --strict` failed".into());
+        }
+        let verify_stdout = run.stdout;
+        report.verify = Some(run.ok);
 
         // The toolchain and verifier profile pin what verified the package: a build that
         // cannot name them fails the verify gate.
@@ -394,7 +543,13 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
         if let (Some(profile), Some(true), Some(true), Some(true)) =
             (profile, report.fmt, report.check, report.verify)
         {
-            match derive_summary(extracted, &policy, &verify_stdout, &mut report.log) {
+            match derive_summary(
+                extracted,
+                &policy,
+                &verify_stdout,
+                deps.as_ref(),
+                &mut report.log,
+            ) {
                 Ok(mut summary) => {
                     summary.toolchain = toolchain;
                     summary.verifier_profile = profile;
@@ -409,24 +564,17 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
     }
 
     if wants_test {
-        if resolvable {
-            let run = run_trout(
-                &exe,
-                extracted,
-                &["test", "--offline", "--manifest", "trout.toml"],
-                &mut report.log,
-            );
-            if !run.ok {
-                fail(&mut report, "test: `trout test` failed".into());
-            }
-            report.test = Some(run.ok);
-        } else if which == Gates::Test {
-            fail(
-                &mut report,
-                "test: dependencies require registry resolution (#33)".into(),
-            );
-            report.test = Some(false);
+        let run = run_trout(
+            &exe,
+            extracted,
+            &["test", "--offline", "--manifest", GATE_MANIFEST],
+            env,
+            &mut report.log,
+        );
+        if !run.ok {
+            fail(&mut report, "test: `trout test` failed".into());
         }
+        report.test = Some(run.ok);
     }
     report
 }
@@ -434,11 +582,13 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
 /// Hashes, effects, trust lists and proof counts of the extracted package. Effects and
 /// the trust audit come from the same loader and checker as `trout query effects` and
 /// `trout query trust-audit`, so test functions are taken from exactly the modules those
-/// queries see. The toolchain and verifier profile are filled in by the caller.
+/// queries see; registry dependencies load at the releases `deps` selected. The toolchain
+/// and verifier profile are filled in by the caller.
 fn derive_summary(
     extracted: &Path,
     policy: &VerifierPolicy,
     verify_stdout: &str,
+    deps: Option<&GateDeps>,
     log: &mut String,
 ) -> Result<DerivedSummary, String> {
     let source_tree_hash = compute_tree_merkle_hash(extracted)
@@ -446,7 +596,12 @@ fn derive_summary(
     let spec_closure_hash = compute_package_spec_closure(extracted, policy)
         .map_err(|e| format!("spec closure hash: error[{}]: {}", e.code, e.message))?;
     log.push_str("$ (in process) load and check trout.toml for effects and trust audit\n");
-    let (surface, trusted_exemptions) = own_surface_counted(extracted).map_err(|e| e.message)?;
+    let (surface, trusted_exemptions) = own_surface_counted_with(
+        extracted,
+        deps.map(|d| d.registry.clone()),
+        deps.map(|d| d.pins.clone()).unwrap_or_default(),
+    )
+    .map_err(|e| e.message)?;
     Ok(DerivedSummary {
         source_tree_hash,
         spec_closure_hash,
@@ -931,7 +1086,7 @@ fn dry_run(pkg_dir: &Path) -> Result<Outcome, String> {
     let root = format!("{}-{}", staged.name, staged.version);
     extract_tar(&staged.archive, &root, &ArchiveLimits::DEFAULT, &extracted)
         .map_err(|e| e.to_string())?;
-    let gates = run_gates(&extracted, Gates::All);
+    let gates = run_gates(&extracted, Gates::All, &DependencyOrigin::Configured);
     let mut errors = gates.errors();
     let record_bytes = if gates.passed(Gates::All) {
         gates

@@ -535,6 +535,27 @@ pub fn review_grants(
     write_grants(pending_toml, &plan, flags, opts.include_dev_deps).map(Reviewed::Granted)
 }
 
+/// The grant review for publishing the package of `manifest_path` with `opts`: `Some`
+/// with the review text when its registry dependencies need grants its own `trout.toml`
+/// does not hold. Only release records are read; no archive is fetched and nothing is
+/// written. The review ends with the `trout update` grant flags to run in the package.
+pub(crate) fn publish_grant_review(
+    manifest_path: &Path,
+    opts: &ResolveOptions,
+) -> Result<Option<String>, ManifestError> {
+    let mut plan_opts = opts.clone();
+    plan_opts.registry_materialize = false;
+    plan_opts.write_lock = false;
+    plan_opts.relock = true;
+    let plan = plan_workspace(manifest_path, &plan_opts)?;
+    let review = GrantReview::from_plan(&plan)?;
+    if review.missing.is_empty() {
+        return Ok(None);
+    }
+    let next = NextStep::Rerun(rerun_line("update", &[], &review.missing));
+    Ok(Some(review.render_text(&next)))
+}
+
 /// Writes exactly the flags' grants into `toml`: an effect for a dependency the root
 /// manifest names goes into that entry's `allow_effects`, one for any other package into
 /// `[capabilities] <pkg>`; FFI and `@unverified` trust go into `[trust].ffi` and

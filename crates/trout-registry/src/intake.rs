@@ -892,6 +892,24 @@ pub enum AdmitOutcome {
     AlreadyListed { record: ReleaseRecord },
 }
 
+/// Checks the extracted archive in `dir` against the candidate `record` as a consumer
+/// checks a fetched release: the manifest's name and version, and its dependency edges as
+/// the same `(name, req)` set as the record's `dependencies`, every edge a dependency on
+/// the record's registry. An archive manifest that does not parse is a [`ErrorKind::Publish`]
+/// error too: either way the release is at fault.
+pub fn check_release_manifest(dir: &Path, record: &ReleaseRecord) -> Result<()> {
+    crate::consume::check_manifest(dir, record).map_err(|e| match e {
+        crate::consume::ManifestCheck::Mismatch(e) => e,
+        crate::consume::ManifestCheck::Invalid(m) => RegistryError::new(
+            ErrorKind::Publish,
+            format!(
+                "archive `trout.toml` is invalid: error[{}]: {}",
+                m.code, m.message
+            ),
+        ),
+    })
+}
+
 /// Checks a candidate release before anything is extracted or run.
 ///
 /// In order: the root is fresh at `now`; the record parses and is canonical with no unknown fields; it belongs to the

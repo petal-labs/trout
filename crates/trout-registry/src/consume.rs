@@ -603,7 +603,7 @@ fn blob_matches(blob: &Blob, bytes: &[u8]) -> bool {
     bytes.len() as u64 == blob.size && trout_kernel::sha256_hex(bytes) == blob.sha256
 }
 
-enum ManifestCheck {
+pub(crate) enum ManifestCheck {
     /// The archive's `trout.toml` does not parse.
     Invalid(ManifestError),
     /// It parses but disagrees with the record.
@@ -612,7 +612,10 @@ enum ManifestCheck {
 
 /// Checks that the extracted manifest's name, version and dependency edges (as a set of
 /// `(name, req)`) equal the record. Every dependency must be a registry dependency.
-fn check_manifest(dir: &Path, record: &ReleaseRecord) -> std::result::Result<(), ManifestCheck> {
+pub(crate) fn check_manifest(
+    dir: &Path,
+    record: &ReleaseRecord,
+) -> std::result::Result<(), ManifestCheck> {
     let path = dir.join("trout.toml");
     let text = fs::read_to_string(&path).map_err(|e| {
         ManifestCheck::Mismatch(RegistryError::new(

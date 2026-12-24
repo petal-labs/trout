@@ -19,7 +19,8 @@ use trout_registry::error::ErrorKind;
 use trout_registry::feed;
 use trout_registry::intake::{
     AdmitOutcome, Candidate, DEFAULT_WORKFLOW, Registration, YankFile, admit_signed,
-    expired_claims, listed_names, load_feed_root, load_index, load_registration, register_check,
+    check_release_manifest, expired_claims, listed_names, load_feed_root, load_index,
+    load_registration, register_check,
 };
 use trout_registry::model::{KeySet, ReleaseRecord, RootDoc};
 use trout_registry::name::PackageName;
@@ -28,7 +29,7 @@ use trout_registry::root::check_fresh;
 use trout_registry::sig::{SigFile, count_valid, key_id};
 use trout_registry::sigstore::{SigstoreEvidence, verify_bundle};
 
-use crate::publish_cmd::{GateReport, Gates, TempDir, run_gates};
+use crate::publish_cmd::{DependencyOrigin, GateReport, Gates, TempDir, run_gates};
 
 const USAGE: &str = "usage:\n\
     \x20 trout registry keygen --out FILE\n\
@@ -613,17 +614,29 @@ fn admit_checks(
         &extracted,
     )
     .map_err(Stop::from_release)?;
+    // The record's name, version and dependency edges must be the archive manifest's, as
+    // a consumer checks them; the gates resolve the manifest's edges.
+    check_release_manifest(&extracted, &record).map_err(Stop::from_release)?;
     // Re-stage the pristine extraction before any gate writes into it: the staged
     // archive and dependencies are what `trout publish` would produce from these files.
     let staged = match verdict.gates {
         Gates::Static => Some(stage(&extracted).map_err(Stop::from_release)?),
         _ => None,
     };
-    let report = run_gates(&extracted, verdict.gates);
+    // Registry dependencies resolve from the index's own feed, never the network. The
+    // gate commands run in the extraction, so they get the feed's absolute path.
+    let feed_dir = fs::canonicalize(feed)
+        .map_err(|e| Stop::Undecided(format!("cannot open `{}`: {e}", feed.display())))?;
+    let origin = DependencyOrigin::Feed(feed_dir);
+    let report = run_gates(&extracted, verdict.gates, &origin);
     let passed = report.passed(verdict.gates);
     let gate_errors = report.errors();
     let summary = report.summary.clone();
+    let undecided = report.undecided.clone();
     verdict.gate_results = Some(report);
+    if let Some(why) = undecided {
+        return Err(Stop::Undecided(why));
+    }
     if !passed {
         if gate_errors.is_empty() {
             return Err(Stop::Reject("gates did not pass".into()));

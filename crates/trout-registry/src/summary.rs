@@ -59,7 +59,16 @@ pub fn own_surface_with(
 /// [`own_surface`] plus the number of trusted exemptions: `@unverified` functions and
 /// trusted extern functions, whose contracts are assumed rather than proved.
 pub fn own_surface_counted(package_dir: &Path) -> Result<(OwnSurface, u64), RegistryError> {
-    derive(package_dir, None, BTreeMap::new())
+    own_surface_counted_with(package_dir, None, BTreeMap::new())
+}
+
+/// [`own_surface_counted`], resolving registry dependencies as [`own_surface_with`] does.
+pub fn own_surface_counted_with(
+    package_dir: &Path,
+    registry: Option<Arc<dyn RegistryBackend>>,
+    registry_pins: BTreeMap<String, (SemVer, RegistryPin)>,
+) -> Result<(OwnSurface, u64), RegistryError> {
+    derive(package_dir, registry, registry_pins)
         .map_err(|message| RegistryError::new(ErrorKind::Publish, message))
 }
 

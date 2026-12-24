@@ -27,7 +27,7 @@ const ANCHOR_SIG: &[u8] = include_bytes!("../../../registry/trout-public/1.root.
 pub const DEFAULT_ORIGIN: &str = "https://petal-labs.github.io/trout-index/";
 
 /// `TROUT_REGISTRY_ORIGIN`: an `https://` URL, or a local feed directory.
-const ORIGIN_ENV: &str = "TROUT_REGISTRY_ORIGIN";
+pub const ORIGIN_ENV: &str = "TROUT_REGISTRY_ORIGIN";
 
 /// `TROUT_REGISTRY_ANCHOR_DIR`: a directory holding `1.root.json` and `1.root.json.sig`
 /// to trust instead of the embedded anchor. Debug builds only, for fixture registries.
@@ -61,6 +61,21 @@ pub fn registry_backend(
         cache_dir: cache_dir.to_path_buf(),
         offline,
         vendor_feed: vendor_feed.map(Path::to_path_buf),
+        feed_origin: None,
+        backend: OnceLock::new(),
+    })
+}
+
+/// The registry backend for `trout:public` whose only origin is the feed directory
+/// `feed` (such as the index's checked-out `feed/`), keeping its state in `cache_dir`.
+/// `TROUT_REGISTRY_ORIGIN` is never read and the network is never used: a directory
+/// origin cannot reach it. Opens on its first call, like [`registry_backend`].
+pub fn feed_registry(cache_dir: &Path, feed: &Path) -> Arc<LazyRegistry> {
+    Arc::new(LazyRegistry {
+        cache_dir: cache_dir.to_path_buf(),
+        offline: false,
+        vendor_feed: None,
+        feed_origin: Some(feed.to_path_buf()),
         backend: OnceLock::new(),
     })
 }
@@ -69,12 +84,13 @@ fn open(
     cache_dir: &Path,
     offline: bool,
     vendor_feed: Option<&Path>,
+    feed_origin: Option<&Path>,
 ) -> Result<Arc<RegistryConsumer>, RegistryError> {
     let (root, sig) = anchor()?;
-    let origins = if offline {
-        Vec::new()
-    } else {
-        vec![origin(std::env::var(ORIGIN_ENV).ok().as_deref())?]
+    let origins: Vec<Box<dyn Transport>> = match feed_origin {
+        _ if offline => Vec::new(),
+        Some(feed) => vec![Box::new(DirTransport::new(feed))],
+        None => vec![origin(std::env::var(ORIGIN_ENV).ok().as_deref())?],
     };
     let consumer = RegistryConsumer::new(
         &root,
@@ -121,6 +137,8 @@ pub struct LazyRegistry {
     cache_dir: PathBuf,
     offline: bool,
     vendor_feed: Option<PathBuf>,
+    /// The only origin, a feed directory; `None` for the configured origin.
+    feed_origin: Option<PathBuf>,
     backend: OnceLock<Result<Arc<RegistryConsumer>, ManifestError>>,
 }
 
@@ -128,11 +146,15 @@ impl LazyRegistry {
     fn get(&self) -> Result<&Arc<RegistryConsumer>, ManifestError> {
         self.backend
             .get_or_init(|| {
-                open(&self.cache_dir, self.offline, self.vendor_feed.as_deref()).map_err(|e| {
-                    ManifestError {
-                        code: e.code(),
-                        message: format!("cannot open registry `trout:public`: {}", e.message),
-                    }
+                open(
+                    &self.cache_dir,
+                    self.offline,
+                    self.vendor_feed.as_deref(),
+                    self.feed_origin.as_deref(),
+                )
+                .map_err(|e| ManifestError {
+                    code: e.code(),
+                    message: format!("cannot open registry `trout:public`: {}", e.message),
                 })
             })
             .as_ref()
