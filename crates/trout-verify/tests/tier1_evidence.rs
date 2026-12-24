@@ -17,9 +17,10 @@ use trout_check::VerifierPolicy;
 use trout_kernel::{ProofStatus, ProofTier, UnknownReason};
 use trout_syntax::ast::SourceFile;
 use trout_syntax::parse_source;
+use trout_verify::smt::{SmtVcKind, emit_smtlib2_vc};
 use trout_verify::tier1::{
-    ProofEvidence, Tier1Evidence, canonical_vc, prove_tier1, take_tier1_rejections, vc_key,
-    with_tier1_evidence, with_tier1_scope,
+    ProofEvidence, Tier1Evidence, canonical_vc, check_obligation_certificate, prove_tier1,
+    take_tier1_rejections, vc_key, with_tier1_evidence, with_tier1_scope,
 };
 use trout_verify::{VerificationReport, verify_workspace};
 
@@ -247,4 +248,59 @@ fn bad_bundled_certificate_falls_back_and_is_reported() {
             );
         },
     );
+}
+
+#[test]
+fn fetch_context_is_not_proven_by_name() {
+    isolated("fetch_context_is_not_proven_by_name", |dir| {
+        let vc = emit_smtlib2_vc(&SmtVcKind::FetchContextOutcome {
+            symbol: "agent.planner::fetch_context".into(),
+        });
+        let asserts = canonical_vc(&vc).unwrap().asserts;
+        let [a0, a1, a2] = [0, 1, 2].map(|i| asserts[i].canonical());
+        let SmtAnd(c0, c1) = split_and(&asserts[2]);
+        let cert = format!(
+            "(assume a0 {a0})\n(assume a1 {a1})\n(assume a2 {a2})\n\
+             (step t1 (cl (and {c0} {c1}) (not {c0}) (not {c1})) :rule and_neg)\n\
+             (step t2 (cl) :rule resolution :premises (t1 a0 a1 a2))"
+        );
+        // The fake's certificate is a valid proof of the template's VC.
+        check_obligation_certificate(&cert, &canonical_vc(&vc).unwrap()).unwrap();
+        install_fake_cvc5(dir, &format!("unsat\n{cert}\n"));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/fetch_context");
+        let files: Vec<SourceFile> = ["planner.spec.tr", "planner.tr"]
+            .iter()
+            .map(|f| parse_source(&fs::read_to_string(root.join(f)).unwrap()).unwrap())
+            .collect();
+        let reports = verify(&files);
+        let fetch = report(&reports, "agent.planner::fetch_context");
+        for ob in &fetch.obligations {
+            assert!(
+                !matches!(
+                    ob.status,
+                    ProofStatus::Proven {
+                        tier: ProofTier::Tier1AletheKernel,
+                        ..
+                    }
+                ),
+                "{fetch:?}"
+            );
+            assert!(
+                !ob.evidence.contains(&ProofEvidence::LocalTier1)
+                    && !ob.evidence.contains(&ProofEvidence::Bundled),
+                "{fetch:?}"
+            );
+        }
+        assert!(!fetch.overall.is_proven(), "{fetch:?}");
+    });
+}
+
+/// The two conjuncts of `(not (and c0 c1))`, canonically printed.
+struct SmtAnd(String, String);
+
+fn split_and(negated: &trout_kernel::SExpr) -> SmtAnd {
+    let not = negated.as_list().unwrap();
+    let and = not[1].as_list().unwrap();
+    SmtAnd(and[1].canonical(), and[2].canonical())
 }

@@ -1276,31 +1276,6 @@ fn check_postcondition_obligations(
         return;
     }
 
-    // Benchmark 4 (`fetch_context`) uses the dedicated QF_UF Tier 1 VC; any other nonlinear or
-    // out-of-fragment function must remain honestly `Unknown(UnsupportedTheory)`.
-    if qname == "agent.planner::fetch_context" {
-        let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::FetchContextOutcome {
-            symbol: qname.to_string(),
-        });
-        let (status, source) = tier1::prove_tier1(&smt_vc, spec_hash, policy);
-        obligations.push(ObligationResult {
-            code: if status.is_proven() { "V0104" } else { "V0402" },
-            kind: if status.is_proven() {
-                "postcondition_proven"
-            } else {
-                "unsupported_theory_tier0"
-            },
-            message: format!(
-                "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for abstract model theory (no counterexample fabricated)."
-            ),
-            span: impl_decl.sig.span,
-            contract_span: Some(ens_clauses[0].span),
-            evidence: source.into_iter().collect(),
-            status,
-        });
-        return;
-    }
-
     obligations.push(ObligationResult {
         code: "V0402",
         kind: "unsupported_theory_tier0",
