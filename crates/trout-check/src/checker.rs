@@ -213,7 +213,9 @@ pub fn check_workspace_with_policy(
                                 // it by: its call path, and `Type::name` in an impl of a spec
                                 // for a type (a bare name is resolved through
                                 // `CallableNames`). A generic method is also known as
-                                // `Type::name`, the spelling the checker rewrites its calls to.
+                                // `Type::name`: a call the checker rewrites to that
+                                // identifier reaches it by exact key (`generic_methods`),
+                                // and a path written in source goes through the resolver.
                                 let has_receiver = crate::callable_keys::has_receiver(&f.sig);
                                 let keys: Vec<String> = if !has_receiver {
                                     std::iter::once(crate::callable_keys::static_call_path(
@@ -229,13 +231,26 @@ pub fn check_workspace_with_policy(
                                 } else {
                                     Vec::new()
                                 };
+                                let approved = m_unverified
+                                    && is_dep
+                                    && dep_pol.is_some_and(|d| d.trusted_unverified);
                                 if has_receiver {
-                                    fn_sigs.add_method(&f.sig);
+                                    match keys.first() {
+                                        // Its calls are rewritten to this key, so it never
+                                        // stands for the bare method name.
+                                        Some(key) => fn_sigs.add_generic_method(
+                                            key,
+                                            &f.sig,
+                                            m_unverified,
+                                            approved,
+                                        ),
+                                        None => fn_sigs.add_method(&f.sig),
+                                    }
                                 }
                                 for key in keys {
                                     if m_unverified {
                                         unverified_fns.insert(key.clone());
-                                        if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
+                                        if approved {
                                             approved_unverified_fns.insert(key.clone());
                                         }
                                     }
@@ -338,6 +353,8 @@ pub fn check_workspace_with_policy(
     }
 
     fn_sigs.names = crate::callable_keys::CallableNames::index(files);
+    fn_sigs.index_unknown_receivers();
+    fn_sigs.check_rewritten_calls(files, &mut diagnostics);
     crate::system_effects::check(files, &fn_sigs, &mut diagnostics);
     crate::test_refs::check(files, &mut diagnostics);
     crate::duplicates::check(files, &mut diagnostics);
@@ -647,20 +664,50 @@ fn check_dep_fn_capabilities(
     });
 }
 
-/// The signatures a call can reach, looked up only through the shared resolver
-/// ([`crate::callable_keys::CallableNames`]) so the checker means the definition lowering
-/// and the verifier reach.
+/// A generic method, as a call the checker rewrote to `Type::name` reaches it.
+struct GenericMethod {
+    sig: FnSig,
+    /// Marked `@unverified`.
+    unverified: bool,
+    /// `@unverified` in a dependency whose unverified code the root trusts.
+    approved: bool,
+}
+
+/// The signatures a call can reach. A name or path written in source is looked up only
+/// through the shared resolver ([`crate::callable_keys::CallableNames`]), so the checker
+/// means the definition lowering and the verifier reach. A generic method call the checker
+/// itself rewrote ([`generic_method_key`]) is looked up by its exact key and nothing else.
 #[derive(Default)]
 pub(crate) struct CallableSigs {
     names: crate::callable_keys::CallableNames,
     /// Top-level functions by name, receiverless impl functions and spec declarations by
     /// call path (and `Type::name` for an impl of a spec for a type), and generic methods
-    /// by `Type::name`.
+    /// by `Type::name` for a path written in source.
     callables: BTreeMap<String, FnSig>,
     /// Methods with a receiver, by name: what a `.name()` call reaches. The receiver type
     /// is not known here, so of several methods with one name the first is used, as on
-    /// main; no other callable's signature ever takes their place.
+    /// main; no other callable's signature ever takes their place. A generic method on a
+    /// named type is not here: its calls are rewritten, and reach `generic_methods`.
     methods: BTreeMap<String, FnSig>,
+    /// Generic methods on a named type by `Type::name`, for the identifiers the checker
+    /// rewrites their calls to. Never consulted for anything written in source.
+    generic_methods: BTreeMap<String, GenericMethod>,
+    /// What a `.name()` call reaches when generic methods have that name and the call was
+    /// not rewritten, its receiver type being unknown (a closure parameter, a loop
+    /// variable): the signature `methods` holds for the name, else the first generic
+    /// method's, with the effects of every generic method of that name added. Such a call
+    /// may be any of them, so it answers for all.
+    unknown_receiver: BTreeMap<String, FnSig>,
+}
+
+/// The key of a generic method call the checker rewrote (`s.m(x)` to `S::m(s, x)`): the
+/// rewrite's callee is the single identifier `S::m`. Source cannot spell it, since an
+/// identifier token holds no `::` and a written `S::m` is an `ExprKind::Path`.
+fn generic_method_key(callee: &Expr) -> Option<&str> {
+    match &callee.kind {
+        ExprKind::Ident(n) if n.contains("::") => Some(n),
+        _ => None,
+    }
 }
 
 impl CallableSigs {
@@ -670,6 +717,75 @@ impl CallableSigs {
         self.methods
             .entry(sig.name.clone())
             .or_insert_with(|| sig.clone());
+    }
+
+    /// Adds a generic method under its `Type::name` key. Of two with one key the first
+    /// signature is kept and either's `@unverified` taints the key (as on main).
+    fn add_generic_method(&mut self, key: &str, sig: &FnSig, unverified: bool, approved: bool) {
+        let method = self
+            .generic_methods
+            .entry(key.to_owned())
+            .or_insert_with(|| GenericMethod {
+                sig: sig.clone(),
+                unverified: false,
+                approved: false,
+            });
+        method.unverified |= unverified;
+        method.approved |= approved;
+    }
+
+    /// Builds `unknown_receiver`, once every method is known.
+    fn index_unknown_receivers(&mut self) {
+        for g in self.generic_methods.values().map(|m| &m.sig) {
+            let merged = self
+                .unknown_receiver
+                .entry(g.name.clone())
+                .or_insert_with(|| {
+                    self.methods.get(&g.name).cloned().unwrap_or_else(|| FnSig {
+                        effects: Vec::new(),
+                        ..g.clone()
+                    })
+                });
+            for e in &g.effects {
+                // An effect variable bounded by `Async` means `Async` outside its method.
+                let is_async = g.generics.iter().any(|v| {
+                    v.is_effect
+                        && v.name == e.name
+                        && v.bounds.iter().any(|b| b.last_ident() == "Async")
+                });
+                let name = if is_async { "Async" } else { e.name.as_str() };
+                if !merged.effects.iter().any(|m| m.name == name) {
+                    merged.effects.push(EffectSpec {
+                        name: name.to_owned(),
+                        ..e.clone()
+                    });
+                }
+            }
+        }
+    }
+
+    /// Refuses (E0216) a rewritten generic method call whose key names no generic method,
+    /// so no later check can pass by finding no signature for it.
+    fn check_rewritten_calls(&self, files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
+        for f in files.iter().flat_map(visit::functions) {
+            let mut scan = |e: &Expr| {
+                if let Some(key) = generic_method_key(e)
+                    && !self.generic_methods.contains_key(key)
+                {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "E0216",
+                        severity: "error",
+                        symbol: f.sig.name.clone(),
+                        message: format!("call to `{key}` does not name a generic method"),
+                        span: e.span,
+                    });
+                }
+            };
+            for c in &f.sig.contracts {
+                visit::expr(&c.expr, &mut scan);
+            }
+            visit::block(&f.body, &mut scan);
+        }
     }
 
     /// The key of a function referred to by `reference` (a bare name or a path), as the
@@ -684,8 +800,12 @@ impl CallableSigs {
         self.key(reference).and_then(|k| self.callables.get(&k))
     }
 
-    /// The signature of a function used as a value (`apply(f)`, `apply(T::f)`).
+    /// The signature of a function used as a value (`apply(f)`, `apply(T::f)`), or of the
+    /// generic method a rewritten call names.
     pub(crate) fn value(&self, e: &Expr) -> Option<&FnSig> {
+        if let Some(key) = generic_method_key(e) {
+            return self.generic_methods.get(key).map(|m| &m.sig);
+        }
         match &e.kind {
             ExprKind::Ident(n) => self.named(n),
             ExprKind::Path(p) => self.named(&p.display_str()),
@@ -693,25 +813,58 @@ impl CallableSigs {
         }
     }
 
-    /// The signature a call's callee reaches: the method for `x.name(..)`, else the named
+    /// The signature a call's callee reaches: the method for `x.name(..)` (with the
+    /// effects of the generic methods it may be, see `unknown_receiver`), else the named
     /// function.
     pub(crate) fn callee(&self, callee: &Expr) -> Option<&FnSig> {
         match &callee.kind {
             ExprKind::Bracket { target, .. } => self.callee(target),
-            ExprKind::Field { name, .. } => self.methods.get(name),
+            ExprKind::Field { name, .. } => self
+                .unknown_receiver
+                .get(name)
+                .or_else(|| self.methods.get(name)),
             _ => self.value(callee),
         }
     }
 
-    /// The key a call's callee is known by in `unverified_fns` (`None` for a method or an
-    /// ambiguous reference).
-    pub(crate) fn callee_key(&self, callee: &Expr) -> Option<String> {
-        match &callee.kind {
-            ExprKind::Bracket { target, .. } => self.callee_key(target),
+    /// The `@unverified` function a call's callee reaches, if it is one: its key, and
+    /// whether the root trusts it. A rewritten generic method call is judged by its own
+    /// method alone; a `.name()` call that was not rewritten by the generic methods of
+    /// that name, one the root does not trust first (a non-generic method is never
+    /// tainted, as on main); any other callee by its resolved key in `unverified` (never
+    /// an ambiguous reference).
+    pub(crate) fn unverified_callee(
+        &self,
+        callee: &Expr,
+        unverified: &BTreeSet<String>,
+        approved: &BTreeSet<String>,
+    ) -> Option<(String, bool)> {
+        if let Some(key) = generic_method_key(callee) {
+            let method = self.generic_methods.get(key).filter(|m| m.unverified)?;
+            return Some((key.to_owned(), method.approved));
+        }
+        let key = match &callee.kind {
+            ExprKind::Bracket { target, .. } => {
+                return self.unverified_callee(target, unverified, approved);
+            }
+            ExprKind::Field { name, .. } => {
+                let mut tainted = self
+                    .generic_methods
+                    .iter()
+                    .filter(|(_, m)| m.sig.name == *name && m.unverified);
+                return tainted
+                    .clone()
+                    .find(|(_, m)| !m.approved)
+                    .or_else(|| tainted.next())
+                    .map(|(key, m)| (key.clone(), m.approved));
+            }
             ExprKind::Ident(n) => self.key(n),
             ExprKind::Path(p) => self.key(&p.display_str()),
             _ => None,
-        }
+        }?;
+        unverified
+            .contains(&key)
+            .then(|| (key.clone(), approved.contains(&key)))
     }
 }
 
@@ -1714,13 +1867,16 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             }
 
             // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3 + v0.2 package quarantine)
-            // The callee is the function the shared resolver names, as lowering calls it.
-            let tainted_callee = ctx.fn_sigs.callee_key(constructor);
+            // The callee is the function the shared resolver names, as lowering calls it,
+            // or the generic method a rewritten call names.
             if ctx.is_verified
-                && let Some(callee_name) = &tainted_callee
-                && ctx.unverified_fns.contains(callee_name)
+                && let Some((callee_name, approved)) = ctx.fn_sigs.unverified_callee(
+                    constructor,
+                    ctx.unverified_fns,
+                    ctx.approved_unverified_fns,
+                )
             {
-                let pretty_callee = display_pkg_symbol(callee_name, None);
+                let pretty_callee = display_pkg_symbol(&callee_name, None);
                 ctx.trust_audit.push(TrustAuditEntry {
                     // Ownership is filled in by the caller, which knows the function's package.
                     package: None,
@@ -1728,7 +1884,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                     kind: "transitively_tainted".to_string(),
                     detail: format!("verified function calls @unverified `{pretty_callee}`"),
                 });
-                if ctx.opts.strict_verify && !ctx.approved_unverified_fns.contains(callee_name) {
+                if ctx.opts.strict_verify && !approved {
                     ctx.diagnostics.push(CheckDiagnostic {
                         code: "V0301",
                         severity: "error",
@@ -2416,5 +2572,58 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         is_verified,
         is_ghost,
         contracts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rewritten generic method call is never looked up through the resolver, and a
+    /// key that names no generic method is an error, not a call without a signature.
+    #[test]
+    fn a_rewritten_call_naming_no_generic_method_is_an_error() {
+        let mut file = trout_syntax::parse_source(
+            "pub fn m() -> i64 ! IO {\n    0\n}\n\npub fn caller() -> i64 {\n    m()\n}\n",
+        )
+        .unwrap();
+        let TopItemKind::Fn(caller) = &mut file.items[1].kind else {
+            panic!("caller is a function");
+        };
+        let Some(Expr {
+            kind: ExprKind::Call { callee, .. },
+            ..
+        }) = caller.body.tail.as_deref_mut()
+        else {
+            panic!("caller's body is a call");
+        };
+        callee.kind = ExprKind::Ident("S::m".into());
+        let callee = callee.clone();
+        let files = [file];
+
+        let mut sigs = CallableSigs {
+            names: crate::callable_keys::CallableNames::index(&files),
+            ..Default::default()
+        };
+        let TopItemKind::Fn(m) = &files[0].items[0].kind else {
+            panic!("m is a function");
+        };
+        sigs.callables.insert("m".into(), m.sig.clone());
+        // A written `S::m` resolves to the top-level `m`; the rewritten identifier does not.
+        assert!(sigs.named("S::m").is_some());
+        assert!(sigs.callee(&callee).is_none());
+
+        let mut diagnostics = Vec::new();
+        sigs.check_rewritten_calls(&files, &mut diagnostics);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "E0216");
+        assert_eq!(diagnostics[0].symbol, "caller");
+        assert!(diagnostics[0].message.contains("`S::m`"));
+
+        sigs.add_generic_method("S::m", &m.sig, false, false);
+        diagnostics.clear();
+        sigs.check_rewritten_calls(&files, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(sigs.callee(&callee).is_some());
     }
 }
