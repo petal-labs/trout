@@ -1,7 +1,7 @@
 //! Package management CLI commands: `trout add`, `trout remove`, `trout update`,
 //! `trout fetch`, and `trout vendor` (all supporting structured `--json` output).
 
-use crate::grants::{GrantFlags, Reviewed, review_grants};
+use crate::grants::{GrantFlags, Reviewed, report_error, review_grants};
 use crate::registry_accept::{
     Accepted, commit_manifest_and_lock, manifest_override, resolve_and_accept, write_lock,
 };
@@ -107,6 +107,8 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     let mut manifest_arg: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut grants = GrantFlags::default();
+    // Grant flag errors honor `--json` wherever it appears.
+    let json_requested = args.iter().any(|a| a == "--json");
 
     let mut i = 0;
     while i < args.len() {
@@ -117,7 +119,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
             }
             Ok(false) => {}
             Err(e) => {
-                eprintln!("error: {e}");
+                report_error(json_requested, &e);
                 return ExitCode::FAILURE;
             }
         }
@@ -329,7 +331,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
         Ok(Reviewed::Granted(text)) => text,
         Ok(Reviewed::Refused) => return ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_error(json, &e);
             return ExitCode::FAILURE;
         }
     };
@@ -532,6 +534,8 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
     let mut manifest_arg: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut grants = GrantFlags::default();
+    // Grant flag errors honor `--json` wherever it appears.
+    let json_requested = args.iter().any(|a| a == "--json");
 
     let mut i = 0;
     while i < args.len() {
@@ -542,7 +546,7 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
             }
             Ok(false) => {}
             Err(e) => {
-                eprintln!("error: {e}");
+                report_error(json_requested, &e);
                 return ExitCode::FAILURE;
             }
         }
@@ -612,7 +616,7 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
         Ok(Reviewed::Granted(text)) => text,
         Ok(Reviewed::Refused) => return ExitCode::FAILURE,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_error(json, &e);
             return ExitCode::FAILURE;
         }
     };

@@ -73,7 +73,7 @@ use trout_registry::intake::is_display_unsafe as unsafe_char;
 /// escape (lowercase hex), so it cannot move the cursor, clear the screen, start a new
 /// line or reorder what the operator reads. The output contains no such character, so
 /// applying it twice changes nothing.
-fn shown(text: &str) -> String {
+pub(crate) fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if unsafe_char(c) {
@@ -90,7 +90,7 @@ fn shown(text: &str) -> String {
 /// as a JSON `\uXXXX` escape. These characters can only occur inside string values, so the
 /// parsed values stay exactly the same while the text is safe on a terminal or in a log.
 /// The canonical serializer for signed documents is untouched.
-fn json_terminal_safe(json: &str) -> String {
+pub(crate) fn json_terminal_safe(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     for c in json.chars() {
         if unsafe_char(c) && c as u32 >= 0x20 {
@@ -1030,9 +1030,38 @@ mod tests {
     #[test]
     fn shown_escapes_every_terminal_hazard() {
         let hazards = [
-            '\u{0}', '\u{7}', '\u{8}', '\t', '\n', '\r', '\u{1b}', '\u{7f}', '\u{85}', '\u{9b}',
-            '\u{2028}', '\u{2029}', '\u{200e}', '\u{200f}', '\u{061c}', '\u{202a}', '\u{202b}',
-            '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{0}',
+            '\u{7}',
+            '\u{8}',
+            '\t',
+            '\n',
+            '\r',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{85}',
+            '\u{9b}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{061c}',
+            '\u{202a}',
+            '\u{202b}',
+            '\u{202c}',
+            '\u{202d}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            // Other format (Cf) characters render invisibly.
+            '\u{ad}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{206a}',
+            '\u{feff}',
+            '\u{e0041}',
         ];
         for c in hazards {
             let out = shown(&format!("a{c}b"));
@@ -1045,7 +1074,7 @@ mod tests {
         for text in [
             "https://github.com/o/r/.github/workflows/publish.yml@refs/tags/v*",
             "caf\u{e9} \u{4e2d}\u{6587}",
-            "\u{2027}\u{202f}\u{2065}\u{206a}\u{200d}",
+            "\u{2027}\u{202f}\u{2065}\u{2070}\u{200a}",
         ] {
             assert_eq!(shown(text), text);
         }

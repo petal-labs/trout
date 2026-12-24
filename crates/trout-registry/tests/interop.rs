@@ -1447,6 +1447,44 @@ fn release_record_requires_explicit_proof_manifest() {
 }
 
 #[test]
+fn release_record_refuses_surface_names_that_are_not_identifiers() {
+    let f = Fixture::example();
+    let text = String::from_utf8(f.files["releases/trout-http/0.3.0.json"].clone()).unwrap();
+    assert!(text.contains("\"unverified\":[]"));
+    let parse = |t: &str| trout_registry::model::ReleaseRecord::parse(t.as_bytes());
+    let with =
+        |entry: &str| text.replace("\"unverified\":[]", &format!("\"unverified\":[{entry}]"));
+    // An ANSI erase-line sequence and a newline, as JSON escapes.
+    for entry in [
+        "\"raw\\u001b[2K\\nok\"",
+        "\"\"",
+        "\"raw\\u202e\"",
+        "\"raw fn\"",
+        &format!("\"{}\"", "a".repeat(257)),
+    ] {
+        let e = parse(&with(entry)).unwrap_err();
+        // Canonical JSON already refuses some characters; the record schema refuses the rest.
+        assert!(
+            matches!(e.kind, ErrorKind::Schema | ErrorKind::Json),
+            "{entry}: {e:?}"
+        );
+        if e.kind == ErrorKind::Schema {
+            assert!(e.message.contains("`unverified` entry"), "{}", e.message);
+        }
+        assert!(
+            !e.message.contains('\u{1b}') && !e.message.contains('\n'),
+            "{}",
+            e.message
+        );
+    }
+    let e = parse(&with("\"raw\\u001b[2K\\nok\"")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema, "{e:?}");
+    let rec = parse(&with("\"Counter::bump\",\"net::raw\"")).unwrap();
+    assert_eq!(rec.unverified, ["Counter::bump", "net::raw"]);
+    parse(&with(&format!("\"{}\"", "a".repeat(256)))).unwrap();
+}
+
+#[test]
 fn release_record_validation() {
     let f = Fixture::example();
     let text = String::from_utf8(f.files["releases/trout-http/0.3.0.json"].clone()).unwrap();

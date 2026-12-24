@@ -1899,3 +1899,263 @@ fn signing_never_adds_a_grant() {
         );
     }
 }
+
+/// A package calling a `trusted extern "C"` function: its record declares `FFI` and the
+/// extern symbol.
+const FFI_SRC: &str = "trusted extern \"C\" {\n    fn native_hook(x: i64) -> i64 ! FFI\n}\n\n\
+pub fn hook(x: i64) -> i64 ! FFI {\n    native_hook(x)\n}\n";
+
+#[test]
+fn trust_ffi_flag_writes_trust_ffi_and_succeeds() {
+    if skip_in_release("trust_ffi_flag_writes_trust_ffi_and_succeeds") {
+        return;
+    }
+    let base = fresh_dir("grant-ffi");
+    let mut f = fixture();
+    publish_record(&mut f, "trout-http", "0.3.0", &[], FFI_SRC, &["FFI"], |r| {
+        r.ffi = vec!["native_hook".into()];
+    });
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = ["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    let rerun = rerun_line(&err)
+        .trim_start_matches("re-run with: ")
+        .to_string();
+    let rerun: Vec<&str> = rerun.split(' ').skip(1).collect();
+    run_ok(
+        &rerun,
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        toml.contains("trout-http = { version = \"0.3.0\", allow_effects = [\"FFI\"] }"),
+        "{toml}"
+    );
+    assert!(toml.contains("[trust]\nffi = [\"trout-http\"]\n"), "{toml}");
+    assert!(!toml.contains("unverified ="), "{toml}");
+}
+
+#[test]
+fn grant_flags_exceeding_the_gap_are_accepted() {
+    if skip_in_release("grant_flags_exceeding_the_gap_are_accepted") {
+        return;
+    }
+    let base = fresh_dir("grant-extra");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", NET_SRC, &["Net"]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    run_ok(
+        &[
+            "add",
+            "trout-http",
+            "--version",
+            "0.3.0",
+            "--manifest",
+            m,
+            "--allow",
+            "trout-http:Net",
+            "--allow",
+            "trout-http:FS",
+            "--trust-unverified",
+            "trout-http",
+        ],
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        toml.contains("trout-http = { version = \"0.3.0\", allow_effects = [\"FS\", \"Net\"] }"),
+        "{toml}"
+    );
+    assert!(
+        toml.contains("[trust]\nunverified = [\"trout-http\"]\n"),
+        "{toml}"
+    );
+}
+
+#[test]
+fn dev_dependency_grant_goes_into_its_entry() {
+    if skip_in_release("dev_dependency_grant_goes_into_its_entry") {
+        return;
+    }
+    let base = fresh_dir("grant-dev");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", NET_SRC, &["Net"]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let args = [
+        "add",
+        "trout-http",
+        "--version",
+        "0.3.0",
+        "--dev",
+        "--manifest",
+        m,
+    ];
+    let err = assert_refused_with_review(&args, &reg, &manifest);
+    assert_eq!(
+        rerun_line(&err),
+        format!(
+            "re-run with: trout add trout-http --version 0.3.0 --dev --manifest {m} --allow trout-http:Net"
+        )
+    );
+    let mut granted = args.to_vec();
+    granted.extend(["--allow", "trout-http:Net"]);
+    run_ok(
+        &granted,
+        &reg,
+        &reg.feed.display().to_string(),
+        &base.join("cache"),
+    );
+    let toml = fs::read_to_string(&manifest).unwrap();
+    assert!(
+        toml.contains(
+            "[dev-dependencies]\ntrout-http = { version = \"0.3.0\", allow_effects = [\"Net\"] }"
+        ),
+        "{toml}"
+    );
+    assert!(!toml.contains("[capabilities]"), "{toml}");
+    assert!(!toml.contains("\n[dependencies]"), "{toml}");
+}
+
+#[test]
+fn build_and_verify_reject_grant_flags() {
+    let base = fresh_dir("grant-flags-elsewhere");
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    for cmd in ["build", "verify"] {
+        for (flag, value) in [
+            ("--allow", "app:Net"),
+            ("--trust-ffi", "app"),
+            ("--trust-unverified", "app"),
+        ] {
+            let out = trout(
+                &[cmd, flag, value, m],
+                DEAD_ORIGIN,
+                None,
+                &base.join("cache"),
+            );
+            let err = stderr(&out);
+            assert!(!out.status.success(), "{cmd} {flag}: accepted");
+            assert!(
+                err.contains(&format!("unknown flag `{flag}` for `trout {cmd}`")),
+                "{cmd} {flag}: {err}"
+            );
+            assert_eq!(snapshot(&manifest), toml);
+            assert!(!lock_path(&manifest).exists());
+        }
+    }
+}
+
+#[test]
+fn member_manifest_review_points_to_the_root_instead_of_a_rerun() {
+    if skip_in_release("member_manifest_review_points_to_the_root_instead_of_a_rerun") {
+        return;
+    }
+    let base = fresh_dir("review-member");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", NET_SRC, &["Net"]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let root = base.join("trout.toml");
+    fs::write(&root, "[workspace]\nmembers = [\"app\"]\n").unwrap();
+    let m = manifest.to_str().unwrap();
+    let root_toml = snapshot(&root);
+    for extra in [&[][..], &["--allow", "trout-http:Net"][..]] {
+        let mut args = vec!["add", "trout-http", "--version", "0.3.0", "--manifest", m];
+        args.extend(extra);
+        let toml = snapshot(&manifest);
+        let out = trout(
+            &args,
+            &reg.feed.display().to_string(),
+            Some(&reg.anchor),
+            &fresh_dir("review-member-cache"),
+        );
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{extra:?}: accepted");
+        assert!(err.contains("E0179"), "{extra:?}: {err}");
+        assert!(!err.contains("re-run with:"), "{extra:?}: {err}");
+        let canon_root = base.canonicalize().unwrap().join("trout.toml");
+        let last = err.trim_end().lines().last().unwrap();
+        assert!(
+            last.contains(&format!(
+                "grants are held only by the root manifest `{}`",
+                canon_root.display()
+            )),
+            "{extra:?}: {err}"
+        );
+        assert_eq!(
+            snapshot(&manifest),
+            toml,
+            "{extra:?}: member trout.toml changed"
+        );
+        assert_eq!(
+            snapshot(&root),
+            root_toml,
+            "{extra:?}: root trout.toml changed"
+        );
+    }
+}
+
+#[test]
+fn json_reports_grant_flag_errors_in_the_failure_shape() {
+    if skip_in_release("json_reports_grant_flag_errors_in_the_failure_shape") {
+        return;
+    }
+    let base = fresh_dir("grant-json-errors");
+    let mut f = fixture();
+    publish(&mut f, "trout-http", "0.3.0", NET_SRC, &["Net"]);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    for (flag, value, code, want) in [
+        (
+            "--allow",
+            "trout-http:Teleport",
+            "E0149",
+            "unknown effect `Teleport`",
+        ),
+        ("--allow", "trout-http", "E0149", "expects `<pkg>:<Effect>`"),
+        (
+            "--trust-ffi",
+            "nope",
+            "E0179",
+            "`nope` is not in the resolved dependency graph",
+        ),
+    ] {
+        let out = trout(
+            &[
+                "add",
+                "trout-http",
+                "--version",
+                "0.3.0",
+                flag,
+                value,
+                "--manifest",
+                m,
+                "--json",
+            ],
+            &reg.feed.display().to_string(),
+            Some(&reg.anchor),
+            &base.join("cache"),
+        );
+        assert!(!out.status.success(), "{flag} {value}: accepted");
+        let doc = parse_json(&String::from_utf8_lossy(&out.stdout))
+            .unwrap_or_else(|e| panic!("{flag} {value}: not JSON ({e}): {}", stderr(&out)));
+        assert_eq!(json_obj_get(&doc, "ok").and_then(json_bool), Some(false));
+        let error = json_obj_get(&doc, "error").unwrap();
+        assert_eq!(json_obj_get(error, "code").and_then(json_str), Some(code));
+        let message = json_obj_get(error, "message").and_then(json_str).unwrap();
+        assert!(message.contains(want), "{flag} {value}: {message}");
+        assert!(!lock_path(&manifest).exists());
+    }
+}

@@ -1105,7 +1105,7 @@ pub(crate) fn locate_import(
     })
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {

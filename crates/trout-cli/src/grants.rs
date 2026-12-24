@@ -6,16 +6,17 @@
 //! exactly the stated grants. Publisher-claimed proof counts are shown, never used.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use trout_check::pkg::{
     WorkspacePlan, grant_capabilities_in_toml, grant_trust_in_toml, plan_workspace,
     upsert_dependency_in_toml,
 };
-use trout_check::{AMBIENT_EFFECTS, ResolveOptions};
+use trout_check::{AMBIENT_EFFECTS, ManifestError, ResolveOptions};
 use trout_kernel::JsonVal;
 
 use crate::registry_accept::manifest_override;
+use crate::registry_cmd::{json_terminal_safe, shown};
 
 /// The diagnostic code of a refusal for missing grants.
 const CODE: &str = "E0179";
@@ -81,13 +82,22 @@ pub struct GrantReview {
 
 impl GrantReview {
     /// The review of `plan`, from release records only. Only ambient effects need a grant
-    /// (`Alloc` never does), as the checker enforces.
-    pub fn from_plan(plan: &WorkspacePlan) -> Self {
+    /// (`Alloc` never does), as the checker enforces. A registry package without a record
+    /// surface is an internal error: it is never reviewed as an empty surface.
+    pub fn from_plan(plan: &WorkspacePlan) -> Result<Self, ManifestError> {
         let paths = shortest_paths(plan);
         let mut packages = Vec::new();
         let mut missing = Vec::new();
         for pkg in plan.packages.values().filter(|p| p.registry.is_some()) {
-            let declared = pkg.declared.clone().unwrap_or_default();
+            let Some(declared) = pkg.declared.clone() else {
+                return Err(ManifestError {
+                    code: "E0150",
+                    message: format!(
+                        "internal error: registry package `{}` has no release-record surface to review",
+                        pkg.name
+                    ),
+                });
+            };
             let path = paths
                 .get(&pkg.name)
                 .cloned()
@@ -121,7 +131,7 @@ impl GrantReview {
             });
         }
         missing.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
-        Self { packages, missing }
+        Ok(Self { packages, missing })
     }
 
     /// The refusal message.
@@ -132,8 +142,10 @@ impl GrantReview {
         )
     }
 
-    /// The text review. Its last line is `re-run with: <rerun>`.
-    pub fn render_text(&self, rerun: &str) -> String {
+    /// The text review. Its last line is `re-run with: <rerun>`, or for a workspace member
+    /// the hint to grant in the root manifest. Every line is escaped with [`shown`]: record
+    /// text can never move the cursor, start a line or reorder what is read.
+    pub fn render_text(&self, next: &NextStep) -> String {
         let none = |v: &[String]| {
             if v.is_empty() {
                 "(none)".to_string()
@@ -141,38 +153,43 @@ impl GrantReview {
                 v.join(", ")
             }
         };
-        let mut out = format!("error [{CODE}]: {}\nregistry packages:\n", self.message());
+        let mut lines = vec![
+            format!("error [{CODE}]: {}", self.message()),
+            "registry packages:".to_string(),
+        ];
         for p in &self.packages {
-            out.push_str(&format!(
-                "  {} {}\n    effects: {}\n    ffi: {}\n    unverified: {}\n    proofs (publisher claim, not used for decisions): {} of {} obligations proved\n",
-                p.name,
-                p.version,
-                none(&p.effects),
-                none(&p.ffi),
-                none(&p.unverified),
-                p.proof_proved,
-                p.proof_obligations
+            lines.push(format!("  {} {}", p.name, p.version));
+            lines.push(format!("    effects: {}", none(&p.effects)));
+            lines.push(format!("    ffi: {}", none(&p.ffi)));
+            lines.push(format!("    unverified: {}", none(&p.unverified)));
+            lines.push(format!(
+                "    proofs (publisher claim, not used for decisions): {} of {} obligations proved",
+                p.proof_proved, p.proof_obligations
             ));
         }
-        out.push_str("missing grants:\n");
+        lines.push("missing grants:".to_string());
         for m in &self.missing {
             let what = match &m.kind {
                 GrantKind::Effect(eff) => format!("effect `{eff}`"),
                 GrantKind::Ffi => "FFI trust".to_string(),
                 GrantKind::Unverified => "`@unverified` trust".to_string(),
             };
-            out.push_str(&format!(
-                "  {what} for `{}`, required by {}\n",
+            lines.push(format!(
+                "  {what} for `{}`, required by {}",
                 m.package,
                 m.path.join(" → ")
             ));
         }
-        out.push_str(&format!("re-run with: {rerun}\n"));
-        out
+        lines.push(match next {
+            NextStep::Rerun(rerun) => format!("re-run with: {rerun}"),
+            NextStep::GrantInRoot(root) => root_hint(root),
+        });
+        lines.iter().map(|l| shown(l) + "\n").collect()
     }
 
-    /// The JSON review, in the layout of the other `--json` outputs.
-    pub fn to_json(&self, rerun: &str) -> JsonVal {
+    /// The JSON review, in the layout of the other `--json` outputs. `rerun` is `null` for
+    /// a workspace member, which has `hint` instead.
+    pub fn to_json(&self, next: &NextStep) -> JsonVal {
         let strs = |v: &[String]| JsonVal::Array(v.iter().cloned().map(JsonVal::Str).collect());
         let packages = self
             .packages
@@ -217,15 +234,60 @@ impl GrantReview {
         let mut review = BTreeMap::new();
         review.insert("packages".into(), JsonVal::Array(packages));
         review.insert("missing".into(), JsonVal::Array(missing));
-        let mut error = BTreeMap::new();
-        error.insert("code".into(), JsonVal::Str(CODE.into()));
-        error.insert("message".into(), JsonVal::Str(self.message()));
-        let mut root = BTreeMap::new();
-        root.insert("ok".into(), JsonVal::Bool(false));
-        root.insert("error".into(), JsonVal::Object(error));
+        let JsonVal::Object(mut root) = error_json(CODE, &self.message()) else {
+            unreachable!("error_json builds an object")
+        };
         root.insert("review".into(), JsonVal::Object(review));
-        root.insert("rerun".into(), JsonVal::Str(rerun.to_string()));
+        let (rerun, hint) = match next {
+            NextStep::Rerun(rerun) => (JsonVal::Str(rerun.clone()), JsonVal::Null),
+            NextStep::GrantInRoot(path) => (JsonVal::Null, JsonVal::Str(root_hint(path))),
+        };
+        root.insert("rerun".into(), rerun);
+        root.insert("hint".into(), hint);
         JsonVal::Object(root)
+    }
+}
+
+/// What the user can do about a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextStep {
+    /// The exact command that grants what is missing.
+    Rerun(String),
+    /// The edited manifest is a workspace member; grants belong in this root manifest.
+    GrantInRoot(PathBuf),
+}
+
+/// The hint for a workspace member: grant flags cannot write a member manifest.
+fn root_hint(root: &Path) -> String {
+    format!(
+        "grants are held only by the root manifest `{}`: add them there, then re-run this command without grant flags",
+        root.display()
+    )
+}
+
+/// `{ "ok": false, "error": { "code", "message" } }`, the failure shape of `--json`.
+fn error_json(code: &str, message: &str) -> JsonVal {
+    let mut error = BTreeMap::new();
+    error.insert("code".into(), JsonVal::Str(code.into()));
+    error.insert("message".into(), JsonVal::Str(message.into()));
+    let mut root = BTreeMap::new();
+    root.insert("ok".into(), JsonVal::Bool(false));
+    root.insert("error".into(), JsonVal::Object(error));
+    JsonVal::Object(root)
+}
+
+/// Prints `value` as terminal-safe JSON on stdout.
+fn print_json(value: &JsonVal) {
+    println!("{}", json_terminal_safe(&value.to_pretty_string()));
+}
+
+/// Reports a grant flag or review error: with `json`, in the `--json` failure shape on
+/// stdout; otherwise as an escaped `error:` line on stderr.
+pub fn report_error(json: bool, e: &ManifestError) {
+    if json {
+        print_json(&error_json(e.code, &e.message));
+    } else {
+        eprintln!("error: {}", shown(&e.to_string()));
     }
 }
 
@@ -278,14 +340,14 @@ pub struct GrantFlags {
 impl GrantFlags {
     /// Handles `args[*i]` when it is a grant flag, consuming its value; returns whether it
     /// was one.
-    pub fn parse(&mut self, args: &[String], i: &mut usize) -> Result<bool, String> {
+    pub fn parse(&mut self, args: &[String], i: &mut usize) -> Result<bool, ManifestError> {
         let flag = args[*i].as_str();
         if !matches!(flag, "--allow" | "--trust-ffi" | "--trust-unverified") {
             return Ok(false);
         }
         *i += 1;
         let Some(value) = args.get(*i).filter(|v| !v.is_empty()) else {
-            return Err(format!("`{flag}` requires a package name"));
+            return Err(usage(format!("`{flag}` requires a package name")));
         };
         match flag {
             "--allow" => {
@@ -293,15 +355,15 @@ impl GrantFlags {
                     .split_once(':')
                     .filter(|(p, e)| !p.is_empty() && !e.is_empty())
                 else {
-                    return Err(format!(
-                        "[E0149] `--allow {value}`: `--allow` expects `<pkg>:<Effect>`"
-                    ));
+                    return Err(usage(format!(
+                        "`--allow {value}`: `--allow` expects `<pkg>:<Effect>`"
+                    )));
                 };
                 if eff != "Alloc" && !AMBIENT_EFFECTS.contains(&eff) {
-                    return Err(format!(
-                        "[E0149] `--allow {value}`: unknown effect `{eff}` (expected one of {})",
+                    return Err(usage(format!(
+                        "`--allow {value}`: unknown effect `{eff}` (expected one of {})",
                         AMBIENT_EFFECTS.join(", ")
-                    ));
+                    )));
                 }
                 self.effects.insert((pkg.to_string(), eff.to_string()));
             }
@@ -343,6 +405,23 @@ impl GrantFlags {
     }
 }
 
+/// Refuses a grant flag given to a command other than `trout add` and `trout update`,
+/// which never widen grants.
+pub fn refuse_grant_flag(command: &str, flag: &str) -> std::process::ExitCode {
+    eprintln!(
+        "error: unknown flag `{flag}` for `trout {command}`: grant flags are accepted only by `trout add` and `trout update`"
+    );
+    std::process::ExitCode::FAILURE
+}
+
+/// E0149, a malformed grant flag.
+fn usage(message: String) -> ManifestError {
+    ManifestError {
+        code: "E0149",
+        message,
+    }
+}
+
 /// The result of the early review.
 pub enum Reviewed {
     /// Nothing is missing beyond the flags: the manifest text with the flags' grants
@@ -364,14 +443,18 @@ pub fn review_grants(
     command: &str,
     args: &[String],
     json: bool,
-) -> Result<Reviewed, String> {
+) -> Result<Reviewed, ManifestError> {
     let mut plan_opts = opts.clone();
     plan_opts.registry_materialize = false;
     plan_opts.write_lock = false;
     plan_opts.relock = true;
-    let (path, text) = manifest_override(manifest_path, pending_toml)?;
+    let (path, text) =
+        manifest_override(manifest_path, pending_toml).map_err(|message| ManifestError {
+            code: "E0148",
+            message,
+        })?;
     plan_opts.manifest_override = Some((path.clone(), text));
-    let plan = plan_workspace(manifest_path, &plan_opts).map_err(|e| e.to_string())?;
+    let plan = plan_workspace(manifest_path, &plan_opts)?;
 
     for (flag, pkg) in flags.named() {
         if !plan
@@ -379,37 +462,46 @@ pub fn review_grants(
             .get(pkg)
             .is_some_and(|p| !p.is_workspace_member)
         {
-            return Err(format!(
-                "[{CODE}] grant flag `{flag}`: `{pkg}` is not in the resolved dependency graph"
-            ));
+            return Err(ManifestError {
+                code: CODE,
+                message: format!(
+                    "grant flag `{flag}`: `{pkg}` is not in the resolved dependency graph"
+                ),
+            });
         }
     }
 
-    let mut review = GrantReview::from_plan(&plan);
+    // Grants are written only to the root manifest, never to a member's.
+    let is_root = plan.root_manifest_path == path;
+    let mut review = GrantReview::from_plan(&plan)?;
     review.missing.retain(|m| !flags.covers(m));
     if !review.missing.is_empty() {
-        let rerun = rerun_line(command, args, &review.missing);
-        if json {
-            println!("{}", review.to_json(&rerun).to_pretty_string());
+        let next = if is_root {
+            NextStep::Rerun(rerun_line(command, args, &review.missing))
         } else {
-            eprint!("{}", review.render_text(&rerun));
+            NextStep::GrantInRoot(plan.root_manifest_path.clone())
+        };
+        if json {
+            print_json(&review.to_json(&next));
+        } else {
+            eprint!("{}", review.render_text(&next));
         }
         return Ok(Reviewed::Refused);
     }
     if flags.is_empty() {
         return Ok(Reviewed::Granted(pending_toml.to_string()));
     }
-    if plan.root_manifest_path != path {
-        return Err(format!(
-            "[{CODE}] grants are written to the root manifest `{}`, but this command edits `{}`; run it with `--manifest {}`",
-            plan.root_manifest_path.display(),
-            manifest_path.display(),
-            plan.root_manifest_path.display()
-        ));
+    if !is_root {
+        return Err(ManifestError {
+            code: CODE,
+            message: format!(
+                "`{}` is a workspace member manifest; {}",
+                manifest_path.display(),
+                root_hint(&plan.root_manifest_path)
+            ),
+        });
     }
-    write_grants(pending_toml, &plan, flags, opts.include_dev_deps)
-        .map(Reviewed::Granted)
-        .map_err(|e| e.to_string())
+    write_grants(pending_toml, &plan, flags, opts.include_dev_deps).map(Reviewed::Granted)
 }
 
 /// Writes exactly the flags' grants into `toml`: an effect for a dependency the root
@@ -421,7 +513,7 @@ fn write_grants(
     plan: &WorkspacePlan,
     flags: &GrantFlags,
     include_dev_deps: bool,
-) -> Result<String, trout_check::ManifestError> {
+) -> Result<String, ManifestError> {
     let mut by_pkg: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (pkg, eff) in &flags.effects {
         by_pkg.entry(pkg).or_default().push(eff.clone());
@@ -544,11 +636,77 @@ mod tests {
         ] {
             let args = vec!["--allow".to_string(), value.to_string()];
             let err = GrantFlags::default().parse(&args, &mut 0).unwrap_err();
-            assert!(err.contains(want), "{value}: {err}");
+            assert_eq!(err.code, "E0149");
+            assert!(err.message.contains(want), "{value}: {err}");
         }
         let err = GrantFlags::default()
             .parse(&["--trust-ffi".to_string()], &mut 0)
             .unwrap_err();
-        assert!(err.contains("requires a package name"), "{err}");
+        assert!(err.message.contains("requires a package name"), "{err}");
+    }
+
+    /// Every record-derived field is escaped: no control, line-separator, bidi or other
+    /// format character reaches the terminal, and each field stays on its own line.
+    #[test]
+    fn render_text_escapes_control_and_bidi_characters_in_every_field() {
+        let evil = |tag: &str| {
+            format!(
+                "{tag}\u{1b}[2K\n\r\u{85}\u{9b}\u{202e}\u{2066}\u{200f}\u{200b}\u{feff}\u{2028}"
+            )
+        };
+        let review = GrantReview {
+            packages: vec![ReviewedPackage {
+                name: evil("name"),
+                version: evil("version"),
+                effects: vec![evil("effect")],
+                ffi: vec![evil("ffi")],
+                unverified: vec![evil("unverified")],
+                proof_obligations: 2,
+                proof_proved: 1,
+            }],
+            missing: vec![MissingGrant {
+                package: evil("package"),
+                kind: GrantKind::Effect(evil("kind")),
+                path: vec![evil("root"), evil("hop")],
+            }],
+        };
+        for next in [
+            NextStep::Rerun(evil("rerun")),
+            NextStep::GrantInRoot(PathBuf::from(evil("root-manifest"))),
+        ] {
+            let text = review.render_text(&next);
+            let unsafe_chars: Vec<char> = text
+                .chars()
+                .filter(|&c| c != '\n' && trout_registry::intake::is_display_unsafe(c))
+                .collect();
+            assert!(unsafe_chars.is_empty(), "{unsafe_chars:?} in {text}");
+            assert_eq!(text.lines().count(), 10, "{text}");
+            for tag in [
+                "name",
+                "version",
+                "effect",
+                "ffi",
+                "unverified",
+                "package",
+                "kind",
+                "root",
+                "hop",
+            ] {
+                assert!(
+                    text.contains(&format!("{tag}\\u{{1b}}[2K\\u{{a}}")),
+                    "{tag}: {text}"
+                );
+            }
+            assert!(
+                text.contains("\\u{202e}") && text.contains("\\u{feff}"),
+                "{text}"
+            );
+            let json = json_terminal_safe(&review.to_json(&next).to_pretty_string());
+            assert!(
+                json.chars()
+                    .all(|c| c == '\n' || !trout_registry::intake::is_display_unsafe(c)),
+                "{json}"
+            );
+        }
     }
 }

@@ -784,6 +784,33 @@ fn blob_value(b: &Blob) -> Value {
     obj([("sha256", s(b.sha256.as_str())), ("size", int(b.size))])
 }
 
+/// The longest `ffi` or `unverified` entry a release record may hold.
+pub const MAX_SURFACE_NAME_LEN: usize = 256;
+
+/// `ffi` and `unverified` entries name libraries and (module-qualified) symbols: non-empty,
+/// at most [`MAX_SURFACE_NAME_LEN`] characters of ASCII `[A-Za-z0-9_.:+-]`. Anything else
+/// (control or display-altering characters included) is refused, so record text shown in
+/// a review is always plain.
+fn surface_names(what: &str, list: &[String]) -> Result<()> {
+    for name in list {
+        let ok = !name.is_empty()
+            && name.len() <= MAX_SURFACE_NAME_LEN
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:+-".contains(&b));
+        if !ok {
+            return err(
+                ErrorKind::Schema,
+                format!(
+                    "`{what}` entry {:?} is not a library or symbol name (1 to {MAX_SURFACE_NAME_LEN} characters of A-Z a-z 0-9 _ . : + -)",
+                    name.escape_default().to_string()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn sorted_unique(what: &str, list: &[String]) -> Result<()> {
     if list.windows(2).all(|w| w[0] < w[1]) {
         Ok(())
@@ -852,6 +879,8 @@ impl ReleaseRecord {
         sorted_unique("effects", &effects)?;
         sorted_unique("ffi", &ffi)?;
         sorted_unique("unverified", &unverified)?;
+        surface_names("ffi", &ffi)?;
+        surface_names("unverified", &unverified)?;
         if !ffi.is_empty() && !effects.iter().any(|e| e == "FFI") {
             return err(
                 ErrorKind::Schema,

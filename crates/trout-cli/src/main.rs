@@ -590,6 +590,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            flag @ ("--allow" | "--trust-ffi" | "--trust-unverified") => {
+                return grants::refuse_grant_flag("verify", flag);
+            }
             "--json" => json = true,
             "--strict" => strict = true,
             "--no-strict" => strict = false,
@@ -804,6 +807,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            flag @ ("--allow" | "--trust-ffi" | "--trust-unverified") => {
+                return grants::refuse_grant_flag("build", flag);
+            }
             "--offline" => resolve_opts.offline = true,
             "--locked" => resolve_opts.locked = true,
             "--package" | "-p" => {
