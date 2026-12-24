@@ -2,6 +2,7 @@
 
 pub mod async_sim;
 pub mod compiled_abi;
+mod crypto;
 pub mod ffi;
 mod network;
 #[cfg(not(target_family = "wasm"))]

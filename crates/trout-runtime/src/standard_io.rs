@@ -155,6 +155,7 @@ pub struct FileTable {
     virtual_fs: Option<VirtualFs>,
     // The lowering stages a path immediately before a two-buffer operation, without a suspension.
     fs_target: Option<PathBuf>,
+    crypto: crate::crypto::Pending,
 }
 impl FileTable {
     pub fn simulated() -> Self {
@@ -435,6 +436,14 @@ pub enum Op {
     TlsPeerIdentity,
     TlsRequireSpiffeUri,
     TlsAddSpiffeUri,
+    HmacKey,
+    HmacMessage,
+    HmacTag,
+    HmacVerify,
+    HkdfIkm,
+    HkdfPrk,
+    HkdfInfo,
+    HkdfOutput,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -590,6 +599,8 @@ impl Op {
         matches!(
             self,
             Self::WriteDecimal
+                | Self::HmacTag
+                | Self::HkdfOutput
                 | Self::RandFill
                 | Self::RandSecureFill
                 | Self::TlsRecv
@@ -740,6 +751,9 @@ impl FileTable {
     }
 
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if let Some(op) = crate::crypto::operation(op) {
+            return self.crypto.input(op, buf, arg);
+        }
         if let Some((op, name)) = Op::path_op(op) {
             let result = self.path_operation(op, buf, owner).unwrap_or(-1);
             self.services
@@ -821,6 +835,9 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if let Some(op) = crate::crypto::operation(op) {
+            return self.crypto.output(op, buf);
+        }
         if op == Op::FileReadDir as i64 {
             let Some(entries) = self.read_directory(buf.len()) else {
                 return -1;

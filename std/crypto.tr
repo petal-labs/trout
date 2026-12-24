@@ -12,6 +12,63 @@ pub fn secure_fill(mut dest: Bytes) -> Result[bool, CryptoError] ! Rand {
     }
 }
 
+pub enum KeyedCryptoError {
+    InvalidOutputLength,
+    InvalidPrkLength,
+    CryptoPoolFull,
+    CryptoProviderError,
+}
+
+fn output_buffer(mut p: @stack, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    if length < 0 || length > 8160 {
+        return Err(InvalidOutputLength)
+    }
+    match Bytes::try_alloc(mut p, length, 0) {
+        Ok(b) => Ok(b),
+        Err(_) => Err(CryptoPoolFull),
+    }
+}
+
+/// Return the full 32-byte HMAC-SHA-256 tag for the binary message.
+pub fn hmac_sha256(mut p: @stack, key: Bytes, message: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    let mut tag = output_buffer(mut p, 32)?
+    if core::hmac_sha256(key, message, mut tag) != 32 {
+        return Err(CryptoProviderError)
+    }
+    Ok(tag)
+}
+
+/// Verify a full tag using the provider's constant-time comparison.
+pub fn hmac_sha256_verify(key: Bytes, message: Bytes, tag: Bytes) -> bool {
+    tag.len == 32 && core::hmac_sha256_verify(key, message, tag) == 1
+}
+
+/// HKDF-Extract returns a 32-byte pseudorandom key. Use empty salt for the RFC default.
+pub fn hkdf_sha256_extract(mut p: @stack, salt: Bytes, ikm: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    hmac_sha256(mut p, salt, ikm)
+}
+
+/// HKDF-Expand accepts a pseudorandom key of at least 32 bytes and a binary context.
+pub fn hkdf_sha256_expand(mut p: @stack, prk: Bytes, info: Bytes, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    if prk.len < 32 {
+        return Err(InvalidPrkLength)
+    }
+    let mut out = output_buffer(mut p, length)?
+    if core::hkdf_sha256_expand(prk, info, mut out) != length {
+        return Err(CryptoProviderError)
+    }
+    Ok(out)
+}
+
+/// Extract and expand to 0 through 8160 bytes. Only the output occupies the caller's pool.
+pub fn hkdf_sha256(mut p: @stack, salt: Bytes, ikm: Bytes, info: Bytes, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    let mut out = output_buffer(mut p, length)?
+    if core::hkdf_sha256(salt, ikm, info, mut out) != length {
+        return Err(CryptoProviderError)
+    }
+    Ok(out)
+}
+
 @sim_test
 fn live_entropy_is_unavailable_in_replay() ! Rand {
     pool p = StackPool::fixed(32)

@@ -1,6 +1,7 @@
 //! Checked representation primitives used by Trout standard modules.
 use super::*;
 use MirOperand::{ConstI64 as C, Local};
+use trout_runtime::standard_io::Op;
 
 impl FnLowerer<'_> {
     pub(super) fn core_primitive(
@@ -12,6 +13,19 @@ impl FnLowerer<'_> {
             return self.buffer_op(op, args).map(Some);
         }
         let v = match (path, args) {
+            ("core::hmac_sha256", _) => {
+                self.crypto_buffers(args, &[Op::HmacKey, Op::HmacMessage, Op::HmacTag])?
+            }
+            ("core::hmac_sha256_verify", _) => {
+                self.crypto_buffers(args, &[Op::HmacKey, Op::HmacMessage, Op::HmacVerify])?
+            }
+            ("core::hkdf_sha256_expand", _) => {
+                self.crypto_buffers(args, &[Op::HkdfPrk, Op::HkdfInfo, Op::HkdfOutput])?
+            }
+            ("core::hkdf_sha256", _) => self.crypto_buffers(
+                args,
+                &[Op::HmacKey, Op::HkdfIkm, Op::HkdfInfo, Op::HkdfOutput],
+            )?,
             ("core::is_unsigned", [k]) => {
                 let ResolvedTy::Int(kind) = self.lower_expr(&k.expr, None)?.ty() else {
                     return Err(err("expected integer"));
