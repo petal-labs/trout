@@ -179,10 +179,11 @@ fn ordinary_call_proofs_use_caller_facts_and_actual_arguments() {
             "{report:?}"
         );
     }
-    assert!(
-        matches!(reports[4].overall, ProofStatus::Unknown { .. }),
-        "{reports:?}"
-    );
+    let ProofStatus::Refuted { counterexample } = &reports[4].overall else {
+        panic!("expected a replayable debit failure: {:?}", reports[4]);
+    };
+    assert!(counterexample.validated);
+    assert!(counterexample.inputs["n"].parse::<i64>().unwrap() < 1);
     assert!(
         matches!(reports[5].overall, ProofStatus::Refuted { .. }),
         "{reports:?}"

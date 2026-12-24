@@ -96,7 +96,35 @@ impl Engine<'_> {
         if ob.status.is_proven() {
             ob.code = "V0101";
             ob.kind = "pool_capacity_proven";
-        } else if s.concrete_path()
+        } else if self.model.is_some()
+            && s.concrete_path()
+            && let Some(n) = len.as_const()
+            && n.den == 1
+            && (n.num < 0
+                || u64::try_from(n.num)
+                    .ok()
+                    .and_then(|count| layout_of_slice(element(items)?, count))
+                    .is_none())
+        {
+            ob.code = "V0101";
+            ob.kind = "pool_capacity_failed";
+            ob.message = format!(
+                "Slice length {} has no representable allocation layout.",
+                n.num
+            );
+            ob.status = ProofStatus::Refuted {
+                counterexample: ValidatedCounterexample {
+                    validated: true,
+                    inputs: BTreeMap::from([("len".into(), n.num.to_string())]),
+                    observed: BTreeMap::from([("layout".into(), "invalid".into())]),
+                    expected: BTreeMap::from([(
+                        "layout".into(),
+                        "representable byte count".into(),
+                    )]),
+                },
+            };
+        } else if self.model.is_some()
+            && s.concrete_path()
             && let (Some(cap), Some(n)) = (available.as_const(), len.as_const())
             && cap.den == 1
             && n.den == 1

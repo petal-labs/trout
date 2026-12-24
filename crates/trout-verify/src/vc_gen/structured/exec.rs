@@ -96,10 +96,19 @@ fn matches_callee(
 pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &Callees<'_>) -> bool {
     let mut needs = false;
     let mut index = false;
+    let has_ens = sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
     visit_block(&decl.body, &mut |e| match &e.kind {
         ExprKind::For { contracts, .. } | ExprKind::While { contracts, .. } => {
-            needs |=
-                !contracts.is_empty() || sig.contracts.iter().any(|c| c.kind == ContractKind::Ens)
+            needs |= !contracts.is_empty() || has_ens;
+        }
+        ExprKind::Match { .. }
+        | ExprKind::Cast { .. }
+        | ExprKind::Binary {
+            op: BinOp::Div | BinOp::Rem,
+            ..
+        } => {
+            // Leave effectful postconditions to their dedicated proof paths.
+            needs |= sig.effects.is_empty() && has_ens;
         }
         ExprKind::Bracket { .. } => index = true,
         ExprKind::Call { callee, .. } => {
@@ -177,6 +186,7 @@ fn binds_function(body: &Block, callees: &Callees<'_>) -> bool {
     body.stmts.iter().any(|st| match &st.kind {
         StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => {
             contracted_function(value, callees)
+                || matches!(&unwrap_grouped(value).kind, ExprKind::Closure { body, .. } if contains_required_call(body, callees))
         }
         _ => false,
     })
@@ -299,7 +309,7 @@ impl Engine<'_> {
                                 _ => return None,
                             };
                             if *op != AssignOp::Eq {
-                                self.check_machine_range(&s, &v, target, value.span)?;
+                                self.check_machine_range(&s, &v, target, target.span)?;
                             }
                             let prefix = format!("{name}.");
                             s.env.retain(|key, _| !key.starts_with(&prefix));
@@ -339,11 +349,8 @@ impl Engine<'_> {
         Some(paths)
     }
 
-    fn binding(&mut self, s: &mut State, name: &str, value: &Expr) -> Option<LinExpr> {
-        if let Some(target) = s.call_name(value)
-            && !s.env.contains_key(&target)
-            && self.callees.get(&target).is_some()
-        {
+    pub(super) fn binding(&mut self, s: &mut State, name: &str, value: &Expr) -> Option<LinExpr> {
+        if let Some(target) = self.known_function(s, value) {
             s.callbacks.insert(name.into(), target);
             return Some(self.fresh());
         }
@@ -445,6 +452,22 @@ impl Engine<'_> {
                 let was = std::mem::replace(&mut self.executable, true);
                 let (lo, hi) = self.range(&mut s, iter)?;
                 self.executable = was;
+                if s.env.contains_key(var) {
+                    return None;
+                }
+                // For small literal ranges, keep the exact state between iterations.
+                // Annotated loops still need induction over their declared invariants.
+                if contracts.is_empty()
+                    && self.checked_arithmetic
+                    && let (Some(a), Some(b)) = (lo.as_const(), hi.as_const())
+                    && a.den == 1
+                    && b.den == 1
+                    && let Ok(count) = usize::try_from(b.num.checked_sub(a.num)?.max(0))
+                    && count <= self.iterations_left
+                {
+                    self.iterations_left -= count;
+                    return self.fixed_range(s, var, a.num..b.num, body);
+                }
                 s.env.insert(var.clone(), lo.clone());
                 s.types.insert(var.clone(), "i64".into());
                 let mut empty = s.clone();
@@ -463,6 +486,33 @@ impl Engine<'_> {
                 Some(paths)
             }
             ExprKind::Block(b) => self.block(b, vec![s], returns),
+            ExprKind::Match { scrutinee, arms } => {
+                let value = self.eval(&mut s, scrutinee)?;
+                let mut out = Vec::new();
+                for arm in arms {
+                    let n = match &arm.pattern {
+                        Pattern::IntLit(n, _) => n.replace('_', "").parse::<i128>().ok()?,
+                        Pattern::BoolLit(b, _) => i128::from(*b),
+                        Pattern::Wildcard(_) => {
+                            out.extend(self.step(s, &arm.body, returns)?);
+                            return (out.len() <= MAX_PATHS).then_some(out);
+                        }
+                        _ => return None,
+                    };
+                    let lit = LinExpr::from_const(n);
+                    let mut hit = s.clone();
+                    assume(&mut hit, &dnf_and(&le(&value, &lit)?, &le(&lit, &value)?)?)?;
+                    out.extend(self.step(hit, &arm.body, returns)?);
+                    if out.len() > MAX_PATHS {
+                        return None;
+                    }
+                    // Only paths missed by earlier arms reach the next pattern.
+                    assume(&mut s, &either(lt(&value, &lit)?, lt(&lit, &value)?)?)?;
+                }
+                // An uncovered case must never silently disappear.
+                self.prove(&s, &vec![], "match_exhaustive", e.span)?;
+                Some(out)
+            }
             ExprKind::If {
                 cond,
                 then_branch,
@@ -505,6 +555,61 @@ impl Engine<'_> {
                 Some(vec![s])
             }
         }
+    }
+
+    fn fixed_range(
+        &mut self,
+        mut s: State,
+        var: &str,
+        range: std::ops::Range<i128>,
+        body: &Block,
+    ) -> Option<Vec<State>> {
+        s.types.insert(var.into(), "i64".into());
+        let mut active = vec![s];
+        let mut exits = Vec::new();
+        for i in range {
+            if active.is_empty() {
+                break;
+            }
+            for path in &mut active {
+                path.env.insert(var.into(), LinExpr::from_const(i));
+            }
+            let paths = self.block(body, active, false)?;
+            active = Vec::new();
+            for mut path in paths {
+                // Drop only branches contradicted by constant comparisons.
+                path.guards.retain(|row| {
+                    row.iter().all(|a| {
+                        a.lhs
+                            .as_const()
+                            .is_none_or(|v| v.is_neg() || (!a.strict && v.is_zero()))
+                    })
+                });
+                if path.guards.is_empty() {
+                    continue;
+                }
+                match path.control {
+                    Control::Return(_) => exits.push(path),
+                    Control::Break => {
+                        path.control = Control::Next;
+                        exits.push(path);
+                    }
+                    Control::Next | Control::Continue => {
+                        path.control = Control::Next;
+                        active.push(path);
+                    }
+                }
+            }
+            if active.len() + exits.len() > MAX_PATHS {
+                return None;
+            }
+        }
+        exits.extend(active);
+        for path in &mut exits {
+            path.env.remove(var);
+            path.types.remove(var);
+        }
+        Some(exits)
     }
 
     pub(super) fn havoc_arrays(&mut self, s: &mut State) {
