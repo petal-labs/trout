@@ -871,6 +871,7 @@ struct CallDecl<'a> {
 #[derive(Default)]
 struct CallIndex<'a> {
     functions: BTreeMap<String, CallDecl<'a>>,
+    statics: BTreeMap<String, CallDecl<'a>>,
     structs: BTreeMap<String, &'a StructDecl>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
@@ -881,7 +882,6 @@ impl<'a> CallIndex<'a> {
         let mut index = Self::default();
         for item in files.iter().flat_map(|f| &f.items) {
             match &item.kind {
-                TopItemKind::Fn(f) => index.insert(&f.sig, None),
                 TopItemKind::Struct(s) => {
                     index.structs.insert(s.name.clone(), s);
                 }
@@ -910,6 +910,12 @@ impl<'a> CallIndex<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // As in MIR, a free function wins over a bare static member.
+        for item in files.iter().flat_map(|f| &f.items) {
+            if let TopItemKind::Fn(f) = &item.kind {
+                index.insert(&f.sig, None);
             }
         }
         index
@@ -946,6 +952,22 @@ impl<'a> CallIndex<'a> {
             Some(TypeKind::Named { path, .. }) => format!("{}::{}", path.last_ident(), sig.name),
             _ => sig.name.clone(),
         };
+        if let Some(owner) = owner
+            && receiver.is_none()
+        {
+            let key = format!(
+                "{}::{}",
+                owner.path.display_str().replace('.', "::"),
+                sig.name
+            );
+            self.statics.insert(
+                key,
+                CallDecl {
+                    sig,
+                    receiver: None,
+                },
+            );
+        }
         self.functions.insert(name, CallDecl { sig, receiver });
     }
 }
@@ -953,7 +975,8 @@ impl<'a> CallIndex<'a> {
 struct CallChecker<'a> {
     index: &'a CallIndex<'a>,
     symbol: &'a str,
-    locals: BTreeMap<String, ValueType>,
+    // Even a local with an unknown type shadows a static namespace.
+    locals: BTreeMap<String, Option<ValueType>>,
     types: HashMap<Span, ValueType>,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
 }
@@ -962,11 +985,7 @@ impl CallChecker<'_> {
     fn bind(&mut self, pat: &Pattern, ty: Option<&ValueType>) {
         match pat {
             Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
-                if let Some(ty) = ty {
-                    self.locals.insert(n.clone(), ty.clone());
-                } else {
-                    self.locals.remove(n);
-                }
+                self.locals.insert(n.clone(), ty.cloned());
             }
             Pattern::Tuple(items, _) => {
                 for (i, p) in items.iter().enumerate() {
@@ -990,8 +1009,8 @@ impl CallChecker<'_> {
     fn value_type(&self, e: &Expr) -> Option<ValueType> {
         let known = |x: &Expr| self.types.get(&x.span).cloned();
         match &e.kind {
-            ExprKind::Ident(n) => self.locals.get(n).cloned(),
-            ExprKind::SelfRef => self.locals.get("self").cloned(),
+            ExprKind::Ident(n) => self.locals.get(n)?.clone(),
+            ExprKind::SelfRef => self.locals.get("self")?.clone(),
             ExprKind::IntLit(_) => Some(ValueType::named("i64")),
             ExprKind::FloatLit(_) => Some(ValueType::named("f64")),
             ExprKind::BoolLit(_) => Some(ValueType::named("bool")),
@@ -1089,18 +1108,50 @@ impl CallChecker<'_> {
         };
         let name = match &target.kind {
             ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
-            ExprKind::Path(p) => p.last_ident().to_owned(),
-            ExprKind::Field { name, .. } => match receiver {
+            ExprKind::Path(p) => {
+                let key = p.display_str();
+                if self.index.statics.contains_key(&key) {
+                    key
+                } else if self
+                    .index
+                    .functions
+                    .get(&key)
+                    .is_some_and(|d| d.receiver.is_some())
+                {
+                    return Err(format!(
+                        "`{key}` requires a receiver. Use `value.{}(...)`",
+                        p.last_ident()
+                    ));
+                } else {
+                    p.last_ident().to_owned()
+                }
+            }
+            ExprKind::Field { target, name } => match receiver {
                 Some(r) => format!("{}::{name}", r.name),
-                None => return Ok(None),
+                None => {
+                    if let ExprKind::Ident(owner) = &target.kind
+                        && !self.locals.contains_key(owner)
+                    {
+                        let key = format!("{owner}::{name}");
+                        if self.index.statics.contains_key(&key) {
+                            return Err(format!("Static member `{name}` requires `{key}(...)`"));
+                        }
+                    }
+                    return Ok(None);
+                }
             },
             _ => return Ok(None),
         };
-        let Some(decl) = self.index.functions.get(&name) else {
+        let decl = if matches!(target.kind, ExprKind::Path(_)) {
+            self.index.statics.get(&name)
+        } else {
+            None
+        };
+        let Some(decl) = decl.or_else(|| self.index.functions.get(&name)) else {
             return Ok(None);
         };
         let mut bindings = BTreeMap::new();
-        if !decl.sig.generics.is_empty() {
+        if !decl.sig.generics.is_empty() || !explicit.is_empty() {
             let types = explicit
                 .iter()
                 .filter_map(|item| match item {
@@ -1251,7 +1302,7 @@ impl visit::VisitMut for CallChecker<'_> {
         } else if let ExprKind::Closure { params, body } = &mut e.kind {
             let outer = self.locals.clone();
             for p in params {
-                self.locals.remove(p);
+                self.locals.insert(p.clone(), None);
             }
             self.expr(body);
             self.locals = outer;
@@ -1298,7 +1349,11 @@ impl visit::VisitMut for CallChecker<'_> {
                     self.expr(target);
                     self.expr(value);
                 }
-                StmtKind::Pool { value, .. } | StmtKind::Expr(value) => self.expr(value),
+                StmtKind::Pool { name, value } => {
+                    self.expr(value);
+                    self.locals.insert(name.clone(), None);
+                }
+                StmtKind::Expr(value) => self.expr(value),
             }
         }
         if let Some(tail) = &mut block.tail {
@@ -1314,7 +1369,7 @@ fn resolve_calls<'a>(
 ) -> Cow<'a, [SourceFile]> {
     use visit::VisitMut;
     let index = CallIndex::new(files);
-    if index.functions.values().all(|f| f.sig.generics.is_empty()) {
+    if index.functions.is_empty() {
         return Cow::Borrowed(files);
     }
     let mut checked = files.to_vec();
@@ -1330,10 +1385,10 @@ fn resolve_calls<'a>(
                 Param::Receiver { .. } => receiver.map(|t| ("self", t)),
                 _ => None,
             };
-            if let Some((n, t)) = binding
-                && let Some(ty) = ValueType::from_ast(t, &BTreeMap::new())
-            {
-                locals.insert(n.to_string(), ty);
+            if let Some((n, t)) = binding {
+                locals.insert(n.to_string(), ValueType::from_ast(t, &BTreeMap::new()));
+            } else if let Param::Named { name, .. } = p {
+                locals.insert(name.clone(), None);
             }
         }
         let mut checker = CallChecker {

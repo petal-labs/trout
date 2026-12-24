@@ -515,17 +515,39 @@ impl<'a> ExecContext<'a> {
                 }
             }
             ExprKind::Bracket { target, items } => {
-                let arr = match self.eval_expr(target, env, pool_name, pool)? {
-                    Flow::Val(v) => v,
-                    other => return Ok(other),
-                };
                 let Some(BracketItem::Expr(idx_expr)) = items.first() else {
                     return Err(RuntimeTrap::Unsupported("non-expr bracket index".into()));
+                };
+                // A read-only index cannot change the selected local. Avoid copying
+                // the entire input slice for every read during long witness replays.
+                // Keep the original left-to-right snapshot for effectful indices.
+                let local = match &target.kind {
+                    ExprKind::Ident(name)
+                        if name != "PoolFull"
+                            && matches!(env.get(name), Some(Val::Slice(_)))
+                            && simple_index(idx_expr) =>
+                    {
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                let snapshot = if local.is_none() {
+                    match self.eval_expr(target, env, pool_name, pool)? {
+                        Flow::Val(v) => Some(v),
+                        other => return Ok(other),
+                    }
+                } else {
+                    self.tick()?;
+                    None
                 };
                 let idx = match self.eval_expr(idx_expr, env, pool_name, pool)? {
                     Flow::Val(v) => v.as_i64()?,
                     other => return Ok(other),
                 };
+                let arr = snapshot
+                    .as_ref()
+                    .or_else(|| env.get(local?))
+                    .ok_or_else(|| RuntimeTrap::TypeError("missing slice".into()))?;
                 match arr {
                     Val::Slice(xs) => {
                         if idx < 0 || (idx as usize) >= xs.len() {
@@ -806,6 +828,14 @@ impl<'a> ExecContext<'a> {
     }
 }
 
+fn simple_index(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Ident(_) | ExprKind::IntLit(_) => true,
+        ExprKind::Binary { lhs, rhs, .. } => simple_index(lhs) && simple_index(rhs),
+        _ => false,
+    }
+}
+
 enum Flow {
     Val(Val),
     Return(Val),
@@ -979,6 +1009,32 @@ fn extract_bracket_type_name(items: &[BracketItem]) -> Option<&str> {
 mod tests {
     use super::*;
     use trout_syntax::parse_source;
+
+    #[test]
+    fn local_slice_reads_preserve_budget_and_left_to_right_evaluation() {
+        let file = parse_source(
+            "fn read(xs: Slice[i64], i: i64) -> i64 { xs[i] }
+             fn change(mut xs: Slice[i64]) -> i64 { xs[{ xs[0] = 9
+                                                        0 }] }",
+        )
+        .unwrap();
+        let files = [file];
+        let mut exec = ExecContext::from_files(&files, 3);
+        let xs = Val::Slice(vec![Val::Int(4)]);
+        assert_eq!(
+            exec.call_fn("read", vec![xs.clone(), Val::Int(0)], None)
+                .unwrap(),
+            Val::Int(4)
+        );
+        assert_eq!(exec.steps_left, 0);
+        exec.steps_left = 2;
+        assert!(matches!(
+            exec.call_fn("read", vec![xs.clone(), Val::Int(0)], None),
+            Err(RuntimeTrap::StepBudgetExceeded)
+        ));
+        exec.steps_left = 100;
+        assert_eq!(exec.call_fn("change", vec![xs], None).unwrap(), Val::Int(4));
+    }
 
     #[test]
     fn prefix_sums_executes_empty_exact_fit_and_one_byte_short() {
