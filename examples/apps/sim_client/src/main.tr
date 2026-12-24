@@ -1,0 +1,372 @@
+use policy
+
+use std::bytes
+
+use std::clock
+
+use std::fmt
+
+use std::io
+
+use std::net
+
+use std::str
+
+use std::testing
+
+struct RpcResult {
+    attempts: i64,
+    reply_len: i64,
+    server_sent: i64,
+}
+
+fn read_listener_addr(mut p: @stack, listener: net::TcpListener) -> Result[Str, net::NetError] @p ! Net, Alloc(p) {
+    let mut addr_buf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let n = net::listener_addr(listener, mut addr_buf)?
+    let addr_slice = match bytes::slice(addr_buf, 0, n) {
+        Some(v) => v,
+        None => return Err(net::Failed),
+    }
+    match Str::from_bytes(mut p, addr_slice) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(net::Failed),
+    }
+}
+
+fn read_udp_addr(mut p: @stack, sock: net::UdpSocket) -> Result[Str, net::NetError] @p ! Net, Alloc(p) {
+    let mut addr_buf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let n = net::udp_addr(sock, mut addr_buf)?
+    let addr_slice = match bytes::slice(addr_buf, 0, n) {
+        Some(v) => v,
+        None => return Err(net::Failed),
+    }
+    match Str::from_bytes(mut p, addr_slice) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(net::Failed),
+    }
+}
+
+fn handle_echo_stream(mut p: @stack, mut stream: net::TcpStream, timeout_ms: i64) -> Result[i64, net::NetError] ! Async, Net, Alloc(p) {
+    let delim = match Bytes::from_str(mut p, "\r\n") {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let frame = net::read_until(mut p, mut stream, delim, 64, timeout_ms).await?
+    let text = match Str::from_bytes(mut p, frame) {
+        Ok(s) => s,
+        Err(_) => return Err(net::Failed),
+    }
+    let trimmed = match str::strip_suffix(text, "\r\n") {
+        Some(s) => s,
+        None => return Err(net::Failed),
+    }
+    let payload = match str::strip_prefix(trimmed, "PING:") {
+        Some(s) => s,
+        None => return Err(net::Failed),
+    }
+    let mut w = match fmt::writer(mut p, 64) {
+        Ok(v) => v,
+        Err(_) => return Err(net::Failed),
+    }
+    if !w.write_str("PONG:") || !w.write_str(payload) || !w.write_str("\r\n") {
+        return Err(net::Failed)
+    }
+    net::send_all(mut stream, w.finish_view(), timeout_ms).await
+}
+
+fn echo_server_once(mut p: @stack, mut listener: net::TcpListener, timeout_ms: i64) -> Result[i64, net::NetError] ! Async, Net, Alloc(p) {
+    let mut stream = listener.accept(mut p, timeout_ms).await?
+    let res = handle_echo_stream(mut p, mut stream, timeout_ms).await
+    let closed = net::close_stream(move stream)
+    let sent = res?
+    if !closed {
+        return Err(net::Failed)
+    }
+    Ok(sent)
+}
+
+fn client_send_frame(mut p: @stack, mut stream: net::TcpStream, payload: Str, timeout_ms: i64) -> Result[i64, net::NetError] ! Async, Net, Alloc(p) {
+    let mut w = match fmt::writer(mut p, 64) {
+        Ok(v) => v,
+        Err(_) => return Err(net::Failed),
+    }
+    if !w.write_str("PING:") || !w.write_str(payload) || !w.write_str("\r\n") {
+        return Err(net::Failed)
+    }
+    let req_bytes = w.finish_view()
+    let _ = net::send_all(mut stream, req_bytes, timeout_ms).await?
+    let delim = match Bytes::from_str(mut p, "\r\n") {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let reply = net::read_until(mut p, mut stream, delim, 64, timeout_ms).await?
+    let prefix = match Bytes::from_str(mut p, "PONG:") {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    if !bytes::starts_with(reply, prefix) || !bytes::ends_with(reply, delim) {
+        return Err(net::Failed)
+    }
+    Ok(reply.len)
+}
+
+fn step_retry_budget(mut budget: RetryBudget) -> i64 {
+    if budget.attempts < 0 || budget.attempts >= budget.max_attempts || budget.max_attempts > 1_000 {
+        return 0
+    }
+    if budget.backoff_ms < 1 || budget.backoff_ms > budget.max_backoff_ms || budget.max_backoff_ms > 60_000 {
+        return 0
+    }
+    budget.record_failure()
+}
+
+fn retry_rpc_client(mut p: @stack, addr: Str, payload: Str, timeout_ms: i64, max_attempts: i64, base_backoff_ms: i64, max_backoff_ms: i64) -> Result[(i64, i64), net::NetError] ! Async, Clock, Net, Alloc(p) {
+    if max_attempts < 1 || max_attempts > 1_000 || base_backoff_ms < 1 || base_backoff_ms > max_backoff_ms || max_backoff_ms > 60_000 {
+        return Err(net::Failed)
+    }
+    if payload.len < 0 || payload.len > 57 {
+        return Err(net::Failed)
+    }
+    let req_len = bounded_frame_len(5 + payload.len, 2, 64)
+    if req_len == 0 {
+        return Err(net::Failed)
+    }
+    let mut budget = RetryBudget { attempts: 0, max_attempts: max_attempts, backoff_ms: base_backoff_ms, max_backoff_ms: max_backoff_ms }
+    while budget.attempts < budget.max_attempts {
+        match net::connect(mut p, addr, timeout_ms).await {
+            Ok(mut stream) => {
+                let res = client_send_frame(mut p, mut stream, payload, timeout_ms).await
+                let closed = net::close_stream(move stream)
+                let reply_len = res?
+                if !closed {
+                    return Err(net::Failed)
+                }
+                return Ok((budget.attempts + 1, reply_len))
+            },
+            Err(_) => {
+                let delay_ms = step_retry_budget(mut budget)
+                if delay_ms > 0 && budget.attempts < budget.max_attempts {
+                    if !clock::sleep_ms(delay_ms).await {
+                        return Err(net::Failed)
+                    }
+                }
+            },
+        }
+    }
+    Err(net::Failed)
+}
+
+fn run_rpc_with_listener(mut p: @stack, mut listener: net::TcpListener, payload: Str, inject_fault: bool, timeout_ms: i64) -> Result[RpcResult, net::NetError] ! Async, Clock, Net, Alloc(p) {
+    let addr = read_listener_addr(mut p, listener)?
+    if inject_fault && !net::fail_next(addr) {
+        return Err(net::Failed)
+    }
+    let (mut p_srv, mut p_cli) = match p.try_split(1536, 1536) {
+        Ok(pair) => pair,
+        Err(_) => return Err(net::Failed),
+    }
+    let mut tasks = TaskPool::fixed(2)
+    let (server_sent, cli_pair) = async scope(mut tasks) |s| {
+        let srv = s.spawn(echo_server_once(mut p_srv, mut listener, timeout_ms))
+        let cli = s.spawn(retry_rpc_client(mut p_cli, addr, payload, timeout_ms, 3, 10, 40))
+        s.try_join(srv, cli).await
+    }?
+    let (attempts, reply_len) = cli_pair
+    Ok(RpcResult { attempts: attempts, reply_len: reply_len, server_sent: server_sent })
+}
+
+pub fn run_framed_rpc(payload: Str, inject_fault: bool, timeout_ms: i64) -> Result[RpcResult, net::NetError] ! Async, Clock, Net {
+    let clamped_timeout = clamp_timeout_ms(timeout_ms, 5, 5_000)
+    pool p = StackPool::fixed(4096)
+    let mut listener = net::listen(mut p, "127.0.0.1:0")?
+    let res = run_rpc_with_listener(mut p, mut listener, payload, inject_fault, clamped_timeout).await
+    let closed = net::close_listener(move listener)
+    let outcome = res?
+    if !closed {
+        return Err(net::Failed)
+    }
+    Ok(outcome)
+}
+
+fn slow_udp_waiter(mut p: @stack, mut sock: net::UdpSocket, timeout_ms: i64) -> Result[i64, net::NetError] ! Async, Net, Alloc(p) {
+    let mut buf = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    net::recv_from(mut sock, mut buf, timeout_ms).await
+}
+
+fn send_udp_ping(mut p: @stack, mut tx: net::UdpSocket, target_addr: Str) -> Result[i64, net::NetError] ! Async, Net, Alloc(p) {
+    let ping = match Bytes::from_str(mut p, "HB") {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    net::send_to(mut tx, target_addr, ping, 20).await
+}
+
+fn failing_probe(mut p: @stack, target_addr: Str, delay_ms: i64) -> Result[i64, net::NetError] ! Async, Clock, Net, Alloc(p) {
+    if !clock::sleep_ms(delay_ms).await {
+        return Err(net::Failed)
+    }
+    let mut tx = net::udp_bind(mut p, "127.0.0.1:0")?
+    let res = send_udp_ping(mut p, mut tx, target_addr).await
+    let _ = net::close_udp(move tx)
+    res
+}
+
+fn run_cancelled_scope(mut p: @stack, mut udp_rx: net::UdpSocket) -> Result[(i64, i64), net::NetError] ! Async, Clock, Net, Alloc(p) {
+    let rx_addr = read_udp_addr(mut p, udp_rx)?
+    if !net::fail_next(rx_addr) {
+        return Err(net::TimedOut)
+    }
+    let (mut p_slow, mut p_fast) = match p.try_split(512, 512) {
+        Ok(pair) => pair,
+        Err(_) => return Err(net::TimedOut),
+    }
+    let mut tasks = TaskPool::fixed(2)
+    async scope(mut tasks) |s| {
+        let slow = s.spawn(slow_udp_waiter(mut p_slow, mut udp_rx, 500))
+        let fast = s.spawn(failing_probe(mut p_fast, rx_addr, 15))
+        s.try_join(slow, fast).await
+    }
+}
+
+@test
+fn unit_retry_budget_and_frame_bounds() {
+    assert_eq(clamp_timeout_ms(0, 5, 5_000), 5)
+    assert_eq(clamp_timeout_ms(250, 5, 5_000), 250)
+    assert_eq(clamp_timeout_ms(90_000, 5, 5_000), 5_000)
+    assert_eq(next_backoff_ms(10, 40), 20)
+    assert_eq(next_backoff_ms(25, 40), 40)
+    assert_eq(remaining_attempts(0, 3), 3)
+    assert_eq(remaining_attempts(2, 3), 1)
+    assert_eq(remaining_attempts(5, 3), 0)
+    assert_eq(bounded_frame_len(11, 2, 64), 13)
+    assert_eq(bounded_frame_len(62, 2, 64), 64)
+    assert_eq(bounded_frame_len(63, 2, 64), 0)
+    let mut b = RetryBudget { attempts: 0, max_attempts: 4, backoff_ms: 10, max_backoff_ms: 35 }
+    assert(b.can_retry())
+    assert_eq(b.record_failure(), 10)
+    assert_eq(b.record_failure(), 20)
+    assert_eq(b.record_failure(), 35)
+    assert_eq(b.record_failure(), 35)
+    assert(!b.can_retry())
+    assert_eq(remaining_attempts(b.attempts, b.max_attempts), 0)
+}
+
+@sim_test
+fn sim_tcp_fault_injection_and_retry() ! Async, Clock, Net {
+    let start = clock::now()
+    let outcome = match run_framed_rpc("health", true, 250).await {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Attempt 1 hits injected net::fail_next, sleeps 10ms, attempt 2 succeeds.
+    assert_eq(outcome.attempts, 2)
+    assert_eq(outcome.reply_len, 13)
+    assert_eq(outcome.server_sent, 13)
+    assert_eq(clock::elapsed(start, clock::now()).millis, 10)
+}
+
+@sim_test
+fn sim_structured_cancellation_and_reclaim() ! Async, Clock, Net {
+    let start = clock::now()
+    pool p = StackPool::fixed(2048)
+    let mut udp_rx = match net::udp_bind(mut p, "127.0.0.1:0") {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let cancelled = run_cancelled_scope(mut p, mut udp_rx).await
+    assert(net::close_udp(move udp_rx))
+    assert(match cancelled {
+        Err(net::Failed) => true,
+        _ => false,
+    })
+    // Eager sibling cancellation finishes at 15ms instead of waiting for the 500ms UDP timeout.
+    assert_eq(clock::elapsed(start, clock::now()).millis, 15)
+    // Pool and socket handles are cleanly reclaimed: a subsequent RPC succeeds cleanly.
+    let recovery = match run_framed_rpc("after-cancel", false, 200).await {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(recovery.attempts, 1)
+    assert_eq(recovery.reply_len, 19)
+}
+
+@sim_test
+fn sim_seeded_policy_properties() ! Async, Clock, Rand {
+    let backoff_prop = match testing::check_i64(64, 1, 40, |cur| {
+        let next = next_backoff_ms(cur, 40)
+        next >= cur && next <= 40
+    }) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(backoff_prop.passed && backoff_prop.cases_run == 64)
+    let frame_prop = match testing::check_pair_i64(64, 0, 128, 1, 8, |payload, delim| {
+        let len = bounded_frame_len(payload, delim, 64)
+        len >= 0 && len <= 64
+    }) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(frame_prop.passed && frame_prop.cases_run == 64)
+    // Deterministic shrinking locates the exact 62-byte payload cutoff for a 64-byte CRLF frame.
+    let threshold = match testing::check_i64(128, 0, 120, |payload| {
+        bounded_frame_len(payload, 2, 64) > 0
+    }) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!threshold.passed && threshold.shrunk_input == 63)
+    assert(clock::sleep_ms(threshold.failing_input).await)
+}
+
+pub fn main() -> i64 ! IO, Clock, Net, Async {
+    let start = clock::now()
+    let outcome = match run_framed_rpc("sim-client", false, 1_000).await {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = io::eprintln("sim_client: loopback RPC failed")
+            return 1
+        },
+    }
+    let elapsed_ms = clock::elapsed(start, clock::now()).millis
+    pool out_pool = StackPool::fixed(512)
+    let mut w = match fmt::writer(mut out_pool, 256) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let ok = w.write_str("sim_client ok: attempts=") && w.write_i64(outcome.attempts) && w.write_str(" reply_bytes=") && w.write_i64(outcome.reply_len) && w.write_str(" server_sent=") && w.write_i64(outcome.server_sent) && w.write_str(" elapsed_ms=") && w.write_i64(elapsed_ms) && w.write_byte(10)
+    if !ok {
+        return 1
+    }
+    if io::stdout(w.finish_view()) < 0 {
+        return 1
+    }
+    0
+}

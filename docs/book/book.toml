@@ -1,7 +1,7 @@
 [book]
 title = "The Trout Programming Language"
 authors = ["Trout Contributors"]
-description = "Trout by Example and Language Guide — zero-GC MVS, deterministic pools, explicit effects, and unforgeable formal contracts."
+description = "Learn Trout by example with memory pools, explicit effects, and contracts you can verify."
 language = "en"
 src = "src"
 

@@ -397,7 +397,8 @@ impl TroutDb {
         let mut h = Sha256::new();
         // v2 verdicts could omit preconditions on non-generic calls; v3 verdicts could
         // verify a spec impl against its own signature or a test member as a callee; v4
-        // keyed two impls of one spec for different types under one symbol.
+        // keyed two impls of one spec for different types under one symbol (#33), and v4
+        // verdicts could miss static, callback and pool preconditions (main #76).
         h.update(b"trout-sym-proof-v5\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");

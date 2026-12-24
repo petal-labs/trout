@@ -1,28 +1,40 @@
 # Introduction & Quick Start
 
-**Trout** is an agentic-first, zero-GC systems programming language built for both humans and AI coding agents. Every Trout program combines:
+Trout is a systems programming language that compiles to native code. You control how much memory a function can use and declare effects such as printing or reading a file. You can also write rules about the result and ask Trout to prove them before the program runs.
 
-- **Mutable Value Semantics (MVS):** No garbage collector and no reference lifetimes.
-- **Explicit deterministic pools (`@stack`):** Caller-budgeted memory with zero hidden heap allocations.
-- **Explicit algebraic effects (`! ...`):** Pure and deterministic by default; I/O, networking, filesystem, and OS memory are visible in every signature.
-- **Unforgeable formal contracts (`req`/`ens`/`inv`/`dec`):** Proved before codegen and checked by a zero-dependency proof kernel (`trout-kernel`).
+## Install Trout
 
-## Checking Your Environment
+Install **Clang** for native linking. On macOS it comes with the Xcode Command Line Tools. On Debian or Ubuntu, run `sudo apt-get install clang`. You can use Trout without installing Rust.
 
-After installing `trout` (via Homebrew `brew install petal-labs/tap/trout` or a GitHub release archive), verify your toolchain and install the pinned Tier 1 SMT solver (`cvc5 1.3.2`):
+Download the [release archive](https://github.com/petal-labs/trout/releases) for Linux x86-64 or macOS Apple Silicon and add its `bin` directory to your `PATH`. If you use Homebrew, run `brew install petal-labs/tap/trout` instead.
 
-```bash
+```sh
 trout --version
 trout doctor
-trout setup cvc5
-trout doctor --require-cvc5
 ```
 
-`trout setup cvc5` downloads the official pinned `cvc5 1.3.2` binary for Linux `x86_64` or macOS `arm64`, verifies its SHA-256 digest in-process, and installs it into `~/.trout/bin/cvc5`, where `trout` discovers it automatically.
+A warning about the optional `cvc5` solver is fine for this chapter. The [guide to contracts and Alethe](./formal-verification.md#what-alethe-does) explains when it helps.
 
-## Your First Verified Program
+## Your first project
 
-Scaffold a project with `trout new hello_trout`, or place the following program in `hello.tr`. Every Trout code block in this book is format-checked, formally verified, and executed in CI:
+```sh
+trout new hello_trout
+cd hello_trout
+trout fmt --check src/main.tr
+trout verify --manifest trout.toml
+trout test --manifest trout.toml
+trout run --manifest trout.toml
+trout build --manifest trout.toml --bin --release -o hello_trout
+./hello_trout
+```
+
+The starter project includes a program in `src/main.tr`, tests, and a project file called `trout.toml`. The program prints `hello_trout:100`.
+
+On the development branch, project commands find the nearest `trout.toml` automatically, so you can type `trout verify`, `trout test`, or `trout run`. Run `trout guide` to browse the offline guide and `trout --help` to see the available templates.
+
+## Try a single file
+
+Save this program as `hello.tr`. The `ens` line is a **contract**. It says the return value (`ret`) of `clamp_percent` must be between 0 and 100, inclusive.
 
 ```trout
 use std::fmt
@@ -58,12 +70,14 @@ pub fn main() -> i64 ! IO {
 }
 ```
 
-Run the complete edit-verify-test-build loop:
+The test checks three scores. `trout verify` proves the range holds for every `i64` input. `trout run` prints `score=100`.
 
-```bash
+```sh
 trout fmt --check hello.tr
 trout verify hello.tr
 trout test hello.tr
 trout run hello.tr
-trout build --bin --release --lto=thin -o hello hello.tr
+trout build --bin --release -o hello hello.tr
 ```
+
+Next, [write a contract and see what happens when it fails](./formal-verification.md).

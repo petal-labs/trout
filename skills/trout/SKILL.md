@@ -31,12 +31,21 @@ When `trout mcp` is connected, query semantic structure directly instead of grep
 6. **`trout_sim`** — Verify deterministic virtual-clock replay for a seed (`deterministic: true`, `leaked_handles: 0`).
 7. **`trout_spec_lock`** — Check transitive spec/ghost/trust hashes against an approved `baseline` `trout.lock.spec`.
 
-CLI equivalents when MCP is unavailable:
+From a package directory or any subdirectory, these commands use the nearest `trout.toml`. The manifest supplies the source set and executable entry point.
+
+```bash
+trout check
+trout verify
+trout test
+trout run
+```
+
+For automation, request JSON and strict verification. Use `--manifest path/to/trout.toml` to select a different project, or pass a `.tr` file to work on a standalone program.
 
 ```bash
 trout fmt --check src/*.tr
 trout check --json --manifest trout.toml
-trout verify --json --manifest trout.toml
+trout verify --strict --json --manifest trout.toml
 trout test --json --manifest trout.toml
 trout run --json --manifest trout.toml
 trout sim --seed 0xA1B2_C3D4 --json
@@ -75,6 +84,37 @@ pub fn split_and_spawn_pattern(
   - Saturating: `+|`, `-|`, `*|`
   - Checked: `+?`, `-?`, `*?`
 
+### Generic methods and standard modules
+
+Declare receiver type parameters on the implementation. A method can introduce additional type parameters of its own.
+
+```trout
+struct Slot[T] {
+    value: T,
+}
+
+impl[T] Slot[T] {
+    fn get(self) -> T {
+        self.value
+    }
+
+    fn put(mut self, value: T) {
+        self.value = value
+    }
+}
+```
+
+On a mutable local, `slot.put(value)` supplies the mutable receiver. Pass ordinary mutable arguments explicitly, as in `vec.as_slice(mut p)`. With `use std::collections as coll`, construct a `coll::vector[i64](mut p, capacity)` or `coll::hash_map[Str, i64](mut p, capacity)`, handle `Err(PoolFull)`, then call `vec.push(n)` or `map.get(key)` with inferred types.
+
+| Task | Standard modules and entry points |
+| --- | --- |
+| Inspect and transform data | `str` has UTF-8 views and cursors, `bytes` has endian reads/writes, and `fmt::Writer` offers bounded writes. Use `slice::fold`, `any`, or `all` for callbacks and `math` for deterministic float and integer helpers. |
+| Read or write records | `json::Value` has typed accessors and `json::JsonWriter` writes bounded output. `encoding` handles hex, Base64/Base64url, and CSV rows. `hash` exposes checksums and digests. |
+| Build a command-line program | `cli::parse_known` parses supplied arguments, `env` reads process state, and `path` joins or normalizes slash-separated paths. Use `io` for buffered streams and `fs` for file and directory operations. |
+| Coordinate and test effects | `net` provides TCP/UDP handles and framed reads. `clock` provides checked durations and virtual sleep. Use `rand` and `testing::check_i64`, `check_pair_i64`, or `check_bytes` in seeded simulations. |
+
+The book includes executable examples with the constructor signatures, error handling, and pool arguments. [Standard Library by Example](../../docs/book/src/standard-library.md)
+
 ---
 
 ## 3. Deterministic `@stack` Pool Budgeting & Regions
@@ -96,7 +136,9 @@ All dynamic memory lives in explicit, region-scoped pools.
 
 ## 4. Writing Provable Contracts Without Fighting the Verifier
 
-Trout reports **3-valued verdicts**: `proven` (kernel-checked), `refuted` (counterexample), or `unknown` (solver limit — never treated as proven).
+Each generated obligation has a verdict of `proven`, `refuted` (validated counterexample), or `unknown`. In the generated API, `✓ proven (N)` counts discharged obligations. The CLI displays `checked (0 obligations)` when it generated none for a symbol. For example, inspect `slice::find` for its index and value guarantees. A caller can have zero obligations even when a helper it calls proves a property.
+
+Use `trout verify --strict --json` and read `has_obligations`, `obligation_count`, and the individual `obligations` alongside the symbol's status. Report symbols with and without obligations separately. Strict verification fails on an unknown or refuted obligation.
 
 ### Contract Rules That Verify Smoothly
 
@@ -206,6 +248,6 @@ Before declaring any Trout change complete, confirm every gate passes:
 
 - [ ] `trout_fmt` (`check: true`) reports `formatted_ok: true`.
 - [ ] `trout_check` (`strict: true`) reports `0` diagnostics.
-- [ ] `trout_verify` reports `proven` on every modified/added verified function.
+- [ ] Strict verification passes. Report the obligation counts for changed symbols and identify the contract each claimed guarantee comes from.
 - [ ] `trout_test` passes all `@test` and `@sim_test` cases with `0` failures.
 - [ ] `trout_spec_lock` reports `0` violations against any approved `trout.lock.spec` baseline.

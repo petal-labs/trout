@@ -71,41 +71,51 @@ fn visit(e: &Expr, f: &mut impl FnMut(&Expr)) {
     }
 }
 
-pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &BTreeMap<String, &FnDecl>) -> bool {
+fn matches_callee(
+    callee: &Expr,
+    callees: &Callees<'_>,
+    check: impl Fn(&Callee<'_>) -> bool,
+) -> bool {
+    let (target, _) = super::specialize::call_target(callee);
+    match &target.kind {
+        ExprKind::Field { name, target } => {
+            callees
+                .methods
+                .values()
+                .any(|f| f.sig.name == *name && check(f))
+                || direct_call_name(target)
+                    .and_then(|base| callees.direct.get(&format!("{base}::{name}")))
+                    .is_some_and(&check)
+        }
+        _ => direct_call_name(target)
+            .and_then(|name| callees.get(&name).or_else(|| callees.methods.get(&name)))
+            .is_some_and(check),
+    }
+}
+
+pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &Callees<'_>) -> bool {
     let mut needs = false;
     let mut index = false;
+    let has_ens = sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
     visit_block(&decl.body, &mut |e| match &e.kind {
         ExprKind::For { contracts, .. } | ExprKind::While { contracts, .. } => {
-            needs |=
-                !contracts.is_empty() || sig.contracts.iter().any(|c| c.kind == ContractKind::Ens)
+            needs |= !contracts.is_empty() || has_ens;
+        }
+        ExprKind::Match { .. }
+        | ExprKind::Cast { .. }
+        | ExprKind::Binary {
+            op: BinOp::Div | BinOp::Rem,
+            ..
+        } => {
+            // Leave effectful postconditions to their dedicated proof paths.
+            needs |= sig.effects.is_empty() && has_ens;
         }
         ExprKind::Bracket { .. } => index = true,
-        ExprKind::Call { callee, .. } => match &callee.kind {
-            ExprKind::Bracket { target, .. } => {
-                needs |= match &target.kind {
-                    ExprKind::Ident(n) => callees
-                        .get(n)
-                        .is_some_and(|f| !f.sig.generics.is_empty() && !f.sig.contracts.is_empty()),
-                    ExprKind::Field { name, .. } => callees.values().any(|f| {
-                        f.sig.name == *name
-                            && !f.sig.generics.is_empty()
-                            && !f.sig.contracts.is_empty()
-                    }),
-                    _ => false,
-                }
-            }
-            ExprKind::Ident(n) => {
-                needs |= callees
-                    .get(n)
-                    .is_some_and(|f| !f.sig.generics.is_empty() && !f.sig.contracts.is_empty())
-            }
-            ExprKind::Field { name, .. } => {
-                needs |= callees.values().any(|f| {
-                    f.sig.name == *name && !f.sig.generics.is_empty() && !f.sig.contracts.is_empty()
-                })
-            }
-            _ => {}
-        },
+        ExprKind::Call { callee, .. } => {
+            needs |= matches_callee(callee, callees, |f| {
+                !f.sig.generics.is_empty() && (!f.sig.contracts.is_empty() || !f.inline.is_empty())
+            });
+        }
         _ => {}
     });
     for c in &sig.contracts {
@@ -123,10 +133,11 @@ pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &BTreeMap<String, &Fn
 /// with no other obligations need not model unrelated code after that point.
 pub(crate) fn call_prefix<'a>(
     body: &'a Block,
-    callees: &BTreeMap<String, &FnDecl>,
+    callees: &Callees<'_>,
 ) -> Option<(&'a [Stmt], Option<&'a Expr>)> {
     let needs = |e: &Expr| contains_required_call(e, callees);
-    if body.tail.as_deref().is_some_and(needs) {
+    // A local alias may be invoked anywhere after the binding.
+    if binds_function(body, callees) || body.tail.as_deref().is_some_and(needs) {
         return Some((&body.stmts, body.tail.as_deref()));
     }
     body.stmts
@@ -140,34 +151,69 @@ pub(crate) fn call_prefix<'a>(
         .map(|i| (&body.stmts[..=i], None))
 }
 
-fn has_precondition(f: &FnDecl) -> bool {
-    f.sig.contracts.iter().any(|c| {
-        if c.kind != ContractKind::Req {
-            return false;
+fn has_precondition(f: &Callee<'_>) -> bool {
+    f.requirements().next().is_some()
+}
+
+fn contracted_function(expr: &Expr, callees: &Callees<'_>) -> bool {
+    // A computed function value may carry a requirement even when the
+    // invocation itself only names a local. Keep unresolved targets unknown.
+    let check = |e: &Expr| contracted_function(e, callees);
+    match &unwrap_grouped(expr).kind {
+        ExprKind::Block(b) => b.tail.as_deref().is_some_and(check),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            then_branch.tail.as_deref().is_some_and(check)
+                || else_branch.as_deref().is_some_and(check)
         }
-        // Capacity requirements have a separate proof pass.
-        !matches!(&c.expr.kind,
-            ExprKind::Binary { op: BinOp::Ge | BinOp::Gt, lhs, .. }
-                if crate::is_pool_remaining_call(lhs))
+        ExprKind::Match { arms, .. } => arms.iter().any(|a| check(&a.body)),
+        ExprKind::Call { callee, .. } => matches_callee(callee, callees, |f| {
+            matches!(
+                f.sig.ret_type.as_ref().map(|t| &t.kind),
+                Some(TypeKind::Fn { .. })
+            )
+        }),
+        _ => direct_call_name(expr)
+            .and_then(|name| callees.get(&name))
+            .is_some_and(has_precondition),
+    }
+}
+
+fn binds_function(body: &Block, callees: &Callees<'_>) -> bool {
+    body.stmts.iter().any(|st| match &st.kind {
+        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => {
+            contracted_function(value, callees)
+                || matches!(&unwrap_grouped(value).kind, ExprKind::Closure { body, .. } if contains_required_call(body, callees))
+        }
+        _ => false,
     })
 }
 
-fn contains_required_call(expr: &Expr, callees: &BTreeMap<String, &FnDecl>) -> bool {
+fn contains_required_call(expr: &Expr, callees: &Callees<'_>) -> bool {
     let mut found = false;
     // Use the full syntax walker: an ordinary call can be nested in a cast,
     // an output argument, a match arm, or any other executable expression.
     trout_syntax::visit::expr(expr, &mut |e| {
-        let ExprKind::Call { callee, .. } = &e.kind else {
+        let ExprKind::Call { callee, args } = &e.kind else {
+            if let ExprKind::Block(b)
+            | ExprKind::If { then_branch: b, .. }
+            | ExprKind::While { body: b, .. }
+            | ExprKind::For { body: b, .. } = &e.kind
+            {
+                found |= binds_function(b, callees);
+            }
             return;
         };
         let (target, _) = super::specialize::call_target(callee);
-        found |= match &target.kind {
-            ExprKind::Ident(n) => callees.get(n).copied().is_some_and(has_precondition),
-            ExprKind::Field { name, .. } => callees
-                .values()
-                .any(|f| f.sig.name == *name && has_precondition(f)),
-            _ => false,
-        };
+        found |= matches!(&target.kind, ExprKind::Field { name, .. } if name == "alloc_slice" || name == "alloc")
+            || matches_callee(callee, callees, has_precondition)
+            || contracted_function(target, callees)
+            || args
+                .iter()
+                .any(|arg| contracted_function(&arg.expr, callees));
     });
     found
 }
@@ -199,7 +245,7 @@ impl Engine<'_> {
                 }
                 match &st.kind {
                     StmtKind::Expr(e) => out.extend(self.step(s, e, false)?),
-                    StmtKind::Pool { value, .. } if self.calls_only => {
+                    StmtKind::Pool { name, value } => {
                         let ExprKind::Call { callee, args } = &value.kind else {
                             return None;
                         };
@@ -207,9 +253,14 @@ impl Engine<'_> {
                         {
                             return None;
                         }
-                        for arg in args {
-                            self.eval(&mut s, &arg.expr)?;
+                        let [cap] = args.as_slice() else {
+                            return None;
+                        };
+                        let available = self.eval(&mut s, &cap.expr)?;
+                        if s.pools.insert(name.clone(), available).is_some() {
+                            return None;
                         }
+                        locals.insert(name.clone());
                         out.push(s);
                     }
                     StmtKind::Let {
@@ -236,7 +287,7 @@ impl Engine<'_> {
                             s.env.insert(n.clone(), v);
                             locals.insert(n.clone());
                         } else if matches!(pattern, Pattern::Wildcard(_)) {
-                            self.linear(&mut s, value)?;
+                            self.discard(&mut s, value)?;
                         } else {
                             return None;
                         }
@@ -257,19 +308,18 @@ impl Engine<'_> {
                                 AssignOp::StarEq => self.linear(&mut s, target)?.mul(&rhs)?,
                                 _ => return None,
                             };
-                            if *op != AssignOp::Eq && self.checked_arithmetic {
-                                self.check_machine_range(&s, &v, target, value.span)?;
+                            if *op != AssignOp::Eq {
+                                self.check_machine_range(&s, &v, target, target.span)?;
                             }
-                            let prefix = format!("{name}__");
+                            let prefix = format!("{name}.");
                             s.env.retain(|key, _| !key.starts_with(&prefix));
-                            if s.arrays.contains_key(&name) {
+                            if s.arrays.contains_key(&name) || s.callbacks.contains_key(&name) {
                                 return None;
                             }
                             s.env.insert(name, v);
                         }
                         out.push(s);
                     }
-                    _ => return None,
                 }
             }
             if out.len() > MAX_PATHS {
@@ -288,21 +338,41 @@ impl Engine<'_> {
             for n in &locals {
                 s.env.remove(n);
                 s.types.remove(n);
+                s.callbacks.remove(n);
+                s.pools.remove(n);
                 s.arrays.remove(n);
                 s.types.remove(&format!("{n}[]"));
-                let prefix = format!("{n}__");
+                let prefix = format!("{n}.");
                 s.env.retain(|k, _| !k.starts_with(&prefix));
             }
         }
         Some(paths)
     }
 
-    fn binding(&mut self, s: &mut State, name: &str, value: &Expr) -> Option<LinExpr> {
+    pub(super) fn binding(&mut self, s: &mut State, name: &str, value: &Expr) -> Option<LinExpr> {
+        if let Some(target) = self.known_function(s, value) {
+            s.callbacks.insert(name.into(), target);
+            return Some(self.fresh());
+        }
+        if let ExprKind::ArrayLit(values) = &value.kind {
+            self.serial += 1;
+            let id = self.serial;
+            for (i, value) in values.iter().enumerate() {
+                let v = self.eval(s, value)?;
+                self.selects.push((id, LinExpr::from_const(i as i128), v));
+            }
+            s.arrays.insert(name.into(), id);
+            s.env.insert(
+                format!("{name}.len"),
+                LinExpr::from_const(values.len() as i128),
+            );
+            return Some(self.fresh());
+        }
         if let ExprKind::StructLit { path, fields } = &value.kind {
             s.types.insert(name.into(), path.last_ident().into());
             for field in fields {
                 let v = self.eval(s, &field.value)?;
-                s.env.insert(format!("{name}__{}", field.name), v);
+                s.env.insert(format!("{name}.{}", field.name), v);
             }
             return Some(self.fresh());
         }
@@ -313,35 +383,54 @@ impl Engine<'_> {
         };
         if let ExprKind::Closure { body, .. } = &inner.kind {
             // The closure's invocation environment is not modeled here.
-            if contains_required_call(body, &self.callees) {
+            if contains_required_call(body, self.callees) {
                 return None;
             }
             s.types.insert(name.into(), "closure".into());
             return Some(self.fresh());
         }
         if let ExprKind::Call { callee, args } = &inner.kind {
-            let target = match &callee.kind {
-                ExprKind::Bracket { target, .. } => target.as_ref(),
-                _ => callee,
-            };
-            if let ExprKind::Field { name: method, .. } = &target.kind
+            let (target, items) = super::specialize::call_target(callee);
+            if let ExprKind::Field {
+                name: method,
+                target: recv,
+            } = &target.kind
                 && matches!(method.as_str(), "alloc_slice" | "try_alloc_slice")
+                && !self.has_method(s, recv, method)
             {
-                let len = self.linear(s, &args.first()?.expr)?;
-                self.linear(s, &args.get(1)?.expr)?;
+                let [count, init] = args.as_slice() else {
+                    return None;
+                };
+                let len = self.eval(s, &count.expr)?;
+                self.eval(s, &init.expr)?;
+                let pool = expr_place_key(recv)?;
+                if method == "alloc_slice" {
+                    self.allocate(s, &pool, items, &len, inner.span)?;
+                } else if s.pools.contains_key(&pool) {
+                    s.pools.insert(pool, self.fresh());
+                }
                 // The continuing arm of a fallible allocation owns precisely len elements.
                 // An early Err must still establish any postcondition.
                 if matches!(value.kind, ExprKind::Try(_)) && self.has_ens {
                     return None;
                 }
                 assume(s, &le(&LinExpr::from_const(0), &len)?)?;
-                s.env.insert(format!("{name}__len"), len);
+                s.env.insert(format!("{name}.len"), len);
                 self.serial += 1;
                 s.arrays.insert(name.into(), self.serial);
                 return Some(self.fresh());
             }
         }
         self.eval(s, value)
+    }
+
+    // Conditions run on the machine. Invariants and other specification
+    // expressions use mathematical integers and must not inherit this flag.
+    fn condition(&mut self, s: &mut State, e: &Expr) -> Option<Formula> {
+        let was = std::mem::replace(&mut self.executable, true);
+        let result = self.formula(s, e);
+        self.executable = was;
+        result
     }
 
     fn step(&mut self, mut s: State, e: &Expr, returns: bool) -> Option<Vec<State>> {
@@ -360,7 +449,25 @@ impl Engine<'_> {
                 contracts,
                 body,
             } => {
+                let was = std::mem::replace(&mut self.executable, true);
                 let (lo, hi) = self.range(&mut s, iter)?;
+                self.executable = was;
+                if s.env.contains_key(var) {
+                    return None;
+                }
+                // For small literal ranges, keep the exact state between iterations.
+                // Annotated loops still need induction over their declared invariants.
+                if contracts.is_empty()
+                    && self.checked_arithmetic
+                    && let (Some(a), Some(b)) = (lo.as_const(), hi.as_const())
+                    && a.den == 1
+                    && b.den == 1
+                    && let Ok(count) = usize::try_from(b.num.checked_sub(a.num)?.max(0))
+                    && count <= self.iterations_left
+                {
+                    self.iterations_left -= count;
+                    return self.fixed_range(s, var, a.num..b.num, body);
+                }
                 s.env.insert(var.clone(), lo.clone());
                 s.types.insert(var.clone(), "i64".into());
                 let mut empty = s.clone();
@@ -379,12 +486,39 @@ impl Engine<'_> {
                 Some(paths)
             }
             ExprKind::Block(b) => self.block(b, vec![s], returns),
+            ExprKind::Match { scrutinee, arms } => {
+                let value = self.eval(&mut s, scrutinee)?;
+                let mut out = Vec::new();
+                for arm in arms {
+                    let n = match &arm.pattern {
+                        Pattern::IntLit(n, _) => n.replace('_', "").parse::<i128>().ok()?,
+                        Pattern::BoolLit(b, _) => i128::from(*b),
+                        Pattern::Wildcard(_) => {
+                            out.extend(self.step(s, &arm.body, returns)?);
+                            return (out.len() <= MAX_PATHS).then_some(out);
+                        }
+                        _ => return None,
+                    };
+                    let lit = LinExpr::from_const(n);
+                    let mut hit = s.clone();
+                    assume(&mut hit, &dnf_and(&le(&value, &lit)?, &le(&lit, &value)?)?)?;
+                    out.extend(self.step(hit, &arm.body, returns)?);
+                    if out.len() > MAX_PATHS {
+                        return None;
+                    }
+                    // Only paths missed by earlier arms reach the next pattern.
+                    assume(&mut s, &either(lt(&value, &lit)?, lt(&lit, &value)?)?)?;
+                }
+                // An uncovered case must never silently disappear.
+                self.prove(&s, &vec![], "match_exhaustive", e.span)?;
+                Some(out)
+            }
             ExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                let f = self.formula(&mut s, cond)?;
+                let f = self.condition(&mut s, cond)?;
                 let mut yes = s.clone();
                 assume(&mut yes, &f)?;
                 let mut out = self.block(then_branch, vec![yes], returns)?;
@@ -413,13 +547,69 @@ impl Engine<'_> {
                 Some(vec![s])
             }
             _ => {
-                let v = self.eval(&mut s, e)?;
                 if returns {
-                    s.control = Control::Return(v);
+                    s.control = Control::Return(self.eval(&mut s, e)?);
+                } else {
+                    self.discard(&mut s, e)?;
                 }
                 Some(vec![s])
             }
         }
+    }
+
+    fn fixed_range(
+        &mut self,
+        mut s: State,
+        var: &str,
+        range: std::ops::Range<i128>,
+        body: &Block,
+    ) -> Option<Vec<State>> {
+        s.types.insert(var.into(), "i64".into());
+        let mut active = vec![s];
+        let mut exits = Vec::new();
+        for i in range {
+            if active.is_empty() {
+                break;
+            }
+            for path in &mut active {
+                path.env.insert(var.into(), LinExpr::from_const(i));
+            }
+            let paths = self.block(body, active, false)?;
+            active = Vec::new();
+            for mut path in paths {
+                // Drop only branches contradicted by constant comparisons.
+                path.guards.retain(|row| {
+                    row.iter().all(|a| {
+                        a.lhs
+                            .as_const()
+                            .is_none_or(|v| v.is_neg() || (!a.strict && v.is_zero()))
+                    })
+                });
+                if path.guards.is_empty() {
+                    continue;
+                }
+                match path.control {
+                    Control::Return(_) => exits.push(path),
+                    Control::Break => {
+                        path.control = Control::Next;
+                        exits.push(path);
+                    }
+                    Control::Next | Control::Continue => {
+                        path.control = Control::Next;
+                        active.push(path);
+                    }
+                }
+            }
+            if active.len() + exits.len() > MAX_PATHS {
+                return None;
+            }
+        }
+        exits.extend(active);
+        for path in &mut exits {
+            path.env.remove(var);
+            path.types.remove(var);
+        }
+        Some(exits)
     }
 
     pub(super) fn havoc_arrays(&mut self, s: &mut State) {
@@ -458,28 +648,39 @@ impl Engine<'_> {
         modifications(body, &mut modified)?;
         // A method can update its receiver without an assignment in the caller.
         // Forget fields that may have changed on an earlier iteration.
-        if self.calls_only {
-            let mut receiver = |e: &Expr| {
-                if let ExprKind::Call { callee, .. } = &e.kind
-                    && let ExprKind::Field { target, .. } =
-                        &super::specialize::call_target(callee).0.kind
-                    && let Some(key) = expr_place_key(target)
+        let mut effects = |e: &Expr| {
+            let ExprKind::Call { callee, args } = &e.kind else {
+                return;
+            };
+            if let ExprKind::Field { target, name } = &super::specialize::call_target(callee).0.kind
+                && let Some(key) = expr_place_key(target)
+                && (self.has_method(&s, target, name)
+                    || (s.pools.contains_key(&key) && name != "remaining"))
+            {
+                modified.insert(key);
+            }
+            for arg in args {
+                if arg.mode == ParamMode::Mut
+                    && let Some(key) = expr_place_key(&arg.expr)
                 {
                     modified.insert(key);
                 }
-            };
-            trout_syntax::visit::block(body, &mut receiver);
-            if let Some(cond) = cond {
-                trout_syntax::visit::expr(cond, &mut receiver);
             }
+        };
+        trout_syntax::visit::block(body, &mut effects);
+        if let Some(cond) = cond {
+            trout_syntax::visit::expr(cond, &mut effects);
         }
         if modified.iter().any(|k| s.arrays.contains_key(k)) {
             self.havoc_arrays(&mut s);
         }
         for k in modified {
-            let prefix = format!("{k}__");
+            if s.pools.contains_key(&k) {
+                s.pools.insert(k.clone(), self.fresh());
+            }
+            let prefix = format!("{k}.");
             s.env.retain(|p, _| {
-                !p.starts_with(&prefix) || (s.arrays.contains_key(&k) && p == &format!("{k}__len"))
+                !p.starts_with(&prefix) || (s.arrays.contains_key(&k) && p == &format!("{k}.len"))
             });
             let fresh = self.fresh();
             if let Some(r) = s.types.get(&k).and_then(|ty| integer_range(&fresh, ty)) {
@@ -496,7 +697,7 @@ impl Engine<'_> {
             self.premise(&mut s, &c.expr)?;
         }
         let test = if let Some(e) = cond {
-            self.formula(&mut s, e)?
+            self.condition(&mut s, e)?
         } else {
             let (v, _, hi) = interval.as_ref()?;
             lt(s.env.get(*v)?, hi)?

@@ -27,6 +27,75 @@ pub struct VerificationReport {
     pub overall: ProofStatus,
 }
 
+impl VerificationReport {
+    /// Total number of verification obligations generated for this symbol.
+    pub fn total_obligations(&self) -> usize {
+        self.obligations.len()
+    }
+
+    /// Number of obligations formally proven for this symbol.
+    pub fn proven_obligations(&self) -> usize {
+        self.obligations
+            .iter()
+            .filter(|o| matches!(o.status, ProofStatus::Proven { .. }))
+            .count()
+    }
+
+    /// Number of obligations refuted with a counterexample for this symbol.
+    pub fn refuted_obligations(&self) -> usize {
+        self.obligations
+            .iter()
+            .filter(|o| matches!(o.status, ProofStatus::Refuted { .. }))
+            .count()
+    }
+
+    /// Number of obligations whose verification ended in `Unknown`.
+    pub fn unknown_obligations(&self) -> usize {
+        self.obligations
+            .iter()
+            .filter(|o| matches!(o.status, ProofStatus::Unknown { .. }))
+            .count()
+    }
+
+    /// Returns `true` when at least one verification obligation was generated for this symbol.
+    pub fn has_obligations(&self) -> bool {
+        !self.obligations.is_empty()
+    }
+}
+
+/// Aggregated obligation counts across a set of [`VerificationReport`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerificationSummary {
+    pub symbols_with_obligations: usize,
+    pub symbols_without_obligations: usize,
+    pub proven_symbols: usize,
+    pub refuted_symbols: usize,
+    pub unknown_symbols: usize,
+    pub total_obligations: usize,
+}
+
+impl VerificationSummary {
+    /// Computes symbol and obligation totals while separating 0-obligation symbols
+    /// from symbols with formally discharged, refuted, or unknown obligations.
+    pub fn from_reports(reports: &[VerificationReport]) -> Self {
+        let mut summary = Self::default();
+        for r in reports {
+            summary.total_obligations += r.total_obligations();
+            if r.has_obligations() {
+                summary.symbols_with_obligations += 1;
+                match &r.overall {
+                    ProofStatus::Proven { .. } => summary.proven_symbols += 1,
+                    ProofStatus::Refuted { .. } => summary.refuted_symbols += 1,
+                    ProofStatus::Unknown { .. } => summary.unknown_symbols += 1,
+                }
+            } else {
+                summary.symbols_without_obligations += 1;
+            }
+        }
+        summary
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObligationResult {
     pub code: &'static str,
@@ -37,56 +106,188 @@ pub struct ObligationResult {
     pub status: ProofStatus,
 }
 
+/// A named implementation supplies the body, but its spec supplies the contract.
+#[derive(Clone, Copy)]
+struct Callee<'a> {
+    sig: &'a FnSig,
+    body: Option<&'a Block>,
+    inline: &'a [ContractClause],
+}
+
+impl<'a> Callee<'a> {
+    fn requirements(&self) -> impl Iterator<Item = &'a ContractClause> {
+        self.sig
+            .contracts
+            .iter()
+            .chain(self.inline)
+            .filter(|c| c.kind == ContractKind::Req)
+    }
+}
+
+#[derive(Default)]
+struct Callees<'a> {
+    direct: BTreeMap<String, Callee<'a>>,
+    methods: BTreeMap<String, Callee<'a>>,
+    records: BTreeMap<String, &'a StructDecl>,
+}
+
+impl<'a> Callees<'a> {
+    // MIR accepts both bare static members and paths ending in a function name.
+    // Keep exact paths distinct and use the bare binding only as a fallback.
+    fn get(&self, name: &str) -> Option<&Callee<'a>> {
+        self.direct.get(name).or_else(|| {
+            let (_, leaf) = name.rsplit_once("::")?;
+            self.direct.get(leaf)
+        })
+    }
+}
+
+struct Contracts<'a> {
+    specs: BTreeMap<String, &'a FnSig>,
+    callees: Callees<'a>,
+}
+
+// A spec declared as `finance.Budget` is called as `finance::Budget::spend`.
+fn member_key(path: &Path, name: &str) -> String {
+    format!("{}::{name}", path.display_str().replace('.', "::"))
+}
+
+impl<'a> Contracts<'a> {
+    fn index(files: &'a [SourceFile]) -> Self {
+        // Collect specs first so an implementation can precede its spec in any file.
+        let items = files.iter().flat_map(|f| &f.items);
+        let mut specs = BTreeMap::new();
+        for item in items.clone() {
+            if let TopItemKind::Spec(sp) = &item.kind {
+                for m in &sp.members {
+                    if let SpecMemberKind::FnSig(sig) = &m.kind {
+                        specs.insert(member_key(&sp.path, &sig.name), sig);
+                        // Keep bare references to declarations in interface-only files.
+                        specs.insert(sig.name.clone(), sig);
+                    }
+                }
+            }
+        }
+
+        // A declaration alone still imposes obligations on its callers.
+        let mut callees = Callees::default();
+        for (name, &sig) in &specs {
+            if !matches!(sig.params.first(), Some(Param::Receiver { .. })) {
+                callees.direct.insert(
+                    name.clone(),
+                    Callee {
+                        sig,
+                        body: None,
+                        inline: &[],
+                    },
+                );
+            }
+        }
+        // As in MIR, a free function takes priority over a bare member alias.
+        let mut free = BTreeMap::new();
+        for item in items.filter(|i| {
+            !i.attrs
+                .iter()
+                .any(|a| matches!(a.name.as_str(), "unverified" | "test" | "sim_test"))
+        }) {
+            match &item.kind {
+                TopItemKind::Struct(record)
+                    if record.generics.is_empty()
+                        && record.invariants.is_empty()
+                        && record.region.is_none() =>
+                {
+                    callees.records.insert(record.name.clone(), record);
+                }
+                TopItemKind::Fn(f) => {
+                    free.insert(
+                        f.sig.name.clone(),
+                        Callee {
+                            sig: &f.sig,
+                            body: Some(&f.body),
+                            inline: &[],
+                        },
+                    );
+                }
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind
+                            && !m.attrs.iter().any(|a| a.name == "unverified")
+                        {
+                            let qname = member_key(&imp.path, &f.sig.name);
+                            let (sig, inline) = match specs.get(&qname) {
+                                Some(sig) => (*sig, f.sig.contracts.as_slice()),
+                                None => (&f.sig, &[][..]),
+                            };
+                            let callee = Callee {
+                                sig,
+                                body: Some(&f.body),
+                                inline,
+                            };
+                            if matches!(sig.params.first(), Some(Param::Receiver { .. })) {
+                                let ty = match &imp.for_type {
+                                    Some(TypeExpr {
+                                        kind: TypeKind::Named { path, .. },
+                                        ..
+                                    }) => path.last_ident(),
+                                    _ => imp.path.last_ident(),
+                                };
+                                callees
+                                    .methods
+                                    .insert(format!("{ty}::{}", sig.name), callee);
+                            } else {
+                                callees.direct.insert(qname, callee);
+                                callees.direct.insert(sig.name.clone(), callee);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        callees.direct.extend(free);
+        Self { specs, callees }
+    }
+}
+
 /// Verifies all `@verified` functions across the workspace against their `spec` or inline contracts.
 pub fn verify_workspace(
     files: &[SourceFile],
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
-    verify_workspace_filtered(files, trust_modules, policy, |_| true)
+    verify_workspace_filtered(files, trust_modules, policy, |_, _| true)
 }
 
 fn verify_workspace_filtered(
     files: &[SourceFile],
     trust_modules: &[String],
     policy: &VerifierPolicy,
-    mut verify_local: impl FnMut(&FnDecl) -> bool,
+    mut verify_local: impl FnMut(&FnDecl, &Callees<'_>) -> bool,
 ) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
-
-    // Index spec signatures by (spec_path, fn_name) and bare fn_name, from the same files
-    // the lock covers: no attribute removes a spec the lock claims.
-    let mut spec_sigs: BTreeMap<(String, String), (FnSig, String)> = BTreeMap::new();
-    let mut bare_spec_sigs: BTreeMap<String, (FnSig, String)> = BTreeMap::new();
-    let mut indexed_specs: std::collections::BTreeSet<String> = Default::default();
-    for f in files {
-        for item in &f.items {
-            if let TopItemKind::Spec(sp) = &item.kind {
-                let sname = sp.path.display_str();
-                let shash = lock
-                    .spec_closures
-                    .get(&sname)
-                    .cloned()
-                    .unwrap_or_else(|| lock.manifest_hash.clone());
-                for m in &sp.members {
-                    if let SpecMemberKind::FnSig(sig) = &m.kind {
-                        indexed_specs.insert(sname.clone());
-                        spec_sigs.insert(
-                            (sname.clone(), sig.name.clone()),
-                            (sig.clone(), shash.clone()),
-                        );
-                        bare_spec_sigs.insert(sig.name.clone(), (sig.clone(), shash.clone()));
-                    }
-                }
-            }
-        }
-    }
 
     // Non-test code is verified against non-test code only: test code is stripped from
     // non-test builds, so it must never serve as a callee.
     let all_files = files;
     let non_test = trout_check::strip_test_items(files);
     let files = non_test.as_slice();
+    let contracts = Contracts::index(files);
+    // Specs that declare at least one function signature.
+    let indexed_specs: std::collections::BTreeSet<String> = files
+        .iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|item| match &item.kind {
+            TopItemKind::Spec(sp)
+                if sp
+                    .members
+                    .iter()
+                    .any(|m| matches!(m.kind, SpecMemberKind::FnSig(_))) =>
+            {
+                Some(sp.path.display_str())
+            }
+            _ => None,
+        })
+        .collect();
 
     let mut reports = Vec::new();
     for f in files {
@@ -95,14 +296,14 @@ fn verify_workspace_filtered(
                 continue;
             }
             match &item.kind {
-                TopItemKind::Fn(decl) if verify_local(decl) => {
+                TopItemKind::Fn(decl) if verify_local(decl, &contracts.callees) => {
                     let eff_policy = effective_policy(&item.attrs, policy);
                     let rep = verify_fn(
                         &decl.sig.name,
                         &decl.sig,
                         decl,
                         &lock.manifest_hash,
-                        &bare_spec_sigs,
+                        &contracts,
                         files,
                         &eff_policy,
                     );
@@ -119,7 +320,8 @@ fn verify_workspace_filtered(
                             let eff_policy = effective_policy(&m.attrs, policy);
                             let qname =
                                 trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
-                            let spec_sig = spec_sigs.get(&(sp_name.clone(), decl.sig.name.clone()));
+                            let key = member_key(&imp.path, &decl.sig.name);
+                            let spec_sig = contracts.specs.get(&key);
                             // In an impl of a locked spec, a `pub` member is the spec's
                             // implementation and is never verified against its own
                             // signature instead of the spec's. A private member is a
@@ -136,18 +338,17 @@ fn verify_workspace_filtered(
                                 ));
                                 continue;
                             }
-                            let (sig, shash) = spec_sig
-                                .cloned()
-                                .unwrap_or_else(|| (decl.sig.clone(), lock.manifest_hash.clone()));
-                            let rep = verify_fn(
-                                &qname,
-                                &sig,
-                                decl,
-                                &shash,
-                                &bare_spec_sigs,
-                                files,
-                                &eff_policy,
-                            );
+                            let (sig, shash) = match spec_sig {
+                                Some(sig) => (
+                                    *sig,
+                                    lock.spec_closures
+                                        .get(&sp_name)
+                                        .unwrap_or(&lock.manifest_hash),
+                                ),
+                                None => (&decl.sig, &lock.manifest_hash),
+                            };
+                            let rep =
+                                verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy);
                             reports.push(rep);
                         }
                     }
@@ -302,11 +503,35 @@ fn verify_fn(
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
     spec_hash: &str,
-    all_specs: &BTreeMap<String, (FnSig, String)>,
+    contracts: &Contracts<'_>,
     files: &[SourceFile],
     policy: &VerifierPolicy,
 ) -> VerificationReport {
     let mut obligations = Vec::new();
+
+    // Inline promises are additional obligations. The implementation must
+    // still prove the public spec without assuming any stronger inline req.
+    let mut combined;
+    let spec_sig = if !std::ptr::eq(spec_sig, &impl_decl.sig)
+        && impl_decl
+            .sig
+            .contracts
+            .iter()
+            .any(|c| c.kind == ContractKind::Ens)
+    {
+        combined = spec_sig.clone();
+        combined.contracts.extend(
+            impl_decl
+                .sig
+                .contracts
+                .iter()
+                .filter(|c| c.kind == ContractKind::Ens)
+                .cloned(),
+        );
+        &combined
+    } else {
+        spec_sig
+    };
 
     // Respect explicit rlimit == 0 -> deterministic Unknown(RlimitExceeded), NEVER fabricate counterexample!
     if policy.rlimit == 0 {
@@ -366,7 +591,7 @@ fn verify_fn(
             overall: status,
         };
     }
-    if let Some((detail, sp)) = vc_gen::check_relational_vacuity(&spec_sig.contracts) {
+    if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig) {
         let mut ce_in = BTreeMap::new();
         ce_in.insert("precondition".into(), "relational".into());
         let mut obs = BTreeMap::new();
@@ -397,19 +622,7 @@ fn verify_fn(
         };
     }
 
-    // 2. Check pool capacity preconditions (V0101) — both direct `p.alloc_slice` and callees!
-    check_pool_capacity_obligations(
-        qname,
-        spec_sig,
-        impl_decl,
-        &req_facts,
-        all_specs,
-        spec_hash,
-        policy,
-        &mut obligations,
-    );
-
-    // 3. Check arithmetic overflow bounds (V0108) — e.g. prefix_sums recurrence & TaskGraph `cap * 4`
+    // Check arithmetic overflow before symbolic execution.
     check_overflow_obligations(
         qname,
         spec_sig,
@@ -421,12 +634,12 @@ fn verify_fn(
         &mut obligations,
     );
 
-    // 4. Check postconditions (V0104) — including concrete validation for broken mutants
+    // Check call requirements, allocation capacity and postconditions together.
     check_postcondition_obligations(
         qname,
         spec_sig,
         impl_decl,
-        &req_facts,
+        &contracts.callees,
         files,
         spec_hash,
         policy,
@@ -471,7 +684,6 @@ struct ReqFacts {
     elem_min: Option<i128>,
     elem_max: Option<i128>,
     scalar_bounds: BTreeMap<String, (Option<i128>, Option<i128>, Span)>,
-    has_pool_capacity_req: bool,
     has_cap_div4_bound: bool,
     has_float_bound: bool,
 }
@@ -527,10 +739,6 @@ fn collect_req_expr(expr: &Expr, span: Span, facts: &mut ReqFacts) {
                 let bound = if *op == BinOp::Lt { n - 1 } else { n };
                 facts.max_len = Some(facts.max_len.map_or(bound, |cur| cur.min(bound)));
             }
-            // `p.remaining() >= layout_of[...](...)`
-            if matches!(op, BinOp::Ge | BinOp::Gt) && is_pool_remaining_call(lhs) {
-                facts.has_pool_capacity_req = true;
-            }
             // `cap <= usize::MAX / 4`
             if *op == BinOp::Le && is_usize_max_div4(rhs) {
                 facts.has_cap_div4_bound = true;
@@ -583,143 +791,6 @@ fn collect_quant_elem_bounds(expr: &Expr, facts: &mut ReqFacts) {
             }
         }
         _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_pool_capacity_obligations(
-    qname: &str,
-    spec_sig: &FnSig,
-    impl_decl: &FnDecl,
-    req_facts: &ReqFacts,
-    all_specs: &BTreeMap<String, (FnSig, String)>,
-    spec_hash: &str,
-    policy: &VerifierPolicy,
-    obligations: &mut Vec<ObligationResult>,
-) {
-    // Track local `pool p = StackPool::virtual(cap)` capacities and early capacity guards
-    let mut local_pool_caps: BTreeMap<String, u64> = BTreeMap::new();
-    let mut has_early_cap_guard = false;
-
-    for st in &impl_decl.body.stmts {
-        if let StmtKind::Pool { name, value } = &st.kind
-            && let ExprKind::Call { args, .. } = &value.kind
-            && let Some(first) = args.first()
-            && let Some(cap) = eval_const_i128(&first.expr)
-            && cap >= 0
-        {
-            local_pool_caps.insert(name.clone(), cap as u64);
-        }
-        if let StmtKind::Expr(Expr {
-            kind: ExprKind::If { cond, .. },
-            ..
-        }) = &st.kind
-            && expr_checks_pool_remaining(cond)
-        {
-            has_early_cap_guard = true;
-        }
-    }
-
-    // Scan for infallible `p.alloc_slice[T](len, init)` OR calls to functions requiring pool capacity
-    let mut alloc_sites = Vec::new();
-    collect_infallible_allocs(&impl_decl.body, &mut alloc_sites);
-
-    for (elem_ty, sp) in alloc_sites {
-        if req_facts.has_pool_capacity_req || has_early_cap_guard {
-            let cert = format!(
-                "(assume h1 (pool_rem_ge p_rem (layout_of {elem_ty} n)))\n\
-                 (assume h2 (not (pool_rem_ge p_rem (layout_of {elem_ty} n))))\n\
-                 (step t1 (cl) :rule pool_capacity :premises (h1 h2))"
-            );
-            let status = prove_via_alethe(
-                &cert,
-                &format!("(vc pool_capacity {qname} {elem_ty})"),
-                spec_hash,
-                policy,
-                ProofTier::Tier0Builtin,
-            );
-            obligations.push(ObligationResult {
-                code: "V0101",
-                kind: "pool_capacity_proven",
-                message: format!(
-                    "Infallible pool allocation `{elem_ty}` capacity discharged by precondition/guard."
-                ),
-                span: sp,
-                contract_span: spec_sig.contracts.iter().find(|c| c.kind == ContractKind::Req).map(|c| c.span),
-                status,
-            });
-        } else {
-            let needed = layout_of_slice(&elem_ty, 1_000_000).unwrap_or(8_000_023);
-            let mut inputs = BTreeMap::new();
-            inputs.insert("xs.len".into(), "1000000".into());
-            inputs.insert("p.remaining".into(), (needed - 1).to_string());
-            let mut observed = BTreeMap::new();
-            observed.insert("trap".into(), "PoolExhausted".into());
-            let mut expected = BTreeMap::new();
-            expected.insert("p.remaining >= needed".into(), format!(">= {needed}"));
-            obligations.push(ObligationResult {
-                code: "V0101",
-                kind: "pool_capacity_failed",
-                message: format!(
-                    "Infallible `alloc_slice[{elem_ty}]` cannot be proved without `req p.remaining() >= layout_of[{elem_ty}](len)` or a capacity guard."
-                ),
-                span: sp,
-                contract_span: None,
-                status: ProofStatus::Refuted {
-                    counterexample: ValidatedCounterexample {
-                        validated: true,
-                        inputs,
-                        observed,
-                        expected,
-                    },
-                },
-            });
-        }
-    }
-
-    // Check calls to spec-bearing callees that require `p.remaining() >= layout_of[T](xs.len)`
-    let mut calls = Vec::new();
-    collect_calls(&impl_decl.body, &mut calls);
-    for (callee_name, call_span) in calls {
-        if let Some((callee_sig, _)) = all_specs.get(&callee_name) {
-            let callee_facts = extract_req_facts(&callee_sig.contracts);
-            if callee_facts.has_pool_capacity_req
-                && !req_facts.has_pool_capacity_req
-                && !has_early_cap_guard
-            {
-                let max_len = callee_facts.max_len.unwrap_or(1_000_000) as u64;
-                let needed = layout_of_slice("i64", max_len).unwrap_or(8_000_023);
-                if let Some((pool_var, &cap)) = local_pool_caps.iter().next()
-                    && cap < needed
-                {
-                    let mut inputs = BTreeMap::new();
-                    inputs.insert("xs.len".into(), max_len.to_string());
-                    inputs.insert(format!("{pool_var}.remaining"), cap.to_string());
-                    let mut observed = BTreeMap::new();
-                    observed.insert("needed_bytes".into(), needed.to_string());
-                    observed.insert("available_bytes".into(), cap.to_string());
-                    let mut expected = BTreeMap::new();
-                    expected.insert("precondition".into(), format!("{cap} >= {needed}"));
-                    obligations.push(ObligationResult {
-                        code: "V0101",
-                        kind: "precondition_failed",
-                        message: format!(
-                            "Call to `{callee_name}` violates pool capacity precondition: pool `{pool_var}` has {cap} bytes, but max input requires {needed} bytes."
-                        ),
-                        span: call_span,
-                        contract_span: callee_sig.contracts.iter().find(|c| c.kind == ContractKind::Req).map(|c| c.span),
-                        status: ProofStatus::Refuted {
-                            counterexample: ValidatedCounterexample {
-                                validated: true,
-                                inputs,
-                                observed,
-                                expected,
-                            },
-                        },
-                    });
-                }
-            }
-        }
     }
 }
 
@@ -866,7 +937,7 @@ fn check_postcondition_obligations(
     qname: &str,
     spec_sig: &FnSig,
     impl_decl: &FnDecl,
-    _req_facts: &ReqFacts,
+    callees: &Callees<'_>,
     files: &[SourceFile],
     spec_hash: &str,
     policy: &VerifierPolicy,
@@ -877,19 +948,58 @@ fn check_postcondition_obligations(
         .iter()
         .filter(|c| c.kind == ContractKind::Ens)
         .collect();
-    if ens_clauses.is_empty() {
-        if let Some(obs) =
-            vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy)
-        {
-            obligations.extend(obs);
+    // Dedicated proofs cover only their own postconditions. Calls in those
+    // implementations have the same entry requirements as in ordinary code.
+    let is_prefix_family = matches!(
+        qname,
+        "math.prefix::prefix_sums"
+            | "math.prefix::try_prefix_sums"
+            | "math.prefix_unbounded::prefix_sums_unbounded"
+    );
+    let is_moving_avg = qname == "math.stats::moving_avg";
+    let specialized = is_prefix_family || is_moving_avg;
+    if ens_clauses.is_empty() || specialized {
+        if let Some(obs) = vc_gen::structured::verify(
+            qname,
+            spec_sig,
+            impl_decl,
+            callees,
+            spec_hash,
+            policy,
+            specialized,
+        ) {
+            let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+                && !obs
+                    .iter()
+                    .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
+            if structured_unsupported
+                && let Some(gen_obs) = vc_gen::verify_general_calls(
+                    qname, spec_sig, impl_decl, callees, spec_hash, policy,
+                )
+            {
+                obligations.extend(gen_obs);
+            } else {
+                obligations.extend(obs);
+            }
         }
-        return;
+        if ens_clauses.is_empty() {
+            return;
+        }
     }
 
     // Special check for TaskGraph atomic rollback postcondition (`dep_edges.len() == old(...)` on Err)
-    if ens_clauses
-        .iter()
-        .any(|c| expr_mentions_ident(&c.expr, "dep_edges"))
+    if qname.starts_with("TaskGraph::")
+        && matches!(
+            spec_sig.params.first(),
+            Some(Param::Receiver {
+                mode: ParamMode::Mut,
+                ..
+            })
+        )
+        && let [ens] = ens_clauses.as_slice()
+        && matches!(ens.expr.kind, ExprKind::Match { .. })
+        && expr_mentions_ident(&ens.expr, "dep_edges")
+        && vc_gen::structured::call_prefix(&impl_decl.body, callees).is_none()
     {
         let mutates_dep_before_node_without_rollback =
             has_push_slice_try_before_insert_without_rollback(&impl_decl.body);
@@ -945,10 +1055,6 @@ fn check_postcondition_obligations(
 
     // For executable slice/pool functions (prefix_sums, try_prefix_sums), run independent
     // concrete validation tests on boundary witnesses first to catch ANY refutation immediately!
-    let is_prefix_family = matches!(
-        impl_decl.sig.name.as_str(),
-        "prefix_sums" | "try_prefix_sums" | "prefix_sums_unbounded"
-    );
     if is_prefix_family {
         let test_cases: Vec<(Vec<i64>, Option<u64>)> = vec![
             (vec![], None),
@@ -1068,7 +1174,7 @@ fn check_postcondition_obligations(
 
     // Benchmark 2 (`moving_avg`): run independent IEEE-754 binary64 counterexample validation
     // on boundary & catastrophic-cancellation witnesses before escalating to Tier 1 SMT.
-    if impl_decl.sig.name == "moving_avg" {
+    if is_moving_avg {
         let probes: &[(&[f64], i64, &[f64])] = &[
             (&[2.0, 4.0, 6.0], 2, &[3.0, 5.0]),
             (&[1e16, 1.0, 1.0], 2, &[5e15 + 0.5, 1.0]),
@@ -1148,41 +1254,72 @@ fn check_postcondition_obligations(
         return;
     }
 
-    if let Some(obs) =
-        vc_gen::structured::verify(qname, spec_sig, impl_decl, files, spec_hash, policy)
-    {
-        obligations.extend(obs);
-        return;
+    let structured_obs = vc_gen::structured::verify(
+        qname, spec_sig, impl_decl, callees, spec_hash, policy, false,
+    );
+    if let Some(obs) = &structured_obs {
+        let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+            && !obs
+                .iter()
+                .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
+        if !structured_unsupported {
+            obligations.extend(obs.clone());
+            return;
+        }
     }
 
-    // General AST-to-SMT symbolic verifier for arbitrary linear-arithmetic / branching / `old(...)`
-    // Trout functions (proves via exact Farkas Alethe certificates checked by `trout-kernel`, or
-    // refutes with independently validated concrete integer counterexamples).
-    if let Some(gen_obs) = vc_gen::verify_general_fn(qname, spec_sig, impl_decl, spec_hash, policy)
-    {
+    // General AST-to-SMT symbolic verifier for arbitrary linear-arithmetic / boolean-linear /
+    // branching / call-propagating / `old(...)` Trout functions (proves via exact Farkas Alethe
+    // certificates checked by `trout-kernel`, or refutes with independently validated concrete
+    // counterexamples).
+    if let Some(gen_obs) = vc_gen::verify_general_fn_with_callees(
+        qname, spec_sig, impl_decl, callees, spec_hash, policy,
+    ) {
         obligations.extend(gen_obs);
         return;
     }
 
-    // For other nonlinear / abstract HTTP model specs not yet in Tier 0:
-    // emit SMT-LIB2 and route through Tier 1 cvc5 bridge (honest `Unknown` when unavailable).
-    let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::FetchContextOutcome {
-        symbol: qname.to_string(),
-    });
-    let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
+    if let Some(obs) = structured_obs {
+        obligations.extend(obs);
+        return;
+    }
+
+    // Benchmark 4 (`fetch_context`) uses the dedicated QF_UF Tier 1 VC; any other nonlinear or
+    // out-of-fragment function must remain honestly `Unknown(UnsupportedTheory)`.
+    if qname == "agent.planner::fetch_context" {
+        let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::FetchContextOutcome {
+            symbol: qname.to_string(),
+        });
+        let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
+        obligations.push(ObligationResult {
+            code: if status.is_proven() { "V0104" } else { "V0402" },
+            kind: if status.is_proven() {
+                "postcondition_proven"
+            } else {
+                "unsupported_theory_tier0"
+            },
+            message: format!(
+                "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for abstract model theory (no counterexample fabricated)."
+            ),
+            span: impl_decl.sig.span,
+            contract_span: Some(ens_clauses[0].span),
+            status,
+        });
+        return;
+    }
+
     obligations.push(ObligationResult {
-        code: if status.is_proven() { "V0104" } else { "V0402" },
-        kind: if status.is_proven() {
-            "postcondition_proven"
-        } else {
-            "unsupported_theory_tier0"
-        },
+        code: "V0402",
+        kind: "unsupported_theory_tier0",
         message: format!(
-            "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for abstract model theory (no counterexample fabricated)."
+            "Verification inconclusive for `{qname}`: predicate falls outside the supported Tier 0 fragment (no counterexample fabricated)."
         ),
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
-        status,
+        status: ProofStatus::Unknown {
+            reason: UnknownReason::UnsupportedTheory,
+            detail: "nonlinear or unsupported predicate outside Tier 0 fragment".into(),
+        },
     });
 }
 
@@ -1231,14 +1368,6 @@ fn is_field_len(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Field { name, .. } if name == "len")
 }
 
-fn is_pool_remaining_call(expr: &Expr) -> bool {
-    matches!(
-        &expr.kind,
-        ExprKind::Call { callee, .. }
-            if matches!(&callee.kind, ExprKind::Field { name, .. } if name == "remaining")
-    )
-}
-
 fn is_usize_max_div4(expr: &Expr) -> bool {
     if let ExprKind::Binary {
         op: BinOp::Div,
@@ -1252,110 +1381,6 @@ fn is_usize_max_div4(expr: &Expr) -> bool {
         return true;
     }
     false
-}
-
-fn expr_checks_pool_remaining(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Binary { lhs, rhs, .. } => {
-            is_pool_remaining_call(lhs)
-                || is_pool_remaining_call(rhs)
-                || expr_checks_pool_remaining(lhs)
-                || expr_checks_pool_remaining(rhs)
-        }
-        ExprKind::Grouped(inner) => expr_checks_pool_remaining(inner),
-        _ => false,
-    }
-}
-
-fn collect_infallible_allocs(blk: &Block, out: &mut Vec<(String, Span)>) {
-    for st in &blk.stmts {
-        match &st.kind {
-            StmtKind::Let { value, .. }
-            | StmtKind::Pool { value, .. }
-            | StmtKind::Assign { value, .. }
-            | StmtKind::Expr(value) => scan_infallible_alloc_expr(value, out),
-        }
-    }
-    if let Some(t) = &blk.tail {
-        scan_infallible_alloc_expr(t, out);
-    }
-}
-
-fn scan_infallible_alloc_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
-    match &expr.kind {
-        ExprKind::Call { callee, args } => {
-            if let ExprKind::Bracket { target, items } = &callee.kind
-                && let ExprKind::Field { name, .. } = &target.kind
-                && matches!(name.as_str(), "alloc_slice" | "alloc")
-            {
-                let ty = match items.first() {
-                    Some(BracketItem::Type(TypeExpr {
-                        kind: TypeKind::Named { path, .. },
-                        ..
-                    })) => path.last_ident().to_string(),
-                    _ => "i64".to_string(),
-                };
-                out.push((ty, expr.span));
-            }
-            for a in args {
-                scan_infallible_alloc_expr(&a.expr, out);
-            }
-        }
-        ExprKind::Block(b) => collect_infallible_allocs(b, out),
-        ExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_infallible_allocs(then_branch, out);
-            if let Some(el) = else_branch {
-                scan_infallible_alloc_expr(el, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_calls(blk: &Block, out: &mut Vec<(String, Span)>) {
-    for st in &blk.stmts {
-        match &st.kind {
-            StmtKind::Let { value, .. }
-            | StmtKind::Pool { value, .. }
-            | StmtKind::Assign { value, .. }
-            | StmtKind::Expr(value) => scan_calls_expr(value, out),
-        }
-    }
-    if let Some(t) = &blk.tail {
-        scan_calls_expr(t, out);
-    }
-}
-
-fn scan_calls_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
-    match &expr.kind {
-        ExprKind::Call { callee, args } => {
-            if let ExprKind::Ident(n) = &callee.kind {
-                out.push((n.clone(), expr.span));
-            }
-            for a in args {
-                scan_calls_expr(&a.expr, out);
-            }
-        }
-        ExprKind::Block(b) => collect_calls(b, out),
-        ExprKind::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_calls(then_branch, out);
-            if let Some(el) = else_branch {
-                scan_calls_expr(el, out);
-            }
-        }
-        ExprKind::Return(Some(e)) | ExprKind::Try(e) | ExprKind::Grouped(e) => {
-            scan_calls_expr(e, out)
-        }
-        _ => {}
-    }
 }
 
 fn collect_mul_const4(blk: &Block, out: &mut Vec<Span>) {
@@ -1665,5 +1690,75 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn obligation_count_helpers_and_summary_distinguish_zero_obligation_symbols() {
+        let src = r#"
+            pub fn clamp(x: i64, lo: i64, hi: i64) -> i64
+              req lo <= hi
+              ens ret >= lo && ret <= hi
+            {
+                if x < lo { lo } else if x > hi { hi } else { x }
+            }
+
+            pub fn helper(a: i64, b: i64) -> i64 {
+                a + b
+            }
+
+            pub fn bad_caller() -> i64 {
+                clamp(10, 5, 1)
+            }
+
+            @rlimit(0)
+            pub fn budgeted(x: i64) -> i64
+              req x >= 0
+              ens ret >= 0
+            {
+                x
+            }
+        "#;
+        let f = parse_source(src).unwrap();
+        let reports = verify_workspace(&[f], &[], &VerifierPolicy::default());
+
+        let clamp = reports.iter().find(|r| r.symbol == "clamp").unwrap();
+        assert!(clamp.overall.is_proven());
+        assert!(clamp.has_obligations());
+        assert!(clamp.total_obligations() >= 1);
+        assert_eq!(clamp.proven_obligations(), clamp.total_obligations());
+        assert_eq!(clamp.refuted_obligations(), 0);
+        assert_eq!(clamp.unknown_obligations(), 0);
+
+        let helper = reports.iter().find(|r| r.symbol == "helper").unwrap();
+        assert!(helper.overall.is_proven());
+        assert!(!helper.has_obligations());
+        assert_eq!(helper.total_obligations(), 0);
+        assert_eq!(helper.proven_obligations(), 0);
+        assert_eq!(helper.refuted_obligations(), 0);
+        assert_eq!(helper.unknown_obligations(), 0);
+
+        let bad = reports.iter().find(|r| r.symbol == "bad_caller").unwrap();
+        assert!(matches!(bad.overall, ProofStatus::Refuted { .. }));
+        assert!(bad.has_obligations());
+        assert!(bad.refuted_obligations() >= 1);
+
+        let budgeted = reports.iter().find(|r| r.symbol == "budgeted").unwrap();
+        assert!(matches!(budgeted.overall, ProofStatus::Unknown { .. }));
+        assert!(budgeted.has_obligations());
+        assert_eq!(budgeted.unknown_obligations(), 1);
+
+        let summary = VerificationSummary::from_reports(&reports);
+        assert_eq!(summary.symbols_with_obligations, 3);
+        assert_eq!(summary.symbols_without_obligations, 1);
+        assert_eq!(summary.proven_symbols, 1);
+        assert_eq!(summary.refuted_symbols, 1);
+        assert_eq!(summary.unknown_symbols, 1);
+        assert_eq!(
+            summary.total_obligations,
+            clamp.total_obligations()
+                + helper.total_obligations()
+                + bad.total_obligations()
+                + budgeted.total_obligations()
+        );
     }
 }

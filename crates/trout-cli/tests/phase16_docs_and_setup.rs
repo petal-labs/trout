@@ -92,7 +92,8 @@ fn trout_doc_generates_markdown_and_html_for_stdlib_and_project_demo() {
     assert!(html_dir.join("index.html").is_file());
     let ledger_html = std::fs::read_to_string(html_dir.join("ledger.html")).unwrap();
     assert!(ledger_html.contains("Account::credit"));
-    assert!(ledger_html.contains("✓ proven"));
+    assert!(ledger_html.contains("○ 0 obligations"));
+    assert!(!ledger_html.contains("✓ proven"));
     let main_html = std::fs::read_to_string(html_dir.join("main.html")).unwrap();
     assert!(main_html.contains("double_slice"));
     assert!(main_html.contains("! Alloc(p)"));
@@ -107,7 +108,7 @@ fn trout_doc_generates_markdown_and_html_for_stdlib_and_project_demo() {
     assert!(out_prefix.status.success());
     let prefix_md = String::from_utf8_lossy(&out_prefix.stdout);
     assert!(prefix_md.contains("math.prefix::prefix_sums"));
-    assert!(prefix_md.contains("✓ proven"));
+    assert!(prefix_md.contains("✓ proven ("));
     assert!(prefix_md.contains("req xs.len <= 1_000_000"));
     assert!(prefix_md.contains("! Alloc(p)"));
 

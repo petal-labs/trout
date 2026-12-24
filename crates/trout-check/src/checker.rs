@@ -8,7 +8,8 @@ use crate::layout::{
 };
 use crate::manifest::TroutManifest;
 use crate::pkg::{PackagePolicy, display_pkg_symbol};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
 use trout_syntax::visit;
@@ -86,6 +87,8 @@ pub fn check_workspace_with_policy(
     opts: CheckOptions,
 ) -> CheckOutput {
     let mut diagnostics = Vec::new();
+    let checked_files = resolve_calls(files, &mut diagnostics);
+    let files = &checked_files[..];
     let mut surface = Vec::new();
     let mut struct_layouts = BTreeMap::new();
     let mut async_frames = BTreeMap::new();
@@ -196,15 +199,21 @@ pub fn check_workspace_with_policy(
                                 ghost_names.insert(g.sig.name.clone());
                             }
                             ImplMemberKind::Fn(f) => {
+                                let key = if !f.sig.generics.is_empty()
+                                    && matches!(f.sig.params.first(), Some(Param::Receiver { .. }))
+                                    && let TypeKind::Named { path, .. } = imp.receiver_type().kind
+                                {
+                                    format!("{}::{}", path.last_ident(), f.sig.name)
+                                } else {
+                                    f.sig.name.clone()
+                                };
                                 if m_unverified {
-                                    unverified_fns.insert(f.sig.name.clone());
+                                    unverified_fns.insert(key.clone());
                                     if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
-                                        approved_unverified_fns.insert(f.sig.name.clone());
+                                        approved_unverified_fns.insert(key.clone());
                                     }
                                 }
-                                fn_sigs
-                                    .entry(f.sig.name.clone())
-                                    .or_insert_with(|| f.sig.clone());
+                                fn_sigs.entry(key).or_insert_with(|| f.sig.clone());
                             }
                             _ => {}
                         }
@@ -718,6 +727,646 @@ struct FnCheckCtx<'a> {
     trust_audit: &'a mut Vec<TrustAuditEntry>,
 }
 
+/// Match a formal type against an argument, retaining one consistent binding
+/// per type parameter. The checker and MIR supply their own type representation.
+pub fn infer_type_arguments<T: Clone + Eq>(
+    formal: &TypeExpr,
+    actual: &T,
+    generics: &[GenericParam],
+    bindings: &mut BTreeMap<String, T>,
+    children: for<'a> fn(&'a T, &str) -> Option<&'a [T]>,
+) -> Result<(), String> {
+    match &formal.kind {
+        TypeKind::Named { path, args, .. } => {
+            let name = path.last_ident();
+            if args.is_empty() && generics.iter().any(|g| !g.is_effect && g.name == name) {
+                match bindings.get(name) {
+                    Some(bound) if bound != actual => {
+                        return Err(format!("conflicting types for type parameter `{name}`"));
+                    }
+                    None => {
+                        bindings.insert(name.to_owned(), actual.clone());
+                    }
+                    _ => {}
+                }
+            } else if let Some(parts) = children(actual, name) {
+                let formals = args.iter().filter_map(|a| match a {
+                    TypeArg::Type(t) => Some(t),
+                    TypeArg::Effect(_) => None,
+                });
+                for (f, a) in formals.zip(parts) {
+                    infer_type_arguments(f, a, generics, bindings, children)?;
+                }
+            }
+        }
+        TypeKind::Tuple(items) => {
+            if let Some(parts) = children(actual, "()") {
+                for (f, a) in items.iter().zip(parts) {
+                    infer_type_arguments(f, a, generics, bindings, children)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn cannot_infer(param: &str) -> String {
+    format!("cannot infer type parameter `{param}`; specify the type arguments explicitly")
+}
+
+/// Brackets on a method supply its own type arguments. Its impl arguments
+/// come from matching the receiver, regardless of the method's bracket list.
+pub fn explicit_bindings<T: Clone>(
+    name: &str,
+    generics: &[GenericParam],
+    explicit: &[T],
+) -> Result<BTreeMap<String, T>, String> {
+    let params = generics.iter().filter(|g| !g.is_effect);
+    if !explicit.is_empty() && explicit.len() != params.clone().count() {
+        return Err(format!(
+            "`{name}` expects {} explicit type arguments, got {}",
+            params.count(),
+            explicit.len()
+        ));
+    }
+    Ok(params
+        .zip(explicit)
+        .map(|(g, t)| (g.name.clone(), t.clone()))
+        .collect())
+}
+
+// Region names belong to the pool checker. Type argument inference compares the
+// value type and its arguments independently of spelling, spans and region names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ValueType {
+    name: String,
+    args: Vec<Self>,
+}
+
+impl ValueType {
+    fn named(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            args: Vec::new(),
+        }
+    }
+
+    fn from_ast(ty: &TypeExpr, bindings: &BTreeMap<String, Self>) -> Option<Self> {
+        match &ty.kind {
+            TypeKind::Named {
+                path, args, member, ..
+            } => {
+                let name = path.last_ident();
+                if let Some(member) = member {
+                    return Some(Self::named(&format!("{name}.{member}")));
+                }
+                if args.is_empty()
+                    && let Some(bound) = bindings.get(name)
+                {
+                    return Some(bound.clone());
+                }
+                Some(Self {
+                    name: name.into(),
+                    args: args
+                        .iter()
+                        .filter_map(|a| match a {
+                            TypeArg::Type(t) => Some(Self::from_ast(t, bindings)),
+                            TypeArg::Effect(_) => None,
+                        })
+                        .collect::<Option<_>>()?,
+                })
+            }
+            TypeKind::Tuple(items) => Some(Self {
+                name: "()".into(),
+                args: items
+                    .iter()
+                    .map(|t| Self::from_ast(t, bindings))
+                    .collect::<Option<_>>()?,
+            }),
+            TypeKind::Dyn(path) => Some(Self::named(&format!("dyn {}", path.last_ident()))),
+            _ => None,
+        }
+    }
+
+    fn children<'a>(&'a self, name: &str) -> Option<&'a [Self]> {
+        (self.name == name).then_some(&self.args)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.name == name || self.args.iter().any(|a| a.contains(name))
+    }
+
+    fn is_integer(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "int" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+        )
+    }
+}
+
+struct CallDecl<'a> {
+    sig: &'a FnSig,
+    receiver: Option<TypeExpr>,
+}
+
+#[derive(Default)]
+struct CallIndex<'a> {
+    functions: BTreeMap<String, CallDecl<'a>>,
+    structs: BTreeMap<String, &'a StructDecl>,
+    specs: BTreeMap<&'a str, &'a SpecDecl>,
+    implementations: BTreeSet<(&'a str, &'a str)>,
+}
+
+impl<'a> CallIndex<'a> {
+    fn new(files: &'a [SourceFile]) -> Self {
+        let mut index = Self::default();
+        for item in files.iter().flat_map(|f| &f.items) {
+            match &item.kind {
+                TopItemKind::Fn(f) => index.insert(&f.sig, None),
+                TopItemKind::Struct(s) => {
+                    index.structs.insert(s.name.clone(), s);
+                }
+                TopItemKind::Impl(i) => {
+                    if let Some(TypeExpr {
+                        kind: TypeKind::Named { path, .. },
+                        ..
+                    }) = &i.for_type
+                    {
+                        index
+                            .implementations
+                            .insert((path.last_ident(), i.path.last_ident()));
+                    }
+                    for m in &i.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind {
+                            index.insert(&f.sig, Some(i));
+                        }
+                    }
+                }
+                TopItemKind::Spec(s) => {
+                    index.specs.insert(s.path.last_ident(), s);
+                    for m in &s.members {
+                        if let SpecMemberKind::Struct(s) = &m.kind {
+                            index.structs.insert(s.name.clone(), s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        index
+    }
+
+    fn implements(&self, ty: &str, bound: &str) -> bool {
+        if self.implementations.contains(&(ty, bound)) {
+            return true;
+        }
+        let Some(spec) = self.specs.get(bound) else {
+            return false;
+        };
+        let mut required = spec
+            .members
+            .iter()
+            .filter_map(|m| match &m.kind {
+                SpecMemberKind::FnSig(f)
+                    if matches!(f.params.first(), Some(Param::Receiver { .. })) =>
+                {
+                    Some(&f.name)
+                }
+                _ => None,
+            })
+            .peekable();
+        required.peek().is_some()
+            && required.all(|method| self.functions.contains_key(&format!("{ty}::{method}")))
+    }
+
+    fn insert(&mut self, sig: &'a FnSig, owner: Option<&ImplDecl>) {
+        let receiver = owner
+            .filter(|_| matches!(sig.params.first(), Some(Param::Receiver { .. })))
+            .map(ImplDecl::receiver_type);
+        let name = match receiver.as_ref().map(|r| &r.kind) {
+            Some(TypeKind::Named { path, .. }) => format!("{}::{}", path.last_ident(), sig.name),
+            _ => sig.name.clone(),
+        };
+        self.functions.insert(name, CallDecl { sig, receiver });
+    }
+}
+
+struct CallChecker<'a> {
+    index: &'a CallIndex<'a>,
+    symbol: &'a str,
+    locals: BTreeMap<String, ValueType>,
+    types: HashMap<Span, ValueType>,
+    diagnostics: &'a mut Vec<CheckDiagnostic>,
+}
+
+impl CallChecker<'_> {
+    fn bind(&mut self, pat: &Pattern, ty: Option<&ValueType>) {
+        match pat {
+            Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
+                if let Some(ty) = ty {
+                    self.locals.insert(n.clone(), ty.clone());
+                } else {
+                    self.locals.remove(n);
+                }
+            }
+            Pattern::Tuple(items, _) => {
+                for (i, p) in items.iter().enumerate() {
+                    self.bind(p, ty.and_then(|t| t.args.get(i)));
+                }
+            }
+            Pattern::Variant { path, args, .. } => {
+                let inner = ty.and_then(|t| match (t.name.as_str(), path.last_ident()) {
+                    ("Option", "Some") | ("Result", "Ok") => t.args.first(),
+                    ("Result", "Err") => t.args.get(1),
+                    _ => None,
+                });
+                for p in args {
+                    self.bind(p, inner);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn value_type(&self, e: &Expr) -> Option<ValueType> {
+        let known = |x: &Expr| self.types.get(&x.span).cloned();
+        match &e.kind {
+            ExprKind::Ident(n) => self.locals.get(n).cloned(),
+            ExprKind::SelfRef => self.locals.get("self").cloned(),
+            ExprKind::IntLit(_) => Some(ValueType::named("i64")),
+            ExprKind::FloatLit(_) => Some(ValueType::named("f64")),
+            ExprKind::BoolLit(_) => Some(ValueType::named("bool")),
+            ExprKind::StringLit(_) => Some(ValueType::named("Str")),
+            ExprKind::Cast { ty, .. } => ValueType::from_ast(ty, &BTreeMap::new()),
+            ExprKind::Grouped(x) | ExprKind::Unary { expr: x, .. } | ExprKind::Await(x) => known(x),
+            ExprKind::Binary { op, lhs, .. } => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or => Some(ValueType::named("bool")),
+                BinOp::AddChk | BinOp::SubChk | BinOp::MulChk => Some(ValueType {
+                    name: "Option".into(),
+                    args: vec![known(lhs)?],
+                }),
+                BinOp::Range => None,
+                _ => known(lhs),
+            },
+            ExprKind::Tuple(items) => Some(ValueType {
+                name: "()".into(),
+                args: items.iter().map(known).collect::<Option<_>>()?,
+            }),
+            ExprKind::ArrayLit(items) => Some(ValueType {
+                name: "Slice".into(),
+                args: vec![known(items.first()?)?],
+            }),
+            ExprKind::Try(x) | ExprKind::Bracket { target: x, .. } => {
+                known(x)?.args.first().cloned()
+            }
+            ExprKind::Block(b) | ExprKind::If { then_branch: b, .. } => {
+                b.tail.as_deref().and_then(known)
+            }
+            ExprKind::Match { arms, .. } => arms.iter().find_map(|a| known(&a.body)),
+            ExprKind::Field { target, name } => {
+                let parent = known(target)?;
+                let decl = self.index.structs.get(&parent.name)?;
+                let field = decl.fields.iter().find(|f| &f.name == name)?;
+                let bindings = decl
+                    .generics
+                    .iter()
+                    .filter(|g| !g.is_effect)
+                    .zip(parent.args)
+                    .map(|(g, a)| (g.name.clone(), a))
+                    .collect();
+                ValueType::from_ast(&field.ty, &bindings)
+            }
+            ExprKind::StructLit { path, fields } => {
+                let decl = self.index.structs.get(path.last_ident())?;
+                let mut bindings = BTreeMap::new();
+                for field in fields {
+                    if let Some(f) = decl.fields.iter().find(|f| f.name == field.name)
+                        && let Some(actual) = known(&field.value)
+                    {
+                        infer_type_arguments(
+                            &f.ty,
+                            &actual,
+                            &decl.generics,
+                            &mut bindings,
+                            ValueType::children,
+                        )
+                        .ok()?;
+                    }
+                }
+                let args = decl
+                    .generics
+                    .iter()
+                    .filter(|g| !g.is_effect)
+                    .map(|g| bindings.remove(&g.name))
+                    .collect::<Option<_>>()?;
+                Some(ValueType {
+                    name: decl.name.clone(),
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn call(
+        &self,
+        callee: &mut Expr,
+        args: &mut Vec<CallArg>,
+    ) -> Result<Option<ValueType>, String> {
+        let (target, explicit) = match &mut callee.kind {
+            ExprKind::Bracket { target, items } => (target.as_mut(), items.as_slice()),
+            _ => (callee, &[][..]),
+        };
+        let receiver = match &target.kind {
+            ExprKind::Field { target, .. } => self.types.get(&target.span),
+            _ => None,
+        };
+        let name = match &target.kind {
+            ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
+            ExprKind::Path(p) => p.last_ident().to_owned(),
+            ExprKind::Field { name, .. } => match receiver {
+                Some(r) => format!("{}::{name}", r.name),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let Some(decl) = self.index.functions.get(&name) else {
+            return Ok(None);
+        };
+        let mut bindings = BTreeMap::new();
+        if !decl.sig.generics.is_empty() {
+            let types = explicit
+                .iter()
+                .filter_map(|item| match item {
+                    BracketItem::Type(t) => Some(ValueType::from_ast(t, &BTreeMap::new())),
+                    BracketItem::Expr(Expr {
+                        kind: ExprKind::Ident(n),
+                        ..
+                    }) => Some(Some(ValueType::named(n))),
+                    BracketItem::Effect(_) => None,
+                    _ => Some(None),
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or("expected a type argument")?;
+            bindings = explicit_bindings(&name, decl.sig.declared_generics(), &types)?;
+            if let (Some(formal), Some(actual)) = (&decl.receiver, receiver) {
+                infer_type_arguments(
+                    formal,
+                    actual,
+                    &decl.sig.generics,
+                    &mut bindings,
+                    ValueType::children,
+                )?;
+                if ValueType::from_ast(formal, &bindings).as_ref() != Some(actual) {
+                    return Err(format!("receiver type does not match impl for `{name}`"));
+                }
+            }
+            let params = &decl.sig.params[usize::from(receiver.is_some())..];
+            if args.len() != params.len() {
+                return Err(format!(
+                    "`{name}` expects {} arguments, got {}",
+                    params.len(),
+                    args.len()
+                ));
+            }
+            // Integer literals take their context from the receiver and typed arguments.
+            let pairs = params.iter().zip(&*args);
+            let mut unknown = Vec::new();
+            for (p, a) in pairs
+                .clone()
+                .filter(|(_, a)| !matches!(a.expr.kind, ExprKind::IntLit(_)))
+                .chain(pairs.filter(|(_, a)| matches!(a.expr.kind, ExprKind::IntLit(_))))
+            {
+                let Param::Named {
+                    mode,
+                    ty,
+                    name: param,
+                    ..
+                } = p
+                else {
+                    continue;
+                };
+                if *mode == ParamMode::Mut && a.mode != ParamMode::Mut {
+                    return Err(format!(
+                        "mutable parameter `{param}` requires a `mut` argument"
+                    ));
+                }
+                let ParamType::Type(formal) = ty else {
+                    continue;
+                };
+                if let Some(actual) = self.types.get(&a.expr.span) {
+                    let expected = ValueType::from_ast(formal, &bindings);
+                    let actual = expected
+                        .as_ref()
+                        .filter(|ty| ty.is_integer() && matches!(a.expr.kind, ExprKind::IntLit(_)))
+                        .unwrap_or(actual);
+                    infer_type_arguments(
+                        formal,
+                        actual,
+                        &decl.sig.generics,
+                        &mut bindings,
+                        ValueType::children,
+                    )?;
+                    // A bound T inside Slice[T] also constrains the container itself.
+                    if let Some(pattern) = ValueType::from_ast(formal, &BTreeMap::new())
+                        && decl.sig.generics.iter().any(|g| pattern.contains(&g.name))
+                        && let Some(expected) = ValueType::from_ast(formal, &bindings)
+                        && expected != *actual
+                    {
+                        return Err(format!(
+                            "expected `{}` for `{param}`, found `{}`",
+                            expected.name, actual.name
+                        ));
+                    }
+                } else if let Some(shape) = ValueType::from_ast(formal, &BTreeMap::new()) {
+                    unknown.push(shape);
+                }
+            }
+            for g in decl.sig.generics.iter().filter(|g| !g.is_effect) {
+                if !bindings.contains_key(&g.name) && !unknown.iter().any(|t| t.contains(&g.name)) {
+                    return Err(cannot_infer(&g.name));
+                }
+                if let Some(t) = bindings.get(&g.name)
+                    && (self.index.structs.contains_key(&t.name)
+                        || trout_syntax::is_primitive_type(&t.name))
+                {
+                    for bound in &g.bounds {
+                        if !self.index.implements(&t.name, bound.last_ident()) {
+                            return Err(format!(
+                                "type `{}` does not implement `{}`",
+                                t.name,
+                                bound.display_str()
+                            ));
+                        }
+                    }
+                }
+            }
+            // Expose the implicit receiver to the ordinary MVS, pool and effect checks.
+            if let Some(Param::Receiver { mode, .. }) = decl.sig.params.first()
+                && let ExprKind::Field { target: recv, .. } =
+                    std::mem::replace(&mut target.kind, ExprKind::Ident(name))
+            {
+                args.insert(
+                    0,
+                    CallArg {
+                        span: recv.span,
+                        expr: *recv,
+                        mode: *mode,
+                    },
+                );
+            }
+        }
+        let result = decl
+            .sig
+            .ret_type
+            .as_ref()
+            .and_then(|t| ValueType::from_ast(t, &bindings));
+        Ok(result.filter(|ty| {
+            !decl
+                .sig
+                .generics
+                .iter()
+                .any(|g| !bindings.contains_key(&g.name) && ty.contains(&g.name))
+        }))
+    }
+}
+
+impl visit::VisitMut for CallChecker<'_> {
+    fn expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Match { scrutinee, arms } = &mut e.kind {
+            self.expr(scrutinee);
+            let ty = self.types.get(&scrutinee.span).cloned();
+            for arm in arms {
+                let outer = self.locals.clone();
+                self.bind(&arm.pattern, ty.as_ref());
+                self.expr(&mut arm.body);
+                self.locals = outer;
+            }
+        } else if let ExprKind::Closure { params, body } = &mut e.kind {
+            let outer = self.locals.clone();
+            for p in params {
+                self.locals.remove(p);
+            }
+            self.expr(body);
+            self.locals = outer;
+        } else {
+            visit::walk_expr_mut(e, self);
+        }
+        let ty = if let ExprKind::Call { callee, args } = &mut e.kind {
+            match self.call(callee, args) {
+                Ok(ty) => ty,
+                Err(message) => {
+                    self.diagnostics.push(CheckDiagnostic {
+                        code: "E0216",
+                        severity: "error",
+                        symbol: self.symbol.into(),
+                        span: e.span,
+                        message,
+                    });
+                    None
+                }
+            }
+        } else {
+            self.value_type(e)
+        };
+        if let Some(ty) = ty {
+            self.types.insert(e.span, ty);
+        }
+    }
+
+    fn block(&mut self, block: &mut Block) {
+        let outer = self.locals.clone();
+        for stmt in &mut block.stmts {
+            match &mut stmt.kind {
+                StmtKind::Let {
+                    pattern, ty, value, ..
+                } => {
+                    self.expr(value);
+                    let ty = ty
+                        .as_ref()
+                        .and_then(|t| ValueType::from_ast(t, &BTreeMap::new()))
+                        .or_else(|| self.types.get(&value.span).cloned());
+                    self.bind(pattern, ty.as_ref());
+                }
+                StmtKind::Assign { target, value, .. } => {
+                    self.expr(target);
+                    self.expr(value);
+                }
+                StmtKind::Pool { value, .. } | StmtKind::Expr(value) => self.expr(value),
+            }
+        }
+        if let Some(tail) = &mut block.tail {
+            self.expr(tail);
+        }
+        self.locals = outer;
+    }
+}
+
+fn resolve_calls<'a>(
+    files: &'a [SourceFile],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) -> Cow<'a, [SourceFile]> {
+    use visit::VisitMut;
+    let index = CallIndex::new(files);
+    if index.functions.values().all(|f| f.sig.generics.is_empty()) {
+        return Cow::Borrowed(files);
+    }
+    let mut checked = files.to_vec();
+    let mut check = |f: &mut FnDecl, receiver: Option<&TypeExpr>| {
+        let mut locals = BTreeMap::new();
+        for p in &f.sig.params {
+            let binding = match p {
+                Param::Named {
+                    name,
+                    ty: ParamType::Type(t),
+                    ..
+                } => Some((name.as_str(), t)),
+                Param::Receiver { .. } => receiver.map(|t| ("self", t)),
+                _ => None,
+            };
+            if let Some((n, t)) = binding
+                && let Some(ty) = ValueType::from_ast(t, &BTreeMap::new())
+            {
+                locals.insert(n.to_string(), ty);
+            }
+        }
+        let mut checker = CallChecker {
+            index: &index,
+            symbol: &f.sig.name,
+            locals,
+            types: Default::default(),
+            diagnostics,
+        };
+        for c in &mut f.sig.contracts {
+            checker.expr(&mut c.expr);
+        }
+        checker.block(&mut f.body);
+    };
+    for item in checked.iter_mut().flat_map(|f| &mut f.items) {
+        match &mut item.kind {
+            TopItemKind::Fn(f) => check(f, None),
+            TopItemKind::Impl(i) => {
+                let receiver = i.receiver_type();
+                for m in &mut i.members {
+                    if let ImplMemberKind::Fn(f) = &mut m.kind {
+                        check(f, Some(&receiver));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(checked)
+}
+
 fn check_block(blk: &Block, ctx: &mut FnCheckCtx<'_>) {
     for st in &blk.stmts {
         match &st.kind {
@@ -935,7 +1584,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
 
             // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3 + v0.2 package quarantine)
             if ctx.is_verified
-                && let ExprKind::Ident(callee_name) = &callee.kind
+                && let ExprKind::Ident(callee_name) = &constructor.kind
                 && ctx.unverified_fns.contains(callee_name)
             {
                 let pretty_callee = display_pkg_symbol(callee_name, None);
@@ -1478,6 +2127,7 @@ fn extract_pool_push_path(expr: &Expr) -> Option<String> {
 
 fn expr_path_root(expr: &Expr) -> Option<String> {
     match &expr.kind {
+        ExprKind::Grouped(inner) => expr_path_root(inner),
         ExprKind::Ident(s) => Some(s.clone()),
         ExprKind::SelfRef => Some("self".to_string()),
         ExprKind::Field { target, name } => Some(format!("{}.{name}", expr_path_root(target)?)),
@@ -1613,6 +2263,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
                 kind: SpecMemberKind::FnSig(FnSig {
                     name: "_".into(),
                     generics: Vec::new(),
+                    inherited_generics: 0,
                     params: Vec::new(),
                     ret_type: None,
                     effects: Vec::new(),

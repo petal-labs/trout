@@ -35,8 +35,8 @@ pub fn swap[T](mut xs: Slice[T], i: i64, j: i64) -> bool {
     true
 }
 
-// Stable insertion sort, with no scratch allocation.
-pub fn sort[T](mut xs: Slice[T]) {
+// Stable insertion sort: in-place, zero scratch allocation, O(n^2) worst-case.
+pub fn insertion_sort[T](mut xs: Slice[T]) {
     for i in 1..xs.len {
         let mut j = i
         while j > 0 {
@@ -55,6 +55,123 @@ pub fn sort[T](mut xs: Slice[T]) {
             j -= 1
         }
     }
+}
+
+fn sift_down[T](mut xs: Slice[T], start: i64, end: i64) {
+    let mut root = start
+    while end - 1 - root > root {
+        let left = root * 2 + 1
+        let right = left + 1
+        let mut largest = root
+        let mut best = match core::get(xs, root) {
+            Some(v) => v,
+            None => return,
+        }
+        let left_val = match core::get(xs, left) {
+            Some(v) => v,
+            None => return,
+        }
+        if best < left_val {
+            largest = left
+            best = left_val
+        }
+        if right < end {
+            let right_val = match core::get(xs, right) {
+                Some(v) => v,
+                None => return,
+            }
+            if best < right_val {
+                largest = right
+            }
+        }
+        if largest == root {
+            return
+        }
+        let _ = swap[T](mut xs, root, largest)
+        root = largest
+    }
+}
+
+// In-place, zero-allocation O(n log n) worst-case heapsort (unstable; use `insertion_sort` when stability is required).
+pub fn sort[T](mut xs: Slice[T]) {
+    let n = xs.len
+    if n <= 1 {
+        return
+    }
+    if n <= 16 {
+        insertion_sort[T](mut xs)
+        return
+    }
+    let mut start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down[T](mut xs, start, n)
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        let _ = swap[T](mut xs, 0, end)
+        sift_down[T](mut xs, 0, end)
+    }
+}
+
+pub fn is_sorted[T](xs: Slice[T]) -> bool {
+    for i in 1..xs.len {
+        let prev = match core::get(xs, i - 1) {
+            Some(v) => v,
+            None => return true,
+        }
+        let curr = match core::get(xs, i) {
+            Some(v) => v,
+            None => return true,
+        }
+        if !(prev <= curr) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn reverse[T](mut xs: Slice[T]) {
+    let mut lo = 0
+    let mut hi = xs.len - 1
+    while lo < hi {
+        let _ = swap[T](mut xs, lo, hi)
+        lo += 1
+        hi -= 1
+    }
+}
+
+pub fn find[T](xs: Slice[T], key: T) -> i64
+  ens -1 <= ret && ret < xs.len
+  ens ret < 0 || xs[ret] == key
+{
+    let mut i = 0
+    let mut found = -1
+    while i < xs.len && found < 0
+      inv 0 <= i && i <= xs.len && -1 <= found && found < xs.len
+      inv found < 0 || xs[found] == key
+      dec xs.len - i
+    {
+        if xs[i] == key {
+            found = i
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn contains[T](xs: Slice[T], key: T) -> bool {
+    for i in 0..xs.len {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return false,
+        }
+        if x == key {
+            return true
+        }
+    }
+    false
 }
 
 pub fn binary_search[T](xs: Slice[T], key: T) -> i64 {
@@ -127,8 +244,93 @@ pub fn filter_slice[T, !E](xs: Slice[T], mut p: @stack, f: fn(T) -> bool ! E) ->
     }
 }
 
+pub fn fold[T, Acc, !E](xs: Slice[T], init: Acc, f: fn(Acc, T) -> Acc ! E) -> Acc ! E {
+    let mut acc = init
+    for i in 0..xs.len {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return acc,
+        }
+        acc = f(acc, x)
+    }
+    acc
+}
+
+pub fn any[T, !E](xs: Slice[T], f: fn(T) -> bool ! E) -> bool ! E {
+    for i in 0..xs.len {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return false,
+        }
+        if f(x) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn all[T, !E](xs: Slice[T], f: fn(T) -> bool ! E) -> bool ! E {
+    for i in 0..xs.len {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return true,
+        }
+        if !f(x) {
+            return false
+        }
+    }
+    true
+}
+
 @test
 fn empty_search() {
     let xs: Slice[i64] = []
     assert_eq(binary_search[i64](xs, 1), -1)
+    assert_eq(find[i64](xs, 1), -1)
+    assert(!contains[i64](xs, 1))
+    assert(is_sorted[i64](xs))
+    assert_eq(fold[i64, i64](xs, 42, |acc, x| acc + x), 42)
+    assert(!any[i64](xs, |x| x > 0))
+    assert(all[i64](xs, |x| x > 0))
+}
+
+@test
+fn binary_search_matches_first_index() {
+    let xs: Slice[i64] = [-2, -2, 0, 3, 3, 3, 7]
+    for key in -3..9 {
+        assert_eq(binary_search[i64](xs, key), find[i64](xs, key))
+    }
+    assert_eq(binary_search[i64](xs, 3), 3)
+}
+
+@test
+fn sort_reverse_and_combinators() {
+    pool p = StackPool::fixed(4096)
+    let mut xs = match p.try_alloc_slice[i64](64, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..64 {
+        let v = ((i * 37 + 13) % 64) - 32
+        let _ = core::set(mut xs, i, v)
+    }
+    assert(!is_sorted[i64](xs))
+    sort[i64](mut xs)
+    assert(is_sorted[i64](xs))
+    assert_eq(find[i64](xs, -32), 0)
+    assert(contains[i64](xs, 31))
+    assert(!contains[i64](xs, 99))
+    reverse[i64](mut xs)
+    assert(!is_sorted[i64](xs))
+    assert_eq(find[i64](xs, 31), 0)
+    assert_eq(find[i64](xs, -32), 63)
+    let sum = fold[i64, i64](xs, 0, |acc, x| acc + x)
+    assert_eq(sum, -32)
+    assert(any[i64](xs, |x| x == 0))
+    assert(!any[i64](xs, |x| x > 100))
+    assert(all[i64](xs, |x| x >= -32 && x <= 31))
+    assert(!all[i64](xs, |x| x > 0))
 }

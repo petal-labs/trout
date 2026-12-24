@@ -24,6 +24,8 @@ pub fn now() -> Instant ! Clock {
 
 fn difference(start: i64, end: i64) -> i64
   ens ret >= 0 && (end < 0 || ret <= end)
+  ens (start >= 0 && end >= start) || ret == 0
+  ens start < 0 || end < start || ret == end - start
 {
     if start < 0 || end < start {
         0
@@ -45,4 +47,108 @@ fn virtual_sleep() ! Async, Clock {
     let start = now()
     assert(sleep(Duration { millis: 17 }).await)
     assert_eq(elapsed(start, now()).millis, 17)
+}
+
+// A negative count lets duration_ms turn an unrepresentable result into None.
+fn millis_for_seconds(s: i64) -> i64
+  ens (ret == -1 && (s < 0 || s > 9223372036854775)) || (ret >= 0 && ret == 1000 * s && ret <= 9223372036854775807)
+{
+    if s < 0 || s > 9223372036854775 {
+        -1
+    } else {
+        s * 1000
+    }
+}
+
+/// Make a duration in whole seconds if its millisecond count fits in i64.
+pub fn from_secs(s: i64) -> Option[Duration] {
+    duration_ms(millis_for_seconds(s))
+}
+
+pub fn from_millis(ms: i64) -> Option[Duration] {
+    duration_ms(ms)
+}
+
+pub fn as_millis(d: Duration) -> i64
+  ens ret == d.millis
+{
+    d.millis
+}
+
+pub fn is_zero(d: Duration) -> bool
+  ens ret == (d.millis == 0)
+{
+    d.millis == 0
+}
+
+fn sum_millis(a: i64, b: i64) -> i64
+  ens (ret == -1 && (a < 0 || b < 0 || a + b > 9223372036854775807)) || (a >= 0 && b >= 0 && ret == a + b && ret <= 9223372036854775807)
+{
+    if a < 0 || b < 0 || a > 9223372036854775807 - b {
+        -1
+    } else {
+        a + b
+    }
+}
+
+pub fn checked_add(a: Duration, b: Duration) -> Option[Duration] {
+    duration_ms(sum_millis(a.millis, b.millis))
+}
+
+/// The millisecond count comes directly from difference, whose postcondition
+/// proves the value is nonnegative on Tier 0.
+pub fn saturating_sub(a: Duration, b: Duration) -> Duration {
+    Duration { millis: difference(b.millis, a.millis) }
+}
+
+pub fn sleep_ms(ms: i64) -> bool ! Async, Clock {
+    match from_millis(ms) {
+        Some(d) => sleep(d).await,
+        None => false,
+    }
+}
+
+@sim_test
+fn duration_boundaries_and_sleep() ! Async, Clock {
+    let one = match from_secs(1) {
+        Some(d) => d,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let ms = match from_millis(1) {
+        Some(d) => d,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(as_millis(one), 1000)
+    assert_eq(as_millis(saturating_sub(one, ms)), 999)
+    assert(is_zero(saturating_sub(ms, one)))
+    assert_eq(match checked_add(one, ms) {
+        Some(d) => as_millis(d),
+        None => -1,
+    }, 1001)
+    assert(match checked_add(Duration { millis: i64::MAX }, ms) {
+        None => true,
+        _ => false,
+    })
+    assert(match from_secs(i64::MAX / 1000) {
+        Some(d) => as_millis(d) == 9223372036854775000,
+        None => false,
+    })
+    assert(match from_secs(i64::MAX / 1000 + 1) {
+        None => true,
+        _ => false,
+    })
+    assert(match from_secs(-1) {
+        None => true,
+        _ => false,
+    })
+    let before = now_ms()
+    assert(!sleep_ms(-1).await)
+    assert(sleep_ms(5).await)
+    assert_eq(now_ms() - before, 5)
 }

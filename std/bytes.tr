@@ -66,6 +66,179 @@ pub fn is_utf8(s: Bytes) -> bool {
     true
 }
 
+pub fn is_empty(s: Bytes) -> bool
+  ens ret == (s.len == 0)
+{
+    s.len == 0
+}
+
+pub fn contains(s: Bytes, needle: Bytes) -> bool {
+    find(s, needle) >= 0
+}
+
+pub fn index_of_byte(s: Bytes, byte: u8) -> i64 {
+    for i in 0..s.len {
+        if core::octet(s, i) == byte as i64 {
+            return i
+        }
+    }
+    return -1
+}
+
+pub fn equal(a: Bytes, b: Bytes) -> bool {
+    a.eq(b)
+}
+
+// Lexicographic order of unsigned octets.
+pub fn compare(a: Bytes, b: Bytes) -> i64
+  ens ret >= -1 && ret <= 1
+  ens ret != 0 || a.len == b.len
+{
+    for i in 0..a.len
+      inv i >= 0 && i <= a.len
+      inv i <= b.len
+    {
+        if i >= b.len {
+            return 1
+        }
+        let left = a[i]
+        let right = b[i]
+        if left < right {
+            return -1
+        }
+        if left > right {
+            return 1
+        }
+    }
+    if a.len == b.len {
+        0
+    } else {
+        -1
+    }
+}
+
+pub fn fill(mut dst: Bytes, byte: u8) {
+    for i in 0..dst.len
+      inv i >= 0 && i <= dst.len
+    {
+        dst[i] = byte
+    }
+}
+
+// As for any mut argument, the source and destination must be disjoint.
+pub fn copy_into(mut dst: Bytes, dst_off: i64, src: Bytes) -> bool {
+    if dst_off < 0 || dst_off > dst.len || src.len > dst.len - dst_off {
+        return false
+    }
+    for i in 0..src.len {
+        dst[dst_off + i] = core::octet(src, i) as u8
+    }
+    true
+}
+
+fn available(len: i64, off: i64) -> i64
+  ens ret >= 0 && (ret == 0 || (off >= 0 && ret == len - off))
+{
+    if off < 0 || off >= len {
+        0
+    } else {
+        len - off
+    }
+}
+
+fn read_word(b: Bytes, off: i64, width: i64, little: bool) -> Option[u64] {
+    if available(b.len, off) < width {
+        return None
+    }
+    let mut value: u64 = 0
+    for i in 0..width {
+        let at = if little {
+            width - 1 - i
+        } else {
+            i
+        }
+        value = value *% 256 +% (core::octet(b, off + at) as u64)
+    }
+    Some(value)
+}
+
+fn write_word(mut b: Bytes, off: i64, width: i64, word: u64, little: bool) -> bool {
+    if available(b.len, off) < width {
+        return false
+    }
+    let mut value = word
+    for i in 0..width {
+        let at = if little {
+            i
+        } else {
+            width - 1 - i
+        }
+        b[off + at] = (value % 256) as u8
+        value = value >> 8
+    }
+    true
+}
+
+pub fn read_u16_le(b: Bytes, off: i64) -> Option[u16] {
+    match read_word(b, off, 2, true) {
+        Some(v) => Some(v as u16),
+        None => None,
+    }
+}
+
+pub fn write_u16_le(mut b: Bytes, off: i64, value: u16) -> bool {
+    write_word(mut b, off, 2, value as u64, true)
+}
+
+pub fn read_u16_be(b: Bytes, off: i64) -> Option[u16] {
+    match read_word(b, off, 2, false) {
+        Some(v) => Some(v as u16),
+        None => None,
+    }
+}
+
+pub fn write_u16_be(mut b: Bytes, off: i64, value: u16) -> bool {
+    write_word(mut b, off, 2, value as u64, false)
+}
+
+pub fn read_u32_le(b: Bytes, off: i64) -> Option[u32] {
+    match read_word(b, off, 4, true) {
+        Some(v) => Some(v as u32),
+        None => None,
+    }
+}
+
+pub fn write_u32_le(mut b: Bytes, off: i64, value: u32) -> bool {
+    write_word(mut b, off, 4, value as u64, true)
+}
+
+pub fn read_u32_be(b: Bytes, off: i64) -> Option[u32] {
+    match read_word(b, off, 4, false) {
+        Some(v) => Some(v as u32),
+        None => None,
+    }
+}
+
+pub fn write_u32_be(mut b: Bytes, off: i64, value: u32) -> bool {
+    write_word(mut b, off, 4, value as u64, false)
+}
+
+pub fn read_u64_le(b: Bytes, off: i64) -> Option[u64] {
+    read_word(b, off, 8, true)
+}
+
+pub fn write_u64_le(mut b: Bytes, off: i64, value: u64) -> bool {
+    write_word(mut b, off, 8, value, true)
+}
+
+pub fn read_u64_be(b: Bytes, off: i64) -> Option[u64] {
+    read_word(b, off, 8, false)
+}
+
+pub fn write_u64_be(mut b: Bytes, off: i64, value: u64) -> bool {
+    write_word(mut b, off, 8, value, false)
+}
+
 @test
 fn utf8_edges() {
     pool p = StackPool::fixed(512)
@@ -82,4 +255,86 @@ fn utf8_edges() {
     assert(!is_utf8(b))
     b[0] = 192
     assert(!is_utf8(b))
+}
+
+@test
+fn endian_words_are_bounded_and_unsigned() {
+    pool p = StackPool::fixed(96)
+    let mut b = match Bytes::try_alloc(mut p, 8, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let high = ((4275878552 as u64) << 32) +% 1985229328
+    assert(write_u64_le(mut b, 0, high))
+    assert_eq(core::octet(b, 7), 254)
+    assert_eq(match read_u64_le(b, 0) {
+        Some(v) => v,
+        None => 0,
+    }, high)
+    assert_eq(match read_u16_be(b, 1) {
+        Some(v) => v,
+        None => 0,
+    }, 12884)
+    assert_eq(match read_u32_le(b, 4) {
+        Some(v) => v,
+        None => 0,
+    }, 4275878552)
+    assert(!write_u32_be(mut b, 5, 0))
+    assert(!write_u16_be(mut b, -1, 0))
+    assert(match read_u64_be(b, i64::MAX) {
+        Some(_) => false,
+        None => true,
+    })
+    assert(write_u64_be(mut b, 0, high))
+    assert_eq(match read_u64_be(b, 0) {
+        Some(v) => v,
+        None => 0,
+    }, high)
+    assert_eq(core::octet(b, 0), 254)
+}
+
+@test
+fn comparing_and_copying() {
+    pool p = StackPool::fixed(128)
+    let a = match Bytes::from_str(mut p, "ab") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let blank = match Bytes::from_str(mut p, "") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut b = match Bytes::try_alloc(mut p, 3, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    fill(mut b, 255)
+    assert(is_empty(blank))
+    assert(contains(b, blank))
+    assert(!copy_into(mut b, 2, a))
+    assert_eq(index_of_byte(b, 255), 0)
+    assert(copy_into(mut b, 0, a))
+    assert(copy_into(mut b, 3, blank))
+    assert(contains(b, a))
+    assert_eq(find(b, blank), 0)
+    assert_eq(find(blank, a), -1)
+    assert_eq(index_of_byte(b, 255), b.len - 1)
+    assert_eq(index_of_byte(b, 0), -1)
+    assert_eq(compare(a, b), -1)
+    assert_eq(compare(b, a), 1)
+    assert_eq(compare(a, a), 0)
+    assert(equal(a, a))
+    assert(!equal(a, b))
 }

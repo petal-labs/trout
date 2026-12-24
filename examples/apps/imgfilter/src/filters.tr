@@ -1,0 +1,278 @@
+pub enum FilterMode {
+    Invert,
+    Grayscale,
+    Brighten(i64),
+}
+
+pub fn clamp_channel(v: i64) -> i64
+  ens ret >= 0 && ret <= 255
+{
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    }
+}
+
+pub fn invert_channel(c: i64) -> i64
+  req c >= 0 && c <= 255
+  ens ret >= 0 && ret <= 255 && ret == 255 - c
+{
+    255 - c
+}
+
+pub fn brighten_channel(c: i64, delta: i64) -> i64
+  req c >= 0 && c <= 255
+  ens ret >= 0 && ret <= 255
+{
+    if delta <= -255 {
+        0
+    } else if delta >= 255 {
+        255
+    } else if c + delta < 0 {
+        0
+    } else if c + delta > 255 {
+        255
+    } else {
+        c + delta
+    }
+}
+
+// Rec. 601 integer luma: floor((77*R + 150*G + 29*B) / 256).
+// Because 77 + 150 + 29 == 256, gray pixels (R == G == B) map to themselves,
+// and the loop invariant proves both the exact quotient and ret in [0, 255].
+pub fn luma_channel(r: i64, g: i64, b: i64) -> i64
+  req r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255
+  ens ret >= 0 && ret <= 255 && 256 * ret <= 77 * r + 150 * g + 29 * b && 77 * r + 150 * g + 29 * b < 256 * ret + 256
+{
+    let sum = 77 * r + 150 * g + 29 * b
+    let mut rem = sum
+    let mut y = 0
+    while rem >= 256
+      inv rem >= 0 && y >= 0 && rem + 256 * y == sum
+      dec rem
+    {
+        rem = rem - 256
+        y = y + 1
+    }
+    y
+}
+
+pub fn invert_pixels(pixels: Slice[u8], mut p: @stack) -> Slice[u8] @p ! Alloc(p)
+  req p.remaining() >= layout_of[u8](pixels.len)
+{
+    let mut out = p.alloc_slice[u8](pixels.len, 0)
+    for i in 0..pixels.len {
+        let c = clamp_channel(pixels[i] as i64)
+        out[i] = invert_channel(c) as u8
+    }
+    out.freeze()
+}
+
+pub fn brighten_pixels(pixels: Slice[u8], delta: i64, mut p: @stack) -> Slice[u8] @p ! Alloc(p)
+  req p.remaining() >= layout_of[u8](pixels.len)
+{
+    let mut out = p.alloc_slice[u8](pixels.len, 0)
+    for i in 0..pixels.len {
+        let c = clamp_channel(pixels[i] as i64)
+        out[i] = brighten_channel(c, delta) as u8
+    }
+    out.freeze()
+}
+
+pub fn grayscale_pixels(pixels: Slice[u8], mut p: @stack) -> Slice[u8] @p ! Alloc(p)
+  req p.remaining() >= layout_of[u8](pixels.len)
+{
+    let mut out = p.alloc_slice[u8](pixels.len, 0)
+    let mut i = 0
+    while i <= pixels.len - 3
+      inv i >= 0
+      dec pixels.len - i
+    {
+        let r = pixels[i] as i64
+        let g = pixels[i + 1] as i64
+        let b = pixels[i + 2] as i64
+        if r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 {
+            let y = luma_channel(r, g, b) as u8
+            out[i] = y
+            out[i + 1] = y
+            out[i + 2] = y
+        }
+        i += 3
+    }
+    out.freeze()
+}
+
+pub fn try_invert_pixels(pixels: Slice[u8], mut p: @stack) -> Result[Slice[u8], PoolFull] @p ! Alloc(p) {
+    if p.remaining() < layout_of[u8](pixels.len) {
+        return Err(PoolFull)
+    }
+    Ok(invert_pixels(pixels, mut p))
+}
+
+pub fn try_brighten_pixels(pixels: Slice[u8], delta: i64, mut p: @stack) -> Result[Slice[u8], PoolFull] @p ! Alloc(p) {
+    if p.remaining() < layout_of[u8](pixels.len) {
+        return Err(PoolFull)
+    }
+    Ok(brighten_pixels(pixels, delta, mut p))
+}
+
+pub fn try_grayscale_pixels(pixels: Slice[u8], mut p: @stack) -> Result[Slice[u8], PoolFull] @p ! Alloc(p) {
+    if p.remaining() < layout_of[u8](pixels.len) {
+        return Err(PoolFull)
+    }
+    Ok(grayscale_pixels(pixels, mut p))
+}
+
+pub fn try_apply_filter(pixels: Slice[u8], mode: FilterMode, mut p: @stack) -> Result[Slice[u8], PoolFull] @p ! Alloc(p) {
+    match mode {
+        Invert => try_invert_pixels(pixels, mut p),
+        Grayscale => try_grayscale_pixels(pixels, mut p),
+        Brighten(delta) => try_brighten_pixels(pixels, delta, mut p),
+    }
+}
+
+pub fn filter_mode_name(mode: FilterMode) -> Str {
+    match mode {
+        Invert => "invert",
+        Grayscale => "grayscale",
+        Brighten(_) => "brighten",
+    }
+}
+
+@test
+fn channel_clamping_and_math_edges() {
+    assert_eq(clamp_channel(-1000), 0)
+    assert_eq(clamp_channel(-1), 0)
+    assert_eq(clamp_channel(0), 0)
+    assert_eq(clamp_channel(128), 128)
+    assert_eq(clamp_channel(255), 255)
+    assert_eq(clamp_channel(256), 255)
+    assert_eq(clamp_channel(99999), 255)
+    assert_eq(invert_channel(0), 255)
+    assert_eq(invert_channel(255), 0)
+    assert_eq(invert_channel(100), 155)
+    assert_eq(invert_channel(invert_channel(42)), 42)
+    assert_eq(brighten_channel(0, -1), 0)
+    assert_eq(brighten_channel(0, -10000), 0)
+    assert_eq(brighten_channel(255, 1), 255)
+    assert_eq(brighten_channel(255, 10000), 255)
+    assert_eq(brighten_channel(200, 100), 255)
+    assert_eq(brighten_channel(50, -80), 0)
+    assert_eq(brighten_channel(100, 30), 130)
+    assert_eq(brighten_channel(100, -30), 70)
+    assert_eq(brighten_channel(120, i64::MAX), 255)
+    assert_eq(brighten_channel(120, i64::MIN), 0)
+    assert_eq(luma_channel(0, 0, 0), 0)
+    assert_eq(luma_channel(255, 255, 255), 255)
+    assert_eq(luma_channel(128, 128, 128), 128)
+    // Pure red: (77 * 255) / 256 = 19635 / 256 = 76
+    assert_eq(luma_channel(255, 0, 0), 76)
+    // Pure green: (150 * 255) / 256 = 38250 / 256 = 149
+    assert_eq(luma_channel(0, 255, 0), 149)
+    assert_eq(luma_channel(0, 0, 255), 28)
+}
+
+@test
+fn pixel_filters_exact_values() {
+    pool p = StackPool::fixed(512)
+    let raw: Slice[u8] = [255, 0, 0, 10, 20, 250, 128, 128, 128]
+    let inverted = match try_apply_filter(raw, Invert, mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(inverted.len, 9)
+    assert_eq(inverted[0] as i64, 0)
+    assert_eq(inverted[1] as i64, 255)
+    assert_eq(inverted[2] as i64, 255)
+    assert_eq(inverted[3] as i64, 245)
+    assert_eq(inverted[4] as i64, 235)
+    assert_eq(inverted[5] as i64, 5)
+    assert_eq(inverted[6] as i64, 127)
+    assert_eq(inverted[7] as i64, 127)
+    assert_eq(inverted[8] as i64, 127)
+    let gray = match try_apply_filter(raw, Grayscale, mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(gray.len, 9)
+    assert_eq(gray[0] as i64, 76)
+    assert_eq(gray[1] as i64, 76)
+    assert_eq(gray[2] as i64, 76)
+    // (77*10 + 150*20 + 29*250) / 256 = (770 + 3000 + 7250) / 256 = 11020 / 256 = 43
+    assert_eq(gray[3] as i64, 43)
+    assert_eq(gray[4] as i64, 43)
+    assert_eq(gray[5] as i64, 43)
+    assert_eq(gray[6] as i64, 128)
+    assert_eq(gray[7] as i64, 128)
+    assert_eq(gray[8] as i64, 128)
+    let bright = match try_apply_filter(raw, Brighten(20), mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(bright[0] as i64, 255)
+    assert_eq(bright[1] as i64, 20)
+    assert_eq(bright[2] as i64, 20)
+    assert_eq(bright[3] as i64, 30)
+    assert_eq(bright[4] as i64, 40)
+    assert_eq(bright[5] as i64, 255)
+    let dark = match try_apply_filter(raw, Brighten(-25), mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(dark[0] as i64, 230)
+    assert_eq(dark[1] as i64, 0)
+    assert_eq(dark[2] as i64, 0)
+    assert_eq(dark[3] as i64, 0)
+    assert_eq(dark[4] as i64, 0)
+    assert_eq(dark[5] as i64, 225)
+}
+
+@test
+fn undersized_pool_returns_pool_full_without_consuming_cursor() {
+    let raw: Slice[u8] = [10, 20, 30, 40, 50, 60]
+    // 6-byte u8 slice needs 16-byte header + 6 bytes = 22 bytes.
+    let needed = layout_of[u8](raw.len)
+    assert_eq(needed, 22)
+    pool short = StackPool::fixed(21)
+    assert(match try_invert_pixels(raw, mut short) {
+        Err(PoolFull) => true,
+        Ok(_) => false,
+    })
+    assert_eq(short.remaining(), 21)
+    assert(match try_grayscale_pixels(raw, mut short) {
+        Err(PoolFull) => true,
+        Ok(_) => false,
+    })
+    assert_eq(short.remaining(), 21)
+    assert(match try_brighten_pixels(raw, 15, mut short) {
+        Err(PoolFull) => true,
+        Ok(_) => false,
+    })
+    assert_eq(short.remaining(), 21)
+    pool exact = StackPool::fixed(22)
+    let ok = match try_invert_pixels(raw, mut exact) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ok.len, 6)
+    assert_eq(ok[0] as i64, 245)
+    assert_eq(exact.remaining(), 0)
+}

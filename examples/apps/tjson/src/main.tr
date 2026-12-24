@@ -1,0 +1,824 @@
+use stats
+
+use std::cli
+
+use std::collections
+
+use std::env
+
+use std::fmt
+
+use std::fs
+
+use std::io
+
+use std::json
+
+use std::str as text
+
+struct Config {
+    file_path: Str,
+    use_stdin: bool,
+    show_help: bool,
+    level_filter: Str,
+    min_latency: i64,
+    budget: i64,
+}
+
+enum ParseConfigError {
+    BadArgs,
+    BadNumber,
+    ConflictingInput,
+}
+
+fn default_config() -> Config {
+    Config { file_path: "sample/events.jsonl", use_stdin: false, show_help: false, level_filter: "", min_latency: 0, budget: 512 }
+}
+
+fn config_from_args(args: cli::Args) -> Result[Config, ParseConfigError] {
+    let mut cfg = default_config()
+    if cli::has_flag(args, "-h", "--help") {
+        cfg.show_help = true
+        return Ok(cfg)
+    }
+    let has_stdin = cli::has_flag(args, "", "--stdin")
+    let file_opt = cli::option_str(args, "-f", "--file")
+    let has_file_flag = match file_opt {
+        Some(_) => true,
+        None => false,
+    }
+    let pos = cli::positionals(args)
+    if has_stdin && (has_file_flag || pos.len > 0) {
+        return Err(ConflictingInput)
+    }
+    if pos.len > 1 || (has_file_flag && pos.len > 0) {
+        return Err(BadArgs)
+    }
+    if has_stdin {
+        cfg.use_stdin = true
+        cfg.file_path = ""
+    } else {
+        match file_opt {
+            Some(path) => {
+                cfg.file_path = path
+            },
+            None => {
+                match core::get(pos, 0) {
+                    Some(path) => {
+                        cfg.file_path = path
+                    },
+                    None => {
+                    },
+                }
+            },
+        }
+    }
+    match cli::option_str(args, "-l", "--level") {
+        Some(lvl) => {
+            cfg.level_filter = lvl
+        },
+        None => {
+        },
+    }
+    match cli::option_str(args, "", "--min-latency") {
+        Some(raw) => match fmt::parse_i64(raw) {
+            Some(n) => {
+                cfg.min_latency = stats::clamp_min_latency(n)
+            },
+            None => return Err(BadNumber),
+        },
+        None => {
+        },
+    }
+    match cli::option_str(args, "-b", "--budget") {
+        Some(raw) => match fmt::parse_i64(raw) {
+            Some(n) => {
+                cfg.budget = stats::clamp_budget(n)
+            },
+            None => return Err(BadNumber),
+        },
+        None => {
+        },
+    }
+    Ok(cfg)
+}
+
+fn find_existing_slot(counts: collections::HashMap[Str, i64], target: Str) -> i64 {
+    for i in 0..counts.capacity() {
+        match counts.entry(i) {
+            Some(pair) => {
+                let (k, _) = pair
+                if k.eq(target) {
+                    return i
+                }
+            },
+            None => {
+            },
+        }
+    }
+    return -1
+}
+
+enum ParsedLine @p {
+    Blank,
+    Invalid,
+    Oversized,
+    Filtered,
+    Matched(Str, i64),
+}
+
+fn parse_record_in_pool(mut record_pool: @stack, line: Str, cfg: Config) -> ParsedLine @record_pool ! Alloc(record_pool) {
+    let trimmed = text::trim(line)
+    if text::is_empty(trimmed) {
+        return Blank
+    }
+    let doc = match json::parse(mut record_pool, trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            return match e {
+                json::JsonPoolFull => Oversized,
+                json::InvalidJson => Invalid,
+            }
+        },
+    }
+    let is_obj = match doc.kind() {
+        json::Object => true,
+        _ => false,
+    }
+    if !is_obj {
+        return Invalid
+    }
+    let svc_val = match doc.field("service") {
+        Some(v) => v,
+        None => return Invalid,
+    }
+    let svc_opt = match svc_val.as_str(mut record_pool) {
+        Ok(opt) => opt,
+        Err(e) => {
+            return match e {
+                json::JsonPoolFull => Oversized,
+                json::InvalidJson => Invalid,
+            }
+        },
+    }
+    let svc = match svc_opt {
+        Some(s) => s,
+        None => return Invalid,
+    }
+    if text::is_empty(svc) {
+        return Invalid
+    }
+    let lvl_val = match doc.field("level") {
+        Some(v) => v,
+        None => return Invalid,
+    }
+    let lvl_opt = match lvl_val.as_str(mut record_pool) {
+        Ok(opt) => opt,
+        Err(e) => {
+            return match e {
+                json::JsonPoolFull => Oversized,
+                json::InvalidJson => Invalid,
+            }
+        },
+    }
+    let lvl = match lvl_opt {
+        Some(s) => s,
+        None => return Invalid,
+    }
+    if text::is_empty(lvl) {
+        return Invalid
+    }
+    let lat_val = match doc.field("latency_ms") {
+        Some(v) => v,
+        None => return Invalid,
+    }
+    let latency = match lat_val.as_i64() {
+        Some(n) => n,
+        None => return Invalid,
+    }
+    if latency < 0 {
+        return Invalid
+    }
+    if !text::is_empty(cfg.level_filter) && !text::eq_ignore_ascii_case(lvl, cfg.level_filter) {
+        return Filtered
+    }
+    if latency < cfg.min_latency {
+        return Filtered
+    }
+    Matched(svc, latency)
+}
+
+fn next_service_count(prev: i64) -> i64 {
+    if prev >= 0 {
+        stats::saturating_inc(prev)
+    } else {
+        1
+    }
+}
+
+fn commit_existing_service(slot_idx: i64, prev: i64, latency: i64, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) {
+    match counts.entry(slot_idx) {
+        Some(pair) => {
+            let (existing_key, _) = pair
+            let next_count = next_service_count(prev)
+            let _ = counts.insert(existing_key, next_count)
+            stats::note_match(mut summary, latency)
+        },
+        None => {
+            stats::note_oversized(mut summary)
+        },
+    }
+}
+
+fn commit_new_service(owned_key: Str, latency: i64, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) {
+    if !counts.insert(owned_key, 1) {
+        stats::note_oversized(mut summary)
+        return
+    }
+    stats::note_match(mut summary, latency)
+}
+
+fn process_line(line: Str, cfg: Config, mut stats_pool: @stack, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) ! Alloc(stats_pool) {
+    pool backing = StackPool::fixed(4096)
+    let budget = stats::clamp_budget(cfg.budget)
+    let (mut record_pool, _) = match backing.try_split(budget, 0) {
+        Ok(pair) => pair,
+        Err(_) => {
+            stats::note_oversized(mut summary)
+            return
+        },
+    }
+    match parse_record_in_pool(mut record_pool, line, cfg) {
+        Blank => {
+        },
+        Invalid => {
+            stats::note_invalid(mut summary)
+        },
+        Oversized => {
+            stats::note_oversized(mut summary)
+        },
+        Filtered => {
+            stats::note_filtered(mut summary)
+        },
+        Matched(svc, latency) => match counts.get(svc) {
+            Some(prev) => {
+                let slot_idx = find_existing_slot(counts, svc)
+                commit_existing_service(slot_idx, prev, latency, mut counts, mut summary)
+            },
+            None => {
+                let svc_bytes = match Bytes::from_str(mut record_pool, svc) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        stats::note_oversized(mut summary)
+                        return
+                    },
+                }
+                let owned_key = match Str::from_bytes(mut stats_pool, svc_bytes) {
+                    Ok(k) => k,
+                    Err(_) => {
+                        stats::note_oversized(mut summary)
+                        return
+                    },
+                }
+                commit_new_service(owned_key, latency, mut counts, mut summary)
+            },
+        },
+    }
+}
+
+fn process_jsonl_text(content: Str, cfg: Config, mut stats_pool: @stack, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) ! Alloc(stats_pool) {
+    let mut at = 0
+    while true {
+        let pair = match text::next_line(content, at) {
+            Some(v) => v,
+            None => break,
+        }
+        let (line, next_at) = pair
+        process_line(line, cfg, mut stats_pool, mut counts, mut summary)
+        at = next_at
+    }
+}
+
+fn read_and_process_stdin_line(r: io::Reader, cfg: Config, mut stats_pool: @stack, mut counts: collections::HashMap[Str, i64], mut summary: stats::Summary) -> Result[(io::Reader, bool), io::IoError] ! IO, Alloc(stats_pool) {
+    let mut reader = r
+    pool line_pool = StackPool::fixed(8192)
+    let opt = match io::read_line(mut line_pool, mut reader, 3500) {
+        Ok(v) => v,
+        Err(e) => {
+            return match e {
+                io::IoFailed => {
+                    stats::note_oversized(mut summary)
+                    Ok((reader, true))
+                },
+                io::IoPoolFull => Err(io::IoPoolFull),
+            }
+        },
+    }
+    let line = match opt {
+        Some(s) => s,
+        None => return Ok((reader, false)),
+    }
+    pool backing = StackPool::fixed(4096)
+    let budget = stats::clamp_budget(cfg.budget)
+    let (mut record_pool, _) = match backing.try_split(budget, 0) {
+        Ok(pair) => pair,
+        Err(_) => {
+            stats::note_oversized(mut summary)
+            return Ok((reader, true))
+        },
+    }
+    match parse_record_in_pool(mut record_pool, line, cfg) {
+        Blank => {
+        },
+        Invalid => {
+            stats::note_invalid(mut summary)
+        },
+        Oversized => {
+            stats::note_oversized(mut summary)
+        },
+        Filtered => {
+            stats::note_filtered(mut summary)
+        },
+        Matched(svc, latency) => match counts.get(svc) {
+            Some(prev) => {
+                let slot_idx = find_existing_slot(counts, svc)
+                commit_existing_service(slot_idx, prev, latency, mut counts, mut summary)
+            },
+            None => {
+                let svc_bytes = match Bytes::from_str(mut record_pool, svc) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        stats::note_oversized(mut summary)
+                        return Ok((reader, true))
+                    },
+                }
+                let owned_key = match Str::from_bytes(mut stats_pool, svc_bytes) {
+                    Ok(k) => k,
+                    Err(_) => {
+                        stats::note_oversized(mut summary)
+                        return Ok((reader, true))
+                    },
+                }
+                commit_new_service(owned_key, latency, mut counts, mut summary)
+            },
+        },
+    }
+    Ok((reader, true))
+}
+
+fn render_summary_json(mut p: @stack, summary: stats::Summary, counts: collections::HashMap[Str, i64], budget: i64) -> Result[Str, json::JsonError] @p ! Alloc(p) {
+    let mut w = json::writer(mut p, 4096)?
+    if !w.begin_object() {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("matched") || !w.write_i64(summary.matched) {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("filtered_out") || !w.write_i64(summary.filtered_out) {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("skipped_invalid") || !w.write_i64(summary.skipped_invalid) {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("skipped_oversized") || !w.write_i64(summary.skipped_oversized) {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("max_latency_ms") || !w.write_i64(summary.max_latency_ms) {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("budget_bytes") || !w.write_i64(budget) {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("service_count") || !w.write_i64(counts.len()) {
+        return Err(json::JsonPoolFull)
+    }
+    if !w.key("by_service") || !w.begin_object() {
+        return Err(json::JsonPoolFull)
+    }
+    for i in 0..counts.capacity() {
+        match counts.entry(i) {
+            Some(pair) => {
+                let (svc, count) = pair
+                if !w.key(svc) || !w.write_i64(count) {
+                    return Err(json::JsonPoolFull)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if !w.end_object() || !w.end_object() {
+        return Err(json::JsonPoolFull)
+    }
+    w.finish(mut p)
+}
+
+fn print_help() ! IO {
+    let _ = io::stdout_text("tjson - bounded-memory JSONL log analyzer\n\n")
+    let _ = io::stdout_text("Usage: tjson [OPTIONS] [FILE]\n\n")
+    let _ = io::stdout_text("Options:\n")
+    let _ = io::stdout_text("  -f, --file <path>       Read JSONL records from file (default: sample/events.jsonl)\n")
+    let _ = io::stdout_text("      --stdin             Read JSONL records line-by-line from stdin\n")
+    let _ = io::stdout_text("  -l, --level <level>     Filter by log level (case-insensitive, e.g. error)\n")
+    let _ = io::stdout_text("      --min-latency <ms>  Include only records with latency_ms >= <ms> (default: 0)\n")
+    let _ = io::stdout_text("  -b, --budget <bytes>    Per-record @stack pool budget in bytes (64..4096, default: 512)\n")
+    let _ = io::stdout_text("  -h, --help              Show this help message\n")
+}
+
+fn emit_summary(summary: stats::Summary, counts: collections::HashMap[Str, i64], budget: i64) -> i64 ! IO {
+    pool out_pool = StackPool::fixed(16384)
+    let out = match render_summary_json(mut out_pool, summary, counts, budget) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = io::eprintln("tjson: failed to render JSON summary")
+            return 1
+        },
+    }
+    let mut bw = match io::buffered_writer(mut out_pool, 4096) {
+        Ok(w) => w,
+        Err(_) => {
+            let _ = io::stdout_text(out)
+            let _ = io::stdout_text("\n")
+            return 0
+        },
+    }
+    let _ = bw.write_line(out)
+    let _ = bw.flush()
+    0
+}
+
+fn run_stdin(cfg: Config) -> i64 ! IO {
+    pool stats_pool = StackPool::fixed(16384)
+    pool io_pool = StackPool::fixed(4224)
+    let mut counts = match collections::hash_map[Str, i64](mut stats_pool, 64) {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = io::eprintln("tjson: failed to allocate service map")
+            return 1
+        },
+    }
+    let mut r = match io::reader(mut io_pool, 4096) {
+        Ok(reader) => reader,
+        Err(_) => {
+            let _ = io::eprintln("tjson: failed to initialize stdin reader")
+            return 1
+        },
+    }
+    let mut summary = stats::empty_summary()
+    while true {
+        match read_and_process_stdin_line(r, cfg, mut stats_pool, mut counts, mut summary) {
+            Ok(step) => {
+                let (next_r, more) = step
+                r = next_r
+                if !more {
+                    break
+                }
+            },
+            Err(_) => {
+                let _ = io::eprintln("tjson: stdin read failed")
+                return 1
+            },
+        }
+    }
+    emit_summary(summary, counts, cfg.budget)
+}
+
+fn print_open_error(path: Str) ! IO {
+    pool err_pool = StackPool::fixed(1024)
+    let mut w = match fmt::writer(mut err_pool, 384) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = io::eprintln("tjson: failed to open input file")
+            return
+        },
+    }
+    let _ = w.write_str("tjson: failed to open input file: ")
+    let _ = w.write_str(path)
+    match w.finish(mut err_pool) {
+        Ok(msg) => {
+            let _ = io::eprintln(msg)
+        },
+        Err(_) => {
+            let _ = io::eprintln("tjson: failed to open input file")
+        },
+    }
+}
+
+fn run_file(cfg: Config) -> i64 ! IO, FS, Mem {
+    pool stats_pool = StackPool::fixed(16384)
+    pool file_pool = StackPool::virtual(1048576)
+    let mut counts = match collections::hash_map[Str, i64](mut stats_pool, 64) {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = io::eprintln("tjson: failed to allocate service map")
+            return 1
+        },
+    }
+    let content = match fs::read_to_str(mut file_pool, cfg.file_path) {
+        Ok(s) => s,
+        Err(e) => {
+            match e {
+                fs::OpenFailed => {
+                    print_open_error(cfg.file_path)
+                },
+                fs::FsPoolFull => {
+                    let _ = io::eprintln("tjson: input file exceeds fixed read pool ceiling")
+                },
+                _ => {
+                    let _ = io::eprintln("tjson: failed to read input file")
+                },
+            }
+            return 1
+        },
+    }
+    let mut summary = stats::empty_summary()
+    process_jsonl_text(content, cfg, mut stats_pool, mut counts, mut summary)
+    emit_summary(summary, counts, cfg.budget)
+}
+
+fn main() -> i64 ! IO, FS, Env, Mem {
+    pool arg_pool = StackPool::fixed(4096)
+    let argv = match env::args(mut arg_pool, 512) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = io::eprintln("tjson: failed to read command-line arguments")
+            return 2
+        },
+    }
+    let switches: Slice[Str] = ["-h", "--help", "--stdin"]
+    let options: Slice[Str] = ["-f", "--file", "-l", "--level", "--min-latency", "-b", "--budget"]
+    let args = match cli::parse_known(mut arg_pool, argv, switches, options) {
+        Ok(a) => a,
+        Err(_) => {
+            let _ = io::eprintln("tjson: invalid arguments (try --help)")
+            return 2
+        },
+    }
+    let cfg = match config_from_args(args) {
+        Ok(c) => c,
+        Err(e) => {
+            match e {
+                BadArgs => {
+                    let _ = io::eprintln("tjson: invalid arguments (try --help)")
+                },
+                BadNumber => {
+                    let _ = io::eprintln("tjson: expected integer value for numeric flag")
+                },
+                ConflictingInput => {
+                    let _ = io::eprintln("tjson: cannot combine --stdin with a file path")
+                },
+            }
+            return 2
+        },
+    }
+    if cfg.show_help {
+        print_help()
+        return 0
+    }
+    if cfg.use_stdin {
+        run_stdin(cfg)
+    } else {
+        run_file(cfg)
+    }
+}
+
+@test
+fn aggregates_valid_malformed_and_oversized_records() {
+    pool stats_pool = StackPool::fixed(8192)
+    let mut counts = match collections::hash_map[Str, i64](mut stats_pool, 16) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut summary = stats::empty_summary()
+    let cfg = Config { file_path: "", use_stdin: false, show_help: false, level_filter: "", min_latency: 0, budget: 140 }
+    let input = "{\"service\":\"auth\",\"level\":\"error\",\"latency_ms\":120}\n{\"service\":\"auth\",\"level\":\"info\",\"latency_ms\":40}\n{\"service\":\"billing\",\"level\":\"warn\",\"latency_ms\":95}\n{\"service\":\"broken\",\"level\":\n{\"service\":\"api\",\"level\":\"info\",\"latency_ms\":\"bad\"}\n{\"service\":\"ingest\",\"level\":\"error\",\"latency_ms\":300,\"payload\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}\n"
+    process_jsonl_text(input, cfg, mut stats_pool, mut counts, mut summary)
+    assert_eq(summary.matched, 3)
+    assert_eq(summary.filtered_out, 0)
+    assert_eq(summary.skipped_invalid, 2)
+    assert_eq(summary.skipped_oversized, 1)
+    assert_eq(summary.max_latency_ms, 120)
+    assert_eq(counts.len(), 2)
+    assert_eq(match counts.get("auth") {
+        Some(n) => n,
+        None => -1,
+    }, 2)
+    assert_eq(match counts.get("billing") {
+        Some(n) => n,
+        None => -1,
+    }, 1)
+}
+
+@test
+fn filters_by_level_and_min_latency() {
+    pool stats_pool = StackPool::fixed(8192)
+    let mut counts = match collections::hash_map[Str, i64](mut stats_pool, 16) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut summary = stats::empty_summary()
+    let cfg = Config { file_path: "", use_stdin: false, show_help: false, level_filter: "ERROR", min_latency: 100, budget: 512 }
+    let input = "{\"service\":\"auth\",\"level\":\"error\",\"latency_ms\":120}\n{\"service\":\"auth\",\"level\":\"error\",\"latency_ms\":50}\n{\"service\":\"api\",\"level\":\"info\",\"latency_ms\":250}\n{\"service\":\"gateway\",\"level\":\"error\",\"latency_ms\":310}\n"
+    process_jsonl_text(input, cfg, mut stats_pool, mut counts, mut summary)
+    assert_eq(summary.matched, 2)
+    assert_eq(summary.filtered_out, 2)
+    assert_eq(summary.skipped_invalid, 0)
+    assert_eq(summary.skipped_oversized, 0)
+    assert_eq(summary.max_latency_ms, 310)
+    assert_eq(counts.len(), 2)
+    assert_eq(match counts.get("auth") {
+        Some(n) => n,
+        None => -1,
+    }, 1)
+    assert_eq(match counts.get("gateway") {
+        Some(n) => n,
+        None => -1,
+    }, 1)
+}
+
+@test
+fn renders_valid_json_round_trip() {
+    pool stats_pool = StackPool::fixed(8192)
+    let mut counts = match collections::hash_map[Str, i64](mut stats_pool, 16) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut summary = stats::empty_summary()
+    let cfg = default_config()
+    let input = "{\"service\":\"auth\",\"level\":\"error\",\"latency_ms\":150}\n{\"service\":\"auth\",\"level\":\"warn\",\"latency_ms\":60}\n{\"service\":\"api\",\"level\":\"error\",\"latency_ms\":220}\nnot-json\n"
+    process_jsonl_text(input, cfg, mut stats_pool, mut counts, mut summary)
+    pool out_pool = StackPool::fixed(16384)
+    let encoded = match render_summary_json(mut out_pool, summary, counts, cfg.budget) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let parsed = match json::parse(mut out_pool, encoded) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match parsed.field("matched") {
+        Some(v) => match v.as_i64() {
+            Some(n) => n,
+            None => -1,
+        },
+        None => -1,
+    }, 3)
+    assert_eq(match parsed.field("skipped_invalid") {
+        Some(v) => match v.as_i64() {
+            Some(n) => n,
+            None => -1,
+        },
+        None => -1,
+    }, 1)
+    assert_eq(match parsed.field("max_latency_ms") {
+        Some(v) => match v.as_i64() {
+            Some(n) => n,
+            None => -1,
+        },
+        None => -1,
+    }, 220)
+    let by_service = match parsed.field("by_service") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match by_service.field("auth") {
+        Some(v) => match v.as_i64() {
+            Some(n) => n,
+            None => -1,
+        },
+        None => -1,
+    }, 2)
+    assert_eq(match by_service.field("api") {
+        Some(v) => match v.as_i64() {
+            Some(n) => n,
+            None => -1,
+        },
+        None => -1,
+    }, 1)
+}
+
+@test
+fn cli_flag_parsing_and_validation() {
+    pool p = StackPool::fixed(4096)
+    let switches: Slice[Str] = ["-h", "--help", "--stdin"]
+    let options: Slice[Str] = ["-f", "--file", "-l", "--level", "--min-latency", "-b", "--budget"]
+    let argv: Slice[Str] = ["tjson", "--file", "sample/events.jsonl", "--level", "error", "--min-latency", "50", "--budget", "256"]
+    let args = match cli::parse_known(mut p, argv, switches, options) {
+        Ok(a) => a,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let cfg = match config_from_args(args) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(cfg.file_path, "sample/events.jsonl")
+    assert(!cfg.use_stdin)
+    assert_eq(cfg.level_filter, "error")
+    assert_eq(cfg.min_latency, 50)
+    assert_eq(cfg.budget, 256)
+    let conflict: Slice[Str] = ["tjson", "--stdin", "--file", "a.jsonl"]
+    let conflict_args = match cli::parse_known(mut p, conflict, switches, options) {
+        Ok(a) => a,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match config_from_args(conflict_args) {
+        Err(ConflictingInput) => true,
+        _ => false,
+    })
+    let bad_num: Slice[Str] = ["tjson", "--budget", "abc"]
+    let bad_args = match cli::parse_known(mut p, bad_num, switches, options) {
+        Ok(a) => a,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match config_from_args(bad_args) {
+        Err(BadNumber) => true,
+        _ => false,
+    })
+}
+
+@test
+fn raising_budget_admits_previously_oversized_record() {
+    let big_line = "{\"service\":\"ingest\",\"level\":\"warn\",\"latency_ms\":480,\"payload\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}\n"
+    pool stats_small = StackPool::fixed(4096)
+    let mut counts_small = match collections::hash_map[Str, i64](mut stats_small, 8) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut summary_small = stats::empty_summary()
+    let cfg_small = Config { file_path: "", use_stdin: false, show_help: false, level_filter: "", min_latency: 0, budget: 140 }
+    process_jsonl_text(big_line, cfg_small, mut stats_small, mut counts_small, mut summary_small)
+    assert_eq(summary_small.matched, 0)
+    assert_eq(summary_small.skipped_oversized, 1)
+    assert_eq(counts_small.len(), 0)
+    pool stats_big = StackPool::fixed(4096)
+    let mut counts_big = match collections::hash_map[Str, i64](mut stats_big, 8) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut summary_big = stats::empty_summary()
+    let cfg_big = Config { file_path: "", use_stdin: false, show_help: false, level_filter: "", min_latency: 0, budget: 512 }
+    process_jsonl_text(big_line, cfg_big, mut stats_big, mut counts_big, mut summary_big)
+    assert_eq(summary_big.matched, 1)
+    assert_eq(summary_big.skipped_oversized, 0)
+    assert_eq(summary_big.max_latency_ms, 480)
+    assert_eq(match counts_big.get("ingest") {
+        Some(n) => n,
+        None => -1,
+    }, 1)
+}
+
+@test
+fn rejects_non_object_and_negative_latency_records() {
+    pool stats_pool = StackPool::fixed(4096)
+    let mut counts = match collections::hash_map[Str, i64](mut stats_pool, 8) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut summary = stats::empty_summary()
+    let cfg = default_config()
+    let input = "[1, 2, 3]\n\"just-a-string\"\n{\"service\":\"auth\",\"level\":\"error\",\"latency_ms\":-5}\n{\"service\":\"\",\"level\":\"info\",\"latency_ms\":10}\n"
+    process_jsonl_text(input, cfg, mut stats_pool, mut counts, mut summary)
+    assert_eq(summary.matched, 0)
+    assert_eq(summary.skipped_invalid, 4)
+    assert_eq(summary.skipped_oversized, 0)
+    assert_eq(counts.len(), 0)
+}

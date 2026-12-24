@@ -144,8 +144,15 @@ fn trout_mcp_binary_end_to_end_all_12_tools() {
 
     // 2. trout_verify
     let verify = extract_tool_json(&responses, 4);
-    let JsonVal::Array(reports) = verify else {
-        panic!("expected verify reports array");
+    assert_eq!(
+        json_obj_get(&verify, "verified").and_then(json_bool),
+        Some(true)
+    );
+    assert!(json_obj_get(&verify, "symbols_with_obligations").is_some());
+    assert!(json_obj_get(&verify, "symbols_without_obligations").is_some());
+    assert!(json_obj_get(&verify, "total_obligations").is_some());
+    let Some(JsonVal::Array(reports)) = json_obj_get(&verify, "reports") else {
+        panic!("expected verify reports array inside response object: {verify:?}");
     };
     assert!(!reports.is_empty());
     assert!(
@@ -380,7 +387,7 @@ fn trout_lsp_binary_end_to_end_v02_intelligence() {
     assert!(out_str.contains("\"referencesProvider\":true"));
     assert!(out_str.contains("\"renameProvider\""));
     assert!(out_str.contains("\"codeActionProvider\""));
-    assert!(out_str.contains("[✓ proven]"));
+    assert!(out_str.contains("[✓ proven ("));
     assert!(out_str.contains("\": i64\""));
     assert!(out_str.contains("\"status\":\"proven\""));
 }

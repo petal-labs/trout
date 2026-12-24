@@ -130,3 +130,98 @@ pub fn functions(file: &SourceFile) -> Vec<&FnDecl> {
     }
     out
 }
+
+/// Traverse expression children, handing nested lexical blocks back to the visitor.
+pub trait VisitMut {
+    fn expr(&mut self, expr: &mut Expr);
+    fn block(&mut self, block: &mut Block);
+}
+
+pub fn walk_expr_mut(e: &mut Expr, v: &mut impl VisitMut) {
+    match &mut e.kind {
+        ExprKind::Grouped(x)
+        | ExprKind::Unary { expr: x, .. }
+        | ExprKind::Cast { expr: x, .. }
+        | ExprKind::Try(x)
+        | ExprKind::Old(x)
+        | ExprKind::Await(x)
+        | ExprKind::Return(Some(x))
+        | ExprKind::Closure { body: x, .. }
+        | ExprKind::Field { target: x, .. } => v.expr(x),
+        ExprKind::Call { callee, args } => {
+            v.expr(callee);
+            for a in args {
+                v.expr(&mut a.expr);
+            }
+        }
+        ExprKind::Block(b) => v.block(b),
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            v.expr(cond);
+            v.block(then_branch);
+            if let Some(e) = else_branch {
+                v.expr(e);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            v.expr(scrutinee);
+            for arm in arms {
+                v.expr(&mut arm.body);
+            }
+        }
+        ExprKind::Bracket { target, items } => {
+            v.expr(target);
+            for item in items {
+                if let BracketItem::Expr(e) = item {
+                    v.expr(e);
+                }
+            }
+        }
+        ExprKind::For {
+            iter,
+            contracts,
+            body,
+            ..
+        }
+        | ExprKind::While {
+            cond: iter,
+            contracts,
+            body,
+        } => {
+            v.expr(iter);
+            for c in contracts {
+                v.expr(&mut c.expr);
+            }
+            v.block(body);
+        }
+        ExprKind::Quant {
+            domain: lhs,
+            body: rhs,
+            ..
+        }
+        | ExprKind::Binary { lhs, rhs, .. } => {
+            v.expr(lhs);
+            v.expr(rhs);
+        }
+        ExprKind::AsyncScope {
+            pool_expr, body, ..
+        } => {
+            v.expr(&mut pool_expr.expr);
+            v.block(body);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for field in fields {
+                v.expr(&mut field.value);
+            }
+        }
+        ExprKind::Tuple(items) | ExprKind::ArrayLit(items) => {
+            for item in items {
+                v.expr(item);
+            }
+        }
+        _ => {}
+    }
+}

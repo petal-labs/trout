@@ -1,0 +1,207 @@
+// Lexical operations on slash-separated paths. They never access the filesystem.
+fn part(path: Str, start: i64, end: i64) -> Str {
+    match core::view(path, start, end) {
+        Some(s) => s,
+        None => "",
+    }
+}
+
+fn without_trailing_slashes(path: Str) -> i64 {
+    let mut end = path.len
+    while end > 1 && core::octet(path, end - 1) == 47 {
+        end -= 1
+    }
+    end
+}
+
+pub fn basename(path: Str) -> Str {
+    let end = without_trailing_slashes(path)
+    let mut i = end
+    while i > 0 && core::octet(path, i - 1) != 47 {
+        i -= 1
+    }
+    part(path, i, end)
+}
+
+pub fn parent(path: Str) -> Str {
+    let mut i = without_trailing_slashes(path)
+    while i > 0 && core::octet(path, i - 1) != 47 {
+        i -= 1
+    }
+    while i > 1 && core::octet(path, i - 1) == 47 {
+        i -= 1
+    }
+    part(path, 0, i)
+}
+
+fn extension_dot(name: Str) -> i64 {
+    if name.len == 2 && core::octet(name, 0) == 46 && core::octet(name, 1) == 46 {
+        return -1
+    }
+    let mut i = name.len
+    while i > 1 {
+        i -= 1
+        if core::octet(name, i) == 46 {
+            return i
+        }
+    }
+    return -1
+}
+
+pub fn ext(path: Str) -> Option[Str] {
+    let name = basename(path)
+    let dot = extension_dot(name)
+    if dot < 0 {
+        return None
+    }
+    Some(part(name, dot + 1, name.len))
+}
+
+pub fn stem(path: Str) -> Str {
+    let name = basename(path)
+    let dot = extension_dot(name)
+    if dot < 0 {
+        return name
+    }
+    part(name, 0, dot)
+}
+
+pub fn is_abs(path: Str) -> bool {
+    core::octet(path, 0) == 47
+}
+
+// An absolute second path replaces the first. Interior components are preserved.
+pub fn join(mut p: @stack, a: Str, b: Str) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    if a.len == 0 || is_abs(b) {
+        return Str::from_lit(mut p, b)
+    }
+    if b.len == 0 {
+        return Str::from_lit(mut p, a)
+    }
+    let mut end = a.len
+    while end > 0 && core::octet(a, end - 1) == 47 {
+        end -= 1
+    }
+    if end >= i64::MAX - b.len {
+        return Err(PoolFull)
+    }
+    core::build_text(mut p, end + 1 + b.len, |i| if i < end {
+        core::octet(a, i)
+    } else if i == end {
+        47
+    } else {
+        core::octet(b, i - end - 1)
+    })
+}
+
+// Earlier components are removed in place. Leading relative ".." components
+// survive, and an absolute path always stops at its root.
+pub fn normalize(mut p: @stack, path: Str) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    if path.len == 0 {
+        return Ok(".")
+    }
+    let absolute = is_abs(path)
+    let mut out = Bytes::try_alloc(mut p, path.len, 0)?
+    let mut used = 0
+    if absolute {
+        let _ = core::set(mut out, 0, 47 as u8)
+        used = 1
+    }
+    let mut i = 0
+    while i < path.len {
+        if core::octet(path, i) == 47 {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < path.len && core::octet(path, i) != 47 {
+            i += 1
+        }
+        let dot = core::octet(path, start) == 46
+        if i - start == 1 && dot {
+            continue
+        }
+        if i - start == 2 && dot && core::octet(path, start + 1) == 46 {
+            let mut last = used
+            while last > 0 && core::octet(out, last - 1) != 47 {
+                last -= 1
+            }
+            if last < used && !(used - last == 2 && core::octet(out, last) == 46 && core::octet(out, last + 1) == 46) {
+                used = last
+                if used > 0 && !(absolute && used == 1) {
+                    used -= 1
+                }
+                continue
+            }
+            if absolute {
+                continue
+            }
+        }
+        if used > 0 && core::octet(out, used - 1) != 47 {
+            let _ = core::set(mut out, used, 47 as u8)
+            used += 1
+        }
+        for j in start..i {
+            let _ = core::set(mut out, used, core::octet(path, j) as u8)
+            used += 1
+        }
+    }
+    if used == 0 {
+        return Ok(".")
+    }
+    core::build_text(mut p, used, |j| core::octet(out, j))
+}
+
+@test
+fn filename_views() {
+    assert_eq(basename("/a/🐟.tar.gz//"), "🐟.tar.gz")
+    assert_eq(parent("/a/🐟.tar.gz//"), "/a")
+    assert_eq(parent("/"), "/")
+    assert_eq(basename("/"), "")
+    assert_eq(stem("a/.gitignore"), ".gitignore")
+    assert(match ext(".gitignore") {
+        Some(_) => false,
+        None => true,
+    })
+    assert(match ext("..") {
+        Some(_) => false,
+        None => true,
+    })
+    assert_eq(match ext(".config.json") {
+        Some(x) => x,
+        None => "",
+    }, "json")
+    assert_eq(stem("archive.tar.gz"), "archive.tar")
+    assert(is_abs("/"))
+    assert(!is_abs(""))
+}
+
+@test
+fn lexical_paths_and_pool_limits() {
+    pool p = StackPool::fixed(512)
+    assert_eq(match join(mut p, "/", "name") {
+        Ok(v) => v,
+        Err(_) => "",
+    }, "/name")
+    assert_eq(match join(mut p, "drop", "/keep") {
+        Ok(v) => v,
+        Err(_) => "",
+    }, "/keep")
+    assert_eq(match normalize(mut p, "/a//./b/../../../../🐟") {
+        Ok(v) => v,
+        Err(_) => "",
+    }, "/🐟")
+    assert_eq(match normalize(mut p, "../a/../../b/./") {
+        Ok(v) => v,
+        Err(_) => "",
+    }, "../../b")
+    assert_eq(match normalize(mut p, "a/../.") {
+        Ok(v) => v,
+        Err(_) => "",
+    }, ".")
+    pool empty = StackPool::fixed(0)
+    assert(match join(mut empty, "a", "b") {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+}

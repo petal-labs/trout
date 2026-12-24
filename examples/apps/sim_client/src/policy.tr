@@ -1,0 +1,81 @@
+pub struct RetryBudget {
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub backoff_ms: i64,
+    pub max_backoff_ms: i64,
+}
+
+pub fn clamp_timeout_ms(timeout_ms: i64, min_ms: i64, max_ms: i64) -> i64
+  req min_ms >= 1 && min_ms <= max_ms
+  ens ret >= min_ms && ret <= max_ms
+{
+    if timeout_ms < min_ms {
+        min_ms
+    } else if timeout_ms > max_ms {
+        max_ms
+    } else {
+        timeout_ms
+    }
+}
+
+pub fn next_backoff_ms(current_ms: i64, max_ms: i64) -> i64
+  req current_ms >= 1 && current_ms <= max_ms && max_ms <= 60_000
+  ens ret >= current_ms && ret <= max_ms
+{
+    let doubled = current_ms * 2
+    if doubled > max_ms {
+        max_ms
+    } else {
+        doubled
+    }
+}
+
+pub fn remaining_attempts(attempts: i64, max_attempts: i64) -> i64
+  req attempts >= 0 && max_attempts >= 0
+  ens ret >= 0 && ret <= max_attempts
+{
+    if attempts >= max_attempts {
+        0
+    } else {
+        max_attempts - attempts
+    }
+}
+
+pub fn bounded_frame_len(payload_len: i64, delim_len: i64, max_frame: i64) -> i64
+  req payload_len >= 0 && delim_len >= 1 && max_frame >= delim_len && max_frame <= 65_536
+  ens ret >= 0 && ret <= max_frame
+{
+    if payload_len <= max_frame - delim_len {
+        payload_len + delim_len
+    } else {
+        0
+    }
+}
+
+impl RetryBudget {
+    pub fn can_retry(self) -> bool
+      req self.attempts >= 0 && self.max_attempts >= 1
+      ens ret == (self.attempts < self.max_attempts)
+    {
+        self.attempts < self.max_attempts
+    }
+
+    pub fn record_failure(mut self) -> i64
+      req self.attempts >= 0 && self.attempts < self.max_attempts && self.max_attempts <= 1_000
+      req self.backoff_ms >= 1 && self.backoff_ms <= self.max_backoff_ms && self.max_backoff_ms <= 60_000
+      ens self.attempts == old(self.attempts) + 1
+      ens self.attempts <= self.max_attempts
+      ens ret >= 1 && ret <= self.max_backoff_ms
+      ens self.backoff_ms >= ret && self.backoff_ms <= self.max_backoff_ms
+    {
+        let delay = self.backoff_ms
+        self.attempts += 1
+        let doubled = delay * 2
+        if doubled > self.max_backoff_ms {
+            self.backoff_ms = self.max_backoff_ms
+        } else {
+            self.backoff_ms = doubled
+        }
+        delay
+    }
+}

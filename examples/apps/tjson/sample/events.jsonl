@@ -1,0 +1,10 @@
+{"service":"auth","level":"error","latency_ms":120}
+{"service":"api","level":"info","latency_ms":18}
+{"service":"billing","level":"warn","latency_ms":85}
+{"service":"auth","level":"info","latency_ms":42}
+{"service":"gateway","level":"error","latency_ms":310}
+{"service":"api","level":"error","latency_ms":245}
+{"service":"billing","level":"info","latency_ms":30}
+{"service":"auth","level":"error","latency_ms":
+{"service":"api","level":"info","latency_ms":"not-a-number"}
+{"service":"ingest","level":"warn","latency_ms":512,"payload":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}

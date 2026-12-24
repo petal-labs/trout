@@ -19,10 +19,30 @@ impl FnLowerer<'_> {
     }
 
     pub(super) fn buffer_op(&mut self, op: Op, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
+        let mut path = None;
         let (buf, arg, owner) = match (op, args) {
-            (Op::FileOpen | Op::FileCreate | Op::NetListen | Op::NetUdpBind, [p, b]) => {
-                (b, C(0), self.resource_owner(p)?)
+            (Op::FileRename | Op::FileReadDir, [first, second]) => {
+                let (ty, ptr, len, _) = self.view_parts(&first.expr)?;
+                if ty != ResolvedTy::Str {
+                    return Err(err("filesystem path requires Str"));
+                }
+                path = Some((ptr, len));
+                (second, C(0), C(0))
             }
+            (
+                Op::FileExists
+                | Op::FileIsFile
+                | Op::FileIsDir
+                | Op::FileMkdir
+                | Op::FileMkdirAll
+                | Op::FileRemoveFile
+                | Op::FileRemoveDir,
+                [b],
+            ) => (b, C(0), C(0)),
+            (
+                Op::FileOpen | Op::FileCreate | Op::FileAppend | Op::NetListen | Op::NetUdpBind,
+                [p, b],
+            ) => (b, C(0), self.resource_owner(p)?),
             (Op::NetAccept | Op::NetConnect, [p, b, a]) => {
                 (b, self.int_expr(&a.expr)?, self.resource_owner(p)?)
             }
@@ -36,6 +56,21 @@ impl FnLowerer<'_> {
             }
         } else if !matches!(ty, ResolvedTy::Bytes | ResolvedTy::Str) {
             return Err(err("runtime input requires Str or Bytes"));
+        }
+        // Evaluate both views before staging a path. No user code or scheduler yield can
+        // interleave the two runtime calls, even when an argument itself performs I/O.
+        if let Some((path, len)) = path {
+            self.suspendable_call(
+                Op::FileTarget,
+                "trout_rt_input",
+                vec![
+                    (C(Op::FileTarget as i64), MirType::I64),
+                    (Local(path), MirType::PtrI64),
+                    (len, MirType::I64),
+                    (C(0), MirType::I64),
+                    (C(0), MirType::PtrI64),
+                ],
+            );
         }
         let mut params = vec![
             (C(op as i64), MirType::I64),

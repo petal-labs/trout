@@ -2,6 +2,7 @@
 
 mod doc_cmd;
 mod grants;
+mod guide_cmd;
 mod native;
 mod pkg_cmd;
 mod publish_cmd;
@@ -37,7 +38,8 @@ use trout_syntax::{
     format_file, parse_source,
 };
 use trout_verify::{
-    VerificationReport, export_proof_bundle, verify_workspace, verify_workspace_with_bundles,
+    VerificationReport, VerificationSummary, export_proof_bundle, verify_workspace,
+    verify_workspace_with_bundles,
 };
 
 fn main() -> ExitCode {
@@ -69,9 +71,10 @@ fn main() -> ExitCode {
         "test" => cmd_test(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
-        "doc" => doc_cmd::cmd_doc(&args[1..]),
+        "doc" => cmd_doc_dispatch(&args[1..]),
         "doctor" => setup_cmd::cmd_doctor(&args[1..]),
         "setup" => setup_cmd::cmd_setup(&args[1..]),
+        "guide" => guide_cmd::cmd_guide(&args[1..]),
         "spec" => cmd_spec(&args[1..]),
         "query" => cmd_query(&args[1..]),
         "lsp" => cmd_lsp(),
@@ -89,8 +92,8 @@ fn print_usage() {
         "trout {} — Trout Agentic-First Systems Language Toolchain\n\n\
          USAGE:\n\
          \x20 trout --version\n\
-         \x20 trout new <name> [--json]\n\
-         \x20 trout init [dir] [--json]\n\
+         \x20 trout new <name> [--template default|cli|lib|async-net] [--json]\n\
+         \x20 trout init [dir] [--template default|cli|lib|async-net] [--json]\n\
          \x20 trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--offline] [--manifest trout.toml] [--json]\n\
          \x20 trout remove <name> [--dev] [--offline] [--manifest trout.toml] [--json]\n\
          \x20 trout update [pkg...] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--manifest trout.toml] [--offline] [--json]\n\
@@ -113,7 +116,7 @@ fn print_usage() {
          \x20 trout registry generation --feed DIR   (prints the generation, then `feed-digest D`)\n\
          \x20 trout registry expired-claims --feed DIR --registrations DIR   (prints a JSON list of names)\n\
          \x20 trout registry yanks --file PATH   (validates a .trout/yanks.toml, prints canonical JSON)\n\
-         \x20 trout fmt [--check] <files...>\n\
+         \x20 trout fmt [--check] [--manifest trout.toml | <files...>]\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
@@ -125,6 +128,7 @@ fn print_usage() {
          \x20 trout doctor [--require-cvc5] [--json]\n\
          \x20 trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n\
          \x20 trout setup sysroot <TRIPLE> [--bundle DIR | --sysroot DIR --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
+         \x20 trout guide [topic] [--json]\n\
          \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
          \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
@@ -133,7 +137,72 @@ fn print_usage() {
     );
 }
 
+fn discover_manifest_from(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        let candidate = dir.join("trout.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn discover_manifest() -> Option<PathBuf> {
+    env::current_dir()
+        .ok()
+        .and_then(|cwd| discover_manifest_from(&cwd))
+}
+
+fn missing_manifest_error() -> String {
+    "could not find `trout.toml` in the current directory or any parent directory; \
+     pass `--manifest <path>` or `.tr` files, or run `trout new <name>`"
+        .to_string()
+}
+
+fn cmd_doc_dispatch(args: &[String]) -> ExitCode {
+    let mut has_input = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--format" | "-o" | "--out" | "--output" | "--package" | "-p" => {
+                if i + 1 >= args.len() {
+                    return doc_cmd::cmd_doc(args);
+                }
+                i += 1;
+            }
+            "--manifest" => {
+                has_input = true;
+                if i + 1 >= args.len() {
+                    return doc_cmd::cmd_doc(args);
+                }
+                i += 1;
+            }
+            "--json" | "--no-verify" | "--include-private" | "--offline" | "--locked" => {}
+            _ => {
+                has_input = true;
+            }
+        }
+        i += 1;
+    }
+    if !has_input {
+        if let Some(manifest) = discover_manifest() {
+            let mut forwarded = args.to_vec();
+            forwarded.push("--manifest".to_string());
+            forwarded.push(manifest.to_string_lossy().into_owned());
+            return doc_cmd::cmd_doc(&forwarded);
+        }
+        eprintln!("error: {}", missing_manifest_error());
+        return ExitCode::FAILURE;
+    }
+    doc_cmd::cmd_doc(args)
+}
+
 fn input_manifest(paths: &[String]) -> Option<PathBuf> {
+    if paths.is_empty() {
+        return discover_manifest();
+    }
     let [input] = paths else { return None };
     let path = Path::new(input);
     if path.is_dir() {
@@ -151,9 +220,6 @@ pub(crate) fn load_db_with_options(
     paths: &[String],
     opts: &ResolveOptions,
 ) -> Result<TroutDb, String> {
-    if paths.is_empty() {
-        return Err("no input `.tr` files or `trout.toml` manifest provided".to_string());
-    }
     if let Some(manifest) = input_manifest(paths) {
         let mut opts = opts.clone();
         registry_backend::with_registry(&mut opts, &manifest);
@@ -180,6 +246,9 @@ pub(crate) fn load_db_with_options(
         }
         return Ok(db);
     }
+    if paths.is_empty() {
+        return Err(missing_manifest_error());
+    }
     let mut db = TroutDb::new();
     let sources = paths
         .iter()
@@ -193,19 +262,89 @@ pub(crate) fn load_db_with_options(
     Ok(db)
 }
 
+fn collect_project_tr_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    const SKIP_DIRS: &[&str] = &["target", ".trout-cache", "vendor", ".git"];
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("failed reading directory `{}`: {e}", dir.display()))?;
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("failed reading entry in `{}`: {e}", dir.display()))?;
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("failed inspecting `{}`: {e}", path.display()))?;
+            if ft.is_dir() {
+                if let Some(name) = entry.file_name().to_str()
+                    && SKIP_DIRS.contains(&name)
+                {
+                    continue;
+                }
+                subdirs.push(path);
+            } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("tr") {
+                files.push(path);
+            }
+        }
+        stack.extend(subdirs);
+    }
+    files.sort();
+    Ok(files)
+}
+
 fn cmd_fmt(args: &[String]) -> ExitCode {
     let mut check_only = false;
-    let mut paths = Vec::new();
-    for a in args {
-        if a == "--check" {
-            check_only = true;
-        } else {
-            paths.push(a.clone());
+    let mut explicit_manifest: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check_only = true,
+            "--manifest" => {
+                i += 1;
+                let Some(m) = args.get(i) else {
+                    eprintln!("error: `--manifest` requires a path to `trout.toml`");
+                    return ExitCode::FAILURE;
+                };
+                explicit_manifest = Some(PathBuf::from(m));
+            }
+            other => paths.push(PathBuf::from(other)),
         }
+        i += 1;
     }
+
     if paths.is_empty() {
-        eprintln!("error: `trout fmt` requires at least one file");
-        return ExitCode::FAILURE;
+        let manifest = match explicit_manifest {
+            Some(p) if p.is_dir() => p.join("trout.toml"),
+            Some(p) => p,
+            None => match discover_manifest() {
+                Some(m) => m,
+                None => {
+                    eprintln!(
+                        "error: could not find `trout.toml` in the current directory or any parent directory; \
+                         pass `.tr` file path(s) to `trout fmt`"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+        };
+        if !manifest.is_file() {
+            eprintln!("error: manifest `{}` does not exist", manifest.display());
+            return ExitCode::FAILURE;
+        }
+        let project_root = manifest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        match collect_project_tr_files(project_root) {
+            Ok(found) => paths = found,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let mut needs_fmt = false;
@@ -213,24 +352,29 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
         let src = match fs::read_to_string(p) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("error reading `{p}`: {e}");
+                eprintln!("error reading `{}`: {e}", p.display());
                 return ExitCode::FAILURE;
             }
         };
         let ast = match parse_source(&src) {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("parse error in `{p}` ({}): {}", e.code, e.message);
+                eprintln!(
+                    "parse error in `{}` ({}): {}",
+                    p.display(),
+                    e.code,
+                    e.message
+                );
                 return ExitCode::FAILURE;
             }
         };
         let formatted = format_file(&ast);
         if formatted != src {
             if check_only {
-                eprintln!("unformatted: {p}");
+                eprintln!("unformatted: {}", p.display());
                 needs_fmt = true;
             } else if let Err(e) = fs::write(p, formatted) {
-                eprintln!("error writing `{p}`: {e}");
+                eprintln!("error writing `{}`: {e}", p.display());
                 return ExitCode::FAILURE;
             }
         }
@@ -433,10 +577,327 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     verify_workspace(&files, &db.trust_modules, &db.policy)
 }
 
-fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: bool) -> ExitCode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaffoldTemplate {
+    Default,
+    Cli,
+    Lib,
+    AsyncNet,
+}
+
+impl ScaffoldTemplate {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "default" => Ok(Self::Default),
+            "cli" => Ok(Self::Cli),
+            "lib" => Ok(Self::Lib),
+            "async-net" => Ok(Self::AsyncNet),
+            other => Err(format!(
+                "unknown template `{other}` (expected one of: default, cli, lib, async-net)"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Cli => "cli",
+            Self::Lib => "lib",
+            Self::AsyncNet => "async-net",
+        }
+    }
+
+    fn entry_rel_path(self) -> &'static str {
+        match self {
+            Self::Lib => "src/lib.tr",
+            Self::Default | Self::Cli | Self::AsyncNet => "src/main.tr",
+        }
+    }
+
+    fn is_runnable(self) -> bool {
+        !matches!(self, Self::Lib)
+    }
+
+    fn render_source(self, pkg_name: &str) -> String {
+        let ver = env!("CARGO_PKG_VERSION");
+        match self {
+            Self::Default => format!(
+                "// {pkg_name} — scaffolded with `trout` v{ver}\n\
+                 use std::clock\n\n\
+                 pub fn clamp_score(x: i64, lo: i64, hi: i64) -> i64\n\
+                   req lo <= hi\n\
+                   ens ret >= lo && ret <= hi\n\
+                 {{\n\
+                     if x < lo {{\n\
+                         lo\n\
+                     }} else if x > hi {{\n\
+                         hi\n\
+                     }} else {{\n\
+                         x\n\
+                     }}\n\
+                 }}\n\n\
+                 @test\n\
+                 fn test_clamp_score() {{\n\
+                     assert_eq(clamp_score(120, 0, 100), 100)\n\
+                     assert_eq(clamp_score(-5, 0, 100), 0)\n\
+                     assert_eq(clamp_score(42, 0, 100), 42)\n\
+                 }}\n\n\
+                 @sim_test\n\
+                 fn sim_virtual_clock() ! Async, Clock {{\n\
+                     let start = clock::now()\n\
+                     let dur = match clock::duration_ms(25) {{\n\
+                         Some(d) => d,\n\
+                         None => {{\n\
+                             assert(false)\n\
+                             return\n\
+                         }},\n\
+                     }}\n\
+                     assert(clock::sleep(dur).await)\n\
+                     assert_eq(clock::elapsed(start, clock::now()).millis, 25)\n\
+                 }}\n\n\
+                 pub fn main() -> i64 ! IO {{\n\
+                     pool p = StackPool::fixed(4096)\n\
+                     let score = clamp_score(120, 0, 100)\n\
+                     let msg = match fmt::concat_u64(mut p, \"{pkg_name}:\", score) {{\n\
+                         Ok(s) => s,\n\
+                         Err(_) => \"err\",\n\
+                     }}\n\
+                     println(msg)\n\
+                     0\n\
+                 }}\n"
+            ),
+            Self::Cli => format!(
+                "// {pkg_name} — scaffolded with `trout` v{ver}\n\
+                 use std::env\n\
+                 use std::fmt\n\
+                 use std::io\n\n\
+                 pub fn clamp_exit(code: i64) -> i64\n\
+                   ens ret >= 0 && ret <= 125\n\
+                 {{\n\
+                     if code < 0 || code > 125 {{\n\
+                         1\n\
+                     }} else {{\n\
+                         code\n\
+                     }}\n\
+                 }}\n\n\
+                 pub fn format_arg_summary(mut p: @stack, argc: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {{\n\
+                     let count = if argc < 0 {{\n\
+                         0\n\
+                     }} else {{\n\
+                         argc\n\
+                     }}\n\
+                     let head = fmt::concat_u64(mut p, \"{pkg_name}: args=\", count)?\n\
+                     fmt::concat(mut p, head, \"\\n\")\n\
+                 }}\n\n\
+                 @test\n\
+                 fn test_cli_helpers() {{\n\
+                     assert_eq(clamp_exit(0), 0)\n\
+                     assert_eq(clamp_exit(2), 2)\n\
+                     assert_eq(clamp_exit(-1), 1)\n\
+                     assert_eq(clamp_exit(300), 1)\n\
+                     assert_eq(env::exit_code(300), 1)\n\
+                     assert_eq(env::exit_code(0), 0)\n\
+                     pool p = StackPool::fixed(4096)\n\
+                     let line = match format_arg_summary(mut p, 3) {{\n\
+                         Ok(s) => s,\n\
+                         Err(_) => \"err\",\n\
+                     }}\n\
+                     assert_eq(line, \"{pkg_name}: args=3\\n\")\n\
+                 }}\n\n\
+                 pub fn main() -> i64 ! IO, Env {{\n\
+                     pool p = StackPool::fixed(8192)\n\
+                     let argv = match env::args(mut p, 256) {{\n\
+                         Ok(xs) => xs,\n\
+                         Err(_) => {{\n\
+                             let _ = io::stderr_text(\"error: failed to read command-line arguments\\n\")\n\
+                             return env::exit_code(clamp_exit(2))\n\
+                         }},\n\
+                     }}\n\
+                     let line = match format_arg_summary(mut p, argv.len) {{\n\
+                         Ok(s) => s,\n\
+                         Err(_) => {{\n\
+                             let _ = io::stderr_text(\"error: output pool exhausted\\n\")\n\
+                             return env::exit_code(clamp_exit(3))\n\
+                         }},\n\
+                     }}\n\
+                     let wrote = io::stdout_text(line)\n\
+                     if wrote == line.len {{\n\
+                         env::exit_code(clamp_exit(0))\n\
+                     }} else {{\n\
+                         env::exit_code(clamp_exit(1))\n\
+                     }}\n\
+                 }}\n"
+            ),
+            Self::Lib => format!(
+                "// {pkg_name} — scaffolded with `trout` v{ver}\n\
+                 pub struct Budget {{\n\
+                     pub limit: i64,\n\
+                     pub used: i64,\n\
+                 }}\n\n\
+                 impl Budget {{\n\
+                     pub fn remaining(self) -> i64\n\
+                       req self.limit >= 0 && self.used >= 0 && self.used <= self.limit\n\
+                       ens ret >= 0 && ret == self.limit - self.used\n\
+                     {{\n\
+                         self.limit - self.used\n\
+                     }}\n\n\
+                     pub fn allocate(mut self, amount: i64) -> i64\n\
+                       req self.limit >= 0 && self.limit <= 1_000_000\n\
+                       req self.used >= 0 && self.used <= self.limit\n\
+                       req amount >= 0 && amount <= self.limit - self.used\n\
+                       ens self.used == old(self.used) + amount\n\
+                       ens self.used <= self.limit\n\
+                       ens ret == self.limit - self.used && ret >= 0\n\
+                     {{\n\
+                         self.used += amount\n\
+                         self.limit - self.used\n\
+                     }}\n\
+                 }}\n\n\
+                 pub fn clamp_nonneg(x: i64, hi: i64) -> i64\n\
+                   req hi >= 0\n\
+                   ens ret >= 0 && ret <= hi\n\
+                 {{\n\
+                     if x < 0 {{\n\
+                         0\n\
+                     }} else if x > hi {{\n\
+                         hi\n\
+                     }} else {{\n\
+                         x\n\
+                     }}\n\
+                 }}\n\n\
+                 @test\n\
+                 fn test_budget_api() {{\n\
+                     let mut b = Budget {{ limit: 100, used: 0 }}\n\
+                     assert_eq(b.remaining(), 100)\n\
+                     assert_eq(b.allocate(40), 60)\n\
+                     assert_eq(b.remaining(), 60)\n\
+                     assert_eq(b.allocate(60), 0)\n\
+                     assert_eq(b.used, 100)\n\
+                 }}\n\n\
+                 @test\n\
+                 fn test_clamp_nonneg() {{\n\
+                     assert_eq(clamp_nonneg(-5, 50), 0)\n\
+                     assert_eq(clamp_nonneg(25, 50), 25)\n\
+                     assert_eq(clamp_nonneg(90, 50), 50)\n\
+                 }}\n"
+            ),
+            Self::AsyncNet => format!(
+                "// {pkg_name} — scaffolded with `trout` v{ver}\n\
+                 use std::clock\n\
+                 use std::net\n\n\
+                 pub fn clamp_timeout(ms: i64) -> i64\n\
+                   ens ret >= 1 && ret <= 60_000\n\
+                 {{\n\
+                     if ms < 1 {{\n\
+                         1\n\
+                     }} else if ms > 60_000 {{\n\
+                         60_000\n\
+                     }} else {{\n\
+                         ms\n\
+                     }}\n\
+                 }}\n\n\
+                 fn delay_ms(ms: i64) -> Result[i64, net::NetError] ! Async, Clock {{\n\
+                     let dur = match clock::duration_ms(ms) {{\n\
+                         Some(d) => d,\n\
+                         None => return Err(net::Failed),\n\
+                     }}\n\
+                     if !clock::sleep(dur).await {{\n\
+                         return Err(net::Failed)\n\
+                     }}\n\
+                     Ok(ms)\n\
+                 }}\n\n\
+                 fn recv_packet(mut p: @stack, mut sock: net::UdpSocket, timeout_ms: i64) -> Result[i64, net::NetError] ! Async, Net, Alloc(p) {{\n\
+                     let mut buf = match Bytes::try_alloc(mut p, 4, 0) {{\n\
+                         Ok(b) => b,\n\
+                         Err(_) => return Err(net::Failed),\n\
+                     }}\n\
+                     let n = net::recv_from(mut sock, mut buf, timeout_ms).await?\n\
+                     if n != 4 {{\n\
+                         return Err(net::Failed)\n\
+                     }}\n\
+                     Ok(core::octet(buf, 0))\n\
+                 }}\n\n\
+                 fn send_packet(mut p: @stack, addr: Str, payload_byte: i64, timeout_ms: i64) -> Result[i64, net::NetError] ! Async, Clock, Net, Alloc(p) {{\n\
+                     let mut sock = net::udp_bind(mut p, \"127.0.0.1:0\")?\n\
+                     let data = match Bytes::try_alloc(mut p, 4, payload_byte) {{\n\
+                         Ok(b) => b,\n\
+                         Err(_) => return Err(net::Failed),\n\
+                     }}\n\
+                     let _ = delay_ms(5).await?\n\
+                     net::send_to(mut sock, addr, data, timeout_ms).await\n\
+                 }}\n\n\
+                 pub fn exchange_loopback(timeout_ms: i64) -> Result[i64, net::NetError] ! Async, Clock, Net {{\n\
+                     pool p = StackPool::fixed(512)\n\
+                     let mut receiver = net::udp_bind(mut p, \"127.0.0.1:0\")?\n\
+                     let mut addr_buf = match Bytes::try_alloc(mut p, 64, 0) {{\n\
+                         Ok(b) => b,\n\
+                         Err(_) => return Err(net::Failed),\n\
+                     }}\n\
+                     let n = net::udp_addr(receiver, mut addr_buf)?\n\
+                     let addr_bytes = match core::view(addr_buf, 0, n) {{\n\
+                         Some(v) => v,\n\
+                         None => return Err(net::Failed),\n\
+                     }}\n\
+                     let addr = match Str::from_bytes(mut p, addr_bytes) {{\n\
+                         Ok(s) => s,\n\
+                         Err(_) => return Err(net::Failed),\n\
+                     }}\n\
+                     let (mut p_recv, mut p_send) = match p.try_split(128, 128) {{\n\
+                         Ok(pair) => pair,\n\
+                         Err(_) => return Err(net::Failed),\n\
+                     }}\n\
+                     let mut tasks = TaskPool::fixed(2)\n\
+                     let (first_byte, sent_len) = async scope(mut tasks) |s| {{\n\
+                         let a = s.spawn(recv_packet(mut p_recv, mut receiver, timeout_ms))\n\
+                         let b = s.spawn(send_packet(mut p_send, addr, 65, timeout_ms))\n\
+                         s.try_join(a, b).await\n\
+                     }}?\n\
+                     Ok(first_byte + sent_len)\n\
+                 }}\n\n\
+                 @test\n\
+                 fn test_clamp_timeout() {{\n\
+                     assert_eq(clamp_timeout(0), 1)\n\
+                     assert_eq(clamp_timeout(500), 500)\n\
+                     assert_eq(clamp_timeout(90_000), 60_000)\n\
+                 }}\n\n\
+                 @sim_test\n\
+                 fn sim_udp_exchange() ! Async, Clock, Net {{\n\
+                     let start = clock::now_ms()\n\
+                     let total = match exchange_loopback(clamp_timeout(500)).await {{\n\
+                         Ok(n) => n,\n\
+                         Err(_) => -1,\n\
+                     }}\n\
+                     assert_eq(total, 69)\n\
+                     assert_eq(clock::now_ms() - start, 5)\n\
+                 }}\n\n\
+                 pub fn main() -> i64 ! Async, Clock, Net {{\n\
+                     let timeout = clamp_timeout(1000)\n\
+                     match exchange_loopback(timeout).await {{\n\
+                         Ok(n) => if n == 69 {{\n\
+                             0\n\
+                         }} else {{\n\
+                             1\n\
+                         }},\n\
+                         Err(_) => 1,\n\
+                     }}\n\
+                 }}\n"
+            ),
+        }
+    }
+}
+
+fn scaffold_project(
+    dir: &Path,
+    pkg_name: &str,
+    template: ScaffoldTemplate,
+    require_new_dir: bool,
+    show_cd_hint: bool,
+    json: bool,
+) -> ExitCode {
     let manifest_path = dir.join("trout.toml");
     let src_dir = dir.join("src");
-    let main_path = src_dir.join("main.tr");
+    let entry_rel = template.entry_rel_path();
+    let entry_path = dir.join(entry_rel);
     let gitignore_path = dir.join(".gitignore");
 
     if require_new_dir {
@@ -447,9 +908,9 @@ fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: boo
             );
             return ExitCode::FAILURE;
         }
-    } else if manifest_path.exists() || main_path.exists() {
+    } else if manifest_path.exists() || entry_path.exists() {
         eprintln!(
-            "error: `{}` already contains a Trout project (`trout.toml` or `src/main.tr`)",
+            "error: `{}` already contains a Trout project (`trout.toml` or `{entry_rel}`)",
             dir.display()
         );
         return ExitCode::FAILURE;
@@ -459,7 +920,7 @@ fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: boo
         "[package]\n\
          name = \"{pkg_name}\"\n\
          version = \"0.1.0\"\n\
-         entry = \"src/main.tr\"\n\n\
+         entry = \"{entry_rel}\"\n\n\
          [verify]\n\
          rlimit = 100000\n\
          strict = true\n\n\
@@ -467,42 +928,8 @@ fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: boo
          modules = []\n"
     );
 
-    let raw_main = format!(
-        "// {pkg_name} — scaffolded with `trout` v0.1.0\n\
-         pub fn clamp_score(x: i64, lo: i64, hi: i64) -> i64\n\
-           req lo <= hi\n\
-           ens ret >= lo && ret <= hi\n\
-         {{\n\
-             if x < lo {{\n\
-                 lo\n\
-             }} else if x > hi {{\n\
-                 hi\n\
-             }} else {{\n\
-                 x\n\
-             }}\n\
-         }}\n\n\
-         @test\n\
-         fn test_clamp_score() {{\n\
-             assert_eq(clamp_score(120, 0, 100), 100)\n\
-             assert_eq(clamp_score(-5, 0, 100), 0)\n\
-             assert_eq(clamp_score(42, 0, 100), 42)\n\
-         }}\n\n\
-         @sim_test\n\
-         fn sim_smoke() {{\n\
-             assert(true)\n\
-         }}\n\n\
-         pub fn main() -> i64 ! IO {{\n\
-             pool p = StackPool::fixed(4096)\n\
-             let score = clamp_score(120, 0, 100)\n\
-             let msg = match fmt::concat_u64(mut p, \"{pkg_name}:\", score) {{\n\
-                 Ok(s) => s,\n\
-                 Err(_) => \"err\",\n\
-             }}\n\
-             println(msg)\n\
-             0\n\
-         }}\n"
-    );
-    let formatted_main = match parse_source(&raw_main) {
+    let raw_source = template.render_source(pkg_name);
+    let formatted_source = match parse_source(&raw_source) {
         Ok(ast) => format_file(&ast),
         Err(e) => {
             eprintln!("internal scaffold format error: {}", e.message);
@@ -513,7 +940,7 @@ fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: boo
 
     if let Err(e) = fs::create_dir_all(&src_dir)
         .and_then(|_| fs::write(&manifest_path, manifest_text))
-        .and_then(|_| fs::write(&main_path, formatted_main))
+        .and_then(|_| fs::write(&entry_path, formatted_source))
         .and_then(|_| fs::write(&gitignore_path, gitignore_text))
     {
         eprintln!(
@@ -526,72 +953,104 @@ fn scaffold_project(dir: &Path, pkg_name: &str, require_new_dir: bool, json: boo
     if json {
         let mut obj = BTreeMap::new();
         obj.insert("name".into(), JsonVal::Str(pkg_name.to_string()));
+        obj.insert("template".into(), JsonVal::Str(template.as_str().into()));
         obj.insert("root".into(), JsonVal::Str(dir.display().to_string()));
         obj.insert(
             "files".into(),
             JsonVal::Array(vec![
                 JsonVal::Str(manifest_path.display().to_string()),
-                JsonVal::Str(main_path.display().to_string()),
+                JsonVal::Str(entry_path.display().to_string()),
                 JsonVal::Str(gitignore_path.display().to_string()),
             ]),
         );
         println!("{}", JsonVal::Object(obj).to_pretty_string());
     } else {
-        println!("created Trout project `{pkg_name}` in {}", dir.display());
         println!(
-            "  next: trout verify --manifest {}",
-            manifest_path.display()
+            "created Trout project `{pkg_name}` in {} (template: {})",
+            dir.display(),
+            template.as_str()
         );
-        println!("  next: trout test --manifest {}", manifest_path.display());
-        println!("  next: trout run --manifest {}", manifest_path.display());
+        if show_cd_hint {
+            println!("  next: cd {}", dir.display());
+        }
+        println!("  next: trout verify");
+        println!("  next: trout test");
+        if template.is_runnable() {
+            println!("  next: trout run");
+        }
     }
     ExitCode::SUCCESS
 }
 
-fn cmd_new(args: &[String]) -> ExitCode {
+fn parse_scaffold_args(
+    args: &[String],
+    cmd_name: &str,
+) -> Result<(Option<String>, ScaffoldTemplate, bool), String> {
     let mut json = false;
+    let mut template = ScaffoldTemplate::Default;
     let mut target: Option<String> = None;
-    for a in args {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
         if a == "--json" {
             json = true;
+        } else if a == "--template" {
+            i += 1;
+            let Some(raw) = args.get(i) else {
+                return Err(
+                    "`--template` requires one of: default, cli, lib, async-net".to_string()
+                );
+            };
+            template = ScaffoldTemplate::parse(raw)?;
+        } else if let Some(raw) = a.strip_prefix("--template=") {
+            template = ScaffoldTemplate::parse(raw)?;
+        } else if a.starts_with('-') {
+            return Err(format!("unknown flag `{a}` for `trout {cmd_name}`"));
         } else if target.is_none() {
-            target = Some(a.clone());
+            target = Some(a.to_string());
         } else {
-            eprintln!("error: unexpected argument `{a}` for `trout new`");
+            return Err(format!("unexpected argument `{a}` for `trout {cmd_name}`"));
+        }
+        i += 1;
+    }
+    Ok((target, template, json))
+}
+
+fn cmd_new(args: &[String]) -> ExitCode {
+    let (target, template, json) = match parse_scaffold_args(args, "new") {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
-    }
+    };
     let Some(t) = target else {
-        eprintln!("usage: trout new <name> [--json]");
+        eprintln!("usage: trout new <name> [--template default|cli|lib|async-net] [--json]");
         return ExitCode::FAILURE;
     };
     let dir = PathBuf::from(&t);
     let Some(pkg_name) = scaffold_package_name(&dir, "new") else {
         return ExitCode::FAILURE;
     };
-    scaffold_project(&dir, &pkg_name, true, json)
+    scaffold_project(&dir, &pkg_name, template, true, true, json)
 }
 
 fn cmd_init(args: &[String]) -> ExitCode {
-    let mut json = false;
-    let mut target: Option<String> = None;
-    for a in args {
-        if a == "--json" {
-            json = true;
-        } else if target.is_none() {
-            target = Some(a.clone());
-        } else {
-            eprintln!("error: unexpected argument `{a}` for `trout init`");
+    let (target, template, json) = match parse_scaffold_args(args, "init") {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
-    }
+    };
+    let show_cd_hint = target.is_some();
     let dir = target
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let Some(pkg_name) = scaffold_package_name(&dir, "init") else {
         return ExitCode::FAILURE;
     };
-    scaffold_project(&dir, &pkg_name, false, json)
+    scaffold_project(&dir, &pkg_name, template, false, show_cd_hint, json)
 }
 
 /// The package name `trout new` / `trout init` derive from `dir`'s name (`trout_app` when it
@@ -787,9 +1246,23 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         }
     }
 
+    let summary = VerificationSummary::from_reports(&reports);
+
     if json {
         let mut root = BTreeMap::new();
         root.insert("verified".into(), JsonVal::Bool(all_ok));
+        root.insert(
+            "symbols_with_obligations".into(),
+            JsonVal::Int(summary.symbols_with_obligations as i128),
+        );
+        root.insert(
+            "symbols_without_obligations".into(),
+            JsonVal::Int(summary.symbols_without_obligations as i128),
+        );
+        root.insert(
+            "total_obligations".into(),
+            JsonVal::Int(summary.total_obligations as i128),
+        );
         root.insert(
             "disk_proof_hits".into(),
             JsonVal::Int(db.metrics.disk_proof_hits as i128),
@@ -844,7 +1317,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             println!(
                 "{} -> {} ({})",
                 r.symbol,
-                r.overall.tag(),
+                format_verify_status(r),
                 r.spec_closure_hash
             );
             for ob in &r.obligations {
@@ -852,6 +1325,17 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                     eprintln!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
                 }
             }
+        }
+        println!("{}", format_verify_summary(&summary));
+        if reports
+            .iter()
+            .any(|r| matches!(r.overall, ProofStatus::Unknown { .. }))
+            && trout_verify::smt::discover_cvc5().is_none()
+        {
+            eprintln!(
+                "hint: some obligations returned `unknown` without the Tier 1 SMT solver; \
+                 run `trout setup cvc5` to install pinned cvc5 1.3.2"
+            );
         }
     }
 
@@ -2165,8 +2649,10 @@ fn cmd_query(args: &[String]) -> ExitCode {
                 println!("{}", JsonVal::Array(arr).to_pretty_string());
             } else {
                 for r in &reports {
-                    println!("{} -> {}", r.symbol, r.overall.tag());
+                    println!("{} -> {}", r.symbol, format_verify_status(r));
                 }
+                let summary = VerificationSummary::from_reports(&reports);
+                println!("{}", format_verify_summary(&summary));
             }
             ExitCode::SUCCESS
         }
@@ -2241,10 +2727,65 @@ fn cmd_query(args: &[String]) -> ExitCode {
     }
 }
 
+fn format_verify_status(r: &VerificationReport) -> String {
+    let total = r.total_obligations();
+    let noun = if total == 1 {
+        "obligation"
+    } else {
+        "obligations"
+    };
+    match &r.overall {
+        ProofStatus::Proven { .. } if !r.has_obligations() => "checked (0 obligations)".to_string(),
+        ProofStatus::Proven { .. } => format!("proven ({total} {noun})"),
+        ProofStatus::Refuted { .. } => {
+            let failed = r.refuted_obligations();
+            if failed == total {
+                format!("refuted ({total} {noun})")
+            } else {
+                format!("refuted ({failed}/{total} {noun})")
+            }
+        }
+        ProofStatus::Unknown { .. } => {
+            let unk = r.unknown_obligations();
+            if unk == total {
+                format!("unknown ({total} {noun})")
+            } else {
+                format!("unknown ({unk}/{total} {noun})")
+            }
+        }
+    }
+}
+
+fn format_verify_summary(summary: &VerificationSummary) -> String {
+    let with_noun = if summary.symbols_with_obligations == 1 {
+        "symbol"
+    } else {
+        "symbols"
+    };
+    let without_noun = if summary.symbols_without_obligations == 1 {
+        "symbol"
+    } else {
+        "symbols"
+    };
+    format!(
+        "summary: {} {with_noun} with obligations ({} proven, {} refuted, {} unknown), {} {without_noun} with 0 obligations",
+        summary.symbols_with_obligations,
+        summary.proven_symbols,
+        summary.refuted_symbols,
+        summary.unknown_symbols,
+        summary.symbols_without_obligations,
+    )
+}
+
 fn report_to_json(r: &VerificationReport) -> JsonVal {
     let mut obj = BTreeMap::new();
     obj.insert("symbol".into(), JsonVal::Str(r.symbol.clone()));
     obj.insert("status".into(), JsonVal::Str(r.overall.tag().into()));
+    obj.insert(
+        "obligation_count".into(),
+        JsonVal::Int(r.total_obligations() as i128),
+    );
+    obj.insert("has_obligations".into(), JsonVal::Bool(r.has_obligations()));
     obj.insert(
         "spec_closure_hash".into(),
         JsonVal::Str(r.spec_closure_hash.clone()),

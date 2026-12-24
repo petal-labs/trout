@@ -1,0 +1,11 @@
+[package]
+name = "tgrep"
+version = "0.1.0"
+entry = "src/main.tr"
+
+[verify]
+rlimit = 500_000
+strict = true
+
+[trust]
+modules = []

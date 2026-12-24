@@ -1,4 +1,4 @@
-use std::str as text
+use std::path as paths
 
 pub struct File @p {
     handle: i64,
@@ -88,6 +88,10 @@ pub fn write_file(mut p: @stack, path: Str, data: Bytes) -> Result[i64, FsError]
     let mut f = create(mut p, path)?
     let n = write(mut f, data)
     let closed = close(move f)
+    write_result(n, closed)
+}
+
+fn write_result(n: i64, closed: bool) -> Result[i64, FsError] {
     if n < 0 || !closed {
         Err(WriteFailed)
     } else {
@@ -95,36 +99,133 @@ pub fn write_file(mut p: @stack, path: Str, data: Bytes) -> Result[i64, FsError]
     }
 }
 
-pub fn basename(path: Str) -> Str {
-    let mut end = path.len
-    while end > 1 && core::octet(path, end - 1) == 47 {
-        end -= 1
-    }
-    let mut i = end
-    while i > 0 && core::octet(path, i - 1) != 47 {
-        i -= 1
-    }
-    match text::slice(path, i, end) {
-        Some(s) => s,
-        None => "",
+// The name path_exists keeps the reserved quantifier "exists" available to contracts.
+pub fn path_exists(path: Str) -> bool ! FS {
+    core::fs_exists(path) == 1
+}
+
+pub fn is_file(path: Str) -> bool ! FS {
+    core::fs_is_file(path) == 1
+}
+
+pub fn is_dir(path: Str) -> bool ! FS {
+    core::fs_is_dir(path) == 1
+}
+
+fn mutation(status: i64) -> Result[bool, FsError] {
+    if status < 0 {
+        Err(WriteFailed)
+    } else {
+        Ok(true)
     }
 }
 
+pub fn create_dir(path: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_mkdir(path))
+}
+
+pub fn create_dir_all(path: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_mkdir_all(path))
+}
+
+pub fn remove_file(path: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_remove_file(path))
+}
+
+pub fn remove_dir(path: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_remove_dir(path))
+}
+
+pub fn rename(from: Str, to: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_rename(from, to))
+}
+
+pub fn open_append(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
+    let id = core::fs_append(mut p, path)
+    if id < 0 {
+        return Err(OpenFailed)
+    }
+    Ok(File { handle: id })
+}
+
+pub fn append_file(mut p: @stack, path: Str, data: Bytes) -> Result[i64, FsError] ! FS, Alloc(p) {
+    let mut f = open_append(mut p, path)?
+    let n = write(mut f, data)
+    let closed = close(move f)
+    write_result(n, closed)
+}
+
+pub fn write_str_file(mut p: @stack, path: Str, text: Str) -> Result[i64, FsError] ! FS, Alloc(p) {
+    let mut f = create(mut p, path)?
+    let n = write_text(mut f, text)
+    let closed = close(move f)
+    write_result(n, closed)
+}
+
+// Invalid UTF-8 is a read error. Only allocation exhaustion yields FsPoolFull.
+fn checked_text(mut p: @stack, data: Bytes) -> Result[Str, FsError] @p ! Alloc(p) {
+    match Str::from_bytes(mut p, data) {
+        Ok(s) => Ok(s),
+        Err(e) => match e {
+            Utf8Error::InvalidUtf8 => Err(ReadFailed),
+            Utf8Error::PoolFull => Err(FsPoolFull),
+        },
+    }
+}
+
+pub fn read_to_str(mut p: @stack, path: Str) -> Result[Str, FsError] @p ! FS, Alloc(p) {
+    let data = read_file(mut p, path)?
+    checked_text(mut p, data)
+}
+
+// max_bytes includes one NUL delimiter per UTF-8 name. Insufficient space for
+// the complete listing yields ReadFailed. An empty directory needs zero bytes.
+pub fn read_dir(mut p: @stack, path: Str, max_bytes: i64) -> Result[Slice[Str], FsError] @p ! FS, Alloc(p) {
+    if max_bytes < 0 {
+        return Err(ReadFailed)
+    }
+    let mut buffer = match Bytes::try_alloc(mut p, max_bytes, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let n = core::fs_read_dir(path, mut buffer)
+    let data = match core::view(buffer, 0, n) {
+        Some(b) => b,
+        None => return Err(ReadFailed),
+    }
+    let names = checked_text(mut p, data)?
+    let mut count = 0
+    for i in 0..names.len {
+        if core::octet(names, i) == 0 {
+            count += 1
+        }
+    }
+    let mut out = match p.try_alloc_slice[Str](count, "") {
+        Ok(entries) => entries,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let mut start = 0
+    let mut index = 0
+    for i in 0..names.len {
+        if core::octet(names, i) == 0 {
+            let name = match core::view(names, start, i) {
+                Some(s) => s,
+                None => return Err(ReadFailed),
+            }
+            let _ = core::set(mut out, index, name)
+            index += 1
+            start = i + 1
+        }
+    }
+    Ok(out)
+}
+
+pub fn basename(path: Str) -> Str {
+    paths::basename(path)
+}
+
 pub fn parent(path: Str) -> Str {
-    let mut i = path.len
-    while i > 1 && core::octet(path, i - 1) == 47 {
-        i -= 1
-    }
-    while i > 0 && core::octet(path, i - 1) != 47 {
-        i -= 1
-    }
-    while i > 1 && core::octet(path, i - 1) == 47 {
-        i -= 1
-    }
-    match text::slice(path, 0, i) {
-        Some(s) => s,
-        None => "",
-    }
+    paths::parent(path)
 }
 
 @sim_test
@@ -146,4 +247,100 @@ fn virtual_round_trip() ! FS {
         },
     }
     assert_eq(core::octet(data, 2), 99)
+}
+
+@test
+fn invalid_paths() ! FS {
+    assert(!path_exists(""))
+    assert(!is_dir(""))
+    assert(!is_file(""))
+    assert(match rename("", "") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+}
+
+@sim_test
+fn directory_and_text_round_trip() ! FS {
+    pool p = StackPool::fixed(2048)
+    assert(match create_dir_all("tree/sub") {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    assert(is_dir("tree/sub"))
+    assert(!is_file("tree/sub"))
+    assert(match create_dir("tree/sub") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    assert(match write_str_file(mut p, "tree/sub/z", "a") {
+        Ok(n) => n == 1,
+        Err(_) => false,
+    })
+    let suffix = match Bytes::from_str(mut p, "é") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match append_file(mut p, "tree/sub/z", suffix) {
+        Ok(n) => n == 2,
+        Err(_) => false,
+    })
+    assert(match write_str_file(mut p, "tree/sub/a", "") {
+        Ok(n) => n == 0,
+        Err(_) => false,
+    })
+    assert_eq(match read_to_str(mut p, "tree/sub/z") {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "aé")
+    assert(match read_dir(mut p, "tree/sub", 3) {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    let entries = match read_dir(mut p, "tree/sub", 4) {
+        Ok(e) => e,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(entries.len, 2)
+    assert_eq(match core::get(entries, 0) {
+        Some(s) => s,
+        None => "",
+    }, "a")
+    assert_eq(match core::get(entries, 1) {
+        Some(s) => s,
+        None => "",
+    }, "z")
+    assert(match remove_dir("tree/sub") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    assert(match rename("tree/sub", "tree/new") {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    assert(!path_exists("tree/sub"))
+    assert(is_file("tree/new/z"))
+    assert(match remove_file("tree/new/z") {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    assert(match remove_file("tree/new/a") {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    assert(match read_dir(mut p, "tree/new", 0) {
+        Ok(x) => x.len == 0,
+        Err(_) => false,
+    })
+    assert(match remove_dir("tree/new") {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    assert(!path_exists("tree/new"))
 }
