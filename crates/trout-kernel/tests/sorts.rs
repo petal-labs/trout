@@ -208,3 +208,37 @@ fn signature_may_not_redeclare_builtins() {
         );
     }
 }
+
+#[test]
+fn declared_name_is_never_read_as_a_numeral() {
+    // `+5` is an SMT-LIB symbol, but `i128::from_str` reads it as 5: `(<= (/ +5 1) 0)` is
+    // satisfiable with `+5 := -1`, yet was refuted as `5 <= 0`.
+    let cert = "(assume h (<= (/ +5 1) 0))\n(step t (cl) :rule la_generic :premises (h) :args (1))";
+    let err = check_alethe_proof(cert, &sig(&[("+5", Sort::Real)])).unwrap_err();
+    assert_eq!(err.reason, UnknownReason::CertificateInvalid);
+    // Undeclared, `+5` is neither a numeral nor a symbol.
+    assert_invalid(cert, &Signature::default(), "+5");
+}
+
+#[test]
+fn only_plain_symbols_are_declarable() {
+    let cert = "(assume h (<= x 0))\n(assume g (not (<= x 0)))\n\
+                (step t (cl) :rule resolution :premises (h g))";
+    for name in [
+        "+5", "-3", "1/2", ".5", "-.5", "+.5", ".+5", "-1.5", "5x", ":kw", "a:b", "\"s\"", "a b",
+        "a\tb", "|x|", "(x)", "a;b", "",
+    ] {
+        let s = sig(&[("x", Sort::Int), (name, Sort::Int)]);
+        let err = check_alethe_proof(cert, &s).unwrap_err();
+        assert_eq!(err.reason, UnknownReason::CertificateInvalid, "{name:?}");
+        assert!(
+            err.message.starts_with("signature declares"),
+            "{name:?}: {}",
+            err.message
+        );
+    }
+    for name in ["y", "p_rem", "@ssa1", "x0", "a.b", "a-1", "<x>"] {
+        let s = sig(&[("x", Sort::Int), (name, Sort::Int)]);
+        assert!(check_alethe_proof(cert, &s).is_ok(), "{name:?}");
+    }
+}

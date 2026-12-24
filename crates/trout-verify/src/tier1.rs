@@ -102,6 +102,11 @@ impl CanonicalVc {
                 return Err(format!("`{name}` is declared more than once"));
             }
             match (items[0].as_atom(), &items[2..]) {
+                (Some("declare-sort"), _) if matches!(name, "Bool" | "Int" | "Real") => {
+                    return Err(format!(
+                        "`declare-sort` redeclares the built-in sort `{name}`"
+                    ));
+                }
                 (Some("declare-sort"), [arity]) if arity.as_atom() == Some("0") => {
                     sorts.push(name);
                 }
@@ -679,6 +684,9 @@ mod tests {
             "(declare-const x (Array Int Int))",
             "(declare-const x Int)(declare-const x Int)",
             "(declare-sort S 0)(declare-const S S)",
+            "(declare-sort Bool 0)",
+            "(declare-sort Int 0)(declare-const x Int)",
+            "(declare-sort Real 0)",
         ] {
             assert!(vc(decls).signature().is_err(), "{decls}");
             let cert = "(assume h1 (<= 0 0))\n(step t1 (cl) :rule resolution :premises (h1 h1))";

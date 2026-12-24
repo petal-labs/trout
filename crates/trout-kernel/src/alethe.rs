@@ -1504,7 +1504,12 @@ fn parse_linear_term(
     }
 }
 
+/// Reads a numeral, decimal or rational literal. Only atoms [`literal_sort`] classifies are
+/// numbers: `i128::from_str` alone would also read a declarable symbol such as `+5`.
 fn parse_rat_atom(s: &str) -> Result<Rat, KernelError> {
+    if literal_sort(s).is_none() {
+        return Err(invalid(&format!("not a rational atom: `{s}`")));
+    }
     if let Ok(n) = s.parse::<i128>() {
         return Ok(Rat::from_int(n));
     }
@@ -2385,11 +2390,13 @@ fn eval_bool_formula(expr: &SExpr, atoms: &[SExpr], mask: usize) -> Result<bool,
     }
 }
 
+/// Reads an integer numeral; only atoms [`literal_sort`] classifies as `Int` are numerals.
 fn parse_i128(sexpr: &SExpr) -> Result<i128, KernelError> {
     match sexpr {
-        SExpr::Atom(s) => s
+        SExpr::Atom(s) if literal_sort(s) == Some(Sort::Int) => s
             .parse::<i128>()
-            .map_err(|_| invalid(&format!("expected integer atom, found `{s}`"))),
+            .map_err(|_| invalid(&format!("integer atom out of range: `{s}`"))),
+        SExpr::Atom(s) => Err(invalid(&format!("expected integer atom, found `{s}`"))),
         SExpr::List(xs) if xs.len() == 2 && xs[0].as_atom() == Some("-") => {
             let n = parse_i128(&xs[1])?;
             n.checked_neg()
@@ -2537,6 +2544,13 @@ mod tests {
         assert!(parse_linear_rel(&term("(= p true)"), &sig).is_err());
         assert!(normalize_comp(&term("(= p true)"), &sig).is_err());
         // A numeral too large for the kernel is an error, never a variable.
+        // A declarable symbol that `i128::from_str` would read is never a number.
+        for plus in ["+5", "+1.5", "1/+2", ".5", "-.5"] {
+            assert!(parse_rat(&term(plus)).is_err(), "{plus}");
+            assert!(parse_i128(&term(plus)).is_err(), "{plus}");
+            assert!(parse_linear_term(&term(&format!("(/ {plus} 1)")), &sig).is_err());
+            assert!(parse_poly(&term(&format!("(/ {plus} 1)")), &sig).is_err());
+        }
         let huge = "1000000000000000000000000000000000000000000";
         assert!(parse_linear_term(&term(huge), &sig).is_err());
         assert!(parse_poly(&term(huge), &sig).is_err());

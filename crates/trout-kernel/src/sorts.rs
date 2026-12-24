@@ -65,11 +65,33 @@ const RESERVED: &[&str] = &[
     "true", "false", "cl", "!", "let", "choice", "forall", "exists", "lambda",
 ];
 
-/// Rejects a signature that redeclares a built-in, declares a name twice, or declares a
-/// nullary function.
+/// Whether `name` may be declared: a plain SMT-LIB simple symbol, which the tokenizer emits
+/// as one atom, that starts with a letter or one of `~!@$%^&*_=<>?/`. A name starting with a
+/// digit, `+`, `-` or `.` could be read as a number, and `:` starts a keyword, so neither is
+/// declarable; quoted `|…|` symbols are not supported.
+fn is_declarable(name: &str) -> bool {
+    const PUNCT: &str = "~!@$%^&*_-+=<>.?/";
+    let symbol_char = |c: char| c.is_ascii_alphanumeric() || PUNCT.contains(c);
+    match name.chars().next() {
+        Some(first) => {
+            (first.is_ascii_alphabetic() || "~!@$%^&*_=<>?/".contains(first))
+                && name.chars().all(symbol_char)
+        }
+        None => false,
+    }
+}
+
+/// Rejects a signature that declares a name that is not a plain symbol (see
+/// [`is_declarable`]), redeclares a built-in, declares a name twice, or declares a nullary
+/// function.
 pub(crate) fn check_signature(sig: &Signature) -> Result<(), KernelError> {
     let names = sig.consts.keys().chain(sig.funs.keys());
     for name in names {
+        if !is_declarable(name) {
+            return Err(sort_error(&format!(
+                "signature declares `{name}`, which is not a plain symbol"
+            )));
+        }
         if OPERATORS.contains(&name.as_str())
             || RESERVED.contains(&name.as_str())
             || literal_sort(name).is_some()
