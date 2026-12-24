@@ -105,3 +105,67 @@ fn a_methods_type_path_is_not_an_exact_receiverless_path() {
         "{diags:?}"
     );
 }
+
+/// A method call `s.m()` needs the method's own effects, never a same-name static's.
+#[test]
+fn a_method_call_needs_the_methods_effects_beside_a_same_name_static() {
+    let src = "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
+        impl S {\n    pub fn m(self) -> i64 ! IO {\n        println(4242)\n        1\n    }\n}\n\n\
+        impl T {\n    pub fn m() -> i64 {\n        2\n    }\n}\n\n\
+        pub fn caller(s: S) -> i64 {\n    s.m()\n}\n";
+    let diags = codes(src);
+    assert!(
+        diags
+            .iter()
+            .any(|(c, m)| *c == "E0316" && m.contains("call to m requires ! IO")),
+        "{diags:?}"
+    );
+}
+
+/// A call through a qualifier that names no candidate (`api::f`) means the top-level `f`,
+/// and is checked as a call of `f`: its type-parameter bounds and `mut` parameters.
+#[test]
+fn a_qualified_call_of_a_top_level_function_checks_bounds_and_modes() {
+    let show = "spec Show {\n    fn show(self) -> i64\n}\n\nstruct S {\n    v: i64,\n}\n\n\
+        fn f[T: Show](x: T) -> i64 {\n    x.show()\n}\n\n";
+    let modes = "fn f[T](mut x: T) -> i64 {\n    1\n}\n\n";
+    for (decls, body, message) in [
+        (show, "api::f(S { v: 1 })", "does not implement `Show`"),
+        (show, "f(S { v: 1 })", "does not implement `Show`"),
+        (
+            modes,
+            "let y = 3\n    api::f(y)",
+            "requires a `mut` argument",
+        ),
+        (modes, "let y = 3\n    f(y)", "requires a `mut` argument"),
+    ] {
+        let diags = codes(&format!(
+            "{decls}pub fn caller() -> i64 {{\n    {body}\n}}\n"
+        ));
+        assert!(
+            diags
+                .iter()
+                .any(|(c, m)| *c == "E0216" && m.contains(message)),
+            "{body}: {diags:?}"
+        );
+    }
+}
+
+/// `T::run[!Async]` checks `T::run`'s own `Sync` bound, even beside a same-name `U::run`.
+#[test]
+fn a_sync_bound_is_checked_on_the_static_a_path_names() {
+    let t = "impl T {\n    pub fn run[!E: Sync](g: fn() -> i64 ! E) -> i64 ! E {\n        g()\n    }\n}\n\n";
+    let u =
+        "impl U {\n    pub fn run[!E](g: fn() -> i64 ! E) -> i64 ! E {\n        g()\n    }\n}\n\n";
+    let rest = "fn pure() -> i64 {\n    1\n}\n\n\
+        pub fn caller() -> i64 ! Async {\n    T::run[!Async](pure)\n}\n";
+    let types = "struct T {\n    v: i64,\n}\n\nstruct U {\n    v: i64,\n}\n\n";
+    for impls in [format!("{t}{u}"), format!("{u}{t}"), t.to_string()] {
+        let diags = codes(&format!("{types}{impls}{rest}"));
+        assert!(
+            diags.iter().any(|(c, m)| *c == "E0313"
+                && m.contains("cannot instantiate sync-bounded effect variable")),
+            "{impls}: {diags:?}"
+        );
+    }
+}

@@ -401,8 +401,10 @@ impl TroutDb {
         // impls of one spec for different types under one symbol, and main (#76) because
         // v4 verdicts could miss static, callback and pool preconditions. A v5 entry may
         // carry either fix's flaw, and spec-impl members are now named `Type::Spec::name`,
-        // so v6 reuses no v5 verdict.
-        h.update(b"trout-sym-proof-v6\0");
+        // so v6 reuses no v5 verdict. v7: the verifier now resolves bare names and partial
+        // paths through the resolver it shares with the checker and lowering, so a v6
+        // verdict may have lent a callee contract that no longer applies.
+        h.update(b"trout-sym-proof-v7\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());
@@ -596,12 +598,12 @@ mod tests {
     use super::*;
     use trout_kernel::ProofTier;
 
-    /// The proof cache key is versioned `trout-sym-proof-v6`: verdicts under older keys
+    /// The proof cache key is versioned `trout-sym-proof-v7`: verdicts under older keys
     /// (see `symbol_disk_key`) are never reused.
     #[test]
-    fn symbol_disk_key_is_versioned_v6() {
+    fn symbol_disk_key_is_versioned_v7() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v6\0");
+        h.update(b"trout-sym-proof-v7\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0sym\0spec\0ws");
         assert_eq!(

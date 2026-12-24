@@ -89,8 +89,11 @@ pub enum Resolution<'a> {
 /// one candidate one of whose spellings ends with it, segment by segment, else the
 /// top-level function of its last segment (`api::debit` for a top-level `debit`). Anything
 /// else is ambiguous: E0319 in the checker, a lowering error, and no contract in the verifier.
-/// Index every file, test code included, so a build that strips test code still sees
-/// the name as taken.
+/// The checker and the verifier index every file, test code included, so a reference that
+/// test code makes ambiguous is refused (E0319) and gets no contract. Lowering indexes the
+/// build's files, after test code is stripped: it can only see fewer candidates, so it
+/// never resolves a reference to a body the verifier resolved differently. A reference the
+/// verifier refuses for a test candidate gets no contract and is never proven.
 #[derive(Debug, Default, Clone)]
 pub struct CallableNames {
     free: BTreeSet<String>,

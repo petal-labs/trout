@@ -1,6 +1,6 @@
 //! Check the authority of calls, effect-polymorphic callbacks, and simulator entry points.
-use crate::checker::CheckDiagnostic;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::checker::{CallableSigs, CheckDiagnostic};
+use std::collections::BTreeSet;
 use trout_syntax::{ast::*, span::Span, visit};
 
 fn name(e: &Expr) -> Option<String> {
@@ -74,11 +74,7 @@ enum CallbackAsyncMode {
     SyncBounded,
     SyncOnly,
 }
-fn expr_suspends(
-    expr: &Expr,
-    sigs: &BTreeMap<String, FnSig>,
-    async_closure_vars: &BTreeSet<String>,
-) -> bool {
+fn expr_suspends(expr: &Expr, sigs: &CallableSigs, async_closure_vars: &BTreeSet<String>) -> bool {
     let mut found = false;
     visit::expr(expr, &mut |x| {
         if found {
@@ -98,12 +94,12 @@ fn expr_suspends(
                 if let Some(n) = name(callee) {
                     if n == "core::clock_sleep"
                         || async_closure_vars.contains(&n)
-                        || sigs.get(&n).is_some_and(sig_has_async)
+                        || sigs.callee(callee).is_some_and(sig_has_async)
                     {
                         found = true;
                         return;
                     }
-                    if let Some(sig) = sigs.get(&n) {
+                    if let Some(sig) = sigs.callee(callee) {
                         for (arg, param) in args.iter().zip(&sig.params) {
                             if let Param::Named {
                                 ty:
@@ -130,26 +126,19 @@ fn expr_suspends(
 }
 fn arg_is_async_callback(
     expr: &Expr,
-    sigs: &BTreeMap<String, FnSig>,
+    sigs: &CallableSigs,
     async_closure_vars: &BTreeSet<String>,
 ) -> bool {
     match &expr.kind {
         ExprKind::Closure { body, .. } => expr_suspends(body, sigs, async_closure_vars),
         ExprKind::Ident(n) => {
-            async_closure_vars.contains(n) || sigs.get(n).is_some_and(sig_has_async)
+            async_closure_vars.contains(n) || sigs.value(expr).is_some_and(sig_has_async)
         }
-        ExprKind::Path(p) => sigs
-            .get(&p.display_str())
-            .or_else(|| sigs.get(p.last_ident()))
-            .is_some_and(sig_has_async),
+        ExprKind::Path(_) => sigs.value(expr).is_some_and(sig_has_async),
         _ => false,
     }
 }
-fn collect_async_closure_vars(
-    blk: &Block,
-    sigs: &BTreeMap<String, FnSig>,
-    out: &mut BTreeSet<String>,
-) {
+fn collect_async_closure_vars(blk: &Block, sigs: &CallableSigs, out: &mut BTreeSet<String>) {
     for st in &blk.stmts {
         if let StmtKind::Let { pattern, value, .. } = &st.kind
             && let ExprKind::Closure { body, .. } = &value.kind
@@ -160,11 +149,7 @@ fn collect_async_closure_vars(
         }
     }
 }
-pub(super) fn check(
-    files: &[SourceFile],
-    sigs: &BTreeMap<String, FnSig>,
-    out: &mut Vec<CheckDiagnostic>,
-) {
+pub(super) fn check(files: &[SourceFile], sigs: &CallableSigs, out: &mut Vec<CheckDiagnostic>) {
     let mut externs = BTreeSet::new();
     for item in files.iter().flat_map(|f| &f.items) {
         if let TopItemKind::ExternBlock(b) = &item.kind {
@@ -241,7 +226,7 @@ pub(super) fn check(
                         }
                     }
                 }
-                if let Some(sig) = sigs.get(&n) {
+                if let Some(sig) = sigs.callee(callee) {
                     if sig_has_async(sig) {
                         required.insert("Async");
                     }
@@ -277,13 +262,7 @@ pub(super) fn check(
                         } = param
                         {
                             // Propagate ambient effects from named function references passed as callbacks
-                            let named_cb_sig = match &arg.expr.kind {
-                                ExprKind::Ident(cb_name) => sigs.get(cb_name),
-                                ExprKind::Path(p) => sigs
-                                    .get(&p.display_str())
-                                    .or_else(|| sigs.get(p.last_ident())),
-                                _ => None,
-                            };
+                            let named_cb_sig = sigs.value(&arg.expr);
                             if let Some(cb_sig) = named_cb_sig {
                                 if sig_has_async(cb_sig) {
                                     required.insert("Async");
