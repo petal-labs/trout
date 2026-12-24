@@ -179,6 +179,23 @@ jobs:
           JS
           diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/wasi.out"
           diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/free.out"
+      - name: Run the documented WebAssembly examples
+        shell: bash
+        run: |
+          export PATH="$PWD/target/debug:$PATH"
+          for target in wasm32-unknown-unknown wasm32-wasip1; do
+            trout test --target "$target" examples/wasm/numbers.tr
+          done
+          trout build --bin --target wasm32-unknown-unknown -o "$RUNNER_TEMP/numbers.wasm" examples/wasm/numbers.tr
+          node examples/wasm/host.mjs "$RUNNER_TEMP/numbers.wasm" > "$RUNNER_TEMP/numbers-node.out"
+          printf '7\n42\n' | diff -u - "$RUNNER_TEMP/numbers-node.out"
+          trout build --bin --target wasm32-wasip1 -o "$RUNNER_TEMP/numbers-wasi.wasm" examples/wasm/numbers.tr
+          wasmtime run "$RUNNER_TEMP/numbers-wasi.wasm" > "$RUNNER_TEMP/numbers-wasi.out"
+          printf '42\n' | diff -u - "$RUNNER_TEMP/numbers-wasi.out"
+          cd examples/apps/tjson
+          trout build --bin --target wasm32-wasip1 -o "$RUNNER_TEMP/tjson.wasm"
+          wasmtime run --dir=sample "$RUNNER_TEMP/tjson.wasm" --file sample/events.jsonl --level error |
+            jq -se 'length == 1 and (.[0] | .matched == 3 and .max_latency_ms == 310)'
 
   quality:
     name: Trusted kernel, supply chain and coverage

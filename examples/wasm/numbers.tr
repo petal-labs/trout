@@ -1,0 +1,12 @@
+pub fn add(a: i64, b: i64) -> i64 {
+    a +% b
+}
+
+@test
+fn addition_wraps() {
+    assert_eq(add(i64::MAX, 1), i64::MIN)
+}
+
+fn main() ! IO {
+    println(add(20, 22))
+}

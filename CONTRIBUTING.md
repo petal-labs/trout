@@ -37,6 +37,8 @@ mdbook build docs/book
 
 To reproduce the contract, pool capacity and async demos, run `python3 ci/generate-demo-artifacts.py --check --out target/trout-demos.json`.
 
+The [WebAssembly examples](examples/wasm/) run with Node.js for freestanding modules and Wasmtime for WASI commands. CI builds them with LLVM and checks their output. To run them locally, use a Clang that lists `wasm32` in `clang --print-targets`, a WebAssembly linker, and the runtime bundle for the examples that need one. [WebAssembly toolchain setup](docs/cli.md#webassembly)
+
 ### Additional CI checks
 
 For the [PR checks](.github/workflows/ci.yml), install Python 3.11+, `cargo-deny`, `cargo-llvm-cov` and Rust's `llvm-tools-preview` component. Put cvc5 1.3.2 on `PATH` for the coverage run.
@@ -66,7 +68,7 @@ The coverage check enforces an 85% line minimum separately for the kernel, check
 | [trout-db](crates/trout-db/) | Track proof and layout dependencies separately and cache proofs and object files. |
 | [trout-mir](crates/trout-mir/) | Lower source to a shared intermediate representation, build async frames and run the reference interpreter. |
 | [trout-lir](crates/trout-lir/) | Execute low-level instructions to validate counterexamples independently. |
-| [trout-cranelift](crates/trout-cranelift/) and [trout-llvm](crates/trout-llvm/) | Generate native code for development and optimized releases. |
+| [trout-cranelift](crates/trout-cranelift/) and [trout-llvm](crates/trout-llvm/) | Generate native code for development and optimized releases. LLVM also targets freestanding WebAssembly and WASI Preview 1. |
 | [trout-runtime](crates/trout-runtime/) | Implement pools, async tasks, networking, simulation and foreign function guards. |
 | [trout-rt-abi](crates/trout-rt-abi/) | Provide the C entry points for compiled programs. |
 | [trout-registry](crates/trout-registry/) | Implement the signed package registry protocol. |

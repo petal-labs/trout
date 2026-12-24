@@ -53,6 +53,8 @@ trout test --seed 0xA1B2_C3D4 --trace my_sim.tr
 trout sim --seed 0xA1B2_C3D4 --json
 ```
 
+With the WASI Preview 1 runtime bundle, `trout test --target wasm32-wasip1 --seed 42 --trace my_sim.tr` replays a simulation inside WebAssembly. The simulator supplies its own clock, randomness, files and sockets. [Run the sim_client example](https://github.com/petal-labs/trout/tree/main/examples/apps/sim_client#replay-with-wasi)
+
 ## Disjoint Subpools Across `async scope` (`E0305`)
 
 Concurrent sibling tasks spawned inside `async scope(mut tasks) |s|` cannot share a single mutable `@stack` cursor. Split the pool first via `p.try_split(...)`:

@@ -66,3 +66,14 @@ trout build --bin --release -o /tmp/imgfilter
 /tmp/imgfilter --mode brighten --delta -40 --input sample/tiny.ppm --output /tmp/dark.ppm
 /tmp/imgfilter --mode invert --input sample/tiny.ppm --budget 63
 ```
+
+## Run with WASI
+
+Install the [WASI runtime bundle](../../../docs/cli.md#wasm-runtime-setup), then run from `examples/apps/imgfilter`. Wasmtime makes `sample/tiny.ppm` available through the `sample` directory preopen.
+
+```sh
+trout build --bin --target wasm32-wasip1 -o /tmp/imgfilter.wasm
+wasmtime run --dir=sample /tmp/imgfilter.wasm --mode invert --input sample/tiny.ppm
+```
+
+This dry run inverts the 4×4 image and reports a cyan first pixel, `first_rgb=(0, 255, 255)`.
