@@ -617,7 +617,7 @@ mod tests {
         let renamed = write_proof(&dir, &"0".repeat(64), &body);
         let not_hex = write_proof(&dir, "f", &body);
         let (certs, diags) = read_package_evidence(&dir);
-        assert!(certs.is_empty(), "{certs:?}");
+        assert!(certs.is_empty(), "expected no bundled certs");
         let mut paths: Vec<&PathBuf> = diags.iter().map(|d| &d.path).collect();
         paths.sort();
         let mut expected = vec![&renamed, &not_hex];
