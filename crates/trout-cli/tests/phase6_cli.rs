@@ -25,6 +25,16 @@ fn strict_verification_and_native_runs_enforce_nested_call_preconditions() {
         impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
         fn main() -> i64 ! IO { println(Budget::spend(0))\n 0 }",
     );
+    check_spend_calls(
+        "spec Budget { pub fn spend(left: i64) -> i64 req left >= 1 }
+        impl Budget { pub fn spend(left: i64) -> i64 { left - 1 } }
+        fn main() -> i64 ! IO { println(spend(0))\n 0 }",
+    );
+    check_spend_calls(
+        "fn spend(left: i64) -> i64 req left >= 1 { left - 1 }
+        fn apply(f: fn(i64) -> i64, n: i64) -> i64 { f(n) }
+        fn main() -> i64 ! IO { println(apply(spend, 0))\n 0 }",
+    );
 }
 
 fn check_spend_calls(program: &str) {
@@ -53,7 +63,13 @@ fn check_spend_calls(program: &str) {
         assert!(!run.status.success() && run.stdout.is_empty(), "{run:?}");
     }
 
-    std::fs::write(&path, program.replace("spend(0)", "spend(10)")).unwrap();
+    std::fs::write(
+        &path,
+        program
+            .replace("spend(0)", "spend(10)")
+            .replace("apply(spend, 0)", "apply(spend, 10)"),
+    )
+    .unwrap();
     let good = trout(&["verify", "--strict", "--json"]);
     assert!(good.status.success(), "{good:?}");
     assert!(
@@ -64,6 +80,35 @@ fn check_spend_calls(program: &str) {
     let run = trout(&["run"]);
     assert!(run.status.success(), "{run:?}");
     assert_eq!(run.stdout, b"9\n");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn native_calls_and_callbacks_execute_the_verified_member() {
+    let path = std::env::temp_dir().join(format!("trout_members_{}.tr", std::process::id()));
+    let program = "fn spend(n: i64) -> i64 req n >= 0 { n }
+        spec A { pub fn spend(n: i64) -> i64 req n >= 1 ens ret >= 0 }
+        impl A { pub fn spend(n: i64) -> i64 { n - 1 } }
+        spec B { pub fn spend(n: i64) -> i64 req n >= 2 ens ret >= 0 }
+        impl B { pub fn spend(n: i64) -> i64 { n - 2 } }
+        fn apply(f: fn(i64) -> i64, n: i64) -> i64 { f(n) }
+        fn main() -> i64 ! IO {
+            println(spend(0))
+            println(A::spend(1))
+            println(B::spend(2))
+            println(apply(A::spend, 1))
+            0
+        }";
+    std::fs::write(&path, program).unwrap();
+    for args in [&["run"][..], &["run", "--release"]] {
+        let run = Command::new(trout_bin())
+            .args(args)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(run.stdout, b"0\n0\n0\n0\n");
+    }
     std::fs::remove_file(path).unwrap();
 }
 

@@ -254,6 +254,7 @@ struct WorkspaceIndex {
     spec_impls: BTreeMap<String, BTreeSet<String>>,
     extern_fns: BTreeMap<String, FnSig>,
     fns: BTreeMap<String, FnTemplate>,
+    qualified_fns: BTreeMap<String, String>,
     methods: BTreeMap<(String, String), String>,
     variant_to_enum: BTreeMap<String, String>,
     mono_queue: VecDeque<MonoInstanceKey>,
@@ -277,6 +278,7 @@ impl WorkspaceIndex {
             spec_impls: BTreeMap::new(),
             extern_fns: BTreeMap::new(),
             fns: BTreeMap::new(),
+            qualified_fns: BTreeMap::new(),
             methods: BTreeMap::new(),
             variant_to_enum: BTreeMap::new(),
             mono_queue: VecDeque::new(),
@@ -346,6 +348,7 @@ impl WorkspaceIndex {
         }
 
         // Pass 2: collect functions and `impl` methods
+        let mut statics = Vec::new();
         for f in files {
             for item in &f.items {
                 let is_sim_test = item.attrs.iter().any(|a| a.name == "sim_test");
@@ -423,15 +426,17 @@ impl WorkspaceIndex {
                                             fn_key.clone(),
                                         );
                                     }
-                                    idx.fns.insert(
-                                        fn_key,
-                                        FnTemplate {
-                                            qname,
-                                            decl: decl.clone(),
-                                            proven,
-                                            receiver_type: recv.map(|_| receiver_type.clone()),
-                                        },
-                                    );
+                                    let template = FnTemplate {
+                                        qname,
+                                        decl: decl.clone(),
+                                        proven,
+                                        receiver_type: recv.map(|_| receiver_type.clone()),
+                                    };
+                                    if has_recv {
+                                        idx.fns.insert(fn_key, template);
+                                    } else {
+                                        statics.push(template);
+                                    }
                                 }
                             }
                         }
@@ -439,6 +444,19 @@ impl WorkspaceIndex {
                     _ => {}
                 }
             }
+        }
+
+        // Keep the existing bare export where possible. A qualified call must
+        // reach the body whose contract was checked even when names overlap.
+        for (i, t) in statics.into_iter().rev().enumerate() {
+            let mut key = t.decl.sig.name.clone();
+            if idx.fns.contains_key(&key) {
+                // A dot keeps internal symbols outside the source identifier space.
+                key = format!("static.{i}.{key}");
+            }
+            idx.qualified_fns
+                .insert(t.qname.replace('.', "::"), key.clone());
+            idx.fns.insert(key, t);
         }
 
         // Also match structural spec implementors (structs implementing every method in `spec`).
@@ -501,6 +519,12 @@ impl WorkspaceIndex {
         }
 
         idx
+    }
+
+    fn function_key<'a>(&'a self, path: &'a Path) -> &'a str {
+        self.qualified_fns
+            .get(&path.display_str())
+            .map_or_else(|| path.last_ident(), String::as_str)
     }
 
     fn dyn_implementors(&self, spec_name: &str) -> Vec<String> {
@@ -4046,11 +4070,11 @@ impl<'a> FnLowerer<'a> {
         // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
         let (fn_name, explicit_targs) = match &callee.kind {
             ExprKind::Ident(n) => (n.clone(), Vec::new()),
-            ExprKind::Path(p) => (p.last_ident().to_string(), Vec::new()),
+            ExprKind::Path(p) => (self.index.function_key(p).to_owned(), Vec::new()),
             ExprKind::Bracket { target, items } => {
                 let name = match &target.kind {
                     ExprKind::Ident(n) => n.clone(),
-                    ExprKind::Path(p) => p.last_ident().to_string(),
+                    ExprKind::Path(p) => self.index.function_key(p).to_owned(),
                     _ => return Err(err("unsupported generic callee target")),
                 };
                 (name, self.type_arguments(items)?)
@@ -4169,10 +4193,12 @@ impl<'a> FnLowerer<'a> {
                         closure_bindings
                             .insert(name.clone(), self.closure_from_fn_ref(fname, a.span)?);
                     }
-                    ExprKind::Path(p) if self.index.fns.contains_key(p.last_ident()) => {
+                    ExprKind::Path(p)
+                        if self.index.fns.contains_key(self.index.function_key(p)) =>
+                    {
                         closure_bindings.insert(
                             name.clone(),
-                            self.closure_from_fn_ref(p.last_ident(), a.span)?,
+                            self.closure_from_fn_ref(self.index.function_key(p), a.span)?,
                         );
                     }
                     _ => {
@@ -4646,7 +4672,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Call { callee, .. } => {
                 let name = match &callee.kind {
                     ExprKind::Ident(name) => name,
-                    ExprKind::Path(path) => path.last_ident(),
+                    ExprKind::Path(path) => self.index.function_key(path),
                     _ => return None,
                 };
                 let sig = &self.index.fns.get(name)?.decl.sig;

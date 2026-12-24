@@ -15,7 +15,7 @@
 pub(crate) mod structured;
 
 use crate::smt::{cvc5_available, solve_with_cvc5_alethe};
-use crate::{Callees, ObligationResult};
+use crate::{Callee, Callees, ObligationResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
@@ -607,7 +607,7 @@ fn check_relational_vacuity_with_env(
     if reqs.is_empty() {
         return None;
     }
-    let no_callees = BTreeMap::new();
+    let no_callees = Callees::default();
     let mut dnf: Vec<Vec<LinIneq>> = vec![type_guards.to_vec()];
     for r in &reqs {
         let bf = lower_bool_form(&r.expr, init_env, init_env, None, &no_callees, 0)?;
@@ -629,12 +629,12 @@ fn check_relational_vacuity_with_env(
     }
 }
 
-/// Canonical variable name for an expression path (`x`, `self.balance` -> `self__balance`).
+/// Dots cannot occur in a source identifier. In particular, `x.n` and `x__n` must stay distinct.
 fn expr_place_key(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Ident(n) => Some(n.clone()),
         ExprKind::SelfRef => Some("self".into()),
-        ExprKind::Field { target, name } => Some(format!("{}__{name}", expr_place_key(target)?)),
+        ExprKind::Field { target, name } => Some(format!("{}.{name}", expr_place_key(target)?)),
         _ => None,
     }
 }
@@ -1062,7 +1062,7 @@ fn lower_bool_form(
             if !f.sig.generics.is_empty()
                 || !f.sig.effects.is_empty()
                 || !f.sig.ret_type.as_ref().is_some_and(is_bool_type)
-                || f.sig.contracts.iter().any(|c| c.kind == ContractKind::Req)
+                || f.requirements().next().is_some()
             {
                 return None;
             }
@@ -1490,7 +1490,7 @@ fn sym_exec_expr(
                                         LinIneq::int_lt(&zero, &r)?,
                                         "mul_rhs_nonpos",
                                     );
-                                let prod = LinExpr::from_var(format!("__mul_{}", ctx.next_id()));
+                                let prod = LinExpr::from_var(format!("@mul_{}", ctx.next_id()));
                                 if (l_ge0 && r_ge0) || (l_le0 && r_le0) {
                                     rs.guards.push(LinIneq::le(&zero, &prod)?);
                                     SymVal::Int(prod)
@@ -1509,7 +1509,7 @@ fn sym_exec_expr(
                             {
                                 return None;
                             }
-                            let rem_var = format!("__rem_{}", ctx.next_id());
+                            let rem_var = format!("@rem_{}", ctx.next_id());
                             let rem_e = LinExpr::from_var(rem_var.clone());
                             rs.guards.push(LinIneq::int_lt(&rem_e, &r)?);
                             rs.guards.push(LinIneq::int_lt(&r.neg()?, &rem_e)?);
@@ -1632,12 +1632,7 @@ fn sym_exec_call(
         arg_states = next;
     }
 
-    let req_clauses: Vec<&ContractClause> = f
-        .sig
-        .contracts
-        .iter()
-        .filter(|c| c.kind == ContractKind::Req)
-        .collect();
+    let req_clauses: Vec<_> = f.requirements().collect();
     let ens_clauses: Vec<&ContractClause> = f
         .sig
         .contracts
@@ -1801,7 +1796,7 @@ fn sym_exec_call(
             continue;
         }
 
-        let call_var = format!("__call_{}", ctx.next_id());
+        let call_var = format!("@call_{}", ctx.next_id());
         let ret_val = if ret_is_bool {
             SymVal::Bool(BoolForm::from_var(call_var))
         } else {
@@ -1895,7 +1890,7 @@ fn build_concrete_candidates(
         }
     }
     for (k, r) in rat_assign {
-        if k.starts_with("__") || base.contains_key(k) {
+        if k.starts_with('@') || base.contains_key(k) {
             continue;
         }
         base.insert(k.clone(), ConcreteVal::Int(r.floor_i128()));
@@ -2004,10 +1999,7 @@ fn validate_call_precondition_counterexample(
         };
         let _ = eval_block_concrete(&impl_decl.body, &mut post, callees, 0, Some(&mut check));
         if check.violated {
-            let inputs = cand
-                .iter()
-                .map(|(k, v)| (k.replace("__", "."), v.display()))
-                .collect();
+            let inputs = cand.iter().map(|(k, v)| (k.clone(), v.display())).collect();
             return Some(ValidatedCounterexample {
                 validated: true,
                 inputs,
@@ -2043,13 +2035,13 @@ fn eval_concrete_witness(
     if eval_concrete_bool(ens_expr, &post_vals, init_vals, Some(ret), callees, 0) == Some(false) {
         let mut inputs = BTreeMap::new();
         for (k, v) in init_vals {
-            inputs.insert(k.replace("__", "."), v.display());
+            inputs.insert(k.clone(), v.display());
         }
         let mut observed = BTreeMap::new();
         observed.insert("ret".into(), ret.display());
         for (k, v) in &post_vals {
             if init_vals.get(k) != Some(v) {
-                observed.insert(k.replace("__", "."), v.display());
+                observed.insert(k.clone(), v.display());
             }
         }
         let mut expected = BTreeMap::new();
@@ -2079,7 +2071,7 @@ fn eval_bool_ast(
         .iter()
         .map(|(k, &v)| (k.clone(), ConcreteVal::Int(v)))
         .collect();
-    let no_callees = BTreeMap::new();
+    let no_callees = Callees::default();
     eval_concrete_bool(
         expr,
         &c_env,
@@ -2179,6 +2171,29 @@ fn eval_concrete_pure(
             }
         }
         ExprKind::Call { callee, args } if depth < 8 => {
+            if let ExprKind::Field { target, name } = &callee.kind
+                && name == "remaining"
+                && args.is_empty()
+            {
+                return env
+                    .get(&format!("{}.remaining", expr_place_key(target)?))
+                    .copied();
+            }
+            if let ExprKind::Bracket { target, items } = &callee.kind
+                && matches!(&target.kind, ExprKind::Ident(n) if n == "layout_of")
+                && let [arg] = args.as_slice()
+            {
+                let ConcreteVal::Int(n) =
+                    eval_concrete_pure(&arg.expr, env, old_env, ret, callees, depth)?
+                else {
+                    return None;
+                };
+                let bytes = trout_check::layout_of_slice(
+                    structured::pool::element(items)?,
+                    n.try_into().ok()?,
+                )?;
+                return Some(ConcreteVal::Int(bytes.into()));
+            }
             let name = direct_call_name(callee)?;
             let f = *callees.get(&name)?;
             if f.sig.params.len() != args.len() {
@@ -2192,7 +2207,7 @@ fn eval_concrete_pure(
                 let v = eval_concrete_pure(&a.expr, env, old_env, ret, callees, depth)?;
                 cenv.insert(pname.clone(), v);
             }
-            let (v, _) = eval_block_concrete(f.body, &mut cenv, callees, depth + 1, None)?;
+            let (v, _) = eval_block_concrete(f.body?, &mut cenv, callees, depth + 1, None)?;
             Some(v)
         }
         _ => None,
@@ -2398,7 +2413,7 @@ fn eval_expr_concrete(
             {
                 cc.violated = true;
             }
-            let (v, _) = eval_block_concrete(f.body, &mut cenv, callees, depth + 1, None)?;
+            let (v, _) = eval_block_concrete(f.body?, &mut cenv, callees, depth + 1, None)?;
             Some((v, false))
         }
         _ => Some((
@@ -2480,7 +2495,7 @@ pub fn extract_monic_smtlib2_vcs(spec_sig: &FnSig, impl_decl: &FnDecl) -> Option
     }
 
     let sig_env = seed_sig_env(spec_sig)?;
-    let no_callees = BTreeMap::new();
+    let no_callees = Callees::default();
     let mut req_dnf: Vec<Vec<LinIneq>> = vec![sig_env.type_guards.clone()];
     for c in &spec_sig.contracts {
         if c.kind == ContractKind::Req {
@@ -2656,7 +2671,7 @@ pub fn verify_general_fn(
         qname,
         spec_sig,
         impl_decl,
-        &Callees::new(),
+        &Callees::default(),
         spec_hash,
         policy,
     )

@@ -43,13 +43,13 @@ impl Engine<'_> {
                 .cloned(),
             ExprKind::Call { callee, args } => {
                 let (target, explicit) = call_target(callee);
-                let name = match &target.kind {
+                let f = match &target.kind {
                     ExprKind::Field { target, name } => {
-                        format!("{}::{name}", self.operand_type(s, target)?)
+                        let key = format!("{}::{name}", self.operand_type(s, target)?);
+                        self.callees.methods.get(&key)?
                     }
-                    _ => direct_call_name(target)?,
+                    _ => self.callees.get(&s.call_name(target)?)?,
                 };
-                let f = self.callees.get(&name)?;
                 let ty = simple_type(f.sig.ret_type.as_ref()?)?;
                 if !f.sig.generics.iter().any(|g| g.name == ty) {
                     return Some(ty.into());
