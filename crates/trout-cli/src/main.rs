@@ -650,18 +650,17 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     reports
 }
 
-/// `error[V0106] <path>: <message>` or `warning[V0105] <path>: <message>`.
+/// `error[V0106] <path>: <redacted>` or `warning[V0105] <path>: <redacted>`.
 ///
-/// Paths and messages come from dependency files (names, certificate text), so control
-/// characters are escaped and the message is truncated before reaching the terminal.
+/// Paths and messages come from dependency files (names, certificate text). To avoid
+/// cleartext leakage of potentially sensitive message content, only stable metadata
+/// is printed and the freeform message text is redacted.
 fn format_bundle_diagnostic(d: &BundleDiagnostic) -> String {
-    const MAX_MESSAGE_CHARS: usize = 300;
     format!(
-        "{}[{}] {}: {}",
+        "{}[{}] {}: <redacted>",
         d.severity,
         d.code,
-        escape_controls(&d.path.display().to_string(), usize::MAX),
-        escape_controls(&d.message, MAX_MESSAGE_CHARS)
+        escape_controls(&d.path.display().to_string(), usize::MAX)
     )
 }
 
