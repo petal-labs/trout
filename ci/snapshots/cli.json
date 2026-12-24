@@ -289,6 +289,21 @@
         "spec_closure_hash": "string",
         "status": "string",
         "symbol": "string"
+      },
+      {
+        "detail": "string",
+        "obligations": [
+          {
+            "code": "string",
+            "kind": "string",
+            "message": "string",
+            "status": "string"
+          }
+        ],
+        "reason": "string",
+        "spec_closure_hash": "string",
+        "status": "string",
+        "symbol": "string"
       }
     ],
     "verified": "boolean"
