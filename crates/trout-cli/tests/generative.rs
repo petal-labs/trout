@@ -38,7 +38,7 @@ fn propositional_case(rng: &mut SimRng) {
     assert_eq!(
         check_alethe_proof(&cert, &signature()).is_ok(),
         !satisfiable,
-        "{cert}"
+        "propositional_case proof check mismatch"
     );
 }
 
