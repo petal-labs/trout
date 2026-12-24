@@ -282,8 +282,8 @@ fn scaffolds_refuse_directory_names_that_are_not_package_names() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// A warm proof cache never hides a spec gap: a spec function without a non-test
-/// implementation fails `verify` on every run, cold or warm.
+/// A warm proof cache never hides a spec gap: a spec function implemented only by test
+/// code fails `verify` on every run, cold or warm.
 #[test]
 fn warm_proof_cache_never_hides_a_spec_gap() {
     let base = std::env::temp_dir().join(format!("trout_p8_gap_{}", std::process::id()));
@@ -298,6 +298,7 @@ fn warm_proof_cache_never_hides_a_spec_gap() {
     std::fs::write(
         base.join("app/src/main.tr"),
         "spec pol {\n    pub fn f(x: i64) -> i64\n      ens ret >= 1\n}\n\n\
+         impl pol {\n    @test\n    fn f(x: i64) -> i64 {\n        1\n    }\n}\n\n\
          pub fn g() -> i64 {\n    1\n}\n",
     )
     .unwrap();

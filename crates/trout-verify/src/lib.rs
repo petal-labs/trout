@@ -439,10 +439,12 @@ pub struct SpecGap {
 }
 
 /// Every spec function that a non-test impl does not implement: one that an impl of its
-/// spec omits, or that no non-test impl implements at all (the impl renamed, deleted or
-/// marked `@test`, or never written). Completeness is driven by the specs, not by the
-/// impls. Each symbol is reported once. Used by the verifier and by every cached
-/// verification path, so a warm cache can never hide a gap.
+/// spec omits, or that only test code implements (a `@test` impl, or a `@test` member).
+/// Completeness is driven by the specs, not by the impls. A spec with no impl at all is a
+/// declaration (an interface-only file): it imposes its contract on callers and is no gap,
+/// and calling it from a build fails to compile rather than running unchecked code. Each
+/// symbol is reported once. Used by the verifier and by every cached verification path,
+/// so a warm cache can never hide a gap.
 pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
     let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for item in files.iter().flat_map(|f| &f.items) {
@@ -492,7 +494,16 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
             implemented.insert((spec.clone(), name.to_string()));
         }
     }
-    for (spec, names) in &spec_fns {
+    // Specs some impl (test code included) implements: only those can have a gap.
+    let impl_specs: std::collections::BTreeSet<String> = files
+        .iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|item| match &item.kind {
+            TopItemKind::Impl(imp) => Some(imp.path.display_str()),
+            _ => None,
+        })
+        .collect();
+    for (spec, names) in spec_fns.iter().filter(|(s, _)| impl_specs.contains(*s)) {
         for name in names {
             let symbol = format!("{spec}::{name}");
             if !implemented.contains(&(spec.clone(), name.clone()))

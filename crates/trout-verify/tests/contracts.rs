@@ -375,14 +375,13 @@ fn a_spec_function_missing_from_its_impl_is_unproven() {
     }
 }
 
-/// Completeness is driven by the specs: a spec whose impl is renamed, deleted or marked
-/// `@test` keeps its contract and is reported unproven.
+/// Completeness is driven by the specs: a spec implemented only by test code (a `@test`
+/// impl, or a `@test` member) keeps its contract and is reported unproven.
 #[test]
-fn a_spec_without_a_non_test_impl_is_unproven() {
+fn a_spec_implemented_only_by_test_code_is_unproven() {
     for rest in [
-        "impl pol_renamed {\n    pub fn f(x: i64) -> i64 {\n        1\n    }\n}\n",
-        "",
         "@test\nimpl pol {\n    pub fn f(x: i64) -> i64 {\n        1\n    }\n}\n",
+        "impl pol {\n    @test\n    fn f(x: i64) -> i64 {\n        1\n    }\n}\n",
     ] {
         let reports = verify_workspace(
             &[parse_source(&format!("{POL}{rest}")).unwrap()],
@@ -397,6 +396,30 @@ fn a_spec_without_a_non_test_impl_is_unproven() {
             reports.iter().filter(|r| r.symbol == "pol::f").count(),
             1,
             "{reports:?}"
+        );
+    }
+}
+
+/// A spec with no impl at all (none written, or the impl renamed so it implements another
+/// path) is a declaration: no gap is reported for it.
+#[test]
+fn a_spec_without_any_impl_is_a_declaration() {
+    for rest in [
+        "",
+        "impl pol_renamed {\n    pub fn f(x: i64) -> i64 {\n        1\n    }\n}\n",
+    ] {
+        let reports = verify_workspace(
+            &[parse_source(&format!("{POL}{rest}")).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        assert!(
+            reports.iter().all(|r| r.symbol != "pol::f"),
+            "{rest}\n{reports:?}"
+        );
+        assert!(
+            reports.iter().all(|r| r.overall.is_proven()),
+            "{rest}\n{reports:?}"
         );
     }
 }
@@ -452,4 +475,35 @@ fn a_bare_call_of_an_excluded_function_never_borrows_a_static_contract() {
             "{attr}: caller proven through `T::new`'s contract: {caller:?}"
         );
     }
+}
+
+/// A spec declaration alone verifies (an interface-only file), and a named call through it
+/// keeps its obligations.
+#[test]
+fn spec_only_file_verifies_and_constrains_callers() {
+    let spec = "spec Budget {\n    pub fn spend(left: i64) -> i64\n      req left >= 1\n      ens ret >= 0\n}\n";
+    let alone = verify_workspace(
+        &[parse_source(spec).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    assert!(alone.iter().all(|r| r.overall.is_proven()), "{alone:?}");
+
+    let caller = "fn main() -> i64 ! IO {\n    println(Budget::spend(0))\n    0\n}\n";
+    let reports = verify_workspace(
+        &[parse_source(spec).unwrap(), parse_source(caller).unwrap()],
+        &[],
+        &VerifierPolicy::default(),
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.symbol == "main" || r.overall.is_proven()),
+        "{reports:?}"
+    );
+    let main = reports.iter().find(|r| r.symbol == "main").unwrap();
+    let ProofStatus::Refuted { counterexample } = &main.overall else {
+        panic!("a call breaking the declaration's `req` accepted: {main:?}");
+    };
+    assert!(counterexample.validated, "{main:?}");
 }

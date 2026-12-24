@@ -301,6 +301,8 @@
       },
       {
         "detail": "string",
+        "has_obligations": "boolean",
+        "obligation_count": "integer",
         "obligations": [
           {
             "code": "string",
