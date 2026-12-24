@@ -2,9 +2,10 @@
 //!
 //! A cached symbol keeps every obligation with its evidence, so a warm run reports the same
 //! obligations and counts as the cold run that stored them. Only obligations that are all
-//! proven, and none of them by a bundled certificate, are ever encoded: a bundled
-//! certificate is checked against its regenerated VC on every run and never replayed from
-//! the cache.
+//! proven, and none of them by a Tier 1 certificate, are ever encoded: a bundled certificate
+//! is checked against its regenerated VC on every run and never replayed from the cache, and
+//! a local cvc5 proof is not replayed either, because the cache fingerprint does not include
+//! whether cvc5 is available.
 
 use crate::{ObligationResult, ProofEvidence};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +15,13 @@ use trout_syntax::span::Span;
 
 /// Encodes the obligations of a proven report for the proof disk cache: one line per
 /// obligation, fields separated by tabs. `None` when the report may not be cached: an
-/// obligation is not proven, or it carries [`ProofEvidence::Bundled`].
+/// obligation is not proven, or it carries [`ProofEvidence::Bundled`] or
+/// [`ProofEvidence::LocalTier1`].
+///
+/// A `LocalTier1` proof depends on the cvc5 found at run time, which the cache fingerprint
+/// does not cover, so replaying it could report a proof that a clean run without cvc5 would
+/// not. Caching such proofs needs a fingerprint that includes the discovered cvc5 identity
+/// (its path and `--version`) once Tier 1 proves real functions.
 pub fn encode_obligations(obligations: &[ObligationResult]) -> Option<String> {
     let mut lines = Vec::with_capacity(obligations.len());
     for ob in obligations {
@@ -27,6 +34,7 @@ pub fn encode_obligations(obligations: &[ObligationResult]) -> Option<String> {
             return None;
         };
         if ob.evidence.contains(&ProofEvidence::Bundled)
+            || ob.evidence.contains(&ProofEvidence::LocalTier1)
             || !is_code(ob.code)
             || !is_kind(ob.kind)
             || !is_plain(cert_hash)
@@ -65,7 +73,7 @@ pub fn encode_obligations(obligations: &[ObligationResult]) -> Option<String> {
 }
 
 /// Decodes what [`encode_obligations`] wrote. `None` for anything it would not have written,
-/// including bundled evidence, so a damaged entry is a cache miss.
+/// including Tier 1 evidence, so a damaged entry is a cache miss.
 pub fn decode_obligations(text: &str) -> Option<Vec<ObligationResult>> {
     if text.is_empty() {
         return Some(Vec::new());
@@ -107,7 +115,6 @@ fn decode_obligation(line: &str) -> Option<ObligationResult> {
             .split(',')
             .map(|name| match name {
                 "tier0" => Some(ProofEvidence::Tier0),
-                "local_tier1" => Some(ProofEvidence::LocalTier1),
                 _ => None,
             })
             .collect::<Option<BTreeSet<_>>>()?,
@@ -235,10 +242,7 @@ mod tests {
             cache_key: "sha256:k2".into(),
         };
         let obs = vec![
-            proven(
-                &[ProofEvidence::Tier0, ProofEvidence::LocalTier1],
-                "ret `a\tb`\nline \\ two\r",
-            ),
+            proven(&[ProofEvidence::Tier0], "ret `a\tb`\nline \\ two\r"),
             overflow,
             proven(&[], ""),
         ];
@@ -261,11 +265,29 @@ mod tests {
     }
 
     #[test]
-    fn bundled_or_damaged_entries_never_decode() {
-        let line = encode_obligations(&[proven(&[ProofEvidence::LocalTier1], "m")]).unwrap();
+    fn local_tier1_obligations_are_never_encoded() {
+        for evidence in [
+            &[ProofEvidence::LocalTier1][..],
+            &[ProofEvidence::Tier0, ProofEvidence::LocalTier1][..],
+        ] {
+            assert_eq!(encode_obligations(&[proven(evidence, "m")]), None);
+        }
+        let symbol = [
+            proven(&[ProofEvidence::Tier0], "a"),
+            proven(&[ProofEvidence::LocalTier1], "b"),
+        ];
+        assert_eq!(encode_obligations(&symbol), None);
+    }
+
+    #[test]
+    fn tier1_or_damaged_entries_never_decode() {
+        let line = encode_obligations(&[proven(&[ProofEvidence::Tier0], "m")]).unwrap();
         assert!(decode_obligations(&line).is_some());
-        let bundled = line.replace("local_tier1", "bundled");
-        assert_eq!(decode_obligations(&bundled), None);
+        for tier1 in ["bundled", "local_tier1", "tier0,local_tier1"] {
+            let entry = line.replace("\ttier0\t", &format!("\t{tier1}\t"));
+            assert_ne!(entry, line);
+            assert_eq!(decode_obligations(&entry), None, "{entry}");
+        }
         for damaged in [
             line.replace("V0104", "X0104"),
             line.replace("postcondition_proven", "Post"),
