@@ -396,10 +396,13 @@ impl TroutDb {
     fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
         let mut h = Sha256::new();
         // v2 verdicts could omit preconditions on non-generic calls; v3 verdicts could
-        // verify a spec impl against its own signature or a test member as a callee; v4
-        // keyed two impls of one spec for different types under one symbol (#33), and v4
-        // verdicts could miss static, callback and pool preconditions (main #76).
-        h.update(b"trout-sym-proof-v5\0");
+        // verify a spec impl against its own signature or a test member as a callee. Two
+        // branches then each moved to v5 for their own reason: #33 because v4 keyed two
+        // impls of one spec for different types under one symbol, and main (#76) because
+        // v4 verdicts could miss static, callback and pool preconditions. A v5 entry may
+        // carry either fix's flaw, and spec-impl members are now named `Type::Spec::name`,
+        // so v6 reuses no v5 verdict.
+        h.update(b"trout-sym-proof-v6\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());
@@ -592,6 +595,20 @@ impl TroutDb {
 mod tests {
     use super::*;
     use trout_kernel::ProofTier;
+
+    /// The proof cache key is versioned `trout-sym-proof-v6`: verdicts under older keys
+    /// (see `symbol_disk_key`) are never reused.
+    #[test]
+    fn symbol_disk_key_is_versioned_v6() {
+        let mut h = Sha256::new();
+        h.update(b"trout-sym-proof-v6\0");
+        h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0sym\0spec\0ws");
+        assert_eq!(
+            TroutDb::symbol_disk_key("sym", "spec", "ws"),
+            format!("sha256:{}", h.finalize_hex())
+        );
+    }
 
     #[test]
     fn editing_virtual_files_relinks_the_prelude_and_preserves_other_roots() {
