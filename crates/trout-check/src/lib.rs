@@ -26,7 +26,8 @@ pub use lock::{
 };
 pub use manifest::{
     AMBIENT_EFFECTS, DependencySource, DependencySpec, FfiLibDescriptor, ManifestError,
-    ResolvedProject, TroutManifest, WorkspaceConfig, resolve_project, resolve_project_with_options,
+    ResolvedProject, TroutManifest, WorkspaceConfig, manifest_dir, resolve_project,
+    resolve_project_with_options,
 };
 pub use pkg::{
     CapabilityWideningViolation, DependencyPolicy, LockedPackage, Lockfile, MvsMode, PackagePolicy,

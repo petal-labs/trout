@@ -1241,7 +1241,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         && let Some(out_dir) = &emit_proofs_dir
         && let Some(manifest) = input_manifest(&paths)
     {
-        let pkg_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+        let pkg_dir = trout_check::manifest_dir(&manifest);
         let pkg_name = fs::read_to_string(&manifest)
             .ok()
             .and_then(|s| trout_check::TroutManifest::parse_toml(&s).ok())

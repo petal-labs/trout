@@ -1033,6 +1033,15 @@ pub fn resolve_project(manifest_or_dir: &Path) -> Result<ResolvedProject, Manife
     resolve_project_with_options(manifest_or_dir, &ResolveOptions::default())
 }
 
+/// The directory holding `manifest`. A bare file name such as `trout.toml` has the
+/// empty path as its parent; that means the current directory.
+pub fn manifest_dir(manifest: &Path) -> &Path {
+    match manifest.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
 /// Loads and resolves a Trout project or workspace member with explicit resolution options
 /// (`offline`, `locked`, `cache_dir`, `include_dev_deps`, etc.).
 pub fn resolve_project_with_options(
@@ -1044,10 +1053,7 @@ pub fn resolve_project_with_options(
     } else {
         manifest_or_dir.to_path_buf()
     };
-    let root_dir = manifest_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let root_dir = manifest_dir(&manifest_path).to_path_buf();
     let toml_src = std::fs::read_to_string(&manifest_path).map_err(|e| ManifestError {
         code: "E0148",
         message: format!("failed reading `{}`: {e}", manifest_path.display()),
