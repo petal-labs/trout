@@ -544,7 +544,9 @@ grant review (`E0179`), the checker, the record comparison and local verificatio
 package's own `trout.toml` grants apply. For the test gate, registry `[dev-dependencies]`
 are resolved and accepted too. The record's `dependencies` list the requirements as
 written. Its `effects`, `ffi` and `unverified` describe the package's own code only, so
-they do not depend on the versions the publisher resolved.
+they do not depend on the versions the publisher resolved. When the configured registry
+cannot be reached or used, the gates report `could not reach the registry: …` and fail no
+gate.
 
 Admission (`trout registry admit`) resolves registry dependencies only from `--feed`,
 offline. It never uses the network or the operator's registry cache: each run gets a
@@ -560,7 +562,8 @@ The exit status says whose fault a failure is. A failure of the release, or of r
 and accepting its dependencies, is `rejected` (exit 1). A fault of the index or the
 machine is `error` (exit 3): transport and local-state errors, and, under the feed
 origin, a malformed, badly signed, rolled-back, expired or mismatching feed document or
-blob.
+blob. Such a failure reads `the index's feed could not be used: …`; a fresh cache that
+cannot be created reads `could not create a temporary cache: …`.
 
 **Signed-tag binding.** When the signing certificate names a git tag
 (`...@refs/tags/<tag>` on GitHub Actions), that tag must be `refs/tags/v<version>` of the record

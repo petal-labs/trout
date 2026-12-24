@@ -3375,6 +3375,16 @@ mod admission {
             "{}",
             verdict_errors(&out)
         );
+        assert!(
+            verdict_errors(&out).contains("the index's feed could not be used: "),
+            "{}",
+            verdict_errors(&out)
+        );
+        assert!(
+            !verdict_errors(&out).contains("could not reach the registry"),
+            "{}",
+            verdict_errors(&out)
+        );
         fs::remove_dir_all(&d.s.base).unwrap();
     }
 

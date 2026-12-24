@@ -379,6 +379,20 @@ impl DepsFailure {
     }
 }
 
+/// The gate error for registry dependencies the gates could not decide on: under a feed
+/// origin the index's own feed is at fault, otherwise the configured registry.
+fn undecided_error(origin: &DependencyOrigin, detail: &str) -> String {
+    match origin {
+        DependencyOrigin::Feed(_) => format!("the index's feed could not be used: {detail}"),
+        DependencyOrigin::Configured => format!("could not reach the registry: {detail}"),
+    }
+}
+
+/// The gate error when the feed origin's fresh cache cannot be created.
+fn gate_env_error(detail: &str) -> String {
+    format!("could not create a temporary cache: {detail}")
+}
+
 /// Resolves and accepts the registry dependencies of the package in `extracted` exactly as
 /// `trout fetch` does (signed metadata, MVS, integrity, the checker, the record comparison
 /// and local verification), with the grants of the package's own `trout.toml`. With
@@ -493,8 +507,8 @@ pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> G
     let gate_env = match GateEnv::new(origin) {
         Ok(g) => g,
         Err(e) => {
-            fail(&mut report, format!("could not reach the registry: {e}"));
-            report.undecided = Some(e);
+            fail(&mut report, gate_env_error(&e));
+            report.undecided = Some(gate_env_error(&e));
             return report;
         }
     };
@@ -531,12 +545,9 @@ pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> G
                 report.log.push('\n');
                 fail(
                     &mut report,
-                    format!(
-                        "could not reach the registry: {}",
-                        first_and_last_line(&message)
-                    ),
+                    undecided_error(origin, &first_and_last_line(&message)),
                 );
-                report.undecided = Some(message);
+                report.undecided = Some(undecided_error(origin, &message));
                 return report;
             }
             Err(DepsFailure::Rejected(message)) => {
@@ -1551,6 +1562,25 @@ pub fn cmd_publish(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undecided_wording_names_the_feed_under_a_feed_origin() {
+        assert_eq!(
+            undecided_error(
+                &DependencyOrigin::Feed(PathBuf::from("feed")),
+                "E0507 stale"
+            ),
+            "the index's feed could not be used: E0507 stale"
+        );
+        assert_eq!(
+            undecided_error(&DependencyOrigin::Configured, "E0517 down"),
+            "could not reach the registry: E0517 down"
+        );
+        assert_eq!(
+            gate_env_error("cannot create `/x`: denied"),
+            "could not create a temporary cache: cannot create `/x`: denied"
+        );
+    }
 
     #[test]
     fn cvc5_version_is_read_from_the_banner() {
