@@ -803,13 +803,12 @@ fn extract_module_items(
                 }
             }
             TopItemKind::Impl(imp) => {
-                let prefix = imp.path.display_str();
                 for m in &imp.members {
                     if !m.is_pub && !show_all {
                         continue;
                     }
                     if let ImplMemberKind::Fn(decl) = &m.kind {
-                        let qn = format!("{prefix}::{}", decl.sig.name);
+                        let qn = trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                         let mut combined_attrs = top.attrs.clone();
                         combined_attrs.extend(m.attrs.clone());
                         let (proof_status, proof_detail, spec_closure_hash) =

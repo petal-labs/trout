@@ -350,7 +350,6 @@ impl WorkspaceIndex {
                         }
                     }
                     TopItemKind::Impl(imp) => {
-                        let prefix = imp.path.display_str();
                         let spec_name = imp.path.last_ident().to_string();
                         // Shared with the duplicate-definition check (`E0319`).
                         let target_struct = trout_check::callable_keys::impl_struct(imp, |s| {
@@ -379,7 +378,10 @@ impl WorkspaceIndex {
                                 if !specialized_exports.contains(&export)
                                     && is_general_lowerable(decl)
                                 {
-                                    let qname = format!("{prefix}::{}", decl.sig.name);
+                                    let qname = trout_check::callable_keys::member_symbol(
+                                        imp,
+                                        &decl.sig.name,
+                                    );
                                     let proven = *proven_symbols
                                         .get(&qname)
                                         .or_else(|| proven_symbols.get(&decl.sig.name))

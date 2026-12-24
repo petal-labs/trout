@@ -518,10 +518,12 @@ fn collect_package_local_fns(pkg_dir: &Path) -> Result<BTreeMap<String, FnDecl>,
                     out.insert(decl.sig.name.clone(), decl);
                 }
                 TopItemKind::Impl(imp) => {
-                    let sp = imp.path.display_str();
-                    for m in imp.members {
-                        if let ImplMemberKind::Fn(decl) = m.kind {
-                            out.insert(format!("{sp}::{}", decl.sig.name), decl);
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(decl) = &m.kind {
+                            out.insert(
+                                trout_check::callable_keys::member_symbol(&imp, &decl.sig.name),
+                                decl.clone(),
+                            );
                         }
                     }
                 }

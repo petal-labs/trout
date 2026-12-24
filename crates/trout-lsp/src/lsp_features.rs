@@ -1078,10 +1078,9 @@ pub fn build_inlay_hints(state: &LspState, uri: &str, params: Option<&JsonVal>) 
         match &item.kind {
             TopItemKind::Fn(decl) => emit_fn_hints(&decl.sig.name, decl, &item.attrs),
             TopItemKind::Impl(imp) => {
-                let prefix = imp.path.display_str();
                 for m in &imp.members {
                     if let ImplMemberKind::Fn(decl) = &m.kind {
-                        let qname = format!("{prefix}::{}", decl.sig.name);
+                        let qname = trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                         let mut combined_attrs = item.attrs.clone();
                         combined_attrs.extend(m.attrs.clone());
                         emit_fn_hints(&qname, decl, &combined_attrs);
@@ -1154,10 +1153,10 @@ pub fn build_proof_status(state: &LspState, uri: &str) -> JsonVal {
             match &item.kind {
                 TopItemKind::Fn(decl) => push_fn(&decl.sig.name, &decl.sig, &item.attrs),
                 TopItemKind::Impl(imp) => {
-                    let prefix = imp.path.display_str();
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(decl) = &m.kind {
-                            let qname = format!("{prefix}::{}", decl.sig.name);
+                            let qname =
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                             let mut combined = item.attrs.clone();
                             combined.extend(m.attrs.clone());
                             push_fn(&qname, &decl.sig, &combined);
@@ -1465,7 +1464,10 @@ fn find_fn_sig_by_symbol<'a>(ast: &'a SourceFile, symbol: &str) -> Option<&'a Fn
                 let prefix = imp.path.display_str();
                 for m in &imp.members {
                     if let ImplMemberKind::Fn(d) | ImplMemberKind::GhostFn(d) = &m.kind
-                        && (d.sig.name == bare || format!("{prefix}::{}", d.sig.name) == symbol)
+                        && (d.sig.name == bare
+                            || format!("{prefix}::{}", d.sig.name) == symbol
+                            || trout_check::callable_keys::member_symbol(imp, &d.sig.name)
+                                == symbol)
                     {
                         return Some(&d.sig);
                     }

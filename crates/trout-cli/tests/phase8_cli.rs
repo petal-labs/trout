@@ -319,3 +319,50 @@ fn warm_proof_cache_never_hides_a_spec_gap() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Two impls of one spec for different types are two symbols: a proof of one never
+/// answers for the other, cold or warm.
+#[test]
+fn warm_proof_cache_keeps_impls_of_one_spec_apart() {
+    let base = std::env::temp_dir().join(format!("trout_p8_impls_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("app/src")).unwrap();
+    let manifest = base.join("app/trout.toml");
+    std::fs::write(
+        &manifest,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("app/src/main.tr"),
+        "spec Scorer {\n    fn score(self, x: i64) -> i64\n      ens ret >= 0\n}\n\n\
+         pub struct A {\n    v: i64,\n}\n\npub struct B {\n    v: i64,\n}\n\n\
+         impl Scorer for A {\n    pub fn score(self, x: i64) -> i64 {\n        1\n    }\n}\n\n\
+         impl Scorer for B {\n    pub fn score(self, x: i64) -> i64 {\n        0 - 1\n    }\n}\n",
+    )
+    .unwrap();
+    let cache_dir = base.join("disk_cache");
+    for run in ["cold", "warm"] {
+        let out = Command::new(trout_bin())
+            .args([
+                "verify",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{run} verify passed:\n{stdout}");
+        assert!(
+            stdout.contains("<A as Scorer>::score -> proven"),
+            "{run}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("<B as Scorer>::score -> refuted"),
+            "{run}:\n{stdout}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -35,3 +35,57 @@ pub fn member_key(struct_name: Option<&str>, sig: &FnSig) -> String {
         _ => sig.name.clone(),
     }
 }
+
+/// The verifier's report symbol for member `name` of `imp`: `<Type as Spec>::name` for an
+/// impl of a spec for a named type, else `<impl path>::name`. Two impls of one spec for
+/// different types are two symbols, so a verdict (or a cached proof) for one never answers
+/// for the other. Lowering, the proof cache, acceptance and the bundle checker all name
+/// impl members through this function.
+pub fn member_symbol(imp: &ImplDecl, name: &str) -> String {
+    let spec = imp.path.display_str();
+    match &imp.for_type {
+        Some(TypeExpr {
+            kind: TypeKind::Named { path, .. },
+            ..
+        }) => format!("<{} as {spec}>::{name}", path.display_str()),
+        _ => format!("{spec}::{name}"),
+    }
+}
+
+/// The spec (or impl path) part of a [`member_symbol`] or of `<spec>::<name>`.
+pub fn symbol_spec(symbol: &str) -> Option<&str> {
+    if let Some(rest) = symbol.strip_prefix('<') {
+        let (inner, _) = rest.rsplit_once(">::")?;
+        return inner.split_once(" as ").map(|(_, spec)| spec);
+    }
+    symbol.rsplit_once("::").map(|(spec, _)| spec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trout_syntax::ast::TopItemKind;
+    use trout_syntax::parse_source;
+
+    #[test]
+    fn member_symbols_name_the_implementing_type() {
+        let file = parse_source(
+            "struct A {\n    v: i64,\n}\n\nimpl Scorer for A {\n    fn score(self) -> i64 {\n        1\n    }\n}\n\n\
+             impl A {\n    fn get(self) -> i64 {\n        1\n    }\n}\n",
+        )
+        .unwrap();
+        let symbols: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                TopItemKind::Impl(imp) => Some(member_symbol(imp, "m")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(symbols, vec!["<A as Scorer>::m", "A::m"]);
+        assert_eq!(symbol_spec("<A as Scorer>::m"), Some("Scorer"));
+        assert_eq!(symbol_spec("<pkg__a__A as x.y>::m"), Some("x.y"));
+        assert_eq!(symbol_spec("math.prefix::f"), Some("math.prefix"));
+        assert_eq!(symbol_spec("f"), None);
+    }
+}

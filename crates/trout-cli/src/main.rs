@@ -11,7 +11,7 @@ mod registry_cmd;
 mod setup_cmd;
 mod spec_lock;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io;
@@ -332,6 +332,22 @@ fn has_any_bundled_proofs(package_roots: &BTreeMap<String, PathBuf>) -> bool {
     })
 }
 
+/// Caches a proven verdict only when every report under its (symbol, spec hash) key is
+/// proven: a key shared by a failing report is never answered from the cache.
+fn store_proven_reports(db: &mut TroutDb, reports: &[VerificationReport], ws_fp: &str) {
+    let mut all_proven: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    for r in reports {
+        *all_proven
+            .entry((r.symbol.as_str(), r.spec_closure_hash.as_str()))
+            .or_insert(true) &= r.overall.is_proven();
+    }
+    for r in reports {
+        if all_proven[&(r.symbol.as_str(), r.spec_closure_hash.as_str())] {
+            db.store_cached_verified_symbol(&r.symbol, &r.spec_closure_hash, ws_fp, &r.overall);
+        }
+    }
+}
+
 pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     let files = db.files();
     // Zero-trust rule: whenever any package ships bundled Alethe certificates, ALWAYS
@@ -342,14 +358,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
             verify_workspace_with_bundles(&files, &db.trust_modules, &db.policy, &db.package_roots);
         if db.disk_cache_dir().is_some() {
             let ws_fp = db.workspace_fingerprint();
-            for r in &reports {
-                db.store_cached_verified_symbol(
-                    &r.symbol,
-                    &r.spec_closure_hash,
-                    &ws_fp,
-                    &r.overall,
-                );
-            }
+            store_proven_reports(db, &reports, &ws_fp);
         }
         return reports;
     }
@@ -378,8 +387,10 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
                                 continue;
                             }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
-                                expected_syms
-                                    .push((format!("{sp}::{}", decl.sig.name), sh.clone()));
+                                expected_syms.push((
+                                    trout_check::callable_keys::member_symbol(imp, &decl.sig.name),
+                                    sh.clone(),
+                                ));
                             }
                         }
                     }
@@ -391,7 +402,11 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
         // and the whole workspace is verified (a gap's symbol may also name a cached
         // implementation of the same spec elsewhere, so it is not looked up).
         let gaps = trout_verify::spec_gaps(&files);
-        if !expected_syms.is_empty() && gaps.is_empty() {
+        // Two expected symbols under one key could be answered by one cached proof:
+        // never answer from the cache then.
+        let distinct: BTreeSet<&(String, String)> = expected_syms.iter().collect();
+        let unique = distinct.len() == expected_syms.len();
+        if !expected_syms.is_empty() && gaps.is_empty() && unique {
             let mut cached_reports = Vec::with_capacity(expected_syms.len());
             let mut all_hit = true;
             for (sym, shash) in &expected_syms {
@@ -412,9 +427,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
             }
         }
         let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
-        for r in &reports {
-            db.store_cached_verified_symbol(&r.symbol, &r.spec_closure_hash, &ws_fp, &r.overall);
-        }
+        store_proven_reports(db, &reports, &ws_fp);
         return reports;
     }
     verify_workspace(&files, &db.trust_modules, &db.policy)

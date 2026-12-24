@@ -117,7 +117,8 @@ fn verify_workspace_filtered(
                         }
                         if let ImplMemberKind::Fn(decl) = &m.kind {
                             let eff_policy = effective_policy(&m.attrs, policy);
-                            let qname = format!("{sp_name}::{}", decl.sig.name);
+                            let qname =
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                             let spec_sig = spec_sigs.get(&(sp_name.clone(), decl.sig.name.clone()));
                             // In an impl of a locked spec, a `pub` member is the spec's
                             // implementation and is never verified against its own
@@ -217,7 +218,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
             })
             .collect();
         for name in spec_fns.get(&spec).into_iter().flatten() {
-            let symbol = format!("{spec}::{name}");
+            let symbol = trout_check::callable_keys::member_symbol(imp, name);
             if !members.contains(&name.as_str()) && reported.insert(symbol.clone()) {
                 gaps.push(SpecGap {
                     symbol,

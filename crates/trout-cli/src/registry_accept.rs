@@ -291,15 +291,21 @@ fn registry_obligations(
     }
     // Spec functions a package's impls must implement, and the members exempted as
     // trusted `@unverified` code.
-    let mut implemented_specs: BTreeMap<String, String> = BTreeMap::new();
+    // (member symbol of each spec function in a package's non-test impl, package)
+    let mut implemented_specs: Vec<(String, String)> = Vec::new();
     let mut exempt: BTreeSet<String> = BTreeSet::new();
     for file in files {
         let pkg = file.package_id.as_deref().filter(|p| pkgs.contains(p));
         for item in &file.items {
             if let (Some(pkg), TopItemKind::Impl(imp)) = (pkg, &item.kind) {
                 let sp = imp.path.display_str();
-                if spec_fns.contains_key(&sp) {
-                    implemented_specs.insert(sp.clone(), pkg.to_string());
+                if let Some(fns) = spec_fns.get(&sp) {
+                    if !trout_check::is_test_attrs(&item.attrs) {
+                        for f in fns {
+                            let symbol = trout_check::callable_keys::member_symbol(imp, f);
+                            implemented_specs.push((symbol, pkg.to_string()));
+                        }
+                    }
                     obligations.spec_scopes.insert(sp, pkg.to_string());
                 }
             }
@@ -309,11 +315,14 @@ fn registry_obligations(
             match &item.kind {
                 TopItemKind::Fn(decl) => names.push((decl.sig.name.clone(), skipped, item.is_pub)),
                 TopItemKind::Impl(imp) => {
-                    let sp = imp.path.display_str();
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(decl) = &m.kind {
                             let member_skip = skipped.or_else(|| skip_kind(&m.attrs));
-                            names.push((format!("{sp}::{}", decl.sig.name), member_skip, m.is_pub));
+                            names.push((
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name),
+                                member_skip,
+                                m.is_pub,
+                            ));
                         }
                     }
                 }
@@ -356,13 +365,10 @@ fn registry_obligations(
     }
     // Every function of a spec a package implements is that package's obligation, whatever
     // test code is named like it: an omitted one gets a spec-gap report, never a pass.
-    for (spec, pkg) in &implemented_specs {
-        for f in spec_fns.get(spec).into_iter().flatten() {
-            let name = format!("{spec}::{f}");
-            if !exempt.contains(&name) {
-                let owner = owner(pkg, &name);
-                obligations.owned.insert(name, owner);
-            }
+    for (name, pkg) in implemented_specs {
+        if !exempt.contains(&name) {
+            let owner = owner(&pkg, &name);
+            obligations.owned.insert(name, owner);
         }
     }
     Ok(obligations)
@@ -423,7 +429,7 @@ fn check_coverage(
                 .obligations
                 .iter()
                 .any(|o| SPEC_GAP_KINDS.contains(&o.kind));
-        if let Some((spec, _)) = report.symbol.rsplit_once("::")
+        if let Some(spec) = trout_check::callable_keys::symbol_spec(&report.symbol)
             && gap
             && let Some(pkg) = obligations.spec_scopes.get(spec)
         {

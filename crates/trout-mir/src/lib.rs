@@ -478,10 +478,10 @@ fn lower_to_mir_internal(
                     }
                 }
                 TopItemKind::Impl(imp) => {
-                    let prefix = imp.path.display_str();
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(decl) = &m.kind {
-                            let qname = format!("{prefix}::{}", decl.sig.name);
+                            let qname =
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                             let proven = *proven_symbols
                                 .get(&qname)
                                 .or_else(|| proven_symbols.get(&decl.sig.name))
