@@ -2670,12 +2670,20 @@ fn failed_vendor_leaves_lock_and_vendor_unchanged() {
         assert!(!out.status.success(), "vendor accepted a tampered feed");
         assert_eq!(tree_files(&app.join("vendor")), vendor, "vendor/ changed");
         assert_eq!(fs::read_to_string(lock_path(&clean)).unwrap(), lock);
-        let leftovers: Vec<String> = fs::read_dir(app.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with('.'))
-            .collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+        for dir in [
+            app.to_path_buf(),
+            app.join("target"),
+            app.parent().unwrap().to_path_buf(),
+        ] {
+            let leftovers: Vec<String> = fs::read_dir(&dir)
+                .map(|l| {
+                    l.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.starts_with('.'))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(leftovers.is_empty(), "{}: {leftovers:?}", dir.display());
+        }
     }
 }
 

@@ -232,3 +232,52 @@ fn cli_init_and_general_pipeline_bench_report_compile_and_runtime_parity() {
     assert!(b_json.contains("\"llvm_o3_run_p50_us\""));
     assert!(b_json.contains("\"parity_ok\": true"), "got: {b_json}");
 }
+
+/// `trout new` and `trout init` derive the package name from the directory name, so a
+/// name the manifest parser refuses is refused up front, with a valid suggestion, and
+/// nothing is written.
+#[test]
+fn scaffolds_refuse_directory_names_that_are_not_package_names() {
+    let base = std::env::temp_dir().join(format!("trout_p8_names_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bad = base.join("MyApp");
+    let out = Command::new(trout_bin())
+        .args(["new", bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "`trout new MyApp` accepted");
+    assert!(err.contains("E0149"), "{err}");
+    assert!(err.contains("`MyApp`"), "{err}");
+    assert!(err.contains("myapp"), "{err}");
+    assert!(!bad.exists(), "`trout new` created a directory it refused");
+
+    let good = base.join("my-app");
+    let out = Command::new(trout_bin())
+        .args(["new", good.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(good.join("trout.toml")).unwrap();
+    let manifest = trout_check::TroutManifest::parse_toml(&text).unwrap();
+    assert_eq!(manifest.package_name, "my-app");
+
+    let init_dir = base.join("Bad.Name");
+    std::fs::create_dir_all(&init_dir).unwrap();
+    let out = Command::new(trout_bin())
+        .args(["init", init_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "`trout init` in `Bad.Name` accepted");
+    assert!(err.contains("E0149"), "{err}");
+    assert!(err.contains("bad-name"), "{err}");
+    assert_eq!(std::fs::read_dir(&init_dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&base);
+}

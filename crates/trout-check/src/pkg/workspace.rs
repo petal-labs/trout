@@ -1055,14 +1055,14 @@ pub fn vendor_workspace(
     })
 }
 
-/// A vendor directory built in a staging directory beside its destination. Dropped
+/// A vendor directory built in a staging directory (see [`VendorStage::build`]). Dropped
 /// without [`VendorStage::commit`], the staging directory is removed and the destination
 /// is left as it was.
 #[derive(Debug)]
 pub struct VendorStage {
     dest: PathBuf,
-    /// The directory staging and the moved-aside old directory are named beside.
-    side: PathBuf,
+    /// The directory holding staging and the moved-aside old directory.
+    scratch: PathBuf,
     staging: PathBuf,
     packages: Vec<VendoredPackage>,
     committed: bool,
@@ -1071,9 +1071,9 @@ pub struct VendorStage {
 impl VendorStage {
     /// Copies every external path and git package of `ws` into a new staging directory and
     /// writes its `vendor.toml`. A registry package is listed by its pin (`registry_id`,
-    /// `record_sha256`, `archive_sha256`) and not copied. The staging directory is named
-    /// beside the workspace root when `vendor_dir` is inside it (so it is never inside a
-    /// package tree), else beside `vendor_dir`. An existing `vendor_dir` must be a vendor
+    /// `record_sha256`, `archive_sha256`) and not copied. The staging directory is created
+    /// under `<workspace>/target/` when `vendor_dir` is inside the workspace (excluded from
+    /// every tree hash), else beside `vendor_dir`. An existing `vendor_dir` must be a vendor
     /// directory (holding `vendor.toml`) or empty, since commit replaces it.
     pub fn build(ws: &ResolvedWorkspace, vendor_dir: &Path) -> Result<Self, ManifestError> {
         let failed = |what: &str, path: &Path, e: std::io::Error| ManifestError {
@@ -1098,12 +1098,12 @@ impl VendorStage {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| failed("creating", parent, e))?;
-        let side = staging_beside(&ws.root_dir, vendor_dir)?;
-        let staging = sibling_path(&side, "vendor-staging")?;
+        let scratch = scratch_dir(&ws.root_dir, vendor_dir)?;
+        let staging = scratch_path(&scratch, "vendor-staging");
         fs::create_dir(&staging).map_err(|e| failed("creating", &staging, e))?;
         let mut stage = Self {
             dest: vendor_dir.to_path_buf(),
-            side,
+            scratch,
             staging,
             packages: Vec::new(),
             committed: false,
@@ -1189,7 +1189,7 @@ impl VendorStage {
             message: format!("failed {what} `{}`: {e}", path.display()),
         };
         let old = if self.dest.exists() {
-            let old = sibling_path(&self.side, "vendor-old")?;
+            let old = scratch_path(&self.scratch, "vendor-old");
             fs::rename(&self.dest, &old).map_err(|e| failed("moving aside", &self.dest, e))?;
             Some(old)
         } else {
@@ -1223,23 +1223,29 @@ impl Drop for VendorStage {
     }
 }
 
-/// Where a vendor stage is named beside: the workspace root when `vendor_dir` is inside it,
-/// so that staging (and a crash's leftovers) stay outside every package tree, else
-/// `vendor_dir` itself. Either way on the filesystem of `vendor_dir`'s parent in the common
-/// case, so the final rename stays atomic.
-fn staging_beside(ws_root: &Path, vendor_dir: &Path) -> Result<PathBuf, ManifestError> {
+/// The directory a vendor stage and the moved-aside old directory are created in:
+/// `<workspace>/target/` (created if missing) when `vendor_dir` is inside the workspace,
+/// since `target/` is excluded from every tree hash and copy at any depth and is normally
+/// on the filesystem of `<workspace>/vendor`; else the parent of `vendor_dir`, the
+/// directory the caller chose to write into.
+fn scratch_dir(ws_root: &Path, vendor_dir: &Path) -> Result<PathBuf, ManifestError> {
+    let failed = |what: &str, path: &Path, e: std::io::Error| ManifestError {
+        code: "E0150",
+        message: format!("failed {what} `{}`: {e}", path.display()),
+    };
     let parent = vendor_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent = parent.canonicalize().map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed locating `{}`: {e}", parent.display()),
-    })?;
-    if parent.starts_with(ws_root) && ws_root.parent().is_some() {
-        Ok(ws_root.to_path_buf())
+    let parent = parent
+        .canonicalize()
+        .map_err(|e| failed("locating", parent, e))?;
+    if parent.starts_with(ws_root) {
+        let target = ws_root.join("target");
+        fs::create_dir_all(&target).map_err(|e| failed("creating", &target, e))?;
+        Ok(target)
     } else {
-        Ok(vendor_dir.to_path_buf())
+        Ok(parent)
     }
 }
 
@@ -1258,22 +1264,14 @@ fn vendor_toml_string(value: &str) -> Result<String, ManifestError> {
     ))
 }
 
-/// `.<name>.<what>-<pid>-<n>` beside `path`, not yet existing.
-fn sibling_path(path: &Path, what: &str) -> Result<PathBuf, ManifestError> {
+/// `<dir>/.<what>-<pid>-<n>`, not yet existing.
+fn scratch_path(dir: &Path, what: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let name = path.file_name().ok_or_else(|| ManifestError {
-        code: "E0150",
-        message: format!("`{}` names no directory", path.display()),
-    })?;
     loop {
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let candidate = path.with_file_name(format!(
-            ".{}.{what}-{}-{n}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
+        let candidate = dir.join(format!(".{what}-{}-{n}", std::process::id()));
         if !candidate.exists() {
-            return Ok(candidate);
+            return candidate;
         }
     }
 }
@@ -1646,8 +1644,25 @@ impl RawVendoredEntry {
                 None
             }
         };
+        let dir = match &registry {
+            // A registry release has no source copy.
+            Some(_) => vendor_dir.to_path_buf(),
+            None => {
+                let dir = self.get("dir").unwrap_or_default();
+                let mut parts = Path::new(dir).components();
+                if !matches!(
+                    (parts.next(), parts.next()),
+                    (Some(std::path::Component::Normal(_)), None)
+                ) {
+                    return Err(invalid(format!(
+                        "`dir` `{dir}` is not a directory name inside `vendor/`"
+                    )));
+                }
+                vendor_dir.join(dir)
+            }
+        };
         Ok(Some(VendoredEntry {
-            dir: vendor_dir.join(self.get("dir").unwrap_or_default()),
+            dir,
             rev: self.get("rev").map(str::to_string),
             name,
             version,

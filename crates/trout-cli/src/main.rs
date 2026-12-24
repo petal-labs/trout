@@ -545,12 +545,10 @@ fn cmd_new(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let dir = PathBuf::from(&t);
-    let pkg_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("trout_app");
-    scaffold_project(&dir, pkg_name, true, json)
+    let Some(pkg_name) = scaffold_package_name(&dir, "new") else {
+        return ExitCode::FAILURE;
+    };
+    scaffold_project(&dir, &pkg_name, true, json)
 }
 
 fn cmd_init(args: &[String]) -> ExitCode {
@@ -569,12 +567,65 @@ fn cmd_init(args: &[String]) -> ExitCode {
     let dir = target
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let pkg_name = dir
+    let Some(pkg_name) = scaffold_package_name(&dir, "init") else {
+        return ExitCode::FAILURE;
+    };
+    scaffold_project(&dir, &pkg_name, false, json)
+}
+
+/// The package name `trout new` / `trout init` derive from `dir`'s name (`trout_app` when it
+/// has none). A name the manifest parser would refuse is reported, with a valid spelling
+/// to use instead, and `None` is returned: nothing is renamed silently.
+fn scaffold_package_name(dir: &Path, command: &str) -> Option<String> {
+    let Some(name) = dir
         .file_name()
-        .and_then(|n| n.to_str())
+        .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or("trout_app");
-    scaffold_project(&dir, pkg_name, false, json)
+    else {
+        return Some("trout_app".to_string());
+    };
+    let Err(why) = trout_check::manifest::valid_package_name(&name) else {
+        return Some(name);
+    };
+    let suggestion = suggest_package_name(&name);
+    let retry = match command {
+        "new" => format!(
+            "run `trout new {}`",
+            dir.with_file_name(&suggestion).display()
+        ),
+        _ => format!("rename the directory to `{suggestion}`, or run `trout init` in one named so"),
+    };
+    eprintln!(
+        "error: [E0149] cannot use `{name}` (the directory name) as a package name: it {why}; {retry}"
+    );
+    None
+}
+
+/// A valid package name close to `name`: lowercased, every other character replaced by
+/// `-`, runs of `-` collapsed, and leading or trailing `-`/`_` trimmed.
+fn suggest_package_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            c
+        } else {
+            '-'
+        };
+        if !(c == '-' && out.ends_with('-')) {
+            out.push(c);
+        }
+    }
+    let trimmed: String = out
+        .trim_matches(|c| c == '-' || c == '_')
+        .chars()
+        .take(64)
+        .collect();
+    let trimmed = trimmed.trim_end_matches(['-', '_']).to_string();
+    if trimmed.is_empty() {
+        "trout_app".to_string()
+    } else {
+        trimmed
+    }
 }
 
 fn cmd_verify(args: &[String]) -> ExitCode {

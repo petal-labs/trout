@@ -1182,10 +1182,11 @@ fn package_names_that_could_leave_vendor_are_refused() {
     let _ = fs::remove_dir_all(&base);
 }
 
-/// A vendor stage lives outside every package tree, so a crash that leaves it behind does
-/// not change any `source_hash`; a finished vendor leaves no staging behind.
+/// A vendor stage lives under `<workspace>/target/`, which no tree hash covers, so a crash
+/// that leaves it behind does not change any `source_hash`; vendoring creates nothing
+/// outside the workspace root and leaves no staging behind.
 #[test]
-fn vendor_staging_is_outside_the_package_tree() {
+fn vendor_staging_is_under_target_and_outside_every_tree_hash() {
     let base = fresh_temp_dir("stage_out");
     let ws = base.join("ws");
     write_pkg(
@@ -1204,24 +1205,69 @@ fn vendor_staging_is_outside_the_package_tree() {
     let resolved = resolve_workspace(&ws, &opts).unwrap();
     let root_hash = resolved.packages["app"].source_hash.clone();
     let root = resolved.root_dir.clone();
+    assert!(!root.join("target").exists());
 
     // Simulate a crash mid-vendor: the stage is never committed nor dropped.
     let stage = VendorStage::build(&resolved, &root.join("vendor")).unwrap();
     let staging = stage.path().to_path_buf();
     std::mem::forget(stage);
     assert!(staging.join("leaf-0.1.0").is_dir());
-    assert!(!staging.starts_with(&root), "{}", staging.display());
+    assert_eq!(staging.parent(), Some(root.join("target").as_path()));
     let again = resolve_workspace(&ws, &opts).unwrap();
     assert_eq!(again.packages["app"].source_hash, root_hash);
     fs::remove_dir_all(&staging).unwrap();
 
-    let before = tree_entries(&base);
-    vendor_workspace(&ws, None, &opts).unwrap();
-    let added: Vec<PathBuf> = tree_entries(&base)
-        .difference(&before)
-        .filter(|p| !p.starts_with("ws/vendor") && *p != Path::new("ws/trout.lock"))
-        .cloned()
+    // Vendor twice (the second replaces the first): nothing outside the workspace root.
+    let outside: BTreeSet<PathBuf> = tree_entries(&base)
+        .into_iter()
+        .filter(|p| !p.starts_with("ws"))
         .collect();
-    assert!(added.is_empty(), "{added:?}");
+    vendor_workspace(&ws, None, &opts).unwrap();
+    vendor_workspace(&ws, None, &opts).unwrap();
+    let now: BTreeSet<PathBuf> = tree_entries(&base)
+        .into_iter()
+        .filter(|p| !p.starts_with("ws"))
+        .collect();
+    assert_eq!(now, outside);
+    let leftovers: Vec<_> = fs::read_dir(root.join("target")).unwrap().collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(root.join("vendor/leaf-0.1.0").is_dir());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A path or git entry's `dir` in vendor.toml must name one directory inside `vendor/`.
+#[test]
+fn vendored_dir_outside_vendor_is_refused() {
+    let base = fresh_temp_dir("vendor_dir");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("leaf"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let opts = ResolveOptions::default();
+    vendor_workspace(&ws, None, &opts).unwrap();
+    let index_path = ws.join("vendor/vendor.toml");
+    let index = fs::read_to_string(&index_path).unwrap();
+    assert!(index.contains("dir = \"leaf-0.1.0\""), "{index}");
+    resolve_workspace(&ws, &opts).unwrap();
+    let abs = base.join("leaf").display().to_string();
+    for bad in ["../../leaf", "a/b", "", ".", "..", abs.as_str()] {
+        let edited = index.replace(
+            "dir = \"leaf-0.1.0\"",
+            &format!("dir = \"{}\"", bad.replace('\\', "\\\\")),
+        );
+        fs::write(&index_path, edited).unwrap();
+        let err = resolve_workspace(&ws, &opts).unwrap_err();
+        assert_eq!(err.code, "E0149", "{bad}: {}", err.message);
+        assert!(err.message.contains("`dir`"), "{bad}: {}", err.message);
+    }
     let _ = fs::remove_dir_all(&base);
 }
