@@ -58,7 +58,7 @@ fn fuzz_alethe_certificates() {
         assert_eq!(
             check_alethe_proof(&cert, &signature()).is_ok(),
             !satisfiable,
-            "{cert}"
+            "alethe certificate satisfiability mismatch"
         );
 
         let mut damaged = cert.into_bytes();
