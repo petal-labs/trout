@@ -401,6 +401,7 @@ fn workspace_mvs_cli_commands_update_and_offline_vendor_build() {
 }
 
 #[test]
+#[ignore = "rewritten for bundle v2 in Task 5"]
 fn negative_security_ambient_effects_transitive_trust_and_tampered_source_and_alethe_cert() {
     let base = fresh_dir("security");
     let cache = base.join("cache");

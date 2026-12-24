@@ -187,6 +187,21 @@ fn bundled_certificate_discharges_matching_vc_without_cvc5() {
 }
 
 #[test]
+fn no_scope_uses_no_bundled_evidence() {
+    isolated("no_scope_uses_no_bundled_evidence", |_| {
+        // Evidence for the root package `""` is not used outside every `with_tier1_scope`.
+        let (status, source) =
+            with_tier1_evidence(evidence("", &unsat_vc_key(), UNSAT_CERT), || {
+                assert!(!trout_verify::tier1::tier1_available());
+                prove_tier1(UNSAT_VC, "sha256:test", &VerifierPolicy::default())
+            });
+        assert!(!status.is_proven(), "{status:?}");
+        assert_eq!(source, None);
+        assert!(take_tier1_rejections().is_empty());
+    });
+}
+
+#[test]
 fn bundled_certificate_for_another_package_is_not_used() {
     isolated(
         "bundled_certificate_for_another_package_is_not_used",

@@ -141,9 +141,10 @@ pub struct Tier1Evidence {
 
 thread_local! {
     static EVIDENCE: RefCell<Option<Tier1Evidence>> = const { RefCell::new(None) };
-    /// The package id and symbol whose obligations are being verified.
-    static SCOPE: RefCell<(String, String)> = const { RefCell::new((String::new(), String::new())) };
+    /// The package id and symbol whose obligations are being verified, if any.
+    static SCOPE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static REJECTIONS: RefCell<Vec<(String, String, String)>> = const { RefCell::new(Vec::new()) };
+    static BUNDLED_HITS: RefCell<usize> = const { RefCell::new(0) };
 }
 
 /// Restores a thread-local to its previous value when the scope that replaced it ends.
@@ -178,14 +179,14 @@ pub fn with_tier1_evidence<R>(ev: Tier1Evidence, f: impl FnOnce() -> R) -> R {
 
 /// Runs `f` with `package` (`""` for the root) and `symbol` as the owner of the obligations
 /// [`prove_tier1`] proves: only `package`'s evidence is used, and captured certificates are
-/// attributed to both.
+/// attributed to both. Outside every such scope no bundled evidence is used.
 pub fn with_tier1_scope<R>(package: &str, symbol: &str, f: impl FnOnce() -> R) -> R {
-    let _restore = Restore::replace(&SCOPE, (package.to_string(), symbol.to_string()));
+    let _restore = Restore::replace(&SCOPE, Some((package.to_string(), symbol.to_string())));
     f()
 }
 
 /// The current package id and symbol, as set by [`with_tier1_scope`].
-pub(crate) fn current_scope() -> (String, String) {
+pub(crate) fn current_scope() -> Option<(String, String)> {
     SCOPE.with(|cell| cell.borrow().clone())
 }
 
@@ -195,35 +196,35 @@ pub fn take_tier1_rejections() -> Vec<(String, String, String)> {
     REJECTIONS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
-fn bundled_certificate(package: &str, key: &str) -> Option<String> {
+/// Takes the number of VCs [`prove_tier1`] proved by bundled evidence on this thread so far.
+pub(crate) fn take_bundled_hits() -> usize {
+    BUNDLED_HITS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+/// The current package's bundled certificates, or `None` outside every [`with_tier1_scope`].
+fn scoped_evidence<R>(f: impl FnOnce(&BTreeMap<String, String>) -> R) -> Option<R> {
+    let (package, _) = current_scope()?;
     EVIDENCE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .and_then(|ev| ev.by_package.get(package))
-            .and_then(|certs| certs.get(key))
-            .cloned()
+            .and_then(|ev| ev.by_package.get(&package))
+            .map(f)
     })
 }
 
 /// Whether a Tier 1 obligation can be attempted: cvc5 is available, or the current package
 /// has bundled evidence.
 pub fn tier1_available() -> bool {
-    let (package, _) = current_scope();
-    let has_evidence = EVIDENCE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|ev| ev.by_package.get(&package))
-            .is_some_and(|certs| !certs.is_empty())
-    });
-    has_evidence || cvc5_available()
+    scoped_evidence(|certs| !certs.is_empty()).unwrap_or(false) || cvc5_available()
 }
 
 /// Proves a Tier 1 VC for the current package, and is the only way a Tier 1 proof is made.
 ///
 /// 1. The VC is canonicalized and keyed by [`vc_key`].
-/// 2. A bundled certificate of the current package under that key is checked with
-///    [`check_obligation_certificate`]. If it passes, the VC is proven by `Bundled` evidence;
-///    if not, the rejection is recorded (see [`take_tier1_rejections`]) and the next step runs.
+/// 2. A bundled certificate of the current package (none outside [`with_tier1_scope`]) under
+///    that key is checked with [`check_obligation_certificate`]. If it passes, the VC is
+///    proven by `Bundled` evidence; if not, the rejection is recorded (see
+///    [`take_tier1_rejections`]) and the next step runs.
 /// 3. If cvc5 is available, its certificate gets the same check: proven by `LocalTier1`
 ///    evidence (and captured for export) or `Unknown`.
 /// 4. Otherwise the VC is `Unknown` because cvc5 was not found.
@@ -245,7 +246,6 @@ pub fn prove_tier1(
         }
     };
     let key = vc_key(&vc, policy);
-    let (package, _) = current_scope();
     let proven = |cert_hash: String| ProofStatus::Proven {
         cert_hash,
         tier: ProofTier::Tier1AletheKernel,
@@ -257,13 +257,16 @@ pub fn prove_tier1(
         }),
     };
 
-    if let Some(cert) = bundled_certificate(&package, &key) {
+    if let Some(cert) = scoped_evidence(|certs| certs.get(&key).cloned()).flatten() {
         match check_obligation_certificate(&cert, &vc) {
-            Ok(checked) => return (proven(checked.cert_hash), Some(ProofEvidence::Bundled)),
-            Err(err) => REJECTIONS.with(|cell| {
-                cell.borrow_mut()
-                    .push((package.clone(), key.clone(), err.message));
-            }),
+            Ok(checked) => {
+                BUNDLED_HITS.with(|cell| *cell.borrow_mut() += 1);
+                return (proven(checked.cert_hash), Some(ProofEvidence::Bundled));
+            }
+            Err(err) => {
+                let (package, _) = current_scope().unwrap_or_default();
+                REJECTIONS.with(|cell| cell.borrow_mut().push((package, key.clone(), err.message)));
+            }
         }
     }
 

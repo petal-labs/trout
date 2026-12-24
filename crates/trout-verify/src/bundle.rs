@@ -1,31 +1,22 @@
-//! Zero-trust bundled Alethe proof certificate export & local `trout-kernel` verification.
+//! Proof bundles: Tier 1 certificates a package ships under `proofs/`, one file per VC.
 //!
-//! Packages may optionally ship bundled Alethe proof certificates under `proofs/*.alethe`.
-//! Trout NEVER trusts remote proof claims: every bundled certificate is:
-//! 1. Parsed and re-checked locally in milliseconds by `trout-kernel::check_alethe_proof`
-//!    (rejecting any `hole`, `trust`, `sorry`, invalid Farkas weights, or malformed step).
-//! 2. Cryptographically bound to the locally recomputed package `spec_closure_hash` and
-//!    regenerated symbol VC fingerprint (`vc_sha256`) so valid proofs cannot be swapped
-//!    onto modified or unrelated functions.
-//!
-//! Tampered or invalid bundled certificates ALWAYS fail verification hard.
-//! Packages without bundled certificates fall back transparently to local `trout-verify`
-//! and the global content-addressed `~/.trout/cache`.
+//! A bundle file is `proofs/<vc_key>.alethe` (see [`crate::tier1::vc_key`]). Its header starts
+//! with `; trout-proof-bundle-v2` and `; vc_sha256: <vc_key>`, which must equal the file stem;
+//! `; package:` and `; symbol:` lines are informative and never trusted. Nothing in a bundle
+//! is believed: a certificate is used only when the verifier regenerates a VC of the same
+//! package under the same key, and only after `trout-kernel` checks it against that VC
+//! ([`crate::tier1::prove_tier1`]). Every function is still verified; a certificate that does
+//! not match or does not check leaves its VC to local cvc5.
 
-use crate::{ObligationResult, VerificationReport, verify_workspace};
+use crate::tier1::{Tier1Evidence, take_bundled_hits, take_tier1_rejections, with_tier1_evidence};
+use crate::{VerificationReport, verify_workspace};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use trout_check::pkg::{compute_package_spec_closure, qualified_pkg_symbol};
-use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
-use trout_kernel::{
-    KERNEL_VERSION, ProofCacheKeyInput, ProofStatus, ProofTier, Sha256, UnknownReason,
-    check_alethe_proof, compute_proof_cache_key,
-};
-use trout_syntax::ast::{FnDecl, ImplMemberKind, SourceFile, TopItem, TopItemKind};
-use trout_syntax::span::Span;
-use trout_syntax::{format_file, parse_source};
+use trout_check::VerifierPolicy;
+use trout_syntax::ast::SourceFile;
 
 /// A captured certificate: `(package, symbol, certificate text)`, where package is `""` for
 /// the root package.
@@ -35,21 +26,20 @@ thread_local! {
     static CERT_CAPTURE: RefCell<Option<BTreeMap<String, CapturedCert>>> = const { RefCell::new(None) };
 }
 
-/// Records a kernel-checked Alethe certificate under `key`, attributed to the current package
-/// and symbol (`tier1::with_tier1_scope`), if a capture scope is active. Tier 1 certificates
-/// are keyed by `vc_key`, and only those produced by local cvc5 are recorded. Tier 0
-/// certificates are keyed by their `cert_hash`.
+/// Records a Tier 1 certificate that local cvc5 produced and that passed the obligation check,
+/// under its VC's `vc_key`, attributed to the current package and symbol
+/// (`tier1::with_tier1_scope`; `""` outside every scope), if a capture scope is active.
 pub(crate) fn record_verified_cert(key: &str, cert_src: &str) {
     CERT_CAPTURE.with(|cell| {
         if let Some(map) = cell.borrow_mut().as_mut() {
-            let (package, symbol) = crate::tier1::current_scope();
+            let (package, symbol) = crate::tier1::current_scope().unwrap_or_default();
             map.insert(key.to_string(), (package, symbol, cert_src.to_string()));
         }
     });
 }
 
-/// Runs `f` while capturing every kernel-checked Alethe certificate it records (see
-/// [`record_verified_cert`]): key → `(package, symbol, certificate)`.
+/// Runs `f` while capturing every certificate it records (see [`record_verified_cert`]):
+/// `vc_key` → `(package, symbol, certificate)`.
 pub fn capture_certs<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<String, CapturedCert>) {
     CERT_CAPTURE.with(|cell| {
         *cell.borrow_mut() = Some(BTreeMap::new());
@@ -59,607 +49,722 @@ pub fn capture_certs<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<String, CapturedC
     (res, certs)
 }
 
+/// Bundled certificate use in one [`verify_workspace_with_bundles`] run, counted in VCs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BundleStats {
+    /// VCs proven by a bundled certificate.
     pub bundled_hits: usize,
+    /// Distinct VCs whose bundled certificate was rejected.
     pub bundled_rejected: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Warning,
+    Error,
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Severity::Warning => "warning",
+            Severity::Error => "error",
+        })
+    }
+}
+
+/// A problem with a bundle file: `V0105` (warning) for an ignored legacy v1 file, `V0106`
+/// (error) for a file that is unreadable, malformed or misnamed, or whose certificate was
+/// rejected for the VC its name keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BundledProofHeader {
+pub struct BundleDiagnostic {
     pub package: String,
-    pub symbol: String,
-    pub spec_closure_hash: String,
-    pub vc_sha256: String,
-    pub alethe_body: String,
+    pub path: PathBuf,
+    pub severity: Severity,
+    pub code: &'static str,
+    pub message: String,
 }
 
-/// Computes the deterministic local VC binding fingerprint for a function inside a package.
-pub fn symbol_vc_fingerprint(
-    pkg_name: &str,
-    local_symbol: &str,
-    fn_decl: &FnDecl,
-    pkg_spec_closure_hash: &str,
-    policy: &VerifierPolicy,
-) -> String {
-    let mut clean_decl = fn_decl.clone();
-    clean_decl.sig.span = Span::default();
-    let sf = SourceFile {
-        std_module: None,
-        package_id: None,
-        imports: Vec::new(),
-        items: vec![TopItem {
-            comments: Vec::new(),
-            attrs: Vec::new(),
-            is_pub: true,
-            kind: TopItemKind::Fn(clean_decl),
-            span: Span::default(),
-        }],
-        trailing_comments: Vec::new(),
-    };
-    let canonical_ast = format_file(&sf);
+const V2_TAG: &str = "; trout-proof-bundle-v2";
+const V1_TAG: &str = "; trout-proof-bundle-v1";
+const VC_KEY_PREFIX: &str = "; vc_sha256:";
 
-    let mut h = Sha256::new();
-    h.update(b"trout-vc-bundle-v1\0");
-    h.update(KERNEL_VERSION.as_bytes());
-    h.update(b"\0");
-    h.update(TARGET_ARITH_PROFILE.as_bytes());
-    h.update(b"\0");
-    h.update(policy.canonical_str().as_bytes());
-    h.update(b"\0");
-    h.update(pkg_name.as_bytes());
-    h.update(b"\0");
-    h.update(local_symbol.as_bytes());
-    h.update(b"\0");
-    h.update(pkg_spec_closure_hash.as_bytes());
-    h.update(b"\0");
-    h.update(canonical_ast.as_bytes());
-    format!("sha256:{}", h.finalize_hex())
-}
-
-/// Formats a bundled `.alethe` certificate file with verifiable binding headers.
-pub fn format_bundled_proof(header: &BundledProofHeader) -> String {
+/// Formats a v2 bundle file for the Tier 1 VC keyed `vc_key`. `package` and `symbol` are
+/// written for readers only and never trusted.
+pub fn format_bundled_proof_v2(vc_key: &str, package: &str, symbol: &str, cert: &str) -> String {
     format!(
-        "; trout-proof-bundle-v1\n\
-         ; package: {}\n\
-         ; symbol: {}\n\
-         ; spec_closure_hash: {}\n\
-         ; vc_sha256: {}\n\
-         {}\n",
-        header.package,
-        header.symbol,
-        header.spec_closure_hash,
-        header.vc_sha256,
-        header.alethe_body.trim()
+        "{V2_TAG}\n{VC_KEY_PREFIX} {vc_key}\n; package: {package}\n; symbol: {symbol}\n{}\n",
+        cert.trim()
     )
 }
 
-/// Parses a bundled `.alethe` certificate file into its header metadata and Alethe proof body.
-pub fn parse_bundled_proof(src: &str) -> Result<BundledProofHeader, String> {
-    let mut format_ok = false;
-    let mut package = None;
-    let mut symbol = None;
-    let mut spec_closure_hash = None;
-    let mut vc_sha256 = None;
-    let mut body_lines = Vec::new();
-    let mut in_header = true;
+enum BundleFile {
+    Legacy,
+    V2 { vc_key: String, cert: String },
+}
 
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if in_header && let Some(comment) = trimmed.strip_prefix(';') {
-            let c = comment.trim();
-            if c == "trout-proof-bundle-v1" {
-                format_ok = true;
-            } else if let Some((k, v)) = c.split_once(':') {
-                match k.trim() {
-                    "package" => package = Some(v.trim().to_string()),
-                    "symbol" => symbol = Some(v.trim().to_string()),
-                    "spec_closure_hash" => spec_closure_hash = Some(v.trim().to_string()),
-                    "vc_sha256" => vc_sha256 = Some(v.trim().to_string()),
-                    _ => {}
-                }
-            }
-            continue;
-        }
-        if trimmed.is_empty() && in_header {
-            continue;
-        }
-        in_header = false;
-        body_lines.push(line);
+fn parse_bundle_file(src: &str) -> Result<BundleFile, String> {
+    let mut lines = src.lines();
+    match lines.next().map(str::trim) {
+        Some(V1_TAG) => return Ok(BundleFile::Legacy),
+        Some(V2_TAG) => {}
+        _ => return Err(format!("the first line is not `{V2_TAG}`")),
     }
-
-    if !format_ok {
-        return Err("missing `; trout-proof-bundle-v1` header".to_string());
-    }
-    Ok(BundledProofHeader {
-        package: package.ok_or_else(|| "missing `; package:` header".to_string())?,
-        symbol: symbol.ok_or_else(|| "missing `; symbol:` header".to_string())?,
-        spec_closure_hash: spec_closure_hash
-            .ok_or_else(|| "missing `; spec_closure_hash:` header".to_string())?,
-        vc_sha256: vc_sha256.ok_or_else(|| "missing `; vc_sha256:` header".to_string())?,
-        alethe_body: body_lines.join("\n"),
+    let vc_key = lines
+        .next()
+        .and_then(|l| l.trim().strip_prefix(VC_KEY_PREFIX))
+        .map(|k| k.trim().to_string())
+        .ok_or_else(|| format!("the second line is not `{VC_KEY_PREFIX} <vc_key>`"))?;
+    let cert: Vec<&str> = lines
+        .skip_while(|l| {
+            let l = l.trim();
+            l.is_empty() || l.starts_with(';')
+        })
+        .collect();
+    Ok(BundleFile::V2 {
+        vc_key,
+        cert: cert.join("\n").trim().to_string(),
     })
 }
 
-/// Verifies a package locally and exports genuine hole-free bundled Alethe proof certificates
-/// into `out_dir` (typically `<pkg_dir>/proofs`).
-pub fn export_proof_bundle(
-    pkg_dir: &Path,
-    pkg_name: &str,
-    policy: &VerifierPolicy,
-    out_dir: &Path,
-) -> Result<Vec<PathBuf>, String> {
-    let local_fns = collect_package_local_fns(pkg_dir)?;
-    let pkg_spec_hash = compute_package_spec_closure(pkg_dir, policy).map_err(|e| e.to_string())?;
-    let asts = collect_package_asts(pkg_dir)?;
-    let (reports, certs) = capture_certs(|| verify_workspace(&asts, &[], policy));
+fn is_vc_key(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
+fn diagnostic(
+    path: &Path,
+    severity: Severity,
+    code: &'static str,
+    message: String,
+) -> BundleDiagnostic {
+    BundleDiagnostic {
+        package: String::new(),
+        path: path.to_path_buf(),
+        severity,
+        code,
+        message,
+    }
+}
+
+fn error(path: &Path, message: String) -> BundleDiagnostic {
+    diagnostic(path, Severity::Error, "V0106", message)
+}
+
+/// Turns bundle files (path and contents) into `vc_key` → certificate. The diagnostics'
+/// `package` is left empty.
+fn collect_evidence(
+    files: Vec<(PathBuf, std::io::Result<String>)>,
+) -> (BTreeMap<String, String>, Vec<BundleDiagnostic>) {
+    let mut certs = BTreeMap::new();
+    let mut conflicted = BTreeSet::new();
+    let mut diags = Vec::new();
+    for (path, contents) in files {
+        let src = match contents {
+            Ok(src) => src,
+            Err(e) => {
+                diags.push(error(
+                    &path,
+                    format!("cannot read bundled certificate: {e}"),
+                ));
+                continue;
+            }
+        };
+        let (vc_key, cert) = match parse_bundle_file(&src) {
+            Ok(BundleFile::V2 { vc_key, cert }) => (vc_key, cert),
+            Ok(BundleFile::Legacy) => {
+                diags.push(diagnostic(
+                    &path,
+                    Severity::Warning,
+                    "V0105",
+                    "legacy v1 proof bundle file ignored; re-export it with `trout verify --emit-proofs`".to_string(),
+                ));
+                continue;
+            }
+            Err(e) => {
+                diags.push(error(&path, format!("malformed bundled certificate: {e}")));
+                continue;
+            }
+        };
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_vc_key(stem) || stem != vc_key {
+            diags.push(error(
+                &path,
+                format!(
+                    "bundled certificate file name must be its `vc_sha256` ({vc_key}) as 64 lowercase hex digits"
+                ),
+            ));
+            continue;
+        }
+        if conflicted.contains(&vc_key) {
+            continue;
+        }
+        match certs.get(&vc_key) {
+            Some(existing) if *existing != cert => {
+                certs.remove(&vc_key);
+                diags.push(error(
+                    &path,
+                    format!("conflicting bundled certificates for VC {vc_key}; none is used"),
+                ));
+                conflicted.insert(vc_key);
+            }
+            Some(_) => {}
+            None => {
+                certs.insert(vc_key, cert);
+            }
+        }
+    }
+    (certs, diags)
+}
+
+/// Reads a package's `proofs/*.alethe` into `vc_key` → certificate text. A file is used only
+/// if its header is v2 and its `vc_sha256` is its stem, 64 lowercase hex digits. Legacy v1
+/// files give a `V0105` warning; unreadable, malformed or misnamed files and conflicting
+/// certificates for one key (the key is dropped) give a `V0106` error. Certificates are not
+/// checked here: [`crate::tier1::prove_tier1`] checks one against the VC it is used for. The
+/// diagnostics' `package` is left empty for the caller to fill in.
+pub fn read_package_evidence(pkg_dir: &Path) -> (BTreeMap<String, String>, Vec<BundleDiagnostic>) {
+    let proofs_dir = pkg_dir.join("proofs");
+    if !proofs_dir.is_dir() {
+        return (BTreeMap::new(), Vec::new());
+    }
+    let entries = match fs::read_dir(&proofs_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            return (
+                BTreeMap::new(),
+                vec![error(
+                    &proofs_dir,
+                    format!("cannot read proof bundle directory: {e}"),
+                )],
+            );
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("alethe"))
+        .collect();
+    paths.sort();
+    collect_evidence(
+        paths
+            .into_iter()
+            .map(|p| {
+                let contents = fs::read_to_string(&p);
+                (p, contents)
+            })
+            .collect(),
+    )
+}
+
+/// Writes one v2 bundle file `<out_dir>/<vc_key>.alethe` per certificate
+/// (`vc_key` → `(symbol, certificate)`), attributed to `package` in its informative header.
+pub fn export_bundle_from_certs(
+    out_dir: &Path,
+    package: &str,
+    certs: &BTreeMap<String, (String, String)>,
+) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(out_dir).map_err(|e| {
         format!(
             "failed creating proof bundle dir `{}`: {e}",
             out_dir.display()
         )
     })?;
-
-    let mut written = Vec::new();
-    for report in reports {
-        let ProofStatus::Proven { cert_hash, .. } = &report.overall else {
-            return Err(format!(
-                "cannot bundle proofs: `{}` is `{}` (must be proven)",
-                report.symbol,
-                report.overall.tag()
-            ));
-        };
-        let Some((_, _, alethe_body)) = certs.get(cert_hash) else {
-            continue;
-        };
-        let Some(fn_decl) = local_fns.get(&report.symbol) else {
-            continue;
-        };
-        // Double-check with trout-kernel before writing!
-        check_alethe_proof(alethe_body).map_err(|e| {
-            format!(
-                "kernel rejected exported proof for `{}`: {}",
-                report.symbol, e.message
-            )
-        })?;
-        let vc_sha256 =
-            symbol_vc_fingerprint(pkg_name, &report.symbol, fn_decl, &pkg_spec_hash, policy);
-        let bundle = BundledProofHeader {
-            package: pkg_name.to_string(),
-            symbol: report.symbol.clone(),
-            spec_closure_hash: pkg_spec_hash.clone(),
-            vc_sha256,
-            alethe_body: alethe_body.clone(),
-        };
-        let safe_name = report.symbol.replace([':', '/', '\\', '.'], "_");
-        let path = out_dir.join(format!("{safe_name}.alethe"));
-        fs::write(&path, format_bundled_proof(&bundle))
-            .map_err(|e| format!("failed writing `{}`: {e}", path.display()))?;
+    let mut written = Vec::with_capacity(certs.len());
+    for (vc_key, (symbol, cert)) in certs {
+        if !is_vc_key(vc_key) {
+            return Err(format!("`{vc_key}` is not a VC key"));
+        }
+        let path = out_dir.join(format!("{vc_key}.alethe"));
+        fs::write(
+            &path,
+            format_bundled_proof_v2(vc_key, package, symbol, cert),
+        )
+        .map_err(|e| format!("failed writing `{}`: {e}", path.display()))?;
         written.push(path);
     }
     Ok(written)
 }
 
-/// Verifies a workspace while zero-trust re-checking any optional bundled Alethe proof
-/// certificates inside packages via `trout-kernel`.
+/// Verifies the whole workspace with each package's bundled certificates as Tier 1 evidence
+/// for that package's own obligations (`package_roots`: package id → package directory).
 ///
-/// - Valid bundled certificates that pass `trout-kernel` AND match the local spec closure
-///   and regenerated VC fingerprint satisfy verification in milliseconds without calling
-///   the SMT solver.
-/// - Tampered, hole-containing, or mismatched bundled certificates FAIL verification hard.
-/// - Symbols without bundled certificates fall back to local `trout-verify`.
+/// Every function is verified. A bundled certificate proves a VC only when its key is the
+/// regenerated VC's `vc_key` and it passes the obligation-certificate check; a rejected one
+/// gives a `V0106` diagnostic and its VC falls back to local cvc5.
 pub fn verify_workspace_with_bundles(
     files: &[SourceFile],
     trust_modules: &[String],
     policy: &VerifierPolicy,
     package_roots: &BTreeMap<String, PathBuf>,
-) -> (Vec<VerificationReport>, BundleStats) {
-    let mut stats = BundleStats::default();
-    // Map of mangled/local symbol -> bundled VerificationReport (either Proven or Unknown rejection)
-    let mut bundled_results: BTreeMap<String, VerificationReport> = BTreeMap::new();
-    let mut extra_rejections: Vec<VerificationReport> = Vec::new();
+) -> (Vec<VerificationReport>, BundleStats, Vec<BundleDiagnostic>) {
+    let _ = take_tier1_rejections();
+    let _ = take_bundled_hits();
 
-    for (pkg_name, pkg_dir) in package_roots {
-        let proofs_dir = pkg_dir.join("proofs");
-        if !proofs_dir.is_dir() {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&proofs_dir) else {
-            continue;
-        };
-        let mut proof_files: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("alethe"))
-            .collect();
-        proof_files.sort();
-        if proof_files.is_empty() {
-            continue;
-        }
-
-        let local_fns = match collect_package_local_fns(pkg_dir) {
-            Ok(m) => m,
-            Err(e) => {
-                stats.bundled_rejected += 1;
-                extra_rejections.push(reject_bundle_report(
-                    format!("{pkg_name}::proofs"),
-                    String::new(),
-                    UnknownReason::CertificateInvalid,
-                    format!("failed inspecting package `{pkg_name}` for bundled proofs: {e}"),
-                ));
-                continue;
-            }
-        };
-        let local_spec_hash = match compute_package_spec_closure(pkg_dir, policy) {
-            Ok(h) => h,
-            Err(e) => {
-                stats.bundled_rejected += 1;
-                extra_rejections.push(reject_bundle_report(
-                    format!("{pkg_name}::proofs"),
-                    String::new(),
-                    UnknownReason::CertificateInvalid,
-                    format!("failed computing spec closure for `{pkg_name}`: {e}"),
-                ));
-                continue;
-            }
-        };
-
-        for pfile in proof_files {
-            let fname = pfile
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown.alethe");
-            let raw = match fs::read_to_string(&pfile) {
-                Ok(s) => s,
-                Err(e) => {
-                    stats.bundled_rejected += 1;
-                    extra_rejections.push(reject_bundle_report(
-                        format!("{pkg_name}::{fname}"),
-                        local_spec_hash.clone(),
-                        UnknownReason::CertificateInvalid,
-                        format!("failed reading bundled certificate `{fname}`: {e}"),
-                    ));
-                    continue;
-                }
-            };
-            let parsed = match parse_bundled_proof(&raw) {
-                Ok(h) => h,
-                Err(e) => {
-                    stats.bundled_rejected += 1;
-                    extra_rejections.push(reject_bundle_report(
-                        format!("{pkg_name}::{fname}"),
-                        local_spec_hash.clone(),
-                        UnknownReason::CertificateInvalid,
-                        format!("malformed bundled Alethe certificate `{fname}`: {e}"),
-                    ));
-                    continue;
-                }
-            };
-
-            let target_sym = qualified_pkg_symbol(pkg_name, &parsed.symbol);
-            let bare_sym = parsed.symbol.clone();
-
-            // 1. ZERO-TRUST LOCAL KERNEL CHECK: ALWAYS re-check via trout-kernel first!
-            let checked = match check_alethe_proof(&parsed.alethe_body) {
-                Ok(c) => c,
-                Err(kerr) => {
-                    stats.bundled_rejected += 1;
-                    let rep = reject_bundle_report(
-                        format!("{pkg_name}::{}", parsed.symbol),
-                        local_spec_hash.clone(),
-                        kerr.reason,
-                        format!(
-                            "bundled Alethe certificate `{fname}` in package `{pkg_name}` rejected by trout-kernel: {}",
-                            kerr.message
-                        ),
-                    );
-                    bundled_results.insert(target_sym, rep.clone());
-                    bundled_results.insert(bare_sym, rep);
-                    continue;
-                }
-            };
-
-            // 2. Cryptographic binding check against local source AST & spec closure
-            let binding_err = if parsed.package != *pkg_name {
-                Some(format!(
-                    "bundled certificate `{fname}` claims package `{}` != `{pkg_name}`",
-                    parsed.package
-                ))
-            } else if parsed.spec_closure_hash != local_spec_hash {
-                Some(format!(
-                    "bundled certificate `{fname}` spec closure hash {} != local {local_spec_hash}",
-                    parsed.spec_closure_hash
-                ))
-            } else if let Some(fn_decl) = local_fns.get(&parsed.symbol) {
-                let expected_vc = symbol_vc_fingerprint(
-                    pkg_name,
-                    &parsed.symbol,
-                    fn_decl,
-                    &local_spec_hash,
-                    policy,
-                );
-                if parsed.vc_sha256 != expected_vc {
-                    Some(format!(
-                        "bundled certificate `{fname}` VC fingerprint {} != regenerated {expected_vc} (possible proof-swap tampering)",
-                        parsed.vc_sha256
-                    ))
-                } else {
-                    None
-                }
-            } else {
-                Some(format!(
-                    "bundled certificate `{fname}` targets unknown symbol `{}` in `{pkg_name}`",
-                    parsed.symbol
-                ))
-            };
-
-            if let Some(err_msg) = binding_err {
-                stats.bundled_rejected += 1;
-                let rep = reject_bundle_report(
-                    format!("{pkg_name}::{}", parsed.symbol),
-                    local_spec_hash.clone(),
-                    UnknownReason::CertificateInvalid,
-                    err_msg,
-                );
-                bundled_results.insert(target_sym, rep.clone());
-                bundled_results.insert(bare_sym, rep);
-                continue;
-            }
-
-            // Both trout-kernel AND cryptographic VC/spec-closure binding succeeded!
-            stats.bundled_hits += 1;
-            let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
-                regenerated_vc_sexpr: &parsed.vc_sha256,
-                target_arith_profile: TARGET_ARITH_PROFILE,
-                transitive_def_hashes: std::slice::from_ref(&local_spec_hash),
-                verifier_policy: &policy.canonical_str(),
-            });
-            let status = ProofStatus::Proven {
-                cert_hash: checked.cert_hash,
-                tier: ProofTier::Tier1AletheKernel,
-                cache_key,
-            };
-            let rep = VerificationReport {
-                symbol: target_sym.clone(),
-                spec_closure_hash: local_spec_hash.clone(),
-                obligations: vec![ObligationResult {
-                    code: "V0104",
-                    kind: "bundled_alethe_kernel_verified",
-                    message: format!(
-                        "Bundled Alethe certificate `{fname}` re-checked locally by trout-kernel ({} steps).",
-                        checked.step_count
-                    ),
-                    span: Span::default(),
-                    contract_span: None,
-                    evidence: [crate::ProofEvidence::Bundled].into(),
-                    status: status.clone(),
-                }],
-                overall: status,
-                spec_gap: None,
-            };
-            let mut bare_rep = rep.clone();
-            bare_rep.symbol = bare_sym.clone();
-            bundled_results.insert(target_sym, rep);
-            bundled_results.insert(bare_sym, bare_rep);
+    let mut evidence = Tier1Evidence::default();
+    let mut diags = Vec::new();
+    for (package, pkg_dir) in package_roots {
+        let (certs, pkg_diags) = read_package_evidence(pkg_dir);
+        diags.extend(pkg_diags.into_iter().map(|d| BundleDiagnostic {
+            package: package.clone(),
+            ..d
+        }));
+        if !certs.is_empty() {
+            evidence.by_package.insert(package.clone(), certs);
         }
     }
 
-    if bundled_results.is_empty() && extra_rejections.is_empty() {
-        return (verify_workspace(files, trust_modules, policy), stats);
-    }
+    let reports = with_tier1_evidence(evidence, || verify_workspace(files, trust_modules, policy));
 
-    // Skip covered proofs, not declarations: even a bundled callee's requirements
-    // must remain visible to every caller. Older bundles did not prove these calls.
-    let mut covered_symbols: Vec<VerificationReport> = Vec::new();
-    let mut seen_covered = std::collections::BTreeSet::new();
-
-    let mut reports =
-        crate::verify_workspace_filtered(files, trust_modules, policy, |decl, callees| {
-            let Some(rep) = bundled_results.get(&decl.sig.name) else {
-                return true;
-            };
-            if rep.overall.is_proven()
-                && crate::vc_gen::structured::call_prefix(&decl.body, callees).is_some()
-            {
-                return true;
-            }
-            if seen_covered.insert(decl.sig.name.clone()) {
-                covered_symbols.push(rep.clone());
-            }
-            false
+    let bundled_hits = take_bundled_hits();
+    let mut rejected = BTreeSet::new();
+    for (package, vc_key, message) in take_tier1_rejections() {
+        if !rejected.insert((package.clone(), vc_key.clone())) {
+            continue;
+        }
+        let path = package_roots
+            .get(&package)
+            .map(|dir| dir.join("proofs").join(format!("{vc_key}.alethe")))
+            .unwrap_or_default();
+        diags.push(BundleDiagnostic {
+            package,
+            path,
+            severity: Severity::Error,
+            code: "V0106",
+            message: format!("bundled certificate rejected: {message}"),
         });
-    reports.extend(covered_symbols);
-    // Include any bundled rejections whose symbol didn't match an item in `files`
-    for (sym, rep) in bundled_results {
-        if !rep.overall.is_proven() && !seen_covered.contains(&sym) && !sym.starts_with("pkg__") {
-            reports.push(rep);
-        }
     }
-    reports.extend(extra_rejections);
-    (reports, stats)
-}
-
-fn reject_bundle_report(
-    symbol: String,
-    spec_closure_hash: String,
-    reason: UnknownReason,
-    detail: String,
-) -> VerificationReport {
-    let status = ProofStatus::Unknown {
-        reason,
-        detail: detail.clone(),
+    let stats = BundleStats {
+        bundled_hits,
+        bundled_rejected: rejected.len(),
     };
-    VerificationReport {
-        symbol,
-        spec_closure_hash,
-        obligations: vec![ObligationResult {
-            code: "V0402",
-            kind: "bundled_certificate_rejected",
-            message: detail,
-            span: Span::default(),
-            contract_span: None,
-            evidence: Default::default(),
-            status: status.clone(),
-        }],
-        overall: status,
-        spec_gap: None,
-    }
+    (reports, stats, diags)
 }
 
-fn collect_package_asts(pkg_dir: &Path) -> Result<Vec<SourceFile>, String> {
-    let mut files = Vec::new();
-    collect_tr_paths(pkg_dir, &mut files)?;
-    files.sort();
-    let mut asts = Vec::with_capacity(files.len());
-    for p in files {
-        let src =
-            fs::read_to_string(&p).map_err(|e| format!("failed reading `{}`: {e}", p.display()))?;
-        let ast = parse_source(&src)
-            .map_err(|e| format!("parse error in `{}`: {}", p.display(), e.message))?;
-        asts.push(ast);
-    }
-    Ok(asts)
-}
-
-fn collect_package_local_fns(pkg_dir: &Path) -> Result<BTreeMap<String, FnDecl>, String> {
-    let asts = collect_package_asts(pkg_dir)?;
-    let mut out = BTreeMap::new();
-    for ast in asts {
-        for item in ast.items {
-            match item.kind {
-                TopItemKind::Fn(decl) => {
-                    out.insert(decl.sig.name.clone(), decl);
-                }
-                TopItemKind::Impl(imp) => {
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(decl) = &m.kind {
-                            out.insert(
-                                trout_check::callable_keys::member_symbol(&imp, &decl.sig.name),
-                                decl.clone(),
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn collect_tr_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("failed reading `{}`: {e}", dir.display()))?;
-    for entry in entries {
-        let p = entry
-            .map_err(|e| format!("failed reading dir entry: {e}"))?
-            .path();
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(
-            name,
-            ".git" | "target" | ".trout-cache" | "vendor" | "proofs"
-        ) {
-            continue;
-        }
-        if p.is_dir() {
-            collect_tr_paths(&p, out)?;
-        } else if name.ends_with(".tr") {
-            out.push(p);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::tier1::{
+        ProofEvidence, canonical_vc, prove_tier1, take_tier1_rejections, vc_key,
+        with_tier1_evidence, with_tier1_scope,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use trout_kernel::{ProofStatus, ProofTier};
+    use trout_syntax::parse_source;
+
+    const CASE_ENV: &str = "TROUT_BUNDLE_V2_CASE";
+    const DIR_ENV: &str = "TROUT_BUNDLE_V2_DIR";
+
+    /// A real-unsat QF_LRA VC and a certificate that assumes only its asserts.
+    const UNSAT_VC: &str = "; Trout Tier 1 VC (synthetic)\n(set-logic QF_LRA)\n(declare-const x Real)\n(assert (>= x 1))\n(assert (not (>= x 1)))\n(check-sat)\n(get-proof)\n";
+    const UNSAT_CERT: &str = "(assume a0 (>= x 1))\n(assume a1 (not (>= x 1)))\n(step t1 (cl) :rule resolution :premises (a0 a1))";
+    /// A kernel-valid certificate of a contradiction no VC asserts.
+    const UNRELATED_CERT: &str = "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))";
+
+    /// Rational relaxation `x = y = 1/2` satisfies the precondition but no integer does, so the
+    /// postcondition obligation escalates to Tier 1.
+    const GAP_SRC: &str = "pub fn gap(x: i64, y: i64) -> i64\n  req x + y == 1 && x - y == 0\n  ens ret == 7\n{\n    5\n}\n";
+    /// `f` has a refuted call precondition.
+    const REFUTED_SRC: &str = "fn need_pos(a: i64) -> i64\n  req a >= 0\n  ens ret == a\n{\n    a\n}\npub fn f(x: i64) -> i64\n  ens 2 * ret != 1\n{\n    let _c = need_pos(x)\n    x\n}\n";
+
+    /// Runs `body` in a child process with no cvc5 discoverable except the script the test
+    /// itself writes at `<dir>/cvc5` (the child's `TROUT_CVC5`).
+    fn isolated(name: &str, body: impl FnOnce(&Path)) {
+        if std::env::var(CASE_ENV).as_deref() == Ok(name) {
+            body(&PathBuf::from(std::env::var_os(DIR_ENV).unwrap()));
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("trout_bundle_v2_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("home")).unwrap();
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("bundle::tests::{name}"),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CASE_ENV, name)
+            .env(DIR_ENV, &dir)
+            .env("TROUT_CVC5", dir.join("cvc5"))
+            .env("HOME", dir.join("home"))
+            .env("PATH", dir.join("bin"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child `{name}` failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Installs a fake cvc5 that saves its input VC to `<dir>/vc.smt2` and prints `stdout`.
+    fn install_fake_cvc5(dir: &Path, stdout: &str) {
+        fs::write(dir.join("cvc5.out"), stdout).unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'This is cvc5 version 1.3.2 [fake]'; exit 0; fi\n/bin/cat > '{}'\n/bin/cat '{}'\n",
+            dir.join("vc.smt2").display(),
+            dir.join("cvc5.out").display()
+        );
+        let bin = dir.join("cvc5");
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn remove_fake_cvc5(dir: &Path) {
+        fs::remove_file(dir.join("cvc5")).unwrap();
+    }
+
+    fn policy() -> VerifierPolicy {
+        VerifierPolicy::default()
+    }
+
+    fn unsat_vc_key() -> String {
+        vc_key(&canonical_vc(UNSAT_VC).unwrap(), &policy())
+    }
+
+    fn file_in(src: &str, package: &str) -> SourceFile {
+        let mut file = parse_source(src).unwrap();
+        file.package_id = Some(package.to_string());
+        file
+    }
+
+    /// The `vc_key` of the VC a fake cvc5 is given while `src` is verified.
+    fn escalated_vc_key(dir: &Path, src: &str) -> String {
+        let _ = fs::remove_file(dir.join("vc.smt2"));
+        install_fake_cvc5(dir, "unknown\n");
+        let _ = verify_workspace(&[parse_source(src).unwrap()], &[], &policy());
+        remove_fake_cvc5(dir);
+        let vc = fs::read_to_string(dir.join("vc.smt2")).expect("source must escalate to Tier 1");
+        vc_key(&canonical_vc(&vc).unwrap(), &policy())
+    }
+
+    /// Writes `proofs/<key>.alethe` with `contents` under `pkg_dir`.
+    fn write_proof(pkg_dir: &Path, stem: &str, contents: &str) -> PathBuf {
+        fs::create_dir_all(pkg_dir.join("proofs")).unwrap();
+        let path = pkg_dir.join("proofs").join(format!("{stem}.alethe"));
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn prove_unsat_in(package: &str, ev: Tier1Evidence) -> (ProofStatus, Option<ProofEvidence>) {
+        with_tier1_evidence(ev, || {
+            with_tier1_scope(package, "synthetic", || {
+                prove_tier1(UNSAT_VC, "sha256:test", &policy())
+            })
+        })
+    }
+
+    fn evidence_of(package: &str, pkg_dir: &Path) -> Tier1Evidence {
+        let (certs, diags) = read_package_evidence(pkg_dir);
+        assert!(diags.is_empty(), "{diags:?}");
+        Tier1Evidence {
+            by_package: BTreeMap::from([(package.to_string(), certs)]),
+        }
+    }
+
+    fn assert_bundled_proven((status, source): (ProofStatus, Option<ProofEvidence>)) {
+        assert!(
+            matches!(
+                status,
+                ProofStatus::Proven {
+                    tier: ProofTier::Tier1AletheKernel,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        assert_eq!(source, Some(ProofEvidence::Bundled));
+    }
+
+    fn report<'a>(reports: &'a [VerificationReport], symbol: &str) -> &'a VerificationReport {
+        reports
+            .iter()
+            .find(|r| r.symbol == symbol)
+            .unwrap_or_else(|| panic!("no report for `{symbol}`: {reports:?}"))
+    }
+
+    fn no_bundled_evidence(reports: &[VerificationReport]) {
+        for r in reports {
+            for ob in &r.obligations {
+                assert!(!ob.evidence.contains(&ProofEvidence::Bundled), "{r:?}");
+            }
+        }
+    }
 
     #[test]
-    fn exports_verifies_and_rejects_tampered_bundled_alethe_certificates() {
-        let dir = std::env::temp_dir().join(format!("trout_bundle_test_{}", std::process::id()));
+    fn v2_round_trip_discharges_without_cvc5() {
+        isolated("v2_round_trip_discharges_without_cvc5", |dir| {
+            install_fake_cvc5(dir, &format!("unsat\n{UNSAT_CERT}\n"));
+            let ((status, source), certs) = capture_certs(|| {
+                with_tier1_scope("", "synthetic", || {
+                    prove_tier1(UNSAT_VC, "sha256:test", &policy())
+                })
+            });
+            assert!(status.is_proven(), "{status:?}");
+            assert_eq!(source, Some(ProofEvidence::LocalTier1));
+            remove_fake_cvc5(dir);
+
+            let key = unsat_vc_key();
+            assert_eq!(certs.keys().collect::<Vec<_>>(), [&key]);
+            let own: BTreeMap<String, (String, String)> = certs
+                .into_iter()
+                .map(|(k, (_, symbol, cert))| (k, (symbol, cert)))
+                .collect();
+            let pkg = dir.join("pkg");
+            let written = export_bundle_from_certs(&pkg.join("proofs"), "calc", &own).unwrap();
+            assert_eq!(written, [pkg.join("proofs").join(format!("{key}.alethe"))]);
+            let text = fs::read_to_string(&written[0]).unwrap();
+            assert!(
+                text.starts_with(&format!("; trout-proof-bundle-v2\n; vc_sha256: {key}\n")),
+                "{text}"
+            );
+
+            let ev = evidence_of("calc", &pkg);
+            assert_bundled_proven(prove_unsat_in("calc", ev));
+            assert!(take_tier1_rejections().is_empty());
+        });
+    }
+
+    #[test]
+    fn v1_bundle_is_ignored_with_warning() {
+        let dir = std::env::temp_dir().join(format!("trout_bundle_v1_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(
-            dir.join("trout.toml"),
-            "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
-        )
-        .unwrap();
-        let lib_src = "pub fn clamped_add(a: i64, b: i64) -> i64\n  req a >= 0 && b >= 0\n  ens ret == a + b && ret >= a\n{\n    a + b\n}\n";
-        fs::write(dir.join("src/lib.tr"), lib_src).unwrap();
+        let path = write_proof(
+            &dir,
+            "f",
+            &format!(
+                "; trout-proof-bundle-v1\n; package: calc\n; symbol: f\n; spec_closure_hash: sha256:00\n; vc_sha256: sha256:00\n{UNSAT_CERT}\n"
+            ),
+        );
+        let (certs, diags) = read_package_evidence(&dir);
+        assert!(certs.is_empty(), "{certs:?}");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].severity, Severity::Warning);
+        assert_eq!(diags[0].code, "V0105");
+        assert_eq!(diags[0].path, path);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        let policy = VerifierPolicy::default();
-        let proofs_dir = dir.join("proofs");
-        let written = export_proof_bundle(&dir, "calc", &policy, &proofs_dir).unwrap();
-        assert_eq!(written.len(), 1);
-
-        // Verify valid bundled certificate via trout-kernel (fast path!)
-        let mut ast = parse_source(lib_src).unwrap();
-        ast.package_id = Some("calc".into());
-        let roots = BTreeMap::from([("calc".to_string(), dir.clone())]);
-        let (reps, stats) = verify_workspace_with_bundles(&[ast.clone()], &[], &policy, &roots);
-        assert_eq!(stats.bundled_hits, 1);
-        assert_eq!(stats.bundled_rejected, 0);
-        assert!(reps.iter().all(|r| r.overall.is_proven()));
-
-        let caller = parse_source("fn caller() -> i64 { clamped_add(-1, 0) }").unwrap();
-        let (reps, stats) =
-            verify_workspace_with_bundles(&[ast.clone(), caller], &[], &policy, &roots);
-        assert_eq!(stats.bundled_hits, 1);
-        let report = reps.iter().find(|r| r.symbol == "caller").unwrap();
+    #[test]
+    fn stem_must_equal_vc_sha256() {
+        let dir = std::env::temp_dir().join(format!("trout_bundle_stem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let key = unsat_vc_key();
+        let body = format_bundled_proof_v2(&key, "calc", "f", UNSAT_CERT);
+        let renamed = write_proof(&dir, &"0".repeat(64), &body);
+        let not_hex = write_proof(&dir, "f", &body);
+        let (certs, diags) = read_package_evidence(&dir);
+        assert!(certs.is_empty(), "{certs:?}");
+        let mut paths: Vec<&PathBuf> = diags.iter().map(|d| &d.path).collect();
+        paths.sort();
+        let mut expected = vec![&renamed, &not_hex];
+        expected.sort();
+        assert_eq!(paths, expected, "{diags:?}");
         assert!(
-            matches!(report.overall, ProofStatus::Refuted { .. }),
-            "{report:?}"
+            diags
+                .iter()
+                .all(|d| d.severity == Severity::Error && d.code == "V0106"),
+            "{diags:?}"
         );
-
-        // Tamper 1: inject `:rule hole` -> trout-kernel MUST reject with CertificateHoleRejected!
-        let cert_path = &written[0];
-        let orig_cert = fs::read_to_string(cert_path).unwrap();
-        let hole_cert = format!(
-            "{}\n(assume h0 (<= x 1))\n(step t0 (cl) :rule hole :premises (h0))\n",
-            orig_cert
-                .lines()
-                .take_while(|l| l.trim_start().starts_with(';'))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        fs::write(cert_path, hole_cert).unwrap();
-        let (bad_reps, bad_stats) =
-            verify_workspace_with_bundles(&[ast.clone()], &[], &policy, &roots);
-        assert_eq!(bad_stats.bundled_rejected, 1);
-        assert!(bad_reps.iter().any(|r| matches!(
-            r.overall,
-            ProofStatus::Unknown {
-                reason: UnknownReason::CertificateHoleRejected,
-                ..
-            }
-        )));
-
-        // Tamper 2: valid Alethe proof of (= 0 0) swapped onto modified function body -> VC mismatch rejected!
-        fs::write(cert_path, &orig_cert).unwrap();
-        fs::write(
-            dir.join("src/lib.tr"),
-            "pub fn clamped_add(a: i64, b: i64) -> i64\n  req a >= 0 && b >= 0\n  ens ret == a + b && ret >= a\n{\n    a + b + 1\n}\n",
-        )
-        .unwrap();
-        let (swap_reps, swap_stats) =
-            verify_workspace_with_bundles(&[ast.clone()], &[], &policy, &roots);
-        assert_eq!(swap_stats.bundled_rejected, 1);
-        assert!(swap_reps.iter().any(|r| matches!(
-            r.overall,
-            ProofStatus::Unknown {
-                reason: UnknownReason::CertificateInvalid,
-                ..
-            }
-        )));
-
-        // Remove proofs/ -> falls back cleanly to local trout-verify!
-        fs::write(dir.join("src/lib.tr"), lib_src).unwrap();
-        fs::remove_dir_all(&proofs_dir).unwrap();
-        let (fb_reps, fb_stats) = verify_workspace_with_bundles(&[ast], &[], &policy, &roots);
-        assert_eq!(fb_stats.bundled_hits, 0);
-        assert_eq!(fb_stats.bundled_rejected, 0);
-        assert!(fb_reps.iter().all(|r| r.overall.is_proven()));
-
+        // The same file under its own key is used.
+        fs::remove_dir_all(dir.join("proofs")).unwrap();
+        write_proof(&dir, &key, &body);
+        let (certs, diags) = read_package_evidence(&dir);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(certs.get(&key).map(String::as_str), Some(UNSAT_CERT));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflicting_duplicate_drops_key() {
+        let key = unsat_vc_key();
+        let path = PathBuf::from("proofs").join(format!("{key}.alethe"));
+        let file = |cert: &str| {
+            (
+                path.clone(),
+                Ok(format_bundled_proof_v2(&key, "p", "s", cert)),
+            )
+        };
+        let (certs, diags) = collect_evidence(vec![file(UNSAT_CERT), file(UNSAT_CERT)]);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(certs.len(), 1);
+
+        let (certs, diags) = collect_evidence(vec![
+            file(UNSAT_CERT),
+            file(UNRELATED_CERT),
+            file(UNSAT_CERT),
+        ]);
+        assert!(certs.is_empty(), "{certs:?}");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, "V0106");
+        assert_eq!(diags[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn forged_header_symbol_and_package_are_ignored() {
+        isolated("forged_header_symbol_and_package_are_ignored", |dir| {
+            let key = unsat_vc_key();
+            let pkg = dir.join("pkg");
+            let forged = format_bundled_proof_v2(&key, "someone_else", "not::this::fn", UNSAT_CERT)
+                .replace(
+                    "; symbol: not::this::fn\n",
+                    "; symbol: not::this::fn\n; package: also_wrong\n; symbol: other\n",
+                );
+            write_proof(&pkg, &key, &forged);
+            assert_bundled_proven(prove_unsat_in("calc", evidence_of("calc", &pkg)));
+            assert!(take_tier1_rejections().is_empty());
+        });
+    }
+
+    #[test]
+    fn cross_package_identical_vc_not_shared() {
+        isolated("cross_package_identical_vc_not_shared", |dir| {
+            let key = unsat_vc_key();
+            let a = dir.join("a");
+            let certs = BTreeMap::from([(key.clone(), ("s".to_string(), UNSAT_CERT.to_string()))]);
+            export_bundle_from_certs(&a.join("proofs"), "a", &certs).unwrap();
+            let ev = evidence_of("a", &a);
+            let (status, source) = prove_unsat_in("b", ev.clone());
+            assert!(!status.is_proven(), "{status:?}");
+            assert_eq!(source, None);
+            assert!(take_tier1_rejections().is_empty());
+            assert_bundled_proven(prove_unsat_in("a", ev));
+        });
+    }
+
+    #[test]
+    fn workspace_evidence_is_keyed_by_each_root_package() {
+        isolated("workspace_evidence_is_keyed_by_each_root_package", |dir| {
+            let key = escalated_vc_key(dir, GAP_SRC);
+            let (a, b) = (dir.join("a"), dir.join("b"));
+            fs::create_dir_all(&b).unwrap();
+            let in_a = write_proof(
+                &a,
+                &key,
+                &format_bundled_proof_v2(&key, "a", "gap", UNRELATED_CERT),
+            );
+            let roots =
+                BTreeMap::from([("a".to_string(), a.clone()), ("b".to_string(), b.clone())]);
+            let files = [file_in(GAP_SRC, "a"), file_in(GAP_SRC, "b")];
+
+            let (reports, stats, diags) =
+                verify_workspace_with_bundles(&files, &[], &policy(), &roots);
+            assert_eq!(
+                reports.iter().filter(|r| r.symbol == "gap").count(),
+                2,
+                "{reports:?}"
+            );
+            no_bundled_evidence(&reports);
+            // Only `a`'s file consulted `a`'s certificate.
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert_eq!(diags[0].package, "a");
+            assert_eq!(diags[0].path, in_a);
+            assert_eq!(diags[0].code, "V0106");
+            assert_eq!(
+                stats,
+                BundleStats {
+                    bundled_hits: 0,
+                    bundled_rejected: 1
+                }
+            );
+            assert!(take_tier1_rejections().is_empty(), "rejections are drained");
+
+            // Moved to `b`, the certificate is consulted for `b`'s file only.
+            fs::rename(a.join("proofs"), b.join("proofs")).unwrap();
+            let (_, _, diags) = verify_workspace_with_bundles(&files, &[], &policy(), &roots);
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert_eq!(diags[0].package, "b");
+            assert_eq!(
+                diags[0].path,
+                b.join("proofs").join(format!("{key}.alethe"))
+            );
+        });
+    }
+
+    #[test]
+    fn stale_bundle_after_body_edit_is_unused() {
+        isolated("stale_bundle_after_body_edit_is_unused", |dir| {
+            let src = GAP_SRC.replace("    5\n", "    x + 5\n");
+            let edited_src = GAP_SRC.replace("    5\n", "    y + 5\n");
+            let key = escalated_vc_key(dir, &src);
+            assert_ne!(
+                key,
+                escalated_vc_key(dir, &edited_src),
+                "the edit changes the VC"
+            );
+            let pkg = dir.join("calc");
+            write_proof(
+                &pkg,
+                &key,
+                &format_bundled_proof_v2(&key, "calc", "gap", UNSAT_CERT),
+            );
+            let roots = BTreeMap::from([("calc".to_string(), pkg)]);
+
+            let (reports, stats, diags) = verify_workspace_with_bundles(
+                &[file_in(&edited_src, "calc")],
+                &[],
+                &policy(),
+                &roots,
+            );
+            let gap = report(&reports, "gap");
+            assert!(
+                matches!(gap.overall, ProofStatus::Unknown { .. }),
+                "{gap:?}"
+            );
+            no_bundled_evidence(&reports);
+            // The stale key is never looked up.
+            assert!(diags.is_empty(), "{diags:?}");
+            assert_eq!(stats, BundleStats::default());
+
+            // Before the edit, the same file is looked up (and rejected: it proves nothing).
+            let (reports, stats, diags) =
+                verify_workspace_with_bundles(&[file_in(&src, "calc")], &[], &policy(), &roots);
+            no_bundled_evidence(&reports);
+            assert_eq!(stats.bundled_rejected, 1, "{diags:?}");
+        });
+    }
+
+    #[test]
+    fn function_is_never_skipped() {
+        isolated("function_is_never_skipped", |dir| {
+            let key = escalated_vc_key(dir, GAP_SRC);
+            let pkg = dir.join("calc");
+            // A file naming `f` in its header, keyed by a VC of the package.
+            write_proof(
+                &pkg,
+                &key,
+                &format_bundled_proof_v2(&key, "calc", "f", UNRELATED_CERT),
+            );
+            let roots = BTreeMap::from([("calc".to_string(), pkg)]);
+            let files = [file_in(REFUTED_SRC, "calc"), file_in(GAP_SRC, "calc")];
+
+            let (reports, _, diags) = verify_workspace_with_bundles(&files, &[], &policy(), &roots);
+            for symbol in ["need_pos", "f", "gap"] {
+                assert_eq!(
+                    reports.iter().filter(|r| r.symbol == symbol).count(),
+                    1,
+                    "`{symbol}` must be verified exactly once: {reports:?}"
+                );
+            }
+            no_bundled_evidence(&reports);
+            let f = report(&reports, "f");
+            assert!(matches!(f.overall, ProofStatus::Refuted { .. }), "{f:?}");
+            assert!(
+                f.obligations
+                    .iter()
+                    .any(|o| matches!(o.status, ProofStatus::Refuted { .. })),
+                "{f:?}"
+            );
+            assert!(f.obligations.len() >= 2, "{f:?}");
+            assert!(matches!(
+                report(&reports, "gap").overall,
+                ProofStatus::Unknown { .. }
+            ));
+            assert_eq!(diags.len(), 1, "{diags:?}");
+        });
     }
 }

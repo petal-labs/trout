@@ -38,8 +38,9 @@ use trout_syntax::{
     ast::{ImplMemberKind, TopItemKind},
     format_file, parse_source,
 };
+use trout_verify::bundle::capture_certs;
 use trout_verify::{
-    VerificationReport, VerificationSummary, export_proof_bundle, verify_workspace,
+    VerificationReport, VerificationSummary, export_bundle_from_certs, verify_workspace,
     verify_workspace_with_bundles,
 };
 
@@ -499,8 +500,11 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     // re-check them locally through `trout-kernel` so tampered certificates can never
     // be bypassed by a warm disk cache!
     if has_any_bundled_proofs(&db.package_roots) {
-        let (reports, _stats) =
+        let (reports, _stats, diagnostics) =
             verify_workspace_with_bundles(&files, &db.trust_modules, &db.policy, &db.package_roots);
+        for d in &diagnostics {
+            eprintln!("warning [{}] {}: {}", d.code, d.path.display(), d.message);
+        }
         if db.disk_cache_dir().is_some() {
             let ws_fp = db.workspace_fingerprint();
             store_proven_reports(db, &reports, &ws_fp);
@@ -1227,10 +1231,12 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 
     // 3. Formal verification (zero-trust bundled Alethe kernel checking + disk proof cache fallback)
     // An unresolved call has no valid callee contract to send to the solver.
-    let reports = if checked.diagnostics.iter().any(|d| d.code == "E0216") {
-        Vec::new()
+    let (reports, certs) = if checked.diagnostics.iter().any(|d| d.code == "E0216") {
+        (Vec::new(), BTreeMap::new())
+    } else if emit_proofs_dir.is_some() {
+        capture_certs(|| verify_with_cache(&mut db))
     } else {
-        verify_with_cache(&mut db)
+        (verify_with_cache(&mut db), BTreeMap::new())
     };
 
     let all_ok = lock_violations.is_empty()
@@ -1241,13 +1247,17 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         && let Some(out_dir) = &emit_proofs_dir
         && let Some(manifest) = input_manifest(&paths)
     {
-        let pkg_dir = trout_check::manifest_dir(&manifest);
         let pkg_name = fs::read_to_string(&manifest)
             .ok()
             .and_then(|s| trout_check::TroutManifest::parse_toml(&s).ok())
             .map(|m| m.package_name)
             .unwrap_or_else(|| "trout_pkg".to_string());
-        if let Err(e) = export_proof_bundle(pkg_dir, &pkg_name, &policy, out_dir) {
+        let own: BTreeMap<String, (String, String)> = certs
+            .into_iter()
+            .filter(|(_, (package, _, _))| package.is_empty() || *package == pkg_name)
+            .map(|(vc_key, (_, symbol, cert))| (vc_key, (symbol, cert)))
+            .collect();
+        if let Err(e) = export_bundle_from_certs(out_dir, &pkg_name, &own) {
             eprintln!("error exporting bundled Alethe proofs: {e}");
             return ExitCode::FAILURE;
         }

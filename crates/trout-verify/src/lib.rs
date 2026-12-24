@@ -9,7 +9,8 @@ pub mod tier1;
 pub mod vc_gen;
 
 pub use bundle::{
-    BundleStats, BundledProofHeader, export_proof_bundle, verify_workspace_with_bundles,
+    BundleDiagnostic, BundleStats, export_bundle_from_certs, read_package_evidence,
+    verify_workspace_with_bundles,
 };
 pub use tier1::ProofEvidence;
 
@@ -284,15 +285,6 @@ pub fn verify_workspace(
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
-    verify_workspace_filtered(files, trust_modules, policy, |_, _| true)
-}
-
-fn verify_workspace_filtered(
-    files: &[SourceFile],
-    trust_modules: &[String],
-    policy: &VerifierPolicy,
-    mut verify_local: impl FnMut(&FnDecl, &Callees<'_>) -> bool,
-) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
     // Non-test code is verified against non-test code only: test code is stripped from
@@ -327,7 +319,7 @@ fn verify_workspace_filtered(
                 continue;
             }
             match &item.kind {
-                TopItemKind::Fn(decl) if verify_local(decl, &contracts.callees) => {
+                TopItemKind::Fn(decl) => {
                     let eff_policy = effective_policy(&item.attrs, policy);
                     let rep = tier1::with_tier1_scope(package, &decl.sig.name, || {
                         verify_fn(
@@ -1306,14 +1298,11 @@ fn prove_via_alethe(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(cert_src) {
-        Ok(checked) => {
-            crate::bundle::record_verified_cert(&checked.cert_hash, cert_src);
-            ProofStatus::Proven {
-                cert_hash: checked.cert_hash,
-                tier,
-                cache_key,
-            }
-        }
+        Ok(checked) => ProofStatus::Proven {
+            cert_hash: checked.cert_hash,
+            tier,
+            cache_key,
+        },
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,

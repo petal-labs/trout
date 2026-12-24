@@ -2650,14 +2650,11 @@ fn emit_and_check_farkas_cert(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(&cert_src) {
-        Ok(checked) => {
-            crate::bundle::record_verified_cert(&checked.cert_hash, &cert_src);
-            ProofStatus::Proven {
-                cert_hash: checked.cert_hash,
-                tier: ProofTier::Tier0Builtin,
-                cache_key,
-            }
-        }
+        Ok(checked) => ProofStatus::Proven {
+            cert_hash: checked.cert_hash,
+            tier: ProofTier::Tier0Builtin,
+            cache_key,
+        },
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
