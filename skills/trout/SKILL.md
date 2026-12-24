@@ -211,6 +211,7 @@ fn test_counter_and_pool() {
 Trout packages have **zero build scripts**, **deterministic Minimal Version Selection (MVS)** via `trout.lock`, and **default-deny ambient capabilities**:
 
 - Dependencies are pure by default. Any ambient effect (`Net`, `FS`, `IO`, `Env`, `Clock`, `Rand`, `Mem`, `Async`, `FFI`) used by a dependency triggers `E0317` unless the root `trout.toml` explicitly grants it via `allow_effects = [...]`.
+- A version-only dependency (`name = "1.2.0"`) comes from the signed `trout:public` registry and is accepted only after local checking and verification. Missing grants refuse `trout add`/`trout update` with a review; grant them explicitly with `--allow <pkg>:<Effect>`, `--trust-ffi <pkg>` or `--trust-unverified <pkg>`. Registry diagnostics are `E0170`–`E0179` (see `docs/registry-v0.3.md` §10).
 - Transitive dependencies cannot widen capabilities beyond what the root manifest grants.
 - Native C FFI (`trusted extern "C"` or `[ffi]` descriptors) and `@unverified` dependency functions require explicit `[trust]` approval in the root `trout.toml` (`L0102`).
 - Use `trout add <name> --path <dir>` (or `--git <url> --rev <sha>`), `trout fetch --locked`, and `trout vendor` for offline/air-gapped builds.
@@ -232,6 +233,9 @@ Trout packages have **zero build scripts**, **deterministic Minimal Version Sele
 | `E0315` | `.await` or `async scope` without `! Async` | Add `! Async` to function effects |
 | `E0316` | Missing system effect or `move` on linear handle | Add required `! Net`/`! FS`/`! IO`/`! Clock`/`! Rand`/`! Env` or pass `move h` |
 | `E0317` | Dependency capability denied | Grant minimal `allow_effects` in root `trout.toml` or remove side effect |
+| `E0318` | Non-test code references an `@test`/`@sim_test` item, or a `spec` is marked `@test`/`@sim_test` | Move the use into test code or make the item non-test; never mark a spec as test code |
+| `E0319` | A callable is defined twice where one definition is picked by name (test code included): two fns or extern fns of one name, an extern and a fn of one name, two members of one type, or two receiverless impl fns called by one path (`S::new` in two `impl S` blocks); or an ambiguous reference: a bare name or path that could mean several receiverless fns or spec declarations | Rename or remove one definition, or name the function by its own path. `S::new` and `T::new` on different types are fine, but a bare `new()` they share is refused |
+| `V0403` | A spec with an impl has a function that no non-test impl implements (omitted, or implemented only by test code), or a `pub` impl member is not declared by its spec | Implement every spec function in a non-test impl of the spec; make helpers private. A spec with no impl at all is a declaration and verifies |
 | `V0108` | Unproven integer overflow | Add tight `req` bounds or use `+%` / `+|` / `+?` |
 | `V0201` | Vacuous precondition | Fix contradictory `req` clauses |
 | `V0301` | Verified function calls `@unverified` under `--strict` | Verify the callee or quarantine behind approved `[trust]` |

@@ -1,0 +1,321 @@
+//! The keys lowering (`trout-mir`) gives callables, shared with the duplicate-definition
+//! check (`E0319`) so the two can never drift apart: a collision the check misses would let
+//! lowering silently keep one definition of two.
+
+use std::collections::{BTreeMap, BTreeSet};
+use trout_syntax::ast::{
+    FnSig, ImplDecl, ImplMemberKind, Param, SourceFile, SpecMemberKind, TopItemKind, TypeExpr,
+    TypeKind,
+};
+
+/// The struct an impl block's receiver methods are lowered on: the last segment of the
+/// impl's receiver type (its `for` type, else its path) when `is_struct` says it names a
+/// struct.
+pub fn impl_struct(imp: &ImplDecl, is_struct: impl Fn(&str) -> bool) -> Option<String> {
+    match imp.receiver_type().kind {
+        TypeKind::Named { path, .. } if is_struct(path.last_ident()) => {
+            Some(path.last_ident().to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a function takes a receiver (`self`) as its first parameter.
+pub fn has_receiver(sig: &FnSig) -> bool {
+    sig.params
+        .first()
+        .is_some_and(|p| matches!(p, Param::Receiver { .. }))
+}
+
+/// Lowering's key for an impl member with a receiver: `Struct__name` on a struct
+/// ([`impl_struct`]), else the bare name, which top-level functions share. (A receiverless
+/// member is lowered under a unique key and called by [`static_call_path`].)
+pub fn member_key(struct_name: Option<&str>, sig: &FnSig) -> String {
+    match struct_name {
+        Some(s) if has_receiver(sig) => format!("{s}__{}", sig.name),
+        _ => sig.name.clone(),
+    }
+}
+
+/// The path a call names a receiverless impl function by, `<impl path>::name` with `::`
+/// separators: lowering's `qualified_fns` key and the verifier's exact callee key for it.
+/// Each such path names one definition; the bare name is only a fallback.
+pub fn static_call_path(imp: &ImplDecl, name: &str) -> String {
+    format!("{}::{name}", imp.path.display_str().replace('.', "::"))
+}
+
+/// The report symbol for member `name` of `imp`: `Type::Spec::name` for an impl of a spec
+/// for a named type, else `<impl path>::name`. Two impls of one spec for different types
+/// are two symbols, so a verdict (or a cached proof) for one never answers for the other.
+/// It is a plain name that a release record can list. Paths may themselves contain `::`,
+/// so a symbol is never parsed back into its parts (a spec gap carries its spec as a
+/// field), and E0319 refuses two members with one symbol. The
+/// verifier, the proof cache, the bundle checker, the trust audit (and so a release
+/// record's `unverified`) and acceptance all name impl members through this function.
+/// Calls are resolved separately: a named call `Spec::name` gets the spec's contract.
+pub fn member_symbol(imp: &ImplDecl, name: &str) -> String {
+    let spec = imp.path.display_str();
+    match &imp.for_type {
+        Some(TypeExpr {
+            kind: TypeKind::Named { path, .. },
+            ..
+        }) => format!("{}::{spec}::{name}", path.display_str()),
+        _ => format!("{spec}::{name}"),
+    }
+}
+
+/// What a bare name or a partial path denotes among the receiverless callables
+/// ([`CallableNames::resolve`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution<'a> {
+    /// The top-level function of that name.
+    Free(&'a str),
+    /// The receiverless callable with this canonical call path: a spec's declaration
+    /// together with the impl of that spec defining it, or an impl's static.
+    Path(&'a str),
+    /// Several candidates (or a path naming none of the name's candidates): no definition.
+    Ambiguous,
+    /// No receiverless callable has that name.
+    NotCallable,
+}
+
+/// The one resolver of bare names and partial paths for receiverless callables, shared by
+/// the checker, lowering and the verifier so the three cannot resolve a reference
+/// differently.
+///
+/// A bare name means the top-level function that owns it, if any. Otherwise it means its
+/// one candidate: a spec's declaration of it (with that spec's impl, whose call path is
+/// the declaration's), or one impl's static. A partial path (`x::f`, `Type::f`) means the
+/// one candidate one of whose spellings ends with it, segment by segment, else the
+/// top-level function of its last segment (`api::debit` for a top-level `debit`). Anything
+/// else is ambiguous: E0319 in the checker, a lowering error, and no contract in the verifier.
+/// The checker and the verifier index every file, test code included, so a reference that
+/// test code makes ambiguous is refused (E0319) and gets no contract. Lowering indexes the
+/// build's files, after test code is stripped: it can only see fewer candidates, so it
+/// never resolves a reference to a body the verifier resolved differently. A reference the
+/// verifier refuses for a test candidate gets no contract and is never proven.
+#[derive(Debug, Default, Clone)]
+pub struct CallableNames {
+    free: BTreeSet<String>,
+    /// name -> canonical call path -> the spellings that name it.
+    paths: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+}
+
+impl CallableNames {
+    pub fn index<'a>(files: impl IntoIterator<Item = &'a SourceFile>) -> Self {
+        let mut names = Self::default();
+        for item in files.into_iter().flat_map(|f| &f.items) {
+            match &item.kind {
+                TopItemKind::Fn(f) => {
+                    names.free.insert(f.sig.name.clone());
+                }
+                TopItemKind::Spec(sp) => {
+                    let spec = sp.path.display_str().replace('.', "::");
+                    for m in &sp.members {
+                        if let SpecMemberKind::FnSig(sig) = &m.kind
+                            && !has_receiver(sig)
+                        {
+                            let path = format!("{spec}::{}", sig.name);
+                            names.add(&sig.name, &path, path.clone());
+                        }
+                    }
+                }
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(f) = &m.kind
+                            && !has_receiver(&f.sig)
+                        {
+                            let path = static_call_path(imp, &f.sig.name);
+                            names.add(&f.sig.name, &path, path.clone());
+                            if let Some(alias) = type_call_path(imp, &f.sig.name) {
+                                names.add(&f.sig.name, &path, alias);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        names
+    }
+
+    fn add(&mut self, name: &str, path: &str, spelling: String) {
+        self.paths
+            .entry(name.to_owned())
+            .or_default()
+            .entry(path.to_owned())
+            .or_default()
+            .insert(spelling);
+    }
+
+    /// Every name a receiverless callable has.
+    pub fn bare_names(&self) -> impl Iterator<Item = &str> {
+        self.free
+            .iter()
+            .chain(self.paths.keys().filter(|n| !self.free.contains(*n)))
+            .map(String::as_str)
+    }
+
+    /// Whether a top-level function has this name: no static may then take it as its key.
+    pub fn is_free(&self, name: &str) -> bool {
+        self.free.contains(name)
+    }
+
+    /// Resolves `reference`, a bare name or a `::`-separated path (`.` is read as `::`).
+    pub fn resolve(&self, reference: &str) -> Resolution<'_> {
+        let reference = reference.replace('.', "::");
+        let Some((_, leaf)) = reference.rsplit_once("::") else {
+            if let Some(name) = self.free.get(&reference) {
+                return Resolution::Free(name);
+            }
+            return match self.paths.get(&reference) {
+                Some(c) if c.len() == 1 => Resolution::Path(c.keys().next().unwrap()),
+                Some(_) => Resolution::Ambiguous,
+                None => Resolution::NotCallable,
+            };
+        };
+        let free = self.free.get(leaf);
+        let Some(candidates) = self.paths.get(leaf) else {
+            return free.map_or(Resolution::NotCallable, |n| Resolution::Free(n));
+        };
+        // A spelling equal to the reference wins over one that only ends with it
+        // (`Budget::spend` beside `savings::Budget::spend`).
+        let suffix = format!("::{reference}");
+        let exact = |s: &String| *s == reference;
+        let ends = |s: &String| *s == reference || s.ends_with(&suffix);
+        let matching = if candidates.values().any(|sp| sp.iter().any(exact)) {
+            &exact as &dyn Fn(&String) -> bool
+        } else {
+            &ends
+        };
+        let mut hits = candidates
+            .iter()
+            .filter(|(_, spellings)| spellings.iter().any(matching));
+        match (hits.next(), hits.next(), free) {
+            (Some((path, _)), None, _) => Resolution::Path(path),
+            // A qualifier naming none of the candidates names the top-level function, as
+            // a module-qualified call does.
+            (None, _, Some(name)) => Resolution::Free(name),
+            _ => Resolution::Ambiguous,
+        }
+    }
+
+    /// The key a map indexed by callable keys (bare names and canonical call paths) holds
+    /// `reference` under: its resolution, or for a name no receiverless callable has, the
+    /// reference itself when `known` holds it, else its last segment (methods, externs and
+    /// generic `Type::method` rewrites). `None` when ambiguous.
+    pub fn key(&self, reference: &str, known: impl Fn(&str) -> bool) -> Option<String> {
+        match self.resolve(reference) {
+            Resolution::Free(k) | Resolution::Path(k) => Some(k.to_owned()),
+            Resolution::Ambiguous => None,
+            Resolution::NotCallable if known(reference) => Some(reference.to_owned()),
+            Resolution::NotCallable => Some(
+                reference
+                    .rsplit_once("::")
+                    .map_or(reference, |(_, leaf)| leaf)
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// `Type::name` for a receiverless member of `impl Spec for Type`: a second spelling of
+/// its call path `Spec::name`.
+pub fn type_call_path(imp: &ImplDecl, name: &str) -> Option<String> {
+    match &imp.for_type {
+        Some(TypeExpr {
+            kind: TypeKind::Named { path, .. },
+            ..
+        }) => Some(format!("{}::{name}", path.display_str().replace('.', "::"))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trout_syntax::ast::TopItemKind;
+    use trout_syntax::parse_source;
+
+    #[test]
+    fn member_symbols_name_the_implementing_type() {
+        let file = parse_source(
+            "struct A {\n    v: i64,\n}\n\nimpl Scorer for A {\n    fn score(self) -> i64 {\n        1\n    }\n}\n\n\
+             impl A {\n    fn get(self) -> i64 {\n        1\n    }\n}\n",
+        )
+        .unwrap();
+        let symbols: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                TopItemKind::Impl(imp) => Some(member_symbol(imp, "m")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(symbols, vec!["A::Scorer::m", "A::m"]);
+    }
+
+    fn names(src: &str) -> CallableNames {
+        CallableNames::index([&parse_source(src).unwrap()])
+    }
+
+    #[test]
+    fn a_free_function_owns_its_bare_name() {
+        let n = names(
+            "struct T {\n    v: i64,\n}\n\nimpl T {\n    fn f() -> i64 {\n        1\n    }\n}\n\nfn f() -> i64 {\n    2\n}\n",
+        );
+        assert_eq!(n.resolve("f"), Resolution::Free("f"));
+        assert_eq!(n.resolve("T::f"), Resolution::Path("T::f"));
+        assert_eq!(n.resolve("api::f"), Resolution::Free("f"));
+        assert!(n.is_free("f"));
+    }
+
+    #[test]
+    fn a_spec_and_its_impl_are_one_candidate() {
+        let n = names(
+            "spec pol {\n    fn f() -> i64\n}\n\nstruct S {\n    v: i64,\n}\n\nimpl pol for S {\n    fn f() -> i64 {\n        1\n    }\n}\n",
+        );
+        for r in ["f", "pol::f", "S::f"] {
+            assert_eq!(n.resolve(r), Resolution::Path("pol::f"), "{r}");
+        }
+        assert_eq!(n.resolve("x::f"), Resolution::Ambiguous);
+        assert_eq!(n.resolve("g"), Resolution::NotCallable);
+    }
+
+    #[test]
+    fn two_candidates_are_ambiguous_in_either_order() {
+        let q = "spec q {\n    fn f() -> i64\n}\n\n";
+        let pol = "spec pol {\n    fn f() -> i64\n}\n\n";
+        for src in [format!("{q}{pol}"), format!("{pol}{q}")] {
+            let n = names(&src);
+            assert_eq!(n.resolve("f"), Resolution::Ambiguous);
+            assert_eq!(n.resolve("pol::f"), Resolution::Path("pol::f"));
+            assert_eq!(n.resolve("q::f"), Resolution::Path("q::f"));
+        }
+    }
+
+    #[test]
+    fn a_partial_path_matches_by_segment_suffix() {
+        let n = names("spec finance.Budget {\n    fn spend() -> i64\n}\n");
+        assert_eq!(
+            n.resolve("Budget::spend"),
+            Resolution::Path("finance::Budget::spend")
+        );
+        assert_eq!(
+            n.resolve("finance.Budget::spend"),
+            Resolution::Path("finance::Budget::spend")
+        );
+        assert_eq!(n.resolve("get::spend"), Resolution::Ambiguous);
+        let two = names(
+            "spec Budget {\n    fn spend() -> i64\n}\n\nspec savings.Budget {\n    fn spend() -> i64\n}\n",
+        );
+        assert_eq!(
+            two.resolve("Budget::spend"),
+            Resolution::Path("Budget::spend")
+        );
+        assert_eq!(
+            two.resolve("savings::Budget::spend"),
+            Resolution::Path("savings::Budget::spend")
+        );
+    }
+}

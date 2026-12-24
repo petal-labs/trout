@@ -5,20 +5,23 @@
 //! descriptors, trust status, and root-granted capability sets.
 
 use crate::manifest::ManifestError;
+use crate::pkg::mvs::RegistryPin;
 use trout_kernel::Sha256;
 
-pub const LOCKFILE_VERSION: u64 = 1;
+pub const LOCKFILE_VERSION: u64 = 2;
 pub const LOCKFILE_RESOLVER: &str = "mvs-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedPackage {
     pub name: String,
     pub version: String,
-    /// `"workspace"`, `"path"`, or `"git+<url>#<full-commit>"`.
+    /// `"workspace"`, `"path"`, `"git+<url>#<full-commit>"`, or `"registry+<id>"`.
     pub source: String,
     pub path: Option<String>,
     pub rev: Option<String>,
     pub tag: Option<String>,
+    /// Registry id and digests; present exactly for `registry+<id>` sources.
+    pub registry: Option<RegistryPin>,
     pub source_hash: String,
     pub spec_closure_hash: String,
     pub proof_bundle_hash: Option<String>,
@@ -91,6 +94,14 @@ impl Lockfile {
                 h.update(tag.as_bytes());
                 h.update(b"\0");
             }
+            if let Some(reg) = &p.registry {
+                h.update(b"record_sha256=");
+                h.update(reg.record_sha256.as_bytes());
+                h.update(b"\0");
+                h.update(b"archive_sha256=");
+                h.update(reg.archive_sha256.as_bytes());
+                h.update(b"\0");
+            }
             h.update(b"source_hash=");
             h.update(p.source_hash.as_bytes());
             h.update(b"\0");
@@ -154,7 +165,7 @@ impl Lockfile {
 
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
-        out.push_str("# Trout Lockfile v1 (auto-generated — do not edit manually)\n");
+        out.push_str("# Trout Lockfile v2 (auto-generated — do not edit manually)\n");
         out.push_str(&format!("version = {}\n", self.version));
         out.push_str(&format!("resolver = \"{}\"\n", escape_str(&self.resolver)));
         out.push_str(&format!(
@@ -174,6 +185,16 @@ impl Lockfile {
             }
             if let Some(tag) = &p.tag {
                 out.push_str(&format!("tag = \"{}\"\n", escape_str(tag)));
+            }
+            if let Some(reg) = &p.registry {
+                out.push_str(&format!(
+                    "record_sha256 = \"{}\"\n",
+                    escape_str(&reg.record_sha256)
+                ));
+                out.push_str(&format!(
+                    "archive_sha256 = \"{}\"\n",
+                    escape_str(&reg.archive_sha256)
+                ));
             }
             out.push_str(&format!(
                 "source_hash = \"{}\"\n",
@@ -201,11 +222,10 @@ impl Lockfile {
     }
 
     pub fn parse_toml(src: &str) -> Result<Self, ManifestError> {
-        let mut version: Option<u64> = None;
         let mut resolver: Option<String> = None;
         let mut lock_hash: Option<String> = None;
         let mut packages: Vec<LockedPackage> = Vec::new();
-        let mut current: Option<LockedPackage> = None;
+        let mut current: Option<PendingPackage> = None;
 
         for (idx, raw) in src.lines().enumerate() {
             let line_no = idx + 1;
@@ -214,24 +234,28 @@ impl Lockfile {
                 continue;
             }
             if line == "[[package]]" {
-                if let Some(pkg) = current.take() {
-                    finalize_locked_pkg(&pkg, line_no)?;
-                    packages.push(pkg);
+                if let Some(pending) = current.take() {
+                    packages.push(pending.finalize(line_no)?);
                 }
-                current = Some(LockedPackage {
-                    name: String::new(),
-                    version: String::new(),
-                    source: String::new(),
-                    path: None,
-                    rev: None,
-                    tag: None,
-                    source_hash: String::new(),
-                    spec_closure_hash: String::new(),
-                    proof_bundle_hash: None,
-                    allow_effects: Vec::new(),
-                    trusted: false,
-                    ffi_libs: Vec::new(),
-                    dependencies: Vec::new(),
+                current = Some(PendingPackage {
+                    record_sha256: None,
+                    archive_sha256: None,
+                    pkg: LockedPackage {
+                        name: String::new(),
+                        version: String::new(),
+                        source: String::new(),
+                        path: None,
+                        rev: None,
+                        tag: None,
+                        registry: None,
+                        source_hash: String::new(),
+                        spec_closure_hash: String::new(),
+                        proof_bundle_hash: None,
+                        allow_effects: Vec::new(),
+                        trusted: false,
+                        ffi_libs: Vec::new(),
+                        dependencies: Vec::new(),
+                    },
                 });
                 continue;
             }
@@ -241,7 +265,8 @@ impl Lockfile {
             })?;
             let key = k.trim();
             let val = v.trim();
-            if let Some(pkg) = current.as_mut() {
+            if let Some(pending) = current.as_mut() {
+                let pkg = &mut pending.pkg;
                 match key {
                     "name" => pkg.name = parse_str(val, line_no)?,
                     "version" => pkg.version = parse_str(val, line_no)?,
@@ -249,6 +274,8 @@ impl Lockfile {
                     "path" => pkg.path = Some(parse_str(val, line_no)?),
                     "rev" => pkg.rev = Some(parse_str(val, line_no)?),
                     "tag" => pkg.tag = Some(parse_str(val, line_no)?),
+                    "record_sha256" => pending.record_sha256 = Some(parse_str(val, line_no)?),
+                    "archive_sha256" => pending.archive_sha256 = Some(parse_str(val, line_no)?),
                     "source_hash" => pkg.source_hash = parse_str(val, line_no)?,
                     "spec_closure_hash" => pkg.spec_closure_hash = parse_str(val, line_no)?,
                     "proof_bundle_hash" => pkg.proof_bundle_hash = Some(parse_str(val, line_no)?),
@@ -271,10 +298,18 @@ impl Lockfile {
             } else {
                 match key {
                     "version" => {
-                        version = Some(val.parse().map_err(|_| ManifestError {
+                        let v: u64 = val.parse().map_err(|_| ManifestError {
                             code: "L0201",
                             message: format!("trout.lock:{line_no}: invalid lockfile version"),
-                        })?);
+                        })?;
+                        if v > LOCKFILE_VERSION {
+                            return Err(ManifestError {
+                                code: "E0172",
+                                message: format!(
+                                    "trout.lock:{line_no}: lockfile version {v} was written by a newer trout (this trout reads versions 1 and {LOCKFILE_VERSION}); upgrade trout to read it"
+                                ),
+                            });
+                        }
                     }
                     "resolver" => resolver = Some(parse_str(val, line_no)?),
                     "lock_hash" => lock_hash = Some(parse_str(val, line_no)?),
@@ -289,13 +324,13 @@ impl Lockfile {
                 }
             }
         }
-        if let Some(pkg) = current.take() {
-            finalize_locked_pkg(&pkg, src.lines().count().max(1))?;
-            packages.push(pkg);
+        if let Some(pending) = current.take() {
+            packages.push(pending.finalize(src.lines().count().max(1))?);
         }
 
         let lock = Self {
-            version: version.unwrap_or(LOCKFILE_VERSION),
+            // Version 1 locks read as-is and are always rewritten as the current version.
+            version: LOCKFILE_VERSION,
             resolver: resolver.unwrap_or_else(|| LOCKFILE_RESOLVER.to_string()),
             lock_hash: lock_hash.ok_or_else(|| ManifestError {
                 code: "L0201",
@@ -308,16 +343,71 @@ impl Lockfile {
     }
 }
 
-fn finalize_locked_pkg(pkg: &LockedPackage, line_no: usize) -> Result<(), ManifestError> {
-    if pkg.name.is_empty() || pkg.version.is_empty() || pkg.source.is_empty() {
-        return Err(ManifestError {
-            code: "L0201",
-            message: format!(
-                "trout.lock:{line_no}: `[[package]]` missing required `name`, `version`, or `source`"
-            ),
-        });
+/// A `[[package]]` table being parsed; the registry digests are folded into
+/// `LockedPackage::registry` once the whole table has been read.
+struct PendingPackage {
+    pkg: LockedPackage,
+    record_sha256: Option<String>,
+    archive_sha256: Option<String>,
+}
+
+impl PendingPackage {
+    fn finalize(self, line_no: usize) -> Result<LockedPackage, ManifestError> {
+        let Self {
+            mut pkg,
+            record_sha256,
+            archive_sha256,
+        } = self;
+        if pkg.name.is_empty() || pkg.version.is_empty() || pkg.source.is_empty() {
+            return Err(ManifestError {
+                code: "L0201",
+                message: format!(
+                    "trout.lock:{line_no}: `[[package]]` missing required `name`, `version`, or `source`"
+                ),
+            });
+        }
+        match pkg.source.strip_prefix("registry+") {
+            Some(registry_id) => {
+                let digest = |value: Option<String>, key: &str| match value {
+                    Some(v) if is_sha256_hex(&v) => Ok(v),
+                    Some(v) => Err(ManifestError {
+                        code: "E0171",
+                        message: format!(
+                            "trout.lock:{line_no}: registry package `{}` has malformed `{key}` `{v}` (expected 64 lowercase hex characters)",
+                            pkg.name
+                        ),
+                    }),
+                    None => Err(ManifestError {
+                        code: "E0171",
+                        message: format!(
+                            "trout.lock:{line_no}: registry package `{}` is missing `{key}`",
+                            pkg.name
+                        ),
+                    }),
+                };
+                pkg.registry = Some(RegistryPin {
+                    registry_id: registry_id.to_string(),
+                    record_sha256: digest(record_sha256, "record_sha256")?,
+                    archive_sha256: digest(archive_sha256, "archive_sha256")?,
+                });
+            }
+            None if record_sha256.is_some() || archive_sha256.is_some() => {
+                return Err(ManifestError {
+                    code: "E0171",
+                    message: format!(
+                        "trout.lock:{line_no}: package `{}` has registry digests but source `{}` is not `registry+<id>`",
+                        pkg.name, pkg.source
+                    ),
+                });
+            }
+            None => {}
+        }
+        Ok(pkg)
     }
-    Ok(())
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn escape_str(s: &str) -> String {
@@ -444,6 +534,7 @@ mod tests {
                 path: None,
                 rev: Some("0123456789abcdef0123456789abcdef01234567".into()),
                 tag: Some("v0.2.0".into()),
+                registry: None,
                 source_hash: "sha256:aaa".into(),
                 spec_closure_hash: "sha256:bbb".into(),
                 proof_bundle_hash: Some("sha256:ccc".into()),
@@ -459,6 +550,7 @@ mod tests {
                 path: Some("alpha".into()),
                 rev: None,
                 tag: None,
+                registry: None,
                 source_hash: "sha256:111".into(),
                 spec_closure_hash: "sha256:222".into(),
                 proof_bundle_hash: None,

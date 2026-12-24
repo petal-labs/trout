@@ -3,29 +3,34 @@
 //! `--dry-run` is available, plus `--init-workflow` to write the CI workflow and
 //! `--yank` / `--unyank` to edit the owner's yank requests.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use trout_check::checker::TrustAuditEntry;
+use trout_check::ResolveOptions;
 use trout_check::lock::VerifierPolicy;
 use trout_check::manifest::{DependencySource, TroutManifest};
 use trout_check::pkg::compute_package_spec_closure;
+use trout_check::pkg::mvs::RegistryPin;
+use trout_check::pkg::registry::RegistryBackend;
+use trout_check::pkg::semver::SemVer;
 use trout_check::pkg::source::compute_tree_merkle_hash;
-use trout_check::{CheckOptions, ResolveOptions};
 use trout_kernel::JsonVal;
 use trout_lsp::json_rpc::{json_obj_get, json_str, parse_json};
+use trout_registry::ErrorKind;
 use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::model::ProofCounts;
 use trout_registry::publish::{DerivedSummary, PUBLIC_REGISTRY_ID, Staged, build_record, stage};
-use trout_syntax::{
-    ast::{ImplMemberKind, SourceFile, TopItemKind},
-    parse_source,
-};
+use trout_registry::summary::own_surface_counted_with;
 use trout_verify::smt::discover_cvc5;
+
+use crate::grants::publish_grant_review;
+use crate::registry_accept::{AcceptError, Accepted, accept_resolution, write_lock};
+use crate::registry_backend::{ORIGIN_ENV, feed_registry, lazy_registry};
 
 use trout_registry::intake::{
     DEFAULT_WORKFLOW, GITHUB_ISSUER, YANKS_PATH, YankFile, workflow_identity,
@@ -57,6 +62,9 @@ pub struct GateReport {
     /// Commands run and their output. Each gate failure is a line starting with
     /// [`GATE_ERROR`].
     pub log: String,
+    /// Set when the registry dependencies could not be resolved for a reason that is not
+    /// the package's fault (local IO, cache state or transport): the gates could not decide.
+    pub undecided: Option<String>,
 }
 
 /// Prefix of the log lines that explain a gate failure.
@@ -110,12 +118,14 @@ fn parse_cvc5_version(output: &str) -> Option<String> {
         .then(|| version.to_string())
 }
 
+/// The diagnostic for a missing cvc5.
+pub(crate) const CVC5_MISSING: &str =
+    "cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`";
+
 /// The version of the cvc5 the verifier itself would use, from `cvc5 --version`.
 fn cvc5_version() -> Result<String, String> {
     let Some(cvc5) = discover_cvc5() else {
-        return Err(
-            "cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`".to_string(),
-        );
+        return Err(CVC5_MISSING.to_string());
     };
     let out = Command::new(&cvc5)
         .arg("--version")
@@ -185,11 +195,19 @@ struct Run {
     stdout: String,
 }
 
-/// Runs this trout binary with `args` in `dir`, appending the command and its output to `log`.
-fn run_trout(exe: &Path, dir: &Path, args: &[&str], log: &mut String) -> Run {
+/// Runs this trout binary with `args` and the extra environment `env` in `dir`, appending
+/// the command and its output to `log`.
+fn run_trout(
+    exe: &Path,
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, PathBuf)],
+    log: &mut String,
+) -> Run {
     log.push_str(&format!("$ trout {}\n", args.join(" ")));
     match Command::new(exe)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
@@ -241,178 +259,204 @@ fn proof_counts(verify_json: &str, trusted_exemptions: u64) -> Result<ProofCount
     Ok(counts)
 }
 
-fn is_test_fn(attrs: &[trout_syntax::ast::Attr]) -> bool {
-    attrs
-        .iter()
-        .any(|a| a.name == "test" || a.name == "sim_test")
-}
-
-/// Whether `file` is one of `own`'s modules: not the standard library, not a dependency.
-fn is_own_module(file: &SourceFile, own: &str) -> bool {
-    file.std_module.is_none() && file.package_id.as_deref().is_none_or(|p| p == own)
-}
-
-/// The effects the package declares: the union of the declared effects of every non-test
-/// function, impl method and trusted extern function in `own`'s loaded modules (`files` is
-/// what the checker loaded, so unreachable shipped files do not count). Each declaration
-/// is read on its own, so functions sharing a name cannot hide each other. `@test` and
-/// `@sim_test` functions ship as source but are not part of what consumers call; standard
-/// library and dependency modules are not this package's code. Only ambient effects are
-/// kept: `Alloc(pool)` and effect variables of polymorphic signatures are not capabilities
-/// a consumer grants, and the registry rejects any other name in `effects`.
-fn own_effects(files: &[SourceFile], own: &str) -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for file in files.iter().filter(|f| is_own_module(f, own)) {
-        for item in &file.items {
-            match &item.kind {
-                TopItemKind::Fn(f) if !is_test_fn(&item.attrs) => {
-                    names.extend(f.sig.effects.iter().map(|e| e.name.clone()));
-                }
-                TopItemKind::Impl(imp) => {
-                    for m in &imp.members {
-                        if let ImplMemberKind::Fn(f) = &m.kind {
-                            names.extend(f.sig.effects.iter().map(|e| e.name.clone()));
-                        }
-                    }
-                }
-                TopItemKind::ExternBlock(ex) => {
-                    for sig in &ex.fns {
-                        names.extend(sig.effects.iter().map(|e| e.name.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    names
-        .into_iter()
-        .filter(|n| TroutManifest::is_ambient_effect(n))
-        .collect()
-}
-
-/// Refuses test-function names that could hide a shipped function: a test name declared by
-/// any other top-level function in the shipped sources, or declared by two tests.
-fn check_test_names(sources: &[(String, SourceFile)]) -> Result<(), String> {
-    let mut declared: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
-    for (rel, file) in sources {
-        for item in &file.items {
-            if let TopItemKind::Fn(f) = &item.kind {
-                declared
-                    .entry(f.sig.name.as_str())
-                    .or_default()
-                    .push((rel.as_str(), is_test_fn(&item.attrs)));
-            }
-        }
-    }
-    let mut problems = Vec::new();
-    for (name, decls) in &declared {
-        if decls.len() > 1 && decls.iter().any(|(_, test)| *test) {
-            let mut places: Vec<String> = decls
-                .iter()
-                .map(|(rel, test)| format!("{rel}{}", if *test { " (@test)" } else { "" }))
-                .collect();
-            places.sort();
-            problems.push(format!("`{name}` in {}", places.join(", ")));
-        }
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "a test function shares its name with another function, so its effects cannot be told apart; rename it: {}",
-            problems.join("; ")
-        ))
-    }
-}
-
-/// Every shipped `.tr` file of the extracted package, parsed, keyed by relative path.
-fn parse_shipped(extracted: &Path) -> Result<Vec<(String, SourceFile)>, String> {
-    let mut files = Vec::new();
-    tr_files(extracted, "", &mut files)?;
-    files
-        .into_iter()
-        .map(|rel| {
-            let src = fs::read_to_string(extracted.join(&rel))
-                .map_err(|e| format!("cannot read `{rel}`: {e}"))?;
-            let ast = parse_source(&src)
-                .map_err(|e| format!("parse error in `{rel}` ({}): {}", e.code, e.message))?;
-            Ok((rel, ast))
-        })
-        .collect()
-}
-
-/// What the trust audit says a release trusts rather than proves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrustSummary {
-    /// `[ffi.<name>]` table names and trusted extern symbols.
-    ffi: Vec<String>,
-    /// Qualified names of `@unverified` functions.
-    unverified: Vec<String>,
-    /// `@unverified` functions plus trusted extern functions: contracts assumed, not proved.
-    trusted_exemptions: u64,
-}
-
-/// Summarises the checker's trust audit for `own`'s code. Entries about dependencies are
-/// left out: the record describes this package only. An entry of a kind this toolchain does
-/// not know is an error, so the record cannot understate what is trusted.
-fn trust_summary(entries: &[TrustAuditEntry], own: &str) -> Result<TrustSummary, String> {
-    let mut ffi = BTreeSet::new();
-    let mut trusted_externs = BTreeSet::new();
-    let mut unverified = BTreeSet::new();
-    for entry in entries {
-        let symbol = entry.symbol.as_str();
-        let known = matches!(
-            entry.kind.as_str(),
-            "ffi_lib" | "trusted_ffi" | "unverified" | "transitively_tainted"
-        );
-        if !known {
-            return Err(format!(
-                "trust audit has an entry of unknown kind `{}` (`{symbol}`)",
-                entry.kind
-            ));
-        }
-        // The checker marks entries about dependency code with their package.
-        if entry.package.as_deref().is_some_and(|p| p != own) {
-            continue;
-        }
-        match entry.kind.as_str() {
-            "ffi_lib" => {
-                let name = symbol.rsplit_once("::ffi::").map_or(symbol, |(_, n)| n);
-                ffi.insert(name.to_string());
-            }
-            "trusted_ffi" => {
-                ffi.insert(symbol.to_string());
-                trusted_externs.insert(symbol.to_string());
-            }
-            "unverified" => {
-                unverified.insert(symbol.to_string());
-            }
-            // A verified caller of an `@unverified` function: the callee is already listed.
-            _ => {}
-        }
-    }
-    Ok(TrustSummary {
-        trusted_exemptions: (trusted_externs.len() + unverified.len()) as u64,
-        ffi: ffi.into_iter().collect(),
-        unverified: unverified.into_iter().collect(),
-    })
-}
-
-/// Names of dependencies that need the registry resolver (#33), from the extracted manifest.
-fn registry_dependencies(manifest: &TroutManifest) -> Vec<String> {
+/// Whether the extracted manifest has dependencies that resolve through the registry.
+fn has_registry_dependencies(manifest: &TroutManifest) -> bool {
     manifest
         .dependencies
         .values()
         .chain(manifest.dev_dependencies.values())
-        .filter(|d| d.source == DependencySource::Registry)
-        .map(|d| d.alias.clone())
-        .collect()
+        .any(|d| matches!(d.source, DependencySource::Registry { .. }))
 }
 
+/// A multi-line message (the grant review) as its first and last non-empty lines.
+fn first_and_last_line(message: &str) -> String {
+    let mut lines = message.lines().filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    match lines.next_back() {
+        Some(last) => format!("{first}; {last}"),
+        None => first.to_string(),
+    }
+}
+
+/// Where the gates resolve a package's registry dependencies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyOrigin {
+    /// `TROUT_REGISTRY_ORIGIN` or the default origin, with the configured cache, as
+    /// `trout fetch` resolves (`trout publish`).
+    Configured,
+    /// Only this feed directory, offline otherwise (no git fetch) and with a fresh cache
+    /// (admission, from the index's checked-out `feed/`). Failures of the feed itself are
+    /// the index's, not the package's.
+    Feed(PathBuf),
+}
+
+/// What every gate runs with for an origin: the environment of the gate commands and,
+/// for a feed origin, the fresh cache that replaces the configured one for all of them.
+struct GateEnv {
+    env: Vec<(&'static str, PathBuf)>,
+    /// The fresh cache of a feed origin, removed when the gates are done.
+    cache: Option<TempDir>,
+}
+
+impl GateEnv {
+    fn new(origin: &DependencyOrigin) -> Result<Self, String> {
+        Ok(match origin {
+            DependencyOrigin::Configured => Self {
+                env: Vec::new(),
+                cache: None,
+            },
+            DependencyOrigin::Feed(feed) => {
+                let cache = TempDir::new()?;
+                Self {
+                    env: vec![
+                        ("TROUT_CACHE_DIR", cache.0.clone()),
+                        (ORIGIN_ENV, feed.clone()),
+                    ],
+                    cache: Some(cache),
+                }
+            }
+        })
+    }
+
+    /// The cache in-process loading uses: the feed origin's own, or `None` for the
+    /// configured one.
+    fn cache_dir(&self) -> Option<&Path> {
+        self.cache.as_ref().map(|c| c.0.as_path())
+    }
+}
+
+/// The accepted registry dependencies of an extracted package.
+struct GateDeps {
+    registry: Arc<dyn RegistryBackend>,
+    /// The selected registry releases, by name.
+    pins: BTreeMap<String, (SemVer, RegistryPin)>,
+}
+
+/// Why the registry dependencies were not accepted.
+enum DepsFailure {
+    /// The package or a dependency fails a check: the gate fails.
+    Rejected(String),
+    /// Not the package's fault: the registry could not be reached or used here. The gates
+    /// could not decide.
+    Undecided(String),
+}
+
+/// Codes of registry failures that are never the package's fault: transport and local
+/// state.
+const LOCAL_FAILURES: &[ErrorKind] = &[ErrorKind::Transport, ErrorKind::State];
+
+/// Codes that, under a feed origin, are failures of the index's own feed documents or
+/// blobs: malformed, badly signed, rolled back, expired or not matching their digests.
+const FEED_FAILURES: &[ErrorKind] = &[
+    ErrorKind::Json,
+    ErrorKind::Schema,
+    ErrorKind::Signature,
+    ErrorKind::Root,
+    ErrorKind::Expired,
+    ErrorKind::Rollback,
+    ErrorKind::Tampered,
+    ErrorKind::Digest,
+];
+
+impl DepsFailure {
+    /// Classifies a failure by its code. Transport and local state failures are never the
+    /// package's fault; under a feed origin neither are failures of the feed itself.
+    /// Everything else (an unlisted, yanked or revoked dependency, no matching version, a
+    /// missing grant, checker or verification failures) rejects.
+    fn classify(code: Option<&str>, message: String, origin: &DependencyOrigin) -> Self {
+        let feed = matches!(origin, DependencyOrigin::Feed(_));
+        let undecided = code.is_some_and(|code| {
+            LOCAL_FAILURES
+                .iter()
+                .chain(if feed { FEED_FAILURES } else { &[] })
+                .any(|k| k.code() == code)
+        });
+        if undecided {
+            Self::Undecided(message)
+        } else {
+            Self::Rejected(message)
+        }
+    }
+}
+
+/// The gate error for registry dependencies the gates could not decide on: under a feed
+/// origin the index's own feed is at fault, otherwise the configured registry.
+fn undecided_error(origin: &DependencyOrigin, detail: &str) -> String {
+    match origin {
+        DependencyOrigin::Feed(_) => format!("the index's feed could not be used: {detail}"),
+        DependencyOrigin::Configured => format!("could not reach the registry: {detail}"),
+    }
+}
+
+/// The gate error when the feed origin's fresh cache cannot be created.
+fn gate_env_error(detail: &str) -> String {
+    format!("could not create a temporary cache: {detail}")
+}
+
+/// Resolves and accepts the registry dependencies of the package in `extracted` exactly as
+/// `trout fetch` does (signed metadata, MVS, integrity, the checker, the record comparison
+/// and local verification), with the grants of the package's own `trout.toml`. With
+/// `include_dev_deps`, registry dev-dependencies are resolved, reviewed and accepted too.
+/// A missing grant fails with the grant review (E0179) before any archive is fetched. The
+/// accepted selection is written to `extracted/trout.lock` for the gate commands.
+///
+/// Under a feed origin, resolution is offline (no git fetch) apart from the feed itself,
+/// and uses only the gates' fresh cache.
+fn accept_dependencies(
+    extracted: &Path,
+    origin: &DependencyOrigin,
+    gate_env: &GateEnv,
+    include_dev_deps: bool,
+    log: &mut String,
+) -> Result<GateDeps, DepsFailure> {
+    let manifest = extracted.join("trout.toml");
+    let mut opts = ResolveOptions {
+        include_dev_deps,
+        ..ResolveOptions::default()
+    };
+    let registry: Arc<dyn RegistryBackend> = match (origin, gate_env.cache_dir()) {
+        (DependencyOrigin::Feed(feed), Some(cache)) => {
+            opts.offline = true;
+            opts.cache_dir = Some(cache.to_path_buf());
+            feed_registry(cache, feed)
+        }
+        _ => lazy_registry(&opts, &manifest),
+    };
+    opts.registry = Some(registry.clone());
+    log.push_str("$ (in process) resolve and accept registry dependencies, as `trout fetch`\n");
+    match publish_grant_review(&manifest, &opts) {
+        Ok(None) => {}
+        Ok(Some(review)) => return Err(DepsFailure::Rejected(review)),
+        Err(e) => return Err(DepsFailure::classify(Some(e.code), e.to_string(), origin)),
+    }
+    let Accepted { ws, .. } = accept_resolution(&manifest, opts).map_err(|e| {
+        let code = match &e {
+            AcceptError::Coded(m) => Some(m.code),
+            AcceptError::Other(_) => None,
+        };
+        DepsFailure::classify(code, e.to_string(), origin)
+    })?;
+    write_lock(&ws).map_err(DepsFailure::Undecided)?;
+    let pins = ws
+        .packages
+        .values()
+        .filter_map(|p| Some((p.name.clone(), (p.version.clone(), p.registry.clone()?))))
+        .collect();
+    Ok(GateDeps { registry, pins })
+}
+
+/// The manifest the gate commands load. A bare `trout.toml` has an empty parent, which
+/// the resolver cannot locate once the package has dependencies.
+const GATE_MANIFEST: &str = "./trout.toml";
+
 /// Runs the publish gates on an extracted archive. Gates spawn this trout binary inside
-/// `extracted` and never look at a working copy. The derived summary is computed only when
-/// `fmt`, `check` and `verify` all pass.
-pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
+/// `extracted` and never look at a working copy. `fmt` runs first; then registry
+/// dependencies (and, when the test gate runs, registry dev-dependencies) are resolved and
+/// accepted from `origin`, and every later gate sees that selection. Under a feed origin
+/// every gate uses a fresh cache, never the configured one. A resolution that fails for a
+/// reason that is not the package's fault sets [`GateReport::undecided`] and fails no
+/// gate. The derived summary is computed only when `fmt`, `check` and `verify` all pass.
+pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> GateReport {
     let mut report = GateReport {
         fmt: None,
         check: None,
@@ -420,6 +464,7 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
         test: None,
         summary: None,
         log: String::new(),
+        undecided: None,
     };
     let fail = |report: &mut GateReport, message: String| {
         report.log.push_str(&format!("{GATE_ERROR}{message}\n"));
@@ -459,10 +504,16 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
             return report;
         }
     };
-    let needs_registry = registry_dependencies(&manifest);
-    let resolvable = needs_registry.is_empty();
+    let gate_env = match GateEnv::new(origin) {
+        Ok(g) => g,
+        Err(e) => {
+            fail(&mut report, gate_env_error(&e));
+            report.undecided = Some(gate_env_error(&e));
+            return report;
+        }
+    };
+    let env = gate_env.env.as_slice();
 
-    let mut verify_stdout = String::new();
     if wants_static {
         let mut files = Vec::new();
         report.fmt = Some(match tr_files(extracted, "", &mut files) {
@@ -470,7 +521,7 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
             Ok(()) => {
                 let mut args = vec!["fmt", "--check"];
                 args.extend(files.iter().map(String::as_str));
-                let run = run_trout(&exe, extracted, &args, &mut report.log);
+                let run = run_trout(&exe, extracted, &args, env, &mut report.log);
                 if !run.ok {
                     fail(
                         &mut report,
@@ -484,58 +535,84 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
                 false
             }
         });
+    }
 
-        if resolvable {
-            let run = run_trout(
-                &exe,
-                extracted,
-                &[
-                    "check",
-                    "--strict",
-                    "--json",
-                    "--offline",
-                    "--manifest",
-                    "trout.toml",
-                ],
-                &mut report.log,
-            );
-            if !run.ok {
-                fail(&mut report, "check: `trout check --strict` failed".into());
+    let deps = if has_registry_dependencies(&manifest) {
+        match accept_dependencies(extracted, origin, &gate_env, wants_test, &mut report.log) {
+            Ok(deps) => Some(deps),
+            Err(DepsFailure::Undecided(message)) => {
+                report.log.push_str(message.trim_end());
+                report.log.push('\n');
+                fail(
+                    &mut report,
+                    undecided_error(origin, &first_and_last_line(&message)),
+                );
+                report.undecided = Some(undecided_error(origin, &message));
+                return report;
             }
-            report.check = Some(run.ok);
-
-            let run = run_trout(
-                &exe,
-                extracted,
-                &[
-                    "verify",
-                    "--strict",
-                    "--json",
-                    "--offline",
-                    "--manifest",
-                    "trout.toml",
-                ],
-                &mut report.log,
-            );
-            if !run.ok {
-                fail(&mut report, "verify: `trout verify --strict` failed".into());
+            Err(DepsFailure::Rejected(message)) => {
+                report.log.push_str(message.trim_end());
+                report.log.push('\n');
+                let gate = if wants_static { "check" } else { "test" };
+                fail(
+                    &mut report,
+                    format!(
+                        "{gate}: registry dependencies: {}",
+                        first_and_last_line(&message)
+                    ),
+                );
+                if wants_static {
+                    report.check = Some(false);
+                }
+                if wants_test {
+                    report.test = Some(false);
+                }
+                return report;
             }
-            verify_stdout = run.stdout;
-            report.verify = Some(run.ok);
-        } else {
-            fail(
-                &mut report,
-                format!(
-                    "check: dependency {} requires registry resolution (#33)",
-                    needs_registry
-                        .iter()
-                        .map(|n| format!("`{n}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            );
-            report.check = Some(false);
         }
+    } else {
+        None
+    };
+
+    if wants_static {
+        let run = run_trout(
+            &exe,
+            extracted,
+            &[
+                "check",
+                "--strict",
+                "--json",
+                "--offline",
+                "--manifest",
+                GATE_MANIFEST,
+            ],
+            env,
+            &mut report.log,
+        );
+        if !run.ok {
+            fail(&mut report, "check: `trout check --strict` failed".into());
+        }
+        report.check = Some(run.ok);
+
+        let run = run_trout(
+            &exe,
+            extracted,
+            &[
+                "verify",
+                "--strict",
+                "--json",
+                "--offline",
+                "--manifest",
+                GATE_MANIFEST,
+            ],
+            env,
+            &mut report.log,
+        );
+        if !run.ok {
+            fail(&mut report, "verify: `trout verify --strict` failed".into());
+        }
+        let verify_stdout = run.stdout;
+        report.verify = Some(run.ok);
 
         // The toolchain and verifier profile pin what verified the package: a build that
         // cannot name them fails the verify gate.
@@ -556,9 +633,10 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
         {
             match derive_summary(
                 extracted,
-                &manifest.package_name,
                 &policy,
                 &verify_stdout,
+                deps.as_ref(),
+                gate_env.cache_dir(),
                 &mut report.log,
             ) {
                 Ok(mut summary) => {
@@ -575,24 +653,17 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
     }
 
     if wants_test {
-        if resolvable {
-            let run = run_trout(
-                &exe,
-                extracted,
-                &["test", "--offline", "--manifest", "trout.toml"],
-                &mut report.log,
-            );
-            if !run.ok {
-                fail(&mut report, "test: `trout test` failed".into());
-            }
-            report.test = Some(run.ok);
-        } else if which == Gates::Test {
-            fail(
-                &mut report,
-                "test: dependencies require registry resolution (#33)".into(),
-            );
-            report.test = Some(false);
+        let run = run_trout(
+            &exe,
+            extracted,
+            &["test", "--offline", "--manifest", GATE_MANIFEST],
+            env,
+            &mut report.log,
+        );
+        if !run.ok {
+            fail(&mut report, "test: `trout test` failed".into());
         }
+        report.test = Some(run.ok);
     }
     report
 }
@@ -600,40 +671,35 @@ pub fn run_gates(extracted: &Path, which: Gates) -> GateReport {
 /// Hashes, effects, trust lists and proof counts of the extracted package. Effects and
 /// the trust audit come from the same loader and checker as `trout query effects` and
 /// `trout query trust-audit`, so test functions are taken from exactly the modules those
-/// queries see. The toolchain and verifier profile are filled in by the caller.
+/// queries see; registry dependencies load at the releases `deps` selected. The toolchain
+/// and verifier profile are filled in by the caller.
 fn derive_summary(
     extracted: &Path,
-    own: &str,
     policy: &VerifierPolicy,
     verify_stdout: &str,
+    deps: Option<&GateDeps>,
+    cache_dir: Option<&Path>,
     log: &mut String,
 ) -> Result<DerivedSummary, String> {
     let source_tree_hash = compute_tree_merkle_hash(extracted)
         .map_err(|e| format!("source tree hash: error[{}]: {}", e.code, e.message))?;
     let spec_closure_hash = compute_package_spec_closure(extracted, policy)
         .map_err(|e| format!("spec closure hash: error[{}]: {}", e.code, e.message))?;
-    let manifest = extracted.join("trout.toml");
     log.push_str("$ (in process) load and check trout.toml for effects and trust audit\n");
-    let db = crate::load_db_with_options(
-        &[manifest.to_string_lossy().into_owned()],
-        &ResolveOptions {
-            offline: true,
-            ..ResolveOptions::default()
-        },
+    let (surface, trusted_exemptions) = own_surface_counted_with(
+        extracted,
+        deps.map(|d| d.registry.clone()),
+        deps.map(|d| d.pins.clone()).unwrap_or_default(),
+        cache_dir,
     )
-    .map_err(|e| format!("cannot load the package for the summary: {e}"))?;
-    let checked = db.check(CheckOptions {
-        strict_verify: false,
-    });
-    check_test_names(&parse_shipped(extracted)?)?;
-    let trust = trust_summary(&checked.trust_audit, own)?;
+    .map_err(|e| e.message)?;
     Ok(DerivedSummary {
         source_tree_hash,
         spec_closure_hash,
-        effects: own_effects(&db.files(), own),
-        proof_counts: proof_counts(verify_stdout, trust.trusted_exemptions)?,
-        ffi: trust.ffi,
-        unverified: trust.unverified,
+        effects: surface.effects,
+        proof_counts: proof_counts(verify_stdout, trusted_exemptions)?,
+        ffi: surface.ffi,
+        unverified: surface.unverified,
         toolchain: String::new(),
         verifier_profile: String::new(),
     })
@@ -1111,7 +1177,7 @@ fn dry_run(pkg_dir: &Path) -> Result<Outcome, String> {
     let root = format!("{}-{}", staged.name, staged.version);
     extract_tar(&staged.archive, &root, &ArchiveLimits::DEFAULT, &extracted)
         .map_err(|e| e.to_string())?;
-    let gates = run_gates(&extracted, Gates::All);
+    let gates = run_gates(&extracted, Gates::All, &DependencyOrigin::Configured);
     let mut errors = gates.errors();
     let record_bytes = if gates.passed(Gates::All) {
         gates
@@ -1498,6 +1564,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn undecided_wording_names_the_feed_under_a_feed_origin() {
+        assert_eq!(
+            undecided_error(
+                &DependencyOrigin::Feed(PathBuf::from("feed")),
+                "E0507 stale"
+            ),
+            "the index's feed could not be used: E0507 stale"
+        );
+        assert_eq!(
+            undecided_error(&DependencyOrigin::Configured, "E0517 down"),
+            "could not reach the registry: E0517 down"
+        );
+        assert_eq!(
+            gate_env_error("cannot create `/x`: denied"),
+            "could not create a temporary cache: cannot create `/x`: denied"
+        );
+    }
+
+    #[test]
     fn cvc5_version_is_read_from_the_banner() {
         assert_eq!(
             parse_cvc5_version("This is cvc5 version 1.3.2 [git tag 1.3.2 branch HEAD]\n"),
@@ -1536,110 +1621,6 @@ mod tests {
             }
         );
         assert!(counts.proved + counts.trusted_exemptions <= counts.obligations);
-    }
-
-    fn audit(symbol: &str, kind: &str, package: Option<&str>) -> TrustAuditEntry {
-        TrustAuditEntry {
-            symbol: symbol.to_string(),
-            kind: kind.to_string(),
-            detail: String::new(),
-            package: package.map(str::to_string),
-        }
-    }
-
-    fn module(src: &str, package: Option<&str>, std: bool) -> SourceFile {
-        let mut f = parse_source(src).unwrap();
-        f.package_id = package.map(str::to_string);
-        if std {
-            f.std_module = Some("std::x".into());
-        }
-        f
-    }
-
-    fn parsed(rel: &str, src: &str) -> (String, SourceFile) {
-        (rel.to_string(), parse_source(src).unwrap())
-    }
-
-    #[test]
-    fn own_effects_union_every_ambient_declaration() {
-        let own = module(
-            "struct A {}\n\nstruct B {}\n\nimpl A {\n    fn run() -> i64 ! Net {\n        1\n    }\n}\n\nimpl B {\n    fn run() -> i64 {\n        2\n    }\n}\n\nfn alloc(mut p: @stack) -> i64 ! Alloc(p) {\n    0\n}\n\nfn apply[!E](f: fn() -> i64 ! E) -> i64 ! E {\n    f()\n}\n\n@test\nfn t() ! IO {\n    assert(1 == 1)\n}\n",
-            Some("app"),
-            false,
-        );
-        let dep = module("fn d() -> i64 ! FS {\n    0\n}\n", Some("dep"), false);
-        let std = module("fn s() -> i64 ! Mem {\n    0\n}\n", None, true);
-        assert_eq!(own_effects(&[own, dep, std], "app"), vec!["Net"]);
-    }
-
-    #[test]
-    fn test_name_collisions_are_refused() {
-        let ok = [
-            parsed("src/lib.tr", "fn add() -> i64 {\n    1\n}\n"),
-            parsed("src/extra.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-        ];
-        assert!(check_test_names(&ok).is_ok());
-        let clash = [
-            parsed("src/lib.tr", "fn t() -> i64 {\n    1\n}\n"),
-            parsed("src/extra.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-        ];
-        let err = check_test_names(&clash).unwrap_err();
-        assert!(
-            err.contains("`t` in src/extra.tr (@test), src/lib.tr"),
-            "{err}"
-        );
-        let twice = [
-            parsed("src/a.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-            parsed("src/b.tr", "@test\nfn t() {\n    assert(1 == 1)\n}\n"),
-        ];
-        assert!(check_test_names(&twice).is_err());
-    }
-
-    #[test]
-    fn trust_summary_lists_ffi_and_unverified_and_counts_exemptions() {
-        let entries = [
-            audit("app::ffi::zlib", "ffi_lib", None),
-            audit("native_hook", "trusted_ffi", None),
-            audit("raw", "unverified", None),
-            audit("Counter::bump", "unverified", None),
-            audit("caller", "transitively_tainted", None),
-        ];
-        assert_eq!(
-            trust_summary(&entries, "app").unwrap(),
-            TrustSummary {
-                ffi: vec!["native_hook".to_string(), "zlib".to_string()],
-                unverified: vec!["Counter::bump".to_string(), "raw".to_string()],
-                trusted_exemptions: 3,
-            }
-        );
-    }
-
-    #[test]
-    fn trust_summary_uses_entry_ownership_not_symbol_names() {
-        let entries = [
-            // Own entries whose names look like dependency symbols still count.
-            audit("pkg__x__y", "trusted_ffi", None),
-            audit("dep::raw", "unverified", None),
-            // Entries the checker attributes to a dependency do not.
-            audit("dep::ffi::zlib", "ffi_lib", Some("dep")),
-            audit("dep::hook", "trusted_ffi", Some("dep")),
-            audit("dep::other", "unverified", Some("dep")),
-            audit("dep::caller", "transitively_tainted", Some("dep")),
-        ];
-        assert_eq!(
-            trust_summary(&entries, "app").unwrap(),
-            TrustSummary {
-                ffi: vec!["pkg__x__y".to_string()],
-                unverified: vec!["dep::raw".to_string()],
-                trusted_exemptions: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn trust_summary_rejects_unknown_kinds() {
-        let err = trust_summary(&[audit("x", "something_new", None)], "app").unwrap_err();
-        assert!(err.contains("unknown kind `something_new`"), "{err}");
     }
 
     #[test]

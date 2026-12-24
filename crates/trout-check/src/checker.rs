@@ -139,7 +139,7 @@ pub fn check_workspace_with_policy(
     let mut ghost_names: BTreeSet<String> = BTreeSet::new();
     let mut unverified_fns: BTreeSet<String> = BTreeSet::new();
     let mut approved_unverified_fns: BTreeSet<String> = BTreeSet::new();
-    let mut fn_sigs: BTreeMap<String, FnSig> = BTreeMap::new();
+    let mut fn_sigs = CallableSigs::default();
     let mut struct_decls: Vec<StructDecl> = Vec::new();
 
     for file in files {
@@ -160,7 +160,7 @@ pub fn check_workspace_with_policy(
                             approved_unverified_fns.insert(f.sig.name.clone());
                         }
                     }
-                    fn_sigs.insert(f.sig.name.clone(), f.sig.clone());
+                    fn_sigs.callables.insert(f.sig.name.clone(), f.sig.clone());
                 }
                 TopItemKind::Struct(s) => {
                     struct_decls.push(s.clone());
@@ -176,7 +176,17 @@ pub fn check_workspace_with_policy(
                                 struct_decls.push(s.clone());
                             }
                             SpecMemberKind::FnSig(sig) => {
-                                fn_sigs.insert(sig.name.clone(), sig.clone());
+                                // A receiverless declaration is known by its call path (a
+                                // bare name is resolved through `CallableNames`); a method is
+                                // what a `.name()` call reaches.
+                                if crate::callable_keys::has_receiver(sig) {
+                                    fn_sigs.methods.insert(sig.name.clone(), sig.clone());
+                                } else {
+                                    fn_sigs.callables.insert(
+                                        format!("{}::{}", prefix.replace('.', "::"), sig.name),
+                                        sig.clone(),
+                                    );
+                                }
                                 surface.push(build_surface_fn(&prefix, sig, true, false));
                                 if is_dep && let Some(dp) = dep_pol {
                                     check_dep_declared_effects(
@@ -199,21 +209,72 @@ pub fn check_workspace_with_policy(
                                 ghost_names.insert(g.sig.name.clone());
                             }
                             ImplMemberKind::Fn(f) => {
-                                let key = if !f.sig.generics.is_empty()
-                                    && matches!(f.sig.params.first(), Some(Param::Receiver { .. }))
+                                // A receiverless function is known by the paths a call names
+                                // it by: its call path, and `Type::name` in an impl of a spec
+                                // for a type (a bare name is resolved through
+                                // `CallableNames`). A generic method is also known as
+                                // `Type::name`: a call the checker rewrites to that
+                                // identifier reaches it by exact key (`generic_methods`),
+                                // and a path written in source goes through the resolver.
+                                let has_receiver = crate::callable_keys::has_receiver(&f.sig);
+                                let keys: Vec<String> = if !has_receiver {
+                                    std::iter::once(crate::callable_keys::static_call_path(
+                                        imp,
+                                        &f.sig.name,
+                                    ))
+                                    .chain(crate::callable_keys::type_call_path(imp, &f.sig.name))
+                                    .collect()
+                                } else if !f.sig.generics.is_empty()
                                     && let TypeKind::Named { path, .. } = imp.receiver_type().kind
                                 {
-                                    format!("{}::{}", path.last_ident(), f.sig.name)
+                                    vec![format!("{}::{}", path.last_ident(), f.sig.name)]
                                 } else {
-                                    f.sig.name.clone()
+                                    Vec::new()
                                 };
-                                if m_unverified {
-                                    unverified_fns.insert(key.clone());
-                                    if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
-                                        approved_unverified_fns.insert(key.clone());
+                                let approved = m_unverified
+                                    && is_dep
+                                    && dep_pol.is_some_and(|d| d.trusted_unverified);
+                                if has_receiver {
+                                    match keys.first() {
+                                        // Its calls are rewritten to this key, so it never
+                                        // stands for the bare method name.
+                                        Some(key) => fn_sigs.add_generic_method(
+                                            key,
+                                            &f.sig,
+                                            m_unverified,
+                                            approved,
+                                        ),
+                                        None => {
+                                            fn_sigs.add_method(&f.sig);
+                                            // A call with explicit brackets (`s.m[!Async]()`)
+                                            // is rewritten for any method on a named type.
+                                            if let TypeKind::Named { path, .. } =
+                                                imp.receiver_type().kind
+                                            {
+                                                fn_sigs
+                                                    .bracketed_methods
+                                                    .entry(format!(
+                                                        "{}::{}",
+                                                        path.last_ident(),
+                                                        f.sig.name
+                                                    ))
+                                                    .or_insert_with(|| f.sig.clone());
+                                            }
+                                        }
                                     }
                                 }
-                                fn_sigs.entry(key).or_insert_with(|| f.sig.clone());
+                                for key in keys {
+                                    if m_unverified {
+                                        unverified_fns.insert(key.clone());
+                                        if approved {
+                                            approved_unverified_fns.insert(key.clone());
+                                        }
+                                    }
+                                    fn_sigs
+                                        .callables
+                                        .entry(key)
+                                        .or_insert_with(|| f.sig.clone());
+                                }
                             }
                             _ => {}
                         }
@@ -307,7 +368,12 @@ pub fn check_workspace_with_policy(
         }
     }
 
+    fn_sigs.names = crate::callable_keys::CallableNames::index(files);
+    fn_sigs.index_unknown_receivers();
+    fn_sigs.check_rewritten_calls(files, &mut diagnostics);
     crate::system_effects::check(files, &fn_sigs, &mut diagnostics);
+    crate::test_refs::check(files, &mut diagnostics);
+    crate::duplicates::check(files, &mut diagnostics);
     for s in &struct_decls {
         let info = compute_struct_layout(s, &struct_layouts);
         struct_layouts.insert(s.name.clone(), info);
@@ -371,10 +437,13 @@ pub fn check_workspace_with_policy(
                         if let ImplMemberKind::Fn(f) = &m.kind {
                             let is_ver = !(item_unverified || has_attr(&m.attrs, "unverified"));
                             let qname = format!("{prefix}::{}", f.sig.name);
+                            // The trust audit (and so a release record) names the member by
+                            // its report symbol, which keeps impls of one spec apart.
+                            let symbol = crate::callable_keys::member_symbol(imp, &f.sig.name);
                             let pretty = if is_dep {
-                                display_pkg_symbol(&qname, pkg_name)
+                                display_pkg_symbol(&symbol, pkg_name)
                             } else {
-                                qname.clone()
+                                symbol
                             };
                             if !is_ver {
                                 let detail = if let Some(pkg) = pkg_name.filter(|_| is_dep) {
@@ -517,7 +586,7 @@ fn check_dep_fn_capabilities(
     dp: &crate::pkg::DependencyPolicy,
     symbol: &str,
     f: &FnDecl,
-    sigs: &BTreeMap<String, FnSig>,
+    sigs: &CallableSigs,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
     let mut reported: BTreeSet<String> = BTreeSet::new();
@@ -554,6 +623,7 @@ fn check_dep_fn_capabilities(
                     ExprKind::Path(p) => Some(p.display_str()),
                     _ => None,
                 };
+                let callee_sig = sigs.callee(constructor);
                 if let Some(n) = cname {
                     if n.starts_with("core::net_") {
                         needed.push(("Net", e.span));
@@ -582,7 +652,7 @@ fn check_dep_fn_capabilities(
                     ) {
                         needed.push(("Mem", e.span));
                     }
-                    if let Some(callee_sig) = sigs.get(&n) {
+                    if let Some(callee_sig) = callee_sig {
                         for ce in &callee_sig.effects {
                             if TroutManifest::is_ambient_effect(&ce.name) {
                                 needed.push((ce.name.as_str(), e.span));
@@ -610,12 +680,225 @@ fn check_dep_fn_capabilities(
     });
 }
 
+/// A generic method, as a call the checker rewrote to `Type::name` reaches it.
+struct GenericMethod {
+    sig: FnSig,
+    /// Marked `@unverified`.
+    unverified: bool,
+    /// `@unverified` in a dependency whose unverified code the root trusts.
+    approved: bool,
+}
+
+/// The signatures a call can reach. A name or path written in source is looked up only
+/// through the shared resolver ([`crate::callable_keys::CallableNames`]), so the checker
+/// means the definition lowering and the verifier reach. A generic method call the checker
+/// itself rewrote ([`generic_method_key`]) is looked up by its exact key and nothing else.
+#[derive(Default)]
+pub(crate) struct CallableSigs {
+    names: crate::callable_keys::CallableNames,
+    /// Top-level functions by name, receiverless impl functions and spec declarations by
+    /// call path (and `Type::name` for an impl of a spec for a type), and generic methods
+    /// by `Type::name` for a path written in source.
+    callables: BTreeMap<String, FnSig>,
+    /// Methods with a receiver, by name: what a `.name()` call reaches. The receiver type
+    /// is not known here, so of several methods with one name the first is used, as on
+    /// main; no other callable's signature ever takes their place. A generic method on a
+    /// named type is not here: its calls are rewritten, and reach `generic_methods`.
+    methods: BTreeMap<String, FnSig>,
+    /// Generic methods on a named type by `Type::name`, for the identifiers the checker
+    /// rewrites their calls to. Never consulted for anything written in source.
+    generic_methods: BTreeMap<String, GenericMethod>,
+    /// Non-generic methods on a named type by `Type::name`: the checker also rewrites a
+    /// call of one when it has explicit brackets (`s.m[!Async]()`). Like any non-generic
+    /// method, never tainted (as on main).
+    bracketed_methods: BTreeMap<String, FnSig>,
+    /// What a `.name()` call reaches when generic methods have that name and the call was
+    /// not rewritten, its receiver type being unknown (a closure parameter, a loop
+    /// variable): the signature `methods` holds for the name, else the first generic
+    /// method's, with the effects of every generic method of that name added. Such a call
+    /// may be any of them, so it answers for all.
+    unknown_receiver: BTreeMap<String, FnSig>,
+}
+
+/// The key of a generic method call the checker rewrote (`s.m(x)` to `S::m(s, x)`): the
+/// rewrite's callee is the single identifier `S::m`. Source cannot spell it, since an
+/// identifier token holds no `::` and a written `S::m` is an `ExprKind::Path`.
+fn generic_method_key(callee: &Expr) -> Option<&str> {
+    match &callee.kind {
+        ExprKind::Ident(n) if n.contains("::") => Some(n),
+        _ => None,
+    }
+}
+
+impl CallableSigs {
+    /// Adds an impl's method, unless a spec declaration or an earlier method already
+    /// took its name (as on main).
+    fn add_method(&mut self, sig: &FnSig) {
+        self.methods
+            .entry(sig.name.clone())
+            .or_insert_with(|| sig.clone());
+    }
+
+    /// Adds a generic method under its `Type::name` key. Of two with one key the first
+    /// signature is kept and either's `@unverified` taints the key (as on main).
+    fn add_generic_method(&mut self, key: &str, sig: &FnSig, unverified: bool, approved: bool) {
+        let method = self
+            .generic_methods
+            .entry(key.to_owned())
+            .or_insert_with(|| GenericMethod {
+                sig: sig.clone(),
+                unverified: false,
+                approved: false,
+            });
+        method.unverified |= unverified;
+        method.approved |= approved;
+    }
+
+    /// Builds `unknown_receiver`, once every method is known.
+    fn index_unknown_receivers(&mut self) {
+        for g in self.generic_methods.values().map(|m| &m.sig) {
+            let merged = self
+                .unknown_receiver
+                .entry(g.name.clone())
+                .or_insert_with(|| {
+                    self.methods.get(&g.name).cloned().unwrap_or_else(|| FnSig {
+                        effects: Vec::new(),
+                        ..g.clone()
+                    })
+                });
+            for e in &g.effects {
+                // An effect variable bounded by `Async` means `Async` outside its method.
+                let is_async = g.generics.iter().any(|v| {
+                    v.is_effect
+                        && v.name == e.name
+                        && v.bounds.iter().any(|b| b.last_ident() == "Async")
+                });
+                let name = if is_async { "Async" } else { e.name.as_str() };
+                if !merged.effects.iter().any(|m| m.name == name) {
+                    merged.effects.push(EffectSpec {
+                        name: name.to_owned(),
+                        ..e.clone()
+                    });
+                }
+            }
+        }
+    }
+
+    /// Refuses (E0216) a rewritten method call whose key names no method on that type,
+    /// so no later check can pass by finding no signature for it.
+    fn check_rewritten_calls(&self, files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
+        for f in files.iter().flat_map(visit::functions) {
+            let mut scan = |e: &Expr| {
+                if let Some(key) = generic_method_key(e)
+                    && !self.generic_methods.contains_key(key)
+                    && !self.bracketed_methods.contains_key(key)
+                {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "E0216",
+                        severity: "error",
+                        symbol: f.sig.name.clone(),
+                        message: format!("call to `{key}` does not name a method"),
+                        span: e.span,
+                    });
+                }
+            };
+            for c in &f.sig.contracts {
+                visit::expr(&c.expr, &mut scan);
+            }
+            visit::block(&f.body, &mut scan);
+        }
+    }
+
+    /// The key of a function referred to by `reference` (a bare name or a path), as the
+    /// resolver resolves it; `None` when it is ambiguous (E0319).
+    pub(crate) fn key(&self, reference: &str) -> Option<String> {
+        self.names
+            .key(reference, |k| self.callables.contains_key(k))
+    }
+
+    /// The signature of the function `reference` names.
+    pub(crate) fn named(&self, reference: &str) -> Option<&FnSig> {
+        self.key(reference).and_then(|k| self.callables.get(&k))
+    }
+
+    /// The signature of a function used as a value (`apply(f)`, `apply(T::f)`), or of the
+    /// generic method a rewritten call names.
+    pub(crate) fn value(&self, e: &Expr) -> Option<&FnSig> {
+        if let Some(key) = generic_method_key(e) {
+            return self
+                .generic_methods
+                .get(key)
+                .map(|m| &m.sig)
+                .or_else(|| self.bracketed_methods.get(key));
+        }
+        match &e.kind {
+            ExprKind::Ident(n) => self.named(n),
+            ExprKind::Path(p) => self.named(&p.display_str()),
+            _ => None,
+        }
+    }
+
+    /// The signature a call's callee reaches: the method for `x.name(..)` (with the
+    /// effects of the generic methods it may be, see `unknown_receiver`), else the named
+    /// function.
+    pub(crate) fn callee(&self, callee: &Expr) -> Option<&FnSig> {
+        match &callee.kind {
+            ExprKind::Bracket { target, .. } => self.callee(target),
+            ExprKind::Field { name, .. } => self
+                .unknown_receiver
+                .get(name)
+                .or_else(|| self.methods.get(name)),
+            _ => self.value(callee),
+        }
+    }
+
+    /// The `@unverified` function a call's callee reaches, if it is one: its key, and
+    /// whether the root trusts it. A rewritten generic method call is judged by its own
+    /// method alone; a `.name()` call that was not rewritten by the generic methods of
+    /// that name, one the root does not trust first (a non-generic method is never
+    /// tainted, as on main); any other callee by its resolved key in `unverified` (never
+    /// an ambiguous reference).
+    pub(crate) fn unverified_callee(
+        &self,
+        callee: &Expr,
+        unverified: &BTreeSet<String>,
+        approved: &BTreeSet<String>,
+    ) -> Option<(String, bool)> {
+        if let Some(key) = generic_method_key(callee) {
+            let method = self.generic_methods.get(key).filter(|m| m.unverified)?;
+            return Some((key.to_owned(), method.approved));
+        }
+        let key = match &callee.kind {
+            ExprKind::Bracket { target, .. } => {
+                return self.unverified_callee(target, unverified, approved);
+            }
+            ExprKind::Field { name, .. } => {
+                let mut tainted = self
+                    .generic_methods
+                    .iter()
+                    .filter(|(_, m)| m.sig.name == *name && m.unverified);
+                return tainted
+                    .clone()
+                    .find(|(_, m)| !m.approved)
+                    .or_else(|| tainted.next())
+                    .map(|(key, m)| (key.clone(), m.approved));
+            }
+            ExprKind::Ident(n) => self.key(n),
+            ExprKind::Path(p) => self.key(&p.display_str()),
+            _ => None,
+        }?;
+        unverified
+            .contains(&key)
+            .then(|| (key.clone(), approved.contains(&key)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_fn_decl(
     qname: &str,
     is_verified: bool,
     f: &FnDecl,
-    fn_sigs: &BTreeMap<String, FnSig>,
+    fn_sigs: &CallableSigs,
     ghost_names: &BTreeSet<String>,
     unverified_fns: &BTreeSet<String>,
     approved_unverified_fns: &BTreeSet<String>,
@@ -709,7 +992,7 @@ fn check_fn_decl(
 struct FnCheckCtx<'a> {
     qname: &'a str,
     is_verified: bool,
-    fn_sigs: &'a BTreeMap<String, FnSig>,
+    fn_sigs: &'a CallableSigs,
     stack_pools: &'a BTreeMap<String, ParamMode>,
     local_pools: &'a mut BTreeSet<String>,
     subpool_origins: &'a mut BTreeMap<String, String>,
@@ -863,6 +1146,7 @@ impl ValueType {
     }
 }
 
+#[derive(Clone)]
 struct CallDecl<'a> {
     sig: &'a FnSig,
     receiver: Option<TypeExpr>,
@@ -875,6 +1159,7 @@ struct CallIndex<'a> {
     structs: BTreeMap<String, &'a StructDecl>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
+    names: crate::callable_keys::CallableNames,
 }
 
 impl<'a> CallIndex<'a> {
@@ -897,7 +1182,20 @@ impl<'a> CallIndex<'a> {
                     }
                     for m in &i.members {
                         if let ImplMemberKind::Fn(f) = &m.kind {
-                            index.insert(&f.sig, Some(i));
+                            if crate::callable_keys::has_receiver(&f.sig) {
+                                index.insert(&f.sig, Some(i));
+                            } else {
+                                let decl = CallDecl {
+                                    sig: &f.sig,
+                                    receiver: None,
+                                };
+                                let path = crate::callable_keys::static_call_path(i, &f.sig.name);
+                                for key in std::iter::once(path)
+                                    .chain(crate::callable_keys::type_call_path(i, &f.sig.name))
+                                {
+                                    index.statics.entry(key).or_insert(decl.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -912,10 +1210,20 @@ impl<'a> CallIndex<'a> {
                 _ => {}
             }
         }
-        // As in MIR, a free function wins over a bare static member.
         for item in files.iter().flat_map(|f| &f.items) {
             if let TopItemKind::Fn(f) = &item.kind {
                 index.insert(&f.sig, None);
+            }
+        }
+        // A bare name means what the shared resolver says it means: a top-level function
+        // first, else the one static that has the name.
+        index.names = crate::callable_keys::CallableNames::index(files);
+        let names = &index.names;
+        for name in names.bare_names() {
+            if let crate::callable_keys::Resolution::Path(path) = names.resolve(name)
+                && let Some(decl) = index.statics.get(path).cloned()
+            {
+                index.functions.insert(name.to_owned(), decl);
             }
         }
         index
@@ -952,22 +1260,6 @@ impl<'a> CallIndex<'a> {
             Some(TypeKind::Named { path, .. }) => format!("{}::{}", path.last_ident(), sig.name),
             _ => sig.name.clone(),
         };
-        if let Some(owner) = owner
-            && receiver.is_none()
-        {
-            let key = format!(
-                "{}::{}",
-                owner.path.display_str().replace('.', "::"),
-                sig.name
-            );
-            self.statics.insert(
-                key,
-                CallDecl {
-                    sig,
-                    receiver: None,
-                },
-            );
-        }
         self.functions.insert(name, CallDecl { sig, receiver });
     }
 }
@@ -1109,21 +1401,28 @@ impl CallChecker<'_> {
         let name = match &target.kind {
             ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
             ExprKind::Path(p) => {
-                let key = p.display_str();
-                if self.index.statics.contains_key(&key) {
-                    key
-                } else if self
-                    .index
-                    .functions
-                    .get(&key)
-                    .is_some_and(|d| d.receiver.is_some())
+                // The shared resolver says which static or top-level function a path
+                // names. A path that names no static but spells a method is a malformed
+                // call, whatever else has the method's name.
+                let path = p.display_str().replace('.', "::");
+                let resolution = self.index.names.resolve(&path);
+                if !matches!(resolution, crate::callable_keys::Resolution::Path(_))
+                    && self
+                        .index
+                        .functions
+                        .get(&path)
+                        .is_some_and(|d| d.receiver.is_some())
                 {
                     return Err(format!(
-                        "`{key}` requires a receiver. Use `value.{}(...)`",
+                        "`{path}` requires a receiver. Use `value.{}(...)`",
                         p.last_ident()
                     ));
-                } else {
-                    p.last_ident().to_owned()
+                }
+                match resolution {
+                    crate::callable_keys::Resolution::Free(key)
+                    | crate::callable_keys::Resolution::Path(key) => key.to_owned(),
+                    crate::callable_keys::Resolution::NotCallable => p.last_ident().to_owned(),
+                    crate::callable_keys::Resolution::Ambiguous => return Ok(None),
                 }
             }
             ExprKind::Field { target, name } => match receiver {
@@ -1369,7 +1668,7 @@ fn resolve_calls<'a>(
 ) -> Cow<'a, [SourceFile]> {
     use visit::VisitMut;
     let index = CallIndex::new(files);
-    if index.functions.is_empty() {
+    if index.functions.is_empty() && index.statics.is_empty() {
         return Cow::Borrowed(files);
     }
     let mut checked = files.to_vec();
@@ -1594,12 +1893,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             //    - Sync-bounded `[!E: Sync]` rejects `[!Async]` with E0313.
             //    - Explicit `[!Async]` instantiation requires `! Async` (or `[!E: Async]`) in caller (E0315).
             if let ExprKind::Bracket { target, items } = &callee.kind {
-                let callee_name = match &target.kind {
-                    ExprKind::Ident(n) => Some(n.as_str()),
-                    ExprKind::Path(p) => Some(p.last_ident()),
-                    _ => None,
-                };
-                let callee_sig = callee_name.and_then(|n| ctx.fn_sigs.get(n));
+                let callee_sig = ctx.fn_sigs.callee(target);
                 let callee_sync_bounded = callee_sig.is_some_and(|sig| {
                     sig.generics
                         .iter()
@@ -1636,11 +1930,16 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             }
 
             // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3 + v0.2 package quarantine)
+            // The callee is the function the shared resolver names, as lowering calls it,
+            // or the generic method a rewritten call names.
             if ctx.is_verified
-                && let ExprKind::Ident(callee_name) = &constructor.kind
-                && ctx.unverified_fns.contains(callee_name)
+                && let Some((callee_name, approved)) = ctx.fn_sigs.unverified_callee(
+                    constructor,
+                    ctx.unverified_fns,
+                    ctx.approved_unverified_fns,
+                )
             {
-                let pretty_callee = display_pkg_symbol(callee_name, None);
+                let pretty_callee = display_pkg_symbol(&callee_name, None);
                 ctx.trust_audit.push(TrustAuditEntry {
                     // Ownership is filled in by the caller, which knows the function's package.
                     package: None,
@@ -1648,7 +1947,7 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
                     kind: "transitively_tainted".to_string(),
                     detail: format!("verified function calls @unverified `{pretty_callee}`"),
                 });
-                if ctx.opts.strict_verify && !ctx.approved_unverified_fns.contains(callee_name) {
+                if ctx.opts.strict_verify && !approved {
                     ctx.diagnostics.push(CheckDiagnostic {
                         code: "V0301",
                         severity: "error",
@@ -1877,7 +2176,7 @@ fn fn_is_async_polymorphic(sig: &FnSig) -> bool {
 
 fn discover_poly_async_instantiations(
     all_impl_fns: &[(String, bool, Option<&str>, &FnDecl)],
-    fn_sigs: &BTreeMap<String, FnSig>,
+    fn_sigs: &CallableSigs,
 ) -> BTreeSet<String> {
     let poly_short_to_q: BTreeMap<String, Vec<String>> = {
         let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1971,7 +2270,7 @@ fn discover_poly_async_instantiations(
 
 fn expr_passes_async(
     expr: &Expr,
-    fn_sigs: &BTreeMap<String, FnSig>,
+    fn_sigs: &CallableSigs,
     async_instantiated: &BTreeSet<String>,
     caller_poly_cbs: &BTreeSet<&str>,
 ) -> bool {
@@ -1983,18 +2282,14 @@ fn expr_passes_async(
         match &x.kind {
             ExprKind::Await(_) | ExprKind::AsyncScope { .. } => found = true,
             ExprKind::Ident(n) => {
-                if fn_sigs.get(n).is_some_and(fn_has_direct_async)
+                if fn_sigs.value(x).is_some_and(fn_has_direct_async)
                     || caller_poly_cbs.contains(n.as_str())
                 {
                     found = true;
                 }
             }
-            ExprKind::Path(p) => {
-                if fn_sigs
-                    .get(&p.display_str())
-                    .or_else(|| fn_sigs.get(p.last_ident()))
-                    .is_some_and(fn_has_direct_async)
-                {
+            ExprKind::Path(_) => {
+                if fn_sigs.value(x).is_some_and(fn_has_direct_async) {
                     found = true;
                 }
             }
@@ -2019,7 +2314,7 @@ fn expr_passes_async(
                 };
                 if let Some(c) = cn
                     && (c == "clock_sleep"
-                        || fn_sigs.get(c).is_some_and(fn_has_direct_async)
+                        || fn_sigs.callee(callee).is_some_and(fn_has_direct_async)
                         || async_instantiated.contains(c)
                         || caller_poly_cbs.contains(c))
                 {
@@ -2340,5 +2635,58 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         is_verified,
         is_ghost,
         contracts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rewritten generic method call is never looked up through the resolver, and a
+    /// key that names no generic method is an error, not a call without a signature.
+    #[test]
+    fn a_rewritten_call_naming_no_generic_method_is_an_error() {
+        let mut file = trout_syntax::parse_source(
+            "pub fn m() -> i64 ! IO {\n    0\n}\n\npub fn caller() -> i64 {\n    m()\n}\n",
+        )
+        .unwrap();
+        let TopItemKind::Fn(caller) = &mut file.items[1].kind else {
+            panic!("caller is a function");
+        };
+        let Some(Expr {
+            kind: ExprKind::Call { callee, .. },
+            ..
+        }) = caller.body.tail.as_deref_mut()
+        else {
+            panic!("caller's body is a call");
+        };
+        callee.kind = ExprKind::Ident("S::m".into());
+        let callee = callee.clone();
+        let files = [file];
+
+        let mut sigs = CallableSigs {
+            names: crate::callable_keys::CallableNames::index(&files),
+            ..Default::default()
+        };
+        let TopItemKind::Fn(m) = &files[0].items[0].kind else {
+            panic!("m is a function");
+        };
+        sigs.callables.insert("m".into(), m.sig.clone());
+        // A written `S::m` resolves to the top-level `m`; the rewritten identifier does not.
+        assert!(sigs.named("S::m").is_some());
+        assert!(sigs.callee(&callee).is_none());
+
+        let mut diagnostics = Vec::new();
+        sigs.check_rewritten_calls(&files, &mut diagnostics);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "E0216");
+        assert_eq!(diagnostics[0].symbol, "caller");
+        assert!(diagnostics[0].message.contains("`S::m`"));
+
+        sigs.add_generic_method("S::m", &m.sig, false, false);
+        diagnostics.clear();
+        sigs.check_rewritten_calls(&files, &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(sigs.callee(&callee).is_some());
     }
 }

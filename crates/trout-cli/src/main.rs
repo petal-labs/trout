@@ -1,16 +1,19 @@
 //! Trout CLI (`trout`): formatter, static checker, formal verifier, spec lock, and semantic introspection.
 
 mod doc_cmd;
+mod grants;
 mod guide_cmd;
 mod native;
 mod pkg_cmd;
 mod publish_cmd;
+mod registry_accept;
+mod registry_backend;
 mod registry_cmd;
 mod setup_cmd;
 mod spec_lock;
 mod wasm_run;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io;
@@ -92,9 +95,9 @@ fn print_usage() {
          \x20 trout --version\n\
          \x20 trout new <name> [--template default|cli|lib|async-net] [--json]\n\
          \x20 trout init [dir] [--template default|cli|lib|async-net] [--json]\n\
-         \x20 trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--dev] [--manifest trout.toml] [--json]\n\
-         \x20 trout remove <name> [--dev] [--manifest trout.toml] [--json]\n\
-         \x20 trout update [pkg...] [--manifest trout.toml] [--offline] [--json]\n\
+         \x20 trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--offline] [--manifest trout.toml] [--json]\n\
+         \x20 trout remove <name> [--dev] [--offline] [--manifest trout.toml] [--json]\n\
+         \x20 trout update [pkg...] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--manifest trout.toml] [--offline] [--json]\n\
          \x20 trout fetch [--manifest trout.toml] [--locked] [--offline] [--cache-dir DIR] [--json]\n\
          \x20 trout vendor [--manifest trout.toml] [-o DIR] [--locked] [--offline] [--json]\n\
          \x20 trout publish --dry-run [--json] [--out DIR] [--manifest trout.toml] [-p PKG]\n\
@@ -219,7 +222,16 @@ pub(crate) fn load_db_with_options(
     opts: &ResolveOptions,
 ) -> Result<TroutDb, String> {
     if let Some(manifest) = input_manifest(paths) {
+        let mut opts = opts.clone();
+        registry_backend::with_registry(&mut opts, &manifest);
+        let opts = &opts;
         let proj = resolve_project_with_options(&manifest, opts).map_err(|e| e.to_string())?;
+        registry_backend::compare_registry_packages(
+            &proj.packages,
+            opts.registry.as_ref(),
+            opts.cache_dir.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         let has_deps = proj
             .package_policy
             .packages
@@ -465,6 +477,22 @@ fn has_any_bundled_proofs(package_roots: &BTreeMap<String, PathBuf>) -> bool {
     })
 }
 
+/// Caches a proven verdict only when every report under its (symbol, spec hash) key is
+/// proven: a key shared by a failing report is never answered from the cache.
+fn store_proven_reports(db: &mut TroutDb, reports: &[VerificationReport], ws_fp: &str) {
+    let mut all_proven: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+    for r in reports {
+        *all_proven
+            .entry((r.symbol.as_str(), r.spec_closure_hash.as_str()))
+            .or_insert(true) &= r.overall.is_proven();
+    }
+    for r in reports {
+        if all_proven[&(r.symbol.as_str(), r.spec_closure_hash.as_str())] {
+            db.store_cached_verified_symbol(&r.symbol, &r.spec_closure_hash, ws_fp, &r.overall);
+        }
+    }
+}
+
 pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     let files = db.files();
     // Zero-trust rule: whenever any package ships bundled Alethe certificates, ALWAYS
@@ -475,14 +503,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
             verify_workspace_with_bundles(&files, &db.trust_modules, &db.policy, &db.package_roots);
         if db.disk_cache_dir().is_some() {
             let ws_fp = db.workspace_fingerprint();
-            for r in &reports {
-                db.store_cached_verified_symbol(
-                    &r.symbol,
-                    &r.spec_closure_hash,
-                    &ws_fp,
-                    &r.overall,
-                );
-            }
+            store_proven_reports(db, &reports, &ws_fp);
         }
         return reports;
     }
@@ -492,11 +513,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
         let mut expected_syms: Vec<(String, String)> = Vec::new();
         for f in &files {
             for item in &f.items {
-                if item
-                    .attrs
-                    .iter()
-                    .any(|a| a.name == "unverified" || a.name == "sim_test" || a.name == "test")
-                {
+                if trout_check::verifier_skips(&item.attrs) {
                     continue;
                 }
                 match &item.kind {
@@ -511,12 +528,14 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
                             .cloned()
                             .unwrap_or_else(|| lock.manifest_hash.clone());
                         for m in &imp.members {
-                            if m.attrs.iter().any(|a| a.name == "unverified") {
+                            if trout_check::verifier_skips(&m.attrs) {
                                 continue;
                             }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
-                                expected_syms
-                                    .push((format!("{sp}::{}", decl.sig.name), sh.clone()));
+                                expected_syms.push((
+                                    trout_check::callable_keys::member_symbol(imp, &decl.sig.name),
+                                    sh.clone(),
+                                ));
                             }
                         }
                     }
@@ -524,7 +543,15 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
                 }
             }
         }
-        if !expected_syms.is_empty() {
+        // A spec gap is never proven, so never cached: with one, the cache cannot answer
+        // and the whole workspace is verified (a gap's symbol may also name a cached
+        // implementation of the same spec elsewhere, so it is not looked up).
+        let gaps = trout_verify::spec_gaps(&files);
+        // Two expected symbols under one key could be answered by one cached proof:
+        // never answer from the cache then.
+        let distinct: BTreeSet<&(String, String)> = expected_syms.iter().collect();
+        let unique = distinct.len() == expected_syms.len();
+        if !expected_syms.is_empty() && gaps.is_empty() && unique {
             let mut cached_reports = Vec::with_capacity(expected_syms.len());
             let mut all_hit = true;
             for (sym, shash) in &expected_syms {
@@ -534,6 +561,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
                         spec_closure_hash: shash.clone(),
                         obligations: Vec::new(),
                         overall: status,
+                        spec_gap: None,
                     });
                 } else {
                     all_hit = false;
@@ -545,9 +573,7 @@ pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
             }
         }
         let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
-        for r in &reports {
-            db.store_cached_verified_symbol(&r.symbol, &r.spec_closure_hash, &ws_fp, &r.overall);
-        }
+        store_proven_reports(db, &reports, &ws_fp);
         return reports;
     }
     verify_workspace(&files, &db.trust_modules, &db.policy)
@@ -1005,12 +1031,10 @@ fn cmd_new(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let dir = PathBuf::from(&t);
-    let pkg_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("trout_app");
-    scaffold_project(&dir, pkg_name, template, true, true, json)
+    let Some(pkg_name) = scaffold_package_name(&dir, "new") else {
+        return ExitCode::FAILURE;
+    };
+    scaffold_project(&dir, &pkg_name, template, true, true, json)
 }
 
 fn cmd_init(args: &[String]) -> ExitCode {
@@ -1025,12 +1049,65 @@ fn cmd_init(args: &[String]) -> ExitCode {
     let dir = target
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let pkg_name = dir
+    let Some(pkg_name) = scaffold_package_name(&dir, "init") else {
+        return ExitCode::FAILURE;
+    };
+    scaffold_project(&dir, &pkg_name, template, false, show_cd_hint, json)
+}
+
+/// The package name `trout new` / `trout init` derive from `dir`'s name (`trout_app` when it
+/// has none). A name the manifest parser would refuse is reported, with a valid spelling
+/// to use instead, and `None` is returned: nothing is renamed silently.
+fn scaffold_package_name(dir: &Path, command: &str) -> Option<String> {
+    let Some(name) = dir
         .file_name()
-        .and_then(|n| n.to_str())
+        .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or("trout_app");
-    scaffold_project(&dir, pkg_name, template, false, show_cd_hint, json)
+    else {
+        return Some("trout_app".to_string());
+    };
+    let Err(why) = trout_check::manifest::valid_package_name(&name) else {
+        return Some(name);
+    };
+    let suggestion = suggest_package_name(&name);
+    let retry = match command {
+        "new" => format!(
+            "run `trout new {}`",
+            dir.with_file_name(&suggestion).display()
+        ),
+        _ => format!("rename the directory to `{suggestion}`, or run `trout init` in one named so"),
+    };
+    eprintln!(
+        "error: [E0149] cannot use `{name}` (the directory name) as a package name: it {why}; {retry}"
+    );
+    None
+}
+
+/// A valid package name close to `name`: lowercased, every other character replaced by
+/// `-`, runs of `-` collapsed, and leading or trailing `-`/`_` trimmed.
+fn suggest_package_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+            c
+        } else {
+            '-'
+        };
+        if !(c == '-' && out.ends_with('-')) {
+            out.push(c);
+        }
+    }
+    let trimmed: String = out
+        .trim_matches(|c| c == '-' || c == '_')
+        .chars()
+        .take(64)
+        .collect();
+    let trimmed = trimmed.trim_end_matches(['-', '_']).to_string();
+    if trimmed.is_empty() {
+        "trout_app".to_string()
+    } else {
+        trimmed
+    }
 }
 
 fn cmd_verify(args: &[String]) -> ExitCode {
@@ -1046,6 +1123,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            flag @ ("--allow" | "--trust-ffi" | "--trust-unverified") => {
+                return grants::refuse_grant_flag("verify", flag);
+            }
             "--json" => json = true,
             "--strict" => strict = true,
             "--no-strict" => strict = false,
@@ -1291,6 +1371,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            flag @ ("--allow" | "--trust-ffi" | "--trust-unverified") => {
+                return grants::refuse_grant_flag("build", flag);
+            }
             "--offline" => resolve_opts.offline = true,
             "--locked" => resolve_opts.locked = true,
             "--package" | "-p" => {

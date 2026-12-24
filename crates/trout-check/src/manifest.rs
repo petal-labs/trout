@@ -26,9 +26,14 @@ pub enum DependencySource {
         tag: Option<String>,
     },
     Workspace,
-    /// Forward-compatible placeholder for v0.3 sparse/OCI registries.
-    Registry,
+    /// A package from a registry, identified by registry id (only `trout:public` today).
+    Registry {
+        registry_id: String,
+    },
 }
+
+/// The id of the public Trout registry, the only registry a dependency may name.
+pub const PUBLIC_REGISTRY_ID: &str = "trout:public";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencySpec {
@@ -115,6 +120,7 @@ struct RawDepBuilder {
     rev: Option<String>,
     tag: Option<String>,
     workspace: bool,
+    registry: Option<String>,
     allow_effects: Vec<String>,
 }
 
@@ -134,6 +140,26 @@ impl RawDepBuilder {
                     self.alias
                 ),
             ));
+        }
+        if let Some(reg) = &self.registry {
+            if source_count > 0 {
+                return Err(manifest_error(
+                    self.line,
+                    format!(
+                        "dependency `{}` cannot combine `registry` with `path`, `git`, or `workspace`",
+                        self.alias
+                    ),
+                ));
+            }
+            if reg != PUBLIC_REGISTRY_ID {
+                return Err(ManifestError {
+                    code: "E0170",
+                    message: format!(
+                        "trout.toml:{}: dependency `{}` names registry `{reg}`; only {PUBLIC_REGISTRY_ID} is supported",
+                        self.line, self.alias
+                    ),
+                });
+            }
         }
         if self.rev.is_some() && self.tag.is_some() {
             return Err(manifest_error(
@@ -173,7 +199,9 @@ impl RawDepBuilder {
         } else if self.workspace {
             DependencySource::Workspace
         } else if self.version.is_some() {
-            DependencySource::Registry
+            DependencySource::Registry {
+                registry_id: PUBLIC_REGISTRY_ID.to_string(),
+            }
         } else {
             return Err(manifest_error(
                 self.line,
@@ -327,10 +355,16 @@ impl TroutManifest {
         let mut pending_ffi: BTreeMap<String, RawFfiBuilder> = BTreeMap::new();
 
         let statements = collect_logical_lines(src)?;
+        let mut seen_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_tables: BTreeSet<String> = BTreeSet::new();
         for (line_no, line) in statements {
             if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let hdr = header.trim();
+                let hdr = normalize_header(header.trim(), line_no)?;
+                let hdr = hdr.as_str();
                 validate_section_header(hdr, line_no)?;
+                if !seen_tables.insert(hdr.to_string()) {
+                    return Err(manifest_error(line_no, format!("duplicate table [{hdr}]")));
+                }
                 section = hdr.to_string();
                 match hdr {
                     "package" => manifest.has_package = true,
@@ -367,13 +401,20 @@ impl TroutManifest {
                                     format!("invalid section [{hdr}]"),
                                 ));
                             }
-                            pending_ffi
-                                .entry(name.to_string())
-                                .or_insert_with(|| RawFfiBuilder {
+                            if pending_ffi.contains_key(name) {
+                                return Err(manifest_error(
+                                    line_no,
+                                    format!("duplicate table [ffi.{name}]"),
+                                ));
+                            }
+                            pending_ffi.insert(
+                                name.to_string(),
+                                RawFfiBuilder {
                                     name: name.to_string(),
                                     line: line_no,
                                     ..RawFfiBuilder::default()
-                                });
+                                },
+                            );
                         }
                     }
                 }
@@ -382,8 +423,21 @@ impl TroutManifest {
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| manifest_error(line_no, "expected `key = value`"))?;
-            let key = key.trim();
+            // `"k"`, `'k'` and `k` are one key, as in TOML.
+            let key = toml_key(key, line_no)?;
+            let key = key.as_str();
             let value = value.trim();
+            if !seen_keys.insert((section.clone(), key.to_string())) {
+                let table = if section.is_empty() {
+                    "the top level".to_string()
+                } else {
+                    format!("[{section}]")
+                };
+                return Err(manifest_error(
+                    line_no,
+                    format!("duplicate key `{key}` in {table}"),
+                ));
+            }
 
             if let Some(alias) = section.strip_prefix("dependencies.") {
                 let b = pending_deps
@@ -437,8 +491,39 @@ impl TroutManifest {
             let desc = builder.finalize()?;
             manifest.ffi_libs.insert(name, desc);
         }
+        manifest.validate_package_names()?;
 
         Ok(manifest)
+    }
+
+    /// E0149 unless the package name and every dependency's alias and target package name
+    /// are [`valid_package_name`]s: they name directories (`vendor/<name>-<version>/`).
+    fn validate_package_names(&self) -> Result<(), ManifestError> {
+        if let Err(why) = valid_package_name(&self.package_name) {
+            return Err(ManifestError {
+                code: "E0149",
+                message: format!(
+                    "trout.toml: invalid `[package] name` `{}`: {why}",
+                    self.package_name
+                ),
+            });
+        }
+        let ws = self.workspace.as_ref().map(|w| &w.dependencies);
+        let all = [Some(&self.dependencies), Some(&self.dev_dependencies), ws];
+        for spec in all.into_iter().flatten().flat_map(|d| d.values()) {
+            for (what, name) in [
+                ("alias", spec.alias.as_str()),
+                ("package", spec.target_package_name()),
+            ] {
+                if let Err(why) = valid_package_name(name) {
+                    return Err(manifest_error(
+                        spec.line,
+                        format!("invalid dependency {what} `{name}`: {why}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_key(
@@ -587,6 +672,37 @@ fn validate_section_header(hdr: &str, line: usize) -> Result<(), ManifestError> 
     Ok(())
 }
 
+/// A TOML key without its quotes: `"k"` (a basic string, escapes decoded), `'k'` (a
+/// literal string) or the bare `k` all name the same key.
+fn toml_key(raw: &str, line: usize) -> Result<String, ManifestError> {
+    let raw = raw.trim();
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        return parse_toml_string(raw, line);
+    }
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return Ok(raw[1..raw.len() - 1].to_string());
+    }
+    Ok(raw.to_string())
+}
+
+/// The canonical name of a section header: a subtable's last segment trimmed and unquoted,
+/// so `[dependencies."foo"]` and `[dependencies. foo ]` name the same subtable as
+/// `[dependencies.foo]`. Duplicate-table detection, duplicate-key detection and the
+/// pending builders are all keyed on this name.
+fn normalize_header(hdr: &str, line: usize) -> Result<String, ManifestError> {
+    for prefix in [
+        "workspace.dependencies.",
+        "dev-dependencies.",
+        "dependencies.",
+        "ffi.",
+    ] {
+        if let Some(rest) = hdr.strip_prefix(prefix) {
+            return Ok(format!("{prefix}{}", toml_key(rest, line)?));
+        }
+    }
+    Ok(hdr.to_string())
+}
+
 fn ensure_subtable_dep(
     pending: &mut BTreeMap<(String, String), RawDepBuilder>,
     section: &str,
@@ -600,13 +716,21 @@ fn ensure_subtable_dep(
             format!("invalid dependency section [{section}.{rest}]"),
         ));
     }
-    pending
-        .entry((section.to_string(), alias.to_string()))
-        .or_insert_with(|| RawDepBuilder {
+    let key = (section.to_string(), alias.to_string());
+    if pending.contains_key(&key) {
+        return Err(manifest_error(
+            line,
+            format!("duplicate table [{section}.{alias}]"),
+        ));
+    }
+    pending.insert(
+        key,
+        RawDepBuilder {
             alias: alias.to_string(),
             line,
             ..RawDepBuilder::default()
-        });
+        },
+    );
     Ok(())
 }
 
@@ -624,7 +748,9 @@ fn parse_inline_dep(
             alias: alias.to_string(),
             package: None,
             version: Some(ver),
-            source: DependencySource::Registry,
+            source: DependencySource::Registry {
+                registry_id: PUBLIC_REGISTRY_ID.to_string(),
+            },
             allow_effects: Vec::new(),
             line,
         });
@@ -669,6 +795,7 @@ fn set_dep_field(
         "git" => b.git = Some(parse_toml_string(value, line)?),
         "rev" => b.rev = Some(parse_toml_string(value, line)?),
         "tag" => b.tag = Some(parse_toml_string(value, line)?),
+        "registry" => b.registry = Some(parse_toml_string(value, line)?),
         "workspace" => {
             b.workspace = value
                 .parse()
@@ -843,6 +970,28 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     }
     parts.push(&s[start..]);
     parts
+}
+
+/// Package names (and dependency aliases) are lowercase ASCII letters, digits, `-` and `_`,
+/// 1 to 64 characters, starting with a letter or digit, not ending with `-` or `_`, and
+/// without `--`. The registry's own names are the subset without `_` that start with a
+/// letter; `_` is kept here because path and git packages already use it.
+pub fn valid_package_name(name: &str) -> Result<(), &'static str> {
+    let b = name.as_bytes();
+    if b.is_empty() || b.len() > 64 {
+        Err("must be 1 to 64 characters")
+    } else if !b
+        .iter()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+    {
+        Err("may contain only lowercase ASCII letters, digits, `-` and `_`")
+    } else if !b[0].is_ascii_alphanumeric() {
+        Err("must start with a lowercase ASCII letter or a digit")
+    } else if b.ends_with(b"-") || b.ends_with(b"_") || name.contains("--") {
+        Err("may not end with `-` or `_` or contain `--`")
+    } else {
+        Ok(())
+    }
 }
 
 fn manifest_error(line: usize, message: impl std::fmt::Display) -> ManifestError {
@@ -1074,7 +1223,7 @@ pub(crate) fn locate_import(
     })
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
     for (idx, ch) in line.char_indices() {
@@ -1095,7 +1244,7 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_toml_string(val: &str, line: usize) -> Result<String, ManifestError> {
+pub(crate) fn parse_toml_string(val: &str, line: usize) -> Result<String, ManifestError> {
     let trimmed = val.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
@@ -1170,6 +1319,65 @@ mod tests {
             assert!(error.message.contains(&format!("trout.toml:{line}:")));
             assert!(error.message.contains(name), "{error}");
         }
+    }
+
+    #[test]
+    fn quoted_keys_are_the_same_key_and_duplicates_are_refused() {
+        let base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
+        let m = TroutManifest::parse_toml(&format!(
+            "{base}[dependencies]\n\"dq\" = {{ path = \"../dq\" }}\n\n[dependencies.'sub']\npath = \"../sub\"\n\n\
+             [capabilities]\n\"c\" = [\"Net\"]\n'd' = [\"FS\"]\n\n[trust]\n\"ffi\" = [\"c\"]\n'unverified' = [\"d\"]\n"
+        ))
+        .unwrap();
+        assert!(m.dependencies.contains_key("dq") && m.dependencies.contains_key("sub"));
+        assert_eq!(m.capabilities["c"], vec!["Net"]);
+        assert_eq!(m.capabilities["d"], vec!["FS"]);
+        assert_eq!(m.trust_ffi, vec!["c"]);
+        assert_eq!(m.trust_unverified, vec!["d"]);
+
+        for dup in [
+            "[capabilities]\nc = [\"FS\"]\n\"c\" = [\"Net\"]\n",
+            "[capabilities]\n'c' = [\"FS\"]\nc = [\"Net\"]\n",
+            "[capabilities]\nc = [\"FS\"]\nc = [\"Net\"]\n",
+            "[trust]\nffi = [\"a\"]\n\"ffi\" = [\"b\"]\n",
+            "[dependencies]\n\"x\" = { path = \"../x\" }\nx = { path = \"../y\" }\n",
+            "[dependencies]\nx = { path = \"../x\" }\n\n[dependencies.\"x\"]\npath = \"../y\"\n",
+            "[capabilities]\nc = [\"FS\"]\n\n[capabilities]\nd = [\"Net\"]\n",
+        ] {
+            let err = TroutManifest::parse_toml(&format!("{base}{dup}")).unwrap_err();
+            assert!(err.message.contains("duplicate"), "{dup}: {err}");
+        }
+    }
+
+    #[test]
+    fn whitespace_in_subtable_headers_names_the_same_table() {
+        let base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
+        let ffi = "lib = \"z\"\nkind = \"dylib\"\n";
+        for dup in [
+            "[dependencies. foo]\npath = \"../a\"\n\n[dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[dependencies.foo ]\npath = \"../a\"\n\n[dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[dev-dependencies.  foo]\npath = \"../a\"\n\n[dev-dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[workspace.dependencies. foo]\npath = \"../a\"\n\n\
+             [workspace.dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            "[dependencies. \"foo\"]\npath = \"../a\"\n\n[dependencies.foo]\npath = \"../b\"\n"
+                .to_string(),
+            format!("[ffi. z]\n{ffi}\n[ffi.z]\n{ffi}"),
+            format!("[ffi.z ]\n{ffi}\n[ffi.z]\n{ffi}"),
+            format!("[ffi. 'z']\n{ffi}\n[ffi.z]\n{ffi}"),
+        ] {
+            let err = TroutManifest::parse_toml(&format!("{base}{dup}")).unwrap_err();
+            assert!(err.message.contains("duplicate"), "{dup}: {err}");
+        }
+        let m = TroutManifest::parse_toml(&format!(
+            "{base}[dependencies. foo ]\npath = \"../a\"\n\n[ffi. z ]\n{ffi}"
+        ))
+        .unwrap();
+        assert_eq!(m.dependencies["foo"].alias, "foo");
+        assert!(m.ffi_libs.contains_key("z"));
     }
 
     #[test]
@@ -1295,7 +1503,12 @@ path = "a\"b\\c"
 allow_effects = ["IO"]
 "#;
         let ms = TroutManifest::parse_toml(sub).unwrap();
-        assert_eq!(ms.dependencies["reg"].source, DependencySource::Registry);
+        assert_eq!(
+            ms.dependencies["reg"].source,
+            DependencySource::Registry {
+                registry_id: PUBLIC_REGISTRY_ID.to_string()
+            }
+        );
         assert_eq!(ms.dependencies["sub_dep"].target_package_name(), "real_pkg");
         assert_eq!(
             ms.workspace.as_ref().unwrap().dependencies["ws_dep"].source,

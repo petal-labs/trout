@@ -28,6 +28,7 @@ use crate::{
     MirTerminator, MirType, NoAliasJustification,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use trout_check::callable_keys::{CallableNames, Resolution};
 use trout_check::checker::{cannot_infer, explicit_bindings, infer_type_arguments};
 use trout_syntax::ast::*;
 
@@ -255,6 +256,8 @@ struct WorkspaceIndex {
     extern_fns: BTreeMap<String, FnSig>,
     fns: BTreeMap<String, FnTemplate>,
     qualified_fns: BTreeMap<String, String>,
+    /// Bare-name and partial-path resolution, shared with the checker and the verifier.
+    names: CallableNames,
     methods: BTreeMap<(String, String), String>,
     variant_to_enum: BTreeMap<String, String>,
     mono_queue: VecDeque<MonoInstanceKey>,
@@ -279,6 +282,7 @@ impl WorkspaceIndex {
             extern_fns: BTreeMap::new(),
             fns: BTreeMap::new(),
             qualified_fns: BTreeMap::new(),
+            names: CallableNames::index(files),
             methods: BTreeMap::new(),
             variant_to_enum: BTreeMap::new(),
             mono_queue: VecDeque::new(),
@@ -351,9 +355,7 @@ impl WorkspaceIndex {
         let mut statics = Vec::new();
         for f in files {
             for item in &f.items {
-                let is_sim_test = item.attrs.iter().any(|a| a.name == "sim_test");
-                let is_unit_test = item.attrs.iter().any(|a| a.name == "test");
-                if (is_sim_test || is_unit_test) && !include_tests {
+                if trout_check::is_test_attrs(&item.attrs) && !include_tests {
                     continue;
                 }
                 match &item.kind {
@@ -373,17 +375,12 @@ impl WorkspaceIndex {
                         }
                     }
                     TopItemKind::Impl(imp) => {
-                        let prefix = imp.path.display_str();
                         let spec_name = imp.path.last_ident().to_string();
                         let receiver_type = imp.receiver_type();
-                        let target_struct = match &receiver_type.kind {
-                            TypeKind::Named { path, .. }
-                                if idx.structs.contains_key(path.last_ident()) =>
-                            {
-                                Some(path.last_ident().to_owned())
-                            }
-                            _ => None,
-                        };
+                        // Shared with the duplicate-definition check (`E0319`).
+                        let target_struct = trout_check::callable_keys::impl_struct(imp, |s| {
+                            idx.structs.contains_key(s)
+                        });
                         if imp.for_type.is_some()
                             && let Some(ref sname) = target_struct
                         {
@@ -393,24 +390,23 @@ impl WorkspaceIndex {
                                 .insert(sname.clone());
                         }
                         for m in &imp.members {
+                            if trout_check::is_test_attrs(&m.attrs) && !include_tests {
+                                continue;
+                            }
                             if let ImplMemberKind::Fn(decl) = &m.kind {
-                                let has_recv = decl
-                                    .sig
-                                    .params
-                                    .first()
-                                    .is_some_and(|p| matches!(p, Param::Receiver { .. }));
-                                let fn_key = if let Some(ref sname) = target_struct
-                                    && has_recv
-                                {
-                                    format!("{sname}__{}", decl.sig.name)
-                                } else {
-                                    decl.sig.name.clone()
-                                };
+                                let has_recv = trout_check::callable_keys::has_receiver(&decl.sig);
+                                let fn_key = trout_check::callable_keys::member_key(
+                                    target_struct.as_deref(),
+                                    &decl.sig,
+                                );
                                 let export = format!("trout_{fn_key}");
                                 if !specialized_exports.contains(&export)
                                     && is_general_lowerable(decl)
                                 {
-                                    let qname = format!("{prefix}::{}", decl.sig.name);
+                                    let qname = trout_check::callable_keys::member_symbol(
+                                        imp,
+                                        &decl.sig.name,
+                                    );
                                     let proven = *proven_symbols
                                         .get(&qname)
                                         .or_else(|| proven_symbols.get(&decl.sig.name))
@@ -435,7 +431,13 @@ impl WorkspaceIndex {
                                     if has_recv {
                                         idx.fns.insert(fn_key, template);
                                     } else {
-                                        statics.push(template);
+                                        // Calls name a static by its source path.
+                                        let call_path =
+                                            trout_check::callable_keys::static_call_path(
+                                                imp,
+                                                &decl.sig.name,
+                                            );
+                                        statics.push((call_path, template));
                                     }
                                 }
                             }
@@ -447,15 +449,15 @@ impl WorkspaceIndex {
         }
 
         // Keep the existing bare export where possible. A qualified call must
-        // reach the body whose contract was checked even when names overlap.
-        for (i, t) in statics.into_iter().rev().enumerate() {
+        // reach the body whose contract was checked even when names overlap, and a
+        // top-level function's name is its own even when it is not lowered.
+        for (i, (call_path, t)) in statics.into_iter().rev().enumerate() {
             let mut key = t.decl.sig.name.clone();
-            if idx.fns.contains_key(&key) {
+            if idx.fns.contains_key(&key) || idx.names.is_free(&key) {
                 // A dot keeps internal symbols outside the source identifier space.
                 key = format!("static.{i}.{key}");
             }
-            idx.qualified_fns
-                .insert(t.qname.replace('.', "::"), key.clone());
+            idx.qualified_fns.insert(call_path, key.clone());
             idx.fns.insert(key, t);
         }
 
@@ -521,10 +523,42 @@ impl WorkspaceIndex {
         idx
     }
 
-    fn function_key<'a>(&'a self, path: &'a Path) -> &'a str {
-        self.qualified_fns
-            .get(&path.display_str())
-            .map_or_else(|| path.last_ident(), String::as_str)
+    fn function_key(&self, path: &Path) -> Result<String, LowerError> {
+        self.callable_key(&path.display_str())
+    }
+
+    /// The function key a reference (a bare name or a path) reaches, by the resolver the
+    /// checker and the verifier share ([`CallableNames`]): the top-level function that owns
+    /// a bare name, else the one candidate the reference names, defined in this build. A
+    /// reference with several candidates, or to a declaration or test code the build does
+    /// not define, is refused rather than resolved to some other body.
+    fn callable_key(&self, reference: &str) -> Result<String, LowerError> {
+        // A static's internal key (`static.{i}.name`) is already resolved.
+        if reference.starts_with("static.") && self.fns.contains_key(reference) {
+            return Ok(reference.to_owned());
+        }
+        match self.names.resolve(reference) {
+            Resolution::Free(name) => Ok(name.to_owned()),
+            Resolution::Path(path) => self.qualified_fns.get(path).cloned().ok_or_else(|| {
+                let named = if path == reference {
+                    format!("`{path}`")
+                } else {
+                    format!("`{reference}` (`{path}`)")
+                };
+                err(format!(
+                    "{named} is not defined in the build: it is a spec declaration without an \
+                     impl, or test code"
+                ))
+            }),
+            Resolution::Ambiguous => Err(err(format!(
+                "ambiguous reference `{reference}`: it names no single function; name one by \
+                 its own path"
+            ))),
+            Resolution::NotCallable => Ok(reference
+                .rsplit_once("::")
+                .map_or(reference, |(_, leaf)| leaf)
+                .to_owned()),
+        }
     }
 
     fn dyn_implementors(&self, spec_name: &str) -> Vec<String> {
@@ -4069,12 +4103,12 @@ impl<'a> FnLowerer<'a> {
 
         // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
         let (fn_name, explicit_targs) = match &callee.kind {
-            ExprKind::Ident(n) => (n.clone(), Vec::new()),
-            ExprKind::Path(p) => (self.index.function_key(p).to_owned(), Vec::new()),
+            ExprKind::Ident(n) => (self.index.callable_key(n)?, Vec::new()),
+            ExprKind::Path(p) => (self.index.function_key(p)?, Vec::new()),
             ExprKind::Bracket { target, items } => {
                 let name = match &target.kind {
-                    ExprKind::Ident(n) => n.clone(),
-                    ExprKind::Path(p) => self.index.function_key(p).to_owned(),
+                    ExprKind::Ident(n) => self.index.callable_key(n)?,
+                    ExprKind::Path(p) => self.index.function_key(p)?,
                     _ => return Err(err("unsupported generic callee target")),
                 };
                 (name, self.type_arguments(items)?)
@@ -4189,17 +4223,23 @@ impl<'a> FnLowerer<'a> {
                     ExprKind::Ident(cname) if self.closures.contains_key(cname) => {
                         closure_bindings.insert(name.clone(), self.closures[cname].clone());
                     }
-                    ExprKind::Ident(fname) if self.index.fns.contains_key(fname) => {
+                    ExprKind::Ident(fname)
+                        if self.index.fns.contains_key(fname)
+                            || self.index.names.resolve(fname) != Resolution::NotCallable =>
+                    {
+                        let key = self.index.callable_key(fname)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(fname, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
                     }
                     ExprKind::Path(p)
-                        if self.index.fns.contains_key(self.index.function_key(p)) =>
+                        if self
+                            .index
+                            .function_key(p)
+                            .map_or(true, |k| self.index.fns.contains_key(&k)) =>
                     {
-                        closure_bindings.insert(
-                            name.clone(),
-                            self.closure_from_fn_ref(self.index.function_key(p), a.span)?,
-                        );
+                        let key = self.index.function_key(p)?;
+                        closure_bindings
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
                     }
                     _ => {
                         return Err(err(format!(
@@ -4671,11 +4711,11 @@ impl<'a> FnLowerer<'a> {
             ExprKind::StringLit(_) => Some(ResolvedTy::Str),
             ExprKind::Call { callee, .. } => {
                 let name = match &callee.kind {
-                    ExprKind::Ident(name) => name,
-                    ExprKind::Path(path) => self.index.function_key(path),
+                    ExprKind::Ident(name) => self.index.callable_key(name).ok()?,
+                    ExprKind::Path(path) => self.index.function_key(path).ok()?,
                     _ => return None,
                 };
-                let sig = &self.index.fns.get(name)?.decl.sig;
+                let sig = &self.index.fns.get(&name)?.decl.sig;
                 self.index
                     .resolve_type(sig.ret_type.as_ref()?, &BTreeMap::new())
                     .ok()

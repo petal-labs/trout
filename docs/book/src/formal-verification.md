@@ -72,6 +72,8 @@ Change the call to `Budget::spend(0)` and verify again. Trout still proves `Budg
 
 You can also put the `spec` and `impl` blocks in separate files and pass both paths to `trout verify`. The [prefix sums example](https://github.com/petal-labs/trout/tree/main/examples/prefix_sums) does this.
 
+An impl of a spec is always verified against the spec's contract, never against its own signature. Once a spec has an impl, every function it declares must be implemented by a non-test impl of it: a spec function that an impl omits, or that only test code implements (a `@test` impl or member), is reported unproven, as is a `pub` impl member that the spec does not declare (`V0403`). A private impl member is a helper and is verified against its own contract. A spec with no impl at all is a declaration, as in an interface-only file: it verifies, and calls through it must still meet its `req`. A build cannot call a declaration: a call, or a function value, that names a spec function no impl defines fails to compile. That covers the spec's path and any bare or partial name that would reach a function of the same name outside the spec's impls, such as a renamed or `@unverified` impl. A member of an impl of a spec for a named type is reported as `Type::Spec::name` (for example `LinearScorer::Scorer::score`), so each implementing type has its own verdict and its own cached proof. The trust audit and a release record's `unverified` list use the same name. A call still names the spec, as in `Scorer::score`, and gets the spec's contract.
+
 ## Read verification results
 
 Trout calls each claim it needs to check an **obligation**. A function may have several, including checks on calls it makes.
@@ -188,6 +190,10 @@ fn test_verified_contracts() {
     assert_eq(count_down(5), 0)
 }
 ```
+
+## Test code is not verified
+
+`@test` and `@sim_test` code is not verified, so only test code may use it: a call, path or method call from any other code (a function body, a `req`/`ens` contract, a `const` initializer or an impl member) to an `@test`/`@sim_test` function or a member of a test impl is rejected with `E0318`. Within the caller's own package, any name, path ending or method access that names a test function or test member is refused. Another package's test items are refused too, whether named by their qualified path or called as a method; a method call is refused when the name belongs to that package's test code and to no non-test method or field. A test name in one package never matches another package's local names. Non-test builds (`trout build`, `trout run`) do not contain test code at all, so a reference the check could miss fails to compile instead of running unverified code. Test code may call any code. A `spec` is a contract, never test code: `@test`/`@sim_test` on a `spec` is rejected with `E0318`, and a spec's attributes are part of its spec-lock closure.
 
 ## Check that a valid input exists
 

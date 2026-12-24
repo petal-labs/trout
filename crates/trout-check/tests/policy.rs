@@ -20,9 +20,9 @@ fn malformed_policy_values_identify_the_offending_line() {
         assert!(err.message.contains("trout.toml:2:"));
     }
     let m =
-        TroutManifest::parse_toml("[package]\nname = \"a#b\" # comment\n[verify]\nstrict = false")
+        TroutManifest::parse_toml("[package]\nname = \"a-b\" # comment\n[verify]\nstrict = false")
             .unwrap();
-    assert_eq!(m.package_name, "a#b");
+    assert_eq!(m.package_name, "a-b");
     assert!(!m.strict);
 }
 

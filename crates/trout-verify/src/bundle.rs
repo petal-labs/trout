@@ -425,6 +425,7 @@ pub fn verify_workspace_with_bundles(
                     status: status.clone(),
                 }],
                 overall: status,
+                spec_gap: None,
             };
             let mut bare_rep = rep.clone();
             bare_rep.symbol = bare_sym.clone();
@@ -490,6 +491,7 @@ fn reject_bundle_report(
             status: status.clone(),
         }],
         overall: status,
+        spec_gap: None,
     }
 }
 
@@ -518,10 +520,12 @@ fn collect_package_local_fns(pkg_dir: &Path) -> Result<BTreeMap<String, FnDecl>,
                     out.insert(decl.sig.name.clone(), decl);
                 }
                 TopItemKind::Impl(imp) => {
-                    let sp = imp.path.display_str();
-                    for m in imp.members {
-                        if let ImplMemberKind::Fn(decl) = m.kind {
-                            out.insert(format!("{sp}::{}", decl.sig.name), decl);
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(decl) = &m.kind {
+                            out.insert(
+                                trout_check::callable_keys::member_symbol(&imp, &decl.sig.name),
+                                decl.clone(),
+                            );
                         }
                     }
                 }

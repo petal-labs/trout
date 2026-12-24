@@ -11,11 +11,13 @@
 pub mod admin;
 pub mod archive;
 pub mod client;
+pub mod consume;
 pub mod encoding;
 pub mod error;
 pub mod feed;
 pub mod intake;
 pub mod json;
+mod lock;
 pub mod model;
 pub mod name;
 pub mod publish;
@@ -23,6 +25,7 @@ pub mod root;
 pub mod sig;
 pub mod sigstore;
 pub mod state;
+pub mod summary;
 pub mod transport;
 
 #[cfg(feature = "testkit")]

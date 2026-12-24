@@ -27,6 +27,9 @@ pub struct VerificationReport {
     pub spec_closure_hash: String,
     pub obligations: Vec<ObligationResult>,
     pub overall: ProofStatus,
+    /// For a spec-gap report (`V0403`), the path of the spec with the gap. Carried as a
+    /// field so no consumer recovers it from the symbol, whose parts may contain `::`.
+    pub spec_gap: Option<String>,
 }
 
 impl VerificationReport {
@@ -131,16 +134,24 @@ struct Callees<'a> {
     direct: BTreeMap<String, Callee<'a>>,
     methods: BTreeMap<String, Callee<'a>>,
     records: BTreeMap<String, &'a StructDecl>,
+    /// Verified top-level functions by name.
+    free: BTreeMap<String, Callee<'a>>,
+    /// The resolver lowering and the checker share, over every file (test code included).
+    names: trout_check::callable_keys::CallableNames,
 }
 
 impl<'a> Callees<'a> {
-    // MIR accepts both bare static members and paths ending in a function name.
-    // Keep exact paths distinct and use the bare binding only as a fallback.
+    // A reference resolves as lowering resolves it: to the top-level function that owns a
+    // bare name, else to the one candidate it names (a spec's declaration or the verified
+    // impl defining it, or an impl's static). An excluded function (`@unverified` or test
+    // code) has no entry, so a call that reaches one has no contract, never another's.
     fn get(&self, name: &str) -> Option<&Callee<'a>> {
-        self.direct.get(name).or_else(|| {
-            let (_, leaf) = name.rsplit_once("::")?;
-            self.direct.get(leaf)
-        })
+        use trout_check::callable_keys::Resolution;
+        match self.names.resolve(name) {
+            Resolution::Free(n) => self.free.get(n),
+            Resolution::Path(p) => self.direct.get(p),
+            Resolution::Ambiguous | Resolution::NotCallable => None,
+        }
     }
 }
 
@@ -155,7 +166,9 @@ fn member_key(path: &Path, name: &str) -> String {
 }
 
 impl<'a> Contracts<'a> {
-    fn index(files: &'a [SourceFile]) -> Self {
+    /// `files` are the callable (non-test) files; `all_files` also hold the test code, so
+    /// a call to an excluded function is known to be one.
+    fn index(files: &'a [SourceFile], all_files: &[SourceFile]) -> Self {
         // Collect specs first so an implementation can precede its spec in any file.
         let items = files.iter().flat_map(|f| &f.items);
         let mut specs = BTreeMap::new();
@@ -164,15 +177,16 @@ impl<'a> Contracts<'a> {
                 for m in &sp.members {
                     if let SpecMemberKind::FnSig(sig) = &m.kind {
                         specs.insert(member_key(&sp.path, &sig.name), sig);
-                        // Keep bare references to declarations in interface-only files.
-                        specs.insert(sig.name.clone(), sig);
                     }
                 }
             }
         }
 
         // A declaration alone still imposes obligations on its callers.
-        let mut callees = Callees::default();
+        let mut callees = Callees {
+            names: trout_check::callable_keys::CallableNames::index(all_files),
+            ..Callees::default()
+        };
         for (name, &sig) in &specs {
             if !matches!(sig.params.first(), Some(Param::Receiver { .. })) {
                 callees.direct.insert(
@@ -238,7 +252,6 @@ impl<'a> Contracts<'a> {
                                     .insert(format!("{ty}::{}", sig.name), callee);
                             } else {
                                 callees.direct.insert(qname, callee);
-                                callees.direct.insert(sig.name.clone(), callee);
                             }
                         }
                     }
@@ -246,7 +259,7 @@ impl<'a> Contracts<'a> {
                 _ => {}
             }
         }
-        callees.direct.extend(free);
+        callees.free = free;
         Self { specs, callees }
     }
 }
@@ -268,16 +281,33 @@ fn verify_workspace_filtered(
 ) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
-    let contracts = Contracts::index(files);
+    // Non-test code is verified against non-test code only: test code is stripped from
+    // non-test builds, so it must never serve as a callee.
+    let all_files = files;
+    let non_test = trout_check::strip_test_items(files);
+    let files = non_test.as_slice();
+    let contracts = Contracts::index(files, all_files);
+    // Specs that declare at least one function signature.
+    let indexed_specs: std::collections::BTreeSet<String> = files
+        .iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|item| match &item.kind {
+            TopItemKind::Spec(sp)
+                if sp
+                    .members
+                    .iter()
+                    .any(|m| matches!(m.kind, SpecMemberKind::FnSig(_))) =>
+            {
+                Some(sp.path.display_str())
+            }
+            _ => None,
+        })
+        .collect();
 
     let mut reports = Vec::new();
     for f in files {
         for item in &f.items {
-            if item
-                .attrs
-                .iter()
-                .any(|a| a.name == "unverified" || a.name == "sim_test" || a.name == "test")
-            {
+            if trout_check::verifier_skips(&item.attrs) {
                 continue;
             }
             match &item.kind {
@@ -296,15 +326,34 @@ fn verify_workspace_filtered(
                 }
                 TopItemKind::Impl(imp) => {
                     let sp_name = imp.path.display_str();
+                    let spec_locked = lock.spec_closures.contains_key(&sp_name);
                     for m in &imp.members {
-                        if m.attrs.iter().any(|a| a.name == "unverified") {
+                        if trout_check::verifier_skips(&m.attrs) {
                             continue;
                         }
                         if let ImplMemberKind::Fn(decl) = &m.kind {
                             let eff_policy = effective_policy(&m.attrs, policy);
-                            let qname = format!("{sp_name}::{}", decl.sig.name);
+                            let qname =
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                             let key = member_key(&imp.path, &decl.sig.name);
-                            let (sig, shash) = match contracts.specs.get(&key) {
+                            let spec_sig = contracts.specs.get(&key);
+                            // In an impl of a locked spec, a `pub` member is the spec's
+                            // implementation and is never verified against its own
+                            // signature instead of the spec's. A private member is a
+                            // helper: verified against its own contract, under the
+                            // workspace hash rather than the spec's closure.
+                            let no_signatures = !indexed_specs.contains(&sp_name);
+                            if spec_locked && spec_sig.is_none() && (m.is_pub || no_signatures) {
+                                reports.push(spec_gap_report(
+                                    &qname,
+                                    &sp_name,
+                                    &lock,
+                                    "spec_signature_missing",
+                                    format!("spec `{sp_name}` is in the spec lock but declares no signature for `{qname}`"),
+                                ));
+                                continue;
+                            }
+                            let (sig, shash) = match spec_sig {
                                 Some(sig) => (
                                     *sig,
                                     lock.spec_closures
@@ -324,7 +373,140 @@ fn verify_workspace_filtered(
         }
     }
 
+    reports.extend(spec_gaps(all_files).into_iter().map(|gap| {
+        spec_gap_report(
+            &gap.symbol,
+            &gap.spec,
+            &lock,
+            "spec_member_missing",
+            gap.detail,
+        )
+    }));
+
     reports
+}
+
+/// A spec function without a non-test implementation, reported as `symbol`
+/// (`<spec>::<function>`) under the spec's closure hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecGap {
+    pub symbol: String,
+    pub spec: String,
+    pub detail: String,
+}
+
+/// Every spec function that a non-test impl does not implement: one that an impl of its
+/// spec omits, or that only test code implements (a `@test` impl, or a `@test` member).
+/// Completeness is driven by the specs, not by the impls. A spec with no impl at all is a
+/// declaration (an interface-only file): it imposes its contract on callers and is no gap,
+/// and calling it from a build fails to compile rather than running unchecked code. Each
+/// symbol is reported once. Used by the verifier and by every cached verification path,
+/// so a warm cache can never hide a gap.
+pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
+    let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in files.iter().flat_map(|f| &f.items) {
+        if let TopItemKind::Spec(sp) = &item.kind {
+            for m in &sp.members {
+                if let SpecMemberKind::FnSig(sig) = &m.kind {
+                    spec_fns
+                        .entry(sp.path.display_str())
+                        .or_default()
+                        .push(sig.name.clone());
+                }
+            }
+        }
+    }
+    let mut gaps = Vec::new();
+    let mut reported = std::collections::BTreeSet::new();
+    let mut implemented = std::collections::BTreeSet::new();
+    // Test code is stripped; `@unverified` impls and members still implement their spec
+    // functions (as trusted code).
+    let non_test = trout_check::strip_test_items(files);
+    for item in non_test.iter().flat_map(|f| &f.items) {
+        let TopItemKind::Impl(imp) = &item.kind else {
+            continue;
+        };
+        let spec = imp.path.display_str();
+        let members: Vec<&str> = imp
+            .members
+            .iter()
+            .filter_map(|m| match &m.kind {
+                ImplMemberKind::Fn(d) => Some(d.sig.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for name in spec_fns.get(&spec).into_iter().flatten() {
+            let symbol = trout_check::callable_keys::member_symbol(imp, name);
+            if !members.contains(&name.as_str()) && reported.insert(symbol.clone()) {
+                gaps.push(SpecGap {
+                    symbol,
+                    spec: spec.clone(),
+                    detail: format!(
+                        "spec `{spec}` declares `{name}`, but this impl of it does not implement it"
+                    ),
+                });
+            }
+        }
+        for name in members {
+            implemented.insert((spec.clone(), name.to_string()));
+        }
+    }
+    // Specs some impl (test code included) implements: only those can have a gap.
+    let impl_specs: std::collections::BTreeSet<String> = files
+        .iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|item| match &item.kind {
+            TopItemKind::Impl(imp) => Some(imp.path.display_str()),
+            _ => None,
+        })
+        .collect();
+    for (spec, names) in spec_fns.iter().filter(|(s, _)| impl_specs.contains(*s)) {
+        for name in names {
+            let symbol = format!("{spec}::{name}");
+            if !implemented.contains(&(spec.clone(), name.clone()))
+                && reported.insert(symbol.clone())
+            {
+                gaps.push(SpecGap {
+                    symbol,
+                    spec: spec.clone(),
+                    detail: format!(
+                        "spec `{spec}` declares `{name}`, but no non-test impl implements it"
+                    ),
+                });
+            }
+        }
+    }
+    gaps
+}
+
+/// A non-proven report for a gap between a locked spec and its impl: a spec function the
+/// impl omits, or a `pub` member the spec does not declare. Neither is ever verified
+/// against the impl's own signature, which would drop the spec's contract.
+fn spec_gap_report(
+    qname: &str,
+    spec: &str,
+    lock: &trout_check::SpecLockManifest,
+    kind: &'static str,
+    detail: String,
+) -> VerificationReport {
+    let status = ProofStatus::Unknown {
+        reason: UnknownReason::UnsupportedTheory,
+        detail: detail.clone(),
+    };
+    VerificationReport {
+        symbol: qname.to_string(),
+        spec_closure_hash: lock.spec_closures[spec].clone(),
+        obligations: vec![ObligationResult {
+            code: "V0403",
+            kind,
+            message: format!("Verification inconclusive for `{qname}`: {detail}."),
+            span: Span::default(),
+            contract_span: None,
+            status: status.clone(),
+        }],
+        overall: status,
+        spec_gap: Some(spec.to_string()),
+    }
 }
 
 fn effective_policy(attrs: &[Attr], base: &VerifierPolicy) -> VerifierPolicy {
@@ -397,6 +579,7 @@ fn verify_fn(
             spec_closure_hash: spec_hash.to_string(),
             obligations,
             overall: status,
+            spec_gap: None,
         };
     }
 
@@ -434,6 +617,7 @@ fn verify_fn(
             spec_closure_hash: spec_hash.to_string(),
             obligations,
             overall: status,
+            spec_gap: None,
         };
     }
     if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig) {
@@ -464,6 +648,7 @@ fn verify_fn(
             spec_closure_hash: spec_hash.to_string(),
             obligations,
             overall: status,
+            spec_gap: None,
         };
     }
 
@@ -520,6 +705,7 @@ fn verify_fn(
         spec_closure_hash: spec_hash.to_string(),
         obligations,
         overall,
+        spec_gap: None,
     }
 }
 
@@ -1296,9 +1482,11 @@ mod tests {
         let spec = load_example("prefix_sums/prefix.spec.tr");
         let bad = load_example("mutants/prefix_sums_wrong_len.tr");
         let reports = verify_workspace(&[spec, bad], &[], &VerifierPolicy::default());
+        // The mutant implements only `prefix_sums`; the spec's `try_prefix_sums` is reported
+        // separately as missing.
         let rep = reports
             .iter()
-            .find(|r| r.symbol.ends_with("prefix_sums"))
+            .find(|r| r.symbol == "math.prefix::prefix_sums")
             .unwrap();
         match &rep.overall {
             ProofStatus::Refuted { counterexample } => {

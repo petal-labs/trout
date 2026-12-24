@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use trout_check::manifest::{DependencySource, TroutManifest};
 use trout_check::pkg::semver::SemVer;
 use trout_kernel::sha256_hex;
 
@@ -59,20 +60,40 @@ fn schema<T>(message: impl Into<String>) -> Result<T> {
 /// which include line breaks and ANSI escapes), the Unicode line and paragraph separators
 /// (U+2028, U+2029), and the bidirectional marks (U+200E, U+200F, U+061C), embeddings and
 /// overrides (U+202A–U+202E) and isolates (U+2066–U+2069), which can make text display
-/// differently from its bytes. Yank reasons may not contain them, and the CLI escapes them
-/// before printing untrusted text.
+/// differently from its bytes, and every other format character (general category Cf,
+/// such as zero-width characters, U+FEFF and tag characters), which renders invisibly.
+/// Yank reasons may not contain them, and the CLI escapes them before printing untrusted
+/// text.
 pub fn is_display_unsafe(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{2028}'
-                | '\u{2029}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{061c}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || is_format_char(c)
+}
+
+/// Whether `c` has Unicode general category Cf (format), as of Unicode 15.1.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// A yank reason must be non-empty, one line, free of every [`is_display_unsafe`]
@@ -872,6 +893,63 @@ pub enum AdmitOutcome {
     AlreadyListed { record: ReleaseRecord },
 }
 
+/// Checks the extracted archive in `dir` against the candidate `record` as a consumer
+/// checks a fetched release: the manifest's name and version, and its dependency edges as
+/// the same `(name, req)` set as the record's `dependencies`, every edge a dependency on
+/// the record's registry. An archive manifest that does not parse is a [`ErrorKind::Publish`]
+/// error too: either way the release is at fault.
+///
+/// Admission resolves nothing but registry dependencies from its own feed, so it also
+/// refuses, before any resolver runs, a manifest with a `[workspace]` table or with a
+/// `[dev-dependencies]` entry that is not a dependency on the record's registry (a `git`
+/// or `path` source would make admission fetch or read outside the archive).
+pub fn check_release_manifest(dir: &Path, record: &ReleaseRecord) -> Result<()> {
+    crate::consume::check_manifest(dir, record).map_err(|e| match e {
+        crate::consume::ManifestCheck::Mismatch(e) => e,
+        crate::consume::ManifestCheck::Invalid(m) => invalid_manifest(&m),
+    })?;
+    // `check_manifest` read and parsed this file a moment ago.
+    let text = fs::read_to_string(dir.join("trout.toml")).or_else(|e| {
+        err(
+            ErrorKind::Archive,
+            format!("archive has no readable `trout.toml`: {e}"),
+        )
+    })?;
+    let manifest = TroutManifest::parse_toml(&text).map_err(|m| invalid_manifest(&m))?;
+    if manifest.workspace.is_some() {
+        return err(
+            ErrorKind::Publish,
+            "archive `trout.toml` has a `[workspace]` table; a published package cannot",
+        );
+    }
+    for d in manifest.dev_dependencies.values() {
+        let same_registry = matches!(
+            &d.source,
+            DependencySource::Registry { registry_id } if *registry_id == record.registry_id
+        );
+        if !same_registry {
+            return err(
+                ErrorKind::Publish,
+                format!(
+                    "`dev-dependencies`: archive dependency `{}` is not a dependency on registry `{}`",
+                    d.alias, record.registry_id
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn invalid_manifest(m: &trout_check::ManifestError) -> RegistryError {
+    RegistryError::new(
+        ErrorKind::Publish,
+        format!(
+            "archive `trout.toml` is invalid: error[{}]: {}",
+            m.code, m.message
+        ),
+    )
+}
+
 /// Checks a candidate release before anything is extracted or run.
 ///
 /// In order: the root is fresh at `now`; the record parses and is canonical with no unknown fields; it belongs to the
@@ -1091,7 +1169,18 @@ mod tests {
     #[test]
     fn reasons_reject_every_display_unsafe_character() {
         for c in [
-            '\u{200e}', '\u{200f}', '\u{061c}', '\u{7f}', '\u{85}', '\u{9b}', '\u{1b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{061c}',
+            '\u{7f}',
+            '\u{85}',
+            '\u{9b}',
+            '\u{1b}',
+            '\u{200b}',
+            '\u{feff}',
+            '\u{2060}',
+            '\u{e0041}',
+            '\u{ad}',
         ] {
             assert!(
                 validate_reason(&format!("bad {c} reason")).is_err(),

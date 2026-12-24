@@ -30,6 +30,21 @@ pub struct DbMetrics {
     pub layout_cache_hits: usize,
 }
 
+/// The package directories whose shipped `proofs/*.alethe` the bundle checker may read.
+///
+/// Registry packages are never included: their local verification is authoritative and
+/// their shipped proofs (and anything planted in their source-cache directory) are never
+/// used to discharge an obligation.
+pub fn bundle_package_roots(
+    packages: &BTreeMap<String, trout_check::pkg::ResolvedPackage>,
+) -> BTreeMap<String, PathBuf> {
+    packages
+        .iter()
+        .filter(|(_, pkg)| pkg.registry.is_none())
+        .map(|(name, pkg)| (name.clone(), pkg.root_dir.clone()))
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct TroutDb {
     sources: BTreeMap<String, String>,
@@ -126,11 +141,7 @@ impl TroutDb {
         self.policy = proj.manifest.verifier_policy();
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
-        self.package_roots = proj
-            .packages
-            .iter()
-            .map(|(name, pkg)| (name.clone(), pkg.root_dir.clone()))
-            .collect();
+        self.package_roots = bundle_package_roots(&proj.packages);
         self.parsed.clear();
         self.sources.clear();
         self.source_roots.clear();
@@ -384,8 +395,16 @@ impl TroutDb {
 
     fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
         let mut h = Sha256::new();
-        // v4 verdicts could miss static, callback and pool preconditions.
-        h.update(b"trout-sym-proof-v5\0");
+        // v2 verdicts could omit preconditions on non-generic calls; v3 verdicts could
+        // verify a spec impl against its own signature or a test member as a callee. Two
+        // branches then each moved to v5 for their own reason: #33 because v4 keyed two
+        // impls of one spec for different types under one symbol, and main (#76) because
+        // v4 verdicts could miss static, callback and pool preconditions. A v5 entry may
+        // carry either fix's flaw, and spec-impl members are now named `Type::Spec::name`,
+        // so v6 reuses no v5 verdict. v7: the verifier now resolves bare names and partial
+        // paths through the resolver it shares with the checker and lowering, so a v6
+        // verdict may have lent a callee contract that no longer applies.
+        h.update(b"trout-sym-proof-v7\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());
@@ -578,6 +597,20 @@ impl TroutDb {
 mod tests {
     use super::*;
     use trout_kernel::ProofTier;
+
+    /// The proof cache key is versioned `trout-sym-proof-v7`: verdicts under older keys
+    /// (see `symbol_disk_key`) are never reused.
+    #[test]
+    fn symbol_disk_key_is_versioned_v7() {
+        let mut h = Sha256::new();
+        h.update(b"trout-sym-proof-v7\0");
+        h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0sym\0spec\0ws");
+        assert_eq!(
+            TroutDb::symbol_disk_key("sym", "spec", "ws"),
+            format!("sha256:{}", h.finalize_hex())
+        );
+    }
 
     #[test]
     fn editing_virtual_files_relinks_the_prelude_and_preserves_other_roots() {

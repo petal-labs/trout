@@ -313,42 +313,6 @@ fn publish_without_dry_run_explains() {
 }
 
 #[test]
-fn registry_dependency_needs_33() {
-    let dir = package("registry-dep");
-    let manifest = fs::read_to_string(dir.join("trout.toml")).unwrap();
-    fs::write(
-        dir.join("trout.toml"),
-        format!("{manifest}\n[dependencies]\ntrout-json = {{ version = \"^1.0.0\" }}\n"),
-    )
-    .unwrap();
-    let out = publish(&dir, &["--dry-run", "--json"]);
-    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
-    let report = json_of(&out);
-    assert_eq!(gate(&report, "check"), Some(false));
-    assert!(
-        stdout(&out).contains("requires registry resolution (#33)"),
-        "{}",
-        stdout(&out)
-    );
-    let deps = json_obj_get(&report, "dependencies").unwrap();
-    let JsonVal::Array(deps) = deps else {
-        panic!("dependencies is not an array")
-    };
-    assert_eq!(deps.len(), 1);
-    assert_eq!(
-        json_obj_get(&deps[0], "name").and_then(json_str),
-        Some("trout-json")
-    );
-
-    let text = publish(&dir, &["--dry-run"]);
-    assert_eq!(text.status.code(), Some(1));
-    assert!(
-        format!("{}{}", stdout(&text), stderr(&text))
-            .contains("requires registry resolution (#33)")
-    );
-}
-
-#[test]
 fn version_prints_toolchain_string() {
     let out = Command::new(trout_bin()).arg("--version").output().unwrap();
     let text = stdout(&out);
@@ -539,14 +503,14 @@ pub struct Loud {
 }
 
 impl Quiet {
-    pub fn run(q: Quiet) -> i64 {
-        q.x
+    pub fn run(self) -> i64 {
+        self.x
     }
 }
 
 impl Loud {
-    pub fn run(l: Loud) -> i64 ! Net {
-        l.x
+    pub fn run(self) -> i64 ! Net {
+        self.x
     }
 
     @unverified
@@ -1431,12 +1395,17 @@ fn registry_yanks_validates_and_prints_json() {
 mod admission {
     use super::*;
     use std::collections::BTreeMap;
+    use trout_check::manifest::{DependencySource, TroutManifest};
+    use trout_check::pkg::source::compute_tree_merkle_hash;
+    use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
     use trout_registry::client::RegistryClient;
     use trout_registry::encoding::{Clock, SystemClock};
-    use trout_registry::intake::{DEFAULT_WORKFLOW, Registration};
-    use trout_registry::model::{Blob, Dependency, ReleaseRecord};
+    use trout_registry::intake::{DEFAULT_WORKFLOW, GITHUB_ISSUER, Registration};
+    use trout_registry::model::{
+        Authorization, Blob, Dependency, IdentityKind, RegistryDoc, ReleaseRecord,
+    };
     use trout_registry::state::StateDir;
-    use trout_registry::testkit::{BundleSpec, Fixture, workflow_identity};
+    use trout_registry::testkit::{BundleSpec, Fixture, sign_doc, workflow_identity};
     use trout_registry::transport::DirTransport;
 
     const REPO: &str = "petal-labs/pub-demo";
@@ -2753,4 +2722,761 @@ mod admission {
         assert!(stdout(&out).is_empty(), "{}", stdout(&out));
         fs::remove_dir_all(&s.base).unwrap();
     }
+
+    // Registry dependencies (#33): `nonleaf` depends on the registry package `leafpkg`.
+    // Feeds are fixture feeds trusted through the debug-only `TROUT_REGISTRY_ANCHOR_DIR`;
+    // no test touches the network.
+
+    const LEAF: &str = "leafpkg";
+    const NONLEAF: &str = "nonleaf";
+    const LEAF_SRC: &str = "pub fn base() -> i64 {\n    41\n}\n";
+    const LEAF_NET_SRC: &str = "pub fn base() -> i64 ! Net {\n    41\n}\n";
+    const NONLEAF_SRC: &str = "use leafpkg\n\npub fn top() -> i64 {\n    leafpkg::base() + 1\n}\n";
+    /// A local port that refuses connections: an origin that fails if it is ever used.
+    const DEAD_ORIGIN: &str = "https://127.0.0.1:9/";
+
+    /// The anchor override exists only in debug builds of `trout`.
+    fn skip_in_release(test: &str) -> bool {
+        if cfg!(debug_assertions) {
+            return false;
+        }
+        eprintln!("SKIPPED {test}: fixture roots need the debug-only TROUT_REGISTRY_ANCHOR_DIR");
+        true
+    }
+
+    fn far() -> i64 {
+        SystemClock.now() + 365 * 86_400
+    }
+
+    /// Re-signs `registry.json` for the current root, expiring a year from now.
+    fn sign_registry_doc(f: &mut Fixture) {
+        f.registry_generation += 1;
+        let doc = RegistryDoc {
+            registry_id: "trout:public".into(),
+            generation: f.registry_generation,
+            expires: far(),
+            protocol: 1,
+            root_version: f.root.version,
+            blob_routes: BTreeMap::new(),
+        };
+        let bytes = doc.to_bytes();
+        f.files.insert(
+            "registry.json.sig".into(),
+            sign_doc(&bytes, &[&f.index_key]),
+        );
+        f.files.insert("registry.json".into(), bytes);
+    }
+
+    /// Publishes `leafpkg` `version` (a real package archive whose record declares
+    /// `effects`) into `f`, and returns the record's SHA-256.
+    fn publish_leaf(f: &mut Fixture, version: &str, src: &str, effects: &[&str]) -> String {
+        f.set_owners(
+            LEAF,
+            vec![Authorization {
+                kind: IdentityKind::Uri,
+                identity: workflow_identity(&format!("petal-labs/{LEAF}"), "v*"),
+                issuer: GITHUB_ISSUER.into(),
+                not_before: registered_at(),
+                not_after: None,
+            }],
+        );
+        let root = format!("{LEAF}-{version}");
+        let entries = vec![
+            ArchiveEntry {
+                path: "src/lib.tr".into(),
+                contents: src.as_bytes().to_vec(),
+            },
+            ArchiveEntry {
+                path: "trout.toml".into(),
+                contents: format!(
+                    "[package]\nname = \"{LEAF}\"\nversion = \"{version}\"\nentry = \"src/lib.tr\"\n"
+                )
+                .into_bytes(),
+            },
+        ];
+        let archive = write_tar(&root, &entries).unwrap();
+        let tree_dir = scratch("leaf-tree");
+        extract_tar(&archive, &root, &ArchiveLimits::DEFAULT, &tree_dir).unwrap();
+        let mut record = f.record(LEAF, version, &[], &archive);
+        record.source_tree_hash = compute_tree_merkle_hash(&tree_dir).unwrap();
+        fs::remove_dir_all(&tree_dir).unwrap();
+        record.effects = effects.iter().map(|e| e.to_string()).collect();
+        record.ffi = vec![];
+        record.unverified = vec![];
+        let spec = BundleSpec::new(
+            &workflow_identity(&format!("petal-labs/{LEAF}"), &format!("v{version}")),
+            signed_at(),
+        );
+        let sha = f.publish_with(record, &archive, &spec);
+        f.write_index(LEAF, far());
+        sha
+    }
+
+    /// What admission's feed holds of `leafpkg` 1.0.0.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Leaf {
+        Admitted,
+        Missing,
+        YankedOnly,
+        Revoked,
+        /// Listed, but its version list has expired: the index's feed is stale.
+        Expired,
+    }
+
+    /// A registry setup for `nonleaf`: admission's feed (`s.feed`) holds `leafpkg` as
+    /// `leaf` says; `publisher_feed` always holds `leafpkg` 1.0.0 admitted; `anchor` holds
+    /// the fixture's root 1.
+    struct DepSetup {
+        s: Setup,
+        publisher_feed: PathBuf,
+        anchor: PathBuf,
+    }
+
+    fn dep_setup(label: &str, leaf: Leaf, leaf_src: &str, leaf_effects: &[&str]) -> DepSetup {
+        let mut f = public_fixture();
+        sign_registry_doc(&mut f);
+        let mut s = Setup::with_fixture(label, f);
+        s.register(NONLEAF, REPO);
+        let anchor = s.base.join("anchor");
+        fs::create_dir_all(&anchor).unwrap();
+        let (root, sig) = s.fixture.root_bytes(1);
+        fs::write(anchor.join("1.root.json"), root).unwrap();
+        fs::write(anchor.join("1.root.json.sig"), sig).unwrap();
+
+        let record_sha = publish_leaf(&mut s.fixture, "1.0.0", leaf_src, leaf_effects);
+        let publisher_feed = s.base.join("publisher-feed");
+        s.fixture.write_to(&publisher_feed).unwrap();
+        match leaf {
+            Leaf::Missing => {}
+            Leaf::Admitted => s.fixture.write_to(&s.feed).unwrap(),
+            Leaf::YankedOnly => {
+                s.fixture.yank(LEAF, "1.0.0", Some("superseded"), true);
+                s.fixture.write_index(LEAF, far());
+                s.fixture.write_to(&s.feed).unwrap();
+            }
+            Leaf::Revoked => {
+                s.fixture.revoke(LEAF, "1.0.0", &record_sha, "compromised");
+                sign_registry_doc(&mut s.fixture);
+                s.fixture.write_to(&s.feed).unwrap();
+            }
+            Leaf::Expired => {
+                s.fixture.write_index(LEAF, SystemClock.now() - 60);
+                s.fixture.write_to(&s.feed).unwrap();
+            }
+        }
+        DepSetup {
+            s,
+            publisher_feed,
+            anchor,
+        }
+    }
+
+    /// The `nonleaf` package source, depending on `leafpkg` with `dep_spec`.
+    fn write_nonleaf(dir: &Path, dep_spec: &str) {
+        write_package(
+            dir,
+            &format!("[dependencies]\n{LEAF} = {dep_spec}\n"),
+            NONLEAF_SRC,
+        );
+    }
+
+    /// `nonleaf` with only a registry dev-dependency on `leafpkg`.
+    const DEV_ONLY: (&str, &str) = (
+        "[dev-dependencies]\nleafpkg = \"^1.0.0\"\n",
+        "pub fn top() -> i64 {\n    42\n}\n",
+    );
+
+    /// A `nonleaf` package with the dependency tables `deps` and `src/lib.tr` `src`.
+    fn write_package(dir: &Path, deps: &str, src: &str) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("trout.toml"),
+            format!(
+                "[package]\nname = \"{NONLEAF}\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n\n{deps}"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.tr"), src).unwrap();
+    }
+
+    /// Runs `trout publish args` in `dir` against `feed`, with a fresh cache.
+    fn publish_against(d: &DepSetup, dir: &Path, feed: &Path, args: &[&str]) -> Output {
+        Command::new(trout_bin())
+            .arg("publish")
+            .args(args)
+            .current_dir(dir)
+            .env("TROUT_REGISTRY_ORIGIN", feed)
+            .env("TROUT_REGISTRY_ANCHOR_DIR", &d.anchor)
+            .env("TROUT_CACHE_DIR", scratch("publish-cache"))
+            .output()
+            .expect("run trout publish")
+    }
+
+    /// `trout publish --dry-run --out dist` of `nonleaf` against the publisher's feed;
+    /// returns the record and archive bytes.
+    fn nonleaf_release(d: &DepSetup) -> (Vec<u8>, Vec<u8>) {
+        let deps = format!("[dependencies]\n{LEAF} = \"^1.0.0\"\n");
+        release_of(d, &deps, NONLEAF_SRC)
+    }
+
+    /// [`nonleaf_release`] for a package with dependency tables `deps` and source `src`.
+    fn release_of(d: &DepSetup, deps: &str, src: &str) -> (Vec<u8>, Vec<u8>) {
+        let pkg = d.s.base.join(NONLEAF);
+        write_package(&pkg, deps, src);
+        let dist = d.s.base.join("dist");
+        let out = publish_against(
+            d,
+            &pkg,
+            &d.publisher_feed,
+            &["--dry-run", "--out", dist.to_str().unwrap()],
+        );
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        (
+            fs::read(dist.join(format!("{NONLEAF}-0.1.0.record.json"))).unwrap(),
+            fs::read(dist.join(format!("{NONLEAF}-0.1.0.tar"))).unwrap(),
+        )
+    }
+
+    /// Signs the `nonleaf` release and runs `trout registry admit` on it with `gates` and
+    /// `origin` as `TROUT_REGISTRY_ORIGIN`, with a fresh `TROUT_CACHE_DIR` (returned).
+    fn admit_nonleaf(d: &mut DepSetup, gates: &str, origin: &str) -> (Output, PathBuf) {
+        let (record, archive) = nonleaf_release(d);
+        let cache = scratch("admit-cache");
+        let out = admit_release(d, &record, &archive, gates, origin, &cache);
+        (out, cache)
+    }
+
+    /// Signs `record` (for `archive`) and runs `trout registry admit` on it with `gates`,
+    /// `origin` as `TROUT_REGISTRY_ORIGIN` and `cache` as `TROUT_CACHE_DIR`.
+    fn admit_release(
+        d: &mut DepSetup,
+        record: &[u8],
+        archive: &[u8],
+        gates: &str,
+        origin: &str,
+        cache: &Path,
+    ) -> Output {
+        let files = d.s.sign(&d.s.base.join("rel"), record, archive, "v0.1.0");
+        Command::new(trout_bin())
+            .args([
+                "registry",
+                "admit",
+                "--feed",
+                d.s.feed.to_str().unwrap(),
+                "--registrations",
+                d.s.regs.to_str().unwrap(),
+                "--record",
+                &files[0],
+                "--bundle",
+                &files[1],
+                "--archive",
+                &files[2],
+                "--tag",
+                "v0.1.0",
+                "--gates",
+                gates,
+            ])
+            .env("TROUT_REGISTRY_ORIGIN", origin)
+            .env("TROUT_REGISTRY_ANCHOR_DIR", &d.anchor)
+            .env("TROUT_CACHE_DIR", cache)
+            .current_dir(&d.s.base)
+            .output()
+            .unwrap()
+    }
+
+    /// `archive` (the `nonleaf` release) with its `trout.toml` changed by `edit`, and
+    /// `record` updated to the new archive's digest and size.
+    fn repacked(
+        record: &[u8],
+        archive: &[u8],
+        edit: impl Fn(&str) -> String,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let root = format!("{NONLEAF}-0.1.0");
+        let dir = scratch("repack");
+        extract_tar(archive, &root, &ArchiveLimits::DEFAULT, &dir).unwrap();
+        let toml = edit(&fs::read_to_string(dir.join("trout.toml")).unwrap());
+        let entries = vec![
+            ArchiveEntry {
+                path: "src/lib.tr".into(),
+                contents: fs::read(dir.join("src/lib.tr")).unwrap(),
+            },
+            ArchiveEntry {
+                path: "trout.toml".into(),
+                contents: toml.into_bytes(),
+            },
+        ];
+        fs::remove_dir_all(&dir).unwrap();
+        let archive = write_tar(&root, &entries).unwrap();
+        let mut record = ReleaseRecord::parse(record).unwrap();
+        record.archive = Blob {
+            sha256: trout_kernel::sha256_hex(&archive),
+            size: archive.len() as u64,
+        };
+        (record.to_bytes(), archive)
+    }
+
+    /// Every file under `dir` with its bytes.
+    fn tree_snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in fs::read_dir(&d).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    out.insert(path.clone(), Vec::new());
+                    stack.push(path);
+                } else {
+                    out.insert(path.clone(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dry_run_with_registry_dep_passes() {
+        if skip_in_release("dry_run_with_registry_dep_passes")
+            || skip_without_cvc5("dry_run_with_registry_dep_passes")
+        {
+            return;
+        }
+        let d = dep_setup("dep-dry-run", Leaf::Admitted, LEAF_SRC, &[]);
+        let pkg = d.s.base.join(NONLEAF);
+        write_nonleaf(&pkg, "\"^1.0.0\"");
+        let out = publish_against(&d, &pkg, &d.publisher_feed, &["--dry-run", "--json"]);
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        let report = json_of(&out);
+        for g in ["fmt", "check", "verify", "test"] {
+            assert_eq!(gate(&report, g), Some(true), "{g}: {}", stdout(&out));
+        }
+        assert!(!pkg.join("trout.lock").exists(), "the working copy changed");
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    #[test]
+    fn record_lists_registry_dependency() {
+        if skip_in_release("record_lists_registry_dependency")
+            || skip_without_cvc5("record_lists_registry_dependency")
+        {
+            return;
+        }
+        let d = dep_setup("dep-record", Leaf::Admitted, LEAF_SRC, &[]);
+        let (record, archive) = nonleaf_release(&d);
+        let record = ReleaseRecord::parse(&record).unwrap();
+        assert_eq!(
+            record.dependencies,
+            vec![Dependency {
+                registry_id: "trout:public".into(),
+                name: LEAF.into(),
+                req: "^1.0.0".into(),
+            }]
+        );
+        // Own code only: `nonleaf` declares no effect of its own.
+        assert!(record.effects.is_empty(), "{:?}", record.effects);
+
+        // The archived `trout.toml` keeps it as a registry dependency.
+        let dir = scratch("dep-record-archive");
+        extract_tar(
+            &archive,
+            &format!("{NONLEAF}-0.1.0"),
+            &ArchiveLimits::DEFAULT,
+            &dir,
+        )
+        .unwrap();
+        let manifest =
+            TroutManifest::parse_toml(&fs::read_to_string(dir.join("trout.toml")).unwrap())
+                .unwrap();
+        let dep = &manifest.dependencies[LEAF];
+        assert_eq!(
+            dep.source,
+            DependencySource::Registry {
+                registry_id: "trout:public".into()
+            }
+        );
+        assert_eq!(dep.version.as_deref(), Some("^1.0.0"));
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// A dependency the configured origin does not list fails the check gate.
+    #[test]
+    fn dry_run_unlisted_registry_dep_fails_check() {
+        if skip_in_release("dry_run_unlisted_registry_dep_fails_check") {
+            return;
+        }
+        let d = dep_setup("dep-unlisted", Leaf::Missing, LEAF_SRC, &[]);
+        let pkg = d.s.base.join(NONLEAF);
+        write_nonleaf(&pkg, "\"^1.0.0\"");
+        let out = publish_against(&d, &pkg, &d.s.feed, &["--dry-run", "--json"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let report = json_of(&out);
+        assert_eq!(gate(&report, "check"), Some(false));
+        // `fmt` runs before the dependencies are resolved, so it is reported anyway.
+        assert_eq!(gate(&report, "fmt"), Some(true));
+        let errors = json_strings(&report, "errors").join("\n");
+        assert!(errors.contains(&format!("`{LEAF}`")), "{errors}");
+        assert!(!errors.contains("(#33)"), "{errors}");
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// A dependency needing a grant the publisher's own `trout.toml` lacks fails the
+    /// gates with the grant review; it never prompts.
+    #[test]
+    fn dry_run_missing_grant_fails_with_review() {
+        if skip_in_release("dry_run_missing_grant_fails_with_review") {
+            return;
+        }
+        let d = dep_setup("dep-grant", Leaf::Admitted, LEAF_NET_SRC, &["Net"]);
+        let pkg = d.s.base.join(NONLEAF);
+        write_nonleaf(&pkg, "\"^1.0.0\"");
+        let out = publish_against(&d, &pkg, &d.publisher_feed, &["--dry-run"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(all.contains("E0179"), "{all}");
+        assert!(all.contains("effects: Net"), "{all}");
+        assert!(all.contains(&format!("--allow {LEAF}:Net")), "{all}");
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    #[test]
+    fn admit_b_after_c_admitted() {
+        if skip_in_release("admit_b_after_c_admitted")
+            || skip_without_cvc5("admit_b_after_c_admitted")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-admit", Leaf::Admitted, LEAF_SRC, &[]);
+        let (out, _) = admit_nonleaf(&mut d, "static", "");
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "admitted");
+        let (out, _) = admit_nonleaf(&mut d, "test", "");
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "admitted");
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    fn assert_rejected_naming_leaf(out: &Output, why: &str) {
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{why}: {}\n{}",
+            stdout(out),
+            stderr(out)
+        );
+        assert_eq!(verdict_str(out, "status"), "rejected", "{why}");
+        let errors = verdict_errors(out);
+        assert!(errors.contains(LEAF), "{why}: {errors}");
+    }
+
+    #[test]
+    fn admit_b_rejected_while_c_missing() {
+        if skip_in_release("admit_b_rejected_while_c_missing")
+            || skip_without_cvc5("admit_b_rejected_while_c_missing")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-missing", Leaf::Missing, LEAF_SRC, &[]);
+        let (out, _) = admit_nonleaf(&mut d, "static", "");
+        assert_rejected_naming_leaf(&out, "missing");
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    #[test]
+    fn admit_b_rejected_when_c_only_yanked() {
+        if skip_in_release("admit_b_rejected_when_c_only_yanked")
+            || skip_without_cvc5("admit_b_rejected_when_c_only_yanked")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-yanked", Leaf::YankedOnly, LEAF_SRC, &[]);
+        let (out, _) = admit_nonleaf(&mut d, "static", "");
+        assert_rejected_naming_leaf(&out, "yanked");
+        assert!(
+            verdict_errors(&out).contains("yanked"),
+            "{}",
+            verdict_errors(&out)
+        );
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    #[test]
+    fn admit_b_rejected_when_c_revoked() {
+        if skip_in_release("admit_b_rejected_when_c_revoked")
+            || skip_without_cvc5("admit_b_rejected_when_c_revoked")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-revoked", Leaf::Revoked, LEAF_SRC, &[]);
+        let (out, _) = admit_nonleaf(&mut d, "static", "");
+        assert_rejected_naming_leaf(&out, "revoked");
+        assert!(
+            verdict_errors(&out).contains("revoked"),
+            "{}",
+            verdict_errors(&out)
+        );
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// A dependency resolution that fails on this machine (here: an unreadable trust
+    /// anchor) is not the release's fault: exit 3, `status: error`.
+    #[test]
+    fn admit_exits_3_when_dependency_resolution_cannot_decide() {
+        if skip_in_release("admit_exits_3_when_dependency_resolution_cannot_decide")
+            || skip_without_cvc5("admit_exits_3_when_dependency_resolution_cannot_decide")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-undecided", Leaf::Admitted, LEAF_SRC, &[]);
+        let (record, archive) = nonleaf_release(&d);
+        fs::remove_file(d.anchor.join("1.root.json")).unwrap();
+        let files = d.s.sign(&d.s.base.join("rel"), &record, &archive, "v0.1.0");
+        let out = Command::new(trout_bin())
+            .args([
+                "registry",
+                "admit",
+                "--feed",
+                d.s.feed.to_str().unwrap(),
+                "--registrations",
+                d.s.regs.to_str().unwrap(),
+                "--record",
+                &files[0],
+                "--bundle",
+                &files[1],
+                "--archive",
+                &files[2],
+                "--tag",
+                "v0.1.0",
+                "--gates",
+                "static",
+            ])
+            .env("TROUT_REGISTRY_ANCHOR_DIR", &d.anchor)
+            .current_dir(&d.s.base)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "error");
+        assert!(
+            verdict_errors(&out).contains("E0518"),
+            "{}",
+            verdict_errors(&out)
+        );
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// Admission resolves from `--feed` only: an origin that refuses every connection is
+    /// never used, and the configured cache is left byte for byte as it was.
+    #[test]
+    fn admit_uses_no_network() {
+        if skip_in_release("admit_uses_no_network") || skip_without_cvc5("admit_uses_no_network") {
+            return;
+        }
+        let mut d = dep_setup("dep-no-network", Leaf::Admitted, LEAF_SRC, &[]);
+        let (record, archive) = nonleaf_release(&d);
+        let cache = scratch("admit-cache-populated");
+        fs::create_dir_all(cache.join("registry/trout-public")).unwrap();
+        fs::write(cache.join("registry/trout-public/marker"), b"keep").unwrap();
+        fs::write(cache.join("other.bin"), [0u8, 1, 2]).unwrap();
+        let before = tree_snapshot(&cache);
+        for gates in ["static", "test"] {
+            let out = admit_release(&mut d, &record, &archive, gates, DEAD_ORIGIN, &cache);
+            assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+            assert_eq!(verdict_str(&out, "status"), "admitted");
+            assert_eq!(
+                tree_snapshot(&cache),
+                before,
+                "{gates}: the configured cache changed"
+            );
+        }
+        fs::remove_dir_all(&cache).unwrap();
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// An archive with a `git` dev-dependency or a `[workspace]` table is rejected before
+    /// any resolver runs, so admission never fetches it.
+    #[test]
+    fn admit_rejects_git_dev_dependency_and_workspace_table() {
+        if skip_in_release("admit_rejects_git_dev_dependency_and_workspace_table") {
+            return;
+        }
+        let mut d = dep_setup("dep-git-dev", Leaf::Admitted, LEAF_SRC, &[]);
+        let (record, archive) = nonleaf_release(&d);
+        type Edit = fn(&str) -> String;
+        let cases: [(&str, Edit, &str); 2] = [
+            (
+                "git dev-dependency",
+                |t| {
+                    format!(
+                        "{t}\n[dev-dependencies]\nremote = {{ git = \"{DEAD_ORIGIN}remote.git\", tag = \"v1.0.0\" }}\n"
+                    )
+                },
+                "`remote`",
+            ),
+            (
+                "workspace table",
+                |t| format!("{t}\n[workspace]\nmembers = []\n"),
+                "[workspace]",
+            ),
+        ];
+        for (why, edit, named) in cases {
+            let (record, archive) = repacked(&record, &archive, edit);
+            let cache = scratch("admit-cache");
+            let out = admit_release(&mut d, &record, &archive, "static", DEAD_ORIGIN, &cache);
+            assert_eq!(out.status.code(), Some(1), "{why}: {}", stderr(&out));
+            assert_eq!(verdict_str(&out, "status"), "rejected", "{why}");
+            let errors = verdict_errors(&out);
+            assert!(errors.contains(named), "{why}: {errors}");
+            assert!(
+                json_obj_get(&json_of(&out), "gate_results") == Some(&JsonVal::Null),
+                "{why}: a gate ran"
+            );
+        }
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// A record whose `dependencies` disagree with the archive manifest is rejected (E0520).
+    #[test]
+    fn admit_rejects_record_dependencies_unlike_the_archive() {
+        if skip_in_release("admit_rejects_record_dependencies_unlike_the_archive")
+            || skip_without_cvc5("admit_rejects_record_dependencies_unlike_the_archive")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-edges", Leaf::Admitted, LEAF_SRC, &[]);
+        let (record, archive) = nonleaf_release(&d);
+        let mut changed = ReleaseRecord::parse(&record).unwrap();
+        changed.dependencies[0].req = "^1.1.0".into();
+        let cache = scratch("admit-cache");
+        let out = admit_release(&mut d, &changed.to_bytes(), &archive, "static", "", &cache);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "rejected");
+        let errors = verdict_errors(&out);
+        assert!(errors.contains("E0520"), "{errors}");
+        assert!(errors.contains("`dependencies`"), "{errors}");
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// A dependency whose version list in the index's feed has expired is the index's
+    /// problem, not the release's: exit 3.
+    #[test]
+    fn admit_exits_3_when_the_feed_is_stale() {
+        if skip_in_release("admit_exits_3_when_the_feed_is_stale")
+            || skip_without_cvc5("admit_exits_3_when_the_feed_is_stale")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-stale", Leaf::Expired, LEAF_SRC, &[]);
+        let (out, _) = admit_nonleaf(&mut d, "static", "");
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "error");
+        assert!(
+            verdict_errors(&out).contains("E0507"),
+            "{}",
+            verdict_errors(&out)
+        );
+        assert!(
+            verdict_errors(&out).contains("the index's feed could not be used: "),
+            "{}",
+            verdict_errors(&out)
+        );
+        assert!(
+            !verdict_errors(&out).contains("could not reach the registry"),
+            "{}",
+            verdict_errors(&out)
+        );
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// A registry dev-dependency is resolved for the test gate, from the feed in admission
+    /// and from the configured origin (with an empty cache) in a dry run.
+    #[test]
+    fn registry_dev_dependency_reaches_the_test_gate() {
+        if skip_in_release("registry_dev_dependency_reaches_the_test_gate")
+            || skip_without_cvc5("registry_dev_dependency_reaches_the_test_gate")
+        {
+            return;
+        }
+        let mut d = dep_setup("dep-dev", Leaf::Admitted, LEAF_SRC, &[]);
+        let pkg = d.s.base.join("dev-pkg");
+        write_package(&pkg, DEV_ONLY.0, DEV_ONLY.1);
+        let out = publish_against(&d, &pkg, &d.publisher_feed, &["--dry-run", "--json"]);
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        assert_eq!(gate(&json_of(&out), "test"), Some(true));
+
+        let (record, archive) = release_of(&d, DEV_ONLY.0, DEV_ONLY.1);
+        let cache = scratch("admit-cache");
+        let out = admit_release(&mut d, &record, &archive, "test", "", &cache);
+        assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
+        assert_eq!(verdict_str(&out, "status"), "admitted");
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+
+    /// A dry run that cannot reach the registry says so; it is not a failed check gate.
+    #[test]
+    fn dry_run_unreachable_registry_is_reported_as_such() {
+        if skip_in_release("dry_run_unreachable_registry_is_reported_as_such") {
+            return;
+        }
+        let d = dep_setup("dep-unreachable", Leaf::Admitted, LEAF_SRC, &[]);
+        let pkg = d.s.base.join(NONLEAF);
+        write_nonleaf(&pkg, "\"^1.0.0\"");
+        let out = publish_against(&d, &pkg, Path::new(DEAD_ORIGIN), &["--dry-run", "--json"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let report = json_of(&out);
+        assert_eq!(gate(&report, "check"), None);
+        let errors = json_strings(&report, "errors").join("\n");
+        assert!(
+            errors.contains("could not reach the registry: "),
+            "{errors}"
+        );
+        fs::remove_dir_all(&d.s.base).unwrap();
+    }
+}
+
+fn json_strings(report: &JsonVal, key: &str) -> Vec<String> {
+    let Some(JsonVal::Array(items)) = json_obj_get(report, key) else {
+        panic!("`{key}` is not a list")
+    };
+    items
+        .iter()
+        .map(|i| json_str(i).expect("string").to_string())
+        .collect()
+}
+
+/// `own_surface` on a source package equals the effects, ffi and unverified lists that
+/// `trout publish --dry-run --json` derives from the staged archive.
+fn assert_own_surface_matches_publish(dir: &Path) {
+    let out = publish(dir, &["--dry-run", "--json"]);
+    let report = json_of(&out);
+    assert_eq!(gate(&report, "check"), Some(true), "{}", stdout(&out));
+    assert_eq!(gate(&report, "verify"), Some(true), "{}", stdout(&out));
+    let surface = trout_registry::summary::own_surface(dir).expect("own surface");
+    assert_eq!(surface.effects, json_strings(&report, "effects"));
+    assert_eq!(surface.ffi, json_strings(&report, "ffi"));
+    assert_eq!(surface.unverified, json_strings(&report, "unverified"));
+}
+
+#[test]
+fn own_surface_matches_publish_summary() {
+    if skip_without_cvc5("own_surface_matches_publish_summary") {
+        return;
+    }
+    assert_own_surface_matches_publish(&package("surface-plain"));
+    assert_own_surface_matches_publish(&package_with(
+        "surface-trusted-extern",
+        "\n[trust]\npackages = [\"trust-demo\"]\n",
+        "trusted extern \"C\" {
+    fn native_hook(x: i64) -> i64 ! FFI
+      req x >= 0
+      ens ret >= 0
+}
+
+pub fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+",
+    ));
+    let unverified = package_with("surface-unverified", "", UNVERIFIED_LIB);
+    assert_own_surface_matches_publish(&unverified);
+    let surface = trout_registry::summary::own_surface(&unverified).unwrap();
+    assert_eq!(surface.unverified, vec!["raw".to_string()]);
 }

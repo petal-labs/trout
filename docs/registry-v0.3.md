@@ -212,7 +212,7 @@ version or changing its `record_sha256` is rejected. Owners may change only as �
 | `toolchain`, `verifier_profile` | Toolchain and verifier profile that produced the release. |
 | `effects` | Sorted ambient effects the package declares (`Async`, `FFI`, `Net`, ...): the union over its own functions, methods and `trusted extern` functions, excluding `@test` and `@sim_test` functions and dependencies. Only ambient effects are listed: `Alloc(pool)` and effect variables (`! E`) are left out. |
 | `ffi` | Sorted FFI surface of the package's own code: `[ffi.<name>]` table names plus `trusted extern` function symbols; requires the `FFI` effect. |
-| `unverified` | Sorted names of the package's own `@unverified` functions: top-level functions by bare name, methods as `Type::method`. Dependencies are not included. |
+| `unverified` | Sorted names of the package's own `@unverified` functions: top-level functions by bare name, methods as `Type::method`, and members of an impl of a spec for a type as `Type::Spec::method`. Dependencies are not included. |
 | `proof_counts` | `{obligations, proved, trusted_exemptions}`. `trusted_exemptions` counts `@unverified` functions and `trusted extern` functions, whose contracts are assumed; each is also counted in `obligations` and never as proved, so `proved + trusted_exemptions ≤ obligations`. |
 
 Publisher proof counts are statements, not proof: consumers check bundled certificates
@@ -537,6 +537,34 @@ Usage errors (unknown or missing flags) also exit 1, without a verdict.
 - `gate_results` reports `fmt`, `check`, `verify` and `test` as `true`, `false` or `null`
   (not run).
 
+**Packages with registry dependencies.** A package may depend on other `trout:public`
+packages. The publish gates (`--dry-run`, `--stage-only` and the gate job) resolve and
+accept them exactly as `trout fetch` does (§10): signed metadata, MVS, integrity, the
+grant review (`E0179`), the checker, the record comparison and local verification. The
+package's own `trout.toml` grants apply. For the test gate, registry `[dev-dependencies]`
+are resolved and accepted too. The record's `dependencies` list the requirements as
+written. Its `effects`, `ffi` and `unverified` describe the package's own code only, so
+they do not depend on the versions the publisher resolved. When the configured registry
+cannot be reached or used, the gates report `could not reach the registry: …` and fail no
+gate.
+
+Admission (`trout registry admit`) resolves registry dependencies only from `--feed`,
+offline. It never uses the network or the operator's registry cache: each run gets a
+fresh cache. A dependency that is not admitted yet, or only yanked, rejects the release,
+because a publish is a new resolution. A revoked one always rejects. Before any resolver
+runs, admission refuses with `E0520`:
+
+- an archive `trout.toml` whose name, version or dependency edges differ from the record;
+- a `[workspace]` table;
+- a `git` or `path` dependency, including in `[dev-dependencies]`.
+
+The exit status says whose fault a failure is. A failure of the release, or of resolving
+and accepting its dependencies, is `rejected` (exit 1). A fault of the index or the
+machine is `error` (exit 3): transport and local-state errors, and, under the feed
+origin, a malformed, badly signed, rolled-back, expired or mismatching feed document or
+blob. Such a failure reads `the index's feed could not be used: …`; a fresh cache that
+cannot be created reads `could not create a temporary cache: …`.
+
 **Signed-tag binding.** When the signing certificate names a git tag
 (`...@refs/tags/<tag>` on GitHub Actions), that tag must be `refs/tags/v<version>` of the record
 and equal the intake tag. A signature from one tag's run therefore cannot authorize a record
@@ -600,7 +628,291 @@ The steps, from nothing to a feed that CI can write:
 7. Upload the index key as the CI secret that becomes `TROUT_INDEX_KEY`.
 8. Delete the local index key file.
 
-## 10. Conformance tests
+## 10. Consuming packages
+
+A version-only dependency resolves from `trout:public`. The signature authenticates the
+bytes and nothing more: every value the record claims about the code is derived again
+from the archive and compared, every proof obligation is verified locally, and only the
+root `trout.toml` grants capabilities and trust.
+
+### Manifest and lock
+
+```toml
+[dependencies]
+trout-http = "1.3.0"                                       # registry = "trout:public"
+trout-json = { version = "0.4.0", registry = "trout:public" }
+```
+
+The optional `registry` key may only name `trout:public`. Any other id is refused with
+`E0170`. `registry` cannot be combined with `path`, `git` or `workspace`. Requirements keep
+the existing forms: `^x.y.z`, `x.y.z` and `>=x.y.z` mean a compatible minimum, `=x.y.z`
+an exact version.
+
+`trout.lock` is now version 2. Trout reads versions 1 and 2, always writes 2, and refuses
+a higher version with `E0172`. A version 1 lock with only path and git entries keeps
+working, and its entries convert unchanged. A registry entry has:
+
+```toml
+[[package]]
+name = "trout-http"
+version = "1.3.0"
+source = "registry+trout:public"
+record_sha256 = "<64 lowercase hex>"
+archive_sha256 = "<64 lowercase hex>"
+source_hash = "…"
+spec_closure_hash = "…"
+allow_effects = ["Net"]
+trusted = false
+ffi_libs = []
+dependencies = []
+```
+
+`record_sha256` is the digest of the signed release record bytes and `archive_sha256` the
+archive digest. Both are covered by `lock_hash`. A registry entry whose digests are missing
+or not 64 lowercase hex characters, or digests on a non-registry entry, is refused with
+`E0171`. `spec_closure_hash` is the consumer's own value, never the publisher's.
+
+### Resolution
+
+Registry versions resolve with the existing minimal version selection. MVS takes the
+version lists from signed metadata and the dependency edges from the signed records,
+fetching records only for versions it considers.
+
+- A compatible lock pin is kept. `trout update` moves it. For example, with minimums
+  `1.1.0` and `1.3.0` and `1.4.0` published, a fresh resolve selects `1.3.0`, and
+  `trout update` can move to `1.4.0`.
+- A yanked version is never newly selected. An existing lock on it keeps working, online
+  and offline. A requirement that only yanked versions match is refused with `E0173`.
+- A revoked version is never available, locked or not.
+- A registry package's dependencies are registry dependencies, because records allow only
+  same-registry edges. Path and git packages may depend on registry packages. A name
+  required both from the registry and from a path or git source is refused with `E0174`,
+  showing the dependency path to each.
+- A resolved release whose registry id, `record_sha256` or `archive_sha256` differs from
+  `trout.lock` is refused with `E0175`, naming the package and the field.
+
+### Materialization
+
+Only the selected versions' archives are downloaded. For each selected registry package:
+
+1. The release is authenticated: against the lock digests when locked (yanks ignored,
+   revocation enforced), otherwise as a new release (publisher authorization, signature,
+   Sigstore evidence).
+2. The archive is fetched with its size and SHA-256 checked, or read from the blob store.
+3. It is extracted into staging under the expected `<name>-<version>/` root, with the
+   safe-extraction limits. Build scripts are refused.
+4. The tree hash must equal `source_tree_hash`, and the archive manifest's name, version
+   and dependency edges must equal the record. A difference fails with `E0520`, naming the
+   field and both values. On success the directory moves into the source cache by rename.
+5. A declared `proof_manifest` must be present and match its digest. Its contents are
+   never used.
+
+### Acceptance by command
+
+A registry package is accepted only after these steps pass, in order:
+
+1. The checker runs over the workspace, with grants from the root manifest only.
+2. The record comparison (`E0176`) runs: the `effects`, `ffi` and `unverified` the
+   package's own non-test code declares must equal the record's.
+3. The local verifier proves every obligation of every registry package that is new or
+   changed compared with `trout.lock`. Every registry package that depends on a changed
+   package, directly or transitively, is verified again too.
+
+An `unknown` or `refuted` obligation is refused with `E0177`, naming the package, module,
+symbol and obligation. `E0177` also refuses a registry package that makes an
+`@test`/`@sim_test` item `pub`. Obligations that need cvc5 when none is installed are
+refused with `E0178`, which is never a warning. Shipped proofs (a declared bundle, or
+`proofs/*.alethe` in the archive) are only integrity-checked. They never discharge an
+obligation, and nothing is promoted from `unknown`, `refuted`, FFI or `@unverified` to
+proven.
+
+| Command | Registry access | Writes | What runs for registry packages |
+| --- | --- | --- | --- |
+| `trout add` | yes, unless `--offline` | `trout.toml` and `trout.lock`, on full success | grant review; resolve; materialize; full acceptance |
+| `trout update [pkg...]` | yes, unless `--offline` | `trout.lock` (and `trout.toml` with grant flags), on full success | grant review; resolve; full acceptance of new or changed packages; unchanged pins are re-authenticated |
+| `trout remove` | yes, unless `--offline` | `trout.toml` and `trout.lock`, on full success | resolve; full acceptance |
+| `trout fetch` | yes, unless `--offline` | `trout.lock`, on full success | resolve; full acceptance |
+| `trout fetch --locked` | yes, unless `--offline` | nothing | authenticate exactly the lock; materialize; record comparison |
+| `trout vendor` | yes, unless `--offline` | `trout.lock` and `vendor/`, on full success | as `trout fetch` (as `fetch --locked` with `--locked`), then export (below) |
+| `trout check`, `verify`, `build`, `run`, `test` (`--locked`) | yes, to refresh signed metadata and fetch missing blobs, unless `--offline` | nothing | authenticate (against the lock when there is one); materialize; checker; record comparison. `verify` then verifies every obligation; the others keep their existing behavior |
+
+`trout.toml` and `trout.lock` are written only at the end of a fully successful run, by
+atomic replace. On any failure both are unchanged, and nothing in staging is promoted.
+`--locked` without a lock, or with a lock that does not satisfy the manifest, fails as
+before.
+
+**Compared fields.** These record fields are compared exactly with locally derived
+values: the archive digest and size, `source_tree_hash`, the manifest name, version and
+dependency edges, `effects`, `ffi` and `unverified`. These are never compared:
+`spec_closure_hash`, `proof_counts`, `toolchain` and `verifier_profile`. They depend on
+the publisher's verifier, cvc5 and resolved dependency versions, and the source they
+come from is already pinned by the tree hash. The review shows them as publisher claims,
+never trusted.
+
+### Grant review
+
+Before any archive is downloaded, `trout add` and `trout update` compare the `effects`,
+`ffi` and `unverified` the selected records declare with the root manifest's grants. A
+missing grant refuses the command with `E0179`, changes nothing, and prints a review:
+
+```text
+error [E0179]: registry packages need 2 grant(s) that the root `trout.toml` does not hold; nothing was changed
+registry packages:
+  trout-http 1.3.0
+    effects: Net
+    ffi: (none)
+    unverified: (none)
+    proofs (publisher claim, not used for decisions): 12 of 12 obligations proved
+  …
+missing grants:
+  effect `Net` for `trout-http`, required by app → trout-http
+  FFI trust for `trout-tls`, required by app → trout-http → trout-tls
+re-run with: trout add trout-http@1.3.0 --allow trout-http:Net --trust-ffi trout-tls
+```
+
+- `--allow <pkg>:<Effect>` grants an effect. For a dependency the root names, it goes into
+  that dependency's `allow_effects`; for any other package, into `[capabilities] <pkg>`.
+- `--trust-ffi <pkg>` and `--trust-unverified <pkg>` write `[trust].ffi` and
+  `[trust].unverified`.
+- Each flag can be repeated, and the flags write exactly the stated grants. They must
+  cover every missing grant. A partial grant, a flag naming a package outside the graph,
+  or an unknown effect is refused, and nothing is written.
+- Only `trout add` and `trout update` take these flags. `fetch`, `build` and `verify`
+  never widen grants and never prompt; `trout build` and `trout verify` refuse the flags.
+- `--json` prints the same review: `{"ok": false, "error": {"code": "E0179", "message"},
+  "review": {"packages": [...], "missing": [...]}, "rerun", "hint"}`. Each package has
+  `name`, `version`, `effects`, `ffi`, `unverified` and `publisher_claims`
+  (`proof_obligations`, `proof_proved`). Each missing grant has `package`, `kind`
+  (`effect`, `ffi` or `unverified`), `effect` for an effect, `path` and `flag`.
+- When the edited manifest is a workspace member, `rerun` is `null` and `hint` names the
+  root manifest that must hold the grants.
+- Record text in the review is escaped. A record whose `ffi` or `unverified` entries are
+  not plain library or symbol names (1 to 256 ASCII characters of `A-Z a-z 0-9 _ . : + -`)
+  is refused.
+
+The early review compares records only. The checker on the extracted source is still the
+authoritative check, and `E0176` fails a record that under-declares.
+
+### Test items
+
+`@test` and `@sim_test` code is not verified, so only test code may use it. A reference
+from non-test code to a test item is refused with `E0318`. Non-test builds (`trout build`,
+`trout run`) and verification strip test items entirely. A registry package may ship tests,
+but its test items must not be `pub` (`E0177`). Every callable is defined once wherever
+a call or a verdict picks one definition by name, test code included (`E0319`): top-level
+functions, `trusted extern` functions, a type's members, and receiverless impl functions
+called by one path (`S::new` in two `impl S` blocks). Receiverless functions of one name on
+different types (`S::new`, `T::new`) are distinct. A reference that could mean several
+receiverless functions or spec declarations (a bare `new` they share) is refused. A test member that shadows a method would
+otherwise lend its unverified contract to callers of the method the build runs.
+
+### Cache and state
+
+Everything lives under `<cache>/registry/`. `<cache>` is `--cache-dir` (on commands that
+accept it), else `TROUT_CACHE_DIR`, else `~/.trout/cache` (under `HOME`, or `USERPROFILE`).
+If that directory cannot be created, `<cache>` is `trout-cache` in the system temporary
+directory:
+
+| Path | Contents |
+| --- | --- |
+| `trout-public/state/` | The client's verified metadata and rollback state (§7). |
+| `blobs/sha256/<aa>/<hex>` | Archives and declared proof bundles, written only after their size and digest match the signed record. |
+| `staging/<unique>/` | Where archives are extracted and checked. Always removed; never read by resolution or the checker. |
+| `src/<name>-<version>-<archive8>/` | The immutable source cache, entered only by rename from staging. `<archive8>` is the first 8 hex digits of the archive SHA-256. |
+| `.lock` | An exclusive lock held while the blob store and source cache change. |
+
+The source cache means integrity-verified, not accepted. It holds no verdicts: grants,
+checker results and proof results are recorded only in the workspace's `trout.lock`. A
+directory whose later workspace checks fail stays, because it cannot change any outcome.
+A warm cache gives the same verdict as a clean run.
+Every use of a cached directory checks its tree hash again. A directory that no longer
+matches fails with `E0510` and must be removed.
+
+The origin is `https://petal-labs.github.io/trout-index/` unless `TROUT_REGISTRY_ORIGIN`
+names an `https://` URL or a local feed directory. The override never replaces the trust
+anchor: the embedded `registry/trout-public/1.root.json` and its `.sig`. The client walks
+newer roots from there and keeps the rollback protection of §7.
+
+### Offline and revocation
+
+With `--offline`, the client never touches the network. It reads only its verified state
+and the blob store. If the workspace has a vendored feed (`vendor/registry/trout-public/`),
+that feed is imported first. Each document is verified from the anchor as an online fetch
+would be, except for expiry. A vendored document no newer than the cached state is
+skipped, so a newer cached root, and its revocations, still apply. Records, bundles and
+blobs are imported by digest. Only the default `<workspace root>/vendor/registry/trout-public/`
+is imported: a tree written with `trout vendor -o elsewhere/` is not.
+
+Offline, revocation is known only as of the newest root available locally. Before the
+first registry package is used, the run says which one:
+
+```text
+revocations as of root <n> (expires <date>)
+```
+
+A revocation published after that root is invisible until the next online run. Yanks
+never affect locked builds.
+
+Online, when every origin is unreachable, a locked run falls back to the cached metadata
+with a warning that revocation status could not be refreshed. The cached root,
+`registry.json` and version list must still be unexpired. Otherwise the run fails and
+`--offline` is needed. Integrity failures (digest, signature, revocation) never fall back.
+
+### Vendor
+
+`trout vendor` writes registry packages as signed metadata and archives only, never as
+plain source copies. `vendor/registry/trout-public/` is a feed: the root chain up to the
+client's newest root, `registry.json` and its `.sig`, each used version list with its
+`.sig`, each used record and Sigstore bundle, and each archive and declared bundle at its
+relative `blobs/sha256/<aa>/<hex>` path. Path and git packages are vendored as before.
+
+`vendor/vendor.toml` lists each registry package with `name`, `version`, `source`,
+`registry_id`, `record_sha256` and `archive_sha256`. When `trout.lock` has no entry for a
+registry package, these pins act as the lock. A `vendor.toml` pin that disagrees with
+`trout.lock` is refused as tampered (`L0201`).
+
+The new vendor directory is staged under `<workspace>/target/` (or beside the output
+directory when it is outside the workspace), then replaces `vendor/`. A `target` that is
+not a real directory of the workspace (for example a symlink) is refused with `E0150`. A
+failed vendor leaves `trout.lock` and `vendor/` unchanged.
+
+On a clean machine with no network and an empty cache, these succeed from vendored
+material: `trout fetch --locked --offline`, `trout verify --locked --offline` (with cvc5
+if the obligations need it), and a locked offline build.
+
+### Package names
+
+Every package name and dependency alias in `trout.toml` must be 1 to 64 lowercase ASCII
+letters, digits, `-` and `_`. It must start with a letter or digit, must not end with `-`
+or `_`, and must not contain `--`. Anything else is refused with `E0149`. Registry names
+(§1) are the subset that starts with a letter and has no `_`. `trout new` and `trout init`
+refuse a directory name that is not a valid package name, and suggest a valid one.
+
+### Diagnostic codes
+
+| Code | Meaning |
+| --- | --- |
+| `E0170` | `registry` names an id other than `trout:public`. |
+| `E0171` | A `trout.lock` registry entry has missing or malformed digests, or a non-registry entry has digests. |
+| `E0172` | `trout.lock` was written by a newer trout. |
+| `E0173` | Only yanked versions match a requirement. |
+| `E0174` | One name is required both from the registry and from a path or git source. |
+| `E0175` | A resolved release's registry id or digests differ from `trout.lock`. |
+| `E0176` | The package source's `effects`, `ffi` or `unverified` differ from its signed record. |
+| `E0177` | Local verification failed (an `unknown` or `refuted` obligation, a `pub` test item, or a package no member loads). |
+| `E0178` | Verification needs cvc5 and none is installed. |
+| `E0179` | Grants are missing; the review and the `re-run with:` line follow. |
+| `E0318` | Non-test code references a test item, or a `spec` is marked as test code. |
+| `E0319` | A callable is defined more than once where one definition is picked by name (test code included): two functions or `trusted extern` functions of one name, an extern and a function of one name, two members of one type, or two receiverless impl functions called by one path. It also refuses a reference that could mean several receiverless functions or spec declarations. Receiverless functions of one name on different types are accepted. |
+| `E0520` | The archive's tree hash, manifest name, version or edges differ from the record, or the archive manifest has a dependency that is not on the record's registry; at admission also a `[workspace]` table or a non-registry dev-dependency. |
+| `L0201` | A `vendor.toml` registry pin disagrees with `trout.lock`. |
+| `E0149` | An invalid package name, or a malformed grant flag. |
+
+Registry errors met while consuming (`E0504` substitution, `E0505` signature, `E0507`
+expiry, `E0510` digest, `E0514` revoked, `E0516` not found, `E0517` transport, `E0518`
+state, `E0519` archive) keep their §1–§8 meanings.
+
+## 11. Conformance tests
 
 `cargo test -p trout-registry` exercises the example feed and these cases: resolution from
 metadata alone; two origins producing identical identities and lock inputs; origin
@@ -611,6 +923,16 @@ checkpoint or SET signatures; expired metadata; replayed and equivocating genera
 yanked and revoked releases; root rotation; ownership transfer through a root override;
 index-signed owners, owner continuity and closing an owner window. A real Sigstore staging
 bundle checks wire-format compatibility.
+
+Consumption (§10) is covered by `crates/trout-registry/tests/consume.rs`,
+`crates/trout-check/tests/registry_resolve.rs` and `crates/trout-cli/tests/phase19_registry.rs`.
+They use fixture feeds served through `TROUT_REGISTRY_ORIGIN` as a local directory, so no
+test needs the network. The cases include the MVS example above, a changed archive byte, a
+stripped or modified declared bundle, a record signed by the wrong identity, a modified
+dependency edge, an inconsistent effect summary, a refuted obligation, an `unknown` obligation (`E0177`), an obligation that needs cvc5 when none is installed (`E0178`), a spec function implemented only by test code (`E0177`), shipped or source-cache `proofs/*.alethe` of a registry package (ignored by `add`, `verify --locked` and `build --locked`), a
+transitive `Net` escalation, unapproved FFI and `@unverified`, a revoked locked version, and
+a yanked locked version, which succeeds. Each failing case leaves `trout.lock`,
+`trout.toml` and the source cache unchanged and removes its staging directory.
 
 The example feed is generated deterministically:
 

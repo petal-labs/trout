@@ -1,20 +1,60 @@
 //! Package management CLI commands: `trout add`, `trout remove`, `trout update`,
 //! `trout fetch`, and `trout vendor` (all supporting structured `--json` output).
 
+use crate::grants::{GrantFlags, Reviewed, report_error, report_failure, review_grants};
+use crate::registry_accept::{
+    Accepted, commit_manifest_and_lock, manifest_override, resolve_and_accept, write_lock,
+};
+use crate::registry_backend::{LazyRegistry, VENDOR_FEED};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use trout_check::pkg::{
-    Lockfile, MvsMode, ResolveOptions, ResolvedPackage, remove_dependency_from_toml,
-    resolve_workspace, upsert_dependency_in_toml, vendor_workspace,
+    MvsMode, ResolveOptions, ResolvedPackage, ResolvedWorkspace, VendorStage, VendoredPackage,
+    remove_dependency_from_toml, resolve_workspace, upsert_dependency_in_toml, write_atomic,
 };
 use trout_check::{AMBIENT_EFFECTS, DependencySource, DependencySpec, TroutManifest};
 use trout_kernel::JsonVal;
+use trout_registry::consume::FeedRelease;
 
 fn default_manifest(explicit: Option<PathBuf>) -> PathBuf {
     let p = explicit.unwrap_or_else(|| PathBuf::from("trout.toml"));
     if p.is_dir() { p.join("trout.toml") } else { p }
+}
+
+/// Resolves with the `trout:public` registry backend. With `compare`, every registry
+/// package is then compared with its signed release record.
+fn resolve_with_registry(
+    manifest_path: &Path,
+    mut opts: ResolveOptions,
+    compare: bool,
+) -> Result<ResolvedWorkspace, String> {
+    crate::registry_backend::with_registry(&mut opts, manifest_path);
+    let ws = resolve_workspace(manifest_path, &opts).map_err(|e| e.to_string())?;
+    if compare {
+        crate::registry_backend::compare_registry_packages(
+            &ws.packages,
+            opts.registry.as_ref(),
+            opts.cache_dir.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(ws)
+}
+
+/// Accepts the resolution of a pending `trout.toml` edit (`orig_toml` to `updated_toml`),
+/// then writes `trout.toml` and `trout.lock`. Nothing is written on failure.
+fn accept_manifest_edit(
+    manifest_path: &Path,
+    orig_toml: &str,
+    updated_toml: &str,
+    mut opts: ResolveOptions,
+) -> Result<ResolvedWorkspace, String> {
+    opts.manifest_override = Some(manifest_override(manifest_path, updated_toml)?);
+    let Accepted { ws, .. } = resolve_and_accept(manifest_path, opts)?;
+    commit_manifest_and_lock(manifest_path, updated_toml, orig_toml, &ws)?;
+    Ok(ws)
 }
 
 fn pkg_to_json(pkg: &ResolvedPackage) -> JsonVal {
@@ -72,9 +112,23 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut manifest_arg: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut grants = GrantFlags::default();
+    // Grant flag errors honor `--json` wherever it appears.
+    let json_requested = args.iter().any(|a| a == "--json");
 
     let mut i = 0;
     while i < args.len() {
+        match grants.parse(args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                report_error(json_requested, &e);
+                return ExitCode::FAILURE;
+            }
+        }
         match args[i].as_str() {
             "--path" => {
                 i += 1;
@@ -187,7 +241,7 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
 
     let Some(raw_name) = name_arg else {
         eprintln!(
-            "usage: trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--dev] [--manifest trout.toml] [--json]"
+            "usage: trout add <name> [--path DIR | --git URL (--rev SHA | --tag TAG | --version VER)] [--allow-effect EFF] [--allow PKG:EFFECT] [--trust-ffi PKG] [--trust-unverified PKG] [--dev] [--offline] [--manifest trout.toml] [--json]"
         );
         return ExitCode::FAILURE;
     };
@@ -222,7 +276,9 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
-            DependencySource::Registry
+            DependencySource::Registry {
+                registry_id: trout_check::manifest::PUBLIC_REGISTRY_ID.to_string(),
+            }
         }
     };
 
@@ -241,12 +297,15 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     let orig_toml = match fs::read_to_string(&manifest_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error reading `{}`: {e}", manifest_path.display());
+            report_failure(
+                json,
+                &format!("failed reading `{}`: {e}", manifest_path.display()),
+            );
             return ExitCode::FAILURE;
         }
     };
     if let Err(e) = TroutManifest::parse_toml(&orig_toml) {
-        eprintln!("error: {e}");
+        report_failure(json, &e.to_string());
         return ExitCode::FAILURE;
     }
 
@@ -257,28 +316,40 @@ pub(crate) fn cmd_add(args: &[String]) -> ExitCode {
     };
     let updated_toml = upsert_dependency_in_toml(&orig_toml, section, &spec);
     if let Err(e) = TroutManifest::parse_toml(&updated_toml) {
-        eprintln!("error: {e}");
+        report_failure(json, &e.to_string());
         return ExitCode::FAILURE;
     }
-    if let Err(e) = fs::write(&manifest_path, &updated_toml) {
-        eprintln!("error writing `{}`: {e}", manifest_path.display());
-        return ExitCode::FAILURE;
-    }
-
-    let opts = ResolveOptions {
+    let mut opts = ResolveOptions {
         offline,
         include_dev_deps: dev,
         cache_dir,
         force_fetch: !offline,
-        write_lock: true,
         ..ResolveOptions::default()
     };
-    let ws = match resolve_workspace(&manifest_path, &opts) {
+    crate::registry_backend::with_registry(&mut opts, &manifest_path);
+    // The grant review runs on release records before any archive is fetched.
+    let updated_toml = match review_grants(
+        &manifest_path,
+        &updated_toml,
+        &opts,
+        &grants,
+        "add",
+        args,
+        json,
+    ) {
+        Ok(Reviewed::Granted(text)) => text,
+        Ok(Reviewed::Refused) => return ExitCode::FAILURE,
+        Err(e) => {
+            report_error(json, &e);
+            return ExitCode::FAILURE;
+        }
+    };
+    // The edit is resolved in memory; `trout.toml` and `trout.lock` are written together
+    // only once every check has passed.
+    let ws = match accept_manifest_edit(&manifest_path, &orig_toml, &updated_toml, opts) {
         Ok(ws) => ws,
         Err(e) => {
-            // Roll back trout.toml so failed `trout add` never leaves a broken manifest.
-            let _ = fs::write(&manifest_path, orig_toml);
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -399,7 +470,9 @@ pub(crate) fn cmd_remove(args: &[String]) -> ExitCode {
     }
 
     let Some(alias) = name_arg else {
-        eprintln!("usage: trout remove <name> [--dev] [--manifest trout.toml] [--json]");
+        eprintln!(
+            "usage: trout remove <name> [--dev] [--offline] [--manifest trout.toml] [--json]"
+        );
         return ExitCode::FAILURE;
     };
 
@@ -407,33 +480,33 @@ pub(crate) fn cmd_remove(args: &[String]) -> ExitCode {
     let orig_toml = match fs::read_to_string(&manifest_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error reading `{}`: {e}", manifest_path.display());
+            report_failure(
+                json,
+                &format!("failed reading `{}`: {e}", manifest_path.display()),
+            );
             return ExitCode::FAILURE;
         }
     };
     let (updated_toml, section) = match remove_dependency_from_toml(&orig_toml, &alias, dev) {
         Ok(pair) => pair,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = fs::write(&manifest_path, &updated_toml) {
-        eprintln!("error writing `{}`: {e}", manifest_path.display());
-        return ExitCode::FAILURE;
-    }
-
-    let opts = ResolveOptions {
-        offline,
-        cache_dir,
-        write_lock: true,
-        ..ResolveOptions::default()
-    };
-    let ws = match resolve_workspace(&manifest_path, &opts) {
+    let ws = match accept_manifest_edit(
+        &manifest_path,
+        &orig_toml,
+        &updated_toml,
+        ResolveOptions {
+            offline,
+            cache_dir,
+            ..ResolveOptions::default()
+        },
+    ) {
         Ok(ws) => ws,
         Err(e) => {
-            let _ = fs::write(&manifest_path, orig_toml);
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -474,9 +547,23 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut manifest_arg: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut grants = GrantFlags::default();
+    // Grant flag errors honor `--json` wherever it appears.
+    let json_requested = args.iter().any(|a| a == "--json");
 
     let mut i = 0;
     while i < args.len() {
+        match grants.parse(args, &mut i) {
+            Ok(true) => {
+                i += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                report_error(json_requested, &e);
+                return ExitCode::FAILURE;
+            }
+        }
         match args[i].as_str() {
             "--offline" => offline = true,
             "--json" => json = true,
@@ -508,27 +595,64 @@ pub(crate) fn cmd_update(args: &[String]) -> ExitCode {
     }
 
     let manifest_path = default_manifest(manifest_arg);
-    let prev_lock = read_existing_lock_near(&manifest_path);
 
     let mode = if targets.is_empty() {
         MvsMode::UpgradeAll
     } else {
         MvsMode::Minimal
     };
-    let opts = ResolveOptions {
+    let mut opts = ResolveOptions {
         offline,
         cache_dir,
         mode,
         upgrade_targets: targets,
         force_fetch: !offline,
-        write_lock: true,
         ..ResolveOptions::default()
     };
-
-    let ws = match resolve_workspace(&manifest_path, &opts) {
-        Ok(ws) => ws,
+    crate::registry_backend::with_registry(&mut opts, &manifest_path);
+    let orig_toml = match fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(
+                json,
+                &format!("failed reading `{}`: {e}", manifest_path.display()),
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    // The grant review runs on release records before any archive is fetched.
+    let updated_toml = match review_grants(
+        &manifest_path,
+        &orig_toml,
+        &opts,
+        &grants,
+        "update",
+        args,
+        json,
+    ) {
+        Ok(Reviewed::Granted(text)) => text,
+        Ok(Reviewed::Refused) => return ExitCode::FAILURE,
+        Err(e) => {
+            report_error(json, &e);
+            return ExitCode::FAILURE;
+        }
+    };
+    // Grant flags edit `trout.toml`, which is then written together with the lock.
+    let accepted = if updated_toml == orig_toml {
+        resolve_and_accept(&manifest_path, opts)
+            .and_then(|accepted| write_lock(&accepted.ws).map(|()| accepted))
+    } else {
+        manifest_override(&manifest_path, &updated_toml).and_then(|over| {
+            opts.manifest_override = Some(over);
+            let accepted = resolve_and_accept(&manifest_path, opts)?;
+            commit_manifest_and_lock(&manifest_path, &updated_toml, &orig_toml, &accepted.ws)?;
+            Ok(accepted)
+        })
+    };
+    let Accepted { ws, prev_lock } = match accepted {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -636,13 +760,19 @@ pub(crate) fn cmd_fetch(args: &[String]) -> ExitCode {
         locked,
         cache_dir,
         force_fetch: !offline && !locked,
-        write_lock: !locked,
         ..ResolveOptions::default()
     };
-    let ws = match resolve_workspace(&manifest_path, &opts) {
+    // `--locked` authenticates and materializes exactly the lock and never writes it.
+    let resolved = if locked {
+        resolve_with_registry(&manifest_path, opts, true)
+    } else {
+        resolve_and_accept(&manifest_path, opts)
+            .and_then(|Accepted { ws, .. }| write_lock(&ws).map(|()| ws))
+    };
+    let ws = match resolved {
         Ok(ws) => ws,
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e.to_string());
             return ExitCode::FAILURE;
         }
     };
@@ -728,24 +858,31 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
     }
 
     let manifest_path = default_manifest(manifest_arg);
-    let opts = ResolveOptions {
+    let mut opts = ResolveOptions {
         offline,
         locked,
         cache_dir,
         force_fetch: !offline && !locked,
-        write_lock: !locked,
         ..ResolveOptions::default()
     };
-    let res = match vendor_workspace(&manifest_path, out_dir.as_deref(), &opts) {
-        Ok(v) => v,
+    let registry = crate::registry_backend::lazy_registry(&opts, &manifest_path);
+    opts.registry = Some(registry.clone());
+    // Acceptance (or, with `--locked`, the record comparison against the lock) runs before
+    // anything is copied; `trout.lock` and the vendor directory change only together.
+    let resolved = if locked {
+        resolve_with_registry(&manifest_path, opts, true)
+    } else {
+        resolve_and_accept(&manifest_path, opts).map(|Accepted { ws, .. }| ws)
+    };
+    let (ws, vendor_dir, vendored) = match resolved.and_then(|ws| {
+        vendor_accepted(&ws, out_dir.as_deref(), &registry, !locked).map(|v| (ws, v))
+    }) {
+        Ok((ws, (vendor_dir, vendored))) => (ws, vendor_dir, vendored),
         Err(e) => {
-            eprintln!("error: {e}");
+            report_failure(json, &e);
             return ExitCode::FAILURE;
         }
     };
-    let ws = res.workspace;
-    let vendor_dir = res.vendor_dir;
-    let vendored = res.packages;
 
     if json {
         let mut root = BTreeMap::new();
@@ -781,9 +918,15 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
         );
         println!("{}", JsonVal::Object(root).to_pretty_string());
     } else {
+        let registry_releases = ws
+            .packages
+            .values()
+            .filter(|p| p.registry.is_some())
+            .count();
         println!(
-            "vendored {} external dependency package(s) into {} ({})",
+            "vendored {} external source package(s) and {} signed registry release(s) into {} ({})",
             vendored.len(),
+            registry_releases,
             vendor_dir.display(),
             ws.lockfile.lock_hash
         );
@@ -791,9 +934,69 @@ pub(crate) fn cmd_vendor(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn read_existing_lock_near(manifest_path: &Path) -> Option<Lockfile> {
-    let dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let lock_path = dir.join("trout.lock");
-    let text = fs::read_to_string(lock_path).ok()?;
-    Lockfile::parse_toml(&text).ok()
+/// Builds the vendor directory of the accepted resolution `ws` in a staging directory: the
+/// external path and git packages, `vendor.toml`, and for registry packages (never copied
+/// as source trees) the signed metadata and blobs an offline run needs, in feed layout
+/// under `registry/trout-public/`. Then, with
+/// `relock`, writes `trout.lock`, and renames the vendor directory into place. If that
+/// rename fails, the previous `trout.lock` is restored. Returns the vendor directory and
+/// the vendored packages.
+fn vendor_accepted(
+    ws: &ResolvedWorkspace,
+    out_dir: Option<&Path>,
+    registry: &LazyRegistry,
+    relock: bool,
+) -> Result<(PathBuf, Vec<VendoredPackage>), String> {
+    let vendor_dir = out_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws.root_dir.join("vendor"));
+    let stage = VendorStage::build(ws, &vendor_dir).map_err(|e| e.to_string())?;
+    let releases: Vec<FeedRelease> = ws
+        .packages
+        .values()
+        .filter_map(|p| {
+            Some(FeedRelease {
+                name: p.name.clone(),
+                version: p.version.to_string(),
+                pin: p.registry.clone()?,
+            })
+        })
+        .collect();
+    if !releases.is_empty() {
+        registry.export_feed(&stage.path().join(VENDOR_FEED), &releases)?;
+    }
+    let prev_lock = if relock {
+        let prev = match fs::read(&ws.lockfile_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "failed reading `{}`: {e}",
+                    ws.lockfile_path.display()
+                ));
+            }
+        };
+        write_lock(ws)?;
+        Some(prev)
+    } else {
+        None
+    };
+    match stage.commit() {
+        Ok(packages) => Ok((vendor_dir, packages)),
+        Err(e) => {
+            let mut msg = e.to_string();
+            let restored = match prev_lock {
+                Some(Some(bytes)) => write_atomic(&ws.lockfile_path, &bytes),
+                Some(None) => fs::remove_file(&ws.lockfile_path),
+                None => Ok(()),
+            };
+            if let Err(r) = restored {
+                msg.push_str(&format!(
+                    "; restoring `{}` also failed: {r}",
+                    ws.lockfile_path.display()
+                ));
+            }
+            Err(msg)
+        }
+    }
 }

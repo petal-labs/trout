@@ -1,6 +1,6 @@
 //! A file has one owner. Passing it by value transfers ownership, while a
 //! borrowed function parameter can only be reborrowed.
-use crate::checker::CheckDiagnostic;
+use crate::checker::{CallableSigs, CheckDiagnostic};
 use std::collections::BTreeMap;
 use trout_syntax::{ast::*, span::Span};
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,7 @@ fn resource(t: &TypeExpr) -> bool {
     }
 }
 struct Check<'a> {
-    sigs: &'a BTreeMap<String, FnSig>,
+    sigs: &'a CallableSigs,
     symbol: &'a str,
     library: bool,
     scope: Option<String>,
@@ -38,7 +38,7 @@ struct Check<'a> {
 pub(super) fn check(
     d: &FnDecl,
     module: Option<&str>,
-    sigs: &BTreeMap<String, FnSig>,
+    sigs: &CallableSigs,
     out: &mut Vec<CheckDiagnostic>,
 ) {
     let mut locals = Locals::new();
@@ -182,7 +182,8 @@ impl Check<'_> {
                 {
                     self.fail(e.span, "socket handles must be accessed through std::net");
                 }
-                let sig = self.sigs.get(n);
+                // The function the shared resolver names (the method for `x.name(..)`).
+                let sig = self.sigs.callee(base);
                 let mut payload = false;
                 for (i, a) in args.iter().enumerate() {
                     let constructor = matches!(n, "Some" | "Ok" | "Err");

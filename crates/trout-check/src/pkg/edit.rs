@@ -1,6 +1,9 @@
-//! Surgical `trout.toml` manifest editing helpers for `trout add` and `trout remove`.
+//! Surgical `trout.toml` manifest editing helpers for `trout add`, `trout remove`, and the
+//! grants `trout add` and `trout update` write (`[capabilities]`, `[trust]`).
 
-use crate::manifest::{DependencySource, DependencySpec, ManifestError};
+use crate::manifest::{
+    DependencySource, DependencySpec, ManifestError, TroutManifest, strip_toml_comment,
+};
 
 /// Formats a `DependencySpec` as a canonical single-line TOML inline table entry.
 pub fn format_dep_entry(spec: &DependencySpec) -> String {
@@ -25,7 +28,7 @@ pub fn format_dep_entry(spec: &DependencySpec) -> String {
             }
         }
         DependencySource::Workspace => fields.push("workspace = true".to_string()),
-        DependencySource::Registry => {}
+        DependencySource::Registry { .. } => {} // public registry is implied
     }
     if !spec.allow_effects.is_empty() {
         let mut effs = spec.allow_effects.clone();
@@ -153,6 +156,136 @@ fn remove_section_dep(src: &str, section_name: &str, alias: &str) -> (String, bo
     (out, removed)
 }
 
+/// Adds `effects` to `[capabilities] <pkg>`, keeping the effects it already lists.
+pub fn grant_capabilities_in_toml(
+    src: &str,
+    pkg: &str,
+    effects: &[String],
+) -> Result<String, ManifestError> {
+    let manifest = TroutManifest::parse_toml(src)?;
+    // The parser reads `"pkg"`, `'pkg'` and `pkg` as one key; this is its single entry.
+    let current = manifest.capabilities.get(pkg).cloned().unwrap_or_default();
+    set_table_key(
+        src,
+        "capabilities",
+        pkg,
+        &string_array(current.iter().chain(effects)),
+    )
+}
+
+/// Adds `pkgs` to `[trust].ffi` (`unverified == false`) or `[trust].unverified`, keeping
+/// the packages it already lists.
+pub fn grant_trust_in_toml(
+    src: &str,
+    unverified: bool,
+    pkgs: &[String],
+) -> Result<String, ManifestError> {
+    let manifest = TroutManifest::parse_toml(src)?;
+    let (key, current) = if unverified {
+        ("unverified", &manifest.trust_unverified)
+    } else {
+        ("ffi", &manifest.trust_ffi)
+    };
+    set_table_key(src, "trust", key, &string_array(current.iter().chain(pkgs)))
+}
+
+/// A sorted, deduplicated TOML string array.
+fn string_array<'a>(items: impl Iterator<Item = &'a String>) -> String {
+    let mut items: Vec<&String> = items.collect();
+    items.sort();
+    items.dedup();
+    let quoted: Vec<String> = items.iter().map(|i| format!("\"{}\"", escape(i))).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// The table a header line names (`[name]`, comments and spacing allowed), if it is one.
+fn header_name(line: &str) -> Option<&str> {
+    let code = strip_toml_comment(line).trim();
+    code.strip_prefix('[')?
+        .strip_suffix(']')
+        .map(str::trim)
+        .filter(|h| !h.starts_with('['))
+}
+
+/// The key of a `key = value` line, without quotes, and its value without the comment.
+fn key_value(line: &str) -> Option<(&str, &str)> {
+    let (lhs, value) = strip_toml_comment(line).split_once('=')?;
+    let key = lhs.trim();
+    let key = key
+        .strip_prefix('"')
+        .and_then(|k| k.strip_suffix('"'))
+        .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
+        .unwrap_or(key);
+    Some((key, value.trim()))
+}
+
+/// Whether an array value opens more brackets than it closes on its line (strings
+/// skipped): it continues on the next lines.
+fn continues(value: &str) -> bool {
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in value.chars() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if in_str => escaped = true,
+            '"' => in_str = !in_str,
+            '[' if !in_str => depth += 1,
+            ']' if !in_str => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0 || value.starts_with("\"\"\"") || value.starts_with("'''")
+}
+
+/// Sets `key = value` in `[table]`: replaces the key's line in place, or appends it to the
+/// table, or appends the table. Every other line is kept as it is. A value spanning
+/// several lines is refused rather than half-replaced.
+fn set_table_key(src: &str, table: &str, key: &str, value: &str) -> Result<String, ManifestError> {
+    let entry = format!("{key} = {value}");
+    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    let Some(hdr_idx) = lines.iter().position(|l| header_name(l) == Some(table)) else {
+        let mut out = src.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&format!("[{table}]\n{entry}\n"));
+        return Ok(out);
+    };
+    let mut end = hdr_idx + 1;
+    while end < lines.len() && header_name(&lines[end]).is_none() {
+        end += 1;
+    }
+    let existing =
+        (hdr_idx + 1..end).find(|&i| key_value(&lines[i]).is_some_and(|(k, _)| k == key));
+    match existing {
+        Some(i) => {
+            if key_value(&lines[i]).is_some_and(|(_, v)| continues(v)) {
+                return Err(ManifestError {
+                    code: "E0149",
+                    message: format!(
+                        "cannot edit multi-line value `{key}` in [{table}]; edit trout.toml by hand"
+                    ),
+                });
+            }
+            lines[i] = entry;
+        }
+        None => {
+            let mut at = end;
+            while at > hdr_idx + 1 && lines[at - 1].trim().is_empty() {
+                at -= 1;
+            }
+            lines.insert(at, entry);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -160,6 +293,128 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grants_extend_capabilities_and_trust_and_keep_other_lines() {
+        let base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n# grants\n[capabilities]\nb = [\"FS\"] # kept\n\n[trust]\nffi = [\"z\"]\n\n[verify]\nstrict = true\n";
+        let caps = grant_capabilities_in_toml(base, "c", &["Net".into()]).unwrap();
+        assert!(
+            caps.contains("[capabilities]\nb = [\"FS\"] # kept\nc = [\"Net\"]\n\n[trust]"),
+            "{caps}"
+        );
+        let caps = grant_capabilities_in_toml(&caps, "b", &["Net".into(), "FS".into()]).unwrap();
+        assert!(
+            caps.contains("b = [\"FS\", \"Net\"]\nc = [\"Net\"]"),
+            "{caps}"
+        );
+        let m = TroutManifest::parse_toml(&caps).unwrap();
+        assert_eq!(m.capabilities["b"], vec!["FS", "Net"]);
+
+        let trust = grant_trust_in_toml(&caps, false, &["a".into()]).unwrap();
+        assert!(trust.contains("[trust]\nffi = [\"a\", \"z\"]\n"), "{trust}");
+        let trust = grant_trust_in_toml(&trust, true, &["a".into()]).unwrap();
+        assert!(
+            trust.contains("ffi = [\"a\", \"z\"]\nunverified = [\"a\"]\n\n[verify]"),
+            "{trust}"
+        );
+        assert!(trust.starts_with("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n# grants\n"));
+        let m = TroutManifest::parse_toml(&trust).unwrap();
+        assert_eq!(m.trust_ffi, vec!["a", "z"]);
+        assert_eq!(m.trust_unverified, vec!["a"]);
+
+        // Missing tables are appended.
+        let plain = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        let out = grant_capabilities_in_toml(plain, "c", &["Net".into()]).unwrap();
+        assert_eq!(out, format!("{plain}\n[capabilities]\nc = [\"Net\"]\n"));
+        let out = grant_trust_in_toml(plain, true, &["c".into()]).unwrap();
+        assert_eq!(out, format!("{plain}\n[trust]\nunverified = [\"c\"]\n"));
+    }
+
+    #[test]
+    fn grants_find_a_header_with_a_trailing_comment() {
+        let src = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[trust] # reviewed\nffi = [\"z\"]\n\n[verify]  # strict\nstrict = true\n";
+        let out = grant_trust_in_toml(src, true, &["a".into()]).unwrap();
+        assert_eq!(
+            out,
+            src.replace("ffi = [\"z\"]\n", "ffi = [\"z\"]\nunverified = [\"a\"]\n")
+        );
+        assert_eq!(out.matches("[trust]").count(), 1, "{out}");
+        TroutManifest::parse_toml(&out).unwrap();
+    }
+
+    #[test]
+    fn grants_replace_a_quoted_key_instead_of_duplicating_it() {
+        let src =
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[capabilities]\n\"c\" = [\"FS\"]\n";
+        let out = grant_capabilities_in_toml(src, "c", &["Net".into()]).unwrap();
+        assert!(
+            out.ends_with("[capabilities]\nc = [\"FS\", \"Net\"]\n"),
+            "{out}"
+        );
+        let m = TroutManifest::parse_toml(&out).unwrap();
+        assert_eq!(m.capabilities["c"], vec!["FS", "Net"]);
+        let src = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[trust]\n'ffi' = [\"z\"]\n";
+        let out = grant_trust_in_toml(src, false, &["a".into()]).unwrap();
+        assert!(out.ends_with("[trust]\nffi = [\"a\", \"z\"]\n"), "{out}");
+    }
+
+    /// A flag edit writes exactly what is in force plus what is flagged: the result never
+    /// grants an effect that was neither.
+    #[test]
+    fn grant_edits_add_only_flagged_effects_to_what_is_in_force() {
+        let base = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n";
+        for caps in [
+            "[capabilities]\n\"c\" = [\"FS\"]\nd = [\"IO\"]\n",
+            "[capabilities]\n'c' = [\"FS\"] # note\n",
+            "[capabilities] # grants\nc = [\"FS\"]\n",
+            "",
+        ] {
+            let src = format!("{base}{caps}");
+            let before = TroutManifest::parse_toml(&src).unwrap();
+            let out = grant_capabilities_in_toml(&src, "c", &["Net".into()]).unwrap();
+            let after = TroutManifest::parse_toml(&out).unwrap();
+            let mut want: Vec<String> = before.capabilities.get("c").cloned().unwrap_or_default();
+            want.push("Net".into());
+            want.sort();
+            assert_eq!(after.capabilities["c"], want, "{caps}");
+            for (pkg, effs) in &before.capabilities {
+                if pkg != "c" {
+                    assert_eq!(&after.capabilities[pkg], effs, "{caps}");
+                }
+            }
+            assert_eq!(
+                after.capabilities.len(),
+                before.capabilities.len().max(1),
+                "{caps}"
+            );
+        }
+    }
+
+    #[test]
+    fn grants_refuse_to_edit_a_multi_line_value() {
+        let src =
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[trust]\nffi = [\n  \"z\",\n]\n";
+        TroutManifest::parse_toml(src).unwrap();
+        let err = grant_trust_in_toml(src, false, &["a".into()]).unwrap_err();
+        assert_eq!(
+            err.message,
+            "cannot edit multi-line value `ffi` in [trust]; edit trout.toml by hand"
+        );
+        // Another key of the same table is still added.
+        let out = grant_trust_in_toml(src, true, &["a".into()]).unwrap();
+        assert!(
+            out.ends_with("ffi = [\n  \"z\",\n]\nunverified = [\"a\"]\n"),
+            "{out}"
+        );
+        let src = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[capabilities]\nc = [ # list\n  \"FS\" ]\n";
+        TroutManifest::parse_toml(src).unwrap();
+        let err = grant_capabilities_in_toml(src, "c", &["Net".into()]).unwrap_err();
+        assert!(
+            err.message
+                .contains("multi-line value `c` in [capabilities]"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn upsert_and_remove_dependencies_preserve_manifest() {

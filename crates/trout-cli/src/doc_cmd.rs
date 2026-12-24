@@ -877,7 +877,7 @@ fn extract_module_items(
                         continue;
                     }
                     if let ImplMemberKind::Fn(decl) = &m.kind {
-                        let qn = format!("{prefix}::{}", decl.sig.name);
+                        let qn = trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                         let mut combined_attrs = top.attrs.clone();
                         combined_attrs.extend(m.attrs.clone());
                         let pf = proof_fields_for(&qn, &decl.sig.name, &combined_attrs, report_map);

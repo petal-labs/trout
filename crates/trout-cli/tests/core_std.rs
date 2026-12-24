@@ -66,7 +66,7 @@ fn std_imports_are_namespaced_resolved_and_locked_transitively() {
         "pub fn same(x:i64)->i64 ens ret == x { x }",
     );
     p.write("src/std/b.tr", "pub fn same(x:i64)->i64 { 99 }");
-    p.write("src/main.tr","use std::a as lib\nspec client.api {pub fn endpoint(x:i64)->i64}\nfn same(x:i64)->i64 { 44 }\nfn main()->i64 ! IO { println(lib::same(7))\n println(same(1))\n 0 }");
+    p.write("src/main.tr","use std::a as lib\nspec client.api {pub fn endpoint(x:i64)->i64}\nimpl client.api {pub fn endpoint(x:i64)->i64 { x }}\nfn same(x:i64)->i64 { 44 }\nfn main()->i64 ! IO { println(lib::same(7))\n println(same(1))\n 0 }");
     for args in [
         vec!["run", "--manifest", "trout.toml"],
         vec!["run", "--release", "src/main.tr"],

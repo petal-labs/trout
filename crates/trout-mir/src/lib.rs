@@ -453,6 +453,15 @@ fn lower_to_mir_internal(
     } else {
         files
     };
+    // Non-test builds do not contain test code: a reference to it from non-test code
+    // (which the checker refuses with E0318) then fails to resolve here.
+    let stripped;
+    let files = if include_tests {
+        files
+    } else {
+        stripped = trout_check::strip_test_items(files);
+        &stripped[..]
+    };
     let mut specialized_exports = std::collections::BTreeSet::new();
 
     for f in files {
@@ -469,10 +478,10 @@ fn lower_to_mir_internal(
                     }
                 }
                 TopItemKind::Impl(imp) => {
-                    let prefix = imp.path.display_str();
                     for m in &imp.members {
                         if let ImplMemberKind::Fn(decl) = &m.kind {
-                            let qname = format!("{prefix}::{}", decl.sig.name);
+                            let qname =
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
                             let proven = *proven_symbols
                                 .get(&qname)
                                 .or_else(|| proven_symbols.get(&decl.sig.name))
@@ -1248,5 +1257,46 @@ fn main() -> i64 ! IO {
         // left = 3 -> c_int = clamp(30, 0, 25) = 25; g = 6; sat = 255; chk = 99 (overflow); inv.reserved = 7
         assert_eq!(res.ret_i64, 25 + 6 + 255 + 99 + 7);
         assert_eq!(res.stdout, vec!["ok", "25", "2.5"]);
+    }
+
+    /// Non-test builds strip test code, so a non-test reference to it (which the checker's
+    /// E0318 refuses, but which is lowered here without the checker) fails to resolve.
+    #[test]
+    fn non_test_builds_do_not_contain_test_code() {
+        let program = |body: &str| {
+            format!(
+                "struct S {{\n    v: i64,\n}}\n\nimpl S {{\n    fn get(self) -> i64 {{\n        self.v\n    }}\n\n    \
+                 @test\n    fn peek(self) -> i64 {{\n        self.v + 100\n    }}\n}}\n\n\
+                 @sim_test\nimpl S {{\n    fn probe(self) -> i64 {{\n        self.v + 200\n    }}\n}}\n\n\
+                 @test\nfn t() -> i64 {{\n    300\n}}\n\n\
+                 fn main() -> i64 {{\n    let s = S {{ v: 3 }}\n    {body}\n}}\n"
+            )
+        };
+        let lower = |body: &str, tests: bool| {
+            let file = parse_source(&program(body)).expect("parse failed");
+            if tests {
+                lower_to_mir_with_tests("m", &[file], &BTreeMap::new())
+            } else {
+                lower_to_mir("m", &[file], &BTreeMap::new())
+            }
+        };
+
+        let ok = lower("s.get()", false).expect("non-test code lowers");
+        assert_eq!(interp::run_mir_main(&ok, 10_000).unwrap().ret_i64, 3);
+        for name in ["peek", "probe", "trout_t"] {
+            assert!(
+                ok.functions.iter().all(|f| !f.export_name.contains(name)),
+                "test code `{name}` was compiled into a non-test build"
+            );
+        }
+
+        for body in ["s.peek()", "s.probe()", "t()"] {
+            assert!(
+                lower(body, false).is_err(),
+                "non-test build resolved test code via `{body}`"
+            );
+            let mir = lower(body, true).expect("test build lowers test code");
+            assert!(interp::run_mir_main(&mir, 10_000).unwrap().ret_i64 > 100);
+        }
     }
 }

@@ -192,7 +192,7 @@ pub fn compute_spec_lock(
                     types.insert(e.name.clone(), canonical_top_item(item));
                 }
                 TopItemKind::Spec(sp) => {
-                    specs.insert(sp.path.display_str(), (sp, &f.imports));
+                    specs.insert(sp.path.display_str(), (sp, &item.attrs, &f.imports));
                     for m in &sp.members {
                         if let SpecMemberKind::GhostFn(g) = &m.kind {
                             let pseudo = TopItem {
@@ -217,7 +217,7 @@ pub fn compute_spec_lock(
     sorted_trust.dedup();
 
     let mut spec_closures = standard_closures(files, &policy_str);
-    for (spec_name, (sp, imports)) in specs {
+    for (spec_name, (sp, attrs, imports)) in specs {
         let mut referenced_idents = BTreeSet::new();
         collect_spec_idents(sp, &mut referenced_idents);
 
@@ -246,9 +246,11 @@ pub fn compute_spec_lock(
             }
         }
 
+        // The spec's attributes are part of its closure: an attribute that changes how the
+        // spec is treated changes its hash.
         let spec_pseudo = TopItem {
             comments: Vec::new(),
-            attrs: Vec::new(),
+            attrs: attrs.clone(),
             is_pub: true,
             kind: TopItemKind::Spec(sp.clone()),
             span: sp.path.span,

@@ -6,6 +6,7 @@
 //! explicitly requested by `trout update`).
 
 use crate::manifest::ManifestError;
+use crate::pkg::registry::RegistryVersion;
 use crate::pkg::semver::{SemVer, VersionReq, VersionReqKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +24,11 @@ pub enum PinKind {
         canonical_dir: String,
         version_req: Option<VersionReq>,
     },
+    /// Minimum compatible SemVer requirement served by a package registry.
+    Registry {
+        registry_id: String,
+        version_req: VersionReq,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +38,14 @@ pub struct MvsEdge {
     pub pin: PinKind,
 }
 
+/// Registry digests a resolved registry release is pinned to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryPin {
+    pub registry_id: String,
+    pub record_sha256: String,
+    pub archive_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateRelease {
     pub package: String,
@@ -39,6 +53,7 @@ pub struct CandidateRelease {
     pub source_key: String,
     pub rev: Option<String>,
     pub tag: Option<String>,
+    pub registry: Option<RegistryPin>,
     pub deps: Vec<MvsEdge>,
 }
 
@@ -65,6 +80,39 @@ pub trait PackageProvider {
         package: &str,
         canonical_dir: &str,
     ) -> Result<CandidateRelease, ManifestError>;
+
+    /// Lists every published version of a registry package, with its yank state.
+    fn registry_versions(
+        &mut self,
+        package: &str,
+        _registry_id: &str,
+    ) -> Result<Vec<RegistryVersion>, ManifestError> {
+        Err(no_registry(package))
+    }
+
+    /// The version `trout.lock` pins for `package` as an entry of registry `registry_id`.
+    /// Only this version stays selectable when yanked.
+    fn locked_registry_version(&mut self, _package: &str, _registry_id: &str) -> Option<SemVer> {
+        None
+    }
+
+    /// Loads the authenticated release of one registry package version.
+    fn resolve_registry(
+        &mut self,
+        package: &str,
+        _registry_id: &str,
+        _version: &SemVer,
+    ) -> Result<CandidateRelease, ManifestError> {
+        Err(no_registry(package))
+    }
+}
+
+/// E0161: a registry package was reached, but nothing serves registries.
+pub(crate) fn no_registry(package: &str) -> ManifestError {
+    ManifestError {
+        code: "E0161",
+        message: format!("registry package `{package}` cannot be resolved without a registry"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +134,8 @@ pub struct MvsResolution {
 #[derive(Debug, Clone)]
 struct ConstraintState {
     source_key: String,
+    /// Packages on the dependency path that first required this one (root first).
+    via: Vec<String>,
     selected: CandidateRelease,
     pinned_rev: Option<String>,
     exact_version: Option<SemVer>,
@@ -108,8 +158,10 @@ pub fn resolve_mvs<P: PackageProvider>(
 
     // Seed with root/workspace requirements
     for edge in root_edges {
+        let chain = root_edge_chain(edge, &state);
         apply_edge(
             edge,
+            &chain,
             &mut state,
             provider,
             mode,
@@ -132,12 +184,18 @@ pub fn resolve_mvs<P: PackageProvider>(
         let mut changed = false;
 
         for rel in &snapshot {
+            let mut chain = state
+                .get(&rel.package)
+                .map(|s| s.via.clone())
+                .unwrap_or_default();
+            chain.push(rel.package.clone());
             for edge in &rel.deps {
                 let before = state
                     .get(&edge.package)
                     .map(|s| (s.selected.version.clone(), s.selected.rev.clone()));
                 apply_edge(
                     edge,
+                    &chain,
                     &mut state,
                     provider,
                     mode,
@@ -184,28 +242,41 @@ pub fn resolve_mvs<P: PackageProvider>(
     })
 }
 
+/// The path from the root to a seeded root edge: a root edge that is also a dependency of an
+/// already-seeded package (a member's own dependency) hangs under that package.
+fn root_edge_chain(edge: &MvsEdge, state: &BTreeMap<String, ConstraintState>) -> Vec<String> {
+    state
+        .values()
+        .find(|s| s.selected.deps.contains(edge))
+        .map(|s| {
+            let mut chain = s.via.clone();
+            chain.push(s.selected.package.clone());
+            chain
+        })
+        .unwrap_or_default()
+}
+
 fn should_upgrade(pkg: &str, mode: MvsMode, upgrade_targets: &BTreeSet<String>) -> bool {
     mode == MvsMode::UpgradeAll || upgrade_targets.contains(pkg)
 }
 
 fn apply_edge<P: PackageProvider>(
     edge: &MvsEdge,
+    chain: &[String],
     state: &mut BTreeMap<String, ConstraintState>,
     provider: &mut P,
     mode: MvsMode,
     upgrade_targets: &BTreeSet<String>,
     locked_versions: &BTreeMap<String, (SemVer, Option<String>)>,
 ) -> Result<(), ManifestError> {
-    if let Some(existing) = state.get(&edge.package)
-        && existing.source_key != edge.source_key
-    {
-        return Err(ManifestError {
-            code: "E0162",
-            message: format!(
-                "conflicting sources for package `{}`: `{}` vs `{}`",
-                edge.package, existing.source_key, edge.source_key
-            ),
-        });
+    if let Some(existing) = state.get_mut(&edge.package) {
+        if existing.source_key != edge.source_key {
+            return Err(source_conflict(edge, chain, existing));
+        }
+        // Root edges are seeded without a path; keep the first real path that reaches them.
+        if existing.via.is_empty() {
+            existing.via = chain.to_vec();
+        }
     }
 
     let upgrade = should_upgrade(&edge.package, mode, upgrade_targets);
@@ -242,6 +313,7 @@ fn apply_edge<P: PackageProvider>(
                 .entry(edge.package.clone())
                 .or_insert(ConstraintState {
                     source_key: edge.source_key.clone(),
+                    via: chain.to_vec(),
                     selected: rel,
                     pinned_rev: None,
                     exact_version: None,
@@ -299,6 +371,7 @@ fn apply_edge<P: PackageProvider>(
                     edge.package.clone(),
                     ConstraintState {
                         source_key: edge.source_key.clone(),
+                        via: chain.to_vec(),
                         selected: rel,
                         pinned_rev: Some(pinned),
                         exact_version: None,
@@ -307,7 +380,14 @@ fn apply_edge<P: PackageProvider>(
             }
             Ok(())
         }
-        PinKind::MinVersion(req) => {
+        PinKind::MinVersion(req)
+        | PinKind::Registry {
+            version_req: req, ..
+        } => {
+            let registry_id = match &edge.pin {
+                PinKind::Registry { registry_id, .. } => Some(registry_id.as_str()),
+                _ => None,
+            };
             if let Some(existing) = state.get_mut(&edge.package) {
                 // Verify major compatibility
                 if existing.selected.version.major != req.min.major {
@@ -368,6 +448,7 @@ fn apply_edge<P: PackageProvider>(
                 let chosen = pick_release(
                     &edge.package,
                     &edge.source_key,
+                    registry_id,
                     req,
                     upgrade,
                     locked_versions,
@@ -380,6 +461,7 @@ fn apply_edge<P: PackageProvider>(
             let chosen = pick_release(
                 &edge.package,
                 &edge.source_key,
+                registry_id,
                 req,
                 upgrade,
                 locked_versions,
@@ -389,6 +471,7 @@ fn apply_edge<P: PackageProvider>(
                 edge.package.clone(),
                 ConstraintState {
                     source_key: edge.source_key.clone(),
+                    via: chain.to_vec(),
                     selected: chosen,
                     pinned_rev: None,
                     exact_version: (req.kind == VersionReqKind::Exact).then(|| req.min.clone()),
@@ -399,14 +482,58 @@ fn apply_edge<P: PackageProvider>(
     }
 }
 
+/// E0174 when either side is a registry source; otherwise the generic E0162.
+fn source_conflict(edge: &MvsEdge, chain: &[String], existing: &ConstraintState) -> ManifestError {
+    let registry_involved =
+        is_registry_source(&existing.source_key) || is_registry_source(&edge.source_key);
+    if !registry_involved {
+        return ManifestError {
+            code: "E0162",
+            message: format!(
+                "conflicting sources for package `{}`: `{}` vs `{}`",
+                edge.package, existing.source_key, edge.source_key
+            ),
+        };
+    }
+    let describe = |source_key: &str, via: &[String]| {
+        let source = match source_key.strip_prefix("registry+") {
+            Some(id) => format!("registry `{id}`"),
+            None => format!("`{source_key}`"),
+        };
+        let path: Vec<&str> = via
+            .iter()
+            .map(String::as_str)
+            .chain([edge.package.as_str()])
+            .collect();
+        format!("{source} via `{}`", path.join(" -> "))
+    };
+    ManifestError {
+        code: "E0174",
+        message: format!(
+            "package `{}` is required from two sources: {} and {}; one name must resolve to one package",
+            edge.package,
+            describe(&existing.source_key, &existing.via),
+            describe(&edge.source_key, chain)
+        ),
+    }
+}
+
+fn is_registry_source(source_key: &str) -> bool {
+    source_key.starts_with("registry+")
+}
+
 fn pick_release<P: PackageProvider>(
     package: &str,
     source_key: &str,
+    registry_id: Option<&str>,
     req: &VersionReq,
     upgrade: bool,
     locked_versions: &BTreeMap<String, (SemVer, Option<String>)>,
     provider: &mut P,
 ) -> Result<CandidateRelease, ManifestError> {
+    if let Some(registry_id) = registry_id {
+        return pick_registry_release(package, registry_id, req, upgrade, provider);
+    }
     let mut releases = provider.available_releases(package, source_key)?;
     releases.sort_by(|a, b| a.version.cmp(&b.version));
     let matching: Vec<CandidateRelease> = releases
@@ -437,6 +564,67 @@ fn pick_release<P: PackageProvider>(
     }
     // Go-style Minimal Version Selection: pick the MINIMUM satisfying release!
     Ok(matching.into_iter().next().unwrap())
+}
+
+/// Picks a registry version from the published list, then loads only that release.
+///
+/// Selectable versions are the non-yanked ones plus the version a registry lock entry pins,
+/// even when yanked. A path or git lock entry of the same name never counts. Outside an
+/// upgrade, a pinned version that satisfies `req` is loaded without listing versions.
+fn pick_registry_release<P: PackageProvider>(
+    package: &str,
+    registry_id: &str,
+    req: &VersionReq,
+    upgrade: bool,
+    provider: &mut P,
+) -> Result<CandidateRelease, ManifestError> {
+    let locked = provider.locked_registry_version(package, registry_id);
+    // A lock pin that satisfies the requirement is kept without reading the version list:
+    // the backend authenticates it against its locked digests, and a locked build then
+    // needs no fresh mutable metadata.
+    if !upgrade && let Some(pinned) = locked.as_ref().filter(|v| req.matches(v)) {
+        return provider.resolve_registry(package, registry_id, pinned);
+    }
+    let locked = locked.as_ref();
+    let mut matching: Vec<RegistryVersion> = provider
+        .registry_versions(package, registry_id)?
+        .into_iter()
+        .filter(|v| req.matches(&v.version))
+        .collect();
+    matching.sort_by(|a, b| a.version.cmp(&b.version));
+    let selectable: Vec<&SemVer> = matching
+        .iter()
+        .filter(|v| !v.yanked || Some(&v.version) == locked)
+        .map(|v| &v.version)
+        .collect();
+    let chosen: Option<&SemVer> = if upgrade {
+        selectable.last().copied()
+    } else if let Some(locked) = locked.filter(|l| selectable.contains(l)) {
+        Some(locked)
+    } else {
+        selectable.first().copied()
+    };
+    let Some(chosen) = chosen.cloned() else {
+        if !matching.is_empty() {
+            let shown = match req.kind {
+                VersionReqKind::CompatibleMin => format!("^{}", req.min),
+                VersionReqKind::Exact => format!("={}", req.min),
+            };
+            return Err(ManifestError {
+                code: "E0173",
+                message: format!(
+                    "only yanked versions of {package} match {shown} in registry `{registry_id}`; yanked versions are kept only for an existing lock"
+                ),
+            });
+        }
+        return Err(ManifestError {
+            code: "E0162",
+            message: format!(
+                "no release of package `{package}` from registry `{registry_id}` satisfies version `{req}`"
+            ),
+        });
+    };
+    provider.resolve_registry(package, registry_id, &chosen)
 }
 
 fn topo_sort(selected: &BTreeMap<String, CandidateRelease>) -> Result<Vec<String>, ManifestError> {
@@ -511,6 +699,7 @@ mod tests {
                     source_key: src,
                     rev: Some(format!("rev_{pkg}_{ver}")),
                     tag: Some(format!("v{ver}")),
+                    registry: None,
                     deps,
                 });
         }
@@ -801,6 +990,7 @@ mod tests {
                 source_key: "path:/loc".into(),
                 rev: None,
                 tag: None,
+                registry: None,
                 deps: vec![],
             }],
         );

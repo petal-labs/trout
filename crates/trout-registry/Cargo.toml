@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 trout-kernel = { path = "../trout-kernel" }
 trout-check = { path = "../trout-check" }
+trout-db = { path = "../trout-db" }
+trout-syntax = { path = "../trout-syntax" }
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "alloc"] }

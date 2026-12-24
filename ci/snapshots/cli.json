@@ -298,6 +298,23 @@
         "spec_closure_hash": "string",
         "status": "string",
         "symbol": "string"
+      },
+      {
+        "detail": "string",
+        "has_obligations": "boolean",
+        "obligation_count": "integer",
+        "obligations": [
+          {
+            "code": "string",
+            "kind": "string",
+            "message": "string",
+            "status": "string"
+          }
+        ],
+        "reason": "string",
+        "spec_closure_hash": "string",
+        "status": "string",
+        "symbol": "string"
       }
     ],
     "symbols_with_obligations": "integer",

@@ -21,7 +21,7 @@ use crate::model::{Blob, Dependency, ProofCounts, ReleaseRecord};
 use crate::name::PackageName;
 
 /// The registry every published release and dependency belongs to.
-pub const PUBLIC_REGISTRY_ID: &str = "trout:public";
+pub use trout_check::manifest::PUBLIC_REGISTRY_ID;
 
 const MANIFEST: &str = "trout.toml";
 
@@ -231,7 +231,7 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
                 (DependencySource::Git { .. }, _) => Some("git"),
                 (DependencySource::Workspace, _) => Some("workspace"),
                 (_, None) => Some("path"),
-                (DependencySource::Path(_) | DependencySource::Registry, Some(_)) => None,
+                (DependencySource::Path(_) | DependencySource::Registry { .. }, Some(_)) => None,
             };
             let mut package = merged.package.clone();
             if why.is_none()
@@ -255,7 +255,9 @@ pub fn rewrite_manifest(pkg_dir: &Path) -> Result<String> {
                 None => rewritten.push((
                     section,
                     DependencySpec {
-                        source: DependencySource::Registry,
+                        source: DependencySource::Registry {
+                            registry_id: PUBLIC_REGISTRY_ID.to_string(),
+                        },
                         package,
                         ..merged
                     },

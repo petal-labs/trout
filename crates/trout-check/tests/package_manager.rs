@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use trout_check::pkg::workspace::resolve_workspace_dep_spec;
 use trout_check::pkg::{
-    Lockfile, MvsMode, ResolveOptions, compute_tree_merkle_hash, find_enclosing_workspace,
-    resolve_workspace, vendor_workspace,
+    Lockfile, MvsMode, ResolveOptions, VendorStage, compute_tree_merkle_hash,
+    find_enclosing_workspace, resolve_workspace, vendor_workspace,
 };
 use trout_check::{
     CheckOptions, TroutManifest, check_workspace_with_policy, compute_spec_lock,
@@ -912,4 +912,402 @@ fn workspace_dep_found_through_member_package_keeps_entry_package_name() {
     assert_eq!(merged.package.as_deref(), Some("logger"));
     let aliases = resolve_member_alias("ws_pkg_key", ws_dep, member, "log", "logger");
     assert_eq!(aliases["l"], "logger");
+}
+
+fn parse_dep(dep_line: &str) -> Result<trout_check::DependencySpec, trout_check::ManifestError> {
+    let toml =
+        format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{dep_line}\n");
+    TroutManifest::parse_toml(&toml).map(|m| m.dependencies["foo"].clone())
+}
+
+fn public_registry() -> trout_check::DependencySource {
+    trout_check::DependencySource::Registry {
+        registry_id: "trout:public".to_string(),
+    }
+}
+
+#[test]
+fn version_only_dep_is_public_registry() {
+    assert_eq!(
+        parse_dep("foo = \"^1.2.0\"").unwrap().source,
+        public_registry()
+    );
+    assert_eq!(
+        parse_dep("foo = { version = \"1.2.0\" }").unwrap().source,
+        public_registry()
+    );
+}
+
+#[test]
+fn registry_key_public_accepted() {
+    let spec = parse_dep("foo = { version = \"1.2.0\", registry = \"trout:public\" }").unwrap();
+    assert_eq!(spec.source, public_registry());
+}
+
+#[test]
+fn other_registry_refused() {
+    let err = parse_dep("foo = { version = \"1.2.0\", registry = \"acme:private\" }").unwrap_err();
+    assert_eq!(err.code, "E0170");
+    assert!(
+        err.message.contains("only trout:public is supported"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn registry_key_with_path_refused() {
+    for line in [
+        "foo = { registry = \"trout:public\", path = \"../foo\" }",
+        "foo = { registry = \"trout:public\", git = \"https://example.com/foo\", tag = \"v1\" }",
+        "foo = { registry = \"trout:public\", workspace = true }",
+    ] {
+        let err = parse_dep(line).unwrap_err();
+        assert!(
+            err.message.contains("cannot combine `registry`"),
+            "{line}: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn edit_writes_registry_dep_without_registry_key() {
+    let spec = parse_dep("foo = { version = \"1.2.0\", registry = \"trout:public\" }").unwrap();
+    let entry = trout_check::pkg::edit::format_dep_entry(&spec);
+    assert_eq!(entry, "foo = { version = \"1.2.0\" }");
+    assert!(!entry.contains("registry"));
+    assert_eq!(parse_dep(&entry).unwrap().source, public_registry());
+}
+
+const REG_ARCHIVE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const REG_RECORD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn registry_locked_package() -> trout_check::pkg::LockedPackage {
+    trout_check::pkg::LockedPackage {
+        name: "trout-hello".into(),
+        version: "0.1.0".into(),
+        source: "registry+trout:public".into(),
+        path: None,
+        rev: None,
+        tag: None,
+        registry: Some(trout_check::pkg::mvs::RegistryPin {
+            registry_id: "trout:public".into(),
+            record_sha256: REG_RECORD.into(),
+            archive_sha256: REG_ARCHIVE.into(),
+        }),
+        source_hash: "sha256:1111".into(),
+        spec_closure_hash: "sha256:2222".into(),
+        proof_bundle_hash: None,
+        allow_effects: vec![],
+        trusted: false,
+        ffi_libs: vec![],
+        dependencies: vec![],
+    }
+}
+
+#[test]
+fn lock_v2_registry_entry_roundtrips() {
+    let lock = Lockfile::from_packages(vec![registry_locked_package()]);
+    assert_eq!(lock.version, 2);
+    let text = lock.to_toml();
+    assert!(text.contains("version = 2\n"), "{text}");
+    assert!(
+        text.contains("source = \"registry+trout:public\""),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("record_sha256 = \"{REG_RECORD}\"")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("archive_sha256 = \"{REG_ARCHIVE}\"")),
+        "{text}"
+    );
+    assert_eq!(Lockfile::parse_toml(&text).unwrap(), lock);
+
+    let other = "c".repeat(64);
+    for (old, label) in [(REG_RECORD, "record"), (REG_ARCHIVE, "archive")] {
+        let tampered = text.replace(old, &other);
+        let err = Lockfile::parse_toml(&tampered).unwrap_err();
+        assert_eq!(err.code, "L0201", "{label}: {}", err.message);
+        assert!(
+            err.message.contains("integrity hash mismatch"),
+            "{label}: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn v1_lock_reads_and_rewrites_as_v2_unchanged() {
+    let v1 = r#"# Trout Lockfile v1 (auto-generated — do not edit manually)
+version = 1
+resolver = "mvs-v1"
+lock_hash = "sha256:f8f977b2ed1e26ab52285dab02dd8bc56470ec071d2ee2f9ecaee64fb7c4fb5e"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = "path"
+path = "../app"
+source_hash = "sha256:aaaa"
+spec_closure_hash = "sha256:bbbb"
+allow_effects = ["Clock"]
+trusted = false
+ffi_libs = []
+dependencies = ["gitdep 1.2.0"]
+
+[[package]]
+name = "gitdep"
+version = "1.2.0"
+source = "git+https://example.invalid/gitdep.git#0123456789abcdef0123456789abcdef01234567"
+rev = "0123456789abcdef0123456789abcdef01234567"
+tag = "v1.2.0"
+source_hash = "sha256:cccc"
+spec_closure_hash = "sha256:dddd"
+proof_bundle_hash = "sha256:eeee"
+allow_effects = []
+trusted = true
+ffi_libs = []
+dependencies = []
+"#;
+    let lock = Lockfile::parse_toml(v1).unwrap();
+    assert!(lock.packages.iter().all(|p| p.registry.is_none()));
+    let rewritten = lock.to_toml();
+    assert!(rewritten.contains("\nversion = 2\n"), "{rewritten}");
+    // Every path and git package line survives byte-for-byte (package `version` lines included).
+    let pkg_lines = |text: &str| -> Vec<String> {
+        text.split("[[package]]")
+            .skip(1)
+            .flat_map(|b| b.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect()
+    };
+    assert_eq!(pkg_lines(&rewritten), pkg_lines(v1));
+    // The rewritten lock parses back to the same content.
+    assert_eq!(Lockfile::parse_toml(&rewritten).unwrap(), lock);
+}
+
+#[test]
+fn lock_version_3_refused() {
+    let text = Lockfile::from_packages(vec![registry_locked_package()])
+        .to_toml()
+        .replace("version = 2\n", "version = 3\n");
+    let err = Lockfile::parse_toml(&text).unwrap_err();
+    assert_eq!(err.code, "E0172");
+    assert!(err.message.contains("newer trout"), "{}", err.message);
+}
+
+#[test]
+fn registry_entry_requires_both_digests() {
+    let text = Lockfile::from_packages(vec![registry_locked_package()]).to_toml();
+    let record_line = format!("record_sha256 = \"{REG_RECORD}\"\n");
+    let archive_line = format!("archive_sha256 = \"{REG_ARCHIVE}\"\n");
+    let cases = [
+        ("missing record", text.replace(&record_line, "")),
+        ("missing archive", text.replace(&archive_line, "")),
+        ("short record", text.replace(REG_RECORD, "abc123")),
+        (
+            "non-hex archive",
+            text.replace(REG_ARCHIVE, &"z".repeat(64)),
+        ),
+        (
+            "prefixed archive",
+            text.replace(REG_ARCHIVE, &format!("sha256:{REG_ARCHIVE}")),
+        ),
+    ];
+    for (label, bad) in cases {
+        let err = Lockfile::parse_toml(&bad).unwrap_err();
+        assert_eq!(err.code, "E0171", "{label}: {}", err.message);
+    }
+}
+
+/// Every file and directory under `dir`, relative to it.
+fn tree_entries(dir: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            out.insert(p.strip_prefix(dir).unwrap().to_path_buf());
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Package names become vendor directory names, so a name that is not a plain identifier
+/// is refused when its manifest is parsed, and vendoring writes nothing anywhere.
+#[test]
+fn package_names_that_could_leave_vendor_are_refused() {
+    for bad in [
+        "../evil", "a/b", "..", "Evil", "-a", "a-", "a--b", "a b", "",
+    ] {
+        let toml = format!("[package]\nname = \"{}\"\n", bad);
+        let err = TroutManifest::parse_toml(&toml).unwrap_err();
+        assert_eq!(err.code, "E0149", "{bad}: {}", err.message);
+        assert!(err.message.contains("invalid"), "{bad}: {}", err.message);
+        let dep = format!(
+            "[package]\nname = \"app\"\n[dependencies]\nx = {{ path = \"../x\", package = \"{bad}\" }}\n"
+        );
+        let err = TroutManifest::parse_toml(&dep).unwrap_err();
+        assert_eq!(err.code, "E0149", "{bad}: {}", err.message);
+    }
+    for good in ["a", "shared_math", "trout-http", "a1-b2", "0day"] {
+        TroutManifest::parse_toml(&format!("[package]\nname = \"{good}\"\n")).unwrap();
+    }
+
+    // A path dependency whose own manifest names it `../evil`.
+    let base = fresh_temp_dir("evil_name");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nevil = { path = \"../evil\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("evil"),
+        "[package]\nname = \"../evil\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let before = tree_entries(&base);
+    let err = vendor_workspace(&ws, None, &ResolveOptions::default()).unwrap_err();
+    assert_eq!(err.code, "E0149", "{}", err.message);
+    assert!(err.message.contains("../evil"), "{}", err.message);
+    assert_eq!(tree_entries(&base), before, "nothing written anywhere");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A vendor stage lives under `<workspace>/target/`, which no tree hash covers, so a crash
+/// that leaves it behind does not change any `source_hash`; vendoring creates nothing
+/// outside the workspace root and leaves no staging behind.
+#[test]
+fn vendor_staging_is_under_target_and_outside_every_tree_hash() {
+    let base = fresh_temp_dir("stage_out");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("leaf"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let opts = ResolveOptions::default();
+    let resolved = resolve_workspace(&ws, &opts).unwrap();
+    let root_hash = resolved.packages["app"].source_hash.clone();
+    let root = resolved.root_dir.clone();
+    assert!(!root.join("target").exists());
+
+    // Simulate a crash mid-vendor: the stage is never committed nor dropped.
+    let stage = VendorStage::build(&resolved, &root.join("vendor")).unwrap();
+    let staging = stage.path().to_path_buf();
+    std::mem::forget(stage);
+    assert!(staging.join("leaf-0.1.0").is_dir());
+    assert_eq!(staging.parent(), Some(root.join("target").as_path()));
+    let again = resolve_workspace(&ws, &opts).unwrap();
+    assert_eq!(again.packages["app"].source_hash, root_hash);
+    fs::remove_dir_all(&staging).unwrap();
+
+    // Vendor twice (the second replaces the first): nothing outside the workspace root.
+    let outside: BTreeSet<PathBuf> = tree_entries(&base)
+        .into_iter()
+        .filter(|p| !p.starts_with("ws"))
+        .collect();
+    vendor_workspace(&ws, None, &opts).unwrap();
+    vendor_workspace(&ws, None, &opts).unwrap();
+    let now: BTreeSet<PathBuf> = tree_entries(&base)
+        .into_iter()
+        .filter(|p| !p.starts_with("ws"))
+        .collect();
+    assert_eq!(now, outside);
+    let leftovers: Vec<_> = fs::read_dir(root.join("target")).unwrap().collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(root.join("vendor/leaf-0.1.0").is_dir());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A cloned workspace may ship `target` as a symlink to anywhere: vendoring refuses it
+/// (`E0150`) and creates, renames or removes nothing outside the workspace.
+#[cfg(unix)]
+#[test]
+fn vendor_refuses_a_symlinked_target() {
+    let base = fresh_temp_dir("stage_symlink");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("leaf"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let elsewhere = base.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, ws.join("target")).unwrap();
+    let opts = ResolveOptions::default();
+    let err = vendor_workspace(&ws, None, &opts).unwrap_err();
+    assert_eq!(err.code, "E0150", "{}", err.message);
+    assert!(err.message.contains("target"), "{}", err.message);
+    let left: Vec<_> = fs::read_dir(&elsewhere).unwrap().collect();
+    assert!(left.is_empty(), "created outside the workspace: {left:?}");
+    assert!(!ws.join("vendor").exists());
+
+    // A dangling symlink is refused too, and never followed to create its target.
+    fs::remove_file(ws.join("target")).unwrap();
+    let missing = base.join("missing");
+    std::os::unix::fs::symlink(&missing, ws.join("target")).unwrap();
+    let err = vendor_workspace(&ws, None, &opts).unwrap_err();
+    assert_eq!(err.code, "E0150", "{}", err.message);
+    assert!(!missing.exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A path or git entry's `dir` in vendor.toml must name one directory inside `vendor/`.
+#[test]
+fn vendored_dir_outside_vendor_is_refused() {
+    let base = fresh_temp_dir("vendor_dir");
+    let ws = base.join("ws");
+    write_pkg(
+        &ws,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+        "main.tr",
+        "fn main() -> i64 { 0 }\n",
+    );
+    write_pkg(
+        &base.join("leaf"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn one() -> i64 { 1 }\n",
+    );
+    let opts = ResolveOptions::default();
+    vendor_workspace(&ws, None, &opts).unwrap();
+    let index_path = ws.join("vendor/vendor.toml");
+    let index = fs::read_to_string(&index_path).unwrap();
+    assert!(index.contains("dir = \"leaf-0.1.0\""), "{index}");
+    resolve_workspace(&ws, &opts).unwrap();
+    let abs = base.join("leaf").display().to_string();
+    for bad in ["../../leaf", "a/b", "", ".", "..", abs.as_str()] {
+        let edited = index.replace(
+            "dir = \"leaf-0.1.0\"",
+            &format!("dir = \"{}\"", bad.replace('\\', "\\\\")),
+        );
+        fs::write(&index_path, edited).unwrap();
+        let err = resolve_workspace(&ws, &opts).unwrap_err();
+        assert_eq!(err.code, "E0149", "{bad}: {}", err.message);
+        assert!(err.message.contains("`dir`"), "{bad}: {}", err.message);
+    }
+    let _ = fs::remove_dir_all(&base);
 }

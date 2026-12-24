@@ -232,3 +232,138 @@ fn cli_init_and_general_pipeline_bench_report_compile_and_runtime_parity() {
     assert!(b_json.contains("\"llvm_o3_run_p50_us\""));
     assert!(b_json.contains("\"parity_ok\": true"), "got: {b_json}");
 }
+
+/// `trout new` and `trout init` derive the package name from the directory name, so a
+/// name the manifest parser refuses is refused up front, with a valid suggestion, and
+/// nothing is written.
+#[test]
+fn scaffolds_refuse_directory_names_that_are_not_package_names() {
+    let base = std::env::temp_dir().join(format!("trout_p8_names_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let bad = base.join("MyApp");
+    let out = Command::new(trout_bin())
+        .args(["new", bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "`trout new MyApp` accepted");
+    assert!(err.contains("E0149"), "{err}");
+    assert!(err.contains("`MyApp`"), "{err}");
+    assert!(err.contains("myapp"), "{err}");
+    assert!(!bad.exists(), "`trout new` created a directory it refused");
+
+    let good = base.join("my-app");
+    let out = Command::new(trout_bin())
+        .args(["new", good.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(good.join("trout.toml")).unwrap();
+    let manifest = trout_check::TroutManifest::parse_toml(&text).unwrap();
+    assert_eq!(manifest.package_name, "my-app");
+
+    let init_dir = base.join("Bad.Name");
+    std::fs::create_dir_all(&init_dir).unwrap();
+    let out = Command::new(trout_bin())
+        .args(["init", init_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "`trout init` in `Bad.Name` accepted");
+    assert!(err.contains("E0149"), "{err}");
+    assert!(err.contains("bad-name"), "{err}");
+    assert_eq!(std::fs::read_dir(&init_dir).unwrap().count(), 0);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A warm proof cache never hides a spec gap: a spec function implemented only by test
+/// code fails `verify` on every run, cold or warm.
+#[test]
+fn warm_proof_cache_never_hides_a_spec_gap() {
+    let base = std::env::temp_dir().join(format!("trout_p8_gap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("app/src")).unwrap();
+    let manifest = base.join("app/trout.toml");
+    std::fs::write(
+        &manifest,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("app/src/main.tr"),
+        "spec pol {\n    pub fn f(x: i64) -> i64\n      ens ret >= 1\n}\n\n\
+         impl pol {\n    @test\n    fn f(x: i64) -> i64 {\n        1\n    }\n}\n\n\
+         pub fn g() -> i64 {\n    1\n}\n",
+    )
+    .unwrap();
+    let cache_dir = base.join("disk_cache");
+    for run in ["cold", "warm"] {
+        let out = Command::new(trout_bin())
+            .args([
+                "verify",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{run} verify passed:\n{stdout}");
+        assert!(stdout.contains("pol::f -> unknown"), "{run}:\n{stdout}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Two impls of one spec for different types are two symbols: a proof of one never
+/// answers for the other, cold or warm.
+#[test]
+fn warm_proof_cache_keeps_impls_of_one_spec_apart() {
+    let base = std::env::temp_dir().join(format!("trout_p8_impls_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("app/src")).unwrap();
+    let manifest = base.join("app/trout.toml");
+    std::fs::write(
+        &manifest,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("app/src/main.tr"),
+        "spec Scorer {\n    fn score(self, x: i64) -> i64\n      ens ret >= 0\n}\n\n\
+         pub struct A {\n    v: i64,\n}\n\npub struct B {\n    v: i64,\n}\n\n\
+         impl Scorer for A {\n    pub fn score(self, x: i64) -> i64 {\n        1\n    }\n}\n\n\
+         impl Scorer for B {\n    pub fn score(self, x: i64) -> i64 {\n        0 - 1\n    }\n}\n",
+    )
+    .unwrap();
+    let cache_dir = base.join("disk_cache");
+    for run in ["cold", "warm"] {
+        let out = Command::new(trout_bin())
+            .args([
+                "verify",
+                "--cache-dir",
+                cache_dir.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{run} verify passed:\n{stdout}");
+        assert!(
+            stdout.contains("A::Scorer::score -> proven"),
+            "{run}:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("B::Scorer::score -> refuted"),
+            "{run}:\n{stdout}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

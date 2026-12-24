@@ -990,8 +990,10 @@ dependencies = [
  "p384",
  "sha2",
  "trout-check",
+ "trout-db",
  "trout-kernel",
  "trout-registry",
+ "trout-syntax",
  "x509-cert",
 ]
 

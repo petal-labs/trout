@@ -222,6 +222,17 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Four hex digits of a `\u` escape, as a UTF-16 code unit.
+    fn hex4(&mut self) -> Result<u32, String> {
+        let hex = self
+            .src
+            .get(self.pos..self.pos + 4)
+            .ok_or("truncated unicode escape")?;
+        let unit = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
+        self.pos += 4;
+        Ok(unit)
+    }
+
     fn parse_string(&mut self) -> Result<String, String> {
         if self.peek() != Some(b'"') {
             return Err(format!("expected `\"` at {}", self.pos));
@@ -254,12 +265,22 @@ impl<'a> JsonParser<'a> {
                         if self.pos + 4 > self.bytes.len() {
                             return Err("truncated unicode escape".into());
                         }
-                        let hex = &self.src[self.pos..self.pos + 4];
-                        let cp = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
-                        if let Some(ch) = char::from_u32(cp) {
-                            out.push(ch);
-                        }
-                        self.pos += 4;
+                        let unit = self.hex4()?;
+                        let ch = if (0xd800..0xdc00).contains(&unit) {
+                            // A high surrogate must be followed by `\u` and a low surrogate.
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("unpaired surrogate in unicode escape".into());
+                            }
+                            self.pos += 2;
+                            let low = self.hex4()?;
+                            if !(0xdc00..0xe000).contains(&low) {
+                                return Err("unpaired surrogate in unicode escape".into());
+                            }
+                            char::from_u32(0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))
+                        } else {
+                            char::from_u32(unit)
+                        };
+                        out.push(ch.ok_or("unpaired surrogate in unicode escape")?);
                     }
                     other => return Err(format!("invalid escape `\\{}`", other as char)),
                 }
@@ -342,6 +363,25 @@ impl<'a> JsonParser<'a> {
                 }
                 other => return Err(format!("expected `,` or `}}` in object, got {other:?}")),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_escapes_decode_surrogate_pairs_and_refuse_unpaired_ones() {
+        let v = parse_json(r#""a\u00e9\ud834\udd73\udb40\udc41z""#).unwrap();
+        assert_eq!(json_str(&v), Some("a\u{e9}\u{1d173}\u{e0041}z"));
+        for bad in [
+            r#""\ud834""#,
+            r#""\ud834x""#,
+            r#""\ud834\u0041""#,
+            r#""\udd73""#,
+        ] {
+            assert!(parse_json(bad).is_err(), "{bad}");
         }
     }
 }

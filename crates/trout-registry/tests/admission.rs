@@ -9,7 +9,8 @@ use trout_registry::ErrorKind;
 use trout_registry::encoding::UnixTime;
 use trout_registry::intake::{
     AdmitOutcome, Candidate, DEFAULT_WORKFLOW, GITHUB_ISSUER, Registration, admit_signed,
-    expired_claims, load_feed_root, load_index, load_registration, register_check,
+    check_release_manifest, expired_claims, load_feed_root, load_index, load_registration,
+    register_check,
 };
 use trout_registry::model::{IdentityKind, IndexDoc, ReleaseRecord};
 use trout_registry::name::PackageName;
@@ -660,4 +661,68 @@ fn registrations_refuse_symlinks() {
     let e = expired_claims(&feed, &regs, t("2026-12-22T00:00:00Z")).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Schema, "{e}");
     fs::remove_dir_all(feed.parent().unwrap()).unwrap();
+}
+
+/// Admission compares the candidate record's `dependencies` with the archive's
+/// `trout.toml` as a consumer does: the same `(name, req)` set, every edge a registry
+/// dependency of the record's registry.
+#[test]
+fn admission_compares_record_dependencies_with_archive() {
+    let mut f = Fixture::new();
+    f.registry_id = "trout:public".into();
+    let dir = scratch("record-deps");
+    let manifest = |deps: &str| {
+        fs::write(
+            dir.join("trout.toml"),
+            format!("[package]\nname = \"trout-new\"\nversion = \"0.1.0\"\n{deps}"),
+        )
+        .unwrap();
+    };
+    let record = |deps: &[(&str, &str)]| f.record("trout-new", "0.1.0", deps, b"archive");
+
+    manifest("\n[dependencies]\ntrout-json-extra = \"^1.0.0\"\n");
+    check_release_manifest(&dir, &record(&[("trout-json-extra", "^1.0.0")])).unwrap();
+
+    for (deps, why) in [
+        (&[][..], "edge missing from the record"),
+        (&[("trout-json-extra", "^1.1.0")][..], "another requirement"),
+        (
+            &[("trout-json-extra", "^1.0.0"), ("trout-http", "^0.3.0")][..],
+            "an extra edge",
+        ),
+    ] {
+        let e = check_release_manifest(&dir, &record(deps)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish, "{why}: {e}");
+        assert!(e.message.contains("`dependencies`"), "{why}: {e}");
+    }
+
+    manifest("\n[dependencies]\ntrout-json-extra = { path = \"../x\" }\n");
+    let e = check_release_manifest(&dir, &record(&[("trout-json-extra", "^1.0.0")])).unwrap_err();
+    assert!(e.message.contains("not a dependency on registry"), "{e}");
+
+    // Admission resolves nothing outside its feed: a git or path dev-dependency and a
+    // `[workspace]` table are refused. A registry dev-dependency is fine.
+    let leaf = "\n[dependencies]\ntrout-json-extra = \"^1.0.0\"\n";
+    let edges = record(&[("trout-json-extra", "^1.0.0")]);
+    manifest(&format!(
+        "{leaf}\n[dev-dependencies]\ntrout-http = \"^0.3.0\"\n"
+    ));
+    check_release_manifest(&dir, &edges).unwrap();
+    for (tail, named) in [
+        (
+            "\n[dev-dependencies]\nremote = { git = \"https://127.0.0.1:9/r.git\", tag = \"v1.0.0\" }\n",
+            "`remote`",
+        ),
+        (
+            "\n[dev-dependencies]\nlocal = { path = \"../local\" }\n",
+            "`local`",
+        ),
+        ("\n[workspace]\nmembers = []\n", "[workspace]"),
+    ] {
+        manifest(&format!("{leaf}{tail}"));
+        let e = check_release_manifest(&dir, &edges).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Publish, "{named}: {e}");
+        assert!(e.message.contains(named), "{named}: {e}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }
