@@ -1,38 +1,130 @@
-# Formal Verification & Contracts
+# Contracts, specs, and Alethe proofs
 
-Trout verifies `req` (precondition), `ens` (postcondition), `inv` (loop/struct invariant), and `dec` (termination measure) contracts **before native code generation**.
+A **contract** is a rule you write for a function. A test checks a particular input. A proof shows that the rule holds for every input the contract allows.
 
-## Three-Valued Verdicts
+## Write your first contract
 
-Every verification obligation produces one of three strict verdicts:
+Suppose you spend one credit at a time. You need at least one credit to start, and the balance must never go below zero. Save this as `spend.tr`.
 
-1. **`proven`**: Discharged by Tier 0 built-in prover or Tier 1 `cvc5 1.3.2` emitting a hole-free Alethe certificate checked locally by zero-dependency `trout-kernel`.
-2. **`refuted`**: Violated contract, backed by a concrete counterexample.
-3. **`unknown`**: Solver resource limit (`rlimit`) or unsupported theory hit — **never silently accepted** as proven.
-
-## Checking a call
-
-A function can assume its `req` clauses when proving its body. The caller must establish them with the actual arguments, even if the caller has no contracts of its own.
-
-```trout,compile-fail
-fn spend(left: i64) -> i64
+```trout
+pub fn spend(left: i64) -> i64
   req left >= 1
   ens ret >= 0
 {
     left - 1
 }
 
-fn main() -> i64 ! IO {
-    println(spend(0))
+pub fn main() -> i64 ! IO {
+    println(spend(10))
     0
 }
 ```
 
-Here `trout verify --strict` proves `spend` and refutes `main` with `V0101`. Add `--json` to see the counterexample `left = 0`. Changing the call to `spend(1)` satisfies the requirement exactly. For a variable argument, a guard such as `if n < 1 { return 0 }` before `spend(n)` can establish the same fact.
+Read `req` as **requires**. The caller must supply a balance of at least one. Read `ens` as **ensures**. Given that starting balance, `spend` must return zero or more. `ret` stands for the return value.
 
-## Writing Provable Contracts with `old(...)` and Bounded Loops
+```sh
+trout verify spend.tr
+trout run spend.tr
+```
 
-State tight input bounds so overflow freedom (`V0108`) and postconditions discharge cleanly without fighting the solver:
+Look for `proven` next to both `spend` and `main`. Trout checks that subtracting one keeps the balance nonnegative and that `10` satisfies the requirement. Running the program prints `9`.
+
+### Try breaking each rule
+
+Make one change at a time and rerun `trout verify spend.tr`. Add `--json` to see the values that triggered a failure.
+
+| Change | What Trout finds | How to fix it |
+| --- | --- | --- |
+| Call `spend(0)` in `main` | `main` violates `req` (`V0101`). Zero credits cannot cover the cost. | Check the balance before calling `spend`. |
+| Return `left - 2` in `spend` | `spend` violates `ens` (`V0104`). With `left = 1` the result is `-1`. | Restore `left - 1`. |
+
+A proof covers exactly the rule you wrote. Returning `0` for every balance would also satisfy `ens ret >= 0`. To guarantee that exactly one credit was spent, add a second line, `ens ret == left - 1`.
+
+## Separate the rules from the code with `spec`
+
+Keep the rules on the function when you want to read everything together. Use a `spec` block to review the rules separately and keep them fixed as the implementation changes.
+
+Save the following as `budget.tr`. The `spec` declares the function and its contract. The matching `impl` supplies the body.
+
+```trout
+spec Budget {
+    pub fn spend(left: i64) -> i64
+      req left >= 1
+      ens ret >= 0
+      ens ret == left - 1
+}
+
+impl Budget {
+    pub fn spend(left: i64) -> i64 {
+        left - 1
+    }
+}
+```
+
+Run `trout verify budget.tr` and look for `Budget::spend -> proven`. You can also put the blocks in separate files and pass both paths to `trout verify`. The [prefix sums example](https://github.com/petal-labs/trout/tree/main/examples/prefix_sums) does this.
+
+## Read verification results
+
+Trout calls each claim it needs to check an **obligation**. A function may have several, including checks on calls it makes.
+
+| Result | Meaning |
+| --- | --- |
+| `proven` | Trout proved the generated obligations. |
+| `refuted` | Trout found a concrete example that breaks a rule. Check the reported values and the code that produced them. |
+| `unknown` | Trout could neither prove the claim nor confirm a counterexample. Check the reason, such as a resource limit or an unsupported operation. |
+| `checked (0 obligations)` | Trout generated no claims to prove for this function. This line gives no proof of its behavior. |
+
+`trout verify` fails on `refuted` or `unknown`. Use `trout verify --json spend.tr` to inspect each function's `obligations` list.
+
+**Check the caller too.** The proof for `Budget::spend` assumes `left >= 1`. Trout can currently miss that requirement at a call such as `Budget::spend(0)` in `main`. If `main` has an empty `obligations` list, Trout hasn't proved the call is valid. Check the balance before spending.
+
+## What Alethe does
+
+For `spend`, a negative result would mean `left - 1 < 0`, so `left` would be less than one. That contradicts `req left >= 1`. That's the proof in words.
+
+**Alethe** is a format for recording those steps so a program can check them. Trout creates this record, called a **proof certificate**, for you. Its proof checker, `trout-kernel`, checks the steps locally and rejects incomplete or invalid proofs.
+
+Trout's built-in verifier handles the examples above. For harder problems, Trout can also ask an optional solver called `cvc5` to find a proof. `trout-kernel` checks the solver's work too. If Trout suggests installing it, run these commands and retry verification.
+
+```sh
+trout setup cvc5
+trout doctor --require-cvc5
+```
+
+### Share a proof with a package
+
+Finding a proof can take longer than checking it. If you include proof files with a library, other people can check your work without repeating that search. To try it, restore the original `spend.tr` and run these commands from its directory.
+
+```sh
+trout new credits
+cp spend.tr credits/src/main.tr
+trout verify --manifest credits/trout.toml --emit-proofs credits/proofs
+```
+
+Open `credits/proofs/spend.alethe`. The header identifies the package and function. The lines below it record the assumptions and proof steps. Use `--emit-proofs` with a project manifest. Passing a single `.tr` file skips the export.
+
+When you verify a project that uses a [dependency](./packages-and-workspaces.md) with `proofs/*.alethe` files, Trout checks the steps and whether the files match the local source and spec. Invalid or mismatched proofs fail verification. Without a bundled proof, Trout verifies the function locally.
+
+## Catch changes to a spec
+
+Imagine someone changes both the code and the contract to spend two credits. The new code could pass verification against the new rules. A **spec lock** lets you check whether the rules themselves changed. Use a named `spec` for rules you want to lock. Inline rules on ordinary functions don't get their own lock entries.
+
+Save the approved version once, then compare future edits against it.
+
+```sh
+trout spec lock budget.tr -o trout.lock.spec
+trout verify --lock-baseline trout.lock.spec budget.tr
+```
+
+Try deleting `ens ret == left - 1` and run only the second command again. The shorter contract still holds, but Trout reports `L0101` because `Budget` changed.
+
+For a project, use `--manifest trout.toml` in place of `budget.tr`. The lock covers named specs, the types, constants and proof helpers they rely on, trust settings, and verifier policy. In CI, pass a copy of `trout.lock.spec` from the approved revision to `--lock-baseline`. Regenerating it from the proposed edits would hide the change.
+
+## State changes and loops
+
+Use `old(expr)` in an `ens` clause to refer to a value at function entry. In `Ledger.record`, this lets you say how much the total changed. The input bounds keep the arithmetic within the range of `i64`.
+
+In `count_down`, `inv` states what stays true on every iteration. The `dec` expression gets smaller each time, which lets Trout prove the loop ends.
 
 ```trout
 pub struct Ledger {
@@ -90,9 +182,9 @@ fn test_verified_contracts() {
 }
 ```
 
-## Anti-Vacuity (`V0201`) & Transitive Spec Locks (`trout.lock.spec`)
+## Check that a valid input exists
 
-Contradictory preconditions cannot cheat the verifier into proving arbitrary postconditions:
+No number can be both greater than ten and less than five. Trout rejects these contradictory requirements with `V0201` because there is no input on which to check the promise.
 
 ```trout,compile-fail
 pub fn vacuous_contract(x: i64) -> i64
@@ -101,11 +193,4 @@ pub fn vacuous_contract(x: i64) -> i64
 {
     0
 }
-```
-
-To prevent silent contract weakening across PRs or agent edits, lock the full transitive closure of `spec`, `ghost fn`, `[trust]`, and verifier policy into `trout.lock.spec` and enforce it in CI:
-
-```bash
-trout spec lock --manifest trout.toml -o trout.lock.spec
-trout verify --lock-baseline trout.lock.spec --manifest trout.toml
 ```
