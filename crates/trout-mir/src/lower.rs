@@ -255,6 +255,10 @@ struct WorkspaceIndex {
     extern_fns: BTreeMap<String, FnSig>,
     fns: BTreeMap<String, FnTemplate>,
     qualified_fns: BTreeMap<String, String>,
+    /// Call paths (`Spec::name`) of the receiverless functions specs declare. A call by one
+    /// that no impl defines is refused, never resolved by its last segment to some other
+    /// function whose body was not checked against the declaration.
+    spec_fn_paths: BTreeSet<String>,
     methods: BTreeMap<(String, String), String>,
     variant_to_enum: BTreeMap<String, String>,
     mono_queue: VecDeque<MonoInstanceKey>,
@@ -279,6 +283,7 @@ impl WorkspaceIndex {
             extern_fns: BTreeMap::new(),
             fns: BTreeMap::new(),
             qualified_fns: BTreeMap::new(),
+            spec_fn_paths: BTreeSet::new(),
             methods: BTreeMap::new(),
             variant_to_enum: BTreeMap::new(),
             mono_queue: VecDeque::new(),
@@ -334,6 +339,13 @@ impl WorkspaceIndex {
                                         .is_some_and(|p| matches!(p, Param::Receiver { .. })) =>
                                 {
                                     method_sigs.push(sig.clone());
+                                }
+                                SpecMemberKind::FnSig(sig) => {
+                                    idx.spec_fn_paths.insert(format!(
+                                        "{}::{}",
+                                        sp.path.display_str().replace('.', "::"),
+                                        sig.name
+                                    ));
                                 }
                                 _ => {}
                             }
@@ -518,10 +530,16 @@ impl WorkspaceIndex {
         idx
     }
 
-    fn function_key<'a>(&'a self, path: &'a Path) -> &'a str {
-        self.qualified_fns
-            .get(&path.display_str())
-            .map_or_else(|| path.last_ident(), String::as_str)
+    fn function_key<'a>(&'a self, path: &'a Path) -> Result<&'a str, LowerError> {
+        let shown = path.display_str();
+        match self.qualified_fns.get(&shown) {
+            Some(key) => Ok(key),
+            None if self.spec_fn_paths.contains(&shown) => Err(err(format!(
+                "`{shown}` is declared by a spec, but no impl in the build defines it; \
+                 implement it in an impl of the spec (a declaration alone cannot be called)"
+            ))),
+            None => Ok(path.last_ident()),
+        }
     }
 
     fn dyn_implementors(&self, spec_name: &str) -> Vec<String> {
@@ -4067,11 +4085,11 @@ impl<'a> FnLowerer<'a> {
         // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
         let (fn_name, explicit_targs) = match &callee.kind {
             ExprKind::Ident(n) => (n.clone(), Vec::new()),
-            ExprKind::Path(p) => (self.index.function_key(p).to_owned(), Vec::new()),
+            ExprKind::Path(p) => (self.index.function_key(p)?.to_owned(), Vec::new()),
             ExprKind::Bracket { target, items } => {
                 let name = match &target.kind {
                     ExprKind::Ident(n) => n.clone(),
-                    ExprKind::Path(p) => self.index.function_key(p).to_owned(),
+                    ExprKind::Path(p) => self.index.function_key(p)?.to_owned(),
                     _ => return Err(err("unsupported generic callee target")),
                 };
                 (name, self.type_arguments(items)?)
@@ -4191,12 +4209,15 @@ impl<'a> FnLowerer<'a> {
                             .insert(name.clone(), self.closure_from_fn_ref(fname, a.span)?);
                     }
                     ExprKind::Path(p)
-                        if self.index.fns.contains_key(self.index.function_key(p)) =>
+                        if self.index.function_key(p).is_err()
+                            || self
+                                .index
+                                .function_key(p)
+                                .is_ok_and(|k| self.index.fns.contains_key(k)) =>
                     {
-                        closure_bindings.insert(
-                            name.clone(),
-                            self.closure_from_fn_ref(self.index.function_key(p), a.span)?,
-                        );
+                        let key = self.index.function_key(p)?;
+                        closure_bindings
+                            .insert(name.clone(), self.closure_from_fn_ref(key, a.span)?);
                     }
                     _ => {
                         return Err(err(format!(
@@ -4669,7 +4690,7 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Call { callee, .. } => {
                 let name = match &callee.kind {
                     ExprKind::Ident(name) => name,
-                    ExprKind::Path(path) => self.index.function_key(path),
+                    ExprKind::Path(path) => self.index.function_key(path).ok()?,
                     _ => return None,
                 };
                 let sig = &self.index.fns.get(name)?.decl.sig;
