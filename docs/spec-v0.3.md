@@ -87,8 +87,14 @@ Printing imports functions from module `trout`. Each import returns void and wri
 | Integers, strict floats, fixed stack pools and slices | Yes | Yes | Yes |
 | UTF-8 helpers, typed pools, virtual pool allocation, float runtime helpers | Native runtime | WASI runtime archive | Freestanding runtime archive |
 | Stdio and files | OS streams and files | WASI streams and preopened directories | Host print imports. No ambient filesystem. |
-| Clock and entropy outside simulation | OS clock and entropy | Monotonic clock reads. Live timer waits and host entropy report failure. | Host clock and entropy unavailable |
+| Clock and `std::rand` outside simulation | OS clock and entropy | Monotonic clock reads. Live timer waits and `std::rand` report failure. | Host clock and `std::rand` unavailable |
+| `crypto::secure_fill` outside simulation | OS cryptographic random source | Host entropy through `random_get` | `EntropyUnavailable` |
 | Seeded virtual time, RNG, filesystem and sockets in `@sim_test` | Yes | Yes | Use WASI for the CLI simulation harness |
 | Live TCP/UDP and the OS reactor | Yes | Unsupported | Unsupported |
+| TLS 1.3 client with platform or explicit roots and hybrid key exchange | Yes | `tls::Unavailable` | `tls::Unavailable` |
+| TLS 1.3 server with a certificate chain, private key, and hybrid key exchange | Yes | `tls::Unavailable` | `tls::Unavailable` |
+| Mutual TLS with explicit CAs, either hybrid policy, inspection of the verified peer chain and leaf SANs, and optional exact client SPIFFE URI allowlists | Yes | `tls::Unavailable` | `tls::Unavailable` |
+
+In simulation, `crypto::secure_fill` clears its destination and returns `EntropyUnavailable`. Creating a TLS connection or listener returns `tls::Unavailable`. [Public APIs](standard-library.md#secure-randomness-and-tls)
 
 Wasm virtual pools use zeroed linear-memory allocations with scope-based cleanup. The compiler can link freestanding compute and print modules without a C sysroot or Trout runtime archive. WASI commands link the target archive, command CRT and libc. The CLI reference describes installation and the runner selection order. [WebAssembly CLI workflow](cli.md#webassembly)

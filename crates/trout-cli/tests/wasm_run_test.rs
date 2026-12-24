@@ -49,6 +49,19 @@ fn assert_stdout(target: TargetProfile, source: &Path, expected: &str, exit_code
 }
 
 #[test]
+fn secure_entropy_and_tls_report_target_capabilities() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tls/wasm.tr");
+    for (target, expected) in [
+        (TargetProfile::WASM32_WASIP1, "1\n"),
+        (TargetProfile::WASM32_UNKNOWN, "0\n"),
+    ] {
+        if wasm_support::available(target) && wasm_support::runtime_available(target) {
+            assert_stdout(target, &source, expected, 0);
+        }
+    }
+}
+
+#[test]
 fn node_runner_handles_structs_slices_fixed_pools_and_exit_status() {
     let target = TargetProfile::WASM32_UNKNOWN;
     if !wasm_support::available(target) {

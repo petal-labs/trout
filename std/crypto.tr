@@ -1,0 +1,32 @@
+pub enum CryptoError {
+    EntropyUnavailable,
+}
+
+/// Fill every byte from the OS cryptographic random source. Failure clears
+/// the destination. A simulation always returns EntropyUnavailable.
+pub fn secure_fill(mut dest: Bytes) -> Result[bool, CryptoError] ! Rand {
+    if core::rand_secure_fill(mut dest, 0) == dest.len {
+        Ok(true)
+    } else {
+        Err(EntropyUnavailable)
+    }
+}
+
+@sim_test
+fn live_entropy_is_unavailable_in_replay() ! Rand {
+    pool p = StackPool::fixed(32)
+    let mut dest = match Bytes::try_alloc(mut p, 4, 77) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match secure_fill(mut dest) {
+        Err(EntropyUnavailable) => true,
+        _ => false,
+    })
+    for i in 0..dest.len {
+        assert_eq(dest[i], 0)
+    }
+}

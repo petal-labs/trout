@@ -27,3 +27,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Keep the small ABI modules in separate archive members. Otherwise rustc can
+# merge console output with host services and pull TLS initializers into println.
+[profile.release.package.trout-rt-abi]
+codegen-units = 256

@@ -6,6 +6,12 @@ ignore = []
 
 [licenses]
 allow = ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", "MIT", "Zlib", "BSD-3-Clause", "Unicode-3.0"]
+exceptions = [
+    { crate = "aws-lc-rs", allow = ["ISC"] },
+    { crate = "aws-lc-sys", allow = ["ISC"] },
+    { crate = "rustls-webpki", allow = ["ISC"] },
+    { crate = "untrusted", allow = ["ISC"] },
+]
 
 [bans]
 multiple-versions = "deny"

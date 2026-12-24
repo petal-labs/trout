@@ -7,13 +7,22 @@ pub(crate) struct Wait {
     pub deadline: i64,
     pub op: Op,
     pub id: i64,
-    pub connecting: Option<i64>,
+    pub pending_socket: Option<i64>,
 }
 impl Wait {
+    pub(crate) fn abort_handle(self) -> Option<i64> {
+        match self.op {
+            Op::TlsConnect | Op::TlsSend | Op::TlsRecv | Op::TlsClose => Some(self.id),
+            _ => self.pending_socket,
+        }
+    }
+
     fn source(self) -> Option<(i64, bool)> {
         match self.op {
             Op::ClockSleep => None,
-            Op::NetConnect => self.connecting.map(|id| (id, true)),
+            Op::NetConnect => self.pending_socket.map(|id| (id, true)),
+            // Once TCP is accepted, wait on the new connection for the handshake.
+            Op::TlsAccept => Some((self.pending_socket.unwrap_or(self.id), false)),
             _ => Some((self.id, matches!(self.op, Op::NetSend | Op::NetSendTo))),
         }
     }
@@ -103,7 +112,8 @@ impl Services {
         let mut reactor = Reactor::new()?;
         let mut interests = BTreeMap::<i64, Interest>::new();
         for (id, write) in waits.iter().filter_map(|w| w.source()) {
-            let interest = if write {
+            // Handshake and record reads may also need to flush a TLS flight.
+            let interest = if write || self.net.tls_wants_write(id) {
                 Interest::WRITABLE
             } else {
                 Interest::READABLE
@@ -153,7 +163,7 @@ impl Services {
                 s.task = task;
                 if op == Op::ScopeCancel {
                     self.record(|| format!("async.cancel {task}"));
-                    if let Some(id) = self.current_wait().and_then(|w| w.connecting) {
+                    if let Some(id) = self.current_wait().and_then(Wait::abort_handle) {
                         self.close(id);
                     }
                     self.ack();
