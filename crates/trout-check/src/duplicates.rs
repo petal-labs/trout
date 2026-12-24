@@ -8,8 +8,9 @@
 //! - The verifier's callee index keys a top-level function by its name, a receiverless
 //!   impl function by the same `<impl path>::name`, and a method as `Type::name`.
 //!
-//! - Both resolve a call path they do not know (`S::new` for a receiverless function of
-//!   `impl Spec for S`, whose path is `Spec::new`) by its last segment alone.
+//! - A reference by bare name or partial path is resolved by one resolver the checker,
+//!   lowering and the verifier share (`callable_keys::CallableNames`); a reference it
+//!   finds ambiguous is refused here.
 //! - Verdicts and cached proofs are keyed by the report symbol: a top-level function's
 //!   name, or `callable_keys::member_symbol` for an impl member.
 //!
@@ -22,8 +23,8 @@
 //!
 //! The check runs on the linked workspace, where dependency functions and types are
 //! package-qualified, so most keys only collide within one package. Member names are not
-//! qualified, so the bare-name rule for spec impls' receiverless functions spans packages,
-//! as the bare-name resolution it guards does. A diagnostic names the package it is in.
+//! qualified, so an ambiguous bare name can span packages, as the resolution it guards
+//! does. A diagnostic names the package it is in.
 
 use crate::callable_keys;
 use crate::checker::CheckDiagnostic;
@@ -83,9 +84,8 @@ struct Keys {
 pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let structs = struct_names(files);
     let mut keys = Keys::default();
-    // (name, whether in an impl of a spec for a type, package, span) of receiverless impl
-    // functions.
-    let mut statics: Vec<(String, bool, Option<&str>, Span)> = Vec::new();
+    // Names of receiverless impl functions.
+    let mut statics: BTreeSet<String> = BTreeSet::new();
     for file in files {
         let pkg = file.package_id.as_deref();
         for item in &file.items {
@@ -120,7 +120,7 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                             if !keys.statics.insert(path.clone()) {
                                 diagnostics.push(duplicate(&path, pkg, d.sig.span));
                             }
-                            statics.push((name.clone(), imp.for_type.is_some(), pkg, d.sig.span));
+                            statics.insert(name.clone());
                             continue;
                         }
                         let member = format!("{ty}::{name}");
@@ -144,8 +144,7 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
         for item in &file.items {
             if let TopItemKind::ExternBlock(ex) = &item.kind {
                 for sig in &ex.fns {
-                    let named = keys.lowered.contains(&sig.name)
-                        || statics.iter().any(|(n, ..)| *n == sig.name);
+                    let named = keys.lowered.contains(&sig.name) || statics.contains(&sig.name);
                     if named {
                         diagnostics.push(duplicate(&sig.name, pkg, sig.span));
                     }
@@ -153,99 +152,39 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
             }
         }
     }
-    // A receiverless function of `impl Spec for T`, called as `T::name`, resolves by its
-    // bare name, so that name must belong to it alone.
-    for (i, (name, in_spec_impl, pkg, span)) in statics.iter().enumerate() {
-        let shared = keys.lowered.contains(name)
-            || statics
-                .iter()
-                .enumerate()
-                .any(|(j, (other, ..))| j != i && other == name);
-        if *in_spec_impl && shared {
-            diagnostics.push(duplicate(name, *pkg, *span));
-        }
-    }
-    ambiguous_calls(files, &keys, &statics, diagnostics);
+    ambiguous_references(files, diagnostics);
 }
 
-/// Refuses a reference that names a receiverless impl function only by a name several of
-/// them share: a bare `new` (called or passed as a value), or a path that is no function's
-/// own (`U::new`). Lowering, the checker's signature index and the verifier would each
-/// pick some definition by that name, so the reference is refused rather than checked
-/// against the wrong one. An identifier is refused even when it could be a local of that
-/// name: telling the two apart needs scopes, and failing closed only asks for a rename.
-fn ambiguous_calls(
-    files: &[SourceFile],
-    keys: &Keys,
-    statics: &[(String, bool, Option<&str>, Span)],
-    diagnostics: &mut Vec<CheckDiagnostic>,
-) {
-    let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
-    for (name, ..) in statics {
-        *counts.entry(name.as_str()).or_default() += 1;
-    }
-    let ambiguous: BTreeSet<&str> = counts
-        .into_iter()
-        .filter(|(name, n)| *n > 1 && !keys.lowered.contains(*name))
-        .map(|(name, _)| name)
-        .collect();
-    if ambiguous.is_empty() {
-        return;
-    }
-    // Paths that name one function exactly: call paths, and `Type::name` for spec impls.
-    let mut exact: BTreeSet<String> = keys.statics.clone();
-    for imp in files
-        .iter()
-        .flat_map(|f| &f.items)
-        .filter_map(|i| match &i.kind {
-            TopItemKind::Impl(imp) => Some(imp),
-            _ => None,
-        })
-    {
-        if let Some(TypeExpr {
-            kind: TypeKind::Named { path, .. },
-            ..
-        }) = &imp.for_type
-        {
-            for m in &imp.members {
-                // As the checker's signature index: only receiverless functions.
-                if let ImplMemberKind::Fn(d) = &m.kind
-                    && !callable_keys::has_receiver(&d.sig)
-                {
-                    exact.insert(format!(
-                        "{}::{}",
-                        path.display_str().replace('.', "::"),
-                        d.sig.name
-                    ));
-                }
-            }
-        }
-    }
+/// Refuses a reference (a call, or a function passed as a value) that the shared resolver
+/// finds ambiguous: a bare name several receiverless callables share and no top-level
+/// function owns, or a path that names none, or several, of its name's candidates.
+/// Lowering would refuse it and the verifier would give it no contract, so it is refused
+/// here rather than checked against some definition. An identifier is refused even when
+/// it could be a local of that name: telling the two apart needs scopes, and failing
+/// closed only asks for a rename.
+fn ambiguous_references(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
+    let names = callable_keys::CallableNames::index(files);
     for file in files {
         let pkg = file.package_id.as_deref();
         for decl in visit::functions(file) {
             let mut scan = |target: &Expr| {
-                let name = match &target.kind {
+                let reference = match &target.kind {
+                    // An identifier with `::` is a generic method call the checker rewrote.
                     ExprKind::Ident(n) if !n.contains("::") => n.clone(),
-                    ExprKind::Path(p) => {
-                        let path = p.display_str().replace('.', "::");
-                        if exact.contains(&path) {
-                            return;
-                        }
-                        p.last_ident().to_string()
-                    }
+                    ExprKind::Path(p) => p.display_str(),
                     _ => return,
                 };
-                if ambiguous.contains(name.as_str()) {
+                if names.resolve(&reference) == callable_keys::Resolution::Ambiguous {
                     let place = pkg.map_or_else(String::new, |p| format!(" in package `{p}`"));
                     diagnostics.push(CheckDiagnostic {
                         code: "E0319",
                         severity: "error",
                         symbol: decl.sig.name.clone(),
                         message: format!(
-                            "ambiguous reference to `{name}`{place}: several receiverless impl \
-                             functions are named `{name}`; name one by its path \
-                             (`Type::{name}`), and rename any local of that name"
+                            "ambiguous reference to `{reference}`{place}: it names no single \
+                             function (several receiverless functions or spec declarations \
+                             share the name, or the path names none of them); name one by its \
+                             own path, and rename any local of that name"
                         ),
                         span: target.span,
                     });

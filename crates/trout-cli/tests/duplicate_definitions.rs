@@ -71,7 +71,7 @@ fn a_call_of_an_unimplemented_spec_function_never_builds_another_body() {
             );
             assert!(!stdout.contains("-7"), "{label} {args:?}: {stdout}");
             assert!(
-                stderr.contains("`pol::f` is declared by a spec"),
+                stderr.contains("`pol::f` is not defined in the build"),
                 "{label} {args:?}: {stderr}"
             );
         }
@@ -114,7 +114,7 @@ fn a_reference_to_an_unimplemented_declaration_never_reaches_an_unverified_body(
         );
         assert!(!run.status.success(), "{label}: ran\n{out}{err}");
         assert!(!out.contains("-7"), "{label}: {out}");
-        assert!(err.contains("is declared by a spec"), "{label}: {err}");
+        assert!(err.contains("E0319"), "{label}: {err}");
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(file.with_extension("cache"));
     }
@@ -166,6 +166,107 @@ fn a_trusted_dependencys_reference_to_an_unimplemented_declaration_is_refused() 
     );
     assert!(!run.status.success(), "ran\n{out}{err}");
     assert!(!out.contains("-7"), "{out}");
-    assert!(err.contains("is declared by a spec"), "{err}");
+    assert!(err.contains("E0319"), "{err}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+fn write_tmp(label: &str, src: &str) -> PathBuf {
+    let file = std::env::temp_dir().join(format!("trout_r2_{label}_{}.tr", std::process::id()));
+    std::fs::write(&file, src).unwrap();
+    file
+}
+
+fn cleanup(file: &PathBuf) {
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_dir_all(file.with_extension("cache"));
+}
+
+/// Two specs declare `f` and an `@unverified` impl of one defines it: a bare `f(1)` names
+/// no single function, whichever spec comes first. It is refused (E0319), never built,
+/// and never proven through either declaration.
+#[test]
+fn a_bare_name_two_specs_declare_is_refused_in_either_order() {
+    let q = "spec q {\n    pub fn f(x: i64) -> i64\n}\n\n";
+    let pol =
+        "spec pol {\n    pub fn f(x: i64) -> i64\n      req x >= 1\n      ens ret >= 1\n}\n\n";
+    let rest = "struct S {\n    v: i64,\n}\n\n\
+        impl q for S {\n    @unverified\n    pub fn f(x: i64) -> i64 {\n        0 - 7\n    }\n}\n\n\
+        pub fn caller() -> i64\n  ens ret >= 1\n{\n    f(1)\n}\n\n\
+        fn main() -> i64 ! IO {\n    println(caller())\n    0\n}\n";
+    for (label, specs) in [
+        ("q_first", format!("{q}{pol}")),
+        ("pol_first", format!("{pol}{q}")),
+    ] {
+        let file = write_tmp(label, &format!("{specs}{rest}"));
+        let check = trout(&["check"], &file);
+        let err = String::from_utf8_lossy(&check.stdout).into_owned()
+            + &String::from_utf8_lossy(&check.stderr);
+        assert!(!check.status.success(), "{label}: check passed\n{err}");
+        assert!(
+            err.contains("E0319") && err.contains("ambiguous reference to `f`"),
+            "{label}: {err}"
+        );
+        let verify = trout(&["verify"], &file);
+        let out = String::from_utf8_lossy(&verify.stdout);
+        assert!(!out.contains("caller -> proven"), "{label}: {out}");
+        for args in [&["build"][..], &["run", "--allow-unverified"]] {
+            let run = trout(args, &file);
+            assert!(!run.status.success(), "{label} {args:?}: built");
+            assert!(
+                !String::from_utf8_lossy(&run.stdout).contains("-7"),
+                "{label} {args:?}"
+            );
+        }
+        cleanup(&file);
+    }
+}
+
+/// A top-level `f` owns its bare name even when it is not lowered: a static `T::f` never
+/// takes it, so a pure caller proven against the top-level `f` never runs `T::f`'s IO body.
+#[test]
+fn a_top_level_function_owns_its_bare_name_in_the_build() {
+    let src = "struct T {\n    v: i64,\n}\n\n\
+        impl T {\n    pub fn f(x: i64) -> i64 ! IO {\n        println(4242)\n        0 - 7\n    }\n}\n\n\
+        pub fn f(x: i64) -> String\n  req x >= 1\n{\n    \"ok\"\n}\n\n\
+        pub fn caller() -> i64\n  ens ret >= 1\n{\n    let s = f(1)\n    1\n}\n\n\
+        fn main() -> i64 ! IO {\n    println(caller())\n    0\n}\n";
+    let file = write_tmp("free3", src);
+    let verify = assert_ok(&trout(&["verify"], &file), "verify");
+    assert!(verify.contains("caller -> proven"), "{verify}");
+    for args in [
+        &["run"][..],
+        &["run", "--release"],
+        &["run", "--allow-unverified"],
+    ] {
+        let run = trout(args, &file);
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(!out.contains("4242"), "{args:?}: ran `T::f`'s body:\n{out}");
+    }
+    cleanup(&file);
+}
+
+/// An `@unverified` member of an impl of the spec itself is trusted with the spec's
+/// contract (that is what `@unverified` means): `pol::f(1)` verifies against it, and
+/// `--strict` refuses the call (V0301).
+#[test]
+fn an_unverified_member_of_the_specs_own_impl_keeps_its_contract() {
+    let src = "spec pol {\n    pub fn f(x: i64) -> i64\n      req x >= 1\n      ens ret >= 1\n}\n\n\
+        struct S {\n    v: i64,\n}\n\n\
+        impl pol for S {\n    @unverified\n    pub fn f(x: i64) -> i64 {\n        1\n    }\n}\n\n\
+        pub fn caller() -> i64\n  ens ret >= 1\n{\n    pol::f(1)\n}\n\n\
+        fn main() -> i64 ! IO {\n    println(caller())\n    0\n}\n";
+    let file = write_tmp("spec_own_impl", src);
+    let verify = trout(&["verify"], &file);
+    let out = String::from_utf8_lossy(&verify.stdout).into_owned();
+    assert!(out.contains("caller -> proven"), "{out}");
+    let strict = trout(&["verify", "--strict"], &file);
+    let all = String::from_utf8_lossy(&strict.stdout).into_owned()
+        + &String::from_utf8_lossy(&strict.stderr);
+    assert!(!strict.status.success(), "{all}");
+    assert!(all.contains("V0301"), "{all}");
+    assert_eq!(
+        assert_ok(&trout(&["run", "--allow-unverified"], &file), "run"),
+        "1\n"
+    );
+    cleanup(&file);
 }

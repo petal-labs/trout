@@ -113,18 +113,19 @@ fn receiverless_functions_with_one_call_path_are_refused() {
     );
 }
 
-/// `S::new` for the receiverless `new` of `impl Make for S` is not its call path
-/// (`Make::new`), so it resolves by the bare name, which must then be its alone.
+/// A receiverless function of `impl Make for S` is called by its own spellings (`Make::new`,
+/// `S::new`), so it may share its name with another type's static or a top-level function;
+/// only a bare reference several of them could mean is refused (`ambiguous reference`).
 #[test]
-fn a_spec_impl_receiverless_function_sharing_its_name_is_refused() {
+fn a_spec_impl_receiverless_function_sharing_its_name_is_accepted() {
     let spec = "struct S {\n    v: i64,\n}\n\nstruct T {\n    v: i64,\n}\n\n\
         spec Make {\n    pub fn new() -> i64\n}\n\n\
         impl Make for S {\n    pub fn new() -> i64 {\n        1\n    }\n}\n\n";
-    assert_duplicate(
-        &format!("{spec}impl T {{\n    fn new() -> i64 {{\n        2\n    }}\n}}\n"),
-        "new",
-    );
-    assert_duplicate(&format!("{spec}fn new() -> i64 {{\n    2\n}}\n"), "new");
+    let calls = "fn calls() -> i64 {\n    S::new() + Make::new() + T::new()\n}\n";
+    assert_accepted(&format!(
+        "{spec}impl T {{\n    fn new() -> i64 {{\n        2\n    }}\n}}\n{calls}"
+    ));
+    assert_accepted(&format!("{spec}fn new() -> i64 {{\n    2\n}}\n"));
     assert_accepted(spec);
 }
 

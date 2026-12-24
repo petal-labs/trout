@@ -140,6 +140,8 @@ pub fn check_workspace_with_policy(
     let mut unverified_fns: BTreeSet<String> = BTreeSet::new();
     let mut approved_unverified_fns: BTreeSet<String> = BTreeSet::new();
     let mut fn_sigs: BTreeMap<String, FnSig> = BTreeMap::new();
+    // Top-level functions, and which of them are (approved) `@unverified`.
+    let mut free_fns: BTreeMap<String, (FnSig, bool, bool)> = BTreeMap::new();
     let mut struct_decls: Vec<StructDecl> = Vec::new();
 
     for file in files {
@@ -154,13 +156,9 @@ pub fn check_workspace_with_policy(
                     ghost_names.insert(f.sig.name.clone());
                 }
                 TopItemKind::Fn(f) => {
-                    if is_unverified {
-                        unverified_fns.insert(f.sig.name.clone());
-                        if is_dep && dep_pol.is_some_and(|d| d.trusted_unverified) {
-                            approved_unverified_fns.insert(f.sig.name.clone());
-                        }
-                    }
-                    fn_sigs.insert(f.sig.name.clone(), f.sig.clone());
+                    let approved =
+                        is_unverified && is_dep && dep_pol.is_some_and(|d| d.trusted_unverified);
+                    free_fns.insert(f.sig.name.clone(), (f.sig.clone(), is_unverified, approved));
                 }
                 TopItemKind::Struct(s) => {
                     struct_decls.push(s.clone());
@@ -176,7 +174,14 @@ pub fn check_workspace_with_policy(
                                 struct_decls.push(s.clone());
                             }
                             SpecMemberKind::FnSig(sig) => {
-                                fn_sigs.insert(sig.name.clone(), sig.clone());
+                                // A receiverless declaration is known by its call path; bare
+                                // names are resolved below.
+                                let key = if crate::callable_keys::has_receiver(sig) {
+                                    sig.name.clone()
+                                } else {
+                                    format!("{}::{}", prefix.replace('.', "::"), sig.name)
+                                };
+                                fn_sigs.insert(key, sig.clone());
                                 surface.push(build_surface_fn(&prefix, sig, true, false));
                                 if is_dep && let Some(dp) = dep_pol {
                                     check_dep_declared_effects(
@@ -207,27 +212,19 @@ pub fn check_workspace_with_policy(
                                 } else {
                                     f.sig.name.clone()
                                 };
-                                // A receiverless function is also known by the paths a call
-                                // names it by: its call path, and `Type::name` in an impl of a
-                                // spec for a type (E0319 keeps that bare name its own).
-                                let mut keys = vec![key];
-                                if !crate::callable_keys::has_receiver(&f.sig) {
-                                    keys.push(crate::callable_keys::static_call_path(
+                                // A receiverless function is known by the paths a call names
+                                // it by: its call path, and `Type::name` in an impl of a spec
+                                // for a type. Its bare name is resolved below.
+                                let keys = if crate::callable_keys::has_receiver(&f.sig) {
+                                    vec![key]
+                                } else {
+                                    std::iter::once(crate::callable_keys::static_call_path(
                                         imp,
                                         &f.sig.name,
-                                    ));
-                                    if let Some(TypeExpr {
-                                        kind: TypeKind::Named { path, .. },
-                                        ..
-                                    }) = &imp.for_type
-                                    {
-                                        keys.push(format!(
-                                            "{}::{}",
-                                            path.display_str().replace('.', "::"),
-                                            f.sig.name
-                                        ));
-                                    }
-                                }
+                                    ))
+                                    .chain(crate::callable_keys::type_call_path(imp, &f.sig.name))
+                                    .collect()
+                                };
                                 for key in keys {
                                     if m_unverified {
                                         unverified_fns.insert(key.clone());
@@ -330,6 +327,13 @@ pub fn check_workspace_with_policy(
         }
     }
 
+    resolve_callable_keys(
+        files,
+        &free_fns,
+        &mut fn_sigs,
+        &mut unverified_fns,
+        &mut approved_unverified_fns,
+    );
     crate::system_effects::check(files, &fn_sigs, &mut diagnostics);
     crate::test_refs::check(files, &mut diagnostics);
     crate::duplicates::check(files, &mut diagnostics);
@@ -638,6 +642,62 @@ fn check_dep_fn_capabilities(
     });
 }
 
+/// Keys every spelling the program uses for a receiverless callable (each bare name, and
+/// each path in a call or a function value) by the shared resolver
+/// ([`crate::callable_keys::CallableNames`]), so a lookup by that spelling finds the
+/// definition lowering and the verifier reach: the signature, and whether it is
+/// (approved) `@unverified`. An ambiguous spelling gets no entry (E0319 refuses it).
+fn resolve_callable_keys(
+    files: &[SourceFile],
+    free_fns: &BTreeMap<String, (FnSig, bool, bool)>,
+    fn_sigs: &mut BTreeMap<String, FnSig>,
+    unverified_fns: &mut BTreeSet<String>,
+    approved_unverified_fns: &mut BTreeSet<String>,
+) {
+    use crate::callable_keys::{CallableNames, Resolution};
+    let names = CallableNames::index(files);
+    let mut spellings: BTreeSet<String> = names.bare_names().map(str::to_owned).collect();
+    for decl in files.iter().flat_map(visit::functions) {
+        let mut scan = |e: &Expr| {
+            if let ExprKind::Path(p) = &e.kind {
+                spellings.insert(p.display_str());
+                spellings.insert(p.display_str().replace('.', "::"));
+            }
+        };
+        for c in &decl.sig.contracts {
+            visit::expr(&c.expr, &mut scan);
+        }
+        visit::block(&decl.body, &mut scan);
+    }
+    let set = |set: &mut BTreeSet<String>, key: &str, on: bool| {
+        if on {
+            set.insert(key.to_owned());
+        } else {
+            set.remove(key);
+        }
+    };
+    for spelling in spellings {
+        match names.resolve(&spelling) {
+            Resolution::Free(name) => {
+                let (sig, unverified, approved) = &free_fns[name];
+                fn_sigs.insert(spelling.clone(), sig.clone());
+                set(unverified_fns, &spelling, *unverified);
+                set(approved_unverified_fns, &spelling, *approved);
+            }
+            Resolution::Path(path) if path != spelling => {
+                if let Some(sig) = fn_sigs.get(path).cloned() {
+                    fn_sigs.insert(spelling.clone(), sig);
+                }
+                let unverified = unverified_fns.contains(path);
+                let approved = approved_unverified_fns.contains(path);
+                set(unverified_fns, &spelling, unverified);
+                set(approved_unverified_fns, &spelling, approved);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_fn_decl(
     qname: &str,
@@ -891,6 +951,7 @@ impl ValueType {
     }
 }
 
+#[derive(Clone)]
 struct CallDecl<'a> {
     sig: &'a FnSig,
     receiver: Option<TypeExpr>,
@@ -902,6 +963,7 @@ struct CallIndex<'a> {
     structs: BTreeMap<String, &'a StructDecl>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
+    names: crate::callable_keys::CallableNames,
 }
 
 impl<'a> CallIndex<'a> {
@@ -925,7 +987,20 @@ impl<'a> CallIndex<'a> {
                     }
                     for m in &i.members {
                         if let ImplMemberKind::Fn(f) = &m.kind {
-                            index.insert(&f.sig, Some(i));
+                            if crate::callable_keys::has_receiver(&f.sig) {
+                                index.insert(&f.sig, Some(i));
+                            } else {
+                                let decl = CallDecl {
+                                    sig: &f.sig,
+                                    receiver: None,
+                                };
+                                let path = crate::callable_keys::static_call_path(i, &f.sig.name);
+                                for key in std::iter::once(path)
+                                    .chain(crate::callable_keys::type_call_path(i, &f.sig.name))
+                                {
+                                    index.functions.entry(key).or_insert(decl.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -938,6 +1013,16 @@ impl<'a> CallIndex<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+        // A bare name means what the shared resolver says it means.
+        index.names = crate::callable_keys::CallableNames::index(files);
+        let names = &index.names;
+        for name in names.bare_names() {
+            if let crate::callable_keys::Resolution::Path(path) = names.resolve(name)
+                && let Some(decl) = index.functions.get(path).cloned()
+            {
+                index.functions.insert(name.to_owned(), decl);
             }
         }
         index
@@ -1117,7 +1202,14 @@ impl CallChecker<'_> {
         };
         let name = match &target.kind {
             ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
-            ExprKind::Path(p) => p.last_ident().to_owned(),
+            ExprKind::Path(p) => {
+                let path = p.display_str().replace('.', "::");
+                match self.index.names.resolve(&path) {
+                    crate::callable_keys::Resolution::Path(key) => key.to_owned(),
+                    crate::callable_keys::Resolution::NotCallable => p.last_ident().to_owned(),
+                    _ => return Ok(None),
+                }
+            }
             ExprKind::Field { name, .. } => match receiver {
                 Some(r) => format!("{}::{name}", r.name),
                 None => return Ok(None),

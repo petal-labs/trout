@@ -802,7 +802,8 @@ but its test items must not be `pub` (`E0177`). Every callable is defined once w
 a call or a verdict picks one definition by name, test code included (`E0319`): top-level
 functions, `trusted extern` functions, a type's members, and receiverless impl functions
 called by one path (`S::new` in two `impl S` blocks). Receiverless functions of one name on
-different types (`S::new`, `T::new`) are distinct, and a call by their shared bare name alone is refused. A test member that shadows a method would
+different types (`S::new`, `T::new`) are distinct. A reference that could mean several
+receiverless functions or spec declarations (a bare `new` they share) is refused. A test member that shadows a method would
 otherwise lend its unverified contract to callers of the method the build runs.
 
 ### Cache and state
@@ -902,7 +903,7 @@ refuse a directory name that is not a valid package name, and suggest a valid on
 | `E0178` | Verification needs cvc5 and none is installed. |
 | `E0179` | Grants are missing; the review and the `re-run with:` line follow. |
 | `E0318` | Non-test code references a test item, or a `spec` is marked as test code. |
-| `E0319` | A callable is defined more than once where one definition is picked by name (test code included): two functions or `trusted extern` functions of one name, an extern and a function of one name, two members of one type, two receiverless impl functions called by one path, or a receiverless function of a spec impl sharing its name. Receiverless functions of one name on different types are accepted. |
+| `E0319` | A callable is defined more than once where one definition is picked by name (test code included): two functions or `trusted extern` functions of one name, an extern and a function of one name, two members of one type, or two receiverless impl functions called by one path. It also refuses a reference that could mean several receiverless functions or spec declarations. Receiverless functions of one name on different types are accepted. |
 | `E0520` | The archive's tree hash, manifest name, version or edges differ from the record, or the archive manifest has a dependency that is not on the record's registry; at admission also a `[workspace]` table or a non-registry dev-dependency. |
 | `L0201` | A `vendor.toml` registry pin disagrees with `trout.lock`. |
 | `E0149` | An invalid package name, or a malformed grant flag. |

@@ -534,3 +534,24 @@ fn an_excluded_static_never_borrows_an_unimplemented_declarations_contract() {
         );
     }
 }
+
+/// Two specs declare `f`: a bare `f(1)` borrows neither declaration's contract, whichever
+/// comes first.
+#[test]
+fn a_bare_name_two_specs_declare_borrows_no_contract() {
+    let q = "spec q {\n    pub fn f(x: i64) -> i64\n}\n\n";
+    let pol =
+        "spec pol {\n    pub fn f(x: i64) -> i64\n      req x >= 1\n      ens ret >= 1\n}\n\n";
+    let rest = "struct S {\n    v: i64,\n}\n\n\
+        impl q for S {\n    @unverified\n    pub fn f(x: i64) -> i64 {\n        0 - 7\n    }\n}\n\n\
+        pub fn caller() -> i64\n  ens ret >= 1\n{\n    f(1)\n}\n";
+    for specs in [format!("{q}{pol}"), format!("{pol}{q}")] {
+        let reports = verify_workspace(
+            &[parse_source(&format!("{specs}{rest}")).unwrap()],
+            &[],
+            &VerifierPolicy::default(),
+        );
+        let caller = reports.iter().find(|r| r.symbol == "caller").unwrap();
+        assert!(!caller.overall.is_proven(), "{specs}\n{caller:?}");
+    }
+}

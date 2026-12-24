@@ -29,7 +29,7 @@
   - `trout vendor` vendors registry packages as signed metadata and archives only, under `vendor/registry/trout-public/`. `vendor.toml` stores their pins, which act as the lock when `trout.lock` has no entry. Vendoring stages under `target/`, and a failure leaves `trout.lock` and `vendor/` unchanged. `--offline` imports the vendored feed, never uses the network, and reports `revocations as of root <n> (expires <date>)`.
   - Package names and dependency aliases must be lowercase ASCII letters, digits, `-` and `_` (`E0149`). `trout new` and `trout init` refuse an invalid directory name and suggest a valid one.
   - Packages with registry dependencies can be published. The publish gates use the same acceptance and include registry dev-dependencies for the test gate. `trout registry admit` resolves them only from `--feed`, offline and with a fresh cache, and refuses an archive with a `[workspace]` table or a git or path dependency, dev-dependencies included (`E0520`). Exit 1 means rejected; exit 3 means an index or infrastructure fault.
-  - A callable may be defined only once where a call or a verdict picks one definition by name, test code included (`E0319`). Receiverless functions of one name on different types (`S::new`, `T::new`) are distinct.
+  - A callable may be defined only once where a call or a verdict picks one definition by name, test code included (`E0319`). Receiverless functions of one name on different types (`S::new`, `T::new`) are distinct. A reference that could mean several of them, or several spec declarations, is refused.
   - New diagnostic codes: `E0170`–`E0179`, `E0318` and `E0319`.
 
 - **Phase 18 — Async Effect Polymorphism (`!E + Async`) & Cross-OS Binary Linking (see [docs/spec-v0.3.md](docs/spec-v0.3.md)):**

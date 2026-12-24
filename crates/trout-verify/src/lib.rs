@@ -132,36 +132,24 @@ struct Callees<'a> {
     direct: BTreeMap<String, Callee<'a>>,
     methods: BTreeMap<String, Callee<'a>>,
     records: BTreeMap<String, &'a StructDecl>,
-    /// Call paths of receiverless impl functions that are not callees (`@unverified` or
-    /// test code): a call by one of these has no contract, never another function's.
-    excluded: std::collections::BTreeSet<String>,
-    /// Bare names shared by several receiverless impl functions and no top-level
-    /// function, and bare names of top-level functions that are not callees
-    /// (`@unverified` or test code): a call by one of these names no definition whose
-    /// contract may be used.
-    ambiguous: std::collections::BTreeSet<String>,
+    /// Verified top-level functions by name.
+    free: BTreeMap<String, Callee<'a>>,
+    /// The resolver lowering and the checker share, over every file (test code included).
+    names: trout_check::callable_keys::CallableNames,
 }
 
 impl<'a> Callees<'a> {
-    // MIR accepts both bare static members and paths ending in a function name.
-    // Keep exact paths distinct and use the bare binding only as a fallback, and only when
-    // it names one definition: a path of an excluded function, or a bare name several
-    // functions share, resolves to nothing rather than to another function's contract.
+    // A reference resolves as lowering resolves it: to the top-level function that owns a
+    // bare name, else to the one candidate it names (a spec's declaration or the verified
+    // impl defining it, or an impl's static). An excluded function (`@unverified` or test
+    // code) has no entry, so a call that reaches one has no contract, never another's.
     fn get(&self, name: &str) -> Option<&Callee<'a>> {
-        let Some((_, leaf)) = name.rsplit_once("::") else {
-            return if self.ambiguous.contains(name) {
-                None
-            } else {
-                self.direct.get(name)
-            };
-        };
-        if let Some(callee) = self.direct.get(name) {
-            return Some(callee);
+        use trout_check::callable_keys::Resolution;
+        match self.names.resolve(name) {
+            Resolution::Free(n) => self.free.get(n),
+            Resolution::Path(p) => self.direct.get(p),
+            Resolution::Ambiguous | Resolution::NotCallable => None,
         }
-        if self.excluded.contains(name) || self.ambiguous.contains(leaf) {
-            return None;
-        }
-        self.direct.get(leaf)
     }
 }
 
@@ -187,15 +175,16 @@ impl<'a> Contracts<'a> {
                 for m in &sp.members {
                     if let SpecMemberKind::FnSig(sig) = &m.kind {
                         specs.insert(member_key(&sp.path, &sig.name), sig);
-                        // Keep bare references to declarations in interface-only files.
-                        specs.insert(sig.name.clone(), sig);
                     }
                 }
             }
         }
 
         // A declaration alone still imposes obligations on its callers.
-        let mut callees = Callees::default();
+        let mut callees = Callees {
+            names: trout_check::callable_keys::CallableNames::index(all_files),
+            ..Callees::default()
+        };
         for (name, &sig) in &specs {
             if !matches!(sig.params.first(), Some(Param::Receiver { .. })) {
                 callees.direct.insert(
@@ -261,7 +250,6 @@ impl<'a> Contracts<'a> {
                                     .insert(format!("{ty}::{}", sig.name), callee);
                             } else {
                                 callees.direct.insert(qname, callee);
-                                callees.direct.insert(sig.name.clone(), callee);
                             }
                         }
                     }
@@ -269,47 +257,7 @@ impl<'a> Contracts<'a> {
                 _ => {}
             }
         }
-        let mut statics: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut excluded_names = std::collections::BTreeSet::new();
-        for imp in all_files
-            .iter()
-            .flat_map(|f| &f.items)
-            .filter_map(|i| match &i.kind {
-                TopItemKind::Impl(imp) => Some(imp),
-                _ => None,
-            })
-        {
-            for m in &imp.members {
-                if let ImplMemberKind::Fn(f) = &m.kind
-                    && !matches!(f.sig.params.first(), Some(Param::Receiver { .. }))
-                {
-                    let path = member_key(&imp.path, &f.sig.name);
-                    if !callees.direct.contains_key(&path) {
-                        callees.excluded.insert(path);
-                        excluded_names.insert(f.sig.name.clone());
-                    }
-                    *statics.entry(f.sig.name.as_str()).or_default() += 1;
-                }
-            }
-        }
-        callees.ambiguous = statics
-            .into_iter()
-            .filter(|(name, n)| *n > 1 && !free.contains_key(*name))
-            .map(|(name, _)| name.to_string())
-            .collect();
-        // A bare name an excluded receiverless function has (and no free function owns)
-        // reaches that body in a build, so it never borrows a spec declaration's contract.
-        callees
-            .ambiguous
-            .extend(excluded_names.into_iter().filter(|n| !free.contains_key(n)));
-        for item in all_files.iter().flat_map(|f| &f.items) {
-            if let TopItemKind::Fn(f) = &item.kind
-                && !free.contains_key(&f.sig.name)
-            {
-                callees.ambiguous.insert(f.sig.name.clone());
-            }
-        }
-        callees.direct.extend(free);
+        callees.free = free;
         Self { specs, callees }
     }
 }

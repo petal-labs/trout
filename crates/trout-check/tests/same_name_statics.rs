@@ -77,7 +77,8 @@ fn a_shared_name_passed_as_a_value_is_refused() {
         assert!(
             diags
                 .iter()
-                .any(|(c, m)| *c == "E0319" && m.contains("ambiguous reference to `new`")),
+                .any(|(c, m)| *c == "E0319"
+                    && m.contains(&format!("ambiguous reference to `{arg}`"))),
             "{arg}: {diags:?}"
         );
     }
@@ -100,7 +101,7 @@ fn a_methods_type_path_is_not_an_exact_receiverless_path() {
     assert!(
         diags
             .iter()
-            .any(|(c, m)| *c == "E0319" && m.contains("ambiguous reference to `new`")),
+            .any(|(c, m)| *c == "E0319" && m.contains("ambiguous reference to `U::new`")),
         "{diags:?}"
     );
 }

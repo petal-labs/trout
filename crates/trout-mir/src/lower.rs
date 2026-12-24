@@ -28,6 +28,7 @@ use crate::{
     MirTerminator, MirType, NoAliasJustification,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use trout_check::callable_keys::{CallableNames, Resolution};
 use trout_check::checker::{cannot_infer, explicit_bindings, infer_type_arguments};
 use trout_syntax::ast::*;
 
@@ -255,12 +256,8 @@ struct WorkspaceIndex {
     extern_fns: BTreeMap<String, FnSig>,
     fns: BTreeMap<String, FnTemplate>,
     qualified_fns: BTreeMap<String, String>,
-    /// Call paths (`Spec::name`) of the receiverless functions specs declare. A call by one
-    /// that no impl defines is refused, never resolved by its last segment to some other
-    /// function whose body was not checked against the declaration.
-    spec_fn_paths: BTreeSet<String>,
-    /// Names of the top-level functions in the build.
-    free_fns: BTreeSet<String>,
+    /// Bare-name and partial-path resolution, shared with the checker and the verifier.
+    names: CallableNames,
     methods: BTreeMap<(String, String), String>,
     variant_to_enum: BTreeMap<String, String>,
     mono_queue: VecDeque<MonoInstanceKey>,
@@ -285,8 +282,7 @@ impl WorkspaceIndex {
             extern_fns: BTreeMap::new(),
             fns: BTreeMap::new(),
             qualified_fns: BTreeMap::new(),
-            spec_fn_paths: BTreeSet::new(),
-            free_fns: BTreeSet::new(),
+            names: CallableNames::index(files),
             methods: BTreeMap::new(),
             variant_to_enum: BTreeMap::new(),
             mono_queue: VecDeque::new(),
@@ -343,13 +339,6 @@ impl WorkspaceIndex {
                                 {
                                     method_sigs.push(sig.clone());
                                 }
-                                SpecMemberKind::FnSig(sig) => {
-                                    idx.spec_fn_paths.insert(format!(
-                                        "{}::{}",
-                                        sp.path.display_str().replace('.', "::"),
-                                        sig.name
-                                    ));
-                                }
                                 _ => {}
                             }
                         }
@@ -371,7 +360,6 @@ impl WorkspaceIndex {
                 }
                 match &item.kind {
                     TopItemKind::Fn(decl) => {
-                        idx.free_fns.insert(decl.sig.name.clone());
                         let export = format!("trout_{}", decl.sig.name);
                         if !specialized_exports.contains(&export) && is_general_lowerable(decl) {
                             let proven = *proven_symbols.get(&decl.sig.name).unwrap_or(&false);
@@ -461,10 +449,11 @@ impl WorkspaceIndex {
         }
 
         // Keep the existing bare export where possible. A qualified call must
-        // reach the body whose contract was checked even when names overlap.
+        // reach the body whose contract was checked even when names overlap, and a
+        // top-level function's name is its own even when it is not lowered.
         for (i, (call_path, t)) in statics.into_iter().rev().enumerate() {
             let mut key = t.decl.sig.name.clone();
-            if idx.fns.contains_key(&key) {
+            if idx.fns.contains_key(&key) || idx.names.is_free(&key) {
                 // A dot keeps internal symbols outside the source identifier space.
                 key = format!("static.{i}.{key}");
             }
@@ -534,47 +523,42 @@ impl WorkspaceIndex {
         idx
     }
 
-    fn function_key<'a>(&'a self, path: &'a Path) -> Result<&'a str, LowerError> {
-        let shown = path.display_str();
-        match self.qualified_fns.get(&shown) {
-            Some(key) => Ok(key),
-            None if self.spec_fn_paths.contains(&shown) => Err(err(format!(
-                "`{shown}` is declared by a spec, but no impl in the build defines it; \
-                 implement it in an impl of the spec (a declaration alone cannot be called)"
-            ))),
-            None => self.bare_key(path.last_ident(), &shown),
-        }
+    fn function_key(&self, path: &Path) -> Result<String, LowerError> {
+        self.callable_key(&path.display_str())
     }
 
-    /// The function key a reference by bare name (or by a path's last segment) reaches.
-    /// When a spec declares a receiverless function of that name, the reference may only
-    /// reach a free function or an impl of a spec declaring it: any other body (a renamed
-    /// or `@unverified` impl's) was never checked against the declaration the verifier
-    /// may have used for the call, so the reference is refused.
-    fn bare_key<'a>(&self, name: &'a str, shown: &str) -> Result<&'a str, LowerError> {
-        if self.free_fns.contains(name) {
-            return Ok(name);
+    /// The function key a reference (a bare name or a path) reaches, by the resolver the
+    /// checker and the verifier share ([`CallableNames`]): the top-level function that owns
+    /// a bare name, else the one candidate the reference names, defined in this build. A
+    /// reference with several candidates, or to a declaration or test code the build does
+    /// not define, is refused rather than resolved to some other body.
+    fn callable_key(&self, reference: &str) -> Result<String, LowerError> {
+        // A static's internal key (`static.{i}.name`) is already resolved.
+        if reference.starts_with("static.") && self.fns.contains_key(reference) {
+            return Ok(reference.to_owned());
         }
-        let mut declared = self
-            .spec_fn_paths
-            .iter()
-            .filter(|p| p.rsplit_once("::").is_some_and(|(_, leaf)| leaf == name))
-            .peekable();
-        if declared.peek().is_none() {
-            return Ok(name);
+        match self.names.resolve(reference) {
+            Resolution::Free(name) => Ok(name.to_owned()),
+            Resolution::Path(path) => self.qualified_fns.get(path).cloned().ok_or_else(|| {
+                let named = if path == reference {
+                    format!("`{path}`")
+                } else {
+                    format!("`{reference}` (`{path}`)")
+                };
+                err(format!(
+                    "{named} is not defined in the build: it is a spec declaration without an \
+                     impl, or test code"
+                ))
+            }),
+            Resolution::Ambiguous => Err(err(format!(
+                "ambiguous reference `{reference}`: it names no single function; name one by \
+                 its own path"
+            ))),
+            Resolution::NotCallable => Ok(reference
+                .rsplit_once("::")
+                .map_or(reference, |(_, leaf)| leaf)
+                .to_owned()),
         }
-        if declared.any(|p| self.qualified_fns.get(p).is_some_and(|k| k == name)) {
-            return Ok(name);
-        }
-        let shown = if shown == name {
-            format!("`{name}`")
-        } else {
-            format!("`{shown}` (`{name}`)")
-        };
-        Err(err(format!(
-            "{shown} is declared by a spec, but this reference would reach a function that \
-             is no impl of that spec; name the function by its own path (`Type::{name}`)"
-        )))
     }
 
     fn dyn_implementors(&self, spec_name: &str) -> Vec<String> {
@@ -4119,15 +4103,12 @@ impl<'a> FnLowerer<'a> {
 
         // 3. Direct or generic function call (`foo(a, b)` or `foo[f64, !Async](a, b)`)
         let (fn_name, explicit_targs) = match &callee.kind {
-            ExprKind::Ident(n) if self.index.fns.contains_key(n) => {
-                (self.index.bare_key(n, n)?.to_owned(), Vec::new())
-            }
-            ExprKind::Ident(n) => (n.clone(), Vec::new()),
-            ExprKind::Path(p) => (self.index.function_key(p)?.to_owned(), Vec::new()),
+            ExprKind::Ident(n) => (self.index.callable_key(n)?, Vec::new()),
+            ExprKind::Path(p) => (self.index.function_key(p)?, Vec::new()),
             ExprKind::Bracket { target, items } => {
                 let name = match &target.kind {
-                    ExprKind::Ident(n) => n.clone(),
-                    ExprKind::Path(p) => self.index.function_key(p)?.to_owned(),
+                    ExprKind::Ident(n) => self.index.callable_key(n)?,
+                    ExprKind::Path(p) => self.index.function_key(p)?,
                     _ => return Err(err("unsupported generic callee target")),
                 };
                 (name, self.type_arguments(items)?)
@@ -4242,21 +4223,23 @@ impl<'a> FnLowerer<'a> {
                     ExprKind::Ident(cname) if self.closures.contains_key(cname) => {
                         closure_bindings.insert(name.clone(), self.closures[cname].clone());
                     }
-                    ExprKind::Ident(fname) if self.index.fns.contains_key(fname) => {
-                        let key = self.index.bare_key(fname, fname)?;
+                    ExprKind::Ident(fname)
+                        if self.index.fns.contains_key(fname)
+                            || self.index.names.resolve(fname) != Resolution::NotCallable =>
+                    {
+                        let key = self.index.callable_key(fname)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(key, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
                     }
                     ExprKind::Path(p)
-                        if self.index.function_key(p).is_err()
-                            || self
-                                .index
-                                .function_key(p)
-                                .is_ok_and(|k| self.index.fns.contains_key(k)) =>
+                        if self
+                            .index
+                            .function_key(p)
+                            .map_or(true, |k| self.index.fns.contains_key(&k)) =>
                     {
                         let key = self.index.function_key(p)?;
                         closure_bindings
-                            .insert(name.clone(), self.closure_from_fn_ref(key, a.span)?);
+                            .insert(name.clone(), self.closure_from_fn_ref(&key, a.span)?);
                     }
                     _ => {
                         return Err(err(format!(
@@ -4728,11 +4711,11 @@ impl<'a> FnLowerer<'a> {
             ExprKind::StringLit(_) => Some(ResolvedTy::Str),
             ExprKind::Call { callee, .. } => {
                 let name = match &callee.kind {
-                    ExprKind::Ident(name) => name,
+                    ExprKind::Ident(name) => self.index.callable_key(name).ok()?,
                     ExprKind::Path(path) => self.index.function_key(path).ok()?,
                     _ => return None,
                 };
-                let sig = &self.index.fns.get(name)?.decl.sig;
+                let sig = &self.index.fns.get(&name)?.decl.sig;
                 self.index
                     .resolve_type(sig.ret_type.as_ref()?, &BTreeMap::new())
                     .ok()
