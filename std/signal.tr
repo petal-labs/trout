@@ -1,0 +1,40 @@
+use std::io
+
+pub enum Signal {
+    Interrupt,
+    Terminate,
+    Hangup,
+}
+
+pub enum SignalError {
+    Unsupported,
+    Failed(io::ErrorKind),
+}
+
+fn code(sig: Signal) -> i64 {
+    match sig {
+        Interrupt => 0,
+        Terminate => 1,
+        Hangup => 2,
+    }
+}
+
+fn result(status: i64) -> Result[bool, SignalError] {
+    if status == -4 {
+        Err(Unsupported)
+    } else if status < 0 {
+        Err(Failed(io::error_kind_from_code(status)))
+    } else {
+        Ok(true)
+    }
+}
+
+// Register before announcing readiness to another process. An arriving signal
+// stays pending until a waiter consumes it.
+pub fn listen(sig: Signal) -> Result[bool, SignalError] ! Process {
+    result(core::signal_listen("", code(sig)))
+}
+
+pub fn wait(sig: Signal) -> Result[bool, SignalError] ! Async, Process {
+    result(core::signal_wait("", code(sig)))
+}

@@ -156,7 +156,12 @@ impl SimRuntime {
     }
 
     pub fn now_ms(&self) -> u64 {
-        self.files.services.now_ms
+        self.files
+            .services
+            .virtual_time
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
     }
 
     pub fn configure_endpoint(&mut self, path: impl Into<String>, rule: SimEndpointRule) {
@@ -219,7 +224,11 @@ impl SimRuntime {
             let Some(t) = next_t else {
                 break Err(FetchErr::DeadlineExceeded);
             };
-            self.files.services.now_ms = self.now_ms().max(t);
+            self.files.services.virtual_time = self
+                .files
+                .services
+                .virtual_time
+                .max(std::time::Duration::from_millis(t));
 
             // Deterministic poll order: lowest spawn_id (0 = prof, 1 = mem) breaks ties!
             self.step_child(
@@ -437,7 +446,11 @@ impl SimRuntime {
             let Some(t) = next_t else {
                 break Err(-104);
             };
-            self.files.services.now_ms = self.now_ms().max(t);
+            self.files.services.virtual_time = self
+                .files
+                .services
+                .virtual_time
+                .max(std::time::Duration::from_millis(t));
 
             let mut completed: Option<Result<i64, i64>> = None;
             for i in 0..2 {

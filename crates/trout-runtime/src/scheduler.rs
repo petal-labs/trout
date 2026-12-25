@@ -1,10 +1,10 @@
 //! Guards and readiness for the two children of a native structured join.
 use crate::{TaskPool, services::Services, standard_io::Op};
-use std::{collections::BTreeSet, io};
+use std::{collections::BTreeSet, io, time::Duration};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Wait {
-    pub deadline: i64,
+    pub deadline: Duration,
     pub op: Op,
     pub id: i64,
     pub pending_socket: Option<i64>,
@@ -19,7 +19,7 @@ impl Wait {
 
     fn source(self) -> Option<(i64, bool)> {
         match self.op {
-            Op::ClockSleep | Op::NetResolve => None,
+            Op::ClockSleep | Op::ClockSleepNs | Op::NetResolve | Op::SignalWait => None,
             Op::NetConnect => self.pending_socket.map(|id| (id, true)),
             // Once TCP is accepted, wait on the new connection for the handshake.
             Op::TlsAccept => Some((self.pending_socket.unwrap_or(self.id), false)),
@@ -100,7 +100,7 @@ impl Services {
                 .filter_map(|w| w.source())
                 .any(|(id, write)| self.net.ready(id, write))
             {
-                self.now_ms = self.now_ms.max(deadline as u64);
+                self.virtual_time = self.virtual_time.max(deadline);
             }
             return Ok(());
         }
@@ -112,14 +112,30 @@ impl Services {
         self.wait_for_host(waits, deadline)
     }
     #[cfg(not(target_family = "wasm"))]
-    fn wait_for_host(&self, waits: &[Wait], deadline: i64) -> io::Result<()> {
+    fn wait_for_host(&self, waits: &[Wait], deadline: Duration) -> io::Result<()> {
         use crate::reactor::Reactor;
         use mio::Interest;
-        use std::{
-            collections::BTreeMap,
-            time::{Duration, Instant},
-        };
+        use std::{collections::BTreeMap, time::Instant};
+        let remaining =
+            deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?);
+        if waits
+            .iter()
+            .all(|w| matches!(w.op, Op::ClockSleep | Op::ClockSleepNs))
+        {
+            // A timer-only wait need not round up to the OS poller's millisecond timeout.
+            std::thread::sleep(remaining);
+            return Ok(());
+        }
         let mut reactor = Reactor::new()?;
+        #[cfg(unix)]
+        for id in waits
+            .iter()
+            .filter(|w| w.op == Op::SignalWait)
+            .map(|w| w.id)
+            .collect::<BTreeSet<_>>()
+        {
+            self.signals.register(&reactor, id)?;
+        }
         let mut interests = BTreeMap::<i64, Interest>::new();
         for (id, write) in waits.iter().filter_map(|w| w.source()) {
             // Handshake and record reads may also need to flush a TLS flight.
@@ -136,9 +152,13 @@ impl Services {
         for (id, interest) in interests {
             self.net.register(&reactor, id, interest)?;
         }
-        let ms = deadline.saturating_sub(self.millis()).max(0) as u64;
+        if deadline == Duration::MAX {
+            return reactor.poll_until(None);
+        }
         let end = Instant::now()
-            .checked_add(Duration::from_millis(ms))
+            .checked_add(
+                deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?),
+            )
             .ok_or(io::ErrorKind::InvalidInput)?;
         reactor.wait(end)
     }
@@ -220,11 +240,11 @@ mod tests {
         let mut s = Services::seeded(8);
         assert_eq!(s.schedule(Op::ScopeBegin, 1), -1);
         assert_eq!(s.schedule(Op::ScopeBegin, 2), 0);
-        assert_eq!(s.sleep(6), IO_PENDING);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 6, 0), IO_PENDING);
         assert_eq!(s.schedule(Op::ScopeEnd, 0), -1);
         assert_eq!(s.schedule(Op::ScopeCancel, 0), 0);
         assert_eq!(s.schedule(Op::ScopeEnd, 0), 0);
-        assert_eq!(s.now_ms, 0);
+        assert_eq!(s.virtual_time, Duration::ZERO);
     }
 
     #[test]

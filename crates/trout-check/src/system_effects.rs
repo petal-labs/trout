@@ -7,21 +7,40 @@ fn name(e: &Expr) -> Option<String> {
     match &e.kind {
         ExprKind::Ident(n) | ExprKind::Field { name: n, .. } => Some(n.clone()),
         ExprKind::Path(p) => Some(p.display_str()),
-        ExprKind::Bracket { target, .. } => name(target),
+        ExprKind::Bracket { target, .. } | ExprKind::Grouped(target) => name(target),
         _ => None,
     }
 }
 pub(super) fn is_system_effect(n: &str) -> bool {
     matches!(
         n,
-        "FS" | "IO" | "Env" | "FFI" | "Clock" | "Rand" | "Net" | "Async"
+        "FS" | "IO" | "Env" | "FFI" | "Clock" | "Rand" | "Net" | "Async" | "Process"
     )
 }
 fn system(n: &str) -> bool {
     is_system_effect(n)
 }
+
+// The module linker reserves std__ names. These calls have a defined,
+// host-independent simulator result: Unsupported for env, false for TTY.
+fn simulated_probe(n: &str) -> Option<&'static str> {
+    match n {
+        "std__env__vars"
+        | "std__env__set_var"
+        | "std__env__remove_var"
+        | "std__env__set_current_dir"
+        | "std__env__current_exe"
+        | "std__env__temp_dir"
+        | "std__env__home_dir" => Some("Env"),
+        "std__io__is_tty_stdin" | "std__io__is_tty_stdout" | "std__io__is_tty_stderr" => Some("IO"),
+        _ => None,
+    }
+}
 pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
     match n {
+        "core::env_set_dir" => &["Env", "FS"],
+        "core::signal_listen" => &["Process"],
+        "core::signal_wait" => &["Process", "Async"],
         "core::net_tls_system" => &["Net", "FS", "Env"],
         "core::net_tls_cert_file"
         | "core::net_tls_mutual_root_file"
@@ -34,7 +53,8 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         | "core::net_tls_close"
         | "core::net_peek"
         | "core::net_resolve" => &["Async", "Net"],
-        "core::clock_sleep" => &["Clock", "Async"],
+        "core::clock_sleep" | "core::clock_sleep_ns" => &["Clock", "Async"],
+        n if n.starts_with("core::process_") => &["Process"],
         "println" => &["IO"],
         n if n.starts_with("core::clock_") => &["Clock"],
         n if n.starts_with("core::rand_") => &["Rand"],
@@ -162,10 +182,17 @@ fn collect_async_closure_vars(blk: &Block, sigs: &CallableSigs, out: &mut BTreeS
 }
 pub(super) fn check(
     files: &[SourceFile],
+    policy: &crate::pkg::PackagePolicy,
     sigs: &CallableSigs,
     resolved_call_effects: &HashMap<(usize, Span), ResolvedCallEffects>,
     out: &mut Vec<CheckDiagnostic>,
 ) {
+    let probes: HashMap<_, _> = files
+        .iter()
+        .filter(|file| file.bundled_std)
+        .flat_map(visit::functions)
+        .filter_map(|f| Some((f.sig.name.as_str(), simulated_probe(&f.sig.name)?)))
+        .collect();
     let mut externs = BTreeSet::new();
     for item in files.iter().flat_map(|f| &f.items) {
         if let TopItemKind::ExternBlock(b) = &item.kind {
@@ -173,6 +200,25 @@ pub(super) fn check(
         }
     }
     for (file_idx, file) in files.iter().enumerate() {
+        // Constants are expanded at each use. Contracts and invariants may also execute.
+        // These contexts have no effect signature, even when their package holds a grant.
+        super::declaration_exprs::walk(file, |_| false, false, &mut |owner, e| {
+            let call = match &e.kind {
+                ExprKind::Call { callee, .. } => sigs.callee(callee),
+                _ => sigs.value(e),
+            };
+            let intrinsic = matches!(&e.kind, ExprKind::Path(p) if host_effects(&p.display_str()).contains(&"Process"));
+            if intrinsic || call.is_some_and(|s| s.effects.iter().any(|eff| eff.name == "Process"))
+            {
+                out.push(CheckDiagnostic {
+                    code: "E0316",
+                    severity: "error",
+                    symbol: owner.into(),
+                    message: "Process operations are unavailable in constants and contracts".into(),
+                    span: e.span,
+                });
+            }
+        });
         let simulations: BTreeSet<_> = file
             .items
             .iter()
@@ -204,17 +250,35 @@ pub(super) fn check(
                     span,
                 })
             };
-            for e in &f.sig.effects {
-                if sim && matches!(e.name.as_str(), "Env" | "IO" | "FFI") {
-                    report(
-                        "E0316",
-                        format!("{} needs an explicit simulator mock", e.name),
-                        e.span,
-                    );
-                }
+            // Even a root package must opt in before it may start arbitrary programs.
+            // Linked standard modules supply implementations; their callers carry the effect.
+            if !file.bundled_std
+                && allowed.contains("Process")
+                && !policy.allows_process(file.package_id.as_deref())
+            {
+                report(
+                    "E0317",
+                    "the root trout.toml must grant Process to this package in [capabilities]"
+                        .into(),
+                    f.sig.span,
+                );
             }
+            let mut simulated_effects = BTreeSet::new();
             visit::block(&f.body, &mut |e| {
                 let ExprKind::Call { callee, args } = &e.kind else {
+                    // A named function used as a callback or local value still carries its authority.
+                    if matches!(&e.kind, ExprKind::Ident(n) if n.starts_with("std__process__") || n.starts_with("std__signal__"))
+                        && !allowed.contains("Process")
+                        && sigs
+                            .value(e)
+                            .is_some_and(|sig| sig.effects.iter().any(|eff| eff.name == "Process"))
+                    {
+                        report(
+                            "E0316",
+                            "process function reference requires ! Process".into(),
+                            e.span,
+                        );
+                    }
                     return;
                 };
                 let Some(n) = name(callee) else {
@@ -315,7 +379,11 @@ pub(super) fn check(
                     }
                 }
                 for eff in required {
-                    if sim && matches!(eff, "IO" | "Env" | "FFI") {
+                    let has_mock = sim && probes.get(n.as_str()).copied() == Some(eff);
+                    if has_mock {
+                        simulated_effects.insert(eff.to_owned());
+                    }
+                    if sim && !has_mock && matches!(eff, "IO" | "Env" | "FFI") {
                         report(
                             "E0316",
                             format!("{eff} needs an explicit simulator mock"),
@@ -326,7 +394,19 @@ pub(super) fn check(
                     }
                 }
             });
-            super::linear::check(f, file.std_module.as_deref(), sigs, out);
+            for e in &f.sig.effects {
+                if sim
+                    && matches!(e.name.as_str(), "Env" | "IO" | "FFI")
+                    && !simulated_effects.contains(&e.name)
+                {
+                    report(
+                        "E0316",
+                        format!("{} needs an explicit simulator mock", e.name),
+                        e.span,
+                    );
+                }
+            }
+            super::linear::check(f, file, sigs, out);
         }
     }
 }

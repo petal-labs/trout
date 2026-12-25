@@ -227,6 +227,18 @@ pub fn link(mut inputs: Vec<SourceUnit>) -> Result<Vec<SourceUnit>, ManifestErro
             .filter(|(n, _)| !roots.contains(n))
             .map(|(_, unit)| unit),
     );
+    // A caller may select an alternate std tree. Its directory and module names
+    // identify its exports, but cannot grant the built-in process implementation's authority.
+    for (_, source, ast) in &mut inputs {
+        if let Some(module) = &ast.std_module {
+            let path = module.trim_start_matches("std::").replace("::", "/");
+            let file = format!("{path}.tr");
+            let directory = format!("{path}/mod.tr");
+            ast.bundled_std = BUNDLED.iter().any(|(name, text)| {
+                (*name == file || *name == directory) && *text == source.as_str()
+            });
+        }
+    }
     let symbols = bind::symbols(&inputs)?;
     for (_, _, ast) in &mut inputs {
         bind::file(ast, &symbols)?;

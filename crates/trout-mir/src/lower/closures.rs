@@ -73,7 +73,7 @@ impl FnLowerer<'_> {
                         _ => None,
                     };
                     if let Some(n) = cname {
-                        if n == "clock_sleep"
+                        if matches!(n, "clock_sleep" | "clock_sleep_ns" | "signal_wait")
                             || self.closures.get(n).is_some_and(|c| c.suspends)
                             || self
                                 .index

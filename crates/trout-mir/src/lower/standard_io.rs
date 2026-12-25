@@ -165,7 +165,10 @@ impl FnLowerer<'_> {
                 ty: ResolvedTy::Int(IntKind::I64),
             });
         }
-        if matches!(op, Op::FileSetLen | Op::NetShutdown | Op::NetSetNodelay) {
+        if matches!(
+            op,
+            Op::ClockSleepNs | Op::FileSetLen | Op::NetShutdown | Op::NetSetNodelay
+        ) {
             let [handle, val] = args else {
                 return Err(err("runtime integer option op expects (handle, value)"));
             };
@@ -209,10 +212,11 @@ impl FnLowerer<'_> {
                 ty: ResolvedTy::Int(IntKind::I64),
             });
         }
-        let mut path = None;
+        let mut staged = None;
         let (buf, arg, owner) = match (op, args) {
             (
-                Op::FileRename
+                Op::EnvSet
+                | Op::FileRename
                 | Op::FileReadDir
                 | Op::FileMetadata
                 | Op::FileSymlinkMetadata
@@ -225,9 +229,14 @@ impl FnLowerer<'_> {
             ) => {
                 let (ty, ptr, len, _) = self.view_parts(&first.expr)?;
                 if ty != ResolvedTy::Str {
-                    return Err(err("filesystem path requires Str"));
+                    return Err(err("runtime key or path requires Str"));
                 }
-                path = Some((ptr, len));
+                let first_op = if op == Op::EnvSet {
+                    Op::EnvKey
+                } else {
+                    Op::FileTarget
+                };
+                staged = Some((first_op, ptr, len));
                 (second, C(0), C(0))
             }
             (
@@ -249,7 +258,8 @@ impl FnLowerer<'_> {
                 | Op::DirOpen
                 | Op::NetListen
                 | Op::NetUdpBind
-                | Op::Sha256Init,
+                | Op::Sha256Init
+                | Op::ProcessSpawn,
                 [p, b],
             ) => (b, C(0), self.resource_owner(p)?),
             (
@@ -279,8 +289,8 @@ impl FnLowerer<'_> {
         }
         // Evaluate both views before staging a path. No user code or scheduler yield can
         // interleave the two runtime calls, even when an argument itself performs I/O.
-        if let Some((path, len)) = path {
-            self.call_buffer(Op::FileTarget, path, len, C(0), C(0));
+        if let Some((first_op, first, len)) = staged {
+            self.call_buffer(first_op, first, len, C(0), C(0));
         }
         Ok(LoweredVal::Scalar {
             op: self.call_buffer(op, ptr, len, arg, owner),

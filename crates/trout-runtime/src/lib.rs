@@ -3,6 +3,7 @@
 pub mod async_sim;
 pub mod compiled_abi;
 mod crypto;
+mod environment;
 pub mod ffi;
 mod network;
 #[cfg(not(target_family = "wasm"))]
@@ -14,6 +15,8 @@ mod reactor;
 mod scheduler;
 mod services;
 mod shared_pool;
+#[cfg(unix)]
+mod signals;
 pub mod standard;
 pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;

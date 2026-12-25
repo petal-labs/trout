@@ -26,9 +26,12 @@ impl Reactor {
             .register(source, Token(token), interest)
     }
     pub fn wait(&mut self, deadline: Instant) -> io::Result<()> {
+        self.poll_until(Some(deadline))
+    }
+    pub fn poll_until(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         loop {
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            match self.poll.poll(&mut self.events, Some(timeout)) {
+            let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            match self.poll.poll(&mut self.events, timeout) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 result => return result,
             }

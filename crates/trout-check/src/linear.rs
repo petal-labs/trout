@@ -16,6 +16,10 @@ pub fn linear_handle(name: &str) -> bool {
         "std__crypto__Sha256"
             | "std__fs__File"
             | "std__fs__Dir"
+            | "std__process__Child"
+            | "std__process__ChildStdin"
+            | "std__process__ChildStdout"
+            | "std__process__ChildStderr"
             | "std__net__TcpListener"
             | "std__net__TcpStream"
             | "std__net__UdpSocket"
@@ -53,15 +57,18 @@ struct Check<'a> {
     symbol: &'a str,
     io_library: bool,
     crypto_library: bool,
+    process_library: bool,
+    signal_library: bool,
     scope: Option<String>,
     out: &'a mut Vec<CheckDiagnostic>,
 }
 pub(super) fn check(
     d: &FnDecl,
-    module: Option<&str>,
+    file: &SourceFile,
     sigs: &CallableSigs,
     out: &mut Vec<CheckDiagnostic>,
 ) {
+    let module = file.std_module.as_deref();
     let mut locals = Locals::new();
     for p in &d.sig.params {
         if let Param::Named {
@@ -88,6 +95,8 @@ pub(super) fn check(
         scope: None,
         io_library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
         crypto_library: module == Some("std::crypto"),
+        process_library: file.bundled_std && module == Some("std::process"),
+        signal_library: file.bundled_std && module == Some("std::signal"),
         out,
     }
     .block(&d.body, &mut locals, true);
@@ -118,6 +127,30 @@ fn join(before: &mut Locals, after: &Locals) {
     }
 }
 impl Check<'_> {
+    fn process_primitive(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Grouped(inner) | ExprKind::Bracket { target: inner, .. } => {
+                self.process_primitive(inner)
+            }
+            ExprKind::Path(p)
+                if p.display_str().starts_with("core::process_") && !self.process_library =>
+            {
+                self.fail(
+                    e.span,
+                    "process operations must be accessed through std::process",
+                )
+            }
+            ExprKind::Path(p)
+                if p.display_str().starts_with("core::signal_") && !self.signal_library =>
+            {
+                self.fail(
+                    e.span,
+                    "signal operations must be accessed through std::signal",
+                )
+            }
+            _ => {}
+        }
+    }
     fn fail(&mut self, span: Span, msg: &str) {
         self.out.push(CheckDiagnostic {
             code: "E0320",
@@ -155,6 +188,7 @@ impl Check<'_> {
     }
     fn expr(&mut self, e: &Expr, env: &mut Locals, take: bool) -> bool {
         match &e.kind {
+            ExprKind::Path(_) => self.process_primitive(e),
             ExprKind::Ident(n) => {
                 if let Some(s) = env.get_mut(n) {
                     if *s == State::Moved {
@@ -216,6 +250,7 @@ impl Check<'_> {
                         "SHA-256 streams must be accessed through std::crypto",
                     );
                 }
+                self.process_primitive(base);
                 // The function the shared resolver names (the method for `x.name(..)`).
                 let sig = self.sigs.callee(base);
                 let mut payload = false;
@@ -323,7 +358,11 @@ impl Check<'_> {
                     || sig.and_then(|s| s.ret_type.as_ref()).is_some_and(resource);
             }
             ExprKind::Field { target, .. } => {
-                if self.expr(target, env, false) && !self.io_library && !self.crypto_library {
+                if self.expr(target, env, false)
+                    && !self.io_library
+                    && !self.crypto_library
+                    && !self.process_library
+                {
                     self.fail(
                         e.span,
                         "resource representation is private to its standard module",
@@ -338,6 +377,8 @@ impl Check<'_> {
                 if linear_handle(path.last_ident()) {
                     let authorized = if path.last_ident() == "std__crypto__Sha256" {
                         self.crypto_library
+                    } else if path.last_ident().starts_with("std__process__") {
+                        self.process_library
                     } else {
                         self.io_library
                     };

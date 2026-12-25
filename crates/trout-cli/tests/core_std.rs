@@ -188,6 +188,78 @@ fn parity(source: &str, expected: &str) {
 }
 
 #[test]
+fn environment_snapshots_and_terminal_detection_match_the_host() {
+    let p = Project::new();
+    p.write("src/main.tr", include_str!("fixtures/environment.tr"));
+    p.write("child/marker", "");
+    for flags in [&["--backend", "cranelift"][..], &["--release"][..]] {
+        let mut build = vec!["build", "--bin", "-o", "client"];
+        build.extend_from_slice(flags);
+        success(p.cmd(&build, None));
+        let exe = p.0.join("client");
+        let output = Command::new(&exe)
+            .current_dir(&p.0)
+            .env_clear()
+            .env("TROUT_KEEP", "inherited")
+            .env("TROUT_CHANGE", "old")
+            .env("TROUT_DROP", "gone")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flags:?}: {output:?}");
+
+        // Give each fd a tty independently. The guest returns one bit per fd.
+        let tty = Command::new("python3")
+            .args([
+                "-c",
+                r#"import os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    for expected in (0, 1, 2, 4, 7):
+        fds = [slave if expected & bit else subprocess.DEVNULL for bit in (1, 2, 4)]
+        result = subprocess.run([sys.argv[1], "tty"], stdin=fds[0], stdout=fds[1], stderr=fds[2])
+        if result.returncode != expected:
+            sys.exit(f"tty mask {expected}, got {result.returncode}")
+finally:
+    os.close(master)
+    os.close(slave)
+"#,
+            ])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        success(tty);
+        let mut simulated = vec!["test", "--seed", "42"];
+        simulated.extend_from_slice(flags);
+        assert!(success(p.cmd(&simulated, None)).contains("1 passed"));
+    }
+}
+
+#[test]
+fn civil_time_converts_and_formats_through_the_public_api() {
+    parity(
+        r#"use std::time
+fn main() -> i64 ! IO {
+    let dt = match time::parse_rfc3339("1969-12-31T18:29:59.125-05:30") {
+        Some(v) => v, None => return 1,
+    }
+    if dt.date.year != 1969 || dt.time.nanos != 125000000 || dt.offset_secs != -19800 {
+        return 2
+    }
+    let timestamp = match time::to_unix(dt) { Some(v) => v, None => return 3 }
+    println(timestamp.secs)
+    let utc = match time::from_unix_utc(timestamp) { Some(v) => v, None => return 4 }
+    if !match time::weekday(utc.date) { time::Wednesday => true, _ => false } {
+        return 5
+    }
+    pool p = StackPool::fixed(64)
+    println(match time::format_rfc3339(mut p, utc) { Ok(s) => s, Err(_) => return 6 })
+    0
+}"#,
+        "-1\n1969-12-31T23:59:59.125Z\n",
+    );
+}
+
+#[test]
 fn text_and_formatting_are_bit_exact() {
     parity(
         "use std::str as text
@@ -406,6 +478,10 @@ fn effect_and_file_ownership_errors_are_static() {
         (
             "use std::env\n@sim_test\nfn bad() ! Env {let _=env::arg_count()}",
             "Env",
+        ),
+        (
+            "use std::io\n@sim_test\nfn bad() ! IO {let _=io::is_tty_stdout() let _=io::stdout_text(\"live\")}",
+            "explicit simulator mock",
         ),
         (
             "use std::io\nfn helper() ! IO {let _=io::stdout_text(\"bad\")} fn main(){helper()}",

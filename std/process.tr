@@ -1,0 +1,336 @@
+use std::env as host_env
+
+use std::io
+
+pub enum Stdio {
+    Inherit,
+    Piped,
+    Null,
+}
+
+enum Setting {
+    Argument(Str),
+    Arguments(Slice[Str]),
+    SetEnv(Str, Str),
+    RemoveEnv(Str),
+}
+
+/// A reusable command description. Strings and argument slices are borrowed.
+pub struct Command @p {
+    program: Str,
+    settings: Option[Slice[Setting]],
+    directory: Option[Str],
+    clear_env: bool,
+    env_start: i64,
+    stdin_mode: i64,
+    stdout_mode: i64,
+    stderr_mode: i64,
+}
+
+pub struct Child @p {
+    handle: i64,
+}
+
+pub struct ChildStdin @p {
+    handle: i64,
+}
+
+pub struct ChildStdout @p {
+    handle: i64,
+}
+
+pub struct ChildStderr @p {
+    handle: i64,
+}
+
+pub struct Output @p {
+    pub status: i64,
+    pub stdout: Bytes,
+    pub stderr: Bytes,
+}
+
+pub fn command(program: Str) -> Command {
+    Command { program: program, settings: None, directory: None, clear_env: false, env_start: 0, stdin_mode: 0, stdout_mode: 0, stderr_mode: 0 }
+}
+
+fn mode(s: Stdio) -> i64 {
+    match s {
+        Inherit => 1,
+        Piped => 2,
+        Null => 3,
+    }
+}
+
+fn setting_count(cmd: Command) -> i64 {
+    match cmd.settings {
+        Some(s) => s.len,
+        None => 0,
+    }
+}
+
+fn append_setting(mut p: @stack, cmd: Command, extra: Setting) -> Result[Command, io::IoError] @p ! Alloc(p) {
+    let n = setting_count(cmd)
+    if n < 0 || n == i64::MAX {
+        return Err(io::IoPoolFull)
+    }
+    let mut settings = match p.try_alloc_slice[Setting](n + 1, extra) {
+        Ok(s) => s,
+        Err(_) => return Err(io::IoPoolFull),
+    }
+    match cmd.settings {
+        Some(previous) => {
+            for i in 0..n {
+                let item = match core::get(previous, i) {
+                    Some(v) => v,
+                    None => return Err(io::IoFailed),
+                }
+                let _ = core::set(mut settings, i, item)
+            }
+        },
+        None => {
+        },
+    }
+    let mut next = cmd
+    next.settings = Some(settings)
+    Ok(next)
+}
+
+impl Command {
+    pub fn arg(self, mut p: @stack, value: Str) -> Result[Command, io::IoError] @p ! Alloc(p) {
+        append_setting(mut p, self, Argument(value))
+    }
+
+    pub fn args(self, mut p: @stack, values: Slice[Str]) -> Result[Command, io::IoError] @p ! Alloc(p) {
+        append_setting(mut p, self, Arguments(values))
+    }
+
+    pub fn env(self, mut p: @stack, key: Str, value: Str) -> Result[Command, io::IoError] @p ! Alloc(p) {
+        append_setting(mut p, self, SetEnv(key, value))
+    }
+
+    pub fn env_remove(self, mut p: @stack, key: Str) -> Result[Command, io::IoError] @p ! Alloc(p) {
+        append_setting(mut p, self, RemoveEnv(key))
+    }
+
+    pub fn env_clear(self) -> Command {
+        let mut next = self
+        next.clear_env = true
+        next.env_start = setting_count(self)
+        next
+    }
+
+    pub fn current_dir(self, path: Str) -> Command {
+        let mut next = self
+        next.directory = Some(path)
+        next
+    }
+
+    pub fn stdin(self, s: Stdio) -> Command {
+        let mut next = self
+        next.stdin_mode = mode(s)
+        next
+    }
+
+    pub fn stdout(self, s: Stdio) -> Command {
+        let mut next = self
+        next.stdout_mode = mode(s)
+        next
+    }
+
+    pub fn stderr(self, s: Stdio) -> Command {
+        let mut next = self
+        next.stderr_mode = mode(s)
+        next
+    }
+
+    /// Run to completion with inherited streams by default. A requested pipe has no reader here.
+    pub fn status(self) -> Result[i64, io::IoError] ! Process {
+        pool scratch = StackPool::fixed(1)
+        let c = start(mut scratch, self, 128)?
+        c.wait()
+    }
+
+    /// Capture stdout and stderr into one pool buffer with a combined byte limit.
+    pub fn output(self, mut p: @stack, max_output_bytes: i64) -> Result[Output, io::IoError] @p ! Alloc(p), Process {
+        if max_output_bytes < 0 {
+            return Err(io::Kind(io::InvalidInput))
+        }
+        let mut data = match Bytes::try_alloc(mut p, max_output_bytes, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(io::IoPoolFull),
+        }
+        pool scratch = StackPool::fixed(1)
+        let c = start(mut scratch, self, 64)?
+        let total = checked(core::process_capture(mut data, c.handle))?
+        let err_len = checked(core::process_capture_stderr_len("", c.handle))?
+        let status = c.wait()?
+        let out_len = total - err_len
+        let out = match core::view(data, 0, out_len) {
+            Some(b) => b,
+            None => return Err(io::IoFailed),
+        }
+        let err = match core::view(data, out_len, total) {
+            Some(b) => b,
+            None => return Err(io::IoFailed),
+        }
+        Ok(Output { status: status, stdout: out, stderr: err })
+    }
+}
+
+fn checked(code: i64) -> Result[i64, io::IoError] {
+    if code < 0 {
+        Err(io::error_from_code(code))
+    } else {
+        Ok(code)
+    }
+}
+
+fn apply_setting(item: Setting, include_env: bool) -> Result[i64, io::IoError] ! Process {
+    match item {
+        Argument(value) => checked(core::process_arg(value, 0)),
+        Arguments(values) => {
+            for j in 0..values.len {
+                let value = match core::get(values, j) {
+                    Some(v) => v,
+                    None => return Err(io::IoFailed),
+                }
+                let _ = checked(core::process_arg(value, 0))?
+            }
+            Ok(0)
+        },
+        SetEnv(k, v) => {
+            if include_env {
+                let _ = checked(core::process_env_key(k, 0))?
+                return checked(core::process_env_value(v, 0))
+            }
+            Ok(0)
+        },
+        RemoveEnv(k) => {
+            if include_env {
+                return checked(core::process_env_remove(k, 0))
+            }
+            Ok(0)
+        },
+    }
+}
+
+fn start(mut p: @stack, cmd: Command, flags: i64) -> Result[Child, io::IoError] @p ! Process, Alloc(p) {
+    let modes = flags | cmd.stdin_mode | (cmd.stdout_mode << 2) | (cmd.stderr_mode << 4)
+    let _ = checked(core::process_begin(cmd.program, modes))?
+    if cmd.clear_env {
+        let _ = checked(core::process_env_clear("", 0))?
+    }
+    match cmd.directory {
+        Some(path) => {
+            let _ = checked(core::process_cwd(path, 0))?
+        },
+        None => {
+        },
+    }
+    match cmd.settings {
+        Some(items) => {
+            for i in 0..items.len {
+                let item = match core::get(items, i) {
+                    Some(v) => v,
+                    None => return Err(io::IoFailed),
+                }
+                let _ = apply_setting(item, i >= cmd.env_start)?
+            }
+        },
+        None => {
+        },
+    }
+    let handle = checked(core::process_spawn(mut p, ""))?
+    Ok(Child { handle: handle })
+}
+
+pub fn spawn(mut p: @stack, cmd: Command) -> Result[Child, io::IoError] @p ! Process, Alloc(p) {
+    start(mut p, cmd, 0)
+}
+
+pub fn id() -> i64 ! Process {
+    core::process_id("", 0)
+}
+
+pub fn exit(code: i64) -> Result[bool, io::IoError] ! Process {
+    let _ = checked(core::process_exit("", host_env::exit_code(code)))?
+    Ok(true)
+}
+
+impl Child {
+    pub fn id(self) -> i64 ! Process {
+        core::process_child_id("", self.handle)
+    }
+
+    pub fn wait(self) -> Result[i64, io::IoError] ! Process {
+        checked(core::process_wait("", self.handle))
+    }
+
+    pub fn try_wait(self) -> Result[Option[i64], io::IoError] ! Process {
+        let code = core::process_try_wait("", self.handle)
+        if code == -2 {
+            return Ok(None)
+        }
+        Ok(Some(checked(code)?))
+    }
+
+    pub fn kill(mut self) -> Result[bool, io::IoError] ! Process {
+        let _ = checked(core::process_kill("", self.handle))?
+        Ok(true)
+    }
+
+    pub fn stdin(mut self) -> Result[ChildStdin, io::IoError] ! Process {
+        let id = checked(core::process_take_stdin("", self.handle))?
+        Ok(ChildStdin { handle: id })
+    }
+
+    pub fn stdout(mut self) -> Result[ChildStdout, io::IoError] ! Process {
+        let id = checked(core::process_take_stdout("", self.handle))?
+        Ok(ChildStdout { handle: id })
+    }
+
+    pub fn stderr(mut self) -> Result[ChildStderr, io::IoError] ! Process {
+        let id = checked(core::process_take_stderr("", self.handle))?
+        Ok(ChildStderr { handle: id })
+    }
+}
+
+impl io::Write for ChildStdin {
+    pub fn write(mut self, data: Bytes) -> Result[i64, io::IoError] ! Process {
+        checked(core::process_pipe_write(data, self.handle))
+    }
+
+    pub fn flush(mut self) -> Result[bool, io::IoError] ! Process {
+        Ok(true)
+    }
+}
+
+impl io::Read for ChildStdout {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, io::IoError] ! Process {
+        checked(core::process_pipe_read(mut buf, self.handle))
+    }
+}
+
+impl io::Read for ChildStderr {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, io::IoError] ! Process {
+        checked(core::process_pipe_read(mut buf, self.handle))
+    }
+}
+
+impl ChildStdin {
+    pub fn close(move self) -> bool ! Process {
+        core::process_pipe_close("", self.handle) == 0
+    }
+}
+
+impl ChildStdout {
+    pub fn close(move self) -> bool ! Process {
+        core::process_pipe_close("", self.handle) == 0
+    }
+}
+
+impl ChildStderr {
+    pub fn close(move self) -> bool ! Process {
+        core::process_pipe_close("", self.handle) == 0
+    }
+}

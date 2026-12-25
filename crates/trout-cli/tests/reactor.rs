@@ -73,6 +73,18 @@ fn compiled_clock_and_random_replay_on_both_backends() {
 }
 
 #[test]
+fn native_wall_clock_and_submillisecond_timer() {
+    for backend in ["cranelift", "llvm"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .args(["run", "--backend", backend])
+            .arg(fixture("clock_rand.tr"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
 fn native_tcp_udp_and_fault_replay() {
     let events = trace("cranelift", "42", "network.tr");
     assert_eq!(events, trace("llvm", "42", "network.tr"));

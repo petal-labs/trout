@@ -1,4 +1,5 @@
 //! Scalar and byte-buffer operations shared by both native backends and MIR.
+mod processes;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -583,8 +584,10 @@ impl VirtualFs {
 #[derive(Debug, Default)]
 pub struct FileTable {
     pub(crate) services: crate::services::Services,
+    environment: crate::environment::Environment,
     files: Handles,
     dirs: DirHandles,
+    subprocesses: processes::Subprocesses,
     digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
     events: Vec<(i64, i64)>,
     virtual_fs: Option<VirtualFs>,
@@ -613,6 +616,7 @@ impl FileTable {
     pub fn active(&self) -> usize {
         self.files.len()
             + self.dirs.len()
+            + self.subprocesses.len()
             + self.digests.len()
             + self.services.net.active()
             + usize::from(self.services.scope.is_some())
@@ -744,6 +748,7 @@ impl FileTable {
     pub fn release(&mut self, start: usize, extent: usize) {
         while let Some(id) = last_owned(&self.files, start, extent)
             .max(last_owned(&self.dirs, start, extent))
+            .max(self.subprocesses.last_owned(start, extent))
             .max(last_owned(&self.digests, start, extent))
             .max(self.services.net.last_owned(start, extent))
         {
@@ -751,6 +756,12 @@ impl FileTable {
         }
     }
     fn release_handle(&mut self, id: i64) {
+        if self.subprocesses.close(id) {
+            if let Some(scope) = &mut self.services.scope {
+                scope.released(id);
+            }
+            return;
+        }
         if self.take_digest(id).is_none() && !self.close(id) && !self.close_dir(id) {
             self.services.close(id);
         }
@@ -1274,6 +1285,43 @@ pub enum Op {
     NetResolve,
     NetSimDns,
     NetScopeId,
+    EnvVars,
+    EnvKey,
+    EnvSet,
+    EnvRemove,
+    EnvSetDir,
+    EnvExe,
+    EnvTempDir,
+    EnvHomeDir,
+    IsTty,
+    SignalListen,
+    SignalWait,
+    ClockNowNs = 140,
+    ClockSleepNs,
+    ClockRealtime,
+    ClockInstant,
+    ProcessBegin = 150,
+    ProcessArg,
+    ProcessEnvKey,
+    ProcessEnvValue,
+    ProcessEnvRemove,
+    ProcessEnvClear,
+    ProcessCwd,
+    ProcessSpawn,
+    ProcessId,
+    ProcessExit,
+    ProcessChildId,
+    ProcessWait,
+    ProcessTryWait,
+    ProcessKill,
+    ProcessTakeStdin,
+    ProcessTakeStdout,
+    ProcessTakeStderr,
+    ProcessPipeRead,
+    ProcessPipeWrite,
+    ProcessPipeClose,
+    ProcessCapture,
+    ProcessCaptureStderrLen,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -1392,6 +1440,9 @@ impl Op {
         .copied()
     }
     pub fn named(s: &str) -> Option<Self> {
+        if let Some(found) = processes::named(s) {
+            return Some(found);
+        }
         if let Some((op, _)) = Self::TLS_OPS.iter().find(|(_, name)| *name == s) {
             return Some(*op);
         }
@@ -1426,6 +1477,10 @@ impl Op {
             "core::net_resolve" => Self::NetResolve,
             "core::net_sim_dns" => Self::NetSimDns,
             "core::net_scope_id" => Self::NetScopeId,
+            "core::clock_now_ns" => Self::ClockNowNs,
+            "core::clock_sleep_ns" => Self::ClockSleepNs,
+            "core::clock_realtime" => Self::ClockRealtime,
+            "core::clock_instant" => Self::ClockInstant,
             "core::clock_now" => Self::ClockNow,
             "core::clock_sleep" => Self::ClockSleep,
             "core::rand_fill" => Self::RandFill,
@@ -1439,6 +1494,16 @@ impl Op {
             "core::env_arg" => Self::Arg,
             "core::env_cwd" => Self::CurrentDir,
             "core::env_var" => Self::Var,
+            "core::env_vars" => Self::EnvVars,
+            "core::env_set" => Self::EnvSet,
+            "core::env_remove" => Self::EnvRemove,
+            "core::env_set_dir" => Self::EnvSetDir,
+            "core::env_exe" => Self::EnvExe,
+            "core::env_temp_dir" => Self::EnvTempDir,
+            "core::env_home_dir" => Self::EnvHomeDir,
+            "core::io_is_tty" => Self::IsTty,
+            "core::signal_listen" => Self::SignalListen,
+            "core::signal_wait" => Self::SignalWait,
             "core::fs_open" => Self::FileOpen,
             "core::fs_create" => Self::FileCreate,
             "core::fs_open_with" => Self::FileOpenWith,
@@ -1476,6 +1541,8 @@ impl Op {
         matches!(
             self,
             Self::ClockSleep
+                | Self::ClockSleepNs
+                | Self::SignalWait
                 | Self::NetAccept
                 | Self::NetConnect
                 | Self::NetSend
@@ -1494,7 +1561,11 @@ impl Op {
     pub fn writes(self) -> bool {
         matches!(
             self,
-            Self::WriteDecimal
+            Self::ProcessPipeRead
+                | Self::ProcessCapture
+                | Self::WriteDecimal
+                | Self::ClockRealtime
+                | Self::ClockInstant
                 | Self::HmacTag
                 | Self::HkdfOutput
                 | Self::AeadOutput
@@ -1512,6 +1583,10 @@ impl Op {
                 | Self::Stdin
                 | Self::Arg
                 | Self::CurrentDir
+                | Self::EnvVars
+                | Self::EnvExe
+                | Self::EnvTempDir
+                | Self::EnvHomeDir
                 | Self::Var
                 | Self::FileRead
                 | Self::FileReadDir
@@ -1788,13 +1863,67 @@ impl FileTable {
     }
 
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        #[cfg(unix)]
+        if !self.services.is_sim()
+            && [
+                Op::Stdout,
+                Op::Stderr,
+                Op::ProcessPipeWrite,
+                Op::FileWrite,
+                Op::FileWriteAt,
+            ]
+            .iter()
+            .any(|write| *write as i64 == op)
+            && let Err(e) = crate::signals::catch_sigpipe()
+        {
+            return io_error_code(e.kind());
+        }
         if let Some(op) = crate::crypto::operation(op) {
             return self.crypto.input(op, buf, arg);
+        }
+        if let Some(op) = processes::operation(op) {
+            return self
+                .process_input(op, buf, arg, owner)
+                .unwrap_or_else(|e| io_error_code(e.kind()));
         }
         self.fs_and_service_input(op, buf, arg, owner)
     }
 
     fn fs_and_service_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if op == Op::SignalListen as i64 || op == Op::SignalWait as i64 {
+            return self.services.signal(arg, op == Op::SignalWait as i64);
+        }
+        if op == Op::IsTty as i64 {
+            use std::io::IsTerminal;
+            return i64::from(
+                !self.services.is_sim()
+                    && !cfg!(all(target_family = "wasm", not(target_os = "wasi")))
+                    && match arg {
+                        0 => std::io::stdin().is_terminal(),
+                        1 => std::io::stdout().is_terminal(),
+                        2 => std::io::stderr().is_terminal(),
+                        _ => false,
+                    },
+            );
+        }
+        if (Op::EnvKey as i64..=Op::EnvSetDir as i64).contains(&op) {
+            if self.services.is_sim() || cfg!(target_family = "wasm") {
+                return io_error_code(ErrorKind::Unsupported);
+            }
+            let result = if op == Op::EnvKey as i64 {
+                self.environment.stage_key(buf);
+                Ok(())
+            } else if op == Op::EnvSet as i64 {
+                self.environment.set(buf)
+            } else if op == Op::EnvRemove as i64 {
+                self.environment.remove(buf)
+            } else {
+                Self::path(buf)
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))
+                    .and_then(std::env::set_current_dir)
+            };
+            return result.map_or_else(|e| io_error_code(e.kind()), |()| 0);
+        }
         if let Some((op, name)) = Op::path_op(op) {
             let result = match self.path_operation(op, buf, owner) {
                 Ok(v) => v,
@@ -1824,8 +1953,19 @@ impl FileTable {
         if op == Op::ClockNow as i64 {
             return self.services.clock_now();
         }
+        if op == Op::ClockNowNs as i64 {
+            return self.services.clock_now_ns();
+        }
+        if op == Op::ClockSleepNs as i64 {
+            let Ok(fraction) = buf.try_into() else {
+                return io_error_code(ErrorKind::InvalidInput);
+            };
+            return self
+                .services
+                .sleep_for(Op::ClockSleepNs, arg, i64::from_le_bytes(fraction));
+        }
         if op == Op::ClockSleep as i64 {
-            return self.services.sleep(arg);
+            return self.services.sleep_for(Op::ClockSleep, arg, 0);
         }
         if op == Op::ParseDecimal as i64 {
             return decimal(buf).unwrap_or(0x7ff8000000000001);
@@ -1997,6 +2137,39 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if op == Op::EnvVars as i64 {
+            if self.services.is_sim() || cfg!(all(target_family = "wasm", not(target_os = "wasi")))
+            {
+                return io_error_code(ErrorKind::Unsupported);
+            }
+            return self
+                .environment
+                .write_vars(buf)
+                .map_or_else(|e| io_error_code(e.kind()), |n| n as i64);
+        }
+        if (Op::EnvExe as i64..=Op::EnvHomeDir as i64).contains(&op) {
+            if self.services.is_sim() || cfg!(target_family = "wasm") {
+                return io_error_code(ErrorKind::Unsupported);
+            }
+            let path = if op == Op::EnvExe as i64 {
+                std::env::current_exe()
+            } else if op == Op::EnvHomeDir as i64 {
+                self.environment.home_dir()
+            } else {
+                Ok(self.environment.temp_dir())
+            };
+            return path
+                .and_then(|p| {
+                    let text = p.to_str().ok_or(ErrorKind::InvalidData)?;
+                    copy_text(buf, text).ok_or(ErrorKind::OutOfMemory.into())
+                })
+                .map_or_else(|e| io_error_code(e.kind()), |n| n as i64);
+        }
+        if let Some(op) = processes::operation(op) {
+            return self
+                .process_output(op, buf, arg)
+                .unwrap_or_else(|e| io_error_code(e.kind()));
+        }
         if op == Op::Sha256Finalize as i64 {
             let Some(digest) = self.take_digest(arg) else {
                 return -1;
@@ -2020,6 +2193,11 @@ impl FileTable {
         }
         if let Some(op) = Op::service(op) {
             return self.services.output(op, buf, arg);
+        }
+        if op == Op::ClockRealtime as i64 || op == Op::ClockInstant as i64 {
+            return self
+                .services
+                .clock_snapshot(op == Op::ClockRealtime as i64, buf);
         }
         if op == Op::RandFill as i64 {
             return self.services.random(buf);
@@ -2154,8 +2332,8 @@ impl FileTable {
                 .ok()
                 .and_then(|n| std::str::from_utf8(buf.get(..n)?).ok())
                 .filter(|s| !s.is_empty() && !s.contains(['=', '\0']))
-                .and_then(|s| std::env::var(s).ok())
-                .and_then(|s| copy_text(buf, &s)),
+                .and_then(|s| self.environment.get(s))
+                .and_then(|s| copy_text(buf, s.to_str()?)),
             _ => None,
         };
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
@@ -2205,6 +2383,7 @@ pub fn replay(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
     let (b, second_ms, second) = run();
     let deterministic = a == b
         && elapsed_ms == second_ms
+        && first.services.virtual_time == second.services.virtual_time
         && first.virtual_fs == second.virtual_fs
         && first.events == second.events
         && first.services.trace == second.services.trace;

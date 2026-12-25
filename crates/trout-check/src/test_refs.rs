@@ -18,7 +18,7 @@
 
 use crate::checker::CheckDiagnostic;
 use std::collections::BTreeSet;
-use trout_syntax::{ast::*, visit};
+use trout_syntax::ast::*;
 
 /// Test functions and test impl members, by the names non-test code could use for them.
 #[derive(Default)]
@@ -106,61 +106,9 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
         return;
     }
     for file in files {
-        for item in &file.items {
-            if is_test(&item.attrs) {
-                continue;
-            }
-            let pkg = file.package_id.as_deref();
-            let mut scan = |owner: &str, e: &Expr| scan_expr(&tests, pkg, owner, e, diagnostics);
-            match &item.kind {
-                TopItemKind::Fn(d) | TopItemKind::GhostFn(d) => fn_decl(d, &d.sig.name, &mut scan),
-                TopItemKind::Impl(imp) => {
-                    let path = imp.path.display_str();
-                    for m in &imp.members {
-                        if is_test(&m.attrs) {
-                            continue;
-                        }
-                        match &m.kind {
-                            ImplMemberKind::Fn(d) | ImplMemberKind::GhostFn(d) => {
-                                fn_decl(d, &format!("{path}::{}", d.sig.name), &mut scan)
-                            }
-                            ImplMemberKind::Const(c) => {
-                                value(&c.value, &format!("{path}::{}", c.name), &mut scan)
-                            }
-                            ImplMemberKind::Import(_) => {}
-                        }
-                    }
-                }
-                TopItemKind::Const(c) => value(&c.value, &c.name, &mut scan),
-                TopItemKind::Struct(s) => struct_decl(s, &mut scan),
-                TopItemKind::Spec(sp) => {
-                    let path = sp.path.display_str();
-                    for m in &sp.members {
-                        match &m.kind {
-                            SpecMemberKind::FnSig(sig) => contracts(
-                                &sig.contracts,
-                                &format!("{path}::{}", sig.name),
-                                &mut scan,
-                            ),
-                            SpecMemberKind::GhostFn(d) => {
-                                fn_decl(d, &format!("{path}::{}", d.sig.name), &mut scan)
-                            }
-                            SpecMemberKind::Struct(s) => struct_decl(s, &mut scan),
-                            SpecMemberKind::Const(c) => {
-                                value(&c.value, &format!("{path}::{}", c.name), &mut scan)
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                TopItemKind::ExternBlock(ex) => {
-                    for sig in &ex.fns {
-                        contracts(&sig.contracts, &sig.name, &mut scan);
-                    }
-                }
-                TopItemKind::Enum(_) | TopItemKind::TypeAlias(_) => {}
-            }
-        }
+        super::declaration_exprs::walk(file, is_test, true, &mut |owner, e| {
+            scan_expr(&tests, file.package_id.as_deref(), owner, e, diagnostics);
+        });
     }
 }
 
@@ -182,25 +130,6 @@ fn test_specs(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
                 span: item.span,
             });
         }
-    }
-}
-
-fn fn_decl(d: &FnDecl, owner: &str, scan: &mut impl FnMut(&str, &Expr)) {
-    contracts(&d.sig.contracts, owner, scan);
-    visit::block(&d.body, &mut |e| scan(owner, e));
-}
-
-fn value(e: &Expr, owner: &str, scan: &mut impl FnMut(&str, &Expr)) {
-    visit::expr(e, &mut |x| scan(owner, x));
-}
-
-fn struct_decl(s: &StructDecl, scan: &mut impl FnMut(&str, &Expr)) {
-    contracts(&s.invariants, &s.name, scan);
-}
-
-fn contracts(cs: &[ContractClause], owner: &str, scan: &mut impl FnMut(&str, &Expr)) {
-    for c in cs {
-        visit::expr(&c.expr, &mut |e| scan(owner, e));
     }
 }
 

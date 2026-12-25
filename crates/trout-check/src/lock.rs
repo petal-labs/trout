@@ -371,6 +371,7 @@ fn canonical_top_item(item: &TopItem) -> String {
     };
     let sf = SourceFile {
         std_module: None,
+        bundled_std: false,
         package_id: None,
         imports: Vec::new(),
         items: vec![stripped],

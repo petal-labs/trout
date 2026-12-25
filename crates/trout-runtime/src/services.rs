@@ -5,7 +5,7 @@ use crate::{
     scheduler::{Scope, Wait},
     standard_io::Op,
 };
-use std::io;
+use std::{io, time::Duration};
 
 #[derive(Debug)]
 enum Clock {
@@ -19,7 +19,9 @@ enum Clock {
 #[derive(Debug)]
 pub(crate) struct Services {
     clock: Clock,
-    pub now_ms: u64,
+    #[cfg(unix)]
+    pub(super) signals: crate::signals::Signals,
+    pub virtual_time: Duration,
     pub rng: SimRng,
     pub trace: Vec<String>,
     pub net: Network,
@@ -43,7 +45,9 @@ impl Services {
     pub fn seeded(seed: u64) -> Self {
         Self {
             clock: Clock::Sim,
-            now_ms: 0,
+            #[cfg(unix)]
+            signals: Default::default(),
+            virtual_time: Duration::ZERO,
             rng: SimRng::seeded(seed),
             trace: Vec::new(),
             net: Network::default(),
@@ -77,28 +81,124 @@ impl Services {
     pub fn is_sim(&self) -> bool {
         matches!(self.clock, Clock::Sim)
     }
+    pub fn signal(&mut self, id: i64, wait: bool) -> i64 {
+        #[cfg(unix)]
+        if !self.is_sim() {
+            if let Err(e) = self.signals.listen(id) {
+                return crate::standard_io::io_error_code(e.kind());
+            }
+            if !wait {
+                return 0;
+            }
+            let pending = Wait {
+                op: Op::SignalWait,
+                id,
+                deadline: Duration::MAX,
+                pending_socket: None,
+            };
+            loop {
+                let result = match self.signals.receive(id) {
+                    Ok(()) => 0,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if self.suspend(pending) {
+                            return crate::standard_io::IO_PENDING;
+                        }
+                        if let Err(e) = self.wait_for(&[pending]) {
+                            return crate::standard_io::io_error_code(e.kind());
+                        }
+                        continue;
+                    }
+                    Err(e) => crate::standard_io::io_error_code(e.kind()),
+                };
+                self.ack();
+                return result;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (id, wait);
+        crate::standard_io::io_error_code(io::ErrorKind::Unsupported)
+    }
     pub fn record(&mut self, event: impl FnOnce() -> String) {
         if self.is_sim() {
-            self.trace.push(format!("{} {}", self.now_ms, event()));
+            self.trace
+                .push(format!("{} {}", self.virtual_time.as_millis(), event()));
+        }
+    }
+    pub(super) fn monotonic(&self) -> Option<Duration> {
+        match self.clock {
+            Clock::Sim => Some(self.virtual_time),
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            Clock::Host(start) => Some(start.elapsed()),
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            Clock::Unavailable => None,
         }
     }
     pub fn millis(&self) -> i64 {
-        match self.clock {
-            Clock::Sim => self.now_ms.min(i64::MAX as u64) as i64,
-            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-            Clock::Host(at) => at.elapsed().as_millis().min(i64::MAX as u128) as i64,
-            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-            Clock::Unavailable => -1,
-        }
+        self.monotonic()
+            .map_or(-1, |v| i64::try_from(v.as_millis()).unwrap_or(i64::MAX))
     }
     pub fn clock_now(&mut self) -> i64 {
         let now = self.millis();
         self.record(|| format!("clock.now {now}"));
         now
     }
-    pub fn sleep(&mut self, ms: i64) -> i64 {
-        self.drive(Op::ClockSleep, 0, ms, |this, w| {
-            if this.millis() >= w.deadline {
+    pub fn clock_now_ns(&mut self) -> i64 {
+        let ns = self
+            .monotonic()
+            .map_or(-1, |v| i64::try_from(v.as_nanos()).unwrap_or(i64::MAX));
+        self.record(|| format!("clock.now_ns {ns}"));
+        ns
+    }
+    // Write both components of one clock sample. Separate host reads could
+    // otherwise straddle a second boundary.
+    pub fn clock_snapshot(&mut self, realtime: bool, out: &mut [u8]) -> i64 {
+        if out.len() != 12 {
+            return crate::standard_io::io_error_code(io::ErrorKind::InvalidInput);
+        }
+        let stamp: Option<(i64, u32)> = if realtime && !self.is_sim() {
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            {
+                None
+            }
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            {
+                unix_parts(std::time::SystemTime::now())
+            }
+        } else {
+            self.monotonic()
+                .and_then(|d| Some((d.as_secs().try_into().ok()?, d.subsec_nanos())))
+        };
+        let Some((secs, nanos)) = stamp else {
+            return crate::standard_io::io_error_code(io::ErrorKind::Unsupported);
+        };
+        out[..8].copy_from_slice(&secs.to_le_bytes());
+        out[8..].copy_from_slice(&nanos.to_le_bytes());
+        self.record(|| {
+            if realtime {
+                format!("clock.realtime {secs} {nanos}")
+            } else if nanos.is_multiple_of(1_000_000) {
+                // Keep whole-millisecond now() traces compatible with existing replays.
+                format!(
+                    "clock.now {}",
+                    i128::from(secs) * 1000 + i128::from(nanos / 1_000_000)
+                )
+            } else {
+                format!("clock.instant {secs} {nanos}")
+            }
+        });
+        12
+    }
+    pub fn sleep_for(&mut self, op: Op, millis: i64, submillis: i64) -> i64 {
+        let Ok(ms) = u64::try_from(millis) else {
+            return -1;
+        };
+        if !(0..1_000_000).contains(&submillis) || self.monotonic().is_none() {
+            return -1;
+        }
+        let duration = Duration::from_millis(ms) + Duration::from_nanos(submillis as u64);
+        self.drive_for(op, 0, duration, |this, wait| {
+            if this.monotonic().is_some_and(|now| now >= wait.deadline) {
                 Ok(0)
             } else {
                 Err(io::ErrorKind::WouldBlock.into())
@@ -322,7 +422,7 @@ impl Services {
                         .ok_or(io::ErrorKind::InvalidInput)?;
                     if s.is_sim() {
                         s.net
-                            .resolve_sim(&host, port, s.millis(), wait.deadline, buf)
+                            .resolve_sim(&host, port, s.virtual_time >= wait.deadline, buf)
                     } else {
                         #[cfg(not(target_family = "wasm"))]
                         {
@@ -359,7 +459,7 @@ impl Services {
             return Err(io::ErrorKind::Unsupported.into());
         };
         start
-            .checked_add(std::time::Duration::from_millis(wait.deadline as u64))
+            .checked_add(wait.deadline)
             .ok_or(io::ErrorKind::InvalidInput.into())
     }
 
@@ -368,17 +468,32 @@ impl Services {
         op: Op,
         arg: i64,
         timeout: i64,
+        attempt: impl FnMut(&mut Self, &mut Wait) -> io::Result<i64>,
+    ) -> i64 {
+        let Ok(ms) = u64::try_from(timeout) else {
+            return -1;
+        };
+        self.drive_for(op, arg, Duration::from_millis(ms), attempt)
+    }
+    fn drive_for(
+        &mut self,
+        op: Op,
+        arg: i64,
+        timeout: Duration,
         mut attempt: impl FnMut(&mut Self, &mut Wait) -> io::Result<i64>,
     ) -> i64 {
         let previous = self.current_wait();
         let mut wait = previous.unwrap_or(Wait {
-            deadline: 0,
+            deadline: Duration::ZERO,
             op,
             id: arg,
             pending_socket: None,
         });
         if previous.is_none() {
-            let Some(deadline) = self.millis().checked_add(timeout).filter(|_| timeout >= 0) else {
+            // Freestanding service calls still get to report their own unsupported
+            // status, even without a host monotonic clock.
+            let deadline = self.monotonic().unwrap_or_default().checked_add(timeout);
+            let Some(deadline) = deadline.filter(|t| t.as_millis() <= i64::MAX as u128) else {
                 if let Some(id) = wait.abort_handle() {
                     self.close(id);
                 }
@@ -391,7 +506,7 @@ impl Services {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if self.millis() >= wait.deadline {
+                    if self.monotonic().unwrap_or_default() >= wait.deadline {
                         break -3;
                     }
                     if self.suspend(wait) {
@@ -417,9 +532,16 @@ impl Services {
             self.ack();
         }
         self.record(|| {
+            let count = if op == Op::ClockSleepNs {
+                timeout.as_nanos()
+            } else {
+                timeout.as_millis()
+            };
             format!(
-                "{} {arg} {timeout} {result}",
-                if op == Op::ClockSleep {
+                "{} {arg} {count} {result}",
+                if op == Op::ClockSleepNs {
+                    "clock.sleep_ns".into()
+                } else if op == Op::ClockSleep {
                     "clock.sleep".into()
                 } else {
                     format!("net.{op:?}")
@@ -427,5 +549,78 @@ impl Services {
             )
         });
         result
+    }
+}
+
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn unix_parts(time: std::time::SystemTime) -> Option<(i64, u32)> {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
+        Err(before) => {
+            let d = before.duration();
+            let fraction = d.subsec_nanos();
+            // Floor toward negative infinity; nanos is always nonnegative.
+            let secs = -i128::from(d.as_secs()) - i128::from(fraction != 0);
+            Some((
+                secs.try_into().ok()?,
+                if fraction == 0 {
+                    0
+                } else {
+                    1_000_000_000 - fraction
+                },
+            ))
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod clock_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn realtime_normalizes_negative_seconds_and_uses_one_host_sample() {
+        assert_eq!(unix_parts(UNIX_EPOCH), Some((0, 0)));
+        assert_eq!(
+            unix_parts(UNIX_EPOCH - Duration::from_secs(1)),
+            Some((-1, 0))
+        );
+        assert_eq!(
+            unix_parts(UNIX_EPOCH - Duration::from_nanos(1)),
+            Some((-1, 999_999_999))
+        );
+        let mut clock = Services::default();
+        let mut out = [0; 12];
+        let before = SystemTime::now();
+        assert_eq!(clock.clock_snapshot(true, &mut out), 12);
+        let after = SystemTime::now();
+        let secs = i64::from_le_bytes(out[..8].try_into().unwrap());
+        let ns = u32::from_le_bytes(out[8..].try_into().unwrap());
+        let read = UNIX_EPOCH + Duration::new(secs.try_into().unwrap(), ns);
+        assert!((before..=after).contains(&read));
+        assert!(clock.clock_snapshot(true, &mut []) < 0);
+    }
+
+    #[test]
+    fn concurrent_timer_deadlines_keep_nanoseconds_and_legacy_millisecond_range() {
+        use crate::standard_io::IO_PENDING;
+        let mut s = Services::seeded(1);
+        assert_eq!(s.schedule(Op::ScopeBegin, 2), 0);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 1, 0), IO_PENDING);
+        assert_eq!(s.schedule(Op::ScopeTask, 1), 0);
+        assert_eq!(s.sleep_for(Op::ClockSleepNs, 0, 999_999), IO_PENDING);
+        assert_eq!(s.schedule(Op::ScopeWait, 0), 0);
+        assert_eq!(s.clock_now_ns(), 999_999);
+        assert_eq!(s.sleep_for(Op::ClockSleepNs, 0, 999_999), 0);
+        assert_eq!(s.schedule(Op::ScopeTask, 0), 0);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 1, 0), IO_PENDING);
+        assert_eq!(s.schedule(Op::ScopeWait, 0), 0);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 1, 0), 0);
+        assert_eq!(s.schedule(Op::ScopeEnd, 0), 0);
+        assert_eq!(s.clock_now_ns(), 1_000_000);
+        assert_eq!(s.sleep_for(Op::ClockSleep, i64::MAX - 1, 0), 0);
+        assert_eq!(s.millis(), i64::MAX);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 1, 0), -1);
+        assert_eq!(s.clock_now_ns(), i64::MAX);
     }
 }

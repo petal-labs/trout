@@ -371,7 +371,13 @@ pub fn check_workspace_with_policy(
     fn_sigs.names = crate::callable_keys::CallableNames::index(files);
     fn_sigs.index_unknown_receivers();
     fn_sigs.check_rewritten_calls(files, &mut diagnostics);
-    crate::system_effects::check(files, &fn_sigs, &resolved_call_effects, &mut diagnostics);
+    crate::system_effects::check(
+        files,
+        pkg_policy,
+        &fn_sigs,
+        &resolved_call_effects,
+        &mut diagnostics,
+    );
     crate::test_refs::check(files, &mut diagnostics);
     crate::duplicates::check(files, &mut diagnostics);
     for s in &struct_decls {
@@ -833,7 +839,7 @@ impl CallableSigs {
     /// function.
     pub(crate) fn callee(&self, callee: &Expr) -> Option<&FnSig> {
         match &callee.kind {
-            ExprKind::Bracket { target, .. } => self.callee(target),
+            ExprKind::Bracket { target, .. } | ExprKind::Grouped(target) => self.callee(target),
             ExprKind::Field { name, .. } => self
                 .unknown_receiver
                 .get(name)
@@ -2520,7 +2526,7 @@ fn expr_passes_async(
                     _ => None,
                 };
                 if let Some(c) = cn
-                    && (c == "clock_sleep"
+                    && (matches!(c, "clock_sleep" | "clock_sleep_ns")
                         || fn_sigs.callee(callee).is_some_and(fn_has_direct_async)
                         || async_instantiated.contains(c)
                         || caller_poly_cbs.contains(c))
@@ -2764,6 +2770,7 @@ fn build_surface_fn(prefix: &str, sig: &FnSig, is_verified: bool, is_ghost: bool
         .collect();
     let mut dummy_file = SourceFile {
         std_module: None,
+        bundled_std: false,
         package_id: None,
         imports: Vec::new(),
         items: vec![TopItem {

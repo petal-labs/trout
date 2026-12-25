@@ -200,3 +200,89 @@ fn wasi_runs_commands_and_seeded_test_harnesses() {
         Some(JsonVal::Array(_))
     ));
 }
+
+#[test]
+fn wall_clock_availability_follows_the_wasm_target() {
+    let dir = NativeScratch::create().unwrap();
+    let file = dir.join("time.tr");
+    fs::write(
+        &file,
+        r#"use std::time
+fn main() -> i64 ! Clock {
+    match time::system_now() {
+        Ok(t) => if t.secs > 0 && t.nanos < 1000000000 { 0 } else { 2 },
+        Err(time::TimeUnavailable) => 1,
+    }
+}"#,
+    )
+    .unwrap();
+    for (target, expected) in [
+        (TargetProfile::WASM32_WASIP1, 0),
+        (TargetProfile::WASM32_UNKNOWN, 1),
+    ] {
+        if wasm_support::available(target) && wasm_support::runtime_available(target) {
+            assert_stdout(target, &file, "", expected);
+        }
+    }
+}
+
+#[test]
+fn wasi_reads_host_supplied_environment_and_freestanding_reports_unsupported() {
+    let wasi = TargetProfile::WASM32_WASIP1;
+    let bare = TargetProfile::WASM32_UNKNOWN;
+    let dir = NativeScratch::create().unwrap();
+    let source = dir.join("env.tr");
+    fs::write(
+        &source,
+        r#"use std::env
+use std::io
+fn main() -> i64 ! Env, IO {
+    pool p = StackPool::fixed(512)
+    if io::is_tty_stdin() || io::is_tty_stdout() || io::is_tty_stderr() { return 8 }
+    let entries = match env::vars(mut p, 128) {
+        Ok(v) => v, Err(env::Unsupported) => return 4, Err(_) => return 1,
+    }
+    for i in 0..entries.len {
+        let (key, value) = match core::get(entries, i) { Some(pair) => pair, None => return 2 }
+        if key.eq("TROUT_WASI") && value.eq("host=🐟") {
+            return match env::vars(mut p, 1) { Err(env::EnvPoolFull) => 0, _ => 5 }
+        }
+    }
+    3
+}"#,
+    )
+    .unwrap();
+    if wasm_support::available(bare) && wasm_support::runtime_available(bare) {
+        assert_stdout(bare, &source, "", 4);
+    }
+    // The CLI runner starts guests with an empty environment. Supply one entry
+    // via Node's Preview 1 host so the guest must decode both of its strings.
+    if !wasm_support::available(wasi) || !wasm_support::available(bare) {
+        return;
+    }
+    let guest = dir.join("env.wasm");
+    let build = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .args(["build", "--bin", "--target", wasi.triple, "-o"])
+        .arg(&guest)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let run = Command::new("node")
+        .args([
+            "--no-warnings",
+            "-e",
+            r#"const {WASI} = require("node:wasi");
+const {readFileSync} = require("node:fs");
+const wasi = new WASI({version: "preview1", env: {TROUT_WASI: "host=🐟"}, returnOnExit: true});
+const moduleBytes = readFileSync(process.argv[1]);
+WebAssembly.instantiate(moduleBytes, {wasi_snapshot_preview1: wasi.wasiImport})
+  .then(({instance}) => { process.exitCode = wasi.start(instance); })
+  .catch(err => { console.error(err); process.exitCode = 1; });
+"#,
+        ])
+        .arg(&guest)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+}

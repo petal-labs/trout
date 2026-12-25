@@ -361,15 +361,14 @@ impl Network {
         &mut self,
         host: &str,
         port: u16,
-        now_ms: i64,
-        deadline: i64,
+        timed_out: bool,
         out: &mut [u8],
     ) -> io::Result<usize> {
         if host.is_empty() || host.contains('\0') {
             return Err(ErrorKind::InvalidInput.into());
         }
         if self.dns_timeouts.contains(host) {
-            if now_ms >= deadline {
+            if timed_out {
                 self.dns_timeouts.remove(host);
                 return Err(ErrorKind::TimedOut.into());
             }
@@ -816,7 +815,7 @@ mod tests {
         assert_eq!(s.input(Op::NetTimeout, b"", 25, 0), 0);
         assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 8080, 0), 0);
         assert_eq!(s.output(Op::NetResolve, &mut dns_buf, 0), -3);
-        assert_eq!(s.now_ms, 25);
+        assert_eq!(s.millis(), 25);
 
         assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 0, 0), 0);
         assert_eq!(s.input(Op::NetSimDns, b"", 2, 0), 0);

@@ -1,6 +1,10 @@
 //! Bind standard symbols before passing the same AST to the checker, verifier and backends.
 use super::*;
-pub(super) type Symbols = BTreeMap<String, BTreeMap<String, bool>>;
+#[derive(Default)]
+pub(super) struct Symbols {
+    names: BTreeMap<String, BTreeMap<String, bool>>,
+    fractional_clock_types: BTreeSet<String>,
+}
 fn item_name(i: &TopItemKind) -> Option<&str> {
     match i {
         TopItemKind::Fn(d) | TopItemKind::GhostFn(d) => Some(&d.sig.name),
@@ -13,7 +17,7 @@ fn item_name(i: &TopItemKind) -> Option<&str> {
     }
 }
 pub(super) fn symbols(units: &[SourceUnit]) -> Result<Symbols, ManifestError> {
-    let mut result = Symbols::new();
+    let mut result = Symbols::default();
     for (_, _, file) in units {
         for i in &file.items {
             if item_name(&i.kind).is_some_and(|n| n.starts_with("std__")) {
@@ -21,8 +25,17 @@ pub(super) fn symbols(units: &[SourceUnit]) -> Result<Symbols, ManifestError> {
             }
         }
         if let Some(module) = &file.std_module {
-            let names = result.entry(module.clone()).or_default();
+            let names = result.names.entry(module.clone()).or_default();
             for i in &file.items {
+                if module == "std::clock"
+                    && let TopItemKind::Struct(d) = &i.kind
+                    && matches!(d.name.as_str(), "Duration" | "Instant")
+                    && d.fields.iter().any(|f| f.name == "submillis")
+                {
+                    result
+                        .fractional_clock_types
+                        .insert(qualified(module, &d.name));
+                }
                 let mut declarations: Vec<&str> = item_name(&i.kind).into_iter().collect();
                 if let TopItemKind::Enum(e) = &i.kind {
                     declarations.extend(e.variants.iter().map(|v| v.name.as_str()));
@@ -93,7 +106,7 @@ pub(super) fn file(ast: &mut SourceFile, symbols: &Symbols) -> Result<(), Manife
 impl Bind<'_> {
     fn local(&self, n: &mut String) {
         if let Some(module) = &self.module
-            && self.symbols[module].contains_key(n)
+            && self.symbols.names[module].contains_key(n)
         {
             *n = qualified(module, n)
         }
@@ -108,6 +121,7 @@ impl Bind<'_> {
                 let module = self.imports[*alias].clone();
                 let allowed = |name: &str| {
                     self.symbols
+                        .names
                         .get(&module)
                         .and_then(|symbols| symbols.get(name))
                         .is_some_and(|public| *public || self.module.as_ref() == Some(&module))
@@ -146,8 +160,8 @@ impl Bind<'_> {
             }
             ([enum_name, var_name], _)
                 if self.module.as_ref().is_some_and(|m| {
-                    self.symbols[m].contains_key(*enum_name)
-                        && self.symbols[m].contains_key(*var_name)
+                    self.symbols.names[m].contains_key(*enum_name)
+                        && self.symbols.names[m].contains_key(*var_name)
                 }) =>
             {
                 let mut en = (*enum_name).to_string();
@@ -171,6 +185,7 @@ impl Bind<'_> {
         };
         if !self
             .symbols
+            .names
             .get(&module)
             .and_then(|symbols| symbols.get(member))
             .is_some_and(|public| *public || self.module.as_ref() == Some(&module))
@@ -493,6 +508,24 @@ impl Bind<'_> {
             }
             ExprKind::StructLit { path, fields } => {
                 self.path(path)?;
+                // A v0.3 whole-millisecond literal predates the fractional field.
+                // Expand it before passing the same initializer to all consumers.
+                if self
+                    .symbols
+                    .fractional_clock_types
+                    .contains(path.last_ident())
+                    && matches!(fields.as_slice(), [f] if f.name == "millis")
+                {
+                    let span = path.span;
+                    fields.push(StructLitField {
+                        name: "submillis".into(),
+                        value: Expr {
+                            kind: ExprKind::IntLit("0".into()),
+                            span,
+                        },
+                        span,
+                    });
+                }
                 for f in fields {
                     self.expr(&mut f.value)?;
                 }
