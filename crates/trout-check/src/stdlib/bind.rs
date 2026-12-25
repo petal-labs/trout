@@ -104,6 +104,36 @@ impl Bind<'_> {
             return Err(error("standard symbols must be accessed through an import"));
         }
         let (module, member) = match (names.as_slice(), fmt_member(p)) {
+            ([alias, enum_name, var_name], _) if self.imports.contains_key(*alias) => {
+                let module = self.imports[*alias].clone();
+                let allowed = |name: &str| {
+                    self.symbols
+                        .get(&module)
+                        .and_then(|symbols| symbols.get(name))
+                        .is_some_and(|public| *public || self.module.as_ref() == Some(&module))
+                };
+                if !allowed(enum_name) {
+                    return Err(error(format!(
+                        "unknown or private standard symbol {module}::{enum_name}"
+                    )));
+                }
+                if !allowed(var_name) {
+                    return Err(error(format!(
+                        "unknown or private standard symbol {module}::{var_name}"
+                    )));
+                }
+                p.segments = vec![
+                    PathSegment {
+                        name: qualified(&module, enum_name),
+                        sep: PathSep::ColonColon,
+                    },
+                    PathSegment {
+                        name: qualified(&module, var_name),
+                        sep: PathSep::None,
+                    },
+                ];
+                return Ok(());
+            }
             ([alias, n], _) if self.imports.contains_key(*alias) => {
                 (self.imports[*alias].clone(), *n)
             }
@@ -112,6 +142,20 @@ impl Bind<'_> {
                 let mut name = (*s).to_string();
                 self.local(&mut name);
                 p.segments[0].name = name;
+                return Ok(());
+            }
+            ([enum_name, var_name], _)
+                if self.module.as_ref().is_some_and(|m| {
+                    self.symbols[m].contains_key(*enum_name)
+                        && self.symbols[m].contains_key(*var_name)
+                }) =>
+            {
+                let mut en = (*enum_name).to_string();
+                let mut vn = (*var_name).to_string();
+                self.local(&mut en);
+                self.local(&mut vn);
+                p.segments[0].name = en;
+                p.segments[1].name = vn;
                 return Ok(());
             }
             (["std", rest @ .., n], _) => {
@@ -178,7 +222,18 @@ impl Bind<'_> {
         }
         Ok(())
     }
+    fn generics(&mut self, gs: &mut [GenericParam]) -> Result<(), ManifestError> {
+        for g in gs {
+            if !g.is_effect {
+                for bound in &mut g.bounds {
+                    self.path(bound)?;
+                }
+            }
+        }
+        Ok(())
+    }
     fn sig(&mut self, s: &mut FnSig) -> Result<(), ManifestError> {
+        self.generics(&mut s.generics)?;
         for p in &mut s.params {
             if let Param::Named {
                 ty: ParamType::Type(t),
@@ -233,6 +288,7 @@ impl Bind<'_> {
             }
             TopItemKind::Struct(d) => {
                 self.local(&mut d.name);
+                self.generics(&mut d.generics)?;
                 for f in &mut d.fields {
                     self.ty(&mut f.ty)?;
                 }
@@ -240,6 +296,7 @@ impl Bind<'_> {
             }
             TopItemKind::Enum(d) => {
                 self.local(&mut d.name);
+                self.generics(&mut d.generics)?;
                 for v in &mut d.variants {
                     self.local(&mut v.name);
                     for t in &mut v.fields {
@@ -249,6 +306,7 @@ impl Bind<'_> {
             }
             TopItemKind::TypeAlias(d) => {
                 self.local(&mut d.name);
+                self.generics(&mut d.generics)?;
                 if let Some(t) = &mut d.target {
                     self.ty(t)?;
                 }
@@ -259,7 +317,13 @@ impl Bind<'_> {
                 self.expr(&mut d.value)?;
             }
             TopItemKind::Impl(d) => {
+                self.generics(&mut d.generics)?;
                 self.path(&mut d.path)?;
+                for a in &mut d.path_args {
+                    if let TypeArg::Type(t) = a {
+                        self.ty(t)?;
+                    }
+                }
                 if let Some(t) = &mut d.for_type {
                     self.ty(t)?;
                 }
@@ -274,6 +338,7 @@ impl Bind<'_> {
                 }
             }
             TopItemKind::Spec(d) => {
+                self.generics(&mut d.generics)?;
                 self.path(&mut d.path)?;
                 for m in &mut d.members {
                     match &mut m.kind {

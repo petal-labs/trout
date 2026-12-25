@@ -136,6 +136,35 @@ impl FnLowerer<'_> {
     }
 
     pub(super) fn buffer_op(&mut self, op: Op, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
+        if op == Op::FileSeek {
+            let [handle, offset, whence] = args else {
+                return Err(err("core::fs_seek expects (handle, offset, whence)"));
+            };
+            let handle = self.int_expr(&handle.expr)?;
+            let offset = self.int_expr(&offset.expr)?;
+            let whence = self.int_expr(&whence.expr)?;
+            let slot = self.fresh_local("seek_args", MirType::PtrI64);
+            self.emit(MirStmt::StackAllocWords {
+                dst: slot.clone(),
+                words: 2,
+            });
+            self.emit(MirStmt::StoreI64 {
+                base: slot.clone(),
+                idx: C(0),
+                val: offset,
+                bounds_proven: true,
+            });
+            self.emit(MirStmt::StoreI64 {
+                base: slot.clone(),
+                idx: C(1),
+                val: whence,
+                bounds_proven: true,
+            });
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(Op::FileSeek, slot, C(16), handle, C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
         let mut path = None;
         let (buf, arg, owner) = match (op, args) {
             (Op::FileRename | Op::FileReadDir, [first, second]) => {

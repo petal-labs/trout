@@ -8,9 +8,31 @@ use trout_syntax::ast::{
     TypeKind,
 };
 
-/// The struct an impl block's receiver methods are lowered on: the last segment of the
-/// impl's receiver type (its `for` type, else its path) when `is_struct` says it names a
-/// struct.
+/// Built-in scalar/view type names that may receive inherent or spec `impl` methods.
+pub fn is_builtin_receiver_type(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "Str"
+            | "Bytes"
+    )
+}
+
+/// The type an impl block's receiver methods are lowered on: the last segment of the
+/// impl's receiver type (its `for` type, else its path) when `is_receiver_type` says it names a
+/// struct, enum, or built-in receiver type.
 pub fn impl_struct(imp: &ImplDecl, is_struct: impl Fn(&str) -> bool) -> Option<String> {
     match imp.receiver_type().kind {
         TypeKind::Named { path, .. } if is_struct(path.last_ident()) => {

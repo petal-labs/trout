@@ -190,6 +190,17 @@ impl ResolvedTy {
         }
     }
 
+    pub fn type_name(&self) -> Option<&str> {
+        match self {
+            Self::Struct { name, .. } | Self::Enum { name, .. } => Some(name.as_str()),
+            Self::Int(k) => Some(k.mangle()),
+            Self::F64 => Some("f64"),
+            Self::Str | Self::StrLit => Some("Str"),
+            Self::Bytes => Some("Bytes"),
+            _ => None,
+        }
+    }
+
     pub fn mangle(&self) -> String {
         match self {
             Self::Unit => "unit".into(),
@@ -406,6 +417,8 @@ impl WorkspaceIndex {
                         // Shared with the duplicate-definition check (`E0319`).
                         let target_struct = trout_check::callable_keys::impl_struct(imp, |s| {
                             idx.structs.contains_key(s)
+                                || idx.enums.contains_key(s)
+                                || trout_check::callable_keys::is_builtin_receiver_type(s)
                         });
                         if imp.for_type.is_some()
                             && let Some(ref sname) = target_struct
@@ -498,9 +511,16 @@ impl WorkspaceIndex {
                 )
             })
             .collect();
-        let struct_names: Vec<String> = idx.structs.keys().cloned().collect();
+        let mut candidate_types: Vec<String> = idx.structs.keys().cloned().collect();
+        candidate_types.extend(idx.enums.keys().cloned());
+        for builtin in [
+            "bool", "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32",
+            "f64", "Str", "Bytes",
+        ] {
+            candidate_types.push(builtin.into());
+        }
         for (spec_name, req_methods) in spec_entries {
-            for sname in &struct_names {
+            for sname in &candidate_types {
                 if req_methods
                     .iter()
                     .all(|m| idx.methods.contains_key(&(sname.clone(), m.clone())))
@@ -2642,6 +2662,58 @@ impl<'a> FnLowerer<'a> {
                     ty: ResolvedTy::Int(IntKind::Bool),
                 });
             }
+            if matches!(op, BinOp::Eq | BinOp::Ne)
+                && let (
+                    LoweredVal::AggregatePtr {
+                        ptr_local: lp,
+                        ty:
+                            ResolvedTy::Enum {
+                                name: ln,
+                                type_args: lta,
+                            },
+                    },
+                    LoweredVal::AggregatePtr {
+                        ptr_local: rp,
+                        ty:
+                            ResolvedTy::Enum {
+                                name: rn,
+                                type_args: rta,
+                            },
+                    },
+                ) = (&lv, &rv)
+                && ln == rn
+                && lta == rta
+                && self
+                    .index
+                    .enum_variants(ln, lta)
+                    .is_ok_and(|vs| vs.iter().all(|(_, _, fs)| fs.is_empty()))
+            {
+                let lt = self.fresh_local("etag_l", MirType::I64);
+                self.emit(MirStmt::LoadI64 {
+                    dst: lt.clone(),
+                    base: lp.clone(),
+                    idx: MirOperand::ConstI64(0),
+                    bounds_proven: true,
+                });
+                let rt = self.fresh_local("etag_r", MirType::I64);
+                self.emit(MirStmt::LoadI64 {
+                    dst: rt.clone(),
+                    base: rp.clone(),
+                    idx: MirOperand::ConstI64(0),
+                    bounds_proven: true,
+                });
+                let dst = self.fresh_local("ecmp", MirType::I64);
+                self.emit(MirStmt::Cmp {
+                    dst: dst.clone(),
+                    lhs: MirOperand::Local(lt),
+                    cmp,
+                    rhs: MirOperand::Local(rt),
+                });
+                return Ok(LoweredVal::Scalar {
+                    op: MirOperand::Local(dst),
+                    ty: ResolvedTy::Int(IntKind::Bool),
+                });
+            }
             let (LoweredVal::Scalar { op: lop, ty: lty }, LoweredVal::Scalar { op: rop, .. }) =
                 (lv, rv)
             else {
@@ -2970,6 +3042,11 @@ impl<'a> FnLowerer<'a> {
         // Lower `then`
         self.start_block(then_bb);
         let t_val = self.lower_block(then_branch, expected)?;
+        let t_val = if let LoweredVal::StrConst(ref text) = t_val {
+            self.materialize_str_const(text)?
+        } else {
+            t_val
+        };
         let t_term = self.terminated;
         let t_end_bb = self.cur_label.clone();
 
@@ -3027,6 +3104,11 @@ impl<'a> FnLowerer<'a> {
                     expected
                 },
             )?;
+            let e_val = if let LoweredVal::StrConst(ref text) = e_val {
+                self.materialize_str_const(text)?
+            } else {
+                e_val
+            };
             if !self.terminated {
                 // If `then` diverged (e.g. `return`), upgrade result type from `else`!
                 let eff_ty = if res_ty == ResolvedTy::Unit && e_val.ty() != ResolvedTy::Unit {
@@ -3869,7 +3951,10 @@ impl<'a> FnLowerer<'a> {
                             self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64));
                         return self.pool_method(&header, kind, &elem, typed, &method_name, args);
                     }
-                    ResolvedTy::Str | ResolvedTy::Bytes => {
+                    ResolvedTy::Str | ResolvedTy::Bytes
+                        if (method_name == "len" && args.is_empty())
+                            || (method_name == "eq" && args.len() == 1) =>
+                    {
                         let rv = self.lower_expr(recv_expr, None)?;
                         if method_name == "len" && args.is_empty() {
                             if let LoweredVal::AggregatePtr { ptr_local, .. } = rv {
@@ -3949,11 +4034,11 @@ impl<'a> FnLowerer<'a> {
                 };
                 return self.lower_bit_intrinsic(&method_name, rv, shift);
             }
-            if let ResolvedTy::Struct { name, .. } = &recv_ty
+            if let Some(rname) = recv_ty.type_name()
                 && let Some(key) = self
                     .index
                     .methods
-                    .get(&(name.clone(), method_name))
+                    .get(&(rname.to_owned(), method_name))
                     .cloned()
             {
                 let mutable = matches!(
@@ -3964,18 +4049,47 @@ impl<'a> FnLowerer<'a> {
                     })
                 );
                 let mut receiver_slot = None;
-                let ptr = if mutable && temporary.is_none() {
+                let mut scalar_writeback = None;
+                let normalized_recv_ty = if recv_ty == ResolvedTy::StrLit {
+                    ResolvedTy::Str
+                } else {
+                    recv_ty
+                };
+                let ptr = if mutable && temporary.is_none() && normalized_recv_ty.is_aggregate() {
                     let (base, offset, _) = self.resolve_field_lvalue(recv_expr)?;
-                    if self.index.contains_view(&recv_ty) {
+                    if self.index.contains_view(&normalized_recv_ty) {
                         receiver_slot = Some(self.regions.slots.get(&base).copied().unwrap_or(0));
                     }
                     self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64))
+                } else if mutable && temporary.is_none() {
+                    if let ExprKind::Ident(vname) = &recv_expr.kind
+                        && let Some(b) = self.vars.get(vname).cloned()
+                    {
+                        if b.is_ptr_to_scalar {
+                            b.mir_name
+                        } else {
+                            let slot = self.fresh_local("self_mut", MirType::PtrI64);
+                            self.emit(MirStmt::StackAllocWords {
+                                dst: slot.clone(),
+                                words: 1,
+                            });
+                            let cur = self.read_var(&b);
+                            self.store_val_into_words(&cur, &slot, 0)?;
+                            scalar_writeback = Some((b, slot.clone()));
+                            slot
+                        }
+                    } else {
+                        return Err(err("mutable method receiver must be a variable"));
+                    }
                 } else {
-                    let value = match temporary {
+                    let mut value = match temporary {
                         Some(value) => value,
                         None => self.lower_expr(recv_expr, None)?,
                     };
-                    let ptr = self.alloc_aggregate("self_cp", &recv_ty)?;
+                    if let LoweredVal::StrConst(text) = &value {
+                        value = self.materialize_str_const(text)?;
+                    }
+                    let ptr = self.alloc_aggregate("self_cp", &normalized_recv_ty)?;
                     self.store_val_into_words(&value, &ptr, 0)?;
                     ptr
                 };
@@ -3984,8 +4098,11 @@ impl<'a> FnLowerer<'a> {
                     args,
                     &method_type_args,
                     &Self::call_effects(callee),
-                    Some((ptr, recv_ty)),
+                    Some((ptr, normalized_recv_ty)),
                 )?;
+                if let Some((b, slot)) = scalar_writeback {
+                    self.write_back(vec![(b, slot)])?;
+                }
                 // Like a named mutable aggregate, self can retain a view passed to the call.
                 if let Some(depth) = receiver_slot {
                     for arg in args {
@@ -4039,6 +4156,53 @@ impl<'a> FnLowerer<'a> {
                     };
                     op
                 } else if let (
+                    LoweredVal::AggregatePtr {
+                        ptr_local: lp,
+                        ty:
+                            ResolvedTy::Enum {
+                                name: ln,
+                                type_args: lta,
+                            },
+                    },
+                    LoweredVal::AggregatePtr {
+                        ptr_local: rp,
+                        ty:
+                            ResolvedTy::Enum {
+                                name: rn,
+                                type_args: rta,
+                            },
+                    },
+                ) = (&lv, &rv)
+                    && ln == rn
+                    && lta == rta
+                    && self
+                        .index
+                        .enum_variants(ln, lta)
+                        .is_ok_and(|vs| vs.iter().all(|(_, _, fs)| fs.is_empty()))
+                {
+                    let lt_loc = self.fresh_local("aetag_l", MirType::I64);
+                    self.emit(MirStmt::LoadI64 {
+                        dst: lt_loc.clone(),
+                        base: lp.clone(),
+                        idx: MirOperand::ConstI64(0),
+                        bounds_proven: true,
+                    });
+                    let rt_loc = self.fresh_local("aetag_r", MirType::I64);
+                    self.emit(MirStmt::LoadI64 {
+                        dst: rt_loc.clone(),
+                        base: rp.clone(),
+                        idx: MirOperand::ConstI64(0),
+                        bounds_proven: true,
+                    });
+                    let eq_loc = self.fresh_local("aeq", MirType::I64);
+                    self.emit(MirStmt::Cmp {
+                        dst: eq_loc.clone(),
+                        lhs: MirOperand::Local(lt_loc),
+                        cmp: MirCmp::Eq,
+                        rhs: MirOperand::Local(rt_loc),
+                    });
+                    MirOperand::Local(eq_loc)
+                } else if let (
                     LoweredVal::Scalar { op: lop, ty: lty },
                     LoweredVal::Scalar { op: rop, .. },
                 ) = (lv, rv)
@@ -4062,7 +4226,7 @@ impl<'a> FnLowerer<'a> {
                     MirOperand::Local(eq_loc)
                 } else {
                     return Err(err(
-                        "`assert_eq` supports scalar values, `Str`, and `Bytes`",
+                        "`assert_eq` supports scalar values, unit enums, `Str`, and `Bytes`",
                     ));
                 };
                 self.emit_trap_if_zero(eq_op, 100);
@@ -4457,8 +4621,24 @@ impl<'a> FnLowerer<'a> {
                     .get(&g.name)
                     .ok_or_else(|| err(cannot_infer(&g.name)))?;
                 for bound in &g.bounds {
-                    if !matches!(ty, ResolvedTy::Struct { name, .. } if self.index.spec_impls.get(bound.last_ident()).is_some_and(|impls| impls.contains(name))) {
-                        return Err(err(format!("type `{}` does not implement `{}`", ty.mangle(), bound.display_str())));
+                    let ok = ty.type_name().is_some_and(|name| {
+                        self.index
+                            .spec_impls
+                            .get(bound.last_ident())
+                            .is_some_and(|impls| impls.contains(name))
+                    });
+                    if !ok {
+                        if *ty == ResolvedTy::Bytes && bound.last_ident().ends_with("Hash") {
+                            return Err(err(format!(
+                                "type `Bytes` cannot be used as hash keys: does not implement `{}`",
+                                bound.display_str()
+                            )));
+                        }
+                        return Err(err(format!(
+                            "type `{}` does not implement `{}`",
+                            ty.mangle(),
+                            bound.display_str()
+                        )));
                     }
                 }
                 Ok(ty.clone())
@@ -5415,12 +5595,14 @@ fn lower_single_fn(
                         NoAliasJustification::None
                     },
                 });
+                let self_ty = index.resolve_type(receiver_type, subst)?;
+                let is_ptr_to_scalar = !self_ty.is_aggregate();
                 vars.insert(
                     "self".into(),
                     VarBinding {
                         mir_name: "self_ptr".into(),
-                        ty: index.resolve_type(receiver_type, subst)?,
-                        is_ptr_to_scalar: false,
+                        ty: self_ty,
+                        is_ptr_to_scalar,
                     },
                 );
             }

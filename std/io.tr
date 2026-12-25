@@ -1,6 +1,576 @@
+pub enum ErrorKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    WouldBlock,
+    TimedOut,
+    ConnectionRefused,
+    ConnectionReset,
+    BrokenPipe,
+    AddrInUse,
+    AddrNotAvailable,
+    InvalidInput,
+    InvalidData,
+    IsADirectory,
+    NotADirectory,
+    NotEmpty,
+    UnexpectedEof,
+    Unsupported,
+    PoolFull,
+    Other,
+}
+
+pub fn error_kind_from_code(code: i64) -> ErrorKind {
+    if code == -3 {
+        TimedOut
+    } else if code == -4 {
+        Unsupported
+    } else if code == -5 {
+        InvalidInput
+    } else if code == -10 {
+        NotFound
+    } else if code == -11 {
+        PermissionDenied
+    } else if code == -12 {
+        AlreadyExists
+    } else if code == -13 {
+        WouldBlock
+    } else if code == -14 {
+        ConnectionRefused
+    } else if code == -15 {
+        ConnectionReset
+    } else if code == -16 {
+        BrokenPipe
+    } else if code == -17 {
+        AddrInUse
+    } else if code == -18 {
+        AddrNotAvailable
+    } else if code == -19 {
+        InvalidData
+    } else if code == -20 {
+        IsADirectory
+    } else if code == -21 {
+        NotADirectory
+    } else if code == -22 {
+        NotEmpty
+    } else if code == -23 {
+        UnexpectedEof
+    } else if code == -24 {
+        PoolFull
+    } else {
+        Other
+    }
+}
+
 pub enum IoError {
     IoFailed,
     IoPoolFull,
+    Kind(ErrorKind),
+}
+
+impl IoError {
+    pub fn kind(self) -> ErrorKind {
+        match self {
+            IoFailed => Other,
+            IoPoolFull => PoolFull,
+            Kind(k) => k,
+        }
+    }
+}
+
+pub fn error_from_code(code: i64) -> IoError {
+    let k = error_kind_from_code(code)
+    match k {
+        Other => IoFailed,
+        PoolFull => IoPoolFull,
+        _ => Kind(k),
+    }
+}
+
+pub enum SeekFrom {
+    Start(i64),
+    Current(i64),
+    End(i64),
+}
+
+pub spec Read {
+    fn read(mut self, mut buf: Bytes) -> Result[i64, IoError]
+}
+
+pub spec Write {
+    fn write(mut self, data: Bytes) -> Result[i64, IoError]
+
+    fn flush(mut self) -> Result[bool, IoError]
+}
+
+pub spec Seek {
+    fn seek(mut self, pos: SeekFrom) -> Result[i64, IoError]
+}
+
+pub struct Stdin {
+    unit: i64,
+}
+
+pub struct Stdout {
+    unit: i64,
+}
+
+pub struct Stderr {
+    unit: i64,
+}
+
+pub fn stdin_stream() -> Stdin {
+    Stdin { unit: 0 }
+}
+
+pub fn stdout_stream() -> Stdout {
+    Stdout { unit: 0 }
+}
+
+pub fn stderr_stream() -> Stderr {
+    Stderr { unit: 0 }
+}
+
+impl Read for Stdin {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, IoError] ! IO {
+        let n = core::io_stdin(mut buf, 0)
+        if n < 0 {
+            return Err(error_from_code(n))
+        }
+        Ok(n)
+    }
+}
+
+impl Write for Stdout {
+    pub fn write(mut self, data: Bytes) -> Result[i64, IoError] ! IO {
+        let n = core::io_stdout(data, 0)
+        if n < 0 {
+            return Err(error_from_code(n))
+        }
+        Ok(n)
+    }
+
+    pub fn flush(mut self) -> Result[bool, IoError] ! IO {
+        Ok(true)
+    }
+}
+
+impl Write for Stderr {
+    pub fn write(mut self, data: Bytes) -> Result[i64, IoError] ! IO {
+        let n = core::io_stderr(data, 0)
+        if n < 0 {
+            return Err(error_from_code(n))
+        }
+        Ok(n)
+    }
+
+    pub fn flush(mut self) -> Result[bool, IoError] ! IO {
+        Ok(true)
+    }
+}
+
+pub struct BytesCursor @p {
+    data: Bytes,
+    pos: i64,
+    end: i64,
+}
+
+pub fn cursor(data: Bytes) -> BytesCursor {
+    BytesCursor { data: data, pos: 0, end: data.len }
+}
+
+pub fn write_cursor(data: Bytes) -> BytesCursor {
+    BytesCursor { data: data, pos: 0, end: 0 }
+}
+
+impl BytesCursor {
+    pub fn position(self) -> i64 {
+        self.pos
+    }
+
+    pub fn len(self) -> i64 {
+        self.end
+    }
+
+    pub fn remaining(self) -> i64 {
+        if self.pos >= self.end {
+            0
+        } else {
+            self.end - self.pos
+        }
+    }
+
+    pub fn written(self) -> Bytes {
+        match core::view(self.data, 0, self.end) {
+            Some(v) => v,
+            None => self.data,
+        }
+    }
+}
+
+impl Read for BytesCursor {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, IoError] {
+        if self.pos >= self.end || buf.len <= 0 {
+            return Ok(0)
+        }
+        let avail = self.end - self.pos
+        let n = if avail < buf.len {
+            avail
+        } else {
+            buf.len
+        }
+        for i in 0..n {
+            let _ = core::set(mut buf, i, core::octet(self.data, self.pos + i) as u8)
+        }
+        self.pos += n
+        Ok(n)
+    }
+}
+
+impl Write for BytesCursor {
+    pub fn write(mut self, data: Bytes) -> Result[i64, IoError] {
+        if data.len <= 0 {
+            return Ok(0)
+        }
+        if self.pos >= self.data.len {
+            return Err(IoPoolFull)
+        }
+        let space = self.data.len - self.pos
+        let n = if data.len < space {
+            data.len
+        } else {
+            space
+        }
+        let mut backing = self.data
+        for i in 0..n {
+            let _ = core::set(mut backing, self.pos + i, core::octet(data, i) as u8)
+        }
+        self.pos += n
+        if self.pos > self.end {
+            self.end = self.pos
+        }
+        Ok(n)
+    }
+
+    pub fn flush(mut self) -> Result[bool, IoError] {
+        Ok(true)
+    }
+}
+
+impl Seek for BytesCursor {
+    pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoError] {
+        let target = match pos {
+            Start(off) => off,
+            Current(off) => self.pos + off,
+            End(off) => self.end + off,
+        }
+        if target < 0 || target > self.data.len {
+            return Err(Kind(InvalidInput))
+        }
+        self.pos = target
+        Ok(target)
+    }
+}
+
+pub struct BufReader[R] @p {
+    inner: R,
+    buffer: Bytes,
+    pos: i64,
+    end: i64,
+}
+
+pub fn buf_reader[R: Read](mut p: @stack, move inner: R, capacity: i64) -> Result[BufReader[R], IoError] @p ! Alloc(p) {
+    if capacity <= 0 {
+        return Err(IoPoolFull)
+    }
+    let b = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(x) => x,
+        Err(_) => return Err(IoPoolFull),
+    }
+    Ok(BufReader { inner: inner, buffer: b, pos: 0, end: 0 })
+}
+
+impl[R: Read] BufReader[R] {
+    pub fn next_byte(mut self) -> Result[Option[u8], IoError] {
+        if self.pos == self.end {
+            let mut b = self.buffer
+            let n = self.inner.read(mut b)?
+            if n < 0 {
+                return Err(IoFailed)
+            }
+            if n == 0 {
+                return Ok(None)
+            }
+            self.pos = 0
+            self.end = n
+        }
+        let x = core::get(self.buffer, self.pos)
+        self.pos += 1
+        Ok(x)
+    }
+
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, IoError] {
+        if buf.len <= 0 {
+            return Ok(0)
+        }
+        if self.pos == self.end {
+            if buf.len >= self.buffer.len {
+                return self.inner.read(mut buf)
+            }
+            let mut b = self.buffer
+            let n = self.inner.read(mut b)?
+            if n <= 0 {
+                return Ok(0)
+            }
+            self.pos = 0
+            self.end = n
+        }
+        let avail = self.end - self.pos
+        let n = if avail < buf.len {
+            avail
+        } else {
+            buf.len
+        }
+        for i in 0..n {
+            let _ = core::set(mut buf, i, core::octet(self.buffer, self.pos + i) as u8)
+        }
+        self.pos += n
+        Ok(n)
+    }
+
+    pub fn read_line(mut self, mut p: @stack, max_len: i64) -> Result[Option[Str], IoError] @p ! Alloc(p) {
+        if max_len < 0 {
+            return Err(Kind(InvalidInput))
+        }
+        let mut next = self.next_byte()?
+        match next {
+            None => return Ok(None),
+            Some(_) => {
+            },
+        }
+        let first = self.pos - 1
+        for i in first..self.end {
+            if core::octet(self.buffer, i) == 10 {
+                let end = if i > first && core::octet(self.buffer, i - 1) == 13 {
+                    i - 1
+                } else {
+                    i
+                }
+                self.pos = i + 1
+                if end - first > max_len {
+                    return Err(IoFailed)
+                }
+                return match decode_text(mut p, self.buffer, first, end) {
+                    Ok(s) => Ok(Some(s)),
+                    Err(e) => match e {
+                        IoPoolFull => {
+                            self.pos = first
+                            Err(IoPoolFull)
+                        },
+                        _ => Err(e),
+                    },
+                }
+            }
+        }
+        let mut line = match Bytes::try_alloc(mut p, max_len, 0) {
+            Ok(b) => b,
+            Err(_) => {
+                self.pos = first
+                return Err(IoPoolFull)
+            },
+        }
+        let mut used = 0
+        let mut pending_cr = false
+        let mut too_long = false
+        while true {
+            let c = match next {
+                Some(b) => b as i64,
+                None => -1,
+            }
+            if c == 10 {
+                break
+            }
+            if pending_cr {
+                if used == max_len {
+                    too_long = true
+                } else {
+                    let _ = core::set(mut line, used, 13 as u8)
+                    used += 1
+                }
+            }
+            if c < 0 {
+                break
+            }
+            pending_cr = c == 13
+            if !pending_cr {
+                if used == max_len {
+                    too_long = true
+                } else {
+                    let _ = core::set(mut line, used, c as u8)
+                    used += 1
+                }
+            }
+            next = self.next_byte()?
+        }
+        if too_long {
+            return Err(IoFailed)
+        }
+        let s = decode_text(mut p, line, 0, used)?
+        Ok(Some(s))
+    }
+
+    pub fn read_line_into(mut self, mut dst: Bytes) -> Result[Option[i64], IoError] {
+        let mut next = self.next_byte()?
+        match next {
+            None => return Ok(None),
+            Some(_) => {
+            },
+        }
+        let mut used = 0
+        let mut pending_cr = false
+        let mut too_long = false
+        while true {
+            let c = match next {
+                Some(b) => b as i64,
+                None => -1,
+            }
+            if c == 10 {
+                break
+            }
+            if pending_cr {
+                if used == dst.len {
+                    too_long = true
+                } else {
+                    let _ = core::set(mut dst, used, 13 as u8)
+                    used += 1
+                }
+            }
+            if c < 0 {
+                break
+            }
+            pending_cr = c == 13
+            if !pending_cr {
+                if used == dst.len {
+                    too_long = true
+                } else {
+                    let _ = core::set(mut dst, used, c as u8)
+                    used += 1
+                }
+            }
+            next = self.next_byte()?
+        }
+        if too_long {
+            return Err(IoFailed)
+        }
+        Ok(Some(used))
+    }
+
+    pub fn into_inner(move self) -> R {
+        self.inner
+    }
+}
+
+pub struct BufWriter[W] @p {
+    inner: W,
+    buffer: Bytes,
+    used: i64,
+}
+
+pub fn buf_writer[W: Write](mut p: @stack, move inner: W, capacity: i64) -> Result[BufWriter[W], IoError] @p ! Alloc(p) {
+    if capacity <= 0 {
+        return Err(IoPoolFull)
+    }
+    let b = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(x) => x,
+        Err(_) => return Err(IoPoolFull),
+    }
+    Ok(BufWriter { inner: inner, buffer: b, used: 0 })
+}
+
+impl[W: Write] BufWriter[W] {
+    pub fn flush(mut self) -> Result[bool, IoError] {
+        let mut sent = 0
+        while sent < self.used {
+            let chunk = match core::view(self.buffer, sent, self.used) {
+                Some(v) => v,
+                None => return Err(IoFailed),
+            }
+            let n = self.inner.write(chunk)?
+            if n <= 0 {
+                return Err(Kind(UnexpectedEof))
+            }
+            sent += n
+        }
+        self.used = 0
+        self.inner.flush()
+    }
+
+    pub fn put(mut self, byte: u8) -> Result[bool, IoError] {
+        if self.used == self.buffer.len {
+            let _ = self.flush()?
+        }
+        let mut b = self.buffer
+        if !core::set(mut b, self.used, byte) {
+            return Err(IoFailed)
+        }
+        self.used += 1
+        Ok(true)
+    }
+
+    pub fn write(mut self, data: Bytes) -> Result[i64, IoError] {
+        for i in 0..data.len {
+            let _ = self.put(core::octet(data, i) as u8)?
+        }
+        Ok(data.len)
+    }
+
+    pub fn write_all(mut self, data: Bytes) -> Result[i64, IoError] {
+        self.write(data)
+    }
+
+    pub fn write_str(mut self, s: Str) -> Result[i64, IoError] {
+        for i in 0..s.len {
+            let _ = self.put(core::octet(s, i) as u8)?
+        }
+        Ok(s.len)
+    }
+
+    pub fn write_line(mut self, s: Str) -> Result[i64, IoError] {
+        let n = self.write_str(s)?
+        let _ = self.put(10)?
+        Ok(n + 1)
+    }
+
+    pub fn into_inner(move self) -> W {
+        self.inner
+    }
+}
+
+pub fn copy[R: Read, W: Write](mut src: R, mut dst: W, mut scratch: Bytes) -> Result[i64, IoError] {
+    if scratch.len <= 0 {
+        return Err(Kind(InvalidInput))
+    }
+    let mut total = 0
+    while true {
+        let n = src.read(mut scratch)?
+        if n <= 0 {
+            break
+        }
+        let mut sent = 0
+        while sent < n {
+            let chunk = match core::view(scratch, sent, n) {
+                Some(v) => v,
+                None => return Err(IoFailed),
+            }
+            let w = dst.write(chunk)?
+            if w <= 0 {
+                return Err(Kind(UnexpectedEof))
+            }
+            sent += w
+        }
+        total += n
+    }
+    Ok(total)
 }
 
 pub struct Reader @p {
@@ -169,11 +739,11 @@ impl Reader {
                 return match decode_text(mut p, self.buffer, first, end) {
                     Ok(s) => Ok(Some(s)),
                     Err(e) => match e {
-                        IoFailed => Err(IoFailed),
                         IoPoolFull => {
                             self.pos = first
                             Err(IoPoolFull)
                         },
+                        _ => Err(IoFailed),
                     },
                 }
             }
@@ -347,4 +917,104 @@ fn buffered_capacity() {
         Ok(w) => w.used == 0 && w.buffer.len == 4,
         Err(_) => false,
     })
+}
+
+@test
+fn composable_cursor_buffered_io_and_copy() {
+    pool p = StackPool::fixed(4096)
+    assert(error_kind_from_code(-10) == NotFound)
+    assert(error_kind_from_code(-12) == AlreadyExists)
+    assert(error_kind_from_code(-21) == NotADirectory)
+    assert(error_kind_from_code(-22) == NotEmpty)
+    assert(error_kind_from_code(-14) == ConnectionRefused)
+    assert(error_kind_from_code(-17) == AddrInUse)
+    assert(error_kind_from_code(-24) == PoolFull)
+    assert(IoPoolFull.kind() == PoolFull)
+    assert(IoFailed.kind() == Other)
+    assert(Kind(BrokenPipe).kind() == BrokenPipe)
+    let out_buf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let cur = write_cursor(out_buf)
+    let mut bw = match buf_writer[BytesCursor](mut p, move cur, 4) {
+        Ok(w) => w,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match bw.write_line("alpha") {
+        Ok(n) => n == 6,
+        Err(_) => false,
+    })
+    assert(match bw.write_line("beta\r") {
+        Ok(n) => n == 6,
+        Err(_) => false,
+    })
+    assert(match bw.write_str("gamma") {
+        Ok(n) => n == 5,
+        Err(_) => false,
+    })
+    assert(match bw.flush() {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    let mut written = bw.into_inner()
+    assert_eq(written.position(), 17)
+    assert_eq(match written.seek(Start(0)) {
+        Ok(pos) => pos,
+        Err(_) => -1,
+    }, 0)
+    let mut br = match buf_reader[BytesCursor](mut p, move written, 5) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match br.read_line(mut p, 16) {
+        Ok(Some(s)) => s,
+        _ => "err",
+    }, "alpha")
+    assert_eq(match br.read_line(mut p, 16) {
+        Ok(Some(s)) => s,
+        _ => "err",
+    }, "beta")
+    assert_eq(match br.read_line(mut p, 16) {
+        Ok(Some(s)) => s,
+        _ => "err",
+    }, "gamma")
+    assert(match br.read_line(mut p, 16) {
+        Ok(None) => true,
+        _ => false,
+    })
+    let mut src = br.into_inner()
+    assert_eq(match src.seek(Start(6)) {
+        Ok(pos) => pos,
+        Err(_) => -1,
+    }, 6)
+    let copy_buf = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut dst = write_cursor(copy_buf)
+    let mut scratch = match Bytes::try_alloc(mut p, 4, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match copy[BytesCursor, BytesCursor](mut src, mut dst, mut scratch) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 11)
+    assert_eq(dst.position(), 11)
 }

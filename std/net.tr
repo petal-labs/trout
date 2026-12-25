@@ -1,3 +1,5 @@
+use std::io
+
 pub struct TcpListener @p {
     handle: i64,
 }
@@ -13,16 +15,51 @@ pub struct UdpSocket @p {
 pub enum NetError {
     Failed,
     TimedOut,
+    ConnectionRefused,
+    ConnectionReset,
+    BrokenPipe,
+    AddrInUse,
+    AddrNotAvailable,
+    PermissionDenied,
+    InvalidInput,
+    Unsupported,
+    NetPoolFull,
+}
+
+impl NetError {
+    pub fn kind(self) -> io::ErrorKind {
+        match self {
+            TimedOut => io::TimedOut,
+            ConnectionRefused => io::ConnectionRefused,
+            ConnectionReset => io::ConnectionReset,
+            BrokenPipe => io::BrokenPipe,
+            AddrInUse => io::AddrInUse,
+            AddrNotAvailable => io::AddrNotAvailable,
+            PermissionDenied => io::PermissionDenied,
+            InvalidInput => io::InvalidInput,
+            Unsupported => io::Unsupported,
+            NetPoolFull => io::PoolFull,
+            Failed => io::Other,
+        }
+    }
 }
 
 fn count(status: i64) -> Result[i64, NetError] {
-    if status == -3 {
-        return Err(TimedOut)
+    if status >= 0 {
+        return Ok(status)
     }
-    if status < 0 {
-        Err(Failed)
-    } else {
-        Ok(status)
+    match io::error_kind_from_code(status) {
+        io::TimedOut => Err(TimedOut),
+        io::ConnectionRefused => Err(ConnectionRefused),
+        io::ConnectionReset => Err(ConnectionReset),
+        io::BrokenPipe => Err(BrokenPipe),
+        io::AddrInUse => Err(AddrInUse),
+        io::AddrNotAvailable => Err(AddrNotAvailable),
+        io::PermissionDenied => Err(PermissionDenied),
+        io::InvalidInput => Err(InvalidInput),
+        io::Unsupported => Err(Unsupported),
+        io::PoolFull => Err(NetPoolFull),
+        _ => Err(Failed),
     }
 }
 
@@ -271,7 +308,7 @@ impl TcpStream {
         }
         let mut buf = match Bytes::try_alloc(mut p, max_bytes, 0) {
             Ok(v) => v,
-            Err(_) => return Err(Failed),
+            Err(_) => return Err(NetPoolFull),
         }
         for i in 0..max_bytes {
             let mut next = match core::view(buf, i, i + 1) {
@@ -395,4 +432,46 @@ fn frames_preserve_the_following_message() ! Async, Net {
         Ok(v) => v,
         Err(_) => false,
     })
+}
+
+@sim_test
+fn net_error_kinds_are_distinct() ! Async, Net {
+    pool p = StackPool::fixed(4096)
+    assert(match connect(mut p, "127.0.0.1:49999", 5).await {
+        Err(e) => e.kind() == io::ConnectionRefused,
+        Ok(s) => {
+            let _ = s.close()
+            false
+        },
+    })
+    assert(match listen(mut p, "not-an-addr") {
+        Err(e) => e.kind() == io::InvalidInput,
+        Ok(l) => {
+            let _ = l.close()
+            false
+        },
+    })
+    let listener = match listen(mut p, "127.0.0.1:4242") {
+        Ok(l) => l,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match listen(mut p, "127.0.0.1:4242") {
+        Err(e) => e.kind() == io::AddrInUse,
+        Ok(l2) => {
+            let _ = l2.close()
+            false
+        },
+    })
+    assert(fail_next("127.0.0.1:4242"))
+    assert(match connect(mut p, "127.0.0.1:4242", 5).await {
+        Err(e) => e.kind() == io::ConnectionReset,
+        Ok(s) => {
+            let _ = s.close()
+            false
+        },
+    })
+    assert(listener.close())
 }

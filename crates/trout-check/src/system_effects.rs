@@ -1,6 +1,6 @@
 //! Check the authority of calls, effect-polymorphic callbacks, and simulator entry points.
-use crate::checker::{CallableSigs, CheckDiagnostic};
-use std::collections::BTreeSet;
+use crate::checker::{CallableSigs, CheckDiagnostic, ResolvedCallEffects};
+use std::collections::{BTreeSet, HashMap};
 use trout_syntax::{ast::*, span::Span, visit};
 
 fn name(e: &Expr) -> Option<String> {
@@ -11,11 +11,14 @@ fn name(e: &Expr) -> Option<String> {
         _ => None,
     }
 }
-fn system(n: &str) -> bool {
+pub(super) fn is_system_effect(n: &str) -> bool {
     matches!(
         n,
         "FS" | "IO" | "Env" | "FFI" | "Clock" | "Rand" | "Net" | "Async"
     )
+}
+fn system(n: &str) -> bool {
+    is_system_effect(n)
 }
 pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
     match n {
@@ -153,14 +156,19 @@ fn collect_async_closure_vars(blk: &Block, sigs: &CallableSigs, out: &mut BTreeS
         }
     }
 }
-pub(super) fn check(files: &[SourceFile], sigs: &CallableSigs, out: &mut Vec<CheckDiagnostic>) {
+pub(super) fn check(
+    files: &[SourceFile],
+    sigs: &CallableSigs,
+    resolved_call_effects: &HashMap<(usize, Span), ResolvedCallEffects>,
+    out: &mut Vec<CheckDiagnostic>,
+) {
     let mut externs = BTreeSet::new();
     for item in files.iter().flat_map(|f| &f.items) {
         if let TopItemKind::ExternBlock(b) = &item.kind {
             externs.extend(b.fns.iter().map(|s| s.name.as_str()));
         }
     }
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
         let simulations: BTreeSet<_> = file
             .items
             .iter()
@@ -208,7 +216,7 @@ pub(super) fn check(files: &[SourceFile], sigs: &CallableSigs, out: &mut Vec<Che
                 let Some(n) = name(callee) else {
                     return;
                 };
-                let mut required: BTreeSet<_> = host_effects(&n).iter().copied().collect();
+                let mut required: BTreeSet<&str> = host_effects(&n).iter().copied().collect();
                 if externs.contains(n.as_str()) {
                     required.insert("FFI");
                 }
@@ -221,16 +229,22 @@ pub(super) fn check(files: &[SourceFile], sigs: &CallableSigs, out: &mut Vec<Che
                         }
                     }
                 }
+                let resolved = resolved_call_effects.get(&(file_idx, e.span));
+                if let Some(res) = resolved {
+                    required.extend(res.effects.iter().map(String::as_str));
+                }
                 if let Some(sig) = sigs.callee(callee) {
-                    if sig_has_async(sig) {
-                        required.insert("Async");
+                    if !resolved.is_some_and(|r| r.exact_method) {
+                        if sig_has_async(sig) {
+                            required.insert("Async");
+                        }
+                        required.extend(
+                            sig.effects
+                                .iter()
+                                .map(|e| e.name.as_str())
+                                .filter(|n| system(n)),
+                        );
                     }
-                    required.extend(
-                        sig.effects
-                            .iter()
-                            .map(|e| e.name.as_str())
-                            .filter(|n| system(n)),
-                    );
                     for (arg, param) in args.iter().zip(&sig.params) {
                         if let Param::Named {
                             mode: ParamMode::Move,

@@ -1,3 +1,213 @@
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+impl Ordering {
+    pub fn is_less(self) -> bool {
+        match self {
+            Less => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_equal(self) -> bool {
+        match self {
+            Equal => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_greater(self) -> bool {
+        match self {
+            Greater => true,
+            _ => false,
+        }
+    }
+
+    pub fn to_i64(self) -> i64 {
+        match self {
+            Less => -1,
+            Equal => 0,
+            Greater => 1,
+        }
+    }
+}
+
+pub fn ordering_from_i64(n: i64) -> Ordering {
+    if n < 0 {
+        Less
+    } else if n > 0 {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+pub spec Ord {
+    fn cmp(self, other: Self) -> Ordering
+}
+
+impl Ord for bool {
+    pub fn cmp(self, other: bool) -> Ordering {
+        if self == other {
+            Equal
+        } else if !self {
+            Less
+        } else {
+            Greater
+        }
+    }
+}
+
+impl Ord for i8 {
+    pub fn cmp(self, other: i8) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for i16 {
+    pub fn cmp(self, other: i16) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for i32 {
+    pub fn cmp(self, other: i32) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for i64 {
+    pub fn cmp(self, other: i64) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for isize {
+    pub fn cmp(self, other: isize) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for u8 {
+    pub fn cmp(self, other: u8) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for u16 {
+    pub fn cmp(self, other: u16) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for u32 {
+    pub fn cmp(self, other: u32) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for u64 {
+    pub fn cmp(self, other: u64) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for usize {
+    pub fn cmp(self, other: usize) -> Ordering {
+        if self < other {
+            Less
+        } else if self > other {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
+impl Ord for Str {
+    pub fn cmp(self, other: Str) -> Ordering {
+        let limit = if self.len < other.len {
+            self.len
+        } else {
+            other.len
+        }
+        for i in 0..limit {
+            let a = core::octet(self, i)
+            let b = core::octet(other, i)
+            if a < b {
+                return Less
+            }
+            if a > b {
+                return Greater
+            }
+        }
+        if self.len < other.len {
+            Less
+        } else if self.len > other.len {
+            Greater
+        } else {
+            Equal
+        }
+    }
+}
+
 fn split_point(len: i64, mid: i64) -> i64
   ens (ret == -1 && (mid < 0 || mid > len)) || (ret == mid && ret >= 0 && ret <= len)
 {
@@ -199,6 +409,184 @@ pub fn binary_search[T](xs: Slice[T], key: T) -> i64 {
     }
 }
 
+// Stable comparator insertion sort: in-place, zero scratch allocation, O(n^2) worst-case.
+pub fn insertion_sort_by[T, !E](mut xs: Slice[T], cmp: fn(T, T) -> i64 ! E) ! E {
+    for i in 1..xs.len {
+        let mut j = i
+        while j > 0 {
+            let a = match core::get(xs, j - 1) {
+                Some(x) => x,
+                None => return,
+            }
+            let b = match core::get(xs, j) {
+                Some(x) => x,
+                None => return,
+            }
+            if cmp(a, b) <= 0 {
+                break
+            }
+            let _ = swap[T](mut xs, j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+// In-place, zero-allocation O(n log n) worst-case heapsort using a comparator `fn(T, T) -> i64`.
+pub fn sort_by[T, !E](mut xs: Slice[T], cmp: fn(T, T) -> i64 ! E) ! E {
+    let n = xs.len
+    if n <= 1 {
+        return
+    }
+    if n <= 16 {
+        for i in 1..n {
+            let mut j = i
+            while j > 0 {
+                let a = match core::get(xs, j - 1) {
+                    Some(x) => x,
+                    None => return,
+                }
+                let b = match core::get(xs, j) {
+                    Some(x) => x,
+                    None => return,
+                }
+                if cmp(a, b) <= 0 {
+                    break
+                }
+                let _ = swap[T](mut xs, j - 1, j)
+                j -= 1
+            }
+        }
+        return
+    }
+    let mut start = n / 2
+    while start > 0 {
+        start -= 1
+        let mut root = start
+        while n - 1 - root > root {
+            let left = root * 2 + 1
+            let right = left + 1
+            let mut largest = root
+            let mut best = match core::get(xs, root) {
+                Some(v) => v,
+                None => return,
+            }
+            let left_val = match core::get(xs, left) {
+                Some(v) => v,
+                None => return,
+            }
+            if cmp(best, left_val) < 0 {
+                largest = left
+                best = left_val
+            }
+            if right < n {
+                let right_val = match core::get(xs, right) {
+                    Some(v) => v,
+                    None => return,
+                }
+                if cmp(best, right_val) < 0 {
+                    largest = right
+                }
+            }
+            if largest == root {
+                break
+            }
+            let _ = swap[T](mut xs, root, largest)
+            root = largest
+        }
+    }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        let _ = swap[T](mut xs, 0, end)
+        let mut root = 0
+        while end - 1 - root > root {
+            let left = root * 2 + 1
+            let right = left + 1
+            let mut largest = root
+            let mut best = match core::get(xs, root) {
+                Some(v) => v,
+                None => return,
+            }
+            let left_val = match core::get(xs, left) {
+                Some(v) => v,
+                None => return,
+            }
+            if cmp(best, left_val) < 0 {
+                largest = left
+                best = left_val
+            }
+            if right < end {
+                let right_val = match core::get(xs, right) {
+                    Some(v) => v,
+                    None => return,
+                }
+                if cmp(best, right_val) < 0 {
+                    largest = right
+                }
+            }
+            if largest == root {
+                break
+            }
+            let _ = swap[T](mut xs, root, largest)
+            root = largest
+        }
+    }
+}
+
+pub fn is_sorted_by[T, !E](xs: Slice[T], cmp: fn(T, T) -> i64 ! E) -> bool ! E {
+    for i in 1..xs.len {
+        let prev = match core::get(xs, i - 1) {
+            Some(v) => v,
+            None => return true,
+        }
+        let curr = match core::get(xs, i) {
+            Some(v) => v,
+            None => return true,
+        }
+        if cmp(prev, curr) > 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn binary_search_by[T, !E](xs: Slice[T], key: T, cmp: fn(T, T) -> i64 ! E) -> i64 ! E {
+    let mut lo = 0
+    let mut hi = xs.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let x = match core::get(xs, mid) {
+            Some(v) => v,
+            None => return -1,
+        }
+        if cmp(x, key) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    match core::get(xs, lo) {
+        Some(x) => if cmp(x, key) == 0 {
+            lo
+        } else {
+            -1
+        },
+        None => -1,
+    }
+}
+
+pub fn sort_ord[T: Ord](mut xs: Slice[T]) {
+    sort_by[T](mut xs, |a, b| a.cmp(b).to_i64())
+}
+
+pub fn is_sorted_ord[T: Ord](xs: Slice[T]) -> bool {
+    is_sorted_by[T](xs, |a, b| a.cmp(b).to_i64())
+}
+
+pub fn binary_search_ord[T: Ord](xs: Slice[T], key: T) -> i64 {
+    binary_search_by[T](xs, key, |a, b| a.cmp(b).to_i64())
+}
+
 pub fn map_slice[T, U, !E](xs: Slice[T], mut p: @stack, f: fn(T) -> U ! E) -> Result[Slice[U], PoolFull] @p ! Alloc(p), E {
     let first = match core::get(xs, 0) {
         Some(x) => x,
@@ -333,4 +721,45 @@ fn sort_reverse_and_combinators() {
     assert(!any[i64](xs, |x| x > 100))
     assert(all[i64](xs, |x| x >= -32 && x <= 31))
     assert(!all[i64](xs, |x| x > 0))
+}
+
+struct SortItem {
+    key: i64,
+    tag: i64,
+}
+
+impl Ord for SortItem {
+    fn cmp(self, other: SortItem) -> Ordering {
+        self.key.cmp(other.key)
+    }
+}
+
+@test
+fn comparator_and_ord_sorting_on_structs_and_strings() {
+    pool p = StackPool::fixed(4096)
+    let mut items = match p.try_alloc_slice[SortItem](24, SortItem { key: 0, tag: 0 }) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..24 {
+        let k = (i * 11 + 5) % 24
+        let _ = core::set(mut items, i, SortItem { key: k, tag: i })
+    }
+    assert(!is_sorted_ord[SortItem](items))
+    sort_ord[SortItem](mut items)
+    assert(is_sorted_ord[SortItem](items))
+    assert_eq(binary_search_ord[SortItem](items, SortItem { key: 17, tag: 0 }), 17)
+    assert_eq(binary_search_ord[SortItem](items, SortItem { key: 99, tag: 0 }), -1)
+    sort_by[SortItem](mut items, |a, b| b.key - a.key)
+    assert(is_sorted_by[SortItem](items, |a, b| b.key - a.key))
+    assert_eq(binary_search_by[SortItem](items, SortItem { key: 23, tag: 0 }, |a, b| b.key - a.key), 0)
+    let mut words: Slice[Str] = ["pear", "apple", "fig", "banana", "apple"]
+    sort_ord[Str](mut words)
+    assert(is_sorted_ord[Str](words))
+    assert_eq(binary_search_ord[Str](words, "apple"), 0)
+    assert_eq(binary_search_ord[Str](words, "fig"), 3)
+    assert_eq(binary_search_ord[Str](words, "cherry"), -1)
 }

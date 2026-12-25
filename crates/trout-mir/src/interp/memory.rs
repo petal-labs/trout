@@ -162,8 +162,9 @@ impl Machine<'_> {
                 let code = op.as_i64()?;
                 let (buf, count) = if code == trout_runtime::standard_io::Op::FileReadDir as i64 {
                     // Capacity may span a sparse virtual pool. Copy only returned bytes.
-                    let Some(entries) = self.files.read_directory(n) else {
-                        return Ok(Some(MVal::I64(-1)));
+                    let entries = match self.files.read_directory(n) {
+                        Ok(entries) => entries,
+                        Err(code) => return Ok(Some(MVal::I64(code))),
                     };
                     let count = entries.len() as i64;
                     (entries, count)

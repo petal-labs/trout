@@ -83,6 +83,14 @@ struct Keys {
 /// Reports every callable whose key in one of the indexes is already taken.
 pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>) {
     let structs = struct_names(files);
+    let enums: BTreeSet<&str> = files
+        .iter()
+        .flat_map(|f| &f.items)
+        .filter_map(|item| match &item.kind {
+            TopItemKind::Enum(e) => Some(e.name.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut keys = Keys::default();
     // Names of receiverless impl functions.
     let mut statics: BTreeSet<String> = BTreeSet::new();
@@ -104,7 +112,11 @@ pub(crate) fn check(files: &[SourceFile], diagnostics: &mut Vec<CheckDiagnostic>
                 }
                 TopItemKind::Impl(imp) => {
                     let ty = impl_type_name(imp);
-                    let lowered_on = callable_keys::impl_struct(imp, |s| structs.contains(s));
+                    let lowered_on = callable_keys::impl_struct(imp, |s| {
+                        structs.contains(s)
+                            || enums.contains(s)
+                            || callable_keys::is_builtin_receiver_type(s)
+                    });
                     for m in &imp.members {
                         let ImplMemberKind::Fn(d) = &m.kind else {
                             continue;

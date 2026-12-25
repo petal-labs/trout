@@ -1,3 +1,173 @@
+pub spec Hash {
+    fn hash(self) -> u64
+}
+
+pub spec Eq {
+    fn eq(self, other: Self) -> bool
+}
+
+fn hash_le_bytes(bits: u64, count: i64) -> u64 {
+    let mut value: u64 = (-3750763034362895579) as u64
+    for i in 0..count {
+        let octet = (bits >> (i * 8)) & 255
+        value = value *% 1099511628211 +% octet
+    }
+    value
+}
+
+impl Hash for bool {
+    pub fn hash(self) -> u64 {
+        let bits: u64 = if self {
+            1
+        } else {
+            0
+        }
+        hash_le_bytes(bits, 1)
+    }
+}
+
+impl Eq for bool {
+    pub fn eq(self, other: bool) -> bool {
+        self == other
+    }
+}
+
+impl Hash for i8 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 1)
+    }
+}
+
+impl Eq for i8 {
+    pub fn eq(self, other: i8) -> bool {
+        self == other
+    }
+}
+
+impl Hash for i16 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 2)
+    }
+}
+
+impl Eq for i16 {
+    pub fn eq(self, other: i16) -> bool {
+        self == other
+    }
+}
+
+impl Hash for i32 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 4)
+    }
+}
+
+impl Eq for i32 {
+    pub fn eq(self, other: i32) -> bool {
+        self == other
+    }
+}
+
+impl Hash for i64 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 8)
+    }
+}
+
+impl Eq for i64 {
+    pub fn eq(self, other: i64) -> bool {
+        self == other
+    }
+}
+
+impl Hash for isize {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 8)
+    }
+}
+
+impl Eq for isize {
+    pub fn eq(self, other: isize) -> bool {
+        self == other
+    }
+}
+
+impl Hash for u8 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 1)
+    }
+}
+
+impl Eq for u8 {
+    pub fn eq(self, other: u8) -> bool {
+        self == other
+    }
+}
+
+impl Hash for u16 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 2)
+    }
+}
+
+impl Eq for u16 {
+    pub fn eq(self, other: u16) -> bool {
+        self == other
+    }
+}
+
+impl Hash for u32 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 4)
+    }
+}
+
+impl Eq for u32 {
+    pub fn eq(self, other: u32) -> bool {
+        self == other
+    }
+}
+
+impl Hash for u64 {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self, 8)
+    }
+}
+
+impl Eq for u64 {
+    pub fn eq(self, other: u64) -> bool {
+        self == other
+    }
+}
+
+impl Hash for usize {
+    pub fn hash(self) -> u64 {
+        hash_le_bytes(self as u64, 8)
+    }
+}
+
+impl Eq for usize {
+    pub fn eq(self, other: usize) -> bool {
+        self == other
+    }
+}
+
+impl Hash for Str {
+    pub fn hash(self) -> u64 {
+        let mut value: u64 = (-3750763034362895579) as u64
+        for i in 0..self.len {
+            value = value *% 1099511628211 +% (core::octet(self, i) as u64)
+        }
+        value
+    }
+}
+
+impl Eq for Str {
+    pub fn eq(self, other: Str) -> bool {
+        self == other
+    }
+}
+
 pub struct Vec[T] @p {
     slots: Slice[Option[T]],
     len: i64,
@@ -240,7 +410,7 @@ impl[T] RingBuf[T] {
     }
 }
 
-impl[K, V] HashMap[K, V] {
+impl[K: Hash + Eq, V] HashMap[K, V] {
     pub fn len(self) -> i64 {
         self.len
     }
@@ -318,7 +488,7 @@ impl[K, V] HashMap[K, V] {
                 None => break,
             }
             let (k, value) = pair
-            let home = (hash[K](k) % (n as u64)) as i64
+            let home = (k.hash() % (n as u64)) as i64
             if distance(home, hole, n) < distance(home, i, n) {
                 let _ = core::set(mut slots, hole, Some(pair))
                 let _ = core::set(mut slots, i, None)
@@ -347,7 +517,7 @@ impl[K, V] HashMap[K, V] {
     }
 }
 
-impl[T] HashSet[T] {
+impl[T: Hash + Eq] HashSet[T] {
     pub fn len(self) -> i64 {
         self.map.len
     }
@@ -444,27 +614,18 @@ fn distance(home: i64, slot: i64, capacity: i64) -> i64
     }
 }
 
-// Fixed polynomial hash over UTF-8 or the little-endian bytes of an integer key.
-fn hash[K](key: K) -> u64 {
-    let mut value: u64 = (-3750763034362895579) as u64
-    for i in 0..core::key_size(key) {
-        value = value *% 1099511628211 +% (core::key_octet(key, i) as u64)
-    }
-    value
-}
-
-pub fn hash_map[K, V](mut p: @stack, capacity: i64) -> Result[HashMap[K, V], PoolFull] @p ! Alloc(p) {
+pub fn hash_map[K: Hash + Eq, V](mut p: @stack, capacity: i64) -> Result[HashMap[K, V], PoolFull] @p ! Alloc(p) {
     let empty: Option[(K, V)] = None
     let slots = p.try_alloc_slice(capacity, empty)?
     Ok(HashMap { slots: slots, len: 0 })
 }
 
-fn locate[K, V](m: HashMap[K, V], key: K) -> i64 {
+fn locate[K: Hash + Eq, V](m: HashMap[K, V], key: K) -> i64 {
     let n = m.slots.len
     if n <= 0 {
         return -1
     }
-    let mut i = (hash[K](key) % (n as u64)) as i64
+    let mut i = (key.hash() % (n as u64)) as i64
     for probes in 0..n {
         let slot = match core::get(m.slots, i) {
             Some(x) => x,
@@ -473,7 +634,7 @@ fn locate[K, V](m: HashMap[K, V], key: K) -> i64 {
         match slot {
             Some(pair) => {
                 let (k, v) = pair
-                if k == key {
+                if k.eq(key) {
                     return i
                 }
             },
@@ -484,36 +645,36 @@ fn locate[K, V](m: HashMap[K, V], key: K) -> i64 {
     return -1
 }
 
-pub fn insert[K, V](mut m: HashMap[K, V], key: K, value: V) -> bool {
+pub fn insert[K: Hash + Eq, V](mut m: HashMap[K, V], key: K, value: V) -> bool {
     m.insert(key, value)
 }
 
-pub fn lookup[K, V](m: HashMap[K, V], key: K) -> Option[V] {
+pub fn lookup[K: Hash + Eq, V](m: HashMap[K, V], key: K) -> Option[V] {
     m.lookup(key)
 }
 
-pub fn remove[K, V](mut m: HashMap[K, V], key: K) -> Option[V] {
+pub fn remove[K: Hash + Eq, V](mut m: HashMap[K, V], key: K) -> Option[V] {
     m.remove(key)
 }
 
-pub fn entry[K, V](m: HashMap[K, V], i: i64) -> Option[(K, V)] {
+pub fn entry[K: Hash + Eq, V](m: HashMap[K, V], i: i64) -> Option[(K, V)] {
     m.entry(i)
 }
 
-pub fn hash_set[T](mut p: @stack, capacity: i64) -> Result[HashSet[T], PoolFull] @p ! Alloc(p) {
+pub fn hash_set[T: Hash + Eq](mut p: @stack, capacity: i64) -> Result[HashSet[T], PoolFull] @p ! Alloc(p) {
     let map = hash_map[T, bool](mut p, capacity)?
     Ok(HashSet { map: map })
 }
 
-pub fn add[T](mut s: HashSet[T], key: T) -> bool {
+pub fn add[T: Hash + Eq](mut s: HashSet[T], key: T) -> bool {
     s.add(key)
 }
 
-pub fn contains[T](s: HashSet[T], key: T) -> bool {
+pub fn contains[T: Hash + Eq](s: HashSet[T], key: T) -> bool {
     s.contains(key)
 }
 
-pub fn discard[T](mut s: HashSet[T], key: T) -> bool {
+pub fn discard[T: Hash + Eq](mut s: HashSet[T], key: T) -> bool {
     s.discard(key)
 }
 
@@ -693,4 +854,87 @@ fn ring_buf_map_and_set_methods() {
     assert_eq(s.len(), 1)
     s.clear()
     assert(s.is_empty())
+}
+
+struct PointKey {
+    x: i64,
+    y: i64,
+}
+
+impl Hash for PointKey {
+    fn hash(self) -> u64 {
+        self.x.hash() *% 1099511628211 +% self.y.hash()
+    }
+}
+
+impl Eq for PointKey {
+    fn eq(self, other: PointKey) -> bool {
+        self.x == other.x && self.y == other.y
+    }
+}
+
+enum ColorKey {
+    Red,
+    Green,
+    Blue,
+}
+
+impl Hash for ColorKey {
+    fn hash(self) -> u64 {
+        match self {
+            Red => 1 as u64,
+            Green => 2 as u64,
+            Blue => 3 as u64,
+        }
+    }
+}
+
+impl Eq for ColorKey {
+    fn eq(self, other: ColorKey) -> bool {
+        self == other
+    }
+}
+
+@test
+fn custom_struct_and_enum_hash_keys() {
+    pool p = StackPool::fixed(4096)
+    let mut pm = match hash_map[PointKey, i64](mut p, 8) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(pm.insert(PointKey { x: 1, y: 2 }, 100))
+    assert(pm.insert(PointKey { x: 2, y: 1 }, 200))
+    assert_eq(match pm.get(PointKey { x: 1, y: 2 }) {
+        Some(v) => v,
+        None => -1,
+    }, 100)
+    assert_eq(match pm.get(PointKey { x: 2, y: 1 }) {
+        Some(v) => v,
+        None => -1,
+    }, 200)
+    assert(pm.insert(PointKey { x: 1, y: 2 }, 150))
+    assert_eq(pm.len(), 2)
+    assert_eq(match pm.remove(PointKey { x: 1, y: 2 }) {
+        Some(v) => v,
+        None => -1,
+    }, 150)
+    assert(!pm.contains_key(PointKey { x: 1, y: 2 }))
+    let mut cs = match hash_set[ColorKey](mut p, 4) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(cs.add(Red))
+    assert(cs.add(Blue))
+    assert(cs.add(Red))
+    assert_eq(cs.len(), 2)
+    assert(cs.contains(Red))
+    assert(!cs.contains(Green))
+    assert(cs.discard(Blue))
+    assert(!cs.contains(Blue))
 }

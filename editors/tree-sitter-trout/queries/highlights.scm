@@ -98,11 +98,11 @@
 
 ; Builtin primitive types
 ((type_identifier) @type.builtin
-  (#match? @type.builtin "^(bool|i8|i16|i32|i64|u8|u16|u32|u64|usize|f32|f64|char|int|real|unit)$"))
+  (#match? @type.builtin "^(bool|i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|char|int|real|unit)$"))
 
 ; Builtin generic/pool/collection types
 ((type_identifier) @type.builtin
-  (#match? @type.builtin "^(Slice|Str|Bytes|Option|Result|Box|StackPool|SlotPool|SlicePool|ArenaPool|SharedPool|TaskPool|PoolFull|DetachedHandle|DetachedSpan)$"))
+  (#match? @type.builtin "^(Self|Slice|Str|Bytes|Option|Result|Box|StackPool|SlotPool|SlicePool|ArenaPool|SharedPool|TaskPool|PoolFull|DetachedHandle|DetachedSpan)$"))
 
 (type_identifier) @type
 
