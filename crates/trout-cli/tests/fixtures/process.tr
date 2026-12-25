@@ -1,0 +1,140 @@
+use std::env
+
+use std::io
+
+use std::process
+
+fn capture_full_pipes() -> Result[bool, io::IoError] ! Process {
+    pool p = StackPool::fixed(1052672)
+    let cmd = process::command("python3").arg(mut p, "-c")?
+    // Fill stderr before writing stdout. A collector that drains only stdout will stall.
+    let cmd = cmd.arg(mut p, "import signal, sys; signal.alarm(10); sys.stderr.buffer.write(b'ab' * 262144); sys.stderr.buffer.flush(); sys.stdout.buffer.write(b'xy' * 262144)")?
+    let out = cmd.output(mut p, 1048576)?
+    let stdout_ok = out.stdout.len == 524288 && core::octet(out.stdout, 0) == 120 && core::octet(out.stdout, 524287) == 121
+    let stderr_ok = out.stderr.len == 524288 && core::octet(out.stderr, 0) == 97 && core::octet(out.stderr, 524287) == 98
+    Ok(out.status == 0 && stdout_ok && stderr_ok)
+}
+
+fn run() -> Result[i64, io::IoError] ! Process, IO, Env {
+    pool p = StackPool::fixed(16384)
+    if process::id() <= 0 {
+        return Ok(1)
+    }
+    if !capture_full_pipes()? {
+        return Ok(23)
+    }
+    match env::set_var("TROUT_CHILD_OVERLAY", "inherited") {
+        Ok(true) => {
+        },
+        _ => return Ok(19),
+    }
+    let inherited = process::command("/bin/sh").arg(mut p, "-c")?
+    let inherited = inherited.arg(mut p, "printf '%s' \"$TROUT_CHILD_OVERLAY\"")?
+    let inherited_out = inherited.output(mut p, 9)?
+    if inherited_out.stdout.len != 9 || core::octet(inherited_out.stdout, 0) != 105 {
+        return Ok(20)
+    }
+    let ignored = process::command("yes")
+    match ignored.output(mut p, 128) {
+        Err(e) => {
+            if e.kind() != io::PoolFull {
+                return Ok(21)
+            }
+        },
+        Ok(_) => return Ok(22),
+    }
+    let base = process::command("/bin/sh")
+    let base = base.env(mut p, "TROUT_GONE", "early")?
+    let base = base.env_clear()
+    let base = base.env(mut p, "TROUT_DROP", "one")?
+    let base = base.env_remove(mut p, "TROUT_DROP")?
+    let base = base.env(mut p, "TROUT_KEEP", "two")?
+    let args: Slice[Str] = ["-c", "printf '%s' \"$TROUT_GONE$TROUT_DROP$TROUT_KEEP\"; printf 'err' >&2; exit 23"]
+    let cmd = base.args(mut p, args)?
+    let out = cmd.output(mut p, 6)?
+    if out.status != 23 || out.stdout.len != 3 || out.stderr.len != 3 {
+        return Ok(2)
+    }
+    if core::octet(out.stdout, 0) != 116 || core::octet(out.stdout, 2) != 111 || core::octet(out.stderr, 0) != 101 {
+        return Ok(3)
+    }
+    match cmd.output(mut p, 5) {
+        Err(e) => {
+            if e.kind() != io::PoolFull {
+                return Ok(4)
+            }
+        },
+        Ok(_) => return Ok(5),
+    }
+    let cwd = process::command("/bin/pwd").current_dir("/")
+    let o = cwd.output(mut p, 2)?
+    if o.stdout.len != 2 || core::octet(o.stdout, 0) != 47 || o.stderr.len != 0 {
+        return Ok(6)
+    }
+    let piped = process::command("/bin/cat").stdin(process::Piped).stdout(process::Piped).stderr(process::Piped)
+    let mut child = process::spawn(mut p, piped)?
+    if child.id() <= 0 {
+        return Ok(7)
+    }
+    match child.try_wait()? {
+        None => {
+        },
+        Some(_) => return Ok(8),
+    }
+    let mut sender = child.stdin()?
+    let mut receiver = child.stdout()?
+    let mut errors = child.stderr()?
+    let mut data = match Bytes::from_str(mut p, "hello") {
+        Ok(b) => b,
+        Err(_) => return Err(io::IoPoolFull),
+    }
+    if sender.write(data)? != 5 || !sender.flush()? || !sender.close() {
+        return Ok(9)
+    }
+    if receiver.read(mut data)? != 5 || core::octet(data, 4) != 111 {
+        return Ok(10)
+    }
+    if receiver.read(mut data)? != 0 || errors.read(mut data)? != 0 {
+        return Ok(11)
+    }
+    if child.wait()? != 0 {
+        return Ok(12)
+    }
+    match child.try_wait()? {
+        Some(0) => {
+        },
+        _ => return Ok(13),
+    }
+    let t = process::command("true").stdin(process::Piped)
+    let mut done = process::spawn(mut p, t)?
+    let mut input = done.stdin()?
+    if done.wait()? != 0 {
+        return Ok(14)
+    }
+    match input.write(data) {
+        Err(e) => {
+            if e.kind() != io::BrokenPipe {
+                return Ok(15)
+            }
+        },
+        Ok(_) => return Ok(16),
+    }
+    let sleeper = process::command("/bin/sleep").arg(mut p, "60")?
+    let mut stopped = process::spawn(mut p, sleeper)?
+    if !stopped.kill()? || stopped.wait()? != 137 {
+        return Ok(17)
+    }
+    let abandoned = process::spawn(mut p, sleeper)?
+    println(abandoned.id())
+    if process::command("false").status()? != 1 {
+        return Ok(18)
+    }
+    Ok(0)
+}
+
+pub fn main() -> i64 ! Process, IO, Env {
+    match run() {
+        Ok(code) => code,
+        Err(e) => 100,
+    }
+}

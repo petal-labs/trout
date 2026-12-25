@@ -2,6 +2,8 @@ use std::clock
 
 use std::rand
 
+use std::time
+
 @sim_test
 fn time_and_random() ! Async, Clock, Rand {
     let before = clock::now_ms()
@@ -29,4 +31,64 @@ fn time_and_random() ! Async, Clock, Rand {
         },
     }
     assert(x != y)
+}
+
+@sim_test
+fn submillisecond_sleep_and_epoch() ! Async, Clock {
+    let start = clock::now()
+    // A whole-millisecond v0.3 literal remains a valid duration.
+    assert(clock::sleep(clock::Duration { millis: 2 }).await)
+    assert(clock::sleep_ns(37).await)
+    let d = clock::elapsed(start, clock::now())
+    assert_eq(d.millis, 2)
+    assert_eq(clock::as_nanos(d), 2000037)
+    assert_eq(clock::now_ns(), 2000037)
+    assert(match time::system_now() {
+        Ok(t) => t.secs == 0 && t.nanos == 2000037,
+        Err(_) => false,
+    })
+}
+
+fn main() -> i64 ! Async, Clock {
+    let start = clock::now_ns()
+    if start < 0 || !clock::sleep_ns(50000).await {
+        return 1
+    }
+    if clock::now_ns() - start < 50000 {
+        return 2
+    }
+    match time::system_now() {
+        Ok(t) => if t.secs > 0 && t.nanos < 1000000000 {
+            0
+        } else {
+            3
+        },
+        Err(_) => 4,
+    }
+}
+
+fn read_after(ns: i64) -> Result[i64, i64] ! Async, Clock {
+    if clock::sleep_ns(ns).await {
+        return Ok(clock::now_ns())
+    }
+    Err(-1)
+}
+
+@sim_test
+fn joined_fractional_deadlines() ! Async, Clock {
+    let mut tasks = TaskPool::fixed(2)
+    let joined = async scope(mut tasks) |s| {
+        let a = s.spawn(read_after(999998))
+        let b = s.spawn(read_after(1000003))
+        s.try_join(a, b).await
+    }
+    let (early, late) = match joined {
+        Ok(pair) => pair,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(early, 999998)
+    assert_eq(late, 1000003)
 }

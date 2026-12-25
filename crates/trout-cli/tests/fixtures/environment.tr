@@ -1,0 +1,219 @@
+use std::env
+
+use std::fs
+
+use std::io
+
+use std::str
+
+fn has_entry(entries: Slice[(Str, Str)], key: Str, value: Str) -> bool {
+    for i in 0..entries.len {
+        let (k, v) = match core::get(entries, i) {
+            Some(pair) => pair,
+            None => return false,
+        }
+        if k.eq(key) && v.eq(value) {
+            return true
+        }
+    }
+    false
+}
+
+fn entry_bytes(entries: Slice[(Str, Str)]) -> i64 {
+    let mut size = 0
+    for i in 0..entries.len {
+        let (k, v) = match core::get(entries, i) {
+            Some(pair) => pair,
+            None => return -1,
+        }
+        size += k.len + v.len + 2
+    }
+    size
+}
+
+fn terminal_mask() -> i64 ! IO {
+    let mut mask = 0
+    if io::is_tty_stdin() {
+        mask += 1
+    }
+    if io::is_tty_stdout() {
+        mask += 2
+    }
+    if io::is_tty_stderr() {
+        mask += 4
+    }
+    mask
+}
+
+fn main() -> i64 ! Env, FS, IO {
+    if env::arg_count() == 2 {
+        return terminal_mask()
+    }
+    pool p = StackPool::fixed(65536)
+    let initial = match env::vars(mut p, 4096) {
+        Ok(x) => x,
+        Err(_) => return 10,
+    }
+    if !has_entry(initial, "TROUT_KEEP", "inherited") || !has_entry(initial, "TROUT_CHANGE", "old") {
+        return 11
+    }
+    if !match env::set_var("TROUT_CHANGE", "fish=🐟") {
+        Ok(b) => b,
+        Err(_) => false,
+    } {
+        return 12
+    }
+    if !match env::remove_var("TROUT_DROP") {
+        Ok(b) => b,
+        Err(_) => false,
+    } {
+        return 13
+    }
+    if !match env::set_var("TROUT_EMPTY", "") {
+        Ok(b) => b,
+        Err(_) => false,
+    } {
+        return 14
+    }
+    let current = match env::vars(mut p, 4096) {
+        Ok(x) => x,
+        Err(_) => return 15,
+    }
+    if !has_entry(current, "TROUT_KEEP", "inherited") || !has_entry(current, "TROUT_CHANGE", "fish=🐟") || !has_entry(current, "TROUT_EMPTY", "") {
+        return 16
+    }
+    if has_entry(current, "TROUT_DROP", "gone") || has_entry(current, "TROUT_CHANGE", "old") {
+        return 17
+    }
+    if !has_entry(initial, "TROUT_DROP", "gone") || !has_entry(initial, "TROUT_CHANGE", "old") {
+        return 18
+    }
+    let size = entry_bytes(current)
+    if !match env::vars(mut p, size) {
+        Ok(entries) => entries.len == current.len,
+        Err(_) => false,
+    } {
+        return 19
+    }
+    if !match env::vars(mut p, size - 1) {
+        Err(env::EnvPoolFull) => true,
+        _ => false,
+    } {
+        return 20
+    }
+    pool tiny = StackPool::fixed(16)
+    if !match env::vars(mut tiny, size) {
+        Err(env::EnvPoolFull) => true,
+        _ => false,
+    } {
+        return 21
+    }
+    if !match env::vars(mut p, -1) {
+        Err(env::InvalidInput) => true,
+        _ => false,
+    } {
+        return 22
+    }
+    if !match env::var(mut p, "TROUT_CHANGE", 32) {
+        Ok(v) => v.eq("fish=🐟"),
+        Err(_) => false,
+    } {
+        return 23
+    }
+    if !match env::var(mut p, "TROUT_DROP", 32) {
+        Err(_) => true,
+        _ => false,
+    } {
+        return 24
+    }
+    if !match env::set_var("bad=key", "val") {
+        Err(env::InvalidInput) => true,
+        _ => false,
+    } {
+        return 25
+    }
+    if !match env::remove_var("") {
+        Err(env::InvalidInput) => true,
+        _ => false,
+    } {
+        return 26
+    }
+    if !match env::current_exe(mut p, 4096) {
+        Ok(v) => str::ends_with(v, "/client"),
+        Err(_) => false,
+    } {
+        return 27
+    }
+    if !match env::current_exe(mut p, 1) {
+        Err(env::EnvPoolFull) => true,
+        _ => false,
+    } {
+        return 28
+    }
+    if !match env::set_var("HOME", "/trout-client-home") {
+        Ok(b) => b,
+        Err(_) => false,
+    } {
+        return 29
+    }
+    if !match env::home_dir(mut p, 128) {
+        Ok(v) => v.eq("/trout-client-home"),
+        Err(_) => false,
+    } {
+        return 30
+    }
+    if !match env::set_var("TMPDIR", "/trout-client-tmp") {
+        Ok(b) => b,
+        Err(_) => false,
+    } {
+        return 31
+    }
+    if !match env::temp_dir(mut p, 128) {
+        Ok(v) => v.eq("/trout-client-tmp"),
+        Err(_) => false,
+    } {
+        return 32
+    }
+    if !match env::set_current_dir("child") {
+        Ok(b) => b,
+        Err(_) => false,
+    } {
+        return 33
+    }
+    if !fs::is_file("marker") {
+        return 34
+    }
+    if !match env::current_dir(mut p, 4096) {
+        Ok(v) => str::ends_with(v, "/child"),
+        Err(_) => false,
+    } {
+        return 35
+    }
+    terminal_mask()
+}
+
+@sim_test
+fn env_and_tty_are_isolated_from_the_host() ! Env, FS, IO {
+    pool p = StackPool::fixed(128)
+    assert(match env::vars(mut p, 16) {
+        Err(env::Unsupported) => true,
+        _ => false,
+    })
+    assert(match env::set_var("TROUT_CHANGE", "test") {
+        Err(env::Unsupported) => true,
+        _ => false,
+    })
+    assert(match env::remove_var("TROUT_DROP") {
+        Err(env::Unsupported) => true,
+        _ => false,
+    })
+    assert(match env::set_current_dir("child") {
+        Err(env::Unsupported) => true,
+        _ => false,
+    })
+    assert(match env::current_exe(mut p, 16) {
+        Err(env::Unsupported) => true,
+        _ => false,
+    })
+    assert(!io::is_tty_stdin() && !io::is_tty_stdout() && !io::is_tty_stderr())
+}

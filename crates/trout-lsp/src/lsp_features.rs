@@ -264,7 +264,17 @@ fn is_builtin_type(name: &str) -> bool {
 fn is_known_effect(name: &str) -> bool {
     matches!(
         name,
-        "Alloc" | "Mem" | "Async" | "Net" | "FS" | "IO" | "Clock" | "Rand" | "Env" | "FFI"
+        "Alloc"
+            | "Mem"
+            | "Async"
+            | "Process"
+            | "Net"
+            | "FS"
+            | "IO"
+            | "Clock"
+            | "Rand"
+            | "Env"
+            | "FFI"
     )
 }
 

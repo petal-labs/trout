@@ -87,13 +87,24 @@ Printing imports functions from module `trout`. Each import returns void and wri
 | Integers, strict floats, fixed stack pools and slices | Yes | Yes | Yes |
 | UTF-8 helpers, typed pools, virtual pool allocation, float runtime helpers | Native runtime | WASI runtime archive | Freestanding runtime archive |
 | Stdio and files | OS streams and full `std::fs` (`OpenOptions`, `seek`/`read_at`/`write_at`, `sync_*`, `set_len`, metadata, symlinks/hard links, `canonicalize`, `copy_file`, `remove_dir_all`, streaming `Dir`) | WASI streams and `std::fs` under preopened directories (`symlink` and `canonicalize` return `FsError::Unsupported`) | Host print imports. `std::fs` returns `FsError::Unsupported`. |
-| Clock and `std::rand` outside simulation | OS clock and entropy | Monotonic clock reads. Live timer waits and `std::rand` report failure. | Host clock and `std::rand` unavailable |
+| Monotonic and UTC clocks outside simulation | Native nanosecond reads and waits | Monotonic and UTC reads through `clock_time_get`. Live waits report failure. | Monotonic reads return -1 and `system_now` returns `TimeUnavailable`. |
+| `std::rand` outside simulation | OS entropy | Reports failure | Unavailable |
+| Process control | Spawn, pipe, wait, kill, ID, exit | Normalized process exit. Child operations return `Unsupported`. | Process operations return `Unsupported`. |
+| Signals | SIGINT, SIGTERM and SIGHUP wake the reactor. Writes to closed pipes return `BrokenPipe`. | `signal::Unsupported` | `signal::Unsupported` |
+| Environment extensions | Enumerate, set/remove variables, change directory, read executable/temp/home paths | Enumerate the environment supplied by the WASI host. Other extensions return `EnvError::Unsupported`. | `EnvError::Unsupported` |
+| TTY probes | Per-file-descriptor terminal status | Per-descriptor terminal status where available | `false` |
 | `crypto::secure_fill` outside simulation | OS cryptographic random source | Host entropy through `random_get` | `EntropyUnavailable` |
 | Seeded virtual time, RNG, filesystem and sockets in `@sim_test` | Yes | Yes | Use WASI for the CLI simulation harness |
 | Live TCP/UDP and the OS reactor | Yes | Unsupported | Unsupported |
 | TLS 1.3 client with platform or explicit roots and hybrid key exchange | Yes | `tls::Unavailable` | `tls::Unavailable` |
 | TLS 1.3 server with a certificate chain, private key, and hybrid key exchange | Yes | `tls::Unavailable` | `tls::Unavailable` |
 | Mutual TLS with explicit CAs, either hybrid policy, inspection of the verified peer chain and leaf SANs, and optional exact client SPIFFE URI allowlists | Yes | `tls::Unavailable` | `tls::Unavailable` |
+
+Native clock instants use a monotonic origin. A wall-clock `SystemTime` stores floor Unix seconds and a nonnegative nanosecond part below one billion. Duration accessors truncate fractional units and saturate at `i64::MAX` when the result exceeds the return type. In a seeded simulation, the wall clock starts at the Unix epoch and shares the nanosecond virtual timeline with monotonic reads and timer waits. Calendar conversions and RFC 3339 operate on values without reading a host clock or timezone database.
+
+The root `[capabilities]` table must grant `"Process"` to each package that declares that effect, including the entry package. Spawning, managing child handles, exiting, and installing signal handlers require `! Process`. Waiting for signals also requires `Async`. Child and pipe handles are linear and belong to the spawning pool. Native environment edits are maintained by the Trout runtime and applied to spawned children before command-specific overrides. Host libraries embedding Trout retain their own environment storage.
+
+In simulation, spawning, exiting, and waiting for signals return `Unsupported`, and the numeric process ID reports the runtime’s unsupported status (-4). The environment extensions return `EnvError::Unsupported`. TTY probes return `false`. Simulation permits direct calls to these environment and terminal probes with their declared effects. Other host environment and stream calls require a simulator mock. [System interfaces](standard-library.md#paths-programs-and-system-interfaces)
 
 In simulation, `crypto::secure_fill` clears its destination and returns `EntropyUnavailable`. Creating a TLS connection or listener returns `tls::Unavailable`. [Public APIs](standard-library.md#secure-randomness-and-tls)
 

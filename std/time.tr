@@ -1,0 +1,790 @@
+use std::bytes
+
+use std::clock
+
+pub struct SystemTime {
+    pub secs: i64,
+    pub nanos: u32,
+    inv self.nanos < 1000000000
+}
+
+pub enum TimeError {
+    TimeUnavailable,
+}
+
+/// A single UTC reading, with pre-epoch values rounded down to whole seconds.
+pub fn system_now() -> Result[SystemTime, TimeError] ! Clock {
+    pool scratch = StackPool::fixed(32)
+    let mut stamp = match Bytes::try_alloc(mut scratch, 12, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(TimeUnavailable),
+    }
+    if core::clock_realtime(mut stamp, 0) != 12 {
+        return Err(TimeUnavailable)
+    }
+    let secs = match bytes::read_u64_le(stamp, 0) {
+        Some(n) => n as i64,
+        None => return Err(TimeUnavailable),
+    }
+    let nanos = match bytes::read_u32_le(stamp, 8) {
+        Some(n) => n,
+        None => return Err(TimeUnavailable),
+    }
+    if nanos >= 1000000000 {
+        return Err(TimeUnavailable)
+    }
+    Ok(SystemTime { secs: secs, nanos: nanos })
+}
+
+/// The nonnegative difference, when it fits in a Trout duration.
+pub fn duration_since(later: SystemTime, earlier: SystemTime) -> Option[clock::Duration] {
+    if later.nanos >= 1000000000 || earlier.nanos >= 1000000000 || later.secs < earlier.secs {
+        return None
+    }
+    if earlier.secs < 0 && later.secs > i64::MAX + earlier.secs {
+        return None
+    }
+    let mut secs = later.secs - earlier.secs
+    let mut nanos = (later.nanos as i64) - (earlier.nanos as i64)
+    if nanos < 0 {
+        if secs == 0 {
+            return None
+        }
+        secs -= 1
+        nanos += 1000000000
+    }
+    let whole = clock::from_secs(secs)?
+    let fraction = clock::from_nanos(nanos)?
+    clock::checked_add(whole, fraction)
+}
+
+pub fn checked_add(t: SystemTime, d: clock::Duration) -> Option[SystemTime] {
+    if t.nanos >= 1000000000 || clock::as_millis(d) < 0 {
+        return None
+    }
+    let whole = clock::as_secs(d)
+    if t.secs > i64::MAX - whole {
+        return None
+    }
+    let mut secs = t.secs + whole
+    let mut nanos = (t.nanos as i64) + clock::subsec_nanos(d)
+    if nanos >= 1000000000 {
+        if secs == i64::MAX {
+            return None
+        }
+        secs += 1
+        nanos -= 1000000000
+    }
+    Some(SystemTime { secs: secs, nanos: nanos as u32 })
+}
+
+pub fn checked_sub(t: SystemTime, d: clock::Duration) -> Option[SystemTime] {
+    if t.nanos >= 1000000000 || clock::as_millis(d) < 0 {
+        return None
+    }
+    let whole = clock::as_secs(d)
+    if t.secs < i64::MIN + whole {
+        return None
+    }
+    let mut secs = t.secs - whole
+    let mut nanos = (t.nanos as i64) - clock::subsec_nanos(d)
+    if nanos < 0 {
+        if secs == i64::MIN {
+            return None
+        }
+        secs -= 1
+        nanos += 1000000000
+    }
+    Some(SystemTime { secs: secs, nanos: nanos as u32 })
+}
+
+@sim_test
+fn virtual_epoch_and_nanoseconds() ! Clock, Async {
+    let start = match system_now() {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(start.secs, 0)
+    assert_eq(start.nanos as i64, 0)
+    assert(clock::sleep_ns(999999999).await)
+    assert(clock::sleep_ns(2).await)
+    let end = match system_now() {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(end.secs, 1)
+    assert_eq(end.nanos as i64, 1)
+    assert_eq(clock::now_ns(), 1000000001)
+    let duration = match duration_since(end, start) {
+        Some(d) => d,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(clock::as_nanos(duration), 1000000001)
+    let before = match checked_sub(start, duration) {
+        Some(t) => t,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(before.secs, -2)
+    assert_eq(before.nanos as i64, 999999999)
+    assert(match checked_add(before, duration) {
+        Some(t) => t.secs == 0 && t.nanos == 0,
+        None => false,
+    })
+    assert(match checked_sub(SystemTime { secs: i64::MIN, nanos: 0 as u32 }, duration) {
+        None => true,
+        _ => false,
+    })
+    assert(match checked_add(SystemTime { secs: i64::MAX, nanos: 0 as u32 }, duration) {
+        None => true,
+        _ => false,
+    })
+}
+
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+pub struct Date {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+}
+
+pub struct TimeOfDay {
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub nanos: u32,
+}
+
+pub struct DateTime {
+    pub date: Date,
+    pub time: TimeOfDay,
+    pub offset_secs: i32,
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn month_length(month: u8, leap: bool) -> u8
+  ens ret <= 31
+{
+    if month < 1 || month > 12 {
+        0
+    } else if month == 2 {
+        if leap {
+            29
+        } else {
+            28
+        }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// Returns zero for a month outside January through December.
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    month_length(month, is_leap_year(year))
+}
+
+pub fn date(year: i32, month: u8, day: u8) -> Option[Date] {
+    if day == 0 || day > days_in_month(year, month) {
+        return None
+    }
+    Some(Date { year: year, month: month, day: day })
+}
+
+// All divisors in these calendar calculations are positive. Euclidean
+// division puts pre-epoch instants in the day and era that contain them.
+fn floor_div(n: i64, divisor: i64) -> i64 {
+    let quotient = n / divisor
+    if n % divisor < 0 {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+fn positive_remainder(n: i64, divisor: i64) -> i64 {
+    let rem = n % divisor
+    if rem < 0 {
+        rem + divisor
+    } else {
+        rem
+    }
+}
+
+// Number the months from March. February 29 then closes a four-year block,
+// and each complete 400-year Gregorian era has exactly 146097 days.
+fn march_year(year: i32, month: u8) -> i64
+  ens ret >= -2147483649 && ret <= 2147483647
+{
+    if month <= 2 {
+        (year as i64) - 1
+    } else {
+        year as i64
+    }
+}
+
+fn year_within_era(year: i64) -> i64
+  ens ret >= 0 && ret <= 399
+{
+    let rem = year % 400
+    if rem < 0 {
+        rem + 400
+    } else {
+        rem
+    }
+}
+
+fn ordinal_from_month_day(month: u8, day: u8) -> i64
+  ens ret >= -1 && ret <= 591
+{
+    let march_month = ((month as i64) + 9) % 12
+    (153 * march_month + 2) / 5 + (day as i64) - 1
+}
+
+fn civil_era_start(year: i64) -> i64
+  req year >= -2147483649 && year <= 2147483647
+  ens ret >= -785000000000 && ret <= 785000000000
+{
+    if year < 0 {
+        ((year - 399) / 400) * 146097 - 719468
+    } else {
+        (year / 400) * 146097 - 719468
+    }
+}
+
+fn civil_year_within_era(n: i64) -> i64
+  ens ret >= 0 && ret <= 145731
+{
+    let year = year_within_era(n)
+    year * 365 + year / 4 - year / 100
+}
+
+pub fn days_from_civil(d: Date) -> i64
+  ens ret >= -786000000000 && ret <= 786000000000
+{
+    let year = march_year(d.year, d.month)
+    civil_era_start(year) + civil_year_within_era(year) + ordinal_from_month_day(d.month, d.day)
+}
+
+// Exact first and last epoch days representable by Date's signed 32-bit year.
+fn date_era_from_days(days: i64) -> i64
+  req days >= -784353015833 && days <= 784351576776
+  ens ret >= -5368710 && ret <= 5368709
+{
+    let march_days = days + 719468
+    if march_days < 0 {
+        (march_days - 146096) / 146097
+    } else {
+        march_days / 146097
+    }
+}
+
+fn ordinal_in_era(march_days: i64) -> i64
+  ens ret >= 0 && ret <= 146096
+{
+    let rem = march_days % 146097
+    if rem < 0 {
+        rem + 146097
+    } else {
+        rem
+    }
+}
+
+pub fn civil_from_days(days: i64) -> Option[Date] {
+    if days < -784353015833 || days > 784351576776 {
+        return None
+    }
+    let era = date_era_from_days(days)
+    let day_in_era = ordinal_in_era(days + 719468)
+    let year_in_era = (day_in_era - day_in_era / 1460 + day_in_era / 36524 - day_in_era / 146096) / 365
+    let day_in_year = day_in_era - (365 * year_in_era + year_in_era / 4 - year_in_era / 100)
+    let march_month = (5 * day_in_year + 2) / 153
+    let day = day_in_year - (153 * march_month + 2) / 5 + 1
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    }
+    let year = era * 400 + year_in_era
+    let civil_year = if month <= 2 {
+        year + 1
+    } else {
+        year
+    }
+    Some(Date { year: civil_year as i32, month: month as u8, day: day as u8 })
+}
+
+pub fn weekday(d: Date) -> Weekday {
+    match positive_remainder(days_from_civil(d) + 3, 7) {
+        0 => Monday,
+        1 => Tuesday,
+        2 => Wednesday,
+        3 => Thursday,
+        4 => Friday,
+        5 => Saturday,
+        _ => Sunday,
+    }
+}
+
+fn seconds_of_day(seconds: i64) -> i64
+  ens ret >= 0 && ret <= 86399
+{
+    let rem = seconds % 86400
+    if rem < 0 {
+        rem + 86400
+    } else {
+        rem
+    }
+}
+
+pub fn from_unix_utc(t: SystemTime) -> Option[DateTime] {
+    if t.nanos >= 1000000000 {
+        return None
+    }
+    let d = civil_from_days(floor_div(t.secs, 86400))?
+    let seconds = seconds_of_day(t.secs)
+    let time = TimeOfDay { hour: (seconds / 3600) as u8, minute: (seconds / 60 % 60) as u8, second: (seconds % 60) as u8, nanos: t.nanos }
+    Some(DateTime { date: d, time: time, offset_secs: 0 as i32 })
+}
+
+fn valid_clock_fields(t: TimeOfDay) -> bool {
+    t.hour < 24 && t.minute < 60 && t.second <= 60 && t.nanos < 1000000000
+}
+
+// A civil date is well inside the signed 64-bit Unix-seconds range, even at
+// either end of the i32 years. Check the multiplication and offset together.
+fn civil_epoch_seconds(days: i64, hour: u8, minute: u8, second: u8, offset: i32) -> i64
+  req days >= -786000000000 && days <= 786000000000
+  ens ret >= -68000000000000000 && ret <= 68000000000000000
+  ens ret == days * 86400 + hour * 3600 + minute * 60 + second - offset
+{
+    let local = (hour as i64) * 3600 + (minute as i64) * 60 + (second as i64)
+    days * 86400 + local - (offset as i64)
+}
+
+fn timestamp_seconds(dt: DateTime) -> i64 {
+    civil_epoch_seconds(days_from_civil(dt.date), dt.time.hour, dt.time.minute, dt.time.second, dt.offset_secs)
+}
+
+/// A numeric offset is seconds east of UTC. POSIX timestamps omit leap seconds.
+pub fn to_unix(dt: DateTime) -> Option[SystemTime] {
+    let _ = date(dt.date.year, dt.date.month, dt.date.day)?
+    let t = dt.time
+    if !valid_clock_fields(t) || t.second == 60 || dt.offset_secs <= -86400 || dt.offset_secs >= 86400 {
+        return None
+    }
+    let secs = timestamp_seconds(dt)
+    Some(SystemTime { secs: secs, nanos: t.nanos })
+}
+
+// RFC 3339 places an inserted leap second at the end of a UTC month. Leap
+// seconds can be read and printed without consulting a mutable leap table.
+fn leap_second_position(d: Date, t: TimeOfDay, offset: i32) -> bool {
+    let minutes = (t.hour as i64) * 60 + (t.minute as i64) - (offset as i64) / 60
+    if positive_remainder(minutes, 1440) != 1439 {
+        return false
+    }
+    match civil_from_days(days_from_civil(d) + floor_div(minutes, 1440)) {
+        Some(utc) => utc.day == days_in_month(utc.year, utc.month),
+        None => false,
+    }
+}
+
+/// True when the civil fields, precision, and offset fit the RFC 3339 wire format.
+pub fn is_rfc3339(dt: DateTime) -> bool {
+    let d = dt.date
+    let t = dt.time
+    let offset = dt.offset_secs
+    if d.year < 0 || d.year > 9999 || d.day == 0 || d.day > days_in_month(d.year, d.month) || !valid_clock_fields(t) {
+        return false
+    }
+    if offset <= -86400 || offset >= 86400 || offset % 60 != 0 {
+        return false
+    }
+    t.second < 60 || leap_second_position(d, t, offset)
+}
+
+// All digit fields have fixed width and contain only ASCII.
+fn decimal_field(s: Str, start: i64, width: i64) -> Option[i64] {
+    let mut n = 0
+    for i in start..start + width {
+        let c = core::octet(s, i)
+        if c < 48 || c > 57 {
+            return None
+        }
+        n = n * 10 + (c - 48)
+    }
+    Some(n)
+}
+
+fn parse_offset(s: Str, pos: i64) -> Option[i32] {
+    let sign = core::octet(s, pos)
+    if s.len - pos == 1 && (sign == 90 || sign == 122) {
+        return Some(0 as i32)
+    }
+    if s.len - pos != 6 || (sign != 43 && sign != 45) || core::octet(s, pos + 3) != 58 {
+        return None
+    }
+    let hours = decimal_field(s, pos + 1, 2)?
+    let minutes = decimal_field(s, pos + 4, 2)?
+    if hours >= 24 || minutes >= 60 {
+        return None
+    }
+    let seconds = hours * 3600 + minutes * 60
+    Some((if sign == 45 {
+        -seconds
+    } else {
+        seconds
+    }) as i32)
+}
+
+pub fn parse_rfc3339(s: Str) -> Option[DateTime] {
+    if s.len < 20 || core::octet(s, 4) != 45 || core::octet(s, 7) != 45 || core::octet(s, 13) != 58 || core::octet(s, 16) != 58 {
+        return None
+    }
+    let separator = core::octet(s, 10)
+    if separator != 84 && separator != 116 {
+        return None
+    }
+    let year = decimal_field(s, 0, 4)?
+    let month = decimal_field(s, 5, 2)?
+    let day = decimal_field(s, 8, 2)?
+    let d = date(year as i32, month as u8, day as u8)?
+    let hour = decimal_field(s, 11, 2)?
+    let minute = decimal_field(s, 14, 2)?
+    let second = decimal_field(s, 17, 2)?
+    let mut pos = 19
+    let mut nanos = 0
+    if core::octet(s, pos) == 46 {
+        pos += 1
+        let mut place = 100000000
+        while pos < s.len {
+            let c = core::octet(s, pos)
+            if c < 48 || c > 57 {
+                break
+            }
+            if place == 0 && c != 48 {
+                return None
+            }
+            nanos += (c - 48) * place
+            place = place / 10
+            pos += 1
+        }
+        if pos == 20 {
+            return None
+        }
+    }
+    let offset = parse_offset(s, pos)?
+    let t = TimeOfDay { hour: hour as u8, minute: minute as u8, second: second as u8, nanos: nanos as u32 }
+    let dt = DateTime { date: d, time: t, offset_secs: offset }
+    if !is_rfc3339(dt) {
+        return None
+    }
+    Some(dt)
+}
+
+fn write_digits(mut b: Bytes, start: i64, width: i64, number: i64) {
+    let mut n = number
+    for i in 0..width {
+        b[start + width - 1 - i] = (48 + n % 10) as u8
+        n = n / 10
+    }
+}
+
+/// Format representable RFC 3339 fields using a single exact-sized pool allocation.
+pub fn format_rfc3339(mut p: @stack, dt: DateTime) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    if !is_rfc3339(dt) {
+        return Err(PoolFull)
+    }
+    let mut fraction = dt.time.nanos as i64
+    let mut digits = 0
+    if fraction != 0 {
+        digits = 9
+        while fraction % 10 == 0 {
+            digits -= 1
+            fraction = fraction / 10
+        }
+    }
+    let zone = if digits > 0 {
+        20 + digits
+    } else {
+        19
+    }
+    let length = if dt.offset_secs == 0 {
+        zone + 1
+    } else {
+        zone + 6
+    }
+    let mut b = Bytes::try_alloc(mut p, length, 0)?
+    write_digits(mut b, 0, 4, dt.date.year as i64)
+    b[4] = 45
+    write_digits(mut b, 5, 2, dt.date.month as i64)
+    b[7] = 45
+    write_digits(mut b, 8, 2, dt.date.day as i64)
+    b[10] = 84
+    write_digits(mut b, 11, 2, dt.time.hour as i64)
+    b[13] = 58
+    write_digits(mut b, 14, 2, dt.time.minute as i64)
+    b[16] = 58
+    write_digits(mut b, 17, 2, dt.time.second as i64)
+    if digits > 0 {
+        b[19] = 46
+        write_digits(mut b, 20, digits, fraction)
+    }
+    if dt.offset_secs == 0 {
+        b[zone] = 90
+    } else {
+        let offset = dt.offset_secs as i64
+        let magnitude = if offset < 0 {
+            -offset
+        } else {
+            offset
+        }
+        b[zone] = (if offset < 0 {
+            45
+        } else {
+            43
+        }) as u8
+        write_digits(mut b, zone + 1, 2, magnitude / 3600)
+        b[zone + 3] = 58
+        write_digits(mut b, zone + 4, 2, magnitude / 60 % 60)
+    }
+    match Bytes::into_str(move b) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+@test
+fn gregorian_dates_and_era_boundaries() {
+    assert(!is_leap_year(1900 as i32))
+    assert(is_leap_year(2000 as i32))
+    assert(is_leap_year(2024 as i32))
+    assert(!is_leap_year(2100 as i32))
+    assert_eq(days_in_month(0 as i32, 0 as u8), 0 as u8)
+    assert_eq(days_in_month(0 as i32, 6 as u8), 30 as u8)
+    assert(match date(2023 as i32, 2 as u8, 29 as u8) {
+        None => true,
+        Some(_) => false,
+    })
+    let epoch = Date { year: 1970 as i32, month: 1 as u8, day: 1 as u8 }
+    assert_eq(days_from_civil(epoch), 0)
+    assert(match weekday(epoch) {
+        Thursday => true,
+        _ => false,
+    })
+    let leap = Date { year: 2000 as i32, month: 2 as u8, day: 29 as u8 }
+    assert_eq(days_from_civil(leap), 11016)
+    assert(match weekday(leap) {
+        Tuesday => true,
+        _ => false,
+    })
+    // March 1 follows the last day of a 400-year era, even before year zero.
+    let ancient = Date { year: 0 as i32, month: 2 as u8, day: 29 as u8 }
+    assert_eq(days_from_civil(ancient), -719469)
+    assert(match civil_from_days(-719468) {
+        Some(d) => d.year == 0 && d.month == 3 && d.day == 1,
+        None => false,
+    })
+    let first = Date { year: -2147483648 as i32, month: 1 as u8, day: 1 as u8 }
+    let last = Date { year: 2147483647 as i32, month: 12 as u8, day: 31 as u8 }
+    assert_eq(days_from_civil(first), -784353015833)
+    assert_eq(days_from_civil(last), 784351576776)
+    assert(match civil_from_days(days_from_civil(first)) {
+        Some(d) => d.year == first.year && d.month == first.month && d.day == first.day,
+        None => false,
+    })
+    assert(match civil_from_days(days_from_civil(last)) {
+        Some(d) => d.year == last.year && d.month == last.month && d.day == last.day,
+        None => false,
+    })
+    assert(match civil_from_days(-784353015834) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match civil_from_days(784351576777) {
+        None => true,
+        Some(_) => false,
+    })
+}
+
+@test
+fn every_day_of_a_gregorian_era_round_trips() {
+    let mut expected = Date { year: -400 as i32, month: 3 as u8, day: 1 as u8 }
+    let start = days_from_civil(expected)
+    for i in 0..146097 {
+        assert_eq(days_from_civil(expected), start + i)
+        assert(match civil_from_days(start + i) {
+            Some(d) => d.year == expected.year && d.month == expected.month && d.day == expected.day,
+            None => false,
+        })
+        if expected.day == days_in_month(expected.year, expected.month) {
+            expected.day = 1 as u8
+            if expected.month == 12 {
+                expected.month = 1 as u8
+                expected.year += 1
+            } else {
+                expected.month += 1
+            }
+        } else {
+            expected.day += 1
+        }
+    }
+    assert(expected.year == 0 && expected.month == 3 && expected.day == 1)
+}
+
+fn round_trips_boundary(seconds: i64, nanos: u32, year: i32, month: u8, day: u8) -> bool {
+    let dt = match from_unix_utc(SystemTime { secs: seconds, nanos: nanos }) {
+        Some(v) => v,
+        None => return false,
+    }
+    if dt.date.year != year || dt.date.month != month || dt.date.day != day {
+        return false
+    }
+    match to_unix(dt) {
+        Some(t) => t.secs == seconds && t.nanos == nanos,
+        None => false,
+    }
+}
+
+@test
+fn extreme_unix_instants_supported_by_civil_years() {
+    assert(round_trips_boundary(-67768100567971200, 0 as u32, -2147483648 as i32, 1 as u8, 1 as u8))
+    assert(round_trips_boundary(67767976233532799, 999999999 as u32, 2147483647 as i32, 12 as u8, 31 as u8))
+    assert(match from_unix_utc(SystemTime { secs: -67768100567971201, nanos: 999999999 as u32 }) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match from_unix_utc(SystemTime { secs: 67767976233532800, nanos: 0 as u32 }) {
+        None => true,
+        Some(_) => false,
+    })
+}
+
+@test
+fn utc_timestamp_boundaries_and_offsets() {
+    let before = match from_unix_utc(SystemTime { secs: -1, nanos: 999999999 as u32 }) {
+        Some(dt) => dt,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(before.date.year == 1969 && before.date.month == 12 && before.date.day == 31)
+    assert(before.time.hour == 23 && before.time.minute == 59 && before.time.second == 59)
+    assert_eq(before.offset_secs, 0 as i32)
+    assert(match to_unix(before) {
+        Some(t) => t.secs == -1 && t.nanos == 999999999,
+        None => false,
+    })
+    let later = match parse_rfc3339("2038-01-20T01:00:00+01:00") {
+        Some(dt) => dt,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match to_unix(later) {
+        Some(t) => t.secs == 2147558400 && t.nanos == 0,
+        None => false,
+    })
+    let west = match parse_rfc3339("1969-12-31T17:00:00.000000001-07:00") {
+        Some(dt) => dt,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match to_unix(west) {
+        Some(t) => t.secs == 0 && t.nanos == 1,
+        None => false,
+    })
+    assert(match from_unix_utc(SystemTime { secs: i64::MIN, nanos: 0 as u32 }) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match from_unix_utc(SystemTime { secs: i64::MAX, nanos: 0 as u32 }) {
+        None => true,
+        Some(_) => false,
+    })
+}
+
+fn rewrites_timestamp(input: Str, expected: Str) -> bool {
+    pool p = StackPool::fixed(64)
+    let dt = match parse_rfc3339(input) {
+        Some(v) => v,
+        None => return false,
+    }
+    match format_rfc3339(mut p, dt) {
+        Ok(value) => value.eq(expected),
+        Err(_) => false,
+    }
+}
+
+fn invalid_timestamp(input: Str) -> bool {
+    match parse_rfc3339(input) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+@test
+fn rfc3339_checked_text_and_exact_pool_budget() {
+    assert(rewrites_timestamp("2026-12-25T01:46:05Z", "2026-12-25T01:46:05Z"))
+    assert(rewrites_timestamp("0000-02-29t00:00:00.000z", "0000-02-29T00:00:00Z"))
+    assert(rewrites_timestamp("2000-02-29T23:59:59.120000000000+05:45", "2000-02-29T23:59:59.12+05:45"))
+    assert(rewrites_timestamp("9999-12-31T23:59:59.123456789-03:30", "9999-12-31T23:59:59.123456789-03:30"))
+    assert(rewrites_timestamp("2017-01-01T00:59:60+01:00", "2017-01-01T00:59:60+01:00"))
+    assert(invalid_timestamp("1900-02-29T00:00:00Z"))
+    assert(invalid_timestamp("2100-02-29T00:00:00Z"))
+    assert(invalid_timestamp("2024-13-01T00:00:00Z"))
+    assert(invalid_timestamp("2024-02-29T24:00:00Z"))
+    assert(invalid_timestamp("2024-02-29T01:02:03.Z"))
+    assert(invalid_timestamp("2024-02-29T01:02:03.0000000001Z"))
+    assert(invalid_timestamp("2024-02-29T01:02:03+24:00"))
+    assert(invalid_timestamp("2024-02-29T01:02:03+01:60"))
+    assert(invalid_timestamp("2024-02-29T01:02:03Zextra"))
+    assert(invalid_timestamp("2016-12-31T23:58:60Z"))
+    let instant = match parse_rfc3339("2026-12-25T01:46:05Z") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    pool exact = StackPool::fixed(36)
+    assert(match format_rfc3339(mut exact, instant) {
+        Ok(s) => s.eq("2026-12-25T01:46:05Z"),
+        Err(_) => false,
+    })
+    assert_eq(exact.remaining(), 0)
+    pool short = StackPool::fixed(35)
+    assert(match format_rfc3339(mut short, instant) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
+}

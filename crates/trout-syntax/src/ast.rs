@@ -6,6 +6,8 @@ use crate::span::Span;
 pub struct SourceFile {
     /// Set by the toolchain module resolver after parsing.
     pub std_module: Option<String>,
+    /// The resolver matched this module against the compiler-bundled source bytes.
+    pub bundled_std: bool,
     /// Set by the package/workspace resolver for files belonging to a named package.
     pub package_id: Option<String>,
     pub imports: Vec<Import>,

@@ -172,7 +172,7 @@ In CI, use the approved revision's lock so changes to the rules are visible.
     GuideTopic {
         name: "effects",
         title: "Explicit Side-Effects, MVS Disjointness, and Capabilities",
-        summary: "Pure-by-default signatures, ! IO/Net/FS/Env/Clock/Rand/Mem/Async/FFI/Alloc(p), and allow_effects.",
+        summary: "Pure-by-default signatures, ! IO/Net/FS/Env/Process/Clock/Rand/Mem/Async/FFI/Alloc(p), and allow_effects.",
         content: "\
 # Explicit Effects, MVS & Capability Sandboxing
 
@@ -184,7 +184,8 @@ Functions with no `! ...` clause are statically guaranteed pure and deterministi
 - `! Env`      — process arguments, environment variables, CWD (`std::env`)
 - `! FS`       — filesystem handles and file I/O (`std::fs`)
 - `! Net`      — TCP / UDP sockets (`std::net`) and TLS listeners and streams (`std::tls`)
-- `! Clock`    — wall / virtual clock and sleep (`std::clock`)
+- `! Process`  — subprocesses and signal handling, granted to the package by the root `[capabilities]` table
+- `! Clock`    — monotonic and UTC time on native hosts, virtual time in simulation (`std::clock`, `std::time`)
 - `! Rand`     — seeded or host random bytes (`std::rand`) and live cryptographic randomness (`std::crypto`)
 - `! Mem`      — OS memory reservation (`StackPool::virtual`, `::try_reserve`, `E0312`)
 - `! Async`    — `.await`, `async scope`, stackless `FutureFrame`s (`E0315`)
@@ -208,7 +209,7 @@ Arbitrary build scripts (`E0163`) and floating git branches (`E0160`) are forbid
     GuideTopic {
         name: "stdlib",
         title: "Standard Library Modules",
-        summary: "Overview of std::str, bytes, fmt, math, slice, collections, json, io, env, fs, clock, rand, net.",
+        summary: "Overview of std::str, bytes, fmt, math, slice, collections, json, io, env, fs, process, signal, clock, time, rand, net.",
         content: "\
 # Trout Standard Library
 
@@ -226,9 +227,12 @@ The CLI embeds `std/` and also discovers `share/trout/std/`, `./std/`, or `TROUT
 
 ## Effectful System Modules (Real OS & Deterministic Simulator)
 - `std::io`          — `stdin`, `stdout`, `stderr`, `stdout_text`, `stderr_text`, `reader`, `buffered_writer` (`! IO`)
-- `std::env`         — `args`, `var`, `current_dir` (`! Env`), plus verified pure `exit_code`
+- `std::env`         — arguments, variables, current directory and system paths (`! Env`), plus verified pure `exit_code`
+- `std::process`     — `command`, `spawn`, linear child pipes, bounded `output`, `id`, and `exit` (`! Process`)
+- `std::signal`      — register and asynchronously wait for interrupt, termination, or hangup
 - `std::fs`          — `open`, `create`, `read`, `write`, `read_file`, `write_file`, `close` (`! FS`)
-- `std::clock`       — `now`, `now_ms`, `duration_ms`, `elapsed`, `sleep` (`! Clock`, `! Async`)
+- `std::clock`       — monotonic `Instant`, nanosecond `Duration`, `elapsed`, and `sleep`
+- `std::time`        — UTC `system_now` (`! Clock`), civil date arithmetic, and RFC 3339
 - `std::rand`        — `next_u64`, `below`, `fill` (`! Rand`)
 - `std::crypto`      — `sha256_init`, `sha256_update`, and `sha256_finalize` hash binary chunks into a 32-byte digest. `chacha20_poly1305_seal` and `chacha20_poly1305_open` encrypt and authenticate binary records. Supply a unique 12-byte nonce for each seal under the same 32-byte key. `hmac_sha256` and `hmac_sha256_verify` authenticate binary messages. `hkdf_sha256` derives up to 8160 bytes, with separate extract and expand functions. `secure_fill` uses host entropy on native and WASI targets (`! Rand`).
 - `std::net`         — `listen`, `connect`, `accept`, `send`, `receive`, `udp_bind`, `send_to`, `recv_from`, `fail_next` (`! Net`, `! Async`)

@@ -1,16 +1,22 @@
+use std::bytes
+
 pub struct Instant {
     millis: i64,
+    submillis: i64,
+    inv self.submillis >= 0 && self.submillis < 1000000
 }
 
 pub struct Duration {
     millis: i64,
+    submillis: i64,
+    inv self.submillis >= 0 && self.submillis < 1000000
 }
 
 pub fn duration_ms(ms: i64) -> Option[Duration] {
     if ms < 0 {
         None
     } else {
-        Some(Duration { millis: ms })
+        Some(Duration { millis: ms, submillis: 0 })
     }
 }
 
@@ -18,8 +24,28 @@ pub fn now_ms() -> i64 ! Clock {
     core::clock_now("", 0)
 }
 
+pub fn now_ns() -> i64 ! Clock {
+    core::clock_now_ns("", 0)
+}
+
 pub fn now() -> Instant ! Clock {
-    Instant { millis: now_ms() }
+    pool scratch = StackPool::fixed(32)
+    let mut stamp = match Bytes::try_alloc(mut scratch, 12, 0) {
+        Ok(b) => b,
+        Err(_) => return Instant { millis: -1, submillis: 0 },
+    }
+    if core::clock_instant(mut stamp, 0) != 12 {
+        return Instant { millis: -1, submillis: 0 }
+    }
+    let secs = match bytes::read_u64_le(stamp, 0) {
+        Some(n) => n as i64,
+        None => return Instant { millis: -1, submillis: 0 },
+    }
+    let ns = match bytes::read_u32_le(stamp, 8) {
+        Some(n) => n as i64,
+        None => return Instant { millis: -1, submillis: 0 },
+    }
+    Instant { millis: thousand_units(secs, ns / 1000000), submillis: ns % 1000000 }
 }
 
 fn difference(start: i64, end: i64) -> i64
@@ -34,12 +60,33 @@ fn difference(start: i64, end: i64) -> i64
     }
 }
 
+fn between(start_ms: i64, start_ns: i64, end_ms: i64, end_ns: i64) -> Duration {
+    let ms = difference(start_ms, end_ms)
+    if start_ms < 0 || end_ms < start_ms || (ms == 0 && end_ns < start_ns) {
+        return Duration { millis: 0, submillis: 0 }
+    }
+    if end_ns < start_ns {
+        return Duration { millis: ms - 1, submillis: 1000000 + end_ns - start_ns }
+    }
+    Duration { millis: ms, submillis: end_ns - start_ns }
+}
+
 pub fn elapsed(start: Instant, end: Instant) -> Duration {
-    Duration { millis: difference(start.millis, end.millis) }
+    between(start.millis, start.submillis, end.millis, end.submillis)
+}
+
+pub fn sleep_ns(ns: i64) -> bool ! Async, Clock {
+    if ns < 0 {
+        return false
+    }
+    core::clock_sleep_ns(ns / 1000000, ns % 1000000) == 0
 }
 
 pub fn sleep(dur: Duration) -> bool ! Async, Clock {
-    core::clock_sleep("", dur.millis) == 0
+    if dur.submillis == 0 {
+        return core::clock_sleep("", dur.millis) == 0
+    }
+    core::clock_sleep_ns(dur.millis, dur.submillis) == 0
 }
 
 @sim_test
@@ -69,6 +116,63 @@ pub fn from_millis(ms: i64) -> Option[Duration] {
     duration_ms(ms)
 }
 
+pub fn from_nanos(ns: i64) -> Option[Duration] {
+    if ns < 0 {
+        return None
+    }
+    Some(Duration { millis: ns / 1000000, submillis: ns % 1000000 })
+}
+
+pub fn from_micros(us: i64) -> Option[Duration] {
+    if us < 0 {
+        return None
+    }
+    Some(Duration { millis: us / 1000, submillis: (us % 1000) * 1000 })
+}
+
+// Include the fraction in the last representable group of a thousand.
+fn thousand_units(whole: i64, fraction: i64) -> i64
+  ens ret >= 0 && ret <= 9223372036854775807
+  ens whole < 0 || fraction < 0 || fraction >= 1000 || ret == 1000 * whole + fraction || (ret == 9223372036854775807 && 1000 * whole + fraction >= 9223372036854775807)
+{
+    if whole < 0 || fraction < 0 || fraction >= 1000 {
+        return 0
+    }
+    if whole > 9223372036854775 || (whole == 9223372036854775 && fraction > 807) {
+        return 9223372036854775807
+    }
+    whole * 1000 + fraction
+}
+
+/// Counts larger than the signed integer result saturate at i64::MAX.
+pub fn as_nanos(d: Duration) -> i64 {
+    thousand_units(as_micros(d), d.submillis % 1000)
+}
+
+pub fn as_micros(d: Duration) -> i64 {
+    thousand_units(d.millis, d.submillis / 1000)
+}
+
+pub fn as_secs(d: Duration) -> i64 {
+    d.millis / 1000
+}
+
+fn fraction_in_second(ms: i64, ns: i64) -> i64
+  ens ret >= 0 && ret < 1000000000
+  ens ms < 0 || ms >= 1000 || ns < 0 || ns >= 1000000 || ret == ms * 1000000 + ns
+{
+    if ms < 0 || ms >= 1000 || ns < 0 || ns >= 1000000 {
+        return 0
+    }
+    ms * 1000000 + ns
+}
+
+pub fn subsec_nanos(d: Duration) -> i64
+  ens ret >= 0 && ret < 1000000000
+{
+    fraction_in_second(d.millis % 1000, d.submillis)
+}
+
 pub fn as_millis(d: Duration) -> i64
   ens ret == d.millis
 {
@@ -76,9 +180,9 @@ pub fn as_millis(d: Duration) -> i64
 }
 
 pub fn is_zero(d: Duration) -> bool
-  ens ret == (d.millis == 0)
+  ens ret == (d.millis == 0 && d.submillis == 0)
 {
-    d.millis == 0
+    d.millis == 0 && d.submillis == 0
 }
 
 fn sum_millis(a: i64, b: i64) -> i64
@@ -92,13 +196,20 @@ fn sum_millis(a: i64, b: i64) -> i64
 }
 
 pub fn checked_add(a: Duration, b: Duration) -> Option[Duration] {
-    duration_ms(sum_millis(a.millis, b.millis))
+    let whole = sum_millis(a.millis, b.millis)
+    if whole < 0 || a.submillis < 0 || a.submillis >= 1000000 || b.submillis < 0 || b.submillis >= 1000000 {
+        return None
+    }
+    let ns = a.submillis + b.submillis
+    let ms = sum_millis(whole, ns / 1000000)
+    if ms < 0 {
+        return None
+    }
+    Some(Duration { millis: ms, submillis: ns % 1000000 })
 }
 
-/// The millisecond count comes directly from difference, whose postcondition
-/// proves the value is nonnegative on Tier 0.
 pub fn saturating_sub(a: Duration, b: Duration) -> Duration {
-    Duration { millis: difference(b.millis, a.millis) }
+    between(b.millis, b.submillis, a.millis, a.submillis)
 }
 
 pub fn sleep_ms(ms: i64) -> bool ! Async, Clock {
@@ -151,4 +262,46 @@ fn duration_boundaries_and_sleep() ! Async, Clock {
     assert(!sleep_ms(-1).await)
     assert(sleep_ms(5).await)
     assert_eq(now_ms() - before, 5)
+}
+
+@sim_test
+fn nanosecond_duration_boundaries() ! Async, Clock {
+    let d = match from_nanos(1000000123) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(as_secs(d), 1)
+    assert_eq(as_nanos(d), 1000000123)
+    assert_eq(subsec_nanos(d), 123)
+    let micro = match from_micros(i64::MAX) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(as_micros(micro), i64::MAX)
+    assert_eq(as_nanos(micro), i64::MAX)
+    let start = now()
+    assert(!sleep_ns(-1).await)
+    assert(sleep_ns(999999).await)
+    assert(sleep(d).await)
+    assert(sleep_ms(2).await)
+    assert_eq(as_nanos(elapsed(start, now())), 1003000122)
+    let diff = saturating_sub(d, Duration { millis: 1, submillis: 234 })
+    assert_eq(as_nanos(diff), 998999889)
+    assert(match checked_add(Duration { millis: i64::MAX, submillis: 999999 }, d) {
+        None => true,
+        _ => false,
+    })
+}
+
+@sim_test
+fn overflowing_deadline_preserves_virtual_time() ! Async, Clock {
+    assert(sleep_ns(999999).await)
+    assert(!sleep(Duration { millis: i64::MAX, submillis: 1 }).await)
+    assert_eq(now_ns(), 999999)
 }

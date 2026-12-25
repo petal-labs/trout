@@ -128,6 +128,8 @@ pub struct CapabilityWideningViolation {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackagePolicy {
+    // Fast-path standalone projects do not qualify their source units by package.
+    standalone_process: bool,
     pub packages: BTreeMap<String, DependencyPolicy>,
     pub widening_violations: Vec<CapabilityWideningViolation>,
     pub root_trust_packages: BTreeSet<String>,
@@ -139,6 +141,10 @@ pub struct PackagePolicy {
 impl PackagePolicy {
     pub fn from_standalone_manifest(m: &TroutManifest) -> Self {
         let mut policy = Self {
+            standalone_process: m
+                .capabilities
+                .get(&m.package_name)
+                .is_some_and(|e| e.iter().any(|name| name == "Process")),
             root_trust_packages: m.trust_packages.iter().cloned().collect(),
             root_trust_unverified: m.trust_unverified.iter().cloned().collect(),
             root_trust_ffi: m.trust_ffi.iter().cloned().collect(),
@@ -164,8 +170,16 @@ impl PackagePolicy {
         policy
     }
 
+    pub(crate) fn allows_process(&self, package: Option<&str>) -> bool {
+        package.map_or(self.standalone_process, |name| {
+            self.packages
+                .get(name)
+                .is_some_and(|pkg| pkg.allow_effects.contains("Process"))
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.packages.is_empty() && self.widening_violations.is_empty()
+        !self.standalone_process && self.packages.is_empty() && self.widening_violations.is_empty()
     }
 }
 
@@ -422,11 +436,7 @@ pub fn plan_workspace(
                     .get(&(name.clone(), rel.version.clone()))
                     .cloned(),
                 dependencies,
-                granted_effects: if is_member {
-                    BTreeSet::new()
-                } else {
-                    grants.get(name).cloned().unwrap_or_default()
-                },
+                granted_effects: package_grants(&grants, name, is_member),
                 trusted_ffi: trusted_by_root(&sel.root_manifest, name, false),
                 trusted_unverified: trusted_by_root(&sel.root_manifest, name, true),
             },
@@ -468,6 +478,19 @@ fn root_grants(
             .extend(effs.iter().cloned());
     }
     grants
+}
+
+fn package_grants(
+    grants: &BTreeMap<String, BTreeSet<String>>,
+    name: &str,
+    member: bool,
+) -> BTreeSet<String> {
+    let mut effects = grants.get(name).cloned().unwrap_or_default();
+    if member {
+        // Existing ambient capabilities are implicit in workspace members. Process is opt-in.
+        effects.retain(|e| e == "Process");
+    }
+    effects
 }
 
 /// Whether the root's `[trust]` covers `pkg_name`'s FFI or (`for_unverified`) its
@@ -573,11 +596,7 @@ pub fn resolve_workspace(
             }
         }
 
-        let granted_set = if is_member {
-            BTreeSet::new()
-        } else {
-            root_grants.get(name).cloned().unwrap_or_default()
-        };
+        let granted_set = package_grants(&root_grants, name, is_member);
         let mut allow_effects: Vec<String> = granted_set.iter().cloned().collect();
         allow_effects.sort();
 
@@ -727,6 +746,7 @@ pub fn resolve_workspace(
     }
 
     let package_policy = PackagePolicy {
+        standalone_process: false,
         packages: policy_map,
         widening_violations,
         root_trust_packages,
@@ -1454,6 +1474,7 @@ pub fn compute_package_spec_closure(
                 strip_item_bodies(&mut stripped);
                 let sf = SourceFile {
                     std_module: None,
+                    bundled_std: false,
                     package_id: None,
                     imports: Vec::new(),
                     items: vec![stripped],

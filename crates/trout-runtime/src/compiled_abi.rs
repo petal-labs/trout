@@ -54,6 +54,10 @@ use std::io::{self, Write};
 // The scalar C ABI can embed these helpers without loading a host-services object.
 #[inline]
 pub fn write_line(bytes: &[u8]) {
+    #[cfg(unix)]
+    if crate::sigpipe::catch_sigpipe().is_err() {
+        std::process::exit(1);
+    }
     let mut out = io::stdout().lock();
     if out
         .write_all(bytes)
@@ -66,6 +70,10 @@ pub fn write_line(bytes: &[u8]) {
 
 #[inline]
 pub fn print_i64(value: i64) {
+    #[cfg(unix)]
+    if crate::sigpipe::catch_sigpipe().is_err() {
+        std::process::exit(1);
+    }
     if writeln!(io::stdout().lock(), "{value}").is_err() {
         std::process::exit(1);
     }

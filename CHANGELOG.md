@@ -2,6 +2,9 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added `std::process` with explicit root capability grants, pool-owned child and pipe handles, and bounded output capture. `std::signal` supports reactor-based shutdown on Linux and macOS. The environment module now enumerates and edits variables, changes directories, and reads system paths. Standard streams expose TTY probes. (#112)
+- Added nanosecond monotonic timing and sleep, deterministic simulated UTC time, and `std::time` for checked Unix timestamps, Gregorian dates, weekdays, and RFC 3339 parsing and formatting. (#113)
+
 - Added validated Unicode `Char` scalar support, UTF-8 encoding and navigation helpers, essential `std::str` operations, and zero-copy `Bytes::into_str` / `Writer::into_str` freezing across `trout-check`, `trout-mir`, `std::text`, `std::str`, `std::fmt`, `std::json`, and `std::encoding` while keeping `trout-rt-abi` untouched and proving all contracts on Tier 0: (#111)
   - Added `text::Char` with validated constructors (`is_valid_scalar`, `char_from_u32`, `replacement_char`), `Char::as_u32`, `Char::as_i64`, `Char::utf8_len` (proven `1 <= ret <= 4`), `Char::is_ascii`, `Char::eq`, `text::encode_utf8`, `fmt::Writer::write_char` / `fmt::write_char`, and WHATWG maximal-subpart `text::decode_lossy_step` / `str::from_utf8_lossy`.
   - Added `str::compare` (proven `ret in [-1, 1]` and `ret == 0 => a.len == b.len`), `str::find_from`, `str::count`, `str::is_ascii`, `str::is_char_boundary`, `str::floor_char_boundary`, `str::ceil_char_boundary`, `str::next_char`, `str::prev_codepoint`, `str::split_once`, `str::rsplit_once`, and `str::split_whitespace`, and refactored `std::json` to reuse `text::encode_utf8`.

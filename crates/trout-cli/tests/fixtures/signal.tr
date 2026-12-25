@@ -1,0 +1,68 @@
+use std::clock
+
+use std::env
+
+use std::fs
+
+use std::signal
+
+fn on_shutdown(sig: signal::Signal) -> Result[i64, i64] ! Async, Process {
+    match signal::wait(sig).await {
+        Ok(true) => Err(7),
+        _ => Err(8),
+    }
+}
+
+fn work() -> Result[i64, i64] ! Async, Clock, FS {
+    pool p = StackPool::fixed(64)
+    let ready = fs::write_str_file(mut p, "ready", "ready")
+    match ready {
+        Ok(5) => {
+        },
+        _ => return Err(9),
+    }
+    let _ = clock::sleep_ms(60000).await
+    Ok(0)
+}
+
+pub fn main() -> i64 ! Async, Clock, FS, Env, Process {
+    pool p = StackPool::fixed(128)
+    let name = match env::var(mut p, "TROUT_TEST_SIGNAL", 32) {
+        Ok(n) => n,
+        Err(_) => return 2,
+    }
+    let sig = if name.eq("INT") {
+        signal::Interrupt
+    } else if name.eq("TERM") {
+        signal::Terminate
+    } else {
+        signal::Hangup
+    }
+    match signal::listen(sig) {
+        Ok(true) => {
+        },
+        _ => return 3,
+    }
+    let mut tasks = TaskPool::fixed(2)
+    let result = async scope(mut tasks) |s| {
+        let stop = s.spawn(on_shutdown(sig))
+        let worker = s.spawn(work())
+        s.try_join(stop, worker).await
+    }
+    match result {
+        Err(7) => 0,
+        _ => 4,
+    }
+}
+
+@sim_test
+fn simulation_has_no_host_signals() ! Async, Process {
+    assert(match signal::listen(signal::Interrupt) {
+        Err(signal::Unsupported) => true,
+        _ => false,
+    })
+    assert(match signal::wait(signal::Terminate).await {
+        Err(signal::Unsupported) => true,
+        _ => false,
+    })
+}

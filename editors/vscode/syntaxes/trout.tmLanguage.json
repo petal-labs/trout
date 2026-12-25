@@ -66,7 +66,7 @@
       "patterns": [
         {
           "name": "support.type.effect.trout",
-          "match": "\\b(Alloc|Mem|Async|Net|FS|IO|Clock|Rand|Env|FFI)\\b"
+          "match": "\\b(Alloc|Mem|Async|Net|FS|IO|Clock|Rand|Env|Process|FFI)\\b"
         }
       ]
     },
