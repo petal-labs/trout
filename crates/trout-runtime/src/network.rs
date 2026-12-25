@@ -11,17 +11,28 @@ use mio::{
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, ErrorKind},
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6},
 };
 #[cfg(not(target_family = "wasm"))]
 use std::{
     io::{Read, Write},
+    net::ToSocketAddrs,
     os::fd::AsRawFd,
+    time::{Duration, Instant},
 };
 mod virtual_socket;
 use virtual_socket::Stream;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod tls;
+
+pub(crate) const NET_OPT_V6ONLY_FALSE: i64 = 1;
+pub(crate) const NET_OPT_V6ONLY_TRUE: i64 = 2;
+pub(crate) const NET_OPT_REUSE_ADDR_FALSE: i64 = 4;
+pub(crate) const NET_OPT_REUSE_ADDR_TRUE: i64 = 8;
+const NET_OPT_KNOWN: i64 =
+    NET_OPT_V6ONLY_FALSE | NET_OPT_V6ONLY_TRUE | NET_OPT_REUSE_ADDR_FALSE | NET_OPT_REUSE_ADDR_TRUE;
+
+const RESOLVE_RECORD_BYTES: usize = 24;
 
 #[derive(Debug)]
 #[cfg_attr(
@@ -55,9 +66,17 @@ enum Socket {
         std::sync::Arc<rustls::ServerConfig>,
         Option<std::sync::Arc<rustls::RootCertStore>>,
     ),
-    VListen(SocketAddr, VecDeque<Stream>),
+    VListen {
+        addr: SocketAddr,
+        only_v6: bool,
+        queue: VecDeque<Stream>,
+    },
     VStream(Stream),
-    VUdp(SocketAddr, VecDeque<(SocketAddr, Vec<u8>)>),
+    VUdp {
+        addr: SocketAddr,
+        only_v6: bool,
+        queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    },
 }
 #[derive(Debug)]
 struct Entry {
@@ -70,6 +89,8 @@ struct Entry {
 pub(crate) struct Network {
     entries: BTreeMap<i64, Entry>,
     faults: BTreeSet<SocketAddr>,
+    dns_sim: BTreeMap<String, Vec<IpAddr>>,
+    dns_timeouts: BTreeSet<String>,
     ephemeral: u16,
 }
 impl Default for Network {
@@ -77,15 +98,171 @@ impl Default for Network {
         Self {
             entries: BTreeMap::new(),
             faults: BTreeSet::new(),
+            dns_sim: BTreeMap::new(),
+            dns_timeouts: BTreeSet::new(),
             ephemeral: 49152,
         }
     }
 }
+
+pub(crate) fn resolve_zone_id(zone: &str, sim: bool) -> io::Result<u32> {
+    if zone.is_empty() || zone.contains('%') || zone.contains('\0') {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    if zone.bytes().all(|b| b.is_ascii_digit()) {
+        return zone
+            .parse::<u32>()
+            .map_err(|_| ErrorKind::InvalidInput.into());
+    }
+    if sim {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let probe = format!("fe80::1%{zone}");
+        let iter = (probe.as_str(), 0u16)
+            .to_socket_addrs()
+            .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+        for addr in iter {
+            if let SocketAddr::V6(v6) = addr
+                && v6.scope_id() != 0
+            {
+                return Ok(v6.scope_id());
+            }
+        }
+        Err(ErrorKind::InvalidInput.into())
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+fn parse_ip_with_zone(s: &str, sim: bool) -> io::Result<(IpAddr, u32)> {
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Ok((ip, 0));
+    }
+    if let Some((ip_part, zone_part)) = s.split_once('%') {
+        let ip: Ipv6Addr = ip_part.parse().map_err(|_| ErrorKind::InvalidInput)?;
+        let scope = resolve_zone_id(zone_part, sim)?;
+        return Ok((IpAddr::V6(ip), scope));
+    }
+    Err(ErrorKind::InvalidInput.into())
+}
+
+pub(super) fn address_with_sim(buf: &[u8], sim: bool) -> io::Result<SocketAddr> {
+    let s = std::str::from_utf8(buf).map_err(|_| ErrorKind::InvalidInput)?;
+    if let Ok(addr) = s.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    // Support RFC 6874 IPv6 zone / scope IDs: `[addr%scope]:port`.
+    let rest = s.strip_prefix('[').ok_or(ErrorKind::InvalidInput)?;
+    let (inside, port_str) = rest.split_once("]:").ok_or(ErrorKind::InvalidInput)?;
+    let port: u16 = port_str.parse().map_err(|_| ErrorKind::InvalidInput)?;
+    let (ip_part, zone_part) = inside.split_once('%').ok_or(ErrorKind::InvalidInput)?;
+    let ip: Ipv6Addr = ip_part.parse().map_err(|_| ErrorKind::InvalidInput)?;
+    let scope_id = resolve_zone_id(zone_part, sim)?;
+    Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope_id)))
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn address(buf: &[u8]) -> io::Result<SocketAddr> {
-    std::str::from_utf8(buf)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(ErrorKind::InvalidInput.into())
+    address_with_sim(buf, false)
+}
+
+fn decode_bind_opts(addr: SocketAddr, flags: i64) -> io::Result<(Option<bool>, Option<bool>)> {
+    if (flags & !NET_OPT_KNOWN) != 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let only_v6 = match (
+        (flags & NET_OPT_V6ONLY_FALSE) != 0,
+        (flags & NET_OPT_V6ONLY_TRUE) != 0,
+    ) {
+        (true, true) => return Err(ErrorKind::InvalidInput.into()),
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        (false, false) => None,
+    };
+    let reuse_addr = match (
+        (flags & NET_OPT_REUSE_ADDR_FALSE) != 0,
+        (flags & NET_OPT_REUSE_ADDR_TRUE) != 0,
+    ) {
+        (true, true) => return Err(ErrorKind::InvalidInput.into()),
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        (false, false) => None,
+    };
+    if only_v6.is_some() && addr.is_ipv4() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok((only_v6, reuse_addr))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn bind_host_tcp(
+    addr: SocketAddr,
+    only_v6: Option<bool>,
+    reuse_addr: Option<bool>,
+) -> io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket as Sock2, Type};
+    let sock = Sock2::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    // Match mio::net::TcpListener::bind default (SO_REUSEADDR = true on Unix) unless overridden.
+    sock.set_reuse_address(reuse_addr.unwrap_or(cfg!(unix)))?;
+    if let Some(v6_only) = only_v6 {
+        sock.set_only_v6(v6_only)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    Ok(TcpListener::from_std(std_listener))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn bind_host_udp(
+    addr: SocketAddr,
+    only_v6: Option<bool>,
+    reuse_addr: Option<bool>,
+) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket as Sock2, Type};
+    let sock = Sock2::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(reuse) = reuse_addr {
+        sock.set_reuse_address(reuse)?;
+    }
+    if let Some(v6_only) = only_v6 {
+        sock.set_only_v6(v6_only)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_udp))
+}
+
+fn encode_socket_addrs(addrs: &[SocketAddr], out: &mut [u8]) -> io::Result<usize> {
+    if out.len() < RESOLVE_RECORD_BYTES {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let max_records = out.len() / RESOLVE_RECORD_BYTES;
+    let mut written = 0usize;
+    for addr in addrs.iter().take(max_records) {
+        let slot = &mut out[written..written + RESOLVE_RECORD_BYTES];
+        slot.fill(0);
+        match addr {
+            SocketAddr::V4(v4) => {
+                slot[0] = 4;
+                slot[2..4].copy_from_slice(&v4.port().to_be_bytes());
+                slot[20..24].copy_from_slice(&v4.ip().octets());
+            }
+            SocketAddr::V6(v6) => {
+                slot[0] = 6;
+                slot[2..4].copy_from_slice(&v6.port().to_be_bytes());
+                slot[4..8].copy_from_slice(&v6.scope_id().to_be_bytes());
+                slot[8..24].copy_from_slice(&v6.ip().octets());
+            }
+        }
+        written += RESOLVE_RECORD_BYTES;
+    }
+    Ok(written)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -139,28 +316,201 @@ impl Network {
         if !sim {
             return Err(ErrorKind::Unsupported.into());
         }
-        self.faults.insert(address(buf)?);
+        self.faults.insert(address_with_sim(buf, true)?);
         Ok(0)
+    }
+    pub fn scope_id(&self, buf: &[u8], sim: bool) -> io::Result<i64> {
+        let zone = std::str::from_utf8(buf).map_err(|_| ErrorKind::InvalidInput)?;
+        resolve_zone_id(zone, sim).map(i64::from)
+    }
+    pub fn sim_dns(&mut self, host: &str, buf: &[u8], mode: i64, sim: bool) -> io::Result<i64> {
+        if !sim {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        if host.is_empty() || host.contains('\0') {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        match mode {
+            0 => {
+                let text = std::str::from_utf8(buf).map_err(|_| ErrorKind::InvalidInput)?;
+                let (ip, _) = parse_ip_with_zone(text, true)?;
+                self.dns_timeouts.remove(host);
+                self.dns_sim.insert(host.to_owned(), vec![ip]);
+                Ok(0)
+            }
+            1 => {
+                let text = std::str::from_utf8(buf).map_err(|_| ErrorKind::InvalidInput)?;
+                let (ip, _) = parse_ip_with_zone(text, true)?;
+                self.dns_timeouts.remove(host);
+                self.dns_sim.entry(host.to_owned()).or_default().push(ip);
+                Ok(0)
+            }
+            2 => {
+                self.dns_timeouts.remove(host);
+                self.dns_sim.insert(host.to_owned(), Vec::new());
+                Ok(0)
+            }
+            3 => {
+                self.dns_timeouts.insert(host.to_owned());
+                Ok(0)
+            }
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+    pub fn resolve_sim(
+        &mut self,
+        host: &str,
+        port: u16,
+        now_ms: i64,
+        deadline: i64,
+        out: &mut [u8],
+    ) -> io::Result<usize> {
+        if host.is_empty() || host.contains('\0') {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.dns_timeouts.contains(host) {
+            if now_ms >= deadline {
+                self.dns_timeouts.remove(host);
+                return Err(ErrorKind::TimedOut.into());
+            }
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        if let Ok((ip, scope)) = parse_ip_with_zone(host, true) {
+            let sa = match ip {
+                IpAddr::V4(v4) => SocketAddr::from((v4, port)),
+                IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope)),
+            };
+            return encode_socket_addrs(&[sa], out);
+        }
+        let ips: Vec<IpAddr> = if let Some(list) = self.dns_sim.get(host) {
+            list.clone()
+        } else if host.eq_ignore_ascii_case("localhost") {
+            vec![
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            ]
+        } else {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        };
+        if ips.is_empty() {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        }
+        let addrs: Vec<SocketAddr> = ips
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        encode_socket_addrs(&addrs, out)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    pub fn resolve_host(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        out: &mut [u8],
+    ) -> io::Result<usize> {
+        if host.is_empty() || host.contains('\0') {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if let Ok((ip, scope)) = parse_ip_with_zone(host, false) {
+            let sa = match ip {
+                IpAddr::V4(v4) => SocketAddr::from((v4, port)),
+                IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope)),
+            };
+            return encode_socket_addrs(&[sa], out);
+        }
+        let host_owned = host.to_owned();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        });
+        let wait_dur = if remaining.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            remaining
+        };
+        let resolved = match rx.recv_timeout(wait_dur) {
+            Ok(Ok(list)) => list,
+            Ok(Err(e)) => {
+                return Err(if e.kind() == ErrorKind::Other {
+                    ErrorKind::AddrNotAvailable.into()
+                } else {
+                    e
+                });
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ErrorKind::AddrNotAvailable.into());
+            }
+        };
+        let mut deduped = Vec::new();
+        for addr in resolved {
+            if !deduped.contains(&addr) {
+                deduped.push(addr);
+            }
+        }
+        if deduped.is_empty() {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        }
+        encode_socket_addrs(&deduped, out)
     }
     pub fn bind(
         &mut self,
         op: Op,
         buf: &[u8],
+        flags: i64,
         sim: bool,
         owner: usize,
         id: i64,
     ) -> io::Result<i64> {
-        let addr = address(buf)?;
+        let addr = address_with_sim(buf, sim)?;
+        let (only_v6, reuse_addr) = decode_bind_opts(addr, flags)?;
+        #[cfg(target_family = "wasm")]
+        let _ = reuse_addr;
         self.fault(addr)?;
-        let socket = match (op, sim) {
-            (Op::NetListen, true) => Socket::VListen(self.local(addr, false)?, VecDeque::new()),
+        let is_tcp = matches!(op, Op::NetListen | Op::NetListenOpts);
+        let is_udp = matches!(op, Op::NetUdpBind | Op::NetUdpBindOpts);
+        let socket = match (is_tcp, is_udp, sim) {
+            (true, false, true) => {
+                let v6_only = only_v6.unwrap_or(true);
+                Socket::VListen {
+                    addr: self.local(addr, v6_only, false)?,
+                    only_v6: v6_only,
+                    queue: VecDeque::new(),
+                }
+            }
             #[cfg(not(target_family = "wasm"))]
-            (Op::NetListen, false) => Socket::Listener(TcpListener::bind(addr)?),
-            (Op::NetUdpBind, true) => Socket::VUdp(self.local(addr, true)?, VecDeque::new()),
+            (true, false, false) => {
+                if flags == 0 {
+                    Socket::Listener(TcpListener::bind(addr)?)
+                } else {
+                    Socket::Listener(bind_host_tcp(addr, only_v6, reuse_addr)?)
+                }
+            }
+            (false, true, true) => {
+                let v6_only = only_v6.unwrap_or(true);
+                Socket::VUdp {
+                    addr: self.local(addr, v6_only, true)?,
+                    only_v6: v6_only,
+                    queue: VecDeque::new(),
+                }
+            }
             #[cfg(not(target_family = "wasm"))]
-            (Op::NetUdpBind, false) => Socket::Udp(UdpSocket::bind(addr)?),
+            (false, true, false) => {
+                if flags == 0 {
+                    Socket::Udp(UdpSocket::bind(addr)?)
+                } else {
+                    Socket::Udp(bind_host_udp(addr, only_v6, reuse_addr)?)
+                }
+            }
             #[cfg(target_family = "wasm")]
-            (_, false) => return Err(ErrorKind::Unsupported.into()),
+            (_, _, false) => return Err(ErrorKind::Unsupported.into()),
             _ => return Err(ErrorKind::InvalidInput.into()),
         };
         Ok(self.insert(id, owner, socket))
@@ -180,7 +530,7 @@ impl Network {
             };
             return check_connected(stream).map(|()| id);
         }
-        let addr = address(buf)?;
+        let addr = address_with_sim(buf, sim)?;
         self.fault(addr)?;
         if sim {
             let socket = self.dial(addr)?;
@@ -202,16 +552,49 @@ impl Network {
         let socket = match &mut self.entry(listener)?.socket {
             #[cfg(not(target_family = "wasm"))]
             Socket::Listener(l) => Socket::Stream(l.accept()?.0),
-            Socket::VListen(_, q) => Socket::VStream(q.pop_front().ok_or(ErrorKind::WouldBlock)?),
+            Socket::VListen { queue: q, .. } => {
+                Socket::VStream(q.pop_front().ok_or(ErrorKind::WouldBlock)?)
+            }
             _ => return Err(ErrorKind::InvalidInput.into()),
         };
         Ok(self.insert(id, owner, socket))
     }
-    pub fn target(&mut self, id: i64, buf: &[u8]) -> io::Result<i64> {
-        let addr = address(buf)?;
+    pub fn shutdown(&mut self, id: i64, mode: i64) -> io::Result<i64> {
+        let how = match mode {
+            0 => Shutdown::Read,
+            1 => Shutdown::Write,
+            2 => Shutdown::Both,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
+        match &self.entry(id)?.socket {
+            #[cfg(not(target_family = "wasm"))]
+            Socket::Stream(s) => s.shutdown(how)?,
+            Socket::VStream(s) => s.shutdown(how),
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+        Ok(0)
+    }
+    pub fn set_nodelay(&mut self, id: i64, enabled: i64) -> io::Result<i64> {
+        let on = match enabled {
+            0 => false,
+            1 => true,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        };
+        match &mut self.entry(id)?.socket {
+            #[cfg(not(target_family = "wasm"))]
+            Socket::Stream(s) => s.set_nodelay(on)?,
+            #[cfg(not(target_family = "wasm"))]
+            Socket::Tls(s) => s.socket()?.set_nodelay(on)?,
+            Socket::VStream(s) => s.set_nodelay(on),
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+        Ok(0)
+    }
+    pub fn target(&mut self, id: i64, buf: &[u8], sim: bool) -> io::Result<i64> {
+        let addr = address_with_sim(buf, sim)?;
         let e = self.entry(id)?;
         match e.socket {
-            Socket::VUdp(..) => {}
+            Socket::VUdp { .. } => {}
             #[cfg(not(target_family = "wasm"))]
             Socket::Udp(_) => {}
             _ => return Err(ErrorKind::InvalidInput.into()),
@@ -229,7 +612,7 @@ impl Network {
             (Socket::Udp(s), Op::NetSendTo) => {
                 s.send_to(buf, e.target.ok_or(ErrorKind::AddrNotAvailable)?)
             }
-            (Socket::VUdp(a, _), Op::NetSendTo) => {
+            (Socket::VUdp { addr: a, .. }, Op::NetSendTo) => {
                 let (src, dst) = (*a, e.target.ok_or(ErrorKind::AddrNotAvailable)?);
                 self.fault(dst)?;
                 self.datagram(src, dst, buf)
@@ -244,12 +627,15 @@ impl Network {
             (Socket::Stream(s), Op::NetRecv) => s.read(buf),
             (Socket::VStream(s), Op::NetRecv) => s.recv(buf),
             #[cfg(not(target_family = "wasm"))]
+            (Socket::Stream(s), Op::NetPeek) => s.peek(buf),
+            (Socket::VStream(s), Op::NetPeek) => s.peek(buf),
+            #[cfg(not(target_family = "wasm"))]
             (Socket::Udp(s), Op::NetRecvFrom) => {
                 let (n, addr) = s.recv_from(buf)?;
                 e.peer = Some(addr);
                 Ok(n)
             }
-            (Socket::VUdp(_, q), Op::NetRecvFrom) => {
+            (Socket::VUdp { queue: q, .. }, Op::NetRecvFrom) => {
                 let (addr, data) = q.pop_front().ok_or(ErrorKind::WouldBlock)?;
                 let n = data.len().min(buf.len());
                 buf[..n].copy_from_slice(&data[..n]);
@@ -262,14 +648,29 @@ impl Network {
     pub fn endpoint(&mut self, id: i64, peer: bool, buf: &mut [u8]) -> io::Result<usize> {
         let e = self.entry(id)?;
         let addr = if peer {
-            e.peer.ok_or(ErrorKind::NotConnected)?
+            match &e.socket {
+                #[cfg(not(target_family = "wasm"))]
+                Socket::Stream(s) => s.peer_addr()?,
+                #[cfg(not(target_family = "wasm"))]
+                Socket::Tls(s) => s.socket()?.peer_addr()?,
+                Socket::VStream(s) => s.peer_addr(),
+                Socket::VUdp { .. } => e.peer.ok_or(ErrorKind::NotConnected)?,
+                #[cfg(not(target_family = "wasm"))]
+                Socket::Udp(_) => e.peer.ok_or(ErrorKind::NotConnected)?,
+                _ => return Err(ErrorKind::InvalidInput.into()),
+            }
         } else {
             match &e.socket {
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Listener(l) | Socket::TlsListener(l, ..) => l.local_addr()?,
                 #[cfg(not(target_family = "wasm"))]
+                Socket::Stream(s) => s.local_addr()?,
+                #[cfg(not(target_family = "wasm"))]
+                Socket::Tls(s) => s.socket()?.local_addr()?,
+                #[cfg(not(target_family = "wasm"))]
                 Socket::Udp(s) => s.local_addr()?,
-                Socket::VListen(a, _) | Socket::VUdp(a, _) => *a,
+                Socket::VListen { addr: a, .. } | Socket::VUdp { addr: a, .. } => *a,
+                Socket::VStream(s) => s.local_addr(),
                 _ => return Err(ErrorKind::InvalidInput.into()),
             }
         };
@@ -281,9 +682,9 @@ impl Network {
     }
     pub fn ready(&self, id: i64, write: bool) -> bool {
         self.entries.get(&id).is_none_or(|e| match &e.socket {
-            Socket::VListen(_, q) => !q.is_empty(),
+            Socket::VListen { queue: q, .. } => !q.is_empty(),
             Socket::VStream(s) => s.ready(write),
-            Socket::VUdp(_, q) => write || !q.is_empty(),
+            Socket::VUdp { queue: q, .. } => write || !q.is_empty(),
             #[cfg(not(target_family = "wasm"))]
             _ => false,
         })
@@ -298,5 +699,128 @@ impl Network {
             _ => return Err(ErrorKind::InvalidInput.into()),
         };
         poll.register(&mut SourceFd(&fd), id as usize, interest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::Services;
+
+    #[test]
+    fn ipv6_zone_ids_parse_numeric_and_native_interface() {
+        let numeric = address_with_sim(b"[fe80::1%3]:8080", true).unwrap();
+        let SocketAddr::V6(v6) = numeric else {
+            panic!("expected V6");
+        };
+        assert_eq!(v6.port(), 8080);
+        assert_eq!(v6.scope_id(), 3);
+        assert!(address_with_sim(b"[fe80::1%]:8080", true).is_err());
+        assert!(address_with_sim(b"[fe80::1%lo]:8080", true).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let lo = address_with_sim(b"[fe80::1%lo]:8080", false).unwrap();
+            let SocketAddr::V6(v6_lo) = lo else {
+                panic!("expected V6");
+            };
+            assert!(v6_lo.scope_id() > 0);
+        }
+    }
+
+    #[test]
+    fn virtual_dual_stack_endpoints_half_close_peek_and_sim_dns() {
+        let mut s = Services::seeded(110);
+
+        // IPV6_V6ONLY = true rejects IPv4 clients and allows IPv4 listener on same port.
+        let l_only = s.input(Op::NetListenOpts, b"[::]:4301", NET_OPT_V6ONLY_TRUE, 10);
+        assert!(l_only > 0);
+        assert!(s.input(Op::NetConnect, b"127.0.0.1:4301", 0, 10) < 0);
+        let l_v4 = s.input(Op::NetListen, b"127.0.0.1:4301", 0, 10);
+        assert!(l_v4 > 0);
+        assert_eq!(s.close(l_v4), 0);
+        assert_eq!(s.close(l_only), 0);
+
+        // IPV6_V6ONLY = false accepts IPv4 clients and reports mapped IPv6 server endpoints.
+        let l_dual = s.input(
+            Op::NetListenOpts,
+            b"[::]:4302",
+            NET_OPT_V6ONLY_FALSE | NET_OPT_REUSE_ADDR_TRUE,
+            10,
+        );
+        assert!(l_dual > 0);
+        assert!(s.input(Op::NetListen, b"127.0.0.1:4302", 0, 10) < 0);
+        let c = s.input(Op::NetConnect, b"127.0.0.1:4302", 0, 10);
+        assert!(c > 0);
+        let srv = s.input(Op::NetAccept, b"", l_dual, 10);
+        assert!(srv > 0);
+
+        let mut addr_buf = [0u8; 64];
+        let n_local = s.output(Op::NetLocal, &mut addr_buf, c) as usize;
+        assert!(
+            std::str::from_utf8(&addr_buf[..n_local])
+                .unwrap()
+                .starts_with("127.0.0.1:")
+        );
+        let n_peer = s.output(Op::NetPeer, &mut addr_buf, c) as usize;
+        assert_eq!(
+            std::str::from_utf8(&addr_buf[..n_peer]).unwrap(),
+            "127.0.0.1:4302"
+        );
+        let n_srv_peer = s.output(Op::NetPeer, &mut addr_buf, srv) as usize;
+        assert!(
+            std::str::from_utf8(&addr_buf[..n_srv_peer])
+                .unwrap()
+                .starts_with("[::ffff:127.0.0.1]:")
+        );
+
+        // set_nodelay, peek without draining, then recv + shutdown(Write) half-close.
+        assert_eq!(s.input(Op::NetSetNodelay, &1i64.to_le_bytes(), c, 0), 0);
+        assert_eq!(s.input(Op::NetSend, b"hello world", c, 0), 11);
+        let mut peek_buf = [0u8; 5];
+        assert_eq!(s.output(Op::NetPeek, &mut peek_buf, srv), 5);
+        assert_eq!(&peek_buf, b"hello");
+        let mut recv_buf = [0u8; 11];
+        assert_eq!(s.output(Op::NetRecv, &mut recv_buf, srv), 11);
+        assert_eq!(&recv_buf, b"hello world");
+
+        // Half-close write on client -> server reads EOF (0), server can still write back!
+        assert_eq!(s.input(Op::NetShutdown, &1i64.to_le_bytes(), c, 0), 0);
+        assert_eq!(s.output(Op::NetRecv, &mut peek_buf, srv), 0);
+        assert_eq!(s.input(Op::NetSend, b"bye", srv, 0), 3);
+        let mut reply = [0u8; 3];
+        assert_eq!(s.output(Op::NetRecv, &mut reply, c), 3);
+        assert_eq!(&reply, b"bye");
+
+        assert_eq!(s.close(c), 0);
+        assert_eq!(s.close(srv), 0);
+        assert_eq!(s.close(l_dual), 0);
+
+        // Simulated DNS: default localhost -> [::1, 127.0.0.1], custom set/add/clear/timeout.
+        let mut dns_buf = [0u8; 96];
+        assert_eq!(s.input(Op::NetResolveHost, b"localhost", 443, 0), 0);
+        let n_dns = s.output(Op::NetResolve, &mut dns_buf, 0) as usize;
+        assert_eq!(n_dns, 48);
+        assert_eq!(dns_buf[0], 6);
+        assert_eq!(u16::from_be_bytes([dns_buf[2], dns_buf[3]]), 443);
+        assert_eq!(dns_buf[24], 4);
+
+        assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 0, 0), 0);
+        assert_eq!(s.input(Op::NetSimDns, b"2001:db8::7", 0, 0), 0);
+        assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 0, 0), 0);
+        assert_eq!(s.input(Op::NetSimDns, b"10.0.0.7", 1, 0), 0);
+        assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 8080, 0), 0);
+        assert_eq!(s.output(Op::NetResolve, &mut dns_buf, 0), 48);
+
+        assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 0, 0), 0);
+        assert_eq!(s.input(Op::NetSimDns, b"", 3, 0), 0);
+        assert_eq!(s.input(Op::NetTimeout, b"", 25, 0), 0);
+        assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 8080, 0), 0);
+        assert_eq!(s.output(Op::NetResolve, &mut dns_buf, 0), -3);
+        assert_eq!(s.now_ms, 25);
+
+        assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 0, 0), 0);
+        assert_eq!(s.input(Op::NetSimDns, b"", 2, 0), 0);
+        assert_eq!(s.input(Op::NetResolveHost, b"svc.local", 8080, 0), 0);
+        assert!(s.output(Op::NetResolve, &mut dns_buf, 0) < 0);
     }
 }

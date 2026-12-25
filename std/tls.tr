@@ -231,6 +231,47 @@ pub fn listener_addr(listener: TlsListener, mut dest: Bytes) -> Result[i64, TlsE
     status(core::net_local(mut dest, listener.handle))
 }
 
+/// Write the stream's local numeric address and port into dest and return the byte count.
+pub fn local_addr(stream: TlsStream, mut dest: Bytes) -> Result[i64, TlsError] ! Net {
+    status(core::net_local(mut dest, stream.handle))
+}
+
+/// Write the stream's remote peer numeric address and port into dest and return the byte count.
+pub fn peer_addr(stream: TlsStream, mut dest: Bytes) -> Result[i64, TlsError] ! Net {
+    status(core::net_peer(mut dest, stream.handle))
+}
+
+/// Toggle TCP_NODELAY on the underlying TCP transport of a TLS stream.
+pub fn set_nodelay(mut stream: TlsStream, nodelay: bool) -> Result[bool, TlsError] ! Net {
+    let flag = if nodelay {
+        1
+    } else {
+        0
+    }
+    let _ = status(core::net_set_nodelay(stream.handle, flag))?
+    Ok(true)
+}
+
+impl TlsStream {
+    pub fn local_addr(self, mut dest: Bytes) -> Result[i64, TlsError] ! Net {
+        status(core::net_local(mut dest, self.handle))
+    }
+
+    pub fn peer_addr(self, mut dest: Bytes) -> Result[i64, TlsError] ! Net {
+        status(core::net_peer(mut dest, self.handle))
+    }
+
+    pub fn set_nodelay(mut self, nodelay: bool) -> Result[bool, TlsError] ! Net {
+        let flag = if nodelay {
+            1
+        } else {
+            0
+        }
+        let _ = status(core::net_set_nodelay(self.handle, flag))?
+        Ok(true)
+    }
+}
+
 pub fn close_listener(move listener: TlsListener) -> bool ! Net {
     core::net_close("", listener.handle) == 0
 }

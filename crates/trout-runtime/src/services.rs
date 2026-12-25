@@ -26,6 +26,7 @@ pub(crate) struct Services {
     pub next_id: i64,
     pub scope: Option<Scope>,
     timeout: i64,
+    resolve_target: Option<(String, u16)>,
 }
 impl Default for Services {
     fn default() -> Self {
@@ -49,6 +50,28 @@ impl Services {
             next_id: 0,
             scope: None,
             timeout: 0,
+            resolve_target: None,
+        }
+    }
+    fn set_resolve_target(&mut self, host: String, port: u16) {
+        if let Some(scope) = &mut self.scope {
+            scope.set_resolve_target(host, port);
+        } else {
+            self.resolve_target = Some((host, port));
+        }
+    }
+    fn current_resolve_target(&self) -> Option<(String, u16)> {
+        if let Some(scope) = &self.scope {
+            scope.resolve_target().cloned()
+        } else {
+            self.resolve_target.clone()
+        }
+    }
+    fn take_resolve_target(&mut self) -> Option<(String, u16)> {
+        if let Some(scope) = &mut self.scope {
+            scope.take_resolve_target()
+        } else {
+            self.resolve_target.take()
         }
     }
     pub fn is_sim(&self) -> bool {
@@ -145,6 +168,16 @@ impl Services {
             }
             return 0;
         }
+        if op == Op::NetResolveHost {
+            let Ok(host) = std::str::from_utf8(buf) else {
+                return crate::standard_io::io_error_code(io::ErrorKind::InvalidInput);
+            };
+            let Ok(port) = u16::try_from(arg) else {
+                return crate::standard_io::io_error_code(io::ErrorKind::InvalidInput);
+            };
+            self.set_resolve_target(host.to_owned(), port);
+            return 0;
+        }
         if op == Op::NetClose {
             return self.close(arg);
         }
@@ -155,7 +188,9 @@ impl Services {
             && matches!(
                 op,
                 Op::NetListen
+                    | Op::NetListenOpts
                     | Op::NetUdpBind
+                    | Op::NetUdpBindOpts
                     | Op::NetConnect
                     | Op::NetAccept
                     | Op::TlsSystem
@@ -220,7 +255,11 @@ impl Services {
             op if op.is_tls() => self.net.tls_input(op, buf, arg, self.host_deadline(w)?),
             Op::NetListen | Op::NetUdpBind => {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
-                self.net.bind(op, buf, sim, owner, id)
+                self.net.bind(op, buf, 0, sim, owner, id)
+            }
+            Op::NetListenOpts | Op::NetUdpBindOpts => {
+                let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
+                self.net.bind(op, buf, arg, sim, owner, id)
             }
             Op::NetConnect => {
                 let id = match w.pending_socket {
@@ -238,9 +277,30 @@ impl Services {
                 self.next_id = id;
                 Ok(accepted)
             }
+            Op::NetShutdown => {
+                if buf.len() != 8 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                let mode = i64::from_le_bytes(buf.try_into().unwrap());
+                self.net.shutdown(arg, mode)
+            }
+            Op::NetSetNodelay => {
+                if buf.len() != 8 {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                let enabled = i64::from_le_bytes(buf.try_into().unwrap());
+                self.net.set_nodelay(arg, enabled)
+            }
             Op::NetSend | Op::NetSendTo => self.net.send(op, arg, buf).map(|n| n as i64),
-            Op::NetTarget => self.net.target(arg, buf),
+            Op::NetTarget => self.net.target(arg, buf, sim),
             Op::NetFault => self.net.inject(buf, sim),
+            Op::NetSimDns => {
+                let (host, _) = self
+                    .take_resolve_target()
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                self.net.sim_dns(&host, buf, arg, sim)
+            }
+            Op::NetScopeId => self.net.scope_id(buf, sim),
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
@@ -248,18 +308,41 @@ impl Services {
         if op.is_tls() && (self.is_sim() || cfg!(target_family = "wasm")) {
             return -4;
         }
-        let result = self.drive(op, arg, self.operation_timeout(op), |s, _wait| {
+        let result = self.drive(op, arg, self.operation_timeout(op), |s, wait| {
             let count = match op {
                 #[cfg(not(target_family = "wasm"))]
-                Op::TlsRecv => s.net.tls_receive(arg, buf, s.host_deadline(_wait)?),
+                Op::TlsRecv => s.net.tls_receive(arg, buf, s.host_deadline(wait)?),
                 #[cfg(not(target_family = "wasm"))]
                 Op::TlsPeerIdentity => s.net.tls_peer_identity(arg, buf),
-                Op::NetRecv | Op::NetRecvFrom => s.net.recv(op, arg, buf),
+                Op::NetRecv | Op::NetPeek | Op::NetRecvFrom => s.net.recv(op, arg, buf),
                 Op::NetLocal | Op::NetPeer => s.net.endpoint(arg, op == Op::NetPeer, buf),
+                Op::NetResolve => {
+                    let (host, port) = s
+                        .current_resolve_target()
+                        .ok_or(io::ErrorKind::InvalidInput)?;
+                    if s.is_sim() {
+                        s.net
+                            .resolve_sim(&host, port, s.millis(), wait.deadline, buf)
+                    } else {
+                        #[cfg(not(target_family = "wasm"))]
+                        {
+                            let deadline = s.host_deadline(wait)?;
+                            s.net.resolve_host(&host, port, deadline, buf)
+                        }
+                        #[cfg(target_family = "wasm")]
+                        {
+                            let _ = (host, port, wait);
+                            Err(io::ErrorKind::Unsupported.into())
+                        }
+                    }
+                }
                 _ => Err(io::ErrorKind::InvalidInput.into()),
             }?;
             Ok(count as i64)
         });
+        if op == Op::NetResolve && result != crate::standard_io::IO_PENDING {
+            let _ = self.take_resolve_target();
+        }
         if result >= 0 {
             self.record(|| {
                 format!(
