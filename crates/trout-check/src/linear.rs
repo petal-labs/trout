@@ -91,6 +91,7 @@ pub(super) fn check(
         out,
     }
     .block(&d.body, &mut locals, true);
+    crate::bytes_freeze::check(d, sigs, out);
 }
 fn bind(p: &Pattern, linear: bool, locals: &mut Locals) {
     match p {
