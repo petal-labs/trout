@@ -364,3 +364,122 @@ impl[T] Vec[T] {
             (field_expression
               target: (self)
               field: (identifier))))))))
+
+==================
+Bounded Generic and Qualified Spec Impls
+==================
+
+pub spec Eq {
+    fn eq(self, other: Self) -> bool
+}
+
+impl io::Read for File {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, io::IoError] ! FS {
+        Ok(0)
+    }
+}
+
+impl[K: Hash + Eq, V] HashMap[K, V] {
+    pub fn len(self) -> i64 {
+        self.len
+    }
+}
+
+---
+
+(source_file
+  (spec_declaration
+    (visibility)
+    name: (path
+      (identifier))
+    body: (spec_body
+      (spec_member
+        (function_signature_item
+          (function_signature
+            name: (identifier)
+            parameters: (parameter_list
+              (parameter
+                (self_parameter))
+              (parameter
+                (named_parameter
+                  name: (identifier)
+                  type: (named_type
+                    path: (type_identifier)))))
+            return_type: (named_type
+              path: (type_identifier)))))))
+  (impl_declaration
+    target: (path
+      (identifier)
+      (identifier))
+    for_type: (named_type
+      path: (type_identifier))
+    body: (impl_body
+      (function_declaration
+        (visibility)
+        (function_signature
+          name: (identifier)
+          parameters: (parameter_list
+            (parameter
+              (self_parameter
+                mode: (param_mode)))
+            (parameter
+              (named_parameter
+                mode: (param_mode)
+                name: (identifier)
+                type: (named_type
+                  path: (type_identifier)))))
+          return_type: (named_type
+            path: (type_identifier)
+            arguments: (type_arguments
+              (type_argument
+                (named_type
+                  path: (type_identifier)))
+              (type_argument
+                (named_type
+                  path: (qualified_type_path
+                    (identifier)
+                    (identifier))))))
+          effects: (effect_clause
+            (effect_spec
+              name: (identifier))))
+        body: (block
+          (expression_statement
+            (call_expression
+              callee: (identifier)
+              (call_argument
+                value: (integer_literal))))))))
+  (impl_declaration
+    generics: (generic_parameters
+      (generic_parameter
+        name: (identifier)
+        (path
+          (identifier))
+        (path
+          (identifier)))
+      (generic_parameter
+        name: (identifier)))
+    target: (path
+      (identifier))
+    arguments: (type_arguments
+      (type_argument
+        (named_type
+          path: (type_identifier)))
+      (type_argument
+        (named_type
+          path: (type_identifier))))
+    body: (impl_body
+      (function_declaration
+        (visibility)
+        (function_signature
+          name: (identifier)
+          parameters: (parameter_list
+            (parameter
+              (self_parameter)))
+          return_type: (named_type
+            path: (type_identifier)))
+        body: (block
+          (expression_statement
+            (field_expression
+              target: (self)
+              field: (identifier))))))))
+

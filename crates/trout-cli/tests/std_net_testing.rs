@@ -12,7 +12,7 @@ fn framing() -> Result[bool, net::NetError] ! Net, Async {
     let addr = "127.0.0.1:4147"
     let mut server = net::listen(mut p, addr)?
     assert(net::fail_next(addr))
-    assert(match net::connect(mut p, addr, 2).await { Err(net::Failed) => true, _ => false })
+    assert(match net::connect(mut p, addr, 2).await { Err(net::ConnectionReset) => true, _ => false })
     let mut tx = net::connect(mut p, addr, 2).await?
     let mut rx = server.accept(mut p, 2).await?
     let delim = match Bytes::from_str(mut p, "\r\n") { Ok(v) => v, Err(_) => return Err(net::Failed) }
@@ -22,7 +22,7 @@ fn framing() -> Result[bool, net::NetError] ! Net, Async {
     let mut window = match core::view(buf, 0, 65536) { Some(v) => v, None => return Err(net::Failed) }
     assert_eq(net::receive_exact(mut rx, mut window, 2).await?, 65536)
     pool tiny = StackPool::fixed(1)
-    assert(match rx.read_until(mut tiny, delim, 8, 2).await { Err(net::Failed) => true, _ => false })
+    assert(match rx.read_until(mut tiny, delim, 8, 2).await { Err(net::NetPoolFull) => true, _ => false })
     assert_eq(net::send_text(mut tx, "no!abc\r\ndef", 2).await?, 11)
     assert(match rx.read_until(mut p, delim, 3, 2).await { Err(net::Failed) => true, _ => false })
     let frame = net::read_until(mut p, mut rx, delim, 5, 2).await?

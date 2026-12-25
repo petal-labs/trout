@@ -87,7 +87,7 @@ pub fn check_workspace_with_policy(
     opts: CheckOptions,
 ) -> CheckOutput {
     let mut diagnostics = Vec::new();
-    let checked_files = resolve_calls(files, &mut diagnostics);
+    let (checked_files, resolved_call_effects) = resolve_calls(files, &mut diagnostics);
     let files = &checked_files[..];
     let mut surface = Vec::new();
     let mut struct_layouts = BTreeMap::new();
@@ -371,7 +371,7 @@ pub fn check_workspace_with_policy(
     fn_sigs.names = crate::callable_keys::CallableNames::index(files);
     fn_sigs.index_unknown_receivers();
     fn_sigs.check_rewritten_calls(files, &mut diagnostics);
-    crate::system_effects::check(files, &fn_sigs, &mut diagnostics);
+    crate::system_effects::check(files, &fn_sigs, &resolved_call_effects, &mut diagnostics);
     crate::test_refs::check(files, &mut diagnostics);
     crate::duplicates::check(files, &mut diagnostics);
     for s in &struct_decls {
@@ -1142,11 +1142,18 @@ struct CallDecl<'a> {
     receiver: Option<TypeExpr>,
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ResolvedCallEffects {
+    pub(crate) exact_method: bool,
+    pub(crate) effects: Vec<String>,
+}
+
 #[derive(Default)]
 struct CallIndex<'a> {
     functions: BTreeMap<String, CallDecl<'a>>,
     statics: BTreeMap<String, CallDecl<'a>>,
     structs: BTreeMap<String, &'a StructDecl>,
+    enums: BTreeMap<String, &'a EnumDecl>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
     names: crate::callable_keys::CallableNames,
@@ -1159,6 +1166,9 @@ impl<'a> CallIndex<'a> {
             match &item.kind {
                 TopItemKind::Struct(s) => {
                     index.structs.insert(s.name.clone(), s);
+                }
+                TopItemKind::Enum(e) => {
+                    index.enums.insert(e.name.clone(), e);
                 }
                 TopItemKind::Impl(i) => {
                     if let Some(TypeExpr {
@@ -1256,10 +1266,12 @@ impl<'a> CallIndex<'a> {
 
 struct CallChecker<'a> {
     index: &'a CallIndex<'a>,
+    file_idx: usize,
     symbol: &'a str,
     // Even a local with an unknown type shadows a static namespace.
     locals: BTreeMap<String, Option<ValueType>>,
     types: HashMap<Span, ValueType>,
+    resolved_call_effects: &'a mut HashMap<(usize, Span), ResolvedCallEffects>,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
 }
 
@@ -1383,7 +1395,8 @@ impl CallChecker<'_> {
     }
 
     fn call(
-        &self,
+        &mut self,
+        call_span: Span,
         callee: &mut Expr,
         args: &mut Vec<CallArg>,
     ) -> Result<Option<ValueType>, String> {
@@ -1557,10 +1570,18 @@ impl CallChecker<'_> {
                 }
                 if let Some(t) = bindings.get(&g.name)
                     && (self.index.structs.contains_key(&t.name)
-                        || trout_syntax::is_primitive_type(&t.name))
+                        || self.index.enums.contains_key(&t.name)
+                        || trout_syntax::is_primitive_type(&t.name)
+                        || crate::callable_keys::is_builtin_receiver_type(&t.name))
                 {
                     for bound in &g.bounds {
                         if !self.index.implements(&t.name, bound.last_ident()) {
+                            if t.name == "Bytes" && bound.last_ident().ends_with("Hash") {
+                                return Err(format!(
+                                    "type `Bytes` cannot be used as hash keys: does not implement `{}`",
+                                    bound.display_str()
+                                ));
+                            }
                             return Err(format!(
                                 "type `{}` does not implement `{}`",
                                 t.name,
@@ -1584,6 +1605,55 @@ impl CallChecker<'_> {
                     },
                 );
             }
+        }
+        let mut resolved = ResolvedCallEffects {
+            exact_method: receiver.is_some(),
+            effects: Vec::new(),
+        };
+        let push_sig_effects = |sig: &FnSig, out: &mut Vec<String>| {
+            for e in &sig.effects {
+                if crate::system_effects::is_system_effect(&e.name)
+                    && !out.iter().any(|x| x == &e.name)
+                {
+                    out.push(e.name.clone());
+                }
+            }
+            if sig.generics.iter().any(|g| {
+                g.is_effect
+                    && sig.effects.iter().any(|e| e.name == g.name)
+                    && g.bounds.iter().any(|b| b.last_ident() == "Async")
+            }) && !out.iter().any(|x| x == "Async")
+            {
+                out.push("Async".into());
+            }
+        };
+        if resolved.exact_method {
+            push_sig_effects(decl.sig, &mut resolved.effects);
+        }
+        for g in decl.sig.generics.iter().filter(|g| !g.is_effect) {
+            let Some(t) = bindings.get(&g.name) else {
+                continue;
+            };
+            for bound in &g.bounds {
+                let Some(spec) = self.index.specs.get(bound.last_ident()) else {
+                    continue;
+                };
+                for m in &spec.members {
+                    if let SpecMemberKind::FnSig(msig) = &m.kind
+                        && crate::callable_keys::has_receiver(msig)
+                        && let Some(impl_decl) = self
+                            .index
+                            .functions
+                            .get(&format!("{}::{}", t.name, msig.name))
+                    {
+                        push_sig_effects(impl_decl.sig, &mut resolved.effects);
+                    }
+                }
+            }
+        }
+        if resolved.exact_method || !resolved.effects.is_empty() {
+            self.resolved_call_effects
+                .insert((self.file_idx, call_span), resolved);
         }
         let result = decl
             .sig
@@ -1737,8 +1807,9 @@ impl visit::VisitMut for CallChecker<'_> {
             }
             _ => {}
         }
+        let call_span = e.span;
         let ty = if let ExprKind::Call { callee, args } = &mut e.kind {
-            match self.call(callee, args) {
+            match self.call(call_span, callee, args) {
                 Ok(ty) => ty,
                 Err(message) => {
                     self.diagnostics.push(CheckDiagnostic {
@@ -1791,17 +1862,20 @@ impl visit::VisitMut for CallChecker<'_> {
     }
 }
 
+type ResolvedCallEffectsMap = HashMap<(usize, Span), ResolvedCallEffects>;
+
 fn resolve_calls<'a>(
     files: &'a [SourceFile],
     diagnostics: &mut Vec<CheckDiagnostic>,
-) -> Cow<'a, [SourceFile]> {
+) -> (Cow<'a, [SourceFile]>, ResolvedCallEffectsMap) {
     use visit::VisitMut;
     let index = CallIndex::new(files);
+    let mut resolved_call_effects = HashMap::new();
     if index.functions.is_empty() && index.statics.is_empty() {
-        return Cow::Borrowed(files);
+        return (Cow::Borrowed(files), resolved_call_effects);
     }
     let mut checked = files.to_vec();
-    let mut check = |f: &mut FnDecl, receiver: Option<&TypeExpr>| {
+    let mut check = |file_idx: usize, f: &mut FnDecl, receiver: Option<&TypeExpr>| {
         let mut locals = BTreeMap::new();
         for p in &f.sig.params {
             let binding = match p {
@@ -1821,9 +1895,11 @@ fn resolve_calls<'a>(
         }
         let mut checker = CallChecker {
             index: &index,
+            file_idx,
             symbol: &f.sig.name,
             locals,
             types: Default::default(),
+            resolved_call_effects: &mut resolved_call_effects,
             diagnostics,
         };
         for c in &mut f.sig.contracts {
@@ -1831,21 +1907,23 @@ fn resolve_calls<'a>(
         }
         checker.block(&mut f.body);
     };
-    for item in checked.iter_mut().flat_map(|f| &mut f.items) {
-        match &mut item.kind {
-            TopItemKind::Fn(f) => check(f, None),
-            TopItemKind::Impl(i) => {
-                let receiver = i.receiver_type();
-                for m in &mut i.members {
-                    if let ImplMemberKind::Fn(f) = &mut m.kind {
-                        check(f, Some(&receiver));
+    for (file_idx, file) in checked.iter_mut().enumerate() {
+        for item in &mut file.items {
+            match &mut item.kind {
+                TopItemKind::Fn(f) => check(file_idx, f, None),
+                TopItemKind::Impl(i) => {
+                    let receiver = i.receiver_type();
+                    for m in &mut i.members {
+                        if let ImplMemberKind::Fn(f) = &mut m.kind {
+                            check(file_idx, f, Some(&receiver));
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
-    Cow::Owned(checked)
+    (Cow::Owned(checked), resolved_call_effects)
 }
 
 fn check_block(blk: &Block, ctx: &mut FnCheckCtx<'_>) {
@@ -2629,19 +2707,19 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     false
 }
 
+fn ident_starts_uppercase(s: &str) -> bool {
+    s.rsplit("__")
+        .next()
+        .unwrap_or(s)
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+}
+
 fn looks_like_type_ident(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Ident(s) => s
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_uppercase())
-            .unwrap_or(false),
-        ExprKind::Path(p) => p
-            .last_ident()
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_uppercase())
-            .unwrap_or(false),
+        ExprKind::Ident(s) => ident_starts_uppercase(s),
+        ExprKind::Path(p) => ident_starts_uppercase(p.last_ident()),
         _ => false,
     }
 }

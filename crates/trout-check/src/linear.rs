@@ -34,6 +34,19 @@ fn resource(t: &TypeExpr) -> bool {
         _ => false,
     }
 }
+fn type_mentions_generic(t: &TypeExpr, name: &str) -> bool {
+    match &t.kind {
+        TypeKind::Named { path, args, .. } => {
+            (path.segments.len() == 1 && path.last_ident() == name)
+                || args.iter().any(
+                    |a| matches!(a, TypeArg::Type(inner) if type_mentions_generic(inner, name)),
+                )
+        }
+        TypeKind::Tuple(es) => es.iter().any(|e| type_mentions_generic(e, name)),
+        TypeKind::Array { elem, .. } => type_mentions_generic(elem, name),
+        _ => false,
+    }
+}
 struct Check<'a> {
     sigs: &'a CallableSigs,
     symbol: &'a str,
@@ -204,16 +217,83 @@ impl Check<'_> {
                 // The function the shared resolver names (the method for `x.name(..)`).
                 let sig = self.sigs.callee(base);
                 let mut payload = false;
+                let mut generic_linear_returned = false;
                 for (i, a) in args.iter().enumerate() {
                     let constructor = matches!(n, "Some" | "Ok" | "Err");
-                    let consuming = a.mode == ParamMode::Move || constructor;
+                    let param = sig.and_then(|s| s.params.get(i));
+                    let receiver_move = matches!(
+                        param,
+                        Some(Param::Receiver {
+                            mode: ParamMode::Move,
+                            ..
+                        })
+                    );
+                    let consuming = a.mode == ParamMode::Move || constructor || receiver_move;
                     let r = self.expr(&a.expr, env, consuming);
-                    if r && !constructor && !sig.is_some_and(|s|matches!(s.params.get(i),Some(Param::Named{ty:ParamType::Type(t),..}) if resource(t))){
-                        self.fail(a.span,"linear handle requires a declared resource parameter");
+                    if r && !constructor {
+                        let allowed_param = match (sig, param) {
+                            (Some(_), Some(Param::Receiver { .. })) => true,
+                            (
+                                Some(_),
+                                Some(Param::Named {
+                                    ty: ParamType::Type(t),
+                                    ..
+                                }),
+                            ) if resource(t) => true,
+                            (
+                                Some(s),
+                                Some(Param::Named {
+                                    mode,
+                                    ty: ParamType::Type(t),
+                                    ..
+                                }),
+                            ) => {
+                                let generic_param = s
+                                    .generics
+                                    .iter()
+                                    .find(|g| !g.is_effect && type_mentions_generic(t, &g.name));
+                                if let Some(g) = generic_param {
+                                    let returns_generic = s
+                                        .ret_type
+                                        .as_ref()
+                                        .is_some_and(|rt| type_mentions_generic(rt, &g.name));
+                                    if *mode == ParamMode::Move {
+                                        if returns_generic {
+                                            generic_linear_returned = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !allowed_param {
+                            self.fail(
+                                a.span,
+                                "linear handle requires a declared resource parameter",
+                            );
+                        }
+                        if let (Some(s), Some(Param::Receiver { .. })) = (sig, param)
+                            && s.ret_type.as_ref().is_some_and(|rt| {
+                                s.generics
+                                    .iter()
+                                    .any(|g| !g.is_effect && type_mentions_generic(rt, &g.name))
+                            })
+                        {
+                            generic_linear_returned = true;
+                        }
                     }
                     payload |= constructor && r;
                 }
-                return payload || sig.and_then(|s| s.ret_type.as_ref()).is_some_and(resource);
+                return payload
+                    || generic_linear_returned
+                    || sig.and_then(|s| s.ret_type.as_ref()).is_some_and(resource);
             }
             ExprKind::Field { target, .. } => {
                 if self.expr(target, env, false) && !self.io_library && !self.crypto_library {

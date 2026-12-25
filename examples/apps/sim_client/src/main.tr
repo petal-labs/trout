@@ -291,7 +291,7 @@ fn sim_structured_cancellation_and_reclaim() ! Async, Clock, Net {
     let cancelled = run_cancelled_scope(mut p, mut udp_rx).await
     assert(net::close_udp(move udp_rx))
     assert(match cancelled {
-        Err(net::Failed) => true,
+        Err(net::ConnectionReset) => true,
         _ => false,
     })
     // Eager sibling cancellation finishes at 15ms instead of waiting for the 500ms UDP timeout.

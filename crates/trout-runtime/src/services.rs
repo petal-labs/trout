@@ -320,7 +320,7 @@ impl Services {
                 }
                 #[cfg(not(target_family = "wasm"))]
                 Err(e) if op.is_tls() => break crate::network::tls::error_status(op, &e),
-                Err(_) => break -1,
+                Err(e) => break crate::standard_io::io_error_code(e.kind()),
             }
         };
         if result < 0

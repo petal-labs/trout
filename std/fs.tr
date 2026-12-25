@@ -1,3 +1,5 @@
+use std::io
+
 use std::path as paths
 
 pub struct File @p {
@@ -9,12 +11,99 @@ pub enum FsError {
     ReadFailed,
     WriteFailed,
     FsPoolFull,
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    IsADirectory,
+    NotADirectory,
+    NotEmpty,
+    InvalidInput,
+    InvalidData,
+    Unsupported,
+}
+
+impl FsError {
+    pub fn kind(self) -> io::ErrorKind {
+        match self {
+            NotFound => io::NotFound,
+            PermissionDenied => io::PermissionDenied,
+            AlreadyExists => io::AlreadyExists,
+            IsADirectory => io::IsADirectory,
+            NotADirectory => io::NotADirectory,
+            NotEmpty => io::NotEmpty,
+            InvalidInput => io::InvalidInput,
+            InvalidData => io::InvalidData,
+            Unsupported => io::Unsupported,
+            FsPoolFull => io::PoolFull,
+            OpenFailed => io::Other,
+            ReadFailed => io::Other,
+            WriteFailed => io::Other,
+        }
+    }
+}
+
+fn error_from_code(code: i64, fallback: FsError) -> FsError {
+    match io::error_kind_from_code(code) {
+        io::NotFound => NotFound,
+        io::PermissionDenied => PermissionDenied,
+        io::AlreadyExists => AlreadyExists,
+        io::IsADirectory => IsADirectory,
+        io::NotADirectory => NotADirectory,
+        io::NotEmpty => NotEmpty,
+        io::InvalidInput => InvalidInput,
+        io::InvalidData => InvalidData,
+        io::Unsupported => Unsupported,
+        io::PoolFull => FsPoolFull,
+        _ => fallback,
+    }
+}
+
+fn seek_handle(handle: i64, pos: io::SeekFrom) -> i64 ! FS {
+    match pos {
+        io::Start(off) => core::fs_seek(handle, off, 0),
+        io::Current(off) => core::fs_seek(handle, off, 1),
+        io::End(off) => core::fs_seek(handle, off, 2),
+    }
+}
+
+impl io::Read for File {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, io::IoError] ! FS {
+        let n = core::fs_read(mut buf, self.handle)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
+}
+
+impl io::Write for File {
+    pub fn write(mut self, data: Bytes) -> Result[i64, io::IoError] ! FS {
+        let n = core::fs_write(data, self.handle)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
+
+    pub fn flush(mut self) -> Result[bool, io::IoError] ! FS {
+        Ok(true)
+    }
+}
+
+impl io::Seek for File {
+    pub fn seek(mut self, pos: io::SeekFrom) -> Result[i64, io::IoError] ! FS {
+        let n = seek_handle(self.handle, pos)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
 }
 
 pub fn open(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
     let id = core::fs_open(mut p, path)
     if id < 0 {
-        return Err(OpenFailed)
+        return Err(error_from_code(id, OpenFailed))
     }
     Ok(File { handle: id })
 }
@@ -22,7 +111,7 @@ pub fn open(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p)
 pub fn create(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
     let id = core::fs_create(mut p, path)
     if id < 0 {
-        return Err(OpenFailed)
+        return Err(error_from_code(id, OpenFailed))
     }
     Ok(File { handle: id })
 }
@@ -47,10 +136,18 @@ pub fn read(mut f: File, mut buf: Bytes) -> i64 ! FS {
     core::fs_read(mut buf, f.handle)
 }
 
+pub fn seek(mut f: File, pos: io::SeekFrom) -> Result[i64, FsError] ! FS {
+    let n = seek_handle(f.handle, pos)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
+    Ok(n)
+}
+
 fn read_all(mut p: @stack, mut f: File) -> Result[Bytes, FsError] @p ! FS, Alloc(p) {
     let n = size(f)
     if n < 0 {
-        return Err(ReadFailed)
+        return Err(error_from_code(n, ReadFailed))
     }
     let mut b = match Bytes::try_alloc(mut p, n, 0) {
         Ok(x) => x,
@@ -64,7 +161,7 @@ fn read_all(mut p: @stack, mut f: File) -> Result[Bytes, FsError] @p ! FS, Alloc
         }
         let count = read(mut f, mut tail)
         if count < 0 {
-            return Err(ReadFailed)
+            return Err(error_from_code(count, ReadFailed))
         }
         if count == 0 {
             break
@@ -92,7 +189,9 @@ pub fn write_file(mut p: @stack, path: Str, data: Bytes) -> Result[i64, FsError]
 }
 
 fn write_result(n: i64, closed: bool) -> Result[i64, FsError] {
-    if n < 0 || !closed {
+    if n < 0 {
+        Err(error_from_code(n, WriteFailed))
+    } else if !closed {
         Err(WriteFailed)
     } else {
         Ok(n)
@@ -114,7 +213,7 @@ pub fn is_dir(path: Str) -> bool ! FS {
 
 fn mutation(status: i64) -> Result[bool, FsError] {
     if status < 0 {
-        Err(WriteFailed)
+        Err(error_from_code(status, WriteFailed))
     } else {
         Ok(true)
     }
@@ -143,7 +242,7 @@ pub fn rename(from: Str, to: Str) -> Result[bool, FsError] ! FS {
 pub fn open_append(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
     let id = core::fs_append(mut p, path)
     if id < 0 {
-        return Err(OpenFailed)
+        return Err(error_from_code(id, OpenFailed))
     }
     Ok(File { handle: id })
 }
@@ -182,13 +281,16 @@ pub fn read_to_str(mut p: @stack, path: Str) -> Result[Str, FsError] @p ! FS, Al
 // the complete listing yields ReadFailed. An empty directory needs zero bytes.
 pub fn read_dir(mut p: @stack, path: Str, max_bytes: i64) -> Result[Slice[Str], FsError] @p ! FS, Alloc(p) {
     if max_bytes < 0 {
-        return Err(ReadFailed)
+        return Err(InvalidInput)
     }
     let mut buffer = match Bytes::try_alloc(mut p, max_bytes, 0) {
         Ok(b) => b,
         Err(_) => return Err(FsPoolFull),
     }
     let n = core::fs_read_dir(path, mut buffer)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
     let data = match core::view(buffer, 0, n) {
         Some(b) => b,
         None => return Err(ReadFailed),
@@ -343,4 +445,124 @@ fn directory_and_text_round_trip() ! FS {
         Err(_) => false,
     })
     assert(!path_exists("tree/new"))
+}
+
+@sim_test
+fn file_specs_buffered_io_seek_and_error_kinds() ! FS {
+    pool p = StackPool::fixed(4096)
+    assert(match open(mut p, "missing.txt") {
+        Err(e) => e.kind() == io::NotFound,
+        Ok(f) => {
+            let _ = close(move f)
+            false
+        },
+    })
+    assert(match create_dir("dir_err") {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    assert(match create_dir("dir_err") {
+        Err(e) => e.kind() == io::AlreadyExists,
+        Ok(_) => false,
+    })
+    assert(match write_str_file(mut p, "dir_err/item.txt", "x") {
+        Ok(n) => n == 1,
+        Err(_) => false,
+    })
+    assert(match remove_dir("dir_err") {
+        Err(e) => e.kind() == io::NotEmpty,
+        Ok(_) => false,
+    })
+    assert(match read_dir(mut p, "dir_err/item.txt", 32) {
+        Err(e) => e.kind() == io::NotADirectory,
+        Ok(_) => false,
+    })
+    let wf = match create(mut p, "stream.txt") {
+        Ok(f) => f,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut bw = match io::buf_writer[File](mut p, move wf, 4) {
+        Ok(w) => w,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match bw.write_line("line1") {
+        Ok(n) => n == 6,
+        Err(_) => false,
+    })
+    assert(match bw.write_line("line2") {
+        Ok(n) => n == 6,
+        Err(_) => false,
+    })
+    assert(match bw.write_str("line3") {
+        Ok(n) => n == 5,
+        Err(_) => false,
+    })
+    assert(match bw.flush() {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    let wf2 = bw.into_inner()
+    assert(close(move wf2))
+    let rf = match open(mut p, "stream.txt") {
+        Ok(f) => f,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut br = match io::buf_reader[File](mut p, move rf, 4) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match br.read_line(mut p, 32) {
+        Ok(Some(s)) => s,
+        _ => "err",
+    }, "line1")
+    assert_eq(match br.read_line(mut p, 32) {
+        Ok(Some(s)) => s,
+        _ => "err",
+    }, "line2")
+    assert_eq(match br.read_line(mut p, 32) {
+        Ok(Some(s)) => s,
+        _ => "err",
+    }, "line3")
+    assert(match br.read_line(mut p, 32) {
+        Ok(None) => true,
+        _ => false,
+    })
+    let mut rf2 = br.into_inner()
+    assert_eq(match seek(mut rf2, io::Start(6)) {
+        Ok(pos) => pos,
+        Err(_) => -1,
+    }, 6)
+    let out_buf = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut dst = io::write_cursor(out_buf)
+    let mut scratch = match Bytes::try_alloc(mut p, 4, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match io::copy[File, io::BytesCursor](mut rf2, mut dst, mut scratch) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 11)
+    assert(close(move rf2))
+    assert_eq(dst.position(), 11)
 }
