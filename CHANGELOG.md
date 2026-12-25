@@ -2,6 +2,9 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added Unicode 17.0 properties, full case mapping and folding, grapheme boundaries, terminal widths, and UTF-16/WTF-8 transcoding. String and formatting APIs now support predicate trimming, limited replacement, display padding, integer radices, and fixed-precision floats. `std::option` and `std::result` provide effect-polymorphic combinators. (#114)
+- Added pool-backed ordered maps and sets, binary heaps, double-ended ring buffers, and packed bit sets. Bytes and cursors support signed and float endian codecs, overlapping copies, non-elidable erasure, and constant-time comparison. Filesystem and path helpers support temporary files, atomic replacement, and bounded directory walks. (#115)
+
 - Added `std::process` with explicit root capability grants, pool-owned child and pipe handles, and bounded output capture. `std::signal` supports reactor-based shutdown on Linux and macOS. The environment module now enumerates and edits variables, changes directories, and reads system paths. Standard streams expose TTY probes. (#112)
 - Added nanosecond monotonic timing and sleep, deterministic simulated UTC time, and `std::time` for checked Unix timestamps, Gregorian dates, weekdays, and RFC 3339 parsing and formatting. (#113)
 

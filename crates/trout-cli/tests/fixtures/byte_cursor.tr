@@ -1,0 +1,175 @@
+use std::bytes
+
+use std::io
+
+fn open(data: Bytes) -> bytes::BytesCursor {
+    io::write_cursor(data)
+}
+
+fn position(c: bytes::BytesCursor) -> i64 {
+    c.position()
+}
+
+fn seek[C: io::Seek](mut c: C, from: io::SeekFrom) -> i64 {
+    match c.seek(from) {
+        Ok(pos) => pos,
+        Err(_) => -1,
+    }
+}
+
+fn signed_words(mut b: Bytes) -> Option[bool] {
+    let short: i16 = -2
+    assert(bytes::write_i16_le(mut b, 1, short))
+    assert_eq(core::octet(b, 1), 254)
+    assert_eq(core::octet(b, 2), 255)
+    assert_eq(bytes::read_i16_le(b, 1)?, short)
+    assert(bytes::write_i16_be(mut b, 1, short))
+    assert_eq(core::octet(b, 1), 255)
+    assert_eq(core::octet(b, 2), 254)
+    assert_eq(bytes::read_i16_be(b, 1)?, short)
+    let word: i32 = -257
+    assert(bytes::write_i32_le(mut b, 1, word))
+    assert_eq(core::octet(b, 2), 254)
+    assert_eq(core::octet(b, 3), 255)
+    assert_eq(bytes::read_i32_le(b, 1)?, word)
+    assert(bytes::write_i32_be(mut b, 1, word))
+    assert_eq(core::octet(b, 2), 255)
+    assert_eq(core::octet(b, 3), 254)
+    assert_eq(bytes::read_i32_be(b, 1)?, word)
+    let wide = i64::MIN + 1
+    assert(bytes::write_i64_le(mut b, 0, wide))
+    assert_eq(core::octet(b, 0), 1)
+    assert_eq(core::octet(b, 7), 128)
+    assert_eq(bytes::read_i64_le(b, 0)?, wide)
+    assert(bytes::write_i64_be(mut b, 0, wide))
+    assert_eq(core::octet(b, 0), 128)
+    assert_eq(core::octet(b, 7), 1)
+    assert_eq(bytes::read_i64_be(b, 0)?, wide)
+    assert(!bytes::write_i64_be(mut b, 1, 0))
+    assert(!bytes::write_i16_le(mut b, i64::MAX, 0))
+    assert(!bytes::write_i32_be(mut b, -1, 0))
+    assert_eq(bytes::read_i64_be(b, 0)?, wide)
+    Some(true)
+}
+
+fn float_words(mut b: Bytes) -> Option[bool] {
+    // Quiet NaN with payload 0x1234.
+    let payload = 9221120237041095220
+    assert(bytes::write_f64_le(mut b, 0, core::from_bits(payload)))
+    assert_eq(core::octet(b, 0), 52)
+    assert_eq(core::octet(b, 1), 18)
+    assert_eq(core::octet(b, 7), 127)
+    assert_eq(core::bits(bytes::read_f64_le(b, 0)?), payload)
+    assert(bytes::write_f64_be(mut b, 0, -0.0))
+    assert_eq(core::octet(b, 0), 128)
+    assert_eq(core::octet(b, 7), 0)
+    assert_eq(core::bits(bytes::read_f64_be(b, 0)?), i64::MIN)
+    Some(true)
+}
+
+fn cursor_io(mut w: bytes::BytesCursor, src: Bytes) -> Option[bool] {
+    assert_eq(position(w), 0)
+    assert_eq(w.remaining(), 0)
+    assert(w.write_slice(src))
+    assert(w.write_i16_le(-2))
+    assert(w.write_i32_be(-257))
+    assert_eq(w.len(), 8)
+    assert_eq(position(w), 8)
+    assert(!w.write_slice(src))
+    assert(!w.write_f64_be(1.0))
+    assert_eq(seek(mut w, io::Current(i64::MAX)), -1)
+    assert_eq(seek(mut w, io::End(i64::MIN)), -1)
+    assert_eq(position(w), 8)
+    assert_eq(seek(mut w, io::End(-8)), 0)
+    assert_eq(w.remaining(), 8)
+    assert(bytes::equal(w.read_slice(2)?, src))
+    assert_eq(w.read_i16_le()?, -2)
+    assert(match w.read_f64_be() {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match w.read_slice(5) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match w.read_slice(-1) {
+        None => true,
+        Some(_) => false,
+    })
+    assert_eq(position(w), 4)
+    assert_eq(w.read_i32_be()?, -257)
+    assert_eq(w.read_slice(0)?.len, 0)
+    assert(!w.set_position(9))
+    assert_eq(position(w), 8)
+    assert(w.set_position(0))
+    // Quiet NaN with payload 0x1234.
+    let payload = 9221120237041095220
+    assert(w.write_f64_be(core::from_bits(payload)))
+    assert(w.set_position(0))
+    assert_eq(core::bits(w.read_f64_be()?), payload)
+    assert(w.set_position(0))
+    assert(w.write_f64_le(-0.0))
+    assert(w.set_position(0))
+    assert_eq(core::bits(w.read_f64_le()?), i64::MIN)
+    Some(true)
+}
+
+fn overlaps() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(256)
+    let mut buf = Bytes::from_str(mut p, "abcdef")?
+    assert(bytes::copy_within(mut buf, 0, 4, 2))
+    assert(bytes::equal(buf, Bytes::from_str(mut p, "ababcd")?))
+    assert(bytes::copy_within(mut buf, 2, 6, 0))
+    assert(bytes::equal(buf, Bytes::from_str(mut p, "abcdcd")?))
+    assert(bytes::copy_within(mut buf, 0, 2, 4))
+    assert(bytes::copy_within(mut buf, 1, 4, 1))
+    assert(bytes::copy_within(mut buf, 6, 6, 6))
+    assert(!bytes::copy_within(mut buf, -1, 1, 0))
+    assert(!bytes::copy_within(mut buf, 3, 2, 0))
+    assert(!bytes::copy_within(mut buf, 0, i64::MAX, 0))
+    assert(!bytes::copy_within(mut buf, 0, 2, 5))
+    assert(!bytes::copy_within(mut buf, 0, 0, i64::MAX))
+    assert(bytes::equal(buf, Bytes::from_str(mut p, "abcdab")?))
+    Ok(true)
+}
+
+fn main() -> i64 ! IO {
+    pool short = StackPool::fixed(23)
+    assert(match Bytes::try_alloc(mut short, 8, 0) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(short.remaining(), 23)
+    pool exact = StackPool::fixed(24)
+    let mut b = match Bytes::try_alloc(mut exact, 8, 0) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    assert_eq(exact.remaining(), 0)
+    assert(match signed_words(mut b) {
+        Some(ok) => ok,
+        None => false,
+    })
+    assert(match float_words(mut b) {
+        Some(ok) => ok,
+        None => false,
+    })
+    let reader: io::BytesCursor = bytes::cursor(b)
+    assert_eq(reader.remaining(), 8)
+    let mut writer = open(b)
+    pool p = StackPool::fixed(64)
+    let src = match Bytes::from_str(mut p, "xy") {
+        Ok(v) => v,
+        Err(_) => return 2,
+    }
+    assert(match cursor_io(mut writer, src) {
+        Some(ok) => ok,
+        None => false,
+    })
+    assert(match overlaps() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    println("byte cursor")
+    0
+}

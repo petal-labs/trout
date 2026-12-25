@@ -1,0 +1,192 @@
+use std::fs
+
+use std::io
+
+fn abandon() -> Result[bool, fs::FsError] ! FS, Rand {
+    pool p = StackPool::fixed(256)
+    let t = fs::temp_file(mut p, "tree", "work-")?
+    Ok(fs::is_file(t.path()))
+}
+
+fn exercise() -> Result[i64, fs::FsError] ! FS, Rand {
+    pool p = StackPool::fixed(16384)
+    let _ = fs::create_dir("tree")?
+    if !abandon()? {
+        return Ok(1)
+    }
+    let empty = fs::read_dir(mut p, "tree", 64)?
+    if empty.len != 0 {
+        return Ok(2)
+    }
+    let mut temp = fs::temp_file(mut p, "tree", "save-")?
+    let original = temp.path()
+    let data = match Bytes::from_str(mut p, "trout") {
+        Ok(b) => b,
+        Err(_) => return Ok(3),
+    }
+    match temp.write(data) {
+        Ok(5) => {
+        },
+        _ => return Ok(4),
+    }
+    match temp.seek(io::Start(0)) {
+        Ok(0) => {
+        },
+        _ => return Ok(5),
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 5, 0) {
+        Ok(b) => b,
+        Err(_) => return Ok(6),
+    }
+    match temp.read(mut buf) {
+        Ok(5) => {
+        },
+        _ => return Ok(7),
+    }
+    if core::octet(buf, 4) != 116 {
+        return Ok(8)
+    }
+    let _ = temp.persist("tree/z")?
+    if fs::path_exists(original) {
+        return Ok(9)
+    }
+    let newer = match Bytes::from_str(mut p, "lake") {
+        Ok(b) => b,
+        Err(_) => return Ok(10),
+    }
+    let mut reader = fs::open(mut p, "tree/z")?
+    if fs::write_atomic(mut p, "tree/z", newer)? != 4 {
+        return Ok(11)
+    }
+    let content = fs::read_to_str(mut p, "tree/z")?
+    if !content.eq("lake") {
+        return Ok(12)
+    }
+    match reader.read(mut buf) {
+        Ok(5) => {
+        },
+        _ => return Ok(24),
+    }
+    let _ = fs::close(move reader)
+    if core::octet(buf, 0) != 116 || core::octet(buf, 4) != 116 {
+        return Ok(25)
+    }
+    let replacement = fs::temp_file(mut p, "tree", "replace-")?
+    let name = replacement.path()
+    let _ = fs::rename(name, "tree/retired")?
+    let _ = fs::write_str_file(mut p, name, "mine")?
+    let _ = replacement.discard()
+    let mine = fs::read_to_str(mut p, name)?
+    if !mine.eq("mine") {
+        return Ok(26)
+    }
+    let _ = fs::remove_file(name)?
+    let _ = fs::remove_file("tree/retired")?
+    let _ = fs::create_dir("tree/a")?
+    let _ = fs::write_atomic(mut p, "tree/a/fish", data)?
+    match fs::write_atomic(mut p, "tree/a", data) {
+        Err(_) => {
+        },
+        Ok(_) => return Ok(13),
+    }
+    let t = fs::temp_file(mut p, "tree", "bad-")?
+    let old_name = t.path()
+    match t.persist("tree/no-parent/file") {
+        Err(_) => {
+        },
+        Ok(_) => return Ok(14),
+    }
+    if fs::path_exists(old_name) {
+        return Ok(15)
+    }
+    match fs::symlink(".", "tree/b") {
+        Ok(_) => {
+            let _ = fs::symlink("a", "tree/c")?
+            let _ = fs::symlink("missing", "tree/d")?
+        },
+        Err(fs::Unsupported) => {
+            // Live WASI can traverse links supplied by its host.
+            let _ = fs::rename("fixture-back", "tree/b")?
+            let _ = fs::rename("fixture-alias", "tree/c")?
+            let _ = fs::rename("fixture-missing", "tree/d")?
+        },
+        Err(e) => return Err(e),
+    }
+    let opts = fs::WalkOptions { max_depth: 20, max_entries: 6, max_path_bytes: 128, symlinks: fs::FollowDirectoryLinks }
+    let entries = fs::walk_dir(mut p, "tree", opts)?
+    if entries.len != 6 {
+        return Ok(16)
+    }
+    let expected: Slice[Str] = ["tree/a", "tree/b", "tree/c", "tree/d", "tree/z", "tree/a/fish"]
+    for i in 0..6 {
+        let item = match core::get(entries, i) {
+            Some(e) => e,
+            None => return Ok(17),
+        }
+        let name = match core::get(expected, i) {
+            Some(n) => n,
+            None => return Ok(18),
+        }
+        let actual = item.path
+        if !actual.eq(name) {
+            return Ok(19)
+        }
+        if item.depth != (if i == 5 {
+            2
+        } else {
+            1
+        }) {
+            return Ok(20)
+        }
+    }
+    let shallow = fs::WalkOptions { max_depth: 1, max_entries: 5, max_path_bytes: 128, symlinks: fs::NoFollow }
+    let small = fs::walk_dir(mut p, "tree", shallow)?
+    if small.len != 5 {
+        return Ok(21)
+    }
+    let bounded = fs::WalkOptions { max_depth: 3, max_entries: 1, max_path_bytes: 128, symlinks: fs::NoFollow }
+    match fs::walk_dir(mut p, "tree", bounded) {
+        Err(fs::FsPoolFull) => {
+        },
+        _ => return Ok(22),
+    }
+    let tiny_path = fs::WalkOptions { max_depth: 1, max_entries: 10, max_path_bytes: 4, symlinks: fs::NoFollow }
+    match fs::walk_dir(mut p, "tree", tiny_path) {
+        Err(fs::FsPoolFull) => {
+        },
+        _ => return Ok(27),
+    }
+    let at_link = fs::walk_dir(mut p, "tree/b", shallow)?
+    if at_link.len != 0 {
+        return Ok(28)
+    }
+    let depth_zero = fs::WalkOptions { max_depth: 0, max_entries: 0, max_path_bytes: 4, symlinks: fs::NoFollow }
+    let at_root = fs::walk_dir(mut p, "tree", depth_zero)?
+    if at_root.len != 0 {
+        return Ok(29)
+    }
+    pool tiny = StackPool::fixed(8)
+    match fs::temp_file(mut tiny, "tree", "") {
+        Err(fs::FsPoolFull) => {
+        },
+        _ => return Ok(30),
+    }
+    match fs::temp_file(mut p, "tree", "../bad") {
+        Err(fs::InvalidInput) => {
+        },
+        _ => return Ok(23),
+    }
+    Ok(0)
+}
+
+pub fn main() -> i64 ! FS, Rand {
+    match exercise() {
+        Ok(n) => n,
+        Err(_) => 99,
+    }
+}
+
+@sim_test
+fn bounded_filesystem_replay() ! FS, Rand {
+    assert_eq(main(), 0)
+}

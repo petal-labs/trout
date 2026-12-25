@@ -119,6 +119,24 @@ fn parity(source: &str, expected: &str, step_limit: usize) {
 }
 
 #[test]
+fn byte_cursor_and_endian_codecs_agree_across_backends() {
+    parity(
+        include_str!("fixtures/byte_cursor.tr"),
+        "byte cursor\n",
+        2_000_000,
+    );
+}
+
+#[test]
+fn ordered_collections_agree_across_backends() {
+    parity(
+        include_str!("fixtures/ordered_collections.tr"),
+        "ordered collections\n",
+        20_000_000,
+    );
+}
+
+#[test]
 fn collections_generic_impl_methods_and_interop_three_way_parity() {
     parity(
         r#"use std::collections as c
