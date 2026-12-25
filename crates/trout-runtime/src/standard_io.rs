@@ -30,6 +30,14 @@ struct VirtualFs {
 
 type Handles = BTreeMap<i64, (usize, OpenFile)>;
 
+fn last_owned<T>(handles: &BTreeMap<i64, (usize, T)>, start: usize, extent: usize) -> Option<i64> {
+    handles
+        .iter()
+        .rev()
+        .find(|(_, (owner, _))| owner.checked_sub(start).is_some_and(|n| n < extent))
+        .map(|(id, _)| *id)
+}
+
 impl VirtualFs {
     fn data(&mut self, location: &FileLocation) -> Option<&mut Vec<u8>> {
         match location {
@@ -151,6 +159,7 @@ impl VirtualFs {
 pub struct FileTable {
     pub(crate) services: crate::services::Services,
     files: Handles,
+    digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
     events: Vec<(i64, i64)>,
     virtual_fs: Option<VirtualFs>,
     // The lowering stages a path immediately before a two-buffer operation, without a suspension.
@@ -175,7 +184,10 @@ impl FileTable {
         self.virtual_fs.as_ref().map(|fs| &fs.files)
     }
     pub fn active(&self) -> usize {
-        self.files.len() + self.services.net.active() + usize::from(self.services.scope.is_some())
+        self.files.len()
+            + self.digests.len()
+            + self.services.net.active()
+            + usize::from(self.services.scope.is_some())
     }
     fn path(bytes: &[u8]) -> Option<&Path> {
         let text = std::str::from_utf8(bytes).ok()?;
@@ -268,24 +280,32 @@ impl FileTable {
         Some(id)
     }
     pub fn release(&mut self, start: usize, extent: usize) {
-        loop {
-            let file = self
-                .files
-                .iter()
-                .rev()
-                .find(|(_, (owner, _))| owner.checked_sub(start).is_some_and(|n| n < extent))
-                .map(|(id, _)| *id);
-            let socket = self.services.net.last_owned(start, extent);
-            match (file, socket) {
-                (Some(f), s) if Some(f) > s => {
-                    self.close(f);
-                }
-                (_, Some(s)) => {
-                    self.services.close(s);
-                }
-                _ => break,
-            }
+        while let Some(id) = last_owned(&self.files, start, extent)
+            .max(last_owned(&self.digests, start, extent))
+            .max(self.services.net.last_owned(start, extent))
+        {
+            self.release_handle(id);
         }
+    }
+    fn release_handle(&mut self, id: i64) {
+        if self.take_digest(id).is_none() && !self.close(id) {
+            self.services.close(id);
+        }
+    }
+    fn new_digest(&mut self, owner: usize) -> Option<i64> {
+        let id = self.services.new_id()?;
+        self.digests.insert(id, (owner, Default::default()));
+        if let Some(scope) = &mut self.services.scope {
+            scope.acquired(id);
+        }
+        Some(id)
+    }
+    fn take_digest(&mut self, id: i64) -> Option<crate::crypto::Sha256Stream> {
+        let (_, digest) = self.digests.remove(&id)?;
+        if let Some(scope) = &mut self.services.scope {
+            scope.released(id);
+        }
+        Some(digest)
     }
     pub fn close(&mut self, id: i64) -> bool {
         let Some((_, file)) = self.files.remove(&id) else {
@@ -450,6 +470,10 @@ pub enum Op {
     AeadCiphertext,
     AeadAad,
     AeadOutput,
+    Sha256Init,
+    Sha256Update,
+    Sha256Finalize,
+    Sha256Discard,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -581,6 +605,10 @@ impl Op {
             "core::fs_write" => Self::FileWrite,
             "core::fs_size" => Self::FileSize,
             "core::fs_close" => Self::FileClose,
+            "core::sha256_init" => Self::Sha256Init,
+            "core::sha256_update" => Self::Sha256Update,
+            "core::sha256_finalize" => Self::Sha256Finalize,
+            "core::sha256_discard" => Self::Sha256Discard,
             _ => return None,
         })
     }
@@ -608,6 +636,7 @@ impl Op {
                 | Self::HmacTag
                 | Self::HkdfOutput
                 | Self::AeadOutput
+                | Self::Sha256Finalize
                 | Self::RandFill
                 | Self::RandSecureFill
                 | Self::TlsRecv
@@ -777,9 +806,7 @@ impl FileTable {
                     // The wait has been acknowledged. Drop the cancelled child's linear handles
                     // before running its lexical pool cleanups, including handles backed by a parent.
                     for id in scope.cancelled_handles().into_iter().rev() {
-                        if !self.close(id) {
-                            self.services.close(id);
-                        }
+                        self.release_handle(id);
                     }
                 }
                 return result;
@@ -796,6 +823,20 @@ impl FileTable {
             return decimal(buf).unwrap_or(0x7ff8000000000001);
         }
         let n = match op {
+            x if x == Op::Sha256Init as i64 => return self.new_digest(owner).unwrap_or(-1),
+            x if x == Op::Sha256Update as i64 => {
+                let Some((_, state)) = self.digests.get_mut(&arg) else {
+                    return -1;
+                };
+                return if state.update(buf) { 0 } else { -2 };
+            }
+            x if x == Op::Sha256Discard as i64 => {
+                return if self.take_digest(arg).is_some() {
+                    0
+                } else {
+                    -1
+                };
+            }
             x if x == Op::FileOpen as i64 || x == Op::FileCreate as i64 => {
                 let create = x == Op::FileCreate as i64;
                 let result = self.open(buf, create, owner).unwrap_or(-1);
@@ -842,6 +883,16 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if op == Op::Sha256Finalize as i64 {
+            let Some(digest) = self.take_digest(arg) else {
+                return -1;
+            };
+            if buf.len() != 32 {
+                return -1;
+            }
+            buf.copy_from_slice(&digest.finalize());
+            return 32;
+        }
         if let Some(op) = crate::crypto::operation(op) {
             return self.crypto.output(op, buf);
         }
@@ -952,6 +1003,36 @@ pub fn replay(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_streams_are_released_by_finalization_pool_exit_and_cancellation() {
+        let mut table = FileTable::simulated();
+        let parent = table.input(Op::Sha256Init as i64, &[], 0, 100);
+        let nested = table.input(Op::Sha256Init as i64, &[], 0, 120);
+        table.release(120, 8);
+        assert_eq!(table.input(Op::Sha256Update as i64, b"data", nested, 0), -1);
+
+        assert_eq!(table.input(Op::ScopeBegin as i64, &[], 2, 0), 0);
+        let child = table.input(Op::Sha256Init as i64, &[], 0, 100);
+        assert_eq!(table.input(Op::ScopeCancel as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::Sha256Update as i64, b"data", child, 0), -1);
+        assert_eq!(table.active(), 1);
+
+        let mut digest = [0; 32];
+        assert_eq!(table.input(Op::Sha256Update as i64, b"abc", parent, 0), 0);
+        assert_eq!(
+            table.output(Op::Sha256Finalize as i64, &mut digest, parent),
+            32
+        );
+        let mut destination = [0xa5; 32];
+        assert_eq!(
+            table.output(Op::Sha256Finalize as i64, &mut destination, parent),
+            -1
+        );
+        assert_eq!(destination, [0xa5; 32]);
+        assert_eq!(table.active(), 0);
+    }
 
     #[test]
     fn virtual_cursors_survive_truncation_and_pool_cleanup_is_lifo() {

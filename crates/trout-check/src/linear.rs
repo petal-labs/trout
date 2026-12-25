@@ -13,7 +13,8 @@ type Locals = BTreeMap<String, State>;
 pub fn linear_handle(name: &str) -> bool {
     matches!(
         name,
-        "std__fs__File"
+        "std__crypto__Sha256"
+            | "std__fs__File"
             | "std__net__TcpListener"
             | "std__net__TcpStream"
             | "std__net__UdpSocket"
@@ -36,7 +37,8 @@ fn resource(t: &TypeExpr) -> bool {
 struct Check<'a> {
     sigs: &'a CallableSigs,
     symbol: &'a str,
-    library: bool,
+    io_library: bool,
+    crypto_library: bool,
     scope: Option<String>,
     out: &'a mut Vec<CheckDiagnostic>,
 }
@@ -70,7 +72,8 @@ pub(super) fn check(
         sigs,
         symbol: &d.sig.name,
         scope: None,
-        library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
+        io_library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
+        crypto_library: module == Some("std::crypto"),
         out,
     }
     .block(&d.body, &mut locals, true);
@@ -178,16 +181,24 @@ impl Check<'_> {
                     _ => "",
                 };
                 if matches!(&base.kind,ExprKind::Path(p) if p.display_str().starts_with("core::fs_"))
-                    && !self.library
+                    && !self.io_library
                 {
                     self.fail(e.span, "file handles must be accessed through std::fs");
                 }
                 if matches!(&base.kind,ExprKind::Path(p) if p.display_str().starts_with("core::net_"))
-                    && !self.library
+                    && !self.io_library
                 {
                     self.fail(
                         e.span,
                         "socket handles must be accessed through std::net or std::tls",
+                    );
+                }
+                if matches!(&base.kind, ExprKind::Path(p) if p.display_str().starts_with("core::sha256_"))
+                    && !self.crypto_library
+                {
+                    self.fail(
+                        e.span,
+                        "SHA-256 streams must be accessed through std::crypto",
                     );
                 }
                 // The function the shared resolver names (the method for `x.name(..)`).
@@ -205,7 +216,7 @@ impl Check<'_> {
                 return payload || sig.and_then(|s| s.ret_type.as_ref()).is_some_and(resource);
             }
             ExprKind::Field { target, .. } => {
-                if self.expr(target, env, false) && !self.library {
+                if self.expr(target, env, false) && !self.io_library && !self.crypto_library {
                     self.fail(
                         e.span,
                         "resource representation is private to its standard module",
@@ -218,7 +229,12 @@ impl Check<'_> {
                     r |= self.expr(&f.value, env, true);
                 }
                 if linear_handle(path.last_ident()) {
-                    if !self.library {
+                    let authorized = if path.last_ident() == "std__crypto__Sha256" {
+                        self.crypto_library
+                    } else {
+                        self.io_library
+                    };
+                    if !authorized {
                         self.fail(
                             e.span,
                             "linear handles must be opened through their standard module",

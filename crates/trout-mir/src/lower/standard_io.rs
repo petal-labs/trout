@@ -157,7 +157,12 @@ impl FnLowerer<'_> {
                 [b],
             ) => (b, C(0), C(0)),
             (
-                Op::FileOpen | Op::FileCreate | Op::FileAppend | Op::NetListen | Op::NetUdpBind,
+                Op::FileOpen
+                | Op::FileCreate
+                | Op::FileAppend
+                | Op::NetListen
+                | Op::NetUdpBind
+                | Op::Sha256Init,
                 [p, b],
             ) => (b, C(0), self.resource_owner(p)?),
             (

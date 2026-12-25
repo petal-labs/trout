@@ -15,6 +15,8 @@
   - `trout verify --json` adds `bundle_diagnostics` and `package_counts` (per package: obligations, proven by tier 0, local cvc5 and bundled proof, refuted, unknown, trust-exempt). Each `VerificationReport` now carries its `package`.
   - Removed the special case that reported `fetch_context`'s obligation as proven by name. It now shows the verdict the verifier actually reaches.
 
+- `std::crypto` now hashes binary data incrementally with `sha256_init`, `sha256_update`, and `sha256_finalize`. Callers can reuse each input buffer as soon as its update returns. The original pool owns the 32-byte digest. [Usage example](docs/standard-library.md#streaming-sha-256)
+
 - `trout add`, `remove`, `update`, `fetch` and `vendor` run inside a package no longer fail with E0148 ("failed locating `trout.toml`") when `--manifest` is omitted or given as a bare `trout.toml`. Previously they worked only with a path such as `./trout.toml`. (#94)
 
 - Trout's LLVM backend now builds freestanding WebAssembly modules and WASI Preview 1 commands. Use `trout build`, `run`, or `test` with `--target wasm32-unknown-unknown` or `--target wasm32-wasip1`. WASI supports file access through preopened directories and seeded simulation tests. [Examples](examples/wasm/) · [Toolchain setup](docs/cli.md#webassembly)
