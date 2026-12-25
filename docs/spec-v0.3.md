@@ -98,3 +98,19 @@ Printing imports functions from module `trout`. Each import returns void and wri
 In simulation, `crypto::secure_fill` clears its destination and returns `EntropyUnavailable`. Creating a TLS connection or listener returns `tls::Unavailable`. [Public APIs](standard-library.md#secure-randomness-and-tls)
 
 Wasm virtual pools use zeroed linear-memory allocations with scope-based cleanup. The compiler can link freestanding compute and print modules without a C sysroot or Trout runtime archive. WASI commands link the target archive, command CRT and libc. The CLI reference describes installation and the runner selection order. [WebAssembly CLI workflow](cli.md#webassembly)
+
+---
+
+## 4. Bitwise Operators & Integer Bit Intrinsics
+
+All fixed-width integer types (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`) support total, non-trapping bitwise operators and hardware-lowered bit intrinsics across MIR, Cranelift, LLVM native, and WebAssembly targets:
+
+- **Operators:** binary `&` (AND), `|` (OR), `^` (XOR), and unary `~` (bitwise complement). On narrow unsigned types (`u8`, `u16`, `u32`), `~x` flips only the type's width bits (`0xFF`, `0xFFFF`, `0xFFFF_FFFF`). Non-integer operands (`bool`, `f64`, `Str`, `Bytes`, structs) are rejected (`E0216`).
+- **Precedence (lowest to highest):** `||` < `&&` < comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) < `..` < `|` < `^` < `&` < additive (`+`, `-`, …) < multiplicative & shifts (`*`, `/`, `%`, `<<`, `>>`, …) < `as` < unary (`-`, `!`, `~`). Comparisons bind looser than bitwise operators, so `x & 1 == 0` parses as `(x & 1) == 0`.
+- **Integer bit intrinsics:** Available both as methods on integer values and under `core::`:
+  - `x.leading_zeros()` / `core::leading_zeros(x) -> i64` (`0..=W`, where `W` is the type's bit width)
+  - `x.trailing_zeros()` / `core::trailing_zeros(x) -> i64` (`0..=W`)
+  - `x.count_ones()` / `core::count_ones(x) -> i64` (`0..=W`)
+  - `x.swap_bytes()` / `core::swap_bytes(x)` (preserves integer type; identity on 8-bit)
+  - `x.rotate_left(n)` / `core::rotate_left(x, n)` and `x.rotate_right(n)` / `core::rotate_right(x, n)` (preserves integer type; rotates modulo `W`)
+

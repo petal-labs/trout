@@ -24,8 +24,8 @@ pub use pools::PoolKind;
 use regions::Regions;
 
 use crate::{
-    LowerError, MirBinOp, MirBlock, MirCmp, MirExternFn, MirFn, MirOperand, MirParam, MirStmt,
-    MirTerminator, MirType, NoAliasJustification,
+    LowerError, MirBinOp, MirBitUnOp, MirBlock, MirCmp, MirExternFn, MirFn, MirOperand, MirParam,
+    MirStmt, MirTerminator, MirType, NoAliasJustification,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use trout_check::callable_keys::{CallableNames, Resolution};
@@ -66,6 +66,32 @@ impl IntKind {
             Self::U8 => Some(0xFF),
             Self::U16 => Some(0xFFFF),
             Self::U32 => Some(0xFFFF_FFFF),
+            _ => None,
+        }
+    }
+
+    pub fn bit_width(self) -> u32 {
+        match self {
+            Self::I8 | Self::U8 => 8,
+            Self::I16 | Self::U16 => 16,
+            Self::I32 | Self::U32 => 32,
+            Self::I64 | Self::Isize | Self::U64 | Self::Usize => 64,
+            Self::Bool => 1,
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Isize
+        )
+    }
+
+    pub fn width_mask(self) -> Option<i64> {
+        match self {
+            Self::I8 | Self::U8 => Some(0xFF),
+            Self::I16 | Self::U16 => Some(0xFFFF),
+            Self::I32 | Self::U32 => Some(0xFFFF_FFFF),
             _ => None,
         }
     }
@@ -2360,6 +2386,27 @@ impl<'a> FnLowerer<'a> {
                             ty: ResolvedTy::Int(IntKind::Bool),
                         })
                     }
+                    UnaryOp::BitNot => {
+                        let ResolvedTy::Int(kind) = ty else {
+                            return Err(err("bitwise `~` requires an integer operand"));
+                        };
+                        if kind == IntKind::Bool {
+                            return Err(err("bitwise `~` requires an integer operand"));
+                        }
+                        let mask = kind.wrap_mask().unwrap_or(-1);
+                        let dst = self.fresh_local("bnot", MirType::I64);
+                        self.emit(MirStmt::BinOp {
+                            dst: dst.clone(),
+                            op: MirBinOp::BitXor,
+                            lhs: mop,
+                            rhs: MirOperand::ConstI64(mask),
+                            nsw: false,
+                        });
+                        Ok(LoweredVal::Scalar {
+                            op: MirOperand::Local(dst),
+                            ty,
+                        })
+                    }
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expected),
@@ -2641,13 +2688,13 @@ impl<'a> FnLowerer<'a> {
         lv: LoweredVal,
         rv: LoweredVal,
     ) -> Result<LoweredVal, LowerError> {
-        let (LoweredVal::Scalar { op: lop, ty: lty }, LoweredVal::Scalar { op: rop, .. }) =
+        let (LoweredVal::Scalar { op: lop, ty: lty }, LoweredVal::Scalar { op: rop, ty: rty }) =
             (lv, rv)
         else {
             return Err(err("arithmetic operator requires scalar operands"));
         };
 
-        if lty.is_f64() {
+        if lty.is_f64() || rty.is_f64() {
             let mop = match op {
                 BinOp::Add => MirBinOp::Add,
                 BinOp::Sub => MirBinOp::Sub,
@@ -2676,7 +2723,15 @@ impl<'a> FnLowerer<'a> {
             | BinOp::Div
             | BinOp::Rem
             | BinOp::Shl
-            | BinOp::Shr => {
+            | BinOp::Shr
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor => {
+                if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+                    && (kind == IntKind::Bool || rty == ResolvedTy::Int(IntKind::Bool))
+                {
+                    return Err(err("bitwise operator requires integer operands"));
+                }
                 let mop = match op {
                     BinOp::Add => MirBinOp::Add,
                     BinOp::Sub => MirBinOp::Sub,
@@ -2688,6 +2743,9 @@ impl<'a> FnLowerer<'a> {
                     BinOp::Rem => MirBinOp::Rem,
                     BinOp::Shl => MirBinOp::Shl,
                     BinOp::Shr => MirBinOp::Shr,
+                    BinOp::BitAnd => MirBinOp::BitAnd,
+                    BinOp::BitOr => MirBinOp::BitOr,
+                    BinOp::BitXor => MirBinOp::BitXor,
                     _ => unreachable!(),
                 };
                 let dst = self.fresh_local("iop", MirType::I64);
@@ -3855,6 +3913,42 @@ impl<'a> FnLowerer<'a> {
                 temporary = Some(value);
                 ty
             };
+            if let ResolvedTy::Int(kind) = recv_ty
+                && kind != IntKind::Bool
+                && matches!(
+                    method_name.as_str(),
+                    "leading_zeros"
+                        | "trailing_zeros"
+                        | "count_ones"
+                        | "swap_bytes"
+                        | "rotate_left"
+                        | "rotate_right"
+                )
+            {
+                let rv = match temporary {
+                    Some(v) => v,
+                    None => self.lower_expr(recv_expr, None)?,
+                };
+                let is_rotate = matches!(method_name.as_str(), "rotate_left" | "rotate_right");
+                let shift = if is_rotate {
+                    if args.len() != 1 {
+                        return Err(err(format!(
+                            "`{method_name}` expects 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    Some(self.int_expr(&args[0].expr)?)
+                } else {
+                    if !args.is_empty() {
+                        return Err(err(format!(
+                            "`{method_name}` expects 0 arguments, got {}",
+                            args.len()
+                        )));
+                    }
+                    None
+                };
+                return self.lower_bit_intrinsic(&method_name, rv, shift);
+            }
             if let ResolvedTy::Struct { name, .. } = &recv_ty
                 && let Some(key) = self
                     .index

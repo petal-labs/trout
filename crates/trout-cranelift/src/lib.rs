@@ -15,7 +15,9 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use trout_check::TargetProfile;
-use trout_mir::{MirBinOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType};
+use trout_mir::{
+    MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType,
+};
 
 #[derive(Debug)]
 pub struct CraneliftArtifact {
@@ -350,6 +352,18 @@ fn lower_fn_to_clif(
                         MirBinOp::BitAnd => builder.ins().band(l, r),
                         MirBinOp::BitOr => builder.ins().bor(l, r),
                         MirBinOp::BitXor => builder.ins().bxor(l, r),
+                        MirBinOp::Rotl => builder.ins().rotl(l, r),
+                        MirBinOp::Rotr => builder.ins().rotr(l, r),
+                    };
+                    builder.def_var(vars[dst], res);
+                }
+                MirStmt::BitUnOp { dst, op, val } => {
+                    let v = eval_operand(val, &vars, &mut builder)?;
+                    let res = match op {
+                        MirBitUnOp::Clz => builder.ins().clz(v),
+                        MirBitUnOp::Ctz => builder.ins().ctz(v),
+                        MirBitUnOp::Popcnt => builder.ins().popcnt(v),
+                        MirBitUnOp::Bswap => builder.ins().bswap(v),
                     };
                     builder.def_var(vars[dst], res);
                 }

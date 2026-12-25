@@ -1080,7 +1080,7 @@ impl Parser {
 
             // `as Type` cast
             if self.at_kw(Keyword::As) {
-                let l_bp = 15;
+                let l_bp = 19;
                 if l_bp < min_bp {
                     break;
                 }
@@ -1149,22 +1149,25 @@ impl Parser {
             TokenKind::Gt => (BinOp::Gt, 5, 6),
             TokenKind::Ge => (BinOp::Ge, 5, 6),
             TokenKind::DotDot => (BinOp::Range, 7, 8),
-            TokenKind::Plus => (BinOp::Add, 9, 10),
-            TokenKind::Minus => (BinOp::Sub, 9, 10),
-            TokenKind::PlusWrap => (BinOp::AddWrap, 9, 10),
-            TokenKind::MinusWrap => (BinOp::SubWrap, 9, 10),
-            TokenKind::PlusSat => (BinOp::AddSat, 9, 10),
-            TokenKind::MinusSat => (BinOp::SubSat, 9, 10),
-            TokenKind::PlusChk => (BinOp::AddChk, 9, 10),
-            TokenKind::MinusChk => (BinOp::SubChk, 9, 10),
-            TokenKind::Star => (BinOp::Mul, 11, 12),
-            TokenKind::Slash => (BinOp::Div, 11, 12),
-            TokenKind::Percent => (BinOp::Rem, 11, 12),
-            TokenKind::StarWrap => (BinOp::MulWrap, 11, 12),
-            TokenKind::StarSat => (BinOp::MulSat, 11, 12),
-            TokenKind::StarChk => (BinOp::MulChk, 11, 12),
-            TokenKind::Shl => (BinOp::Shl, 11, 12),
-            TokenKind::Shr => (BinOp::Shr, 11, 12),
+            TokenKind::Pipe => (BinOp::BitOr, 9, 10),
+            TokenKind::Caret => (BinOp::BitXor, 11, 12),
+            TokenKind::Amp => (BinOp::BitAnd, 13, 14),
+            TokenKind::Plus => (BinOp::Add, 15, 16),
+            TokenKind::Minus => (BinOp::Sub, 15, 16),
+            TokenKind::PlusWrap => (BinOp::AddWrap, 15, 16),
+            TokenKind::MinusWrap => (BinOp::SubWrap, 15, 16),
+            TokenKind::PlusSat => (BinOp::AddSat, 15, 16),
+            TokenKind::MinusSat => (BinOp::SubSat, 15, 16),
+            TokenKind::PlusChk => (BinOp::AddChk, 15, 16),
+            TokenKind::MinusChk => (BinOp::SubChk, 15, 16),
+            TokenKind::Star => (BinOp::Mul, 17, 18),
+            TokenKind::Slash => (BinOp::Div, 17, 18),
+            TokenKind::Percent => (BinOp::Rem, 17, 18),
+            TokenKind::StarWrap => (BinOp::MulWrap, 17, 18),
+            TokenKind::StarSat => (BinOp::MulSat, 17, 18),
+            TokenKind::StarChk => (BinOp::MulChk, 17, 18),
+            TokenKind::Shl => (BinOp::Shl, 17, 18),
+            TokenKind::Shr => (BinOp::Shr, 17, 18),
             _ => return None,
         };
         Some((op, l, r))
@@ -1174,7 +1177,7 @@ impl Parser {
         let start = self.peek().span;
         if self.at(&TokenKind::Minus) {
             self.bump();
-            let expr = self.parse_bp(17, allow_struct_lit)?;
+            let expr = self.parse_bp(21, allow_struct_lit)?;
             let span = start.merge(expr.span);
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -1186,11 +1189,23 @@ impl Parser {
         }
         if self.at(&TokenKind::Bang) {
             self.bump();
-            let expr = self.parse_bp(17, allow_struct_lit)?;
+            let expr = self.parse_bp(21, allow_struct_lit)?;
             let span = start.merge(expr.span);
             return Ok(Expr {
                 kind: ExprKind::Unary {
                     op: UnaryOp::Not,
+                    expr: Box::new(expr),
+                },
+                span,
+            });
+        }
+        if self.at(&TokenKind::Tilde) {
+            self.bump();
+            let expr = self.parse_bp(21, allow_struct_lit)?;
+            let span = start.merge(expr.span);
+            return Ok(Expr {
+                kind: ExprKind::Unary {
+                    op: UnaryOp::BitNot,
                     expr: Box::new(expr),
                 },
                 span,

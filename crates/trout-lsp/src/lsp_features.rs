@@ -682,7 +682,7 @@ fn infer_expr_type(
         }
         ExprKind::Unary { op, expr: inner } => match op {
             UnaryOp::Not => Some("bool".into()),
-            UnaryOp::Neg => infer_expr_type(inner, env, fn_sigs),
+            UnaryOp::Neg | UnaryOp::BitNot => infer_expr_type(inner, env, fn_sigs),
         },
         ExprKind::Binary { op, lhs, .. } => match op {
             BinOp::Eq

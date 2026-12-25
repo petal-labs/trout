@@ -422,6 +422,7 @@ pub enum QuantKind {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,6 +436,9 @@ pub enum BinOp {
     Gt,
     Ge,
     Range,
+    BitOr,
+    BitXor,
+    BitAnd,
     Add,
     Sub,
     Mul,

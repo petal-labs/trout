@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 use trout_check::TargetProfile;
 use trout_mir::{
-    MirBinOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType,
+    MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType,
     NoAliasJustification,
 };
 
@@ -132,6 +132,47 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
         let ps: Vec<&str> = ext.params.iter().map(|t| mir_ty_to_llvm(*t)).collect();
         let rt = mir_ty_to_llvm(ext.ret_ty);
         let _ = writeln!(out, "declare {rt} @{}({})", ext.name, ps.join(", "));
+    }
+    let (mut has_clz, mut has_ctz, mut has_popcnt, mut has_bswap, mut has_rotl, mut has_rotr) =
+        (false, false, false, false, false, false);
+    for mfn in &mir.functions {
+        for blk in &mfn.blocks {
+            for stmt in &blk.stmts {
+                match stmt {
+                    MirStmt::BitUnOp { op, .. } => match op {
+                        MirBitUnOp::Clz => has_clz = true,
+                        MirBitUnOp::Ctz => has_ctz = true,
+                        MirBitUnOp::Popcnt => has_popcnt = true,
+                        MirBitUnOp::Bswap => has_bswap = true,
+                    },
+                    MirStmt::BinOp {
+                        op: MirBinOp::Rotl, ..
+                    } => has_rotl = true,
+                    MirStmt::BinOp {
+                        op: MirBinOp::Rotr, ..
+                    } => has_rotr = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if has_clz {
+        let _ = writeln!(out, "declare i64 @llvm.ctlz.i64(i64, i1 immarg)");
+    }
+    if has_ctz {
+        let _ = writeln!(out, "declare i64 @llvm.cttz.i64(i64, i1 immarg)");
+    }
+    if has_popcnt {
+        let _ = writeln!(out, "declare i64 @llvm.ctpop.i64(i64)");
+    }
+    if has_bswap {
+        let _ = writeln!(out, "declare i64 @llvm.bswap.i64(i64)");
+    }
+    if has_rotl {
+        let _ = writeln!(out, "declare i64 @llvm.fshl.i64(i64, i64, i64)");
+    }
+    if has_rotr {
+        let _ = writeln!(out, "declare i64 @llvm.fshr.i64(i64, i64, i64)");
     }
     let _ = writeln!(out);
 
@@ -349,22 +390,64 @@ fn emit_fn(
                     let r = load_operand(out, rhs, &mfn.locals, &mut next_tmp);
                     let res = next_tmp();
                     let nsw_flag = if *nsw { " nsw" } else { "" };
-                    let inst = match op {
-                        MirBinOp::Add => format!("add{nsw_flag}"),
-                        MirBinOp::Sub => format!("sub{nsw_flag}"),
-                        MirBinOp::Mul => format!("mul{nsw_flag}"),
-                        MirBinOp::UDiv => "udiv".to_string(),
-                        MirBinOp::URem => "urem".to_string(),
-                        MirBinOp::UShr => "lshr".to_string(),
-                        MirBinOp::Div => "sdiv".to_string(),
-                        MirBinOp::Rem => "srem".to_string(),
-                        MirBinOp::Shl => "shl".to_string(),
-                        MirBinOp::Shr => "ashr".to_string(),
-                        MirBinOp::BitAnd => "and".to_string(),
-                        MirBinOp::BitOr => "or".to_string(),
-                        MirBinOp::BitXor => "xor".to_string(),
-                    };
-                    let _ = writeln!(out, "  {res} = {inst} i64 {l}, {r}");
+                    match op {
+                        MirBinOp::Rotl => {
+                            let _ = writeln!(
+                                out,
+                                "  {res} = call i64 @llvm.fshl.i64(i64 {l}, i64 {l}, i64 {r})"
+                            );
+                        }
+                        MirBinOp::Rotr => {
+                            let _ = writeln!(
+                                out,
+                                "  {res} = call i64 @llvm.fshr.i64(i64 {l}, i64 {l}, i64 {r})"
+                            );
+                        }
+                        _ => {
+                            let inst = match op {
+                                MirBinOp::Add => format!("add{nsw_flag}"),
+                                MirBinOp::Sub => format!("sub{nsw_flag}"),
+                                MirBinOp::Mul => format!("mul{nsw_flag}"),
+                                MirBinOp::UDiv => "udiv".to_string(),
+                                MirBinOp::URem => "urem".to_string(),
+                                MirBinOp::UShr => "lshr".to_string(),
+                                MirBinOp::Div => "sdiv".to_string(),
+                                MirBinOp::Rem => "srem".to_string(),
+                                MirBinOp::Shl => "shl".to_string(),
+                                MirBinOp::Shr => "ashr".to_string(),
+                                MirBinOp::BitAnd => "and".to_string(),
+                                MirBinOp::BitOr => "or".to_string(),
+                                MirBinOp::BitXor => "xor".to_string(),
+                                MirBinOp::Rotl | MirBinOp::Rotr => unreachable!(),
+                            };
+                            let _ = writeln!(out, "  {res} = {inst} i64 {l}, {r}");
+                        }
+                    }
+                    let _ = writeln!(out, "  store i64 {res}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::BitUnOp { dst, op, val } => {
+                    let v = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let res = next_tmp();
+                    match op {
+                        MirBitUnOp::Clz => {
+                            let _ = writeln!(
+                                out,
+                                "  {res} = call i64 @llvm.ctlz.i64(i64 {v}, i1 false)"
+                            );
+                        }
+                        MirBitUnOp::Ctz => {
+                            let _ = writeln!(
+                                out,
+                                "  {res} = call i64 @llvm.cttz.i64(i64 {v}, i1 false)"
+                            );
+                        }
+                        MirBitUnOp::Popcnt => {
+                            let _ = writeln!(out, "  {res} = call i64 @llvm.ctpop.i64(i64 {v})");
+                        }
+                        MirBitUnOp::Bswap => {
+                            let _ = writeln!(out, "  {res} = call i64 @llvm.bswap.i64(i64 {v})");
+                        }
+                    }
                     let _ = writeln!(out, "  store i64 {res}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::FBinOp { dst, op, lhs, rhs } => {

@@ -1299,7 +1299,7 @@ impl CallChecker<'_> {
             ExprKind::StringLit(_) => Some(ValueType::named("Str")),
             ExprKind::Cast { ty, .. } => ValueType::from_ast(ty, &BTreeMap::new()),
             ExprKind::Grouped(x) | ExprKind::Unary { expr: x, .. } | ExprKind::Await(x) => known(x),
-            ExprKind::Binary { op, lhs, .. } => match op {
+            ExprKind::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq
                 | BinOp::Ne
                 | BinOp::Lt
@@ -1312,6 +1312,13 @@ impl CallChecker<'_> {
                     name: "Option".into(),
                     args: vec![known(lhs)?],
                 }),
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    if matches!(lhs.kind, ExprKind::IntLit(_)) {
+                        known(rhs).or_else(|| known(lhs))
+                    } else {
+                        known(lhs)
+                    }
+                }
                 BinOp::Range => None,
                 _ => known(lhs),
             },
@@ -1416,7 +1423,15 @@ impl CallChecker<'_> {
                 }
             }
             ExprKind::Field { target, name } => match receiver {
-                Some(r) => format!("{}::{name}", r.name),
+                Some(r) => {
+                    if is_integer_type_name(&r.name)
+                        && let Some(ret) =
+                            check_bit_intrinsic_call(name, args, Some(r), &self.types)?
+                    {
+                        return Ok(Some(ret));
+                    }
+                    format!("{}::{name}", r.name)
+                }
                 None => {
                     if let ExprKind::Ident(owner) = &target.kind
                         && !self.locals.contains_key(owner)
@@ -1431,6 +1446,14 @@ impl CallChecker<'_> {
             },
             _ => return Ok(None),
         };
+        if let ExprKind::Path(p) = &target.kind {
+            let path = p.display_str().replace('.', "::");
+            if let Some(intrinsic) = path.strip_prefix("core::")
+                && let Some(ret) = check_bit_intrinsic_call(intrinsic, args, None, &self.types)?
+            {
+                return Ok(Some(ret));
+            }
+        }
         let decl = if matches!(target.kind, ExprKind::Path(_)) {
             self.index.statics.get(&name)
         } else {
@@ -1577,6 +1600,72 @@ impl CallChecker<'_> {
     }
 }
 
+fn is_integer_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+    )
+}
+
+fn is_known_non_integer_type(name: &str, structs: &BTreeMap<String, &StructDecl>) -> bool {
+    !is_integer_type_name(name)
+        && (matches!(
+            name,
+            "bool" | "f64" | "f32" | "Str" | "Bytes" | "Slice" | "Option" | "Result" | "()"
+        ) || structs.contains_key(name))
+}
+
+fn check_bit_intrinsic_call(
+    name: &str,
+    args: &[CallArg],
+    receiver: Option<&ValueType>,
+    types: &HashMap<Span, ValueType>,
+) -> Result<Option<ValueType>, String> {
+    let is_unary_count = matches!(name, "leading_zeros" | "trailing_zeros" | "count_ones");
+    let is_swap = name == "swap_bytes";
+    let is_rotate = matches!(name, "rotate_left" | "rotate_right");
+    if !is_unary_count && !is_swap && !is_rotate {
+        return Ok(None);
+    }
+    let expected = if receiver.is_some() {
+        usize::from(is_rotate)
+    } else if is_rotate {
+        2
+    } else {
+        1
+    };
+    if args.len() != expected {
+        return Err(format!(
+            "`{name}` expects {expected} argument(s), got {}",
+            args.len()
+        ));
+    }
+    for arg in args {
+        if let Some(ty) = types.get(&arg.expr.span)
+            && !is_integer_type_name(&ty.name)
+            && matches!(
+                ty.name.as_str(),
+                "bool" | "f64" | "f32" | "Str" | "Bytes" | "Slice" | "Option" | "Result" | "()"
+            )
+        {
+            return Err(format!(
+                "`{name}` requires integer operands, got `{}`",
+                ty.name
+            ));
+        }
+    }
+    let ret = if is_unary_count {
+        ValueType::named("i64")
+    } else if let Some(r) = receiver {
+        r.clone()
+    } else if let Some(first) = args.first().and_then(|a| types.get(&a.expr.span)) {
+        first.clone()
+    } else {
+        ValueType::named("i64")
+    };
+    Ok(Some(ret))
+}
+
 impl visit::VisitMut for CallChecker<'_> {
     fn expr(&mut self, e: &mut Expr) {
         if let ExprKind::Match { scrutinee, arms } = &mut e.kind {
@@ -1597,6 +1686,56 @@ impl visit::VisitMut for CallChecker<'_> {
             self.locals = outer;
         } else {
             visit::walk_expr_mut(e, self);
+        }
+        match &e.kind {
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                expr: inner,
+            } => {
+                if let Some(ty) = self.types.get(&inner.span)
+                    && is_known_non_integer_type(&ty.name, &self.index.structs)
+                {
+                    self.diagnostics.push(CheckDiagnostic {
+                        code: "E0216",
+                        severity: "error",
+                        symbol: self.symbol.into(),
+                        span: e.span,
+                        message: format!(
+                            "bitwise `~` requires an integer operand, got `{}`",
+                            ty.name
+                        ),
+                    });
+                }
+            }
+            ExprKind::Binary {
+                op: op @ (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor),
+                lhs,
+                rhs,
+            } => {
+                let sym = match op {
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    _ => unreachable!(),
+                };
+                for operand in [lhs.as_ref(), rhs.as_ref()] {
+                    if let Some(ty) = self.types.get(&operand.span)
+                        && is_known_non_integer_type(&ty.name, &self.index.structs)
+                    {
+                        self.diagnostics.push(CheckDiagnostic {
+                            code: "E0216",
+                            severity: "error",
+                            symbol: self.symbol.into(),
+                            span: e.span,
+                            message: format!(
+                                "bitwise `{sym}` requires integer operands, got `{}`",
+                                ty.name
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
         let ty = if let ExprKind::Call { callee, args } = &mut e.kind {
             match self.call(callee, args) {

@@ -7,7 +7,9 @@
 mod memory;
 use memory::VirtualMemory;
 
-use crate::{MirBinOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType};
+use crate::{
+    MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType,
+};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +331,18 @@ impl<'a> Machine<'a> {
                             MirBinOp::BitAnd => l & r,
                             MirBinOp::BitOr => l | r,
                             MirBinOp::BitXor => l ^ r,
+                            MirBinOp::Rotl => (l as u64).rotate_left(r as u32) as i64,
+                            MirBinOp::Rotr => (l as u64).rotate_right(r as u32) as i64,
+                        };
+                        env.insert(dst.clone(), MVal::I64(res));
+                    }
+                    MirStmt::BitUnOp { dst, op, val } => {
+                        let v = eval_op(val, &env)?.as_i64()? as u64;
+                        let res = match op {
+                            MirBitUnOp::Clz => i64::from(v.leading_zeros()),
+                            MirBitUnOp::Ctz => i64::from(v.trailing_zeros()),
+                            MirBitUnOp::Popcnt => i64::from(v.count_ones()),
+                            MirBitUnOp::Bswap => v.swap_bytes() as i64,
                         };
                         env.insert(dst.clone(), MVal::I64(res));
                     }

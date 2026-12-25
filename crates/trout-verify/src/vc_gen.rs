@@ -1370,6 +1370,36 @@ fn sym_exec_expr(
             }
             Some(out)
         }
+        ExprKind::Unary {
+            op: UnaryOp::BitNot,
+            expr: inner,
+        } => {
+            if !matches!(
+                unwrap_grouped(inner).kind,
+                ExprKind::IntLit(_)
+                    | ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        ..
+                    }
+            ) {
+                return None;
+            }
+            let mut out = Vec::new();
+            for (ns, v) in sym_exec_expr(inner, state, ctx)? {
+                if let Some(rv) = ns.early_return.clone() {
+                    out.push((ns, rv));
+                    continue;
+                }
+                let SymVal::Int(i) = v else { return None };
+                let c = i.as_const()?;
+                if c.den != 1 {
+                    return None;
+                }
+                let n = i64::try_from(c.num).ok()?;
+                out.push((ns, SymVal::Int(LinExpr::from_const((!n) as i128))));
+            }
+            Some(out)
+        }
         ExprKind::Binary {
             op: op @ (BinOp::And | BinOp::Or),
             lhs,
@@ -1527,6 +1557,48 @@ fn sym_exec_expr(
                                 ctx.rem_hints.push((rem_var, lhs_var.clone()));
                             }
                             SymVal::Int(rem_e)
+                        }
+                        (BinOp::BitAnd, SymVal::Int(l), SymVal::Int(r)) => {
+                            if let (Some(cl), Some(cr)) = (l.as_const(), r.as_const())
+                                && cl.den == 1
+                                && cr.den == 1
+                                && let (Ok(la), Ok(lb)) =
+                                    (i64::try_from(cl.num), i64::try_from(cr.num))
+                            {
+                                SymVal::Int(LinExpr::from_const((la & lb) as i128))
+                            } else {
+                                let res = LinExpr::from_var(format!("@band_{}", ctx.next_id()));
+                                let mut bounded = false;
+                                for c in [l.as_const(), r.as_const()].into_iter().flatten() {
+                                    if c.den == 1 && c.num >= 0 && c.num <= i64::MAX as i128 {
+                                        rs.guards.push(LinIneq::le(&LinExpr::from_const(0), &res)?);
+                                        rs.guards
+                                            .push(LinIneq::le(&res, &LinExpr::from_const(c.num))?);
+                                        bounded = true;
+                                    }
+                                }
+                                if !bounded {
+                                    return None;
+                                }
+                                SymVal::Int(res)
+                            }
+                        }
+                        (BinOp::BitOr | BinOp::BitXor, SymVal::Int(l), SymVal::Int(r)) => {
+                            if let (Some(cl), Some(cr)) = (l.as_const(), r.as_const())
+                                && cl.den == 1
+                                && cr.den == 1
+                                && let (Ok(la), Ok(lb)) =
+                                    (i64::try_from(cl.num), i64::try_from(cr.num))
+                            {
+                                let v = if *op == BinOp::BitOr {
+                                    la | lb
+                                } else {
+                                    la ^ lb
+                                };
+                                SymVal::Int(LinExpr::from_const(v as i128))
+                            } else {
+                                return None;
+                            }
                         }
                         (
                             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne,
@@ -2257,6 +2329,7 @@ fn eval_concrete_unary(op: UnaryOp, v: ConcreteVal) -> Option<ConcreteVal> {
     match (op, v) {
         (UnaryOp::Neg, ConcreteVal::Int(n)) => Some(ConcreteVal::Int(n.checked_neg()?)),
         (UnaryOp::Not, ConcreteVal::Bool(b)) => Some(ConcreteVal::Bool(!b)),
+        (UnaryOp::BitNot, ConcreteVal::Int(n)) => Some(ConcreteVal::Int(!n)),
         _ => None,
     }
 }
@@ -2277,6 +2350,15 @@ fn eval_concrete_binop(op: BinOp, l: ConcreteVal, r: ConcreteVal) -> Option<Conc
         }
         (BinOp::Rem, ConcreteVal::Int(a), ConcreteVal::Int(b)) if b != 0 => {
             Some(ConcreteVal::Int(a.checked_rem(b)?))
+        }
+        (BinOp::BitAnd, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Int(a & b)),
+        (BinOp::BitOr, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Int(a | b)),
+        (BinOp::BitXor, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Int(a ^ b)),
+        (BinOp::Shl, ConcreteVal::Int(a), ConcreteVal::Int(b)) if (0..64).contains(&b) => {
+            Some(ConcreteVal::Int(a.wrapping_shl(b as u32)))
+        }
+        (BinOp::Shr, ConcreteVal::Int(a), ConcreteVal::Int(b)) if (0..64).contains(&b) => {
+            Some(ConcreteVal::Int(a.wrapping_shr(b as u32)))
         }
         (BinOp::Eq, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Bool(a == b)),
         (BinOp::Ne, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Bool(a != b)),

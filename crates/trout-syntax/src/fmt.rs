@@ -785,6 +785,7 @@ impl Formatter {
                 self.out.push_str(match op {
                     UnaryOp::Neg => "-",
                     UnaryOp::Not => "!",
+                    UnaryOp::BitNot => "~",
                 });
                 self.fmt_expr(expr);
             }
@@ -800,6 +801,9 @@ impl Formatter {
                     BinOp::Gt => " > ",
                     BinOp::Ge => " >= ",
                     BinOp::Range => "..",
+                    BinOp::BitOr => " | ",
+                    BinOp::BitXor => " ^ ",
+                    BinOp::BitAnd => " & ",
                     BinOp::Add => " + ",
                     BinOp::Sub => " - ",
                     BinOp::Mul => " * ",
