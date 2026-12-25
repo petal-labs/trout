@@ -32,10 +32,14 @@ fn run_cli(args: &[&str]) -> Output {
 }
 
 #[test]
-fn keyed_crypto_rfc_vectors_and_boundaries_on_both_native_backends() {
+fn crypto_vectors_and_boundaries_on_both_native_backends() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/crypto");
     for backend in ["cranelift", "llvm"] {
-        for (name, expected) in [("sha256.tr", 4), ("chacha20_poly1305.tr", 6)] {
+        for (name, expected) in [
+            ("sha256.tr", 4),
+            ("chacha20_poly1305.tr", 6),
+            ("sha256_stream.tr", 5),
+        ] {
             let fixture = dir.join(name);
             let out = run_cli(&["test", "--backend", backend, fixture.to_str().unwrap()]);
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -250,6 +254,15 @@ fn secure_apis_require_capabilities_and_keep_streams_linear() {
     fs::create_dir_all(&dir).unwrap();
     let source = dir.join("check.tr");
     for (program, expected) in [
+        (
+            "use std::crypto\nfn f(move s:crypto::Sha256,b:Bytes){let _=crypto::sha256_finalize(move s) let _=crypto::sha256_update(mut s,b)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(s:crypto::Sha256)->i64{s.handle}",
+            "E0320",
+        ),
+        ("fn f(b:Bytes){let _=core::sha256_update(b,1)}", "E0320"),
         (
             "use std::crypto\nfn f(mut b:Bytes){let _=crypto::secure_fill(mut b)}",
             "Rand",

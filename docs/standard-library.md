@@ -59,6 +59,23 @@ Map and set keys can be integers, booleans, or immutable strings. Hashing uses a
 | `std::encoding` | `hex_encode` produces lowercase hex and `hex_decode` accepts either case. Standard Base64 uses padding and Base64url is unpadded. Use the matching `base64_encode` / `base64_decode` or `base64url_encode` / `base64url_decode` pair. `hex_encoded_len` and `base64_encoded_len` give output sizes for their documented input domains. `csv_parse_row` accepts one record with optional final CRLF. `csv_format_row` quotes fields as needed and omits the trailing CRLF. |
 | `std::hash` | `fnv1a64` and `fnv1a64_str` are non-cryptographic hashes of bytes and UTF-8 text. `crc32` returns a checksum. For a SHA-256 digest, `sha256(mut p, bytes)` returns 32 bytes and `sha256_hex(mut p, bytes)` returns 64 lowercase hex characters. |
 
+## Streaming SHA-256
+
+Use `crypto::sha256_init(mut p)` to start a stream. It reserves the 32-byte digest in the caller's pool (48 bytes including buffer metadata). Pass each binary chunk to `sha256_update` in order. Updates use fixed-size state, so the caller can immediately refill or release each input buffer. Finalizing an empty stream produces the standard SHA-256 digest of the empty message. [Crypto API](../std/crypto.tr)
+
+```trout
+use std::crypto
+
+fn hash_parts(mut p: @stack, first: Bytes, second: Bytes) -> Result[Bytes, crypto::Sha256Error] @p ! Alloc(p) {
+    let mut state = crypto::sha256_init(mut p)?
+    let _ = crypto::sha256_update(mut state, first)?
+    let _ = crypto::sha256_update(mut state, second)?
+    crypto::sha256_finalize(move state)
+}
+```
+
+`sha256_update` returns `Ok(true)` for an accepted chunk, including an empty one. An update that would take the total above 2⁶¹ − 1 bytes returns `Sha256InputTooLong` before absorbing the chunk. `sha256_finalize(move state)` consumes the stream and returns the binary digest in the original pool. Independent streams can be updated in any order. Exiting the pool releases unfinished streams. An undersized pool at initialization returns `Sha256PoolFull`, and a runtime handle failure returns `Sha256StateError`. [FIPS 180-4](https://doi.org/10.6028/NIST.FIPS.180-4) · [Test vectors](../crates/trout-cli/tests/fixtures/crypto/sha256_stream.tr)
+
 ## Message authentication and key derivation
 
 `std::crypto` accepts binary `Bytes` for keys, messages, salt and context. The functions that return bytes allocate their result in the caller's pool and require `! Alloc(p)`. Verification returns a boolean and requires no effects. [Crypto API](../std/crypto.tr)
@@ -212,7 +229,7 @@ Strict verification covers all 21 shipped modules. The regression test in `crate
 | Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
 | Symbols with proven obligations | 34 | 50 |
-| Symbols with zero obligations | 461 | 478 |
+| Symbols with zero obligations | 461 | 491 |
 | Proven obligations | 71 | 116 |
 | Tier 0 / Tier 1 obligations | 71 / 0 | 116 / 0 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |

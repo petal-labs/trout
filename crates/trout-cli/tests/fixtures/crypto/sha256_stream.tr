@@ -1,0 +1,155 @@
+use std::crypto
+
+use std::encoding
+
+fn digest_matches(move state: crypto::Sha256, expected: Str) -> Result[bool, crypto::Sha256Error] {
+    let digest = crypto::sha256_finalize(move state)?
+    pool text = StackPool::fixed(96)
+    Ok(digest.len == 32 && match encoding::hex_encode(mut text, digest) {
+        Ok(hex) => hex.eq(expected),
+        Err(_) => false,
+    })
+}
+
+fn passed(result: Result[bool, crypto::Sha256Error]) -> bool {
+    match result {
+        Ok(ok) => ok,
+        Err(_) => false,
+    }
+}
+
+fn chunked(data: Bytes, first: i64, chunk_size: i64, expected: Str) -> Result[bool, crypto::Sha256Error] {
+    pool p = StackPool::fixed(48)
+    let mut state = crypto::sha256_init(mut p)?
+    let head = match core::view(data, 0, first) {
+        Some(b) => b,
+        None => return Ok(false),
+    }
+    let _ = crypto::sha256_update(mut state, head)?
+    let mut off = first
+    while off < data.len {
+        let end = if data.len - off < chunk_size {
+            data.len
+        } else {
+            off + chunk_size
+        }
+        let part = match core::view(data, off, end) {
+            Some(b) => b,
+            None => return Ok(false),
+        }
+        let _ = crypto::sha256_update(mut state, part)?
+        off = end
+    }
+    digest_matches(move state, expected)
+}
+
+fn empty_stream() -> Result[bool, crypto::Sha256Error] {
+    pool p = StackPool::fixed(48)
+    let state = crypto::sha256_init(mut p)?
+    digest_matches(move state, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+@test
+fn empty_without_updates() {
+    assert(passed(empty_stream()))
+}
+
+// NIST SHA-256 examples, including the 56-byte and 112-byte messages.
+fn vectors() -> Result[bool, PoolFull] {
+    pool input = StackPool::fixed(512)
+    let empty = Bytes::try_alloc(mut input, 0, 0)?
+    assert(passed(chunked(empty, 0, 1, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")))
+    let abc = Bytes::from_str(mut input, "abc")?
+    assert(passed(chunked(abc, 1, 1, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
+    let padding = Bytes::from_str(mut input, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")?
+    assert(passed(chunked(padding, 55, 1, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")))
+    let blocks = Bytes::from_str(mut input, "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")?
+    let expected = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    assert(passed(chunked(blocks, 63, 2, expected)))
+    assert(passed(chunked(blocks, 64, 48, expected)))
+    assert(passed(chunked(blocks, 0, blocks.len, expected)))
+    let block = Bytes::try_alloc(mut input, 64, 97)?
+    assert(passed(chunked(block, 63, 1, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb")))
+    let mut binary = Bytes::try_alloc(mut input, 65, 0)?
+    for i in 0..binary.len {
+        let _ = core::set(mut binary, i, ((192 + i) % 256) as u8)
+    }
+    Ok(passed(chunked(binary, 62, 3, "8b2417121824c7204153faa335dc8418553915562492d4bb95f6dab17588658e")))
+}
+
+@test
+fn published_vectors_and_block_boundaries() {
+    assert(match vectors() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn million_a() -> Result[bool, crypto::Sha256Error] {
+    pool input = StackPool::fixed(1016)
+    let chunk = match Bytes::try_alloc(mut input, 1000, 97) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    pool p = StackPool::fixed(48)
+    let mut state = crypto::sha256_init(mut p)?
+    for i in 0..1000 {
+        let _ = crypto::sha256_update(mut state, chunk)?
+    }
+    assert_eq(p.remaining(), 0)
+    digest_matches(move state, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+}
+
+@test
+fn million_a_with_a_reused_chunk() {
+    assert(passed(million_a()))
+}
+
+fn update_pair(mut left: crypto::Sha256, mut right: crypto::Sha256) -> Result[bool, crypto::Sha256Error] {
+    pool input = StackPool::fixed(64)
+    let mut byte = match Bytes::from_str(mut input, "a") {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    let empty = match core::view(byte, 0, 0) {
+        Some(b) => b,
+        None => return Ok(false),
+    }
+    let _ = crypto::sha256_update(mut left, byte)?
+    let _ = core::set(mut byte, 0, 122)
+    let _ = crypto::sha256_update(mut right, byte)?
+    let _ = crypto::sha256_update(mut left, empty)?
+    let _ = core::set(mut byte, 0, 98)
+    let _ = crypto::sha256_update(mut left, byte)?
+    let _ = core::set(mut byte, 0, 99)
+    crypto::sha256_update(mut left, byte)
+}
+
+fn independent_streams() -> Result[bool, crypto::Sha256Error] {
+    pool p = StackPool::fixed(96)
+    let mut left = crypto::sha256_init(mut p)?
+    let mut right = crypto::sha256_init(mut p)?
+    assert(update_pair(mut left, mut right)?)
+    assert(digest_matches(move right, "594e519ae499312b29433b7dd8a97ff068defcba9755b6d5d00e84c524d67b06")?)
+    digest_matches(move left, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+@test
+fn interleaved_streams_outlive_their_input_chunks() {
+    assert(passed(independent_streams()))
+}
+
+@sim_test
+fn pool_full_and_unfinished_stream_cleanup() {
+    pool short = StackPool::fixed(47)
+    assert(match crypto::sha256_init(mut short) {
+        Err(crypto::Sha256PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(short.remaining(), 47)
+    pool p = StackPool::fixed(48)
+    assert(match crypto::sha256_init(mut p) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+}

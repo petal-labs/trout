@@ -1,3 +1,4 @@
+//! Streaming digests and keyed operations built on RustCrypto.
 //! Each keyed operation borrows one Trout byte view at a time. Lowering emits
 //! the whole sequence synchronously on the same thread-local runtime table.
 use crate::standard_io::Op;
@@ -7,6 +8,29 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::{fmt, mem};
 use zeroize::Zeroizing;
+
+#[derive(Debug, Default)]
+pub(crate) struct Sha256Stream {
+    digest: Sha256,
+    bytes: u64,
+}
+
+impl Sha256Stream {
+    pub(crate) fn update(&mut self, chunk: &[u8]) -> bool {
+        // FIPS 180-4 encodes the total message length in bits in a u64.
+        let n = chunk.len() as u64;
+        if n > u64::MAX / 8 - self.bytes {
+            return false;
+        }
+        sha2::Digest::update(&mut self.digest, chunk);
+        self.bytes += n;
+        true
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        sha2::Digest::finalize(self.digest).into()
+    }
+}
 
 const TAG_LEN: usize = 16;
 // The provider's IETF stream starts payload encryption at counter 1 and
@@ -178,6 +202,20 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_rejects_a_length_overflow_before_absorbing_any_bytes() {
+        let mut stream = Sha256Stream {
+            bytes: u64::MAX / 8 - 1,
+            ..Sha256Stream::default()
+        };
+        assert!(!stream.update(b"ab"));
+        assert!(stream.update(b"a"));
+        assert!(stream.update(b""));
+        assert!(!stream.update(b"b"));
+        let expected = <Sha256 as sha2::Digest>::digest(b"a");
+        assert_eq!(stream.finalize().as_slice(), expected.as_slice());
+    }
 
     #[test]
     fn aead_length_limits_include_the_full_tag() {

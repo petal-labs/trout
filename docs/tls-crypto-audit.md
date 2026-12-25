@@ -1,12 +1,13 @@
 # TLS and cryptography in the Trout standard library
 
-Trout now exposes ChaCha20-Poly1305, HMAC-SHA-256, HKDF-SHA-256, live secure randomness and native TLS 1.3 clients and servers. The initial audit below records the starting point at `cb8e612`. [Standard library guide](standard-library.md#message-authentication-and-key-derivation)
+Trout now exposes streaming SHA-256, ChaCha20-Poly1305, HMAC-SHA-256, HKDF-SHA-256, live secure randomness and native TLS 1.3 clients and servers. The initial audit below records the starting point at `cb8e612`. [Standard library guide](standard-library.md#streaming-sha-256)
 
 ## Implementation update
 
 | Roadmap item | Current status |
 | --- | --- |
 | Live entropy | `crypto::secure_fill` uses the OS random source on native targets and `random_get` on WASI Preview 1. Errors clear the destination. Simulation always reports entropy unavailable. [Public API](../std/crypto.tr) |
+| Streaming digest | A pool-owned SHA-256 stream uses RustCrypto to absorb binary chunks and return a 32-byte digest. Cranelift and LLVM tests cover the empty message, updates spanning a 64-byte block boundary, and one million `a` bytes supplied from a reusable buffer. [Public API](standard-library.md#streaming-sha-256) · [Test vectors](../crates/trout-cli/tests/fixtures/crypto/sha256_stream.tr) |
 | Application MAC and key derivation | RustCrypto supplies HMAC-SHA-256 generation and full-tag verification, and HKDF-SHA-256 extract and expand. The public API tests cover all seven RFC 4231 SHA-256 cases and all three RFC 5869 SHA-256 cases on Cranelift and LLVM. [Public API](standard-library.md#message-authentication-and-key-derivation) · [RFC vectors and boundary tests](../crates/trout-cli/tests/fixtures/crypto/sha256.tr) |
 | Authenticated encryption | RustCrypto supplies ChaCha20-Poly1305 with a caller-managed 96-bit nonce and a full 128-bit tag. Cranelift and LLVM tests seal and open both RFC 8439 AEAD vectors and reject changes to the ciphertext, tag, and associated data. [Public API](standard-library.md#authenticated-encryption) · [RFC vectors and rejection tests](../crates/trout-cli/tests/fixtures/crypto/chacha20_poly1305.tr) |
 | Authenticated client | rustls with the AWS-LC provider implements TLS 1.3. The pool owns the linear stream. Connections verify the peer's name, chain and validity against platform roots or a caller-supplied DER root. The reactor drives the TCP connection and TLS handshake under a single deadline. [Public API](../std/tls.tr) · [Runtime integration](../crates/trout-runtime/src/network/tls.rs) |
@@ -26,7 +27,7 @@ With hybrid exchange required, both Trout backend pairings authenticated a clien
 
 Both Trout backend pairings exposed the authenticated client's exact DER path and typed SANs over X25519MLKEM768. The tests cover an unrelated certificate and root sent alongside the valid chain, names on the intermediate, a leaf without SANs, an anonymous connection, and access to the snapshot after closing the stream. [Peer identity tests](../crates/trout-cli/tests/tls/peer.rs)
 
-The remaining roadmap covers streaming digests and signatures, including post-quantum signatures. Live TLS on Wasm also needs a transport supplied by the host.
+The remaining roadmap covers application signatures, including post-quantum signatures. Live TLS on Wasm also needs a transport supplied by the host.
 
 ## Support at the audited revision `cb8e612`
 

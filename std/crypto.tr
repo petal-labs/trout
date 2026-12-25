@@ -12,6 +12,53 @@ pub fn secure_fill(mut dest: Bytes) -> Result[bool, CryptoError] ! Rand {
     }
 }
 
+pub struct Sha256 @p {
+    handle: i64,
+    digest: Bytes,
+}
+
+pub enum Sha256Error {
+    Sha256PoolFull,
+    Sha256InputTooLong,
+    Sha256StateError,
+}
+
+/// Start an empty SHA-256 stream and reserve its 32-byte digest in p.
+pub fn sha256_init(mut p: @stack) -> Result[Sha256, Sha256Error] @p ! Alloc(p) {
+    let id = core::sha256_init(mut p, "")
+    if id < 0 {
+        return Err(Sha256StateError)
+    }
+    match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => Ok(Sha256 { handle: id, digest: b }),
+        Err(_) => {
+            let _ = core::sha256_discard("", id)
+            Err(Sha256PoolFull)
+        },
+    }
+}
+
+/// Absorb a binary chunk. An empty chunk is valid. The caller can reuse the input immediately.
+pub fn sha256_update(mut state: Sha256, data: Bytes) -> Result[bool, Sha256Error] {
+    let status = core::sha256_update(data, state.handle)
+    if status == -2 {
+        return Err(Sha256InputTooLong)
+    }
+    if status != 0 {
+        return Err(Sha256StateError)
+    }
+    Ok(true)
+}
+
+/// Consume the stream and return the digest in the pool supplied to sha256_init.
+pub fn sha256_finalize(move state: Sha256) -> Result[Bytes, Sha256Error] {
+    let mut digest = state.digest
+    if core::sha256_finalize(mut digest, state.handle) != 32 {
+        return Err(Sha256StateError)
+    }
+    Ok(digest)
+}
+
 pub enum KeyedCryptoError {
     InvalidOutputLength,
     InvalidPrkLength,
