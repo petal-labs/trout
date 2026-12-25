@@ -124,7 +124,7 @@ use std::io
 @sim_test
 fn simulated() ! Process {
     pool p = StackPool::fixed(10)
-    match process::spawn(mut p, process::command("/bin/true")) {
+    match process::spawn(mut p, process::command("true")) {
         Err(e) => assert(e.kind() == io::Unsupported),
         Ok(_) => assert(false),
     }

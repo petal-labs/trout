@@ -4,10 +4,24 @@ use std::io
 
 use std::process
 
+fn capture_full_pipes() -> Result[bool, io::IoError] ! Process {
+    pool p = StackPool::fixed(1052672)
+    let cmd = process::command("python3").arg(mut p, "-c")?
+    // Fill stderr before writing stdout. A collector that drains only stdout will stall.
+    let cmd = cmd.arg(mut p, "import signal, sys; signal.alarm(10); sys.stderr.buffer.write(b'ab' * 262144); sys.stderr.buffer.flush(); sys.stdout.buffer.write(b'xy' * 262144)")?
+    let out = cmd.output(mut p, 1048576)?
+    let stdout_ok = out.stdout.len == 524288 && core::octet(out.stdout, 0) == 120 && core::octet(out.stdout, 524287) == 121
+    let stderr_ok = out.stderr.len == 524288 && core::octet(out.stderr, 0) == 97 && core::octet(out.stderr, 524287) == 98
+    Ok(out.status == 0 && stdout_ok && stderr_ok)
+}
+
 fn run() -> Result[i64, io::IoError] ! Process, IO, Env {
     pool p = StackPool::fixed(16384)
     if process::id() <= 0 {
         return Ok(1)
+    }
+    if !capture_full_pipes()? {
+        return Ok(23)
     }
     match env::set_var("TROUT_CHILD_OVERLAY", "inherited") {
         Ok(true) => {
@@ -20,7 +34,7 @@ fn run() -> Result[i64, io::IoError] ! Process, IO, Env {
     if inherited_out.stdout.len != 9 || core::octet(inherited_out.stdout, 0) != 105 {
         return Ok(20)
     }
-    let ignored = process::command("/usr/bin/yes")
+    let ignored = process::command("yes")
     match ignored.output(mut p, 128) {
         Err(e) => {
             if e.kind() != io::PoolFull {
@@ -91,7 +105,7 @@ fn run() -> Result[i64, io::IoError] ! Process, IO, Env {
         },
         _ => return Ok(13),
     }
-    let t = process::command("/bin/true").stdin(process::Piped)
+    let t = process::command("true").stdin(process::Piped)
     let mut done = process::spawn(mut p, t)?
     let mut input = done.stdin()?
     if done.wait()? != 0 {
@@ -112,7 +126,7 @@ fn run() -> Result[i64, io::IoError] ! Process, IO, Env {
     }
     let abandoned = process::spawn(mut p, sleeper)?
     println(abandoned.id())
-    if process::command("/bin/false").status()? != 1 {
+    if process::command("false").status()? != 1 {
         return Ok(18)
     }
     Ok(0)
