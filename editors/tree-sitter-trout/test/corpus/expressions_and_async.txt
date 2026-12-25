@@ -244,3 +244,79 @@ pub fn arithmetic_and_match(x: u64, opt: Option[i64]) -> u64 {
             pattern: (identifier_pattern
               (identifier))
             body: (identifier)))))))
+
+==================
+Bitwise Operators, Precedence, and Closure Disambiguation
+==================
+
+fn bit_mix(a: u32, b: u32) -> u32 {
+    let f = |x| x | 3
+    let c = a | b ^ a & ~b
+    if c & 1 == 0 {
+        f(c).rotate_right(7)
+    } else {
+        ~c
+    }
+}
+
+---
+
+(source_file
+  (function_declaration
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier))))
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)))))
+      return_type: (named_type
+        path: (type_identifier)))
+    body: (block
+      (let_statement
+        pattern: (identifier_pattern
+          (identifier))
+        value: (closure_expression
+          (identifier)
+          body: (binary_expression
+            left: (identifier)
+            right: (integer_literal))))
+      (let_statement
+        pattern: (identifier_pattern
+          (identifier))
+        value: (binary_expression
+          left: (identifier)
+          right: (binary_expression
+            left: (identifier)
+            right: (binary_expression
+              left: (identifier)
+              right: (unary_expression
+                operand: (identifier))))))
+      (expression_statement
+        (if_expression
+          condition: (binary_expression
+            left: (binary_expression
+              left: (identifier)
+              right: (integer_literal))
+            right: (integer_literal))
+          consequence: (block
+            (expression_statement
+              (call_expression
+                callee: (field_expression
+                  target: (call_expression
+                    callee: (identifier)
+                    (call_argument
+                      value: (identifier)))
+                  field: (identifier))
+                (call_argument
+                  value: (integer_literal)))))
+          alternative: (block
+            (expression_statement
+              (unary_expression
+                operand: (identifier)))))))))
