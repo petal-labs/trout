@@ -19,7 +19,7 @@ impl Wait {
 
     fn source(self) -> Option<(i64, bool)> {
         match self.op {
-            Op::ClockSleep => None,
+            Op::ClockSleep | Op::NetResolve => None,
             Op::NetConnect => self.pending_socket.map(|id| (id, true)),
             // Once TCP is accepted, wait on the new connection for the handshake.
             Op::TlsAccept => Some((self.pending_socket.unwrap_or(self.id), false)),
@@ -32,6 +32,7 @@ pub(crate) struct Scope {
     task: usize,
     waits: [Option<Wait>; 2],
     timeouts: [i64; 2],
+    resolve_targets: [Option<(String, u16)>; 2],
     handles: [BTreeSet<i64>; 2],
     pool: TaskPool,
 }
@@ -52,6 +53,15 @@ impl Scope {
     }
     pub fn timeout(&self) -> i64 {
         self.timeouts[self.task]
+    }
+    pub fn set_resolve_target(&mut self, host: String, port: u16) {
+        self.resolve_targets[self.task] = Some((host, port));
+    }
+    pub fn resolve_target(&self) -> Option<&(String, u16)> {
+        self.resolve_targets[self.task].as_ref()
+    }
+    pub fn take_resolve_target(&mut self) -> Option<(String, u16)> {
+        self.resolve_targets[self.task].take()
     }
 }
 impl Services {
@@ -144,6 +154,7 @@ impl Services {
                 }
                 self.scope = Some(Scope {
                     timeouts: [0; 2],
+                    resolve_targets: [None, None],
                     handles: Default::default(),
                     task: 0,
                     waits: [None; 2],

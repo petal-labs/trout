@@ -1,3 +1,7 @@
+use std::bytes
+
+use std::fmt
+
 use std::io
 
 pub struct TcpListener @p {
@@ -11,6 +15,43 @@ pub struct TcpStream @p {
 pub struct UdpSocket @p {
     handle: i64,
 }
+
+pub struct Ipv4Addr {
+    pub bits: u32,
+}
+
+pub struct Ipv6Addr {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub enum IpAddr {
+    IpV4(Ipv4Addr),
+    IpV6(Ipv6Addr),
+}
+
+pub enum SocketAddr {
+    SocketV4(Ipv4Addr, u16),
+    SocketV6(Ipv6Addr, u16, u32),
+}
+
+pub enum ShutdownMode {
+    Read,
+    Write,
+    Both,
+}
+
+pub struct ListenOptions {
+    flags: i64,
+}
+
+const OPT_V6ONLY_FALSE: i64 = 1
+
+const OPT_V6ONLY_TRUE: i64 = 2
+
+const OPT_REUSE_ADDR_FALSE: i64 = 4
+
+const OPT_REUSE_ADDR_TRUE: i64 = 8
 
 pub enum NetError {
     Failed,
@@ -40,6 +81,745 @@ impl NetError {
             Unsupported => io::Unsupported,
             NetPoolFull => io::PoolFull,
             Failed => io::Other,
+        }
+    }
+}
+
+pub fn listen_options() -> ListenOptions {
+    ListenOptions { flags: 0 }
+}
+
+impl ListenOptions {
+    pub fn set_only_v6(self, on: bool) -> ListenOptions {
+        let cleared = self.flags & ~(OPT_V6ONLY_FALSE | OPT_V6ONLY_TRUE)
+        let bit = if on {
+            OPT_V6ONLY_TRUE
+        } else {
+            OPT_V6ONLY_FALSE
+        }
+        ListenOptions { flags: cleared | bit }
+    }
+
+    pub fn set_reuse_addr(self, on: bool) -> ListenOptions {
+        let cleared = self.flags & ~(OPT_REUSE_ADDR_FALSE | OPT_REUSE_ADDR_TRUE)
+        let bit = if on {
+            OPT_REUSE_ADDR_TRUE
+        } else {
+            OPT_REUSE_ADDR_FALSE
+        }
+        ListenOptions { flags: cleared | bit }
+    }
+
+    pub fn only_v6(self) -> Option[bool] {
+        if (self.flags & OPT_V6ONLY_TRUE) != 0 {
+            Some(true)
+        } else if (self.flags & OPT_V6ONLY_FALSE) != 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn reuse_addr(self) -> Option[bool] {
+        if (self.flags & OPT_REUSE_ADDR_TRUE) != 0 {
+            Some(true)
+        } else if (self.flags & OPT_REUSE_ADDR_FALSE) != 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn ipv4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    let bits: u32 = ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32)
+    Ipv4Addr { bits: bits }
+}
+
+pub fn ipv4_from_bits(bits: u32) -> Ipv4Addr {
+    Ipv4Addr { bits: bits }
+}
+
+pub fn ipv4_localhost() -> Ipv4Addr {
+    ipv4(127 as u8, 0 as u8, 0 as u8, 1 as u8)
+}
+
+pub fn ipv4_unspecified() -> Ipv4Addr {
+    Ipv4Addr { bits: 0 as u32 }
+}
+
+pub fn ipv6(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+    let hi: u64 = ((a as u64) << 48) | ((b as u64) << 32) | ((c as u64) << 16) | (d as u64)
+    let lo: u64 = ((e as u64) << 48) | ((f as u64) << 32) | ((g as u64) << 16) | (h as u64)
+    Ipv6Addr { hi: hi, lo: lo }
+}
+
+pub fn ipv6_from_bits(hi: u64, lo: u64) -> Ipv6Addr {
+    Ipv6Addr { hi: hi, lo: lo }
+}
+
+pub fn ipv6_from_ipv4_mapped(v4: Ipv4Addr) -> Ipv6Addr {
+    let prefix: u64 = 281470681743360 as u64
+    Ipv6Addr { hi: 0 as u64, lo: prefix | (v4.bits as u64) }
+}
+
+pub fn ipv6_localhost() -> Ipv6Addr {
+    Ipv6Addr { hi: 0 as u64, lo: 1 as u64 }
+}
+
+pub fn ipv6_unspecified() -> Ipv6Addr {
+    Ipv6Addr { hi: 0 as u64, lo: 0 as u64 }
+}
+
+pub fn socket_addr_v4(ip: Ipv4Addr, port: u16) -> SocketAddr {
+    SocketV4(ip, port)
+}
+
+pub fn socket_addr_v6(ip: Ipv6Addr, port: u16, scope_id: u32) -> SocketAddr {
+    SocketV6(ip, port, scope_id)
+}
+
+fn parse_dec_range(s: Str, start: i64, end: i64, max_val: i64, allow_leading_zero: bool) -> Option[i64] {
+    let len = end - start
+    if len <= 0 || len > 10 {
+        return None
+    }
+    if !allow_leading_zero && len > 1 && core::octet(s, start) == 48 {
+        return None
+    }
+    let mut val = 0
+    for i in start..end {
+        let b = core::octet(s, i)
+        if b < 48 || b > 57 {
+            return None
+        }
+        val = val * 10 + (b - 48)
+        if val > max_val {
+            return None
+        }
+    }
+    Some(val)
+}
+
+fn parse_ipv4_range(s: Str, start: i64, end: i64) -> Option[Ipv4Addr] {
+    if end - start < 7 || end - start > 15 {
+        return None
+    }
+    let mut pos = start
+    let mut bits: u32 = 0 as u32
+    for part in 0..4 {
+        let seg_start = pos
+        while pos < end && core::octet(s, pos) != 46 {
+            pos += 1
+        }
+        let oct = parse_dec_range(s, seg_start, pos, 255, false)?
+        bits = (bits << 8) | (oct as u32)
+        if part < 3 {
+            if pos >= end || core::octet(s, pos) != 46 {
+                return None
+            }
+            pos += 1
+        } else if pos != end {
+            return None
+        }
+    }
+    Some(Ipv4Addr { bits: bits })
+}
+
+pub fn parse_ipv4(s: Str) -> Option[Ipv4Addr] {
+    parse_ipv4_range(s, 0, s.len)
+}
+
+fn parse_hex_u16(s: Str, start: i64, end: i64) -> Option[u16] {
+    let len = end - start
+    if len <= 0 || len > 4 {
+        return None
+    }
+    let mut val: u64 = 0 as u64
+    for i in start..end {
+        let b = core::octet(s, i)
+        let d = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 97 && b <= 102 {
+            b - 87
+        } else if b >= 65 && b <= 70 {
+            b - 55
+        } else {
+            return None
+        }
+        val = (val << 4) | (d as u64)
+    }
+    Some(val as u16)
+}
+
+fn has_dot(s: Str, start: i64, end: i64) -> bool {
+    for i in start..end {
+        if core::octet(s, i) == 46 {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_ipv6_range(s: Str, start: i64, end: i64) -> Option[Ipv6Addr] {
+    if end - start < 2 || end - start > 45 {
+        return None
+    }
+    pool scratch = StackPool::fixed(512)
+    let mut head = match scratch.try_alloc_slice[u16](8, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return None,
+    }
+    let mut tail = match scratch.try_alloc_slice[u16](8, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return None,
+    }
+    let mut head_len = 0
+    let mut tail_len = 0
+    let mut has_ellipsis = false
+    let mut pos = start
+    if core::octet(s, pos) == 58 {
+        if pos + 1 >= end || core::octet(s, pos + 1) != 58 {
+            return None
+        }
+        has_ellipsis = true
+        pos += 2
+        if pos == end {
+            return Some(ipv6_unspecified())
+        }
+    }
+    while pos < end {
+        let mut sep = pos
+        while sep < end && core::octet(s, sep) != 58 {
+            sep += 1
+        }
+        if has_dot(s, pos, sep) {
+            if sep != end {
+                return None
+            }
+            let v4 = parse_ipv4_range(s, pos, end)?
+            let g0 = ((v4.bits >> 16) & (65535 as u32)) as u16
+            let g1 = (v4.bits & (65535 as u32)) as u16
+            if has_ellipsis {
+                if tail_len + 2 > 8 {
+                    return None
+                }
+                let _ = core::set(mut tail, tail_len, g0)
+                let _ = core::set(mut tail, tail_len + 1, g1)
+                tail_len += 2
+            } else {
+                if head_len + 2 > 8 {
+                    return None
+                }
+                let _ = core::set(mut head, head_len, g0)
+                let _ = core::set(mut head, head_len + 1, g1)
+                head_len += 2
+            }
+            pos = end
+            break
+        }
+        let seg = parse_hex_u16(s, pos, sep)?
+        if has_ellipsis {
+            if tail_len >= 8 {
+                return None
+            }
+            let _ = core::set(mut tail, tail_len, seg)
+            tail_len += 1
+        } else {
+            if head_len >= 8 {
+                return None
+            }
+            let _ = core::set(mut head, head_len, seg)
+            head_len += 1
+        }
+        if sep == end {
+            break
+        }
+        if sep + 1 == end {
+            return None
+        }
+        if core::octet(s, sep + 1) == 58 {
+            if has_ellipsis {
+                return None
+            }
+            has_ellipsis = true
+            pos = sep + 2
+            if pos == end {
+                break
+            }
+            if core::octet(s, pos) == 58 {
+                return None
+            }
+        } else {
+            pos = sep + 1
+        }
+    }
+    if has_ellipsis {
+        if head_len + tail_len >= 8 {
+            return None
+        }
+    } else if head_len != 8 {
+        return None
+    }
+    let mut groups = match scratch.try_alloc_slice[u16](8, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return None,
+    }
+    for i in 0..head_len {
+        let _ = core::set(mut groups, i, head[i])
+    }
+    let tail_start = 8 - tail_len
+    for i in 0..tail_len {
+        let _ = core::set(mut groups, tail_start + i, tail[i])
+    }
+    Some(ipv6(groups[0], groups[1], groups[2], groups[3], groups[4], groups[5], groups[6], groups[7]))
+}
+
+pub fn parse_ipv6(s: Str) -> Option[Ipv6Addr] {
+    parse_ipv6_range(s, 0, s.len)
+}
+
+pub fn parse_ip(s: Str) -> Option[IpAddr] {
+    match parse_ipv4(s) {
+        Some(v4) => Some(IpV4(v4)),
+        None => match parse_ipv6(s) {
+            Some(v6) => Some(IpV6(v6)),
+            None => None,
+        },
+    }
+}
+
+pub fn parse_socket_addr_literal(s: Str) -> Option[SocketAddr] {
+    if s.len < 3 {
+        return None
+    }
+    if core::octet(s, 0) == 91 {
+        let mut close = -1
+        for i in 1..s.len {
+            if core::octet(s, i) == 93 {
+                close = i
+                break
+            }
+        }
+        if close < 0 || close + 2 > s.len || core::octet(s, close + 1) != 58 {
+            return None
+        }
+        let port = parse_dec_range(s, close + 2, s.len, 65535, true)?
+        let mut pct = -1
+        for i in 1..close {
+            if core::octet(s, i) == 37 {
+                pct = i
+                break
+            }
+        }
+        let ip_end = if pct >= 0 {
+            pct
+        } else {
+            close
+        }
+        let v6 = parse_ipv6_range(s, 1, ip_end)?
+        let sid = if pct >= 0 {
+            parse_dec_range(s, pct + 1, close, 4294967295, true)? as u32
+        } else {
+            0 as u32
+        }
+        return Some(SocketV6(v6, port as u16, sid))
+    }
+    let mut colon = -1
+    for i in 0..s.len {
+        if core::octet(s, i) == 58 {
+            if colon >= 0 {
+                return None
+            }
+            colon = i
+        }
+    }
+    if colon <= 0 || colon + 1 >= s.len {
+        return None
+    }
+    let v4 = parse_ipv4_range(s, 0, colon)?
+    let port = parse_dec_range(s, colon + 1, s.len, 65535, true)?
+    Some(SocketV4(v4, port as u16))
+}
+
+pub fn resolve_scope_id(zone: Str) -> Result[u32, NetError] ! Net {
+    let id = count(core::net_scope_id(zone, 0))?
+    if id < 0 || id > 4294967295 {
+        return Err(InvalidInput)
+    }
+    Ok(id as u32)
+}
+
+pub fn parse_socket_addr(s: Str) -> Result[SocketAddr, NetError] ! Net {
+    match parse_socket_addr_literal(s) {
+        Some(sa) => return Ok(sa),
+        None => {
+        },
+    }
+    if s.len < 6 || core::octet(s, 0) != 91 {
+        return Err(InvalidInput)
+    }
+    let mut close = -1
+    for i in 1..s.len {
+        if core::octet(s, i) == 93 {
+            close = i
+            break
+        }
+    }
+    if close < 0 || close + 2 > s.len || core::octet(s, close + 1) != 58 {
+        return Err(InvalidInput)
+    }
+    let port = match parse_dec_range(s, close + 2, s.len, 65535, true) {
+        Some(v) => v as u16,
+        None => return Err(InvalidInput),
+    }
+    let mut pct = -1
+    for i in 1..close {
+        if core::octet(s, i) == 37 {
+            pct = i
+            break
+        }
+    }
+    if pct < 0 || pct + 1 >= close {
+        return Err(InvalidInput)
+    }
+    let v6 = match parse_ipv6_range(s, 1, pct) {
+        Some(v) => v,
+        None => return Err(InvalidInput),
+    }
+    let zone = match core::view(s, pct + 1, close) {
+        Some(v) => v,
+        None => return Err(InvalidInput),
+    }
+    let sid = resolve_scope_id(zone)?
+    Ok(SocketV6(v6, port, sid))
+}
+
+impl Ipv4Addr {
+    pub fn to_bits(self) -> u32 {
+        self.bits
+    }
+
+    pub fn octet(self, index: i64) -> u8 {
+        match index {
+            0 => ((self.bits >> 24) & (255 as u32)) as u8,
+            1 => ((self.bits >> 16) & (255 as u32)) as u8,
+            2 => ((self.bits >> 8) & (255 as u32)) as u8,
+            3 => (self.bits & (255 as u32)) as u8,
+            _ => 0 as u8,
+        }
+    }
+
+    pub fn octets(self) -> (u8, u8, u8, u8) {
+        (self.octet(0), self.octet(1), self.octet(2), self.octet(3))
+    }
+
+    pub fn is_loopback(self) -> bool {
+        (self.bits >> 24) == (127 as u32)
+    }
+
+    pub fn is_unspecified(self) -> bool {
+        self.bits == (0 as u32)
+    }
+
+    pub fn is_private(self) -> bool {
+        let o0 = self.octet(0)
+        let o1 = self.octet(1)
+        o0 == (10 as u8) || (o0 == (172 as u8) && o1 >= (16 as u8) && o1 <= (31 as u8)) || (o0 == (192 as u8) && o1 == (168 as u8))
+    }
+
+    pub fn is_link_local(self) -> bool {
+        self.octet(0) == (169 as u8) && self.octet(1) == (254 as u8)
+    }
+
+    pub fn is_multicast(self) -> bool {
+        (self.bits >> 28) == (14 as u32)
+    }
+
+    pub fn to_ipv6_mapped(self) -> Ipv6Addr {
+        ipv6_from_ipv4_mapped(self)
+    }
+
+    pub fn eq(self, other: Ipv4Addr) -> bool {
+        self.bits == other.bits
+    }
+
+    pub fn write_to(self, mut w: fmt::Writer) -> bool {
+        w.write_u64(self.octet(0) as u64) && w.write_byte(46 as u8) && w.write_u64(self.octet(1) as u64) && w.write_byte(46 as u8) && w.write_u64(self.octet(2) as u64) && w.write_byte(46 as u8) && w.write_u64(self.octet(3) as u64)
+    }
+
+    pub fn format(self, mut p: @stack) -> Result[Str, PoolFull] ! Alloc(p) {
+        pool scratch = StackPool::fixed(64)
+        let mut w = fmt::writer(mut scratch, 32)?
+        let _ = self.write_to(mut w)
+        match Str::from_bytes(mut p, w.finish_view()) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(PoolFull),
+        }
+    }
+}
+
+impl Ipv6Addr {
+    pub fn segment(self, index: i64) -> u16 {
+        let mask: u64 = 65535 as u64
+        match index {
+            0 => ((self.hi >> 48) & mask) as u16,
+            1 => ((self.hi >> 32) & mask) as u16,
+            2 => ((self.hi >> 16) & mask) as u16,
+            3 => (self.hi & mask) as u16,
+            4 => ((self.lo >> 48) & mask) as u16,
+            5 => ((self.lo >> 32) & mask) as u16,
+            6 => ((self.lo >> 16) & mask) as u16,
+            7 => (self.lo & mask) as u16,
+            _ => 0 as u16,
+        }
+    }
+
+    pub fn octet(self, index: i64) -> u8 {
+        if index < 0 || index >= 16 {
+            return 0 as u8
+        }
+        let seg = self.segment(index / 2)
+        if index % 2 == 0 {
+            ((seg >> 8) & (255 as u16)) as u8
+        } else {
+            (seg & (255 as u16)) as u8
+        }
+    }
+
+    pub fn is_loopback(self) -> bool {
+        self.hi == (0 as u64) && self.lo == (1 as u64)
+    }
+
+    pub fn is_unspecified(self) -> bool {
+        self.hi == (0 as u64) && self.lo == (0 as u64)
+    }
+
+    pub fn is_multicast(self) -> bool {
+        (self.hi >> 56) == (255 as u64)
+    }
+
+    pub fn is_link_local(self) -> bool {
+        (self.hi >> 54) == (1018 as u64)
+    }
+
+    pub fn is_unique_local(self) -> bool {
+        (self.hi >> 57) == (126 as u64)
+    }
+
+    pub fn to_ipv4_mapped(self) -> Option[Ipv4Addr] {
+        if self.hi == (0 as u64) && (self.lo >> 32) == (65535 as u64) {
+            Some(Ipv4Addr { bits: (self.lo & (4294967295 as u64)) as u32 })
+        } else {
+            None
+        }
+    }
+
+    pub fn eq(self, other: Ipv6Addr) -> bool {
+        self.hi == other.hi && self.lo == other.lo
+    }
+
+    pub fn write_to(self, mut w: fmt::Writer) -> bool {
+        match self.to_ipv4_mapped() {
+            Some(v4) => return w.write_str("::ffff:") && v4.write_to(mut w),
+            None => {
+            },
+        }
+        let mut best_start = -1
+        let mut best_len = 0
+        let mut cur_start = -1
+        let mut cur_len = 0
+        for i in 0..8 {
+            if self.segment(i) == (0 as u16) {
+                if cur_start < 0 {
+                    cur_start = i
+                    cur_len = 1
+                } else {
+                    cur_len += 1
+                }
+                if cur_len > best_len {
+                    best_start = cur_start
+                    best_len = cur_len
+                }
+            } else {
+                cur_start = -1
+                cur_len = 0
+            }
+        }
+        if best_len < 2 {
+            best_start = -1
+            best_len = 0
+        }
+        let mut i = 0
+        while i < 8 {
+            if i == best_start {
+                if !w.write_str("::") {
+                    return false
+                }
+                i += best_len
+            } else {
+                if i > 0 && i != best_start + best_len {
+                    if !w.write_byte(58 as u8) {
+                        return false
+                    }
+                }
+                if !w.write_hex(self.segment(i) as u64) {
+                    return false
+                }
+                i += 1
+            }
+        }
+        true
+    }
+
+    pub fn format(self, mut p: @stack) -> Result[Str, PoolFull] ! Alloc(p) {
+        pool scratch = StackPool::fixed(128)
+        let mut w = fmt::writer(mut scratch, 64)?
+        let _ = self.write_to(mut w)
+        match Str::from_bytes(mut p, w.finish_view()) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(PoolFull),
+        }
+    }
+}
+
+impl IpAddr {
+    pub fn is_ipv4(self) -> bool {
+        match self {
+            IpV4(_) => true,
+            IpV6(_) => false,
+        }
+    }
+
+    pub fn is_ipv6(self) -> bool {
+        match self {
+            IpV4(_) => false,
+            IpV6(_) => true,
+        }
+    }
+
+    pub fn is_loopback(self) -> bool {
+        match self {
+            IpV4(v4) => v4.is_loopback(),
+            IpV6(v6) => v6.is_loopback(),
+        }
+    }
+
+    pub fn is_unspecified(self) -> bool {
+        match self {
+            IpV4(v4) => v4.is_unspecified(),
+            IpV6(v6) => v6.is_unspecified(),
+        }
+    }
+
+    pub fn is_multicast(self) -> bool {
+        match self {
+            IpV4(v4) => v4.is_multicast(),
+            IpV6(v6) => v6.is_multicast(),
+        }
+    }
+
+    pub fn eq(self, other: IpAddr) -> bool {
+        match self {
+            IpV4(a) => match other {
+                IpV4(b) => a.eq(b),
+                IpV6(_) => false,
+            },
+            IpV6(a) => match other {
+                IpV4(_) => false,
+                IpV6(b) => a.eq(b),
+            },
+        }
+    }
+
+    pub fn write_to(self, mut w: fmt::Writer) -> bool {
+        match self {
+            IpV4(v4) => v4.write_to(mut w),
+            IpV6(v6) => v6.write_to(mut w),
+        }
+    }
+
+    pub fn format(self, mut p: @stack) -> Result[Str, PoolFull] ! Alloc(p) {
+        match self {
+            IpV4(v4) => v4.format(mut p),
+            IpV6(v6) => v6.format(mut p),
+        }
+    }
+}
+
+impl SocketAddr {
+    pub fn ip(self) -> IpAddr {
+        match self {
+            SocketV4(v4, _) => IpV4(v4),
+            SocketV6(v6, _, _) => IpV6(v6),
+        }
+    }
+
+    pub fn port(self) -> u16 {
+        match self {
+            SocketV4(_, port) => port,
+            SocketV6(_, port, _) => port,
+        }
+    }
+
+    pub fn scope_id(self) -> u32 {
+        match self {
+            SocketV4(_, _) => 0 as u32,
+            SocketV6(_, _, sid) => sid,
+        }
+    }
+
+    pub fn is_ipv4(self) -> bool {
+        match self {
+            SocketV4(_, _) => true,
+            SocketV6(_, _, _) => false,
+        }
+    }
+
+    pub fn is_ipv6(self) -> bool {
+        match self {
+            SocketV4(_, _) => false,
+            SocketV6(_, _, _) => true,
+        }
+    }
+
+    pub fn eq(self, other: SocketAddr) -> bool {
+        match self {
+            SocketV4(a, ap) => match other {
+                SocketV4(b, bp) => a.eq(b) && ap == bp,
+                SocketV6(_, _, _) => false,
+            },
+            SocketV6(a, ap, asc) => match other {
+                SocketV4(_, _) => false,
+                SocketV6(b, bp, bsc) => a.eq(b) && ap == bp && asc == bsc,
+            },
+        }
+    }
+
+    pub fn write_to(self, mut w: fmt::Writer) -> bool {
+        match self {
+            SocketV4(v4, port) => v4.write_to(mut w) && w.write_byte(58 as u8) && w.write_u64(port as u64),
+            SocketV6(v6, port, sid) => {
+                if !w.write_byte(91 as u8) || !v6.write_to(mut w) {
+                    return false
+                }
+                if sid != (0 as u32) {
+                    if !w.write_byte(37 as u8) || !w.write_u64(sid as u64) {
+                        return false
+                    }
+                }
+                w.write_str("]:") && w.write_u64(port as u64)
+            },
+        }
+    }
+
+    pub fn format(self, mut p: @stack) -> Result[Str, PoolFull] ! Alloc(p) {
+        pool scratch = StackPool::fixed(160)
+        let mut w = fmt::writer(mut scratch, 80)?
+        let _ = self.write_to(mut w)
+        match Str::from_bytes(mut p, w.finish_view()) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(PoolFull),
         }
     }
 }
@@ -78,8 +858,67 @@ fn transferred(status: i64, capacity: i64) -> Result[i64, NetError] {
     }
 }
 
+fn shutdown_code(mode: ShutdownMode) -> i64 {
+    match mode {
+        Read => 0,
+        Write => 1,
+        Both => 2,
+    }
+}
+
+fn parse_endpoint_bytes(handle: i64, peer: bool) -> Result[SocketAddr, NetError] ! Net {
+    pool scratch = StackPool::fixed(192)
+    let mut buf = match Bytes::try_alloc(mut scratch, 96, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let raw = if peer {
+        core::net_peer(mut buf, handle)
+    } else {
+        core::net_local(mut buf, handle)
+    }
+    let n = transferred(raw, buf.len)?
+    let used = match core::view(buf, 0, n) {
+        Some(v) => v,
+        None => return Err(Failed),
+    }
+    let text = match Str::from_bytes(mut scratch, used) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    match parse_socket_addr_literal(text) {
+        Some(sa) => Ok(sa),
+        None => Err(InvalidInput),
+    }
+}
+
 pub fn listen(mut p: @stack, addr: Str) -> Result[TcpListener, NetError] @p ! Net, Alloc(p) {
     let id = count(core::net_listen(mut p, addr))?
+    Ok(TcpListener { handle: id })
+}
+
+pub fn listen_with(mut p: @stack, addr: Str, opts: ListenOptions) -> Result[TcpListener, NetError] @p ! Net, Alloc(p) {
+    let id = count(core::net_listen_opts(mut p, addr, opts.flags))?
+    Ok(TcpListener { handle: id })
+}
+
+pub fn listen_addr(mut p: @stack, addr: SocketAddr) -> Result[TcpListener, NetError] @p ! Net, Alloc(p) {
+    pool scratch = StackPool::fixed(256)
+    let text = match addr.format(mut scratch) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let id = count(core::net_listen(mut p, text))?
+    Ok(TcpListener { handle: id })
+}
+
+pub fn listen_addr_with(mut p: @stack, addr: SocketAddr, opts: ListenOptions) -> Result[TcpListener, NetError] @p ! Net, Alloc(p) {
+    pool scratch = StackPool::fixed(256)
+    let text = match addr.format(mut scratch) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let id = count(core::net_listen_opts(mut p, text, opts.flags))?
     Ok(TcpListener { handle: id })
 }
 
@@ -88,6 +927,19 @@ pub fn connect(mut p: @stack, addr: Str, timeout_ms: i64) -> Result[TcpStream, N
         return Err(Failed)
     }
     let id = count(core::net_connect(mut p, addr, 0))?
+    Ok(TcpStream { handle: id })
+}
+
+pub fn connect_addr(mut p: @stack, addr: SocketAddr, timeout_ms: i64) -> Result[TcpStream, NetError] @p ! Async, Net, Alloc(p) {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(Failed)
+    }
+    pool scratch = StackPool::fixed(256)
+    let text = match addr.format(mut scratch) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let id = count(core::net_connect(mut p, text, 0))?
     Ok(TcpStream { handle: id })
 }
 
@@ -103,13 +955,54 @@ pub fn receive(mut stream: TcpStream, mut data: Bytes, timeout_ms: i64) -> Resul
     stream.receive(mut data, timeout_ms).await
 }
 
+pub fn peek(mut stream: TcpStream, mut data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    stream.peek(mut data, timeout_ms).await
+}
+
+pub fn shutdown(mut stream: TcpStream, mode: ShutdownMode) -> Result[bool, NetError] ! Net {
+    stream.shutdown(mode)
+}
+
+pub fn set_nodelay(mut stream: TcpStream, nodelay: bool) -> Result[bool, NetError] ! Net {
+    stream.set_nodelay(nodelay)
+}
+
 pub fn udp_bind(mut p: @stack, addr: Str) -> Result[UdpSocket, NetError] @p ! Net, Alloc(p) {
     let id = count(core::net_udp_bind(mut p, addr))?
     Ok(UdpSocket { handle: id })
 }
 
+pub fn udp_bind_with(mut p: @stack, addr: Str, opts: ListenOptions) -> Result[UdpSocket, NetError] @p ! Net, Alloc(p) {
+    let id = count(core::net_udp_bind_opts(mut p, addr, opts.flags))?
+    Ok(UdpSocket { handle: id })
+}
+
+pub fn udp_bind_addr(mut p: @stack, addr: SocketAddr) -> Result[UdpSocket, NetError] @p ! Net, Alloc(p) {
+    pool scratch = StackPool::fixed(256)
+    let text = match addr.format(mut scratch) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let id = count(core::net_udp_bind(mut p, text))?
+    Ok(UdpSocket { handle: id })
+}
+
+pub fn udp_bind_addr_with(mut p: @stack, addr: SocketAddr, opts: ListenOptions) -> Result[UdpSocket, NetError] @p ! Net, Alloc(p) {
+    pool scratch = StackPool::fixed(256)
+    let text = match addr.format(mut scratch) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let id = count(core::net_udp_bind_opts(mut p, text, opts.flags))?
+    Ok(UdpSocket { handle: id })
+}
+
 pub fn send_to(mut socket: UdpSocket, addr: Str, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
     socket.send_to(addr, data, timeout_ms).await
+}
+
+pub fn send_to_addr(mut socket: UdpSocket, addr: SocketAddr, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+    socket.send_to_addr(addr, data, timeout_ms).await
 }
 
 pub fn recv_from(mut socket: UdpSocket, mut data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
@@ -118,6 +1011,14 @@ pub fn recv_from(mut socket: UdpSocket, mut data: Bytes, timeout_ms: i64) -> Res
 
 pub fn listener_addr(listener: TcpListener, mut buf: Bytes) -> Result[i64, NetError] ! Net {
     listener.local_addr(mut buf)
+}
+
+pub fn stream_local_addr(stream: TcpStream, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+    stream.local_addr(mut buf)
+}
+
+pub fn stream_peer_addr(stream: TcpStream, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+    stream.peer_addr(mut buf)
 }
 
 pub fn udp_addr(socket: UdpSocket, mut buf: Bytes) -> Result[i64, NetError] ! Net {
@@ -144,62 +1045,85 @@ pub fn fail_next(addr: Str) -> bool ! Net {
     core::net_fault(addr, 0) == 0
 }
 
-@sim_test
-fn invalid_and_truncated_datagrams() ! Net, Async {
-    pool p = StackPool::fixed(256)
-    assert(match udp_bind(mut p, "invalid") {
-        Err(_) => true,
-        Ok(_) => false,
-    })
-    let mut rx = match udp_bind(mut p, "[::1]:4201") {
-        Ok(x) => x,
-        Err(_) => {
-            assert(false)
-            return
-        },
+pub fn sim_dns_set(host: Str, addr: IpAddr) -> Result[bool, NetError] ! Net {
+    pool scratch = StackPool::fixed(160)
+    let text = match addr.format(mut scratch) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
     }
-    let mut tx = match udp_bind(mut p, "[::1]:0") {
-        Ok(x) => x,
-        Err(_) => {
-            assert(false)
-            return
-        },
+    let _ = count(core::net_resolve_host(host, 0))?
+    let _ = count(core::net_sim_dns(text, 0))?
+    Ok(true)
+}
+
+pub fn sim_dns_add(host: Str, addr: IpAddr) -> Result[bool, NetError] ! Net {
+    pool scratch = StackPool::fixed(160)
+    let text = match addr.format(mut scratch) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
     }
-    assert(match udp_bind(mut p, "[::1]:4201") {
-        Err(_) => true,
-        Ok(_) => false,
-    })
-    let data = match Bytes::try_alloc(mut p, 4, 52) {
-        Ok(b) => b,
-        Err(_) => {
-            assert(false)
-            return
-        },
+    let _ = count(core::net_resolve_host(host, 0))?
+    let _ = count(core::net_sim_dns(text, 1))?
+    Ok(true)
+}
+
+pub fn sim_dns_clear(host: Str) -> Result[bool, NetError] ! Net {
+    let _ = count(core::net_resolve_host(host, 0))?
+    let _ = count(core::net_sim_dns("", 2))?
+    Ok(true)
+}
+
+pub fn sim_dns_timeout(host: Str) -> Result[bool, NetError] ! Net {
+    let _ = count(core::net_resolve_host(host, 0))?
+    let _ = count(core::net_sim_dns("", 3))?
+    Ok(true)
+}
+
+fn decode_resolved_addr(raw: Bytes, off: i64) -> Option[SocketAddr] {
+    let family = core::octet(raw, off)
+    let port = bytes::read_u16_be(raw, off + 2)?
+    let sid = bytes::read_u32_be(raw, off + 4)?
+    if family == 4 {
+        let bits = bytes::read_u32_be(raw, off + 20)?
+        return Some(SocketV4(Ipv4Addr { bits: bits }, port))
     }
-    let mut buf = match Bytes::try_alloc(mut p, 1, 0) {
-        Ok(b) => b,
-        Err(_) => {
-            assert(false)
-            return
-        },
+    if family == 6 {
+        let hi = bytes::read_u64_be(raw, off + 8)?
+        let lo = bytes::read_u64_be(raw, off + 16)?
+        return Some(SocketV6(Ipv6Addr { hi: hi, lo: lo }, port, sid))
     }
-    assert_eq(match send_to(mut tx, "[::1]:4201", data, 0).await {
-        Ok(n) => n,
-        Err(_) => -1,
-    }, 4)
-    assert_eq(match recv_from(mut rx, mut buf, 0).await {
-        Ok(n) => n,
-        Err(_) => -1,
-    }, 1)
-    assert_eq(core::octet(buf, 0), 52)
-    assert(match sender_addr(rx, mut buf) {
-        Err(_) => true,
-        Ok(_) => false,
-    })
-    assert(match recv_from(mut rx, mut buf, 0).await {
-        Err(TimedOut) => true,
-        _ => false,
-    })
+    None
+}
+
+/// Resolve a hostname or IP literal to IPv6 (AAAA) and IPv4 (A) socket addresses.
+pub fn resolve(mut p: @stack, host: Str, port: u16, timeout_ms: i64) -> Result[Slice[SocketAddr], NetError] @p ! Async, Net, Alloc(p) {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(InvalidInput)
+    }
+    let _ = count(core::net_resolve_host(host, port as i64))?
+    pool scratch = StackPool::fixed(2048)
+    let mut raw = match Bytes::try_alloc(mut scratch, 1536, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let n = transferred(core::net_resolve(mut raw, 0), raw.len)?
+    if n == 0 || n % 24 != 0 {
+        return Err(Failed)
+    }
+    let count_addrs = n / 24
+    let default_addr = SocketV4(ipv4_unspecified(), 0 as u16)
+    let mut out = match p.try_alloc_slice[SocketAddr](count_addrs, default_addr) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    for i in 0..count_addrs {
+        let sa = match decode_resolved_addr(raw, i * 24) {
+            Some(v) => v,
+            None => return Err(Failed),
+        }
+        let _ = core::set(mut out, i, sa)
+    }
+    Ok(out)
 }
 
 fn send_once(handle: i64, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
@@ -262,6 +1186,10 @@ impl TcpListener {
         transferred(core::net_local(mut buf, self.handle), buf.len)
     }
 
+    pub fn local_socket_addr(self) -> Result[SocketAddr, NetError] ! Net {
+        parse_endpoint_bytes(self.handle, false)
+    }
+
     pub fn close(move self) -> bool ! Net {
         core::net_close("", self.handle) == 0
     }
@@ -281,6 +1209,44 @@ impl TcpStream {
             return Err(Failed)
         }
         transferred(core::net_recv(mut buf, self.handle), buf.len)
+    }
+
+    pub fn peek(mut self, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        if core::net_timeout("", timeout_ms) < 0 {
+            return Err(Failed)
+        }
+        transferred(core::net_peek(mut buf, self.handle), buf.len)
+    }
+
+    pub fn local_addr(self, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+        transferred(core::net_local(mut buf, self.handle), buf.len)
+    }
+
+    pub fn peer_addr(self, mut buf: Bytes) -> Result[i64, NetError] ! Net {
+        transferred(core::net_peer(mut buf, self.handle), buf.len)
+    }
+
+    pub fn local_socket_addr(self) -> Result[SocketAddr, NetError] ! Net {
+        parse_endpoint_bytes(self.handle, false)
+    }
+
+    pub fn peer_socket_addr(self) -> Result[SocketAddr, NetError] ! Net {
+        parse_endpoint_bytes(self.handle, true)
+    }
+
+    pub fn shutdown(mut self, mode: ShutdownMode) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_shutdown(self.handle, shutdown_code(mode)))?
+        Ok(true)
+    }
+
+    pub fn set_nodelay(mut self, nodelay: bool) -> Result[bool, NetError] ! Net {
+        let flag = if nodelay {
+            1
+        } else {
+            0
+        }
+        let _ = count(core::net_set_nodelay(self.handle, flag))?
+        Ok(true)
     }
 
     pub fn receive_exact(mut self, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
@@ -310,28 +1276,52 @@ impl TcpStream {
             Ok(v) => v,
             Err(_) => return Err(NetPoolFull),
         }
-        for i in 0..max_bytes {
-            let mut next = match core::view(buf, i, i + 1) {
+        let mut have = 0
+        while have < max_bytes {
+            let mut tail = match core::view(buf, have, max_bytes) {
                 Some(v) => v,
                 None => return Err(Failed),
             }
-            let n = self.receive(mut next, timeout_ms).await?
+            let n = self.peek(mut tail, timeout_ms).await?
             if n == 0 {
                 return Err(Failed)
             }
-            let end = i + 1
-            if end >= delim.len && core::octet(buf, i) == core::octet(delim, delim.len - 1) {
-                let tail = match core::view(buf, end - delim.len, end) {
+            let total = have + n
+            let scan_start = if have >= delim.len - 1 {
+                have - (delim.len - 1)
+            } else {
+                0
+            }
+            let mut found_end = -1
+            let mut pos = scan_start
+            while pos + delim.len <= total {
+                let candidate = match core::view(buf, pos, pos + delim.len) {
                     Some(v) => v,
                     None => return Err(Failed),
                 }
-                if tail.eq(delim) {
-                    return match core::view(buf, 0, end) {
-                        Some(v) => Ok(v),
-                        None => Err(Failed),
-                    }
+                if candidate.eq(delim) {
+                    found_end = pos + delim.len
+                    break
+                }
+                pos += 1
+            }
+            if found_end >= 0 {
+                let mut take = match core::view(buf, have, found_end) {
+                    Some(v) => v,
+                    None => return Err(Failed),
+                }
+                let _ = self.receive_exact(mut take, timeout_ms).await?
+                return match core::view(buf, 0, found_end) {
+                    Some(v) => Ok(v),
+                    None => Err(Failed),
                 }
             }
+            let mut take = match core::view(buf, have, total) {
+                Some(v) => v,
+                None => return Err(Failed),
+            }
+            let _ = self.receive_exact(mut take, timeout_ms).await?
+            have = total
         }
         Err(Failed)
     }
@@ -377,6 +1367,15 @@ impl UdpSocket {
         transferred(core::net_send_to(data, self.handle), data.len)
     }
 
+    pub fn send_to_addr(mut self, addr: SocketAddr, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        pool scratch = StackPool::fixed(256)
+        let text = match addr.format(mut scratch) {
+            Ok(s) => s,
+            Err(_) => return Err(NetPoolFull),
+        }
+        self.send_to(text, data, timeout_ms).await
+    }
+
     pub fn recv_from(mut self, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
         if core::net_timeout("", timeout_ms) < 0 {
             return Err(Failed)
@@ -388,13 +1387,271 @@ impl UdpSocket {
         transferred(core::net_local(mut buf, self.handle), buf.len)
     }
 
+    pub fn local_socket_addr(self) -> Result[SocketAddr, NetError] ! Net {
+        parse_endpoint_bytes(self.handle, false)
+    }
+
     pub fn sender_addr(self, mut buf: Bytes) -> Result[i64, NetError] ! Net {
         transferred(core::net_peer(mut buf, self.handle), buf.len)
+    }
+
+    pub fn sender_socket_addr(self) -> Result[SocketAddr, NetError] ! Net {
+        parse_endpoint_bytes(self.handle, true)
     }
 
     pub fn close(move self) -> bool ! Net {
         core::net_close("", self.handle) == 0
     }
+}
+
+@test
+fn ipv4_and_ipv6_rfc_parse_format_and_predicates() {
+    pool p = StackPool::fixed(2048)
+    // IPv4 parse, predicates, mapped IPv6, format
+    let lo4 = match parse_ipv4("127.0.0.1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(lo4.eq(ipv4_localhost()))
+    assert(lo4.is_loopback())
+    assert(!lo4.is_unspecified())
+    assert(!lo4.is_private())
+    assert(!lo4.is_multicast())
+    assert(ipv4_unspecified().is_unspecified())
+    assert(ipv4(10 as u8, 1 as u8, 2 as u8, 3 as u8).is_private())
+    assert(ipv4(172 as u8, 16 as u8, 0 as u8, 1 as u8).is_private())
+    assert(!ipv4(172 as u8, 32 as u8, 0 as u8, 1 as u8).is_private())
+    assert(ipv4(192 as u8, 168 as u8, 1 as u8, 1 as u8).is_private())
+    assert(ipv4(224 as u8, 0 as u8, 0 as u8, 251 as u8).is_multicast())
+    assert(ipv4(169 as u8, 254 as u8, 1 as u8, 1 as u8).is_link_local())
+    assert(match parse_ipv4("01.2.3.4") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_ipv4("256.0.0.1") {
+        None => true,
+        Some(_) => false,
+    })
+    let lo4_s = match lo4.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(lo4_s.eq("127.0.0.1"))
+    // IPv6 RFC 4291 parsing & RFC 5952 canonical formatting
+    let v6_lo = match parse_ipv6("::1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_lo.eq(ipv6_localhost()))
+    assert(v6_lo.is_loopback())
+    assert(!v6_lo.is_unspecified())
+    let v6_doc = match parse_ipv6("2001:0DB8:0000:0000:0000:0000:0000:0001") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let v6_doc_s = match v6_doc.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_doc_s.eq("2001:db8::1"))
+    // RFC 5952 tie-break (leftmost) and never compress single 0
+    let v6_tie = match parse_ipv6("2001:db8:0:0:1:0:0:1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let v6_tie_s = match v6_tie.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_tie_s.eq("2001:db8::1:0:0:1"))
+    let v6_single = match parse_ipv6("2001:db8:0:1:1:1:1:1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let v6_single_s = match v6_single.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_single_s.eq("2001:db8:0:1:1:1:1:1"))
+    // IPv4-mapped IPv6
+    let v6_mapped = match parse_ipv6("::ffff:192.0.2.1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let v4_unmapped = match v6_mapped.to_ipv4_mapped() {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(v4_unmapped.eq(ipv4(192 as u8, 0 as u8, 2 as u8, 1 as u8)))
+    let v6_mapped_s = match v6_mapped.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_mapped_s.eq("::ffff:192.0.2.1"))
+    // Predicates: link-local, unique-local, multicast
+    let v6_ll = match parse_ipv6("fe80::1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_ll.is_link_local())
+    assert(!v6_ll.is_unique_local())
+    let v6_ula = match parse_ipv6("fd12:3456::1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_ula.is_unique_local())
+    let v6_mc = match parse_ipv6("ff02::1") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_mc.is_multicast())
+    // Malformed IPv6 rejections
+    assert(match parse_ipv6("2001::db8::1") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_ipv6("12345::1") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_ipv6("2001:db8::g") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_ipv6("1:2:3:4:5:6:7") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_ipv6("1:2:3:4:5:6:7:8:9") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_ipv6(":1:2:3:4:5:6:7") {
+        None => true,
+        Some(_) => false,
+    })
+    // SocketAddr with scope_id round-trip
+    let sa = match parse_socket_addr_literal("[fe80::1%3]:8080") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(sa.is_ipv6())
+    assert_eq(sa.port() as i64, 8080)
+    assert_eq(sa.scope_id() as i64, 3)
+    let sa_s = match sa.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(sa_s.eq("[fe80::1%3]:8080"))
+}
+
+@sim_test
+fn invalid_and_truncated_datagrams() ! Net, Async {
+    pool p = StackPool::fixed(256)
+    assert(match udp_bind(mut p, "invalid") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    let mut rx = match udp_bind(mut p, "[::1]:4201") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut tx = match udp_bind(mut p, "[::1]:0") {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match udp_bind(mut p, "[::1]:4201") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    let data = match Bytes::try_alloc(mut p, 4, 52) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 1, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match send_to(mut tx, "[::1]:4201", data, 0).await {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 4)
+    assert_eq(match recv_from(mut rx, mut buf, 0).await {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 1)
+    assert_eq(core::octet(buf, 0), 52)
+    assert(match sender_addr(rx, mut buf) {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    assert(match recv_from(mut rx, mut buf, 0).await {
+        Err(TimedOut) => true,
+        _ => false,
+    })
 }
 
 fn framed_transfer() -> Result[bool, NetError] ! Async, Net {
@@ -474,4 +1731,67 @@ fn net_error_kinds_are_distinct() ! Async, Net {
         },
     })
     assert(listener.close())
+}
+
+fn sim_ipv6_dns_dual_stack_and_half_close_inner() -> Result[bool, NetError] ! Async, Net {
+    pool p = StackPool::fixed(4096)
+    // Mocked dual-stack DNS lookup (AAAA + A) + timeout + NXDOMAIN
+    let _ = sim_dns_set("api.internal", IpV6(ipv6_localhost()))?
+    let _ = sim_dns_add("api.internal", IpV4(ipv4_localhost()))?
+    let addrs = resolve(mut p, "api.internal", 4401 as u16, 10).await?
+    assert_eq(addrs.len, 2)
+    assert(addrs[0].is_ipv6())
+    assert(addrs[1].is_ipv4())
+    // Dual-stack listener accepts IPv4 client
+    let opts = listen_options().set_only_v6(false).set_reuse_addr(true)
+    let mut listener = listen_addr_with(mut p, socket_addr_v6(ipv6_unspecified(), 4401 as u16, 0 as u32), opts)?
+    let mut client = connect_addr(mut p, addrs[1], 10).await?
+    let mut server = listener.accept(mut p, 10).await?
+    // local_socket_addr / peer_socket_addr on TcpStream
+    let c_peer = client.peer_socket_addr()?
+    assert(c_peer.is_ipv4())
+    assert_eq(c_peer.port() as i64, 4401)
+    let s_peer = server.peer_socket_addr()?
+    assert(s_peer.is_ipv6())
+    // set_nodelay + shutdown(Write) half-close
+    let _ = client.set_nodelay(true)?
+    assert_eq(client.send_text("ping\r\nrest", 10).await?, 10)
+    let delim = match Bytes::from_str(mut p, "\r\n") {
+        Ok(v) => v,
+        Err(_) => return Err(Failed),
+    }
+    let line = server.read_until(mut p, delim, 64, 10).await?
+    assert_eq(line.len, 6)
+    let mut rest = match Bytes::try_alloc(mut p, 4, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(Failed),
+    }
+    assert_eq(server.receive_exact(mut rest, 10).await?, 4)
+    let _ = client.shutdown(Write)?
+    assert_eq(server.receive(mut rest, 10).await?, 0)
+    assert_eq(server.send_text("ok", 10).await?, 2)
+    let mut ack = match Bytes::try_alloc(mut p, 2, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(Failed),
+    }
+    assert_eq(client.receive_exact(mut ack, 10).await?, 2)
+    let _ = sim_dns_timeout("slow.internal")?
+    assert(match resolve(mut p, "slow.internal", 80 as u16, 15).await {
+        Err(TimedOut) => true,
+        _ => false,
+    })
+    let _ = sim_dns_clear("api.internal")?
+    assert(match resolve(mut p, "api.internal", 4401 as u16, 10).await {
+        Err(AddrNotAvailable) => true,
+        _ => false,
+    })
+    Ok(client.close() && server.close() && listener.close())
+}
+
+@sim_test
+fn sim_ipv6_dns_dual_stack_and_half_close() ! Async, Net {
+    assert(match sim_ipv6_dns_dual_stack_and_half_close_inner().await {
+        Ok(v) => v,
+        Err(_) => false,
+    })
 }

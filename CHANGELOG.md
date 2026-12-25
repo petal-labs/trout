@@ -2,6 +2,12 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Expanded `std::net`, `std::tls`, and `trout-runtime` with typed IPv4/IPv6 addressing, zone IDs, async/mockable DNS resolution, socket options, half-close, stream inspection, dual-stack virtual sockets, and peek-buffered `read_until` while preserving 100% backwards compatibility and keeping `trout-rt-abi` at its 350-line cap: (#110)
+  - Added typed `Ipv4Addr`, `Ipv6Addr`, `IpAddr` (`IpV4`/`IpV6`), and `SocketAddr` (`SocketV4`/`SocketV6` with `scope_id: u32`) with pure-Trout RFC 4291 parsing, RFC 5952 canonical compressed formatting, IPv4-mapped IPv6 conversion, classification predicates, RFC 6874 `%zone_id` parsing/formatting + native `if_nametoindex` resolution (`resolve_scope_id`, `parse_socket_addr`), and typed `listen_addr`, `connect_addr`, `udp_bind_addr`, and `send_to_addr` helpers.
+  - Added async DNS resolution (`net::resolve`) returning AAAA/A `Slice[SocketAddr]` on native hosts (with timeout bounding) and deterministic `@sim_test` DNS controls (`sim_dns_set`, `sim_dns_add`, `sim_dns_clear`, `sim_dns_timeout`).
+  - Added `ListenOptions` (`set_only_v6` for `IPV6_V6ONLY` dual-stack `[::]:port` and `set_reuse_addr` for `SO_REUSEADDR` via `socket2` on native hosts and dual-stack `VirtualSocket` matching in `@sim_test`), `ShutdownMode` (`Read`/`Write`/`Both`) and `TcpStream::shutdown`, `TcpStream::set_nodelay` / `TlsStream::set_nodelay`, `local_addr`/`peer_addr` on `TcpStream` and `TlsStream` (plus typed `local_socket_addr`/`peer_socket_addr`), and IPv6-capable `compiled_abi::os_addr`.
+  - Replaced `TcpStream::read_until`'s 1-byte-per-syscall loop with `TcpStream::peek`-based (`MSG_PEEK` / `VirtualSocket::peek`) framing that reads multi-kilobyte frames in minimal syscalls while preserving exact trailing-byte semantics.
+
 - Expanded `std::fs` and `trout-runtime` (`OsRuntime`, WASI Preview 1, and deterministic `VirtualFs` in `@sim_test`) with full systems filesystem operations while preserving 100% backwards compatibility and keeping `trout-rt-abi` within its 350-line cap: (#109)
   - Added `fs::OpenOptions` (`read`, `write`, `append`, `create`, `create_new`, `truncate`), `fs::open_options()`, and `fs::open_with` supporting `O_RDWR` and atomic `O_EXCL` creation (`FsError::AlreadyExists`).
   - Added random-access, durability, and sizing operations on `File` (and free-function equivalents): `tell`, cursor-preserving `read_at` (`pread`) and `write_at` (`pwrite`), `sync_all` (`fsync`), `sync_data` (`fdatasync`), `set_len` (`ftruncate`), `metadata` (`fstat`), and `close`.

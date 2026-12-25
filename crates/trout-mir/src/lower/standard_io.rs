@@ -165,13 +165,13 @@ impl FnLowerer<'_> {
                 ty: ResolvedTy::Int(IntKind::I64),
             });
         }
-        if op == Op::FileSetLen {
-            let [handle, size] = args else {
-                return Err(err("core::fs_set_len expects (handle, size)"));
+        if matches!(op, Op::FileSetLen | Op::NetShutdown | Op::NetSetNodelay) {
+            let [handle, val] = args else {
+                return Err(err("runtime integer option op expects (handle, value)"));
             };
             let handle = self.int_expr(&handle.expr)?;
-            let size = self.int_expr(&size.expr)?;
-            let slot = self.fresh_local("set_len_arg", MirType::PtrI64);
+            let val = self.int_expr(&val.expr)?;
+            let slot = self.fresh_local("opt_arg", MirType::PtrI64);
             self.emit(MirStmt::StackAllocWords {
                 dst: slot.clone(),
                 words: 1,
@@ -179,11 +179,11 @@ impl FnLowerer<'_> {
             self.emit(MirStmt::StoreI64 {
                 base: slot.clone(),
                 idx: C(0),
-                val: size,
+                val,
                 bounds_proven: true,
             });
             return Ok(LoweredVal::Scalar {
-                op: self.call_buffer(Op::FileSetLen, slot, C(8), handle, C(0)),
+                op: self.call_buffer(op, slot, C(8), handle, C(0)),
                 ty: ResolvedTy::Int(IntKind::I64),
             });
         }
@@ -254,6 +254,8 @@ impl FnLowerer<'_> {
             ) => (b, C(0), self.resource_owner(p)?),
             (
                 Op::FileOpenWith
+                | Op::NetListenOpts
+                | Op::NetUdpBindOpts
                 | Op::NetAccept
                 | Op::NetConnect
                 | Op::TlsSystem

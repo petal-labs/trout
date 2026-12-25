@@ -29,7 +29,11 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         "core::net_tls_key_file" => &["Net", "FS", "Rand"],
         "core::net_tls_name" | "core::net_tls_key" => &["Net", "Rand"],
         "core::net_tls_connect" | "core::net_tls_accept" => &["Async", "Net", "Rand", "Clock"],
-        "core::net_tls_send" | "core::net_tls_recv" | "core::net_tls_close" => &["Async", "Net"],
+        "core::net_tls_send"
+        | "core::net_tls_recv"
+        | "core::net_tls_close"
+        | "core::net_peek"
+        | "core::net_resolve" => &["Async", "Net"],
         "core::clock_sleep" => &["Clock", "Async"],
         "println" => &["IO"],
         n if n.starts_with("core::clock_") => &["Clock"],

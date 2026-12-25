@@ -1265,6 +1265,15 @@ pub enum Op {
     DirOpen,
     DirNext,
     DirClose,
+    NetListenOpts,
+    NetUdpBindOpts,
+    NetShutdown,
+    NetSetNodelay,
+    NetPeek,
+    NetResolveHost,
+    NetResolve,
+    NetSimDns,
+    NetScopeId,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -1337,7 +1346,23 @@ impl Op {
         }
     }
 
+    const NET_EXT_OPS: &[Self] = &[
+        Self::NetListenOpts,
+        Self::NetUdpBindOpts,
+        Self::NetShutdown,
+        Self::NetSetNodelay,
+        Self::NetPeek,
+        Self::NetResolveHost,
+        Self::NetResolve,
+        Self::NetSimDns,
+        Self::NetScopeId,
+    ];
+
     fn service(op: i64) -> Option<Self> {
+        if op >= Self::NetListenOpts as i64 {
+            let index = usize::try_from(op - Self::NetListenOpts as i64).ok()?;
+            return Self::NET_EXT_OPS.get(index).copied();
+        }
         if op >= Self::TlsSystem as i64 {
             let index = usize::try_from(op - Self::TlsSystem as i64).ok()?;
             return Self::TLS_OPS.get(index).map(|x| x.0);
@@ -1379,12 +1404,17 @@ impl Op {
         }
         Some(match s {
             "core::net_listen" => Self::NetListen,
+            "core::net_listen_opts" => Self::NetListenOpts,
             "core::net_connect" => Self::NetConnect,
             "core::net_accept" => Self::NetAccept,
             "core::net_send" => Self::NetSend,
             "core::net_recv" => Self::NetRecv,
+            "core::net_peek" => Self::NetPeek,
+            "core::net_shutdown" => Self::NetShutdown,
+            "core::net_set_nodelay" => Self::NetSetNodelay,
             "core::net_close" => Self::NetClose,
             "core::net_udp_bind" => Self::NetUdpBind,
+            "core::net_udp_bind_opts" => Self::NetUdpBindOpts,
             "core::net_target" => Self::NetTarget,
             "core::net_send_to" => Self::NetSendTo,
             "core::net_recv_from" => Self::NetRecvFrom,
@@ -1392,6 +1422,10 @@ impl Op {
             "core::net_peer" => Self::NetPeer,
             "core::net_timeout" => Self::NetTimeout,
             "core::net_fault" => Self::NetFault,
+            "core::net_resolve_host" => Self::NetResolveHost,
+            "core::net_resolve" => Self::NetResolve,
+            "core::net_sim_dns" => Self::NetSimDns,
+            "core::net_scope_id" => Self::NetScopeId,
             "core::clock_now" => Self::ClockNow,
             "core::clock_sleep" => Self::ClockSleep,
             "core::rand_fill" => Self::RandFill,
@@ -1446,8 +1480,10 @@ impl Op {
                 | Self::NetConnect
                 | Self::NetSend
                 | Self::NetRecv
+                | Self::NetPeek
                 | Self::NetSendTo
                 | Self::NetRecvFrom
+                | Self::NetResolve
                 | Self::TlsConnect
                 | Self::TlsSend
                 | Self::TlsRecv
@@ -1468,9 +1504,11 @@ impl Op {
                 | Self::TlsRecv
                 | Self::TlsPeerIdentity
                 | Self::NetRecv
+                | Self::NetPeek
                 | Self::NetRecvFrom
                 | Self::NetLocal
                 | Self::NetPeer
+                | Self::NetResolve
                 | Self::Stdin
                 | Self::Arg
                 | Self::CurrentDir

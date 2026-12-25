@@ -155,17 +155,14 @@ pub fn sim(
         .into()
 }
 #[cfg(not(target_family = "wasm"))]
-pub fn os(
+pub fn os_addr(
     pool_bytes: usize,
-    ipv4: u32,
-    port: u16,
+    addr: std::net::SocketAddr,
     deadline_ms: u32,
     step: impl FnMut(i64, i64, i64) -> [i64; 5],
 ) -> ScopeResult {
     use crate::OsRuntime;
-    use std::net::{Ipv4Addr, SocketAddr};
     use std::time::Duration;
-    let addr = SocketAddr::from((Ipv4Addr::from(ipv4), port));
     OsRuntime::new(addr)
         .drive_compiled_scope_os(
             Duration::from_millis(deadline_ms.into()),
@@ -177,14 +174,29 @@ pub fn os(
 }
 
 #[cfg(target_family = "wasm")]
-pub fn os(
+pub fn os_addr(
     _pool_bytes: usize,
-    _ipv4: u32,
-    _port: u16,
+    _addr: std::net::SocketAddr,
     _deadline_ms: u32,
     _step: impl FnMut(i64, i64, i64) -> [i64; 5],
 ) -> ScopeResult {
     ScopeResult::INVALID
+}
+
+pub fn os(
+    pool_bytes: usize,
+    ipv4: u32,
+    port: u16,
+    deadline_ms: u32,
+    step: impl FnMut(i64, i64, i64) -> [i64; 5],
+) -> ScopeResult {
+    use std::net::{Ipv4Addr, SocketAddr};
+    os_addr(
+        pool_bytes,
+        SocketAddr::from((Ipv4Addr::from(ipv4), port)),
+        deadline_ms,
+        step,
+    )
 }
 
 #[cfg(test)]
