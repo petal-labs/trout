@@ -165,9 +165,64 @@ impl FnLowerer<'_> {
                 ty: ResolvedTy::Int(IntKind::I64),
             });
         }
+        if op == Op::FileSetLen {
+            let [handle, size] = args else {
+                return Err(err("core::fs_set_len expects (handle, size)"));
+            };
+            let handle = self.int_expr(&handle.expr)?;
+            let size = self.int_expr(&size.expr)?;
+            let slot = self.fresh_local("set_len_arg", MirType::PtrI64);
+            self.emit(MirStmt::StackAllocWords {
+                dst: slot.clone(),
+                words: 1,
+            });
+            self.emit(MirStmt::StoreI64 {
+                base: slot.clone(),
+                idx: C(0),
+                val: size,
+                bounds_proven: true,
+            });
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(Op::FileSetLen, slot, C(8), handle, C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
+        if matches!(op, Op::FileReadAt | Op::FileWriteAt) {
+            let [handle, offset, buf] = args else {
+                return Err(err(
+                    "core::fs_read_at/write_at expects (handle, offset, buf)",
+                ));
+            };
+            let handle = self.int_expr(&handle.expr)?;
+            let offset = self.int_expr(&offset.expr)?;
+            let (ty, ptr, len, _) = self.view_parts(&buf.expr)?;
+            if op.writes() {
+                if buf.mode != ParamMode::Mut || ty != ResolvedTy::Bytes {
+                    return Err(err("runtime destination requires mut Bytes"));
+                }
+            } else if !matches!(ty, ResolvedTy::Bytes | ResolvedTy::Str) {
+                return Err(err("runtime input requires Str or Bytes"));
+            }
+            self.call_buffer(Op::FileOffset, ptr.clone(), C(0), offset, C(0));
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(op, ptr, len, handle, C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
         let mut path = None;
         let (buf, arg, owner) = match (op, args) {
-            (Op::FileRename | Op::FileReadDir, [first, second]) => {
+            (
+                Op::FileRename
+                | Op::FileReadDir
+                | Op::FileMetadata
+                | Op::FileSymlinkMetadata
+                | Op::FileSymlink
+                | Op::FileHardLink
+                | Op::FileReadLink
+                | Op::FileCanonicalize
+                | Op::FileCopy,
+                [first, second],
+            ) => {
                 let (ty, ptr, len, _) = self.view_parts(&first.expr)?;
                 if ty != ResolvedTy::Str {
                     return Err(err("filesystem path requires Str"));
@@ -179,23 +234,27 @@ impl FnLowerer<'_> {
                 Op::FileExists
                 | Op::FileIsFile
                 | Op::FileIsDir
+                | Op::FileIsSymlink
                 | Op::FileMkdir
                 | Op::FileMkdirAll
                 | Op::FileRemoveFile
-                | Op::FileRemoveDir,
+                | Op::FileRemoveDir
+                | Op::FileRemoveDirAll,
                 [b],
             ) => (b, C(0), C(0)),
             (
                 Op::FileOpen
                 | Op::FileCreate
                 | Op::FileAppend
+                | Op::DirOpen
                 | Op::NetListen
                 | Op::NetUdpBind
                 | Op::Sha256Init,
                 [p, b],
             ) => (b, C(0), self.resource_owner(p)?),
             (
-                Op::NetAccept
+                Op::FileOpenWith
+                | Op::NetAccept
                 | Op::NetConnect
                 | Op::TlsSystem
                 | Op::TlsRoot

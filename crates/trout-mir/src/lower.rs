@@ -4057,7 +4057,12 @@ impl<'a> FnLowerer<'a> {
                 };
                 let ptr = if mutable && temporary.is_none() && normalized_recv_ty.is_aggregate() {
                     let (base, offset, _) = self.resolve_field_lvalue(recv_expr)?;
-                    if self.index.contains_view(&normalized_recv_ty) {
+                    if self.index.contains_view(&normalized_recv_ty)
+                        && !matches!(
+                            &normalized_recv_ty,
+                            ResolvedTy::Struct { name, .. } if trout_check::linear_handle(name)
+                        )
+                    {
                         receiver_slot = Some(self.regions.slots.get(&base).copied().unwrap_or(0));
                     }
                     self.ptr_offset(&base, MirOperand::ConstI64((offset * 8) as i64))
