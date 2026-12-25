@@ -50,7 +50,7 @@ pub struct TroutDb {
     sources: BTreeMap<String, String>,
     source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
-    proof_cache: BTreeMap<String, ProofStatus>,     // proof_key -> status
+    proof_cache: BTreeMap<String, (ProofStatus, String)>, // proof_key -> (status, obligations)
     layout_cache: BTreeMap<String, (String, AsyncFrameLayout)>, // fn_name -> (layout_dep_hash, layout)
     disk_cache_dir: Option<PathBuf>,
     pub policy: VerifierPolicy,
@@ -238,22 +238,24 @@ impl TroutDb {
         F: FnOnce() -> ProofStatus,
     {
         let key = self.proof_graph_key(fn_symbol, own_body_canonical, callee_specs);
-        if let Some(cached) = self.proof_cache.get(&key) {
+        if let Some((cached, _)) = self.proof_cache.get(&key) {
             self.metrics.proof_cache_hits += 1;
             return cached.clone();
         }
-        if let Some(disk_status) = self.load_disk_proof(&key) {
+        if let Some((disk_status, obligations)) = self.load_disk_proof(&key) {
             self.metrics.proof_cache_hits += 1;
             self.metrics.disk_proof_hits += 1;
-            self.proof_cache.insert(key, disk_status.clone());
+            self.proof_cache
+                .insert(key, (disk_status.clone(), obligations));
             return disk_status;
         }
         self.metrics.proof_cache_misses += 1;
         let status = compute();
-        if status.is_proven() && self.store_disk_proof(&key, &status) {
+        if status.is_proven() && self.store_disk_proof(&key, &status, "") {
             self.metrics.disk_proof_writes += 1;
         }
-        self.proof_cache.insert(key, status.clone());
+        self.proof_cache
+            .insert(key, (status.clone(), String::new()));
         status
     }
 
@@ -353,44 +355,48 @@ impl TroutDb {
         format!("sha256:{}", h.finalize_hex())
     }
 
-    /// Loads a cached `Proven` verdict for `(symbol, spec_closure_hash, workspace_fingerprint)` if present and authentic.
+    /// Loads a cached `Proven` verdict for `(symbol, spec_closure_hash, workspace_fingerprint)`
+    /// if present and authentic, with the obligations text it was stored with.
     pub fn load_cached_verified_symbol(
         &mut self,
         symbol: &str,
         spec_closure_hash: &str,
         workspace_fp: &str,
-    ) -> Option<ProofStatus> {
+    ) -> Option<(ProofStatus, String)> {
         let key = Self::symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
         if let Some(cached) = self.proof_cache.get(&key) {
             self.metrics.proof_cache_hits += 1;
             return Some(cached.clone());
         }
-        if let Some(disk_status) = self.load_disk_proof(&key) {
+        if let Some(entry) = self.load_disk_proof(&key) {
             self.metrics.proof_cache_hits += 1;
             self.metrics.disk_proof_hits += 1;
-            self.proof_cache.insert(key, disk_status.clone());
-            return Some(disk_status);
+            self.proof_cache.insert(key, entry.clone());
+            return Some(entry);
         }
         None
     }
 
-    /// Persists a verified `ProofStatus::Proven` verdict for `(symbol, spec_closure_hash, workspace_fingerprint)`.
+    /// Persists a verified `ProofStatus::Proven` verdict for `(symbol, spec_closure_hash,
+    /// workspace_fingerprint)` with its `obligations` text, which the cache keeps verbatim.
     pub fn store_cached_verified_symbol(
         &mut self,
         symbol: &str,
         spec_closure_hash: &str,
         workspace_fp: &str,
         status: &ProofStatus,
+        obligations: &str,
     ) {
         if !status.is_proven() {
             return;
         }
         let key = Self::symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
         self.metrics.proof_cache_misses += 1;
-        if self.store_disk_proof(&key, status) {
+        if self.store_disk_proof(&key, status, obligations) {
             self.metrics.disk_proof_writes += 1;
         }
-        self.proof_cache.insert(key, status.clone());
+        self.proof_cache
+            .insert(key, (status.clone(), obligations.to_string()));
     }
 
     fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
@@ -403,8 +409,10 @@ impl TroutDb {
         // carry either fix's flaw, and spec-impl members are now named `Type::Spec::name`,
         // so v6 reuses no v5 verdict. v7: the verifier now resolves bare names and partial
         // paths through the resolver it shares with the checker and lowering, so a v6
-        // verdict may have lent a callee contract that no longer applies.
-        h.update(b"trout-sym-proof-v7\0");
+        // verdict may have lent a callee contract that no longer applies. v8: an entry keeps
+        // its obligations with their evidence, and a symbol with a bundle-proven obligation
+        // is never stored; a v7 entry has no obligations and may hold a bundled verdict.
+        h.update(b"trout-sym-proof-v8\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());
@@ -415,9 +423,15 @@ impl TroutDb {
         format!("sha256:{}", h.finalize_hex())
     }
 
-    fn proof_entry_mac(key: &str, tier: &str, cert_hash: &str, cache_key: &str) -> String {
+    fn proof_entry_mac(
+        key: &str,
+        tier: &str,
+        cert_hash: &str,
+        cache_key: &str,
+        obligations_hex: &str,
+    ) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-proof-entry-mac-v1\0");
+        h.update(b"trout-proof-entry-mac-v2\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(key.as_bytes());
@@ -427,10 +441,13 @@ impl TroutDb {
         h.update(cert_hash.as_bytes());
         h.update(b"\0");
         h.update(cache_key.as_bytes());
+        h.update(b"\0");
+        h.update(obligations_hex.as_bytes());
         format!("sha256:{}", h.finalize_hex())
     }
 
-    fn load_disk_proof(&self, key: &str) -> Option<ProofStatus> {
+    /// Reads an authentic disk proof entry: its verdict and obligations text.
+    fn load_disk_proof(&self, key: &str) -> Option<(ProofStatus, String)> {
         let dir = self.disk_cache_dir.as_ref()?;
         let hex = key.strip_prefix("sha256:").unwrap_or(key);
         let path = dir.join("proofs").join(format!("{hex}.proof"));
@@ -441,6 +458,7 @@ impl TroutDb {
         let mut cert_hash = None;
         let mut cache_key = None;
         let mut mac = None;
+        let mut obligations = None;
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
@@ -449,6 +467,7 @@ impl TroutDb {
                     "cert_hash" => cert_hash = Some(v.trim().to_string()),
                     "cache_key" => cache_key = Some(v.trim().to_string()),
                     "entry_mac" => mac = Some(v.trim().to_string()),
+                    "obligations" => obligations = Some(v.trim().to_string()),
                     _ => {}
                 }
             }
@@ -459,23 +478,28 @@ impl TroutDb {
         let tier_s = tier_str?;
         let cert_h = cert_hash?;
         let ck = cache_key?;
-        let expected_mac = Self::proof_entry_mac(key, &tier_s, &cert_h, &ck);
+        let obligations_hex = obligations?;
+        let expected_mac = Self::proof_entry_mac(key, &tier_s, &cert_h, &ck, &obligations_hex);
         if mac.as_deref() != Some(expected_mac.as_str()) {
             return None;
         }
+        let obligations = String::from_utf8(decode_hex(&obligations_hex)?).ok()?;
         let tier = match tier_s.as_str() {
             "tier0_builtin" => ProofTier::Tier0Builtin,
             "tier1_alethe_kernel" => ProofTier::Tier1AletheKernel,
             _ => return None,
         };
-        Some(ProofStatus::Proven {
-            cert_hash: cert_h,
-            tier,
-            cache_key: ck,
-        })
+        Some((
+            ProofStatus::Proven {
+                cert_hash: cert_h,
+                tier,
+                cache_key: ck,
+            },
+            obligations,
+        ))
     }
 
-    fn store_disk_proof(&self, key: &str, status: &ProofStatus) -> bool {
+    fn store_disk_proof(&self, key: &str, status: &ProofStatus, obligations: &str) -> bool {
         let Some(dir) = self.disk_cache_dir.as_ref() else {
             return false;
         };
@@ -492,12 +516,14 @@ impl TroutDb {
             return false;
         }
         let hex = key.strip_prefix("sha256:").unwrap_or(key);
-        let mac = Self::proof_entry_mac(key, tier.as_str(), cert_hash, cache_key);
+        let obligations_hex = encode_hex(obligations.as_bytes());
+        let mac = Self::proof_entry_mac(key, tier.as_str(), cert_hash, cache_key, &obligations_hex);
         let body = format!(
             "kernel_version={KERNEL_VERSION}\n\
              tier={}\n\
              cert_hash={cert_hash}\n\
              cache_key={cache_key}\n\
+             obligations={obligations_hex}\n\
              entry_mac={mac}\n",
             tier.as_str()
         );
@@ -593,17 +619,31 @@ impl TroutDb {
     }
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use trout_kernel::ProofTier;
 
-    /// The proof cache key is versioned `trout-sym-proof-v7`: verdicts under older keys
+    /// The proof cache key is versioned `trout-sym-proof-v8`: verdicts under older keys
     /// (see `symbol_disk_key`) are never reused.
     #[test]
-    fn symbol_disk_key_is_versioned_v7() {
+    fn symbol_disk_key_is_versioned_v8() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v7\0");
+        h.update(b"trout-sym-proof-v8\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0sym\0spec\0ws");
         assert_eq!(
@@ -937,6 +977,51 @@ mod tests {
             assert_eq!(obj3, b"REBUILT_VALID_OBJ");
         }
 
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// A cached symbol keeps its obligations: a fresh session gets back the verdict and the
+    /// exact obligations text, and an entry whose obligations were edited is a miss.
+    #[test]
+    fn cached_symbol_keeps_its_obligations_and_rejects_edited_ones() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("trout_db_sym_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let status = ProofStatus::Proven {
+            cert_hash: "sha256:abc".into(),
+            tier: ProofTier::Tier0Builtin,
+            cache_key: "sha256:ck".into(),
+        };
+        let obligations = "V0104\tpostcondition_proven\t1..2\t-\ttier0_builtin\tsha256:c\tsha256:k\ttier0\tmsg=1\nV0108\toverflow_proven\t3..4\t-\ttier0_builtin\tsha256:c\tsha256:k\ttier0\tm";
+        TroutDb::new()
+            .with_disk_cache(&cache_dir)
+            .store_cached_verified_symbol("f", "sha256:spec", "ws", &status, obligations);
+
+        let mut warm = TroutDb::new().with_disk_cache(&cache_dir);
+        assert_eq!(
+            warm.load_cached_verified_symbol("f", "sha256:spec", "ws"),
+            Some((status.clone(), obligations.to_string()))
+        );
+        assert_eq!(warm.metrics.disk_proof_hits, 1);
+
+        for entry in fs::read_dir(cache_dir.join("proofs")).unwrap() {
+            let p = entry.unwrap().path();
+            let text = fs::read_to_string(&p).unwrap();
+            assert!(text.contains("obligations="), "{text}");
+            let edited: String = text
+                .lines()
+                .map(|l| match l.strip_prefix("obligations=") {
+                    Some(hex) => format!("obligations={}\n", hex.replace('1', "0")),
+                    None => format!("{l}\n"),
+                })
+                .collect();
+            fs::write(&p, edited).unwrap();
+        }
+        let mut tampered = TroutDb::new().with_disk_cache(&cache_dir);
+        assert_eq!(
+            tampered.load_cached_verified_symbol("f", "sha256:spec", "ws"),
+            None
+        );
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }

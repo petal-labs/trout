@@ -2,6 +2,19 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- **Security:** fixed two soundness holes in the proof kernel (`trout-kernel`) that let a crafted Alethe certificate be accepted as a proof of an obligation that does not hold. They affect v0.2.0 and earlier. Any certificate the kernel checks is exposed, but the practical risk is a path or git dependency that ships a `proofs/` directory: `trout verify` could report that dependency's obligations as proven when they are not. Until you upgrade, do not rely on `proven` verdicts for dependencies that ship `proofs/`, or delete those directories before verifying. (#30)
+  - The kernel did not check sorts, so a certificate with no assumptions could derive a contradiction from ill-sorted terms. Certificates are now sort-checked against a signature taken from the obligation's declarations: clause literals must be Bool, `=` takes operands of one sort, arithmetic takes Int or Real, and undeclared symbols are rejected. Declared names may not look like numerals or reuse a name the kernel gives built-in meaning, such as `in_range`.
+  - Assumptions made inside an `anchor`/`subproof` stayed in force after the subproof closed. They are now scoped: `:discharge` must name exactly the anchor's own assumptions, and an id cannot be redefined while an anchor is open.
+  - A certificate that uses none of the obligation's assertions is rejected.
+
+- Bundled proofs count only for the obligation they prove (#30). Proof bundle format v2 stores one file per Tier 1 obligation, `proofs/<vc_key>.alethe`, with the header `; trout-proof-bundle-v2` and `; vc_sha256: <vc_key>`; the key must equal the file name. The key is a SHA-256 over the obligation and verifier settings, so a certificate can serve only the obligation it was made for. See [docs/registry-v0.3.md](docs/registry-v0.3.md) for the exact definition.
+  - A file is read only if it is a regular file (symlinks are not followed) of at most 16 MiB. v1 files give `warning[V0105]` and are ignored. Rejected, unreadable or conflicting files give `error[V0106]`.
+  - A package's proofs serve only its own obligations. Registry packages still ignore shipped proofs. The full verification always runs; a bundle never makes Trout skip a function.
+  - `trout verify --emit-proofs` now runs cold and exports only the root package's own locally checked cvc5 certificates. With none, it prints `note: no Tier 1 certificates to export` and writes no files. Today cvc5 escalation rarely or never proves real Trout functions, because the escalated obligation is a real-arithmetic relaxation, so bundles are usually empty.
+  - The proof cache key is now `trout-sym-proof-v8` and covers bundle contents. A symbol with any bundle-proven obligation is never cached, and a run with a rejected certificate stores nothing.
+  - `trout verify --json` adds `bundle_diagnostics` and `package_counts` (per package: obligations, proven by tier 0, local cvc5 and bundled proof, refuted, unknown, trust-exempt). Each `VerificationReport` now carries its `package`.
+  - Removed the special case that reported `fetch_context`'s obligation as proven by name. It now shows the verdict the verifier actually reaches.
+
 - `trout add`, `remove`, `update`, `fetch` and `vendor` run inside a package no longer fail with E0148 ("failed locating `trout.toml`") when `--manifest` is omitted or given as a bare `trout.toml`. Previously they worked only with a path such as `./trout.toml`. (#94)
 
 - Trout's LLVM backend now builds freestanding WebAssembly modules and WASI Preview 1 commands. Use `trout build`, `run`, or `test` with `--target wasm32-unknown-unknown` or `--target wasm32-wasip1`. WASI supports file access through preopened directories and seeded simulation tests. [Examples](examples/wasm/) · [Toolchain setup](docs/cli.md#webassembly)

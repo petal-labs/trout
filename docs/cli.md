@@ -27,8 +27,8 @@ Project commands look for `trout.toml` in the current directory and its parents.
 | `trout fmt [--check]` | Format source files, or report differences without writing them. |
 | `trout check [--strict]` | Check types, mutation, memory pools, effects and permissions. |
 | `trout verify [--json]` | Check the code and prove its contracts. JSON output includes individual checks and counterexamples. |
-| `trout verify --cache-dir DIR` | Reuse proof results on disk. Trout still checks bundled proofs locally. |
-| `trout verify --emit-proofs proofs/` | Export available Alethe proofs for a package. Run this from a project with a manifest. |
+| `trout verify --cache-dir DIR` | Reuse proof results on disk. A function with any bundle-proven obligation is never cached, and the cache covers bundle contents. |
+| `trout verify --emit-proofs proofs/` | Run verification from scratch and export the root package's own locally checked cvc5 certificates as `<vc_key>.alethe`. Run this from a project with a manifest. With nothing to export it prints `note: no Tier 1 certificates to export` and writes no files. |
 | `trout spec lock -o trout.lock.spec` | Record named specs, their dependencies, trust settings and verifier policy. Omit `-o` to print the lock. |
 | `trout verify --lock-baseline FILE` | Compare the current rules and local lock against an approved lock file. |
 | `trout setup cvc5` | Install the optional cvc5 1.3.2 solver under `~/.trout/bin` after checking its SHA-256 digest. Confirm with `trout doctor --require-cvc5`. |

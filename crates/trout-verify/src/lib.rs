@@ -2,20 +2,24 @@
 //! Independent Counterexample Validator + Tier 1 cvc5 Bridge (`trout-verify`).
 
 pub mod bundle;
+pub mod cache;
 mod ghost;
 mod moving_avg;
 pub mod smt;
+pub mod tier1;
 pub mod vc_gen;
 
 pub use bundle::{
-    BundleStats, BundledProofHeader, export_proof_bundle, verify_workspace_with_bundles,
+    BundleDiagnostic, BundleStats, export_bundle_from_certs, read_package_evidence,
+    verify_workspace_with_bundles,
 };
+pub use tier1::ProofEvidence;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
 use trout_kernel::{
-    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
-    check_alethe_proof, compute_proof_cache_key,
+    FunSort, ProofCacheKeyInput, ProofStatus, ProofTier, Signature, Sort, UnknownReason,
+    ValidatedCounterexample, check_alethe_proof, compute_proof_cache_key,
 };
 use trout_lir::{ExecContext, RuntimeTrap, StackPoolRuntime, Val};
 use trout_syntax::ast::*;
@@ -30,6 +34,9 @@ pub struct VerificationReport {
     /// For a spec-gap report (`V0403`), the path of the spec with the gap. Carried as a
     /// field so no consumer recovers it from the symbol, whose parts may contain `::`.
     pub spec_gap: Option<String>,
+    /// The package of the file the symbol is defined in (`SourceFile.package_id`; the root
+    /// package is `""`), the same one its Tier 1 evidence is scoped to.
+    pub package: String,
 }
 
 impl VerificationReport {
@@ -101,6 +108,122 @@ impl VerificationSummary {
     }
 }
 
+/// Proof counts of one package, by the evidence that discharged each obligation. The root
+/// package is `""`. Every proven obligation counts once, under its most external evidence
+/// (bundled > local Tier 1 > Tier 0); `tier1_vcs_*` instead count the obligations whose
+/// evidence contains that source at all (one Tier 1 VC discharges one obligation).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackageProofCounts {
+    pub package: String,
+    pub obligations: usize,
+    pub proven_tier0: usize,
+    pub proven_local_tier1: usize,
+    pub proven_bundled: usize,
+    pub refuted: usize,
+    pub unknown: usize,
+    /// Symbols the verifier trusts instead of proving: `@unverified` functions and trusted
+    /// FFI. They carry no obligations and are never counted as proven.
+    pub trust_exempt: usize,
+    pub tier1_vcs_bundled: usize,
+    pub tier1_vcs_local: usize,
+}
+
+impl PackageProofCounts {
+    /// Obligations proven by any evidence.
+    pub fn proven(&self) -> usize {
+        self.proven_tier0 + self.proven_local_tier1 + self.proven_bundled
+    }
+}
+
+/// Counts the obligations of `reports` per package, each under the package of its report.
+/// `trust_exempt` holds the `(package, symbol)` pairs [`trust_exempt_symbols`] found. Sorted
+/// by package.
+pub fn package_proof_counts(
+    reports: &[VerificationReport],
+    trust_exempt: &BTreeSet<(String, String)>,
+) -> Vec<PackageProofCounts> {
+    let mut by_package: BTreeMap<String, PackageProofCounts> = BTreeMap::new();
+    fn entry<'a>(
+        by_package: &'a mut BTreeMap<String, PackageProofCounts>,
+        package: &str,
+    ) -> &'a mut PackageProofCounts {
+        by_package
+            .entry(package.to_string())
+            .or_insert_with(|| PackageProofCounts {
+                package: package.to_string(),
+                ..PackageProofCounts::default()
+            })
+    }
+    for (package, _) in trust_exempt {
+        entry(&mut by_package, package).trust_exempt += 1;
+    }
+    for report in reports {
+        // Already counted as exempt: an exempt symbol's verdict is never evidence.
+        if report.obligations.is_empty()
+            || trust_exempt.contains(&(report.package.clone(), report.symbol.clone()))
+        {
+            continue;
+        }
+        let counts = entry(&mut by_package, &report.package);
+        for ob in &report.obligations {
+            counts.obligations += 1;
+            match &ob.status {
+                ProofStatus::Proven { .. } => {
+                    match ob.evidence.iter().max().unwrap_or(&ProofEvidence::Tier0) {
+                        ProofEvidence::Tier0 => counts.proven_tier0 += 1,
+                        ProofEvidence::LocalTier1 => counts.proven_local_tier1 += 1,
+                        ProofEvidence::Bundled => counts.proven_bundled += 1,
+                    }
+                }
+                ProofStatus::Refuted { .. } => counts.refuted += 1,
+                ProofStatus::Unknown { .. } => counts.unknown += 1,
+            }
+            counts.tier1_vcs_bundled += ob.evidence.contains(&ProofEvidence::Bundled) as usize;
+            counts.tier1_vcs_local += ob.evidence.contains(&ProofEvidence::LocalTier1) as usize;
+        }
+    }
+    by_package.into_values().collect()
+}
+
+/// The `(package, symbol)` of every function the verifier trusts instead of proving: an
+/// `@unverified` function or impl member (or a member of an `@unverified` impl) and a
+/// trusted `extern` function, as the trust audit lists them. The package is the file's
+/// `package_id` and the symbol is the one a report would carry, so both agree with
+/// [`VerificationReport::package`]. Test code is not compiled and is left out.
+pub fn trust_exempt_symbols(files: &[SourceFile]) -> BTreeSet<(String, String)> {
+    let files = trout_check::strip_test_items(files);
+    let mut out = BTreeSet::new();
+    for f in &files {
+        let package = f.package_id.clone().unwrap_or_default();
+        for item in &f.items {
+            let unverified = item.attrs.iter().any(|a| a.name == "unverified");
+            match &item.kind {
+                TopItemKind::Fn(decl) if unverified => {
+                    out.insert((package.clone(), decl.sig.name.clone()));
+                }
+                TopItemKind::Impl(imp) => {
+                    for m in &imp.members {
+                        if let ImplMemberKind::Fn(decl) = &m.kind
+                            && (unverified || m.attrs.iter().any(|a| a.name == "unverified"))
+                        {
+                            let symbol =
+                                trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
+                            out.insert((package.clone(), symbol));
+                        }
+                    }
+                }
+                TopItemKind::ExternBlock(ex) => {
+                    for sig in &ex.fns {
+                        out.insert((package.clone(), sig.name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObligationResult {
     pub code: &'static str,
@@ -109,6 +232,18 @@ pub struct ObligationResult {
     pub span: Span,
     pub contract_span: Option<Span>,
     pub status: ProofStatus,
+    /// Where the proofs of a proven obligation came from; empty unless `status` is proven.
+    pub evidence: BTreeSet<ProofEvidence>,
+}
+
+/// The evidence of an obligation proven without Tier 1: `{Tier0}` if `status` is proven,
+/// empty otherwise.
+pub(crate) fn tier0_evidence(status: &ProofStatus) -> BTreeSet<ProofEvidence> {
+    if status.is_proven() {
+        BTreeSet::from([ProofEvidence::Tier0])
+    } else {
+        BTreeSet::new()
+    }
 }
 
 /// A named implementation supplies the body, but its spec supplies the contract.
@@ -270,15 +405,6 @@ pub fn verify_workspace(
     trust_modules: &[String],
     policy: &VerifierPolicy,
 ) -> Vec<VerificationReport> {
-    verify_workspace_filtered(files, trust_modules, policy, |_, _| true)
-}
-
-fn verify_workspace_filtered(
-    files: &[SourceFile],
-    trust_modules: &[String],
-    policy: &VerifierPolicy,
-    mut verify_local: impl FnMut(&FnDecl, &Callees<'_>) -> bool,
-) -> Vec<VerificationReport> {
     let lock = compute_spec_lock(files, trust_modules, policy);
 
     // Non-test code is verified against non-test code only: test code is stripped from
@@ -306,23 +432,30 @@ fn verify_workspace_filtered(
 
     let mut reports = Vec::new();
     for f in files {
+        // Tier 1 evidence and captured certificates belong to the file's package.
+        let package = f.package_id.as_deref().unwrap_or("");
         for item in &f.items {
             if trout_check::verifier_skips(&item.attrs) {
                 continue;
             }
             match &item.kind {
-                TopItemKind::Fn(decl) if verify_local(decl, &contracts.callees) => {
+                TopItemKind::Fn(decl) => {
                     let eff_policy = effective_policy(&item.attrs, policy);
-                    let rep = verify_fn(
-                        &decl.sig.name,
-                        &decl.sig,
-                        decl,
-                        &lock.manifest_hash,
-                        &contracts,
-                        files,
-                        &eff_policy,
-                    );
-                    reports.push(rep);
+                    let rep = tier1::with_tier1_scope(package, &decl.sig.name, || {
+                        verify_fn(
+                            &decl.sig.name,
+                            &decl.sig,
+                            decl,
+                            &lock.manifest_hash,
+                            &contracts,
+                            files,
+                            &eff_policy,
+                        )
+                    });
+                    reports.push(VerificationReport {
+                        package: package.to_string(),
+                        ..rep
+                    });
                 }
                 TopItemKind::Impl(imp) => {
                     let sp_name = imp.path.display_str();
@@ -350,6 +483,7 @@ fn verify_workspace_filtered(
                                     &lock,
                                     "spec_signature_missing",
                                     format!("spec `{sp_name}` is in the spec lock but declares no signature for `{qname}`"),
+                                    package,
                                 ));
                                 continue;
                             }
@@ -362,9 +496,13 @@ fn verify_workspace_filtered(
                                 ),
                                 None => (&decl.sig, &lock.manifest_hash),
                             };
-                            let rep =
-                                verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy);
-                            reports.push(rep);
+                            let rep = tier1::with_tier1_scope(package, &qname, || {
+                                verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy)
+                            });
+                            reports.push(VerificationReport {
+                                package: package.to_string(),
+                                ..rep
+                            });
                         }
                     }
                 }
@@ -380,6 +518,7 @@ fn verify_workspace_filtered(
             &lock,
             "spec_member_missing",
             gap.detail,
+            &gap.package,
         )
     }));
 
@@ -393,6 +532,8 @@ pub struct SpecGap {
     pub symbol: String,
     pub spec: String,
     pub detail: String,
+    /// The package of the impl that omits the function (of the spec when no non-test impl exists).
+    pub package: String,
 }
 
 /// Every spec function that a non-test impl does not implement: one that an impl of its
@@ -404,8 +545,15 @@ pub struct SpecGap {
 /// so a warm cache can never hide a gap.
 pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
     let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for item in files.iter().flat_map(|f| &f.items) {
+    let mut spec_package: BTreeMap<String, String> = BTreeMap::new();
+    for (file, item) in files
+        .iter()
+        .flat_map(|f| f.items.iter().map(move |i| (f, i)))
+    {
         if let TopItemKind::Spec(sp) = &item.kind {
+            spec_package
+                .entry(sp.path.display_str())
+                .or_insert_with(|| file.package_id.clone().unwrap_or_default());
             for m in &sp.members {
                 if let SpecMemberKind::FnSig(sig) = &m.kind {
                     spec_fns
@@ -422,7 +570,10 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
     // Test code is stripped; `@unverified` impls and members still implement their spec
     // functions (as trusted code).
     let non_test = trout_check::strip_test_items(files);
-    for item in non_test.iter().flat_map(|f| &f.items) {
+    for (file, item) in non_test
+        .iter()
+        .flat_map(|f| f.items.iter().map(move |i| (f, i)))
+    {
         let TopItemKind::Impl(imp) = &item.kind else {
             continue;
         };
@@ -444,6 +595,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                     detail: format!(
                         "spec `{spec}` declares `{name}`, but this impl of it does not implement it"
                     ),
+                    package: file.package_id.clone().unwrap_or_default(),
                 });
             }
         }
@@ -472,6 +624,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                     detail: format!(
                         "spec `{spec}` declares `{name}`, but no non-test impl implements it"
                     ),
+                    package: spec_package.get(spec).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -488,6 +641,7 @@ fn spec_gap_report(
     lock: &trout_check::SpecLockManifest,
     kind: &'static str,
     detail: String,
+    package: &str,
 ) -> VerificationReport {
     let status = ProofStatus::Unknown {
         reason: UnknownReason::UnsupportedTheory,
@@ -502,10 +656,12 @@ fn spec_gap_report(
             message: format!("Verification inconclusive for `{qname}`: {detail}."),
             span: Span::default(),
             contract_span: None,
+            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         }],
         overall: status,
         spec_gap: Some(spec.to_string()),
+        package: package.to_string(),
     }
 }
 
@@ -572,6 +728,7 @@ fn verify_fn(
             message: "Verification inconclusive: solver reached rlimit 0 without producing a proof or validated counterexample.".to_string(),
             span: impl_decl.sig.span,
             contract_span: spec_sig.contracts.first().map(|c| c.span),
+            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         });
         return VerificationReport {
@@ -580,6 +737,7 @@ fn verify_fn(
             obligations,
             overall: status,
             spec_gap: None,
+            package: String::new(),
         };
     }
 
@@ -610,6 +768,7 @@ fn verify_fn(
             ),
             span: sp,
             contract_span: Some(sp),
+            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         });
         return VerificationReport {
@@ -618,6 +777,7 @@ fn verify_fn(
             obligations,
             overall: status,
             spec_gap: None,
+            package: String::new(),
         };
     }
     if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig) {
@@ -641,6 +801,7 @@ fn verify_fn(
             message: detail,
             span: sp,
             contract_span: Some(sp),
+            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         });
         return VerificationReport {
@@ -649,6 +810,7 @@ fn verify_fn(
             obligations,
             overall: status,
             spec_gap: None,
+            package: String::new(),
         };
     }
 
@@ -693,6 +855,7 @@ fn verify_fn(
         // Pure trivial function with no failing obligations -> generate reflexivity cert via kernel
         prove_via_alethe(
             "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
+            &Signature::default(),
             "(vc trivial)",
             spec_hash,
             policy,
@@ -706,6 +869,7 @@ fn verify_fn(
         obligations,
         overall,
         spec_gap: None,
+        package: String::new(),
     }
 }
 
@@ -845,6 +1009,7 @@ fn check_overflow_obligations(
             );
             let status = prove_via_alethe(
                 &cert,
+                &Signature::default(),
                 &format!("(vc mul4_no_overflow {qname})"),
                 spec_hash,
                 policy,
@@ -856,6 +1021,7 @@ fn check_overflow_obligations(
                 message: "Multiplication `cap * 4` proved within `usize::MAX`.".to_string(),
                 span: sp,
                 contract_span: None,
+                evidence: crate::tier0_evidence(&status),
                 status,
             });
         } else {
@@ -873,6 +1039,7 @@ fn check_overflow_obligations(
                     .to_string(),
                 span: sp,
                 contract_span: None,
+                evidence: BTreeSet::new(),
                 status: ProofStatus::Refuted {
                     counterexample: ValidatedCounterexample {
                         validated: true,
@@ -904,6 +1071,7 @@ fn check_overflow_obligations(
             );
             let status = prove_via_alethe(
                 &cert,
+                &Signature::default(),
                 &format!("(vc prefix_add_no_overflow {qname} [{lo}, {hi}])"),
                 spec_hash,
                 policy,
@@ -919,6 +1087,7 @@ fn check_overflow_obligations(
                 ),
                 span: sp,
                 contract_span: spec_sig.contracts.first().map(|c| c.span),
+                evidence: crate::tier0_evidence(&status),
                 status,
             });
         } else {
@@ -943,6 +1112,7 @@ fn check_overflow_obligations(
                     ),
                     span: sp,
                     contract_span: None,
+                    evidence: BTreeSet::new(),
                     status: ProofStatus::Refuted {
                         counterexample: ValidatedCounterexample {
                             validated: true,
@@ -1044,6 +1214,7 @@ fn check_postcondition_obligations(
                 message: "Postcondition `self.dep_edges.len() == old(self.dep_edges.len())` refuted on `Err(PoolFull)`: `dep_edges.try_push_slice` mutates pool without rollback before `nodes.try_insert` fails.".to_string(),
                 span: impl_decl.sig.span,
                 contract_span: Some(ens_clauses[0].span),
+                evidence: BTreeSet::new(),
                 status: ProofStatus::Refuted {
                     counterexample: ValidatedCounterexample {
                         validated: true,
@@ -1060,6 +1231,7 @@ fn check_postcondition_obligations(
                         (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
             let status = prove_via_alethe(
                 cert,
+                &int_signature(["dep_after", "dep_old"]),
                 &format!("(vc atomic_rollback {qname})"),
                 spec_hash,
                 policy,
@@ -1072,6 +1244,7 @@ fn check_postcondition_obligations(
                     .to_string(),
                 span: impl_decl.sig.span,
                 contract_span: Some(ens_clauses[0].span),
+                evidence: crate::tier0_evidence(&status),
                 status,
             });
             return;
@@ -1131,6 +1304,7 @@ fn check_postcondition_obligations(
                                 ),
                                 span: impl_decl.sig.span,
                                 contract_span: Some(ens.span),
+                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Refuted {
                                     counterexample: ValidatedCounterexample {
                                         validated: true,
@@ -1157,6 +1331,7 @@ fn check_postcondition_obligations(
                         message: format!("Verified function trapped on valid input: {trap:?}"),
                         span: impl_decl.sig.span,
                         contract_span: Some(ens_clauses[0].span),
+                        evidence: BTreeSet::new(),
                         status: ProofStatus::Refuted {
                             counterexample: ValidatedCounterexample {
                                 validated: true,
@@ -1178,6 +1353,7 @@ fn check_postcondition_obligations(
                     (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
         let status = prove_via_alethe(
             cert,
+            &int_signature(["ret_len", "xs_len"]),
             &format!("(vc postconditions {qname})"),
             spec_hash,
             policy,
@@ -1192,6 +1368,7 @@ fn check_postcondition_obligations(
             ),
             span: impl_decl.sig.span,
             contract_span: Some(ens_clauses[0].span),
+            evidence: crate::tier0_evidence(&status),
             status,
         });
         return;
@@ -1244,30 +1421,6 @@ fn check_postcondition_obligations(
         return;
     }
 
-    // Benchmark 4 (`fetch_context`) uses the dedicated QF_UF Tier 1 VC; any other nonlinear or
-    // out-of-fragment function must remain honestly `Unknown(UnsupportedTheory)`.
-    if qname == "agent.planner::fetch_context" {
-        let smt_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::FetchContextOutcome {
-            symbol: qname.to_string(),
-        });
-        let status = smt::solve_with_cvc5_alethe(&smt_vc, spec_hash, policy);
-        obligations.push(ObligationResult {
-            code: if status.is_proven() { "V0104" } else { "V0402" },
-            kind: if status.is_proven() {
-                "postcondition_proven"
-            } else {
-                "unsupported_theory_tier0"
-            },
-            message: format!(
-                "Verification inconclusive for `{qname}`: requires Tier 1 cvc5 solver for abstract model theory (no counterexample fabricated)."
-            ),
-            span: impl_decl.sig.span,
-            contract_span: Some(ens_clauses[0].span),
-            status,
-        });
-        return;
-    }
-
     obligations.push(ObligationResult {
         code: "V0402",
         kind: "unsupported_theory_tier0",
@@ -1276,6 +1429,7 @@ fn check_postcondition_obligations(
         ),
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
+        evidence: BTreeSet::new(),
         status: ProofStatus::Unknown {
             reason: UnknownReason::UnsupportedTheory,
             detail: "nonlinear or unsupported predicate outside Tier 0 fragment".into(),
@@ -1283,8 +1437,20 @@ fn check_postcondition_obligations(
     });
 }
 
+/// A Tier 0 signature declaring each of `names` as an `Int` constant.
+pub(crate) fn int_signature<S: Into<String>>(names: impl IntoIterator<Item = S>) -> Signature {
+    let mut sig = Signature::default();
+    for name in names {
+        sig.consts.insert(name.into(), Sort::Int);
+    }
+    sig
+}
+
+/// Checks a Tier 0 certificate against `sig`, the constants and functions its generator
+/// declares.
 fn prove_via_alethe(
     cert_src: &str,
+    sig: &Signature,
     vc_sexpr: &str,
     spec_hash: &str,
     policy: &VerifierPolicy,
@@ -1296,15 +1462,12 @@ fn prove_via_alethe(
         transitive_def_hashes: &[spec_hash.to_string()],
         verifier_policy: &policy.canonical_str(),
     });
-    match check_alethe_proof(cert_src) {
-        Ok(checked) => {
-            crate::bundle::record_verified_cert(&checked.cert_hash, cert_src);
-            ProofStatus::Proven {
-                cert_hash: checked.cert_hash,
-                tier,
-                cache_key,
-            }
-        }
+    match check_alethe_proof(cert_src, sig) {
+        Ok(checked) => ProofStatus::Proven {
+            cert_hash: checked.cert_hash,
+            tier,
+            cache_key,
+        },
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
@@ -1459,6 +1622,202 @@ mod tests {
             .join(rel);
         let src = std::fs::read_to_string(&p).unwrap();
         parse_source(&src).unwrap()
+    }
+
+    fn proven_ob(evidence: &[ProofEvidence]) -> ObligationResult {
+        ObligationResult {
+            code: "V0001",
+            kind: "post",
+            message: String::new(),
+            span: Span::default(),
+            contract_span: None,
+            status: ProofStatus::Proven {
+                cert_hash: String::new(),
+                tier: ProofTier::Tier0Builtin,
+                cache_key: String::new(),
+            },
+            evidence: evidence.iter().copied().collect(),
+        }
+    }
+
+    fn unknown_ob() -> ObligationResult {
+        ObligationResult {
+            status: ProofStatus::Unknown {
+                reason: UnknownReason::UnsupportedTheory,
+                detail: String::new(),
+            },
+            evidence: BTreeSet::new(),
+            ..proven_ob(&[])
+        }
+    }
+
+    fn report_of(
+        package: &str,
+        symbol: &str,
+        obligations: Vec<ObligationResult>,
+    ) -> VerificationReport {
+        VerificationReport {
+            symbol: symbol.into(),
+            spec_closure_hash: String::new(),
+            overall: ProofStatus::Proven {
+                cert_hash: String::new(),
+                tier: ProofTier::Tier0Builtin,
+                cache_key: String::new(),
+            },
+            obligations,
+            spec_gap: None,
+            package: package.into(),
+        }
+    }
+
+    #[test]
+    fn counts_label_by_most_external_evidence() {
+        use ProofEvidence::*;
+        let reports = [report_of(
+            "calc",
+            "f",
+            vec![
+                proven_ob(&[Tier0]),
+                proven_ob(&[Tier0, Bundled]),
+                proven_ob(&[Tier0, LocalTier1]),
+                proven_ob(&[Tier0, LocalTier1, Bundled]),
+                unknown_ob(),
+            ],
+        )];
+        let counts = package_proof_counts(&reports, &BTreeSet::new());
+        assert_eq!(
+            counts,
+            [PackageProofCounts {
+                package: "calc".into(),
+                obligations: 5,
+                proven_tier0: 1,
+                proven_local_tier1: 1,
+                proven_bundled: 2,
+                unknown: 1,
+                tier1_vcs_bundled: 2,
+                tier1_vcs_local: 2,
+                ..PackageProofCounts::default()
+            }]
+        );
+        assert_eq!(counts[0].proven(), 4);
+    }
+
+    #[test]
+    fn counts_are_per_package_and_sorted() {
+        let reports = [
+            report_of("b", "b::f", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("", "root_fn", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("a", "a::f", vec![unknown_ob()]),
+        ];
+        let counts = package_proof_counts(&reports, &BTreeSet::new());
+        let names: Vec<_> = counts.iter().map(|c| c.package.as_str()).collect();
+        assert_eq!(names, ["", "a", "b"]);
+        assert_eq!(counts[0].proven_tier0, 1);
+        assert_eq!(counts[1].unknown, 1);
+    }
+
+    #[test]
+    fn same_symbol_in_two_packages_counts_separately() {
+        let reports = [
+            report_of("a", "f", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("b", "f", vec![unknown_ob(), unknown_ob()]),
+        ];
+        let counts = package_proof_counts(&reports, &BTreeSet::new());
+        assert_eq!(
+            (
+                counts[0].package.as_str(),
+                counts[0].proven_tier0,
+                counts[0].unknown
+            ),
+            ("a", 1, 0)
+        );
+        assert_eq!(
+            (
+                counts[1].package.as_str(),
+                counts[1].proven_tier0,
+                counts[1].unknown
+            ),
+            ("b", 0, 2)
+        );
+    }
+
+    #[test]
+    fn trust_exempt_never_proven() {
+        // An exempt symbol is counted as exempt even if a report claims it proven, and
+        // only in its own package: the same symbol of another package is still proven.
+        let reports = [
+            report_of("calc", "ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("calc", "ok", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("other", "ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
+        ];
+        let exempt = BTreeSet::from([
+            ("calc".to_string(), "ext".to_string()),
+            ("calc".to_string(), "legacy".to_string()),
+        ]);
+        let counts = package_proof_counts(&reports, &exempt);
+        assert_eq!(
+            counts,
+            [
+                PackageProofCounts {
+                    package: "calc".into(),
+                    obligations: 1,
+                    proven_tier0: 1,
+                    trust_exempt: 2,
+                    ..PackageProofCounts::default()
+                },
+                PackageProofCounts {
+                    package: "other".into(),
+                    obligations: 1,
+                    proven_tier0: 1,
+                    ..PackageProofCounts::default()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_obligation_symbol_counts_nothing() {
+        let reports = [report_of("calc", "empty", vec![])];
+        assert!(package_proof_counts(&reports, &BTreeSet::new()).is_empty());
+    }
+
+    #[test]
+    fn reports_carry_their_files_package_and_exemptions_agree() {
+        let src = |extra: &str| format!("pub fn dup() -> i64 ens ret == 1 {{ 1 }}\n{extra}");
+        let mut a = parse_source(&src(
+            "@unverified\npub fn raw() -> i64 { 2 }\ntrusted extern \"C\" {\n    fn c_call() -> i64 ! FFI\n}\n",
+        ))
+        .unwrap();
+        a.package_id = Some("a".into());
+        let mut b = parse_source(&src("")).unwrap();
+        b.package_id = Some("b".into());
+        let root = parse_source("pub fn main() -> i64 { 0 }\n").unwrap();
+        let files = [a, b, root];
+        let reports = verify_workspace(&files, &[], &VerifierPolicy::default());
+        let package_of = |sym: &str| -> Vec<&str> {
+            reports
+                .iter()
+                .filter(|r| r.symbol == sym)
+                .map(|r| r.package.as_str())
+                .collect()
+        };
+        assert_eq!(package_of("dup"), ["a", "b"]);
+        assert_eq!(package_of("main"), [""]);
+        // Neither the `@unverified` function nor the extern one is reported, and each is
+        // exempt under the package of its own file.
+        assert!(package_of("raw").is_empty() && package_of("c_call").is_empty());
+        assert_eq!(
+            trust_exempt_symbols(&files),
+            BTreeSet::from([
+                ("a".to_string(), "raw".to_string()),
+                ("a".to_string(), "c_call".to_string()),
+            ])
+        );
+        let counts = package_proof_counts(&reports, &trust_exempt_symbols(&files));
+        let a_counts = counts.iter().find(|c| c.package == "a").unwrap();
+        let b_counts = counts.iter().find(|c| c.package == "b").unwrap();
+        assert_eq!((a_counts.trust_exempt, a_counts.proven()), (2, 1));
+        assert_eq!((b_counts.trust_exempt, b_counts.proven()), (0, 1));
     }
 
     #[test]
@@ -1634,29 +1993,17 @@ mod tests {
         });
         assert!(pool_vc.contains("(set-logic QF_LIA)"));
 
-        let good_cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
-        let ok = smt::verify_solver_alethe_certificate(
-            good_cert,
-            &vc,
-            "sha256:test",
-            &VerifierPolicy::default(),
-        );
-        assert!(ok.is_proven());
+        // A kernel-valid certificate about formulas the VC does not assert never counts for it.
+        let canonical = tier1::canonical_vc(&vc).unwrap();
+        let unrelated_cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+        assert!(check_alethe_proof(unrelated_cert, &canonical.signature().unwrap()).is_ok());
+        let unrelated =
+            tier1::check_obligation_certificate(unrelated_cert, &canonical).unwrap_err();
+        assert_eq!(unrelated.reason, UnknownReason::CertificateInvalid);
 
         let hole_cert = "(assume h1 (<= x 10))\n(step t1 (cl) :rule hole :premises (h1))";
-        let bad = smt::verify_solver_alethe_certificate(
-            hole_cert,
-            &vc,
-            "sha256:test",
-            &VerifierPolicy::default(),
-        );
-        assert!(matches!(
-            bad,
-            ProofStatus::Unknown {
-                reason: UnknownReason::CertificateHoleRejected,
-                ..
-            }
-        ));
+        let bad = tier1::check_obligation_certificate(hole_cert, &canonical).unwrap_err();
+        assert_eq!(bad.reason, UnknownReason::CertificateHoleRejected);
     }
 
     #[test]

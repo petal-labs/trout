@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use trout_check::VerifierPolicy;
 use trout_check::pkg::RegistryBackend;
+use trout_check::pkg::qualified_pkg_symbol;
 use trout_check::pkg::source::compute_tree_merkle_hash;
-use trout_check::pkg::{compute_package_spec_closure, qualified_pkg_symbol};
 use trout_check::{ResolveOptions, resolve_workspace};
 use trout_kernel::JsonVal;
 use trout_lsp::json_rpc::{json_bool, json_obj_get, json_str, parse_json};
@@ -25,9 +25,8 @@ use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
 use trout_registry::model::{ProofCounts, RegistryDoc, ReleaseRecord};
 use trout_registry::testkit::{BundleSpec, Fixture, sign_doc, t, workflow_identity};
 use trout_registry::transport::{DirTransport, Transport};
-use trout_syntax::ast::TopItemKind;
-use trout_syntax::parse_source;
-use trout_verify::bundle::{BundledProofHeader, format_bundled_proof, symbol_vc_fingerprint};
+use trout_verify::bundle::format_bundled_proof_v2;
+use trout_verify::tier1::{canonical_vc, vc_key};
 
 const ID: &str = "trout:public";
 /// Far enough ahead that the fixture metadata never expires on the system clock.
@@ -1155,39 +1154,44 @@ fn verify_locked_verifies_registry_obligations_locally() {
     assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
 }
 
-/// A shipped `proofs/f.alethe` for `f` in `src`: a kernel-valid certificate bound to the
-/// package, symbol, spec closure and VC fingerprint, which the bundle checker accepts as
-/// proving `f` whatever its contract says.
-fn forged_bundle(name: &str, version: &str, src: &str) -> ArchiveEntry {
-    let (archive, _) = package_archive(name, version, &[], src);
-    let dir = fresh_dir("forge");
-    let root = format!("{name}-{version}");
-    extract_tar(&archive, &root, &ArchiveLimits::DEFAULT, &dir).unwrap();
-    let policy = VerifierPolicy::default();
-    let spec_hash = compute_package_spec_closure(&dir, &policy).unwrap();
-    fs::remove_dir_all(&dir).unwrap();
-    let file = parse_source(src).unwrap();
-    let decl = file
-        .items
-        .iter()
-        .find_map(|i| match &i.kind {
-            TopItemKind::Fn(d) if d.sig.name == "f" => Some(d.clone()),
-            _ => None,
-        })
-        .unwrap();
-    let header = BundledProofHeader {
-        package: name.into(),
-        symbol: "f".into(),
-        spec_closure_hash: spec_hash.clone(),
-        vc_sha256: symbol_vc_fingerprint(name, "f", &decl, &spec_hash, &policy),
-        alethe_body: "(assume h1 (<= a b))\n(assume h2 (>= a (+ b 1)))\n\
-                      (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))"
-            .into(),
-    };
-    ArchiveEntry {
-        path: "proofs/f.alethe".into(),
-        contents: format_bundled_proof(&header).into_bytes(),
-    }
+/// Shipped `proofs/` files naming `f` in their headers: a v2 file holding a kernel-valid
+/// certificate under the `vc_key` of the VC it proves, plus a legacy v1 file and a misnamed v2
+/// file. Read as a bundle, the last two give `V0105` and `V0106` diagnostics, so a run whose
+/// stderr has neither never read the directory (see [`assert_bundle_not_read`]).
+fn forged_bundle() -> Vec<ArchiveEntry> {
+    let vc = "(set-logic QF_LRA)\n(declare-const a Real)\n(declare-const b Real)\n\
+              (assert (<= a b))\n(assert (>= a (+ b 1)))\n(check-sat)\n";
+    let key = vc_key(&canonical_vc(vc).unwrap(), &VerifierPolicy::default());
+    let cert = "(assume h1 (<= a b))\n(assume h2 (>= a (+ b 1)))\n\
+                (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+    let v2 = format_bundled_proof_v2(&key, "trout-http", "f", cert);
+    let v1 = format!(
+        "; trout-proof-bundle-v1\n; package: trout-http\n; symbol: f\n\
+         ; spec_closure_hash: sha256:00\n; vc_sha256: sha256:00\n{cert}\n"
+    );
+    vec![
+        ArchiveEntry {
+            path: format!("proofs/{key}.alethe"),
+            contents: v2.clone().into_bytes(),
+        },
+        ArchiveEntry {
+            path: "proofs/f.alethe".into(),
+            contents: v1.into_bytes(),
+        },
+        ArchiveEntry {
+            path: format!("proofs/{}.alethe", "0".repeat(64)),
+            contents: v2.into_bytes(),
+        },
+    ]
+}
+
+/// The run read no `proofs/` directory: none of [`forged_bundle`]'s files was diagnosed.
+fn assert_bundle_not_read(out: &Output) {
+    let err = stderr(out);
+    assert!(
+        !err.contains("V0105") && !err.contains("V0106"),
+        "a registry package's proofs/ was read:\n{err}"
+    );
 }
 
 #[test]
@@ -1197,8 +1201,7 @@ fn add_ignores_shipped_proofs_of_registry_packages() {
     }
     let base = fresh_dir("add-bundle");
     let mut f = fixture();
-    let bundle = forged_bundle("trout-http", "0.3.0", REFUTED_SRC);
-    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, vec![bundle]);
+    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, forged_bundle());
     publish_archive(&mut f, "trout-http", "0.3.0", &[], built, &[], |_| {});
     let reg = write_registry(&f, &base);
     let manifest = write_plain_app(&base);
@@ -1215,6 +1218,7 @@ fn add_ignores_shipped_proofs_of_registry_packages() {
         "a shipped proof stood in for local verification"
     );
     assert_names_refuted_obligation(&stderr(&out));
+    assert_bundle_not_read(&out);
     assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
     assert!(!lock_path(&manifest).exists(), "trout.lock written");
 }
@@ -1238,8 +1242,7 @@ fn verify_and_build_locked_ignore_shipped_proofs_of_registry_packages() {
     let symbol = qualified_pkg_symbol("trout-http", "f");
     let base = fresh_dir("locked-bundle");
     let mut f = fixture();
-    let bundle = forged_bundle("trout-http", "0.3.0", REFUTED_SRC);
-    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, vec![bundle]);
+    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, forged_bundle());
     publish_archive(&mut f, "trout-http", "0.3.0", &[], built, &[], |_| {});
     let reg = write_registry(&f, &base);
     let manifest = write_app(&base, "^0.3.0");
@@ -1252,6 +1255,7 @@ fn verify_and_build_locked_ignore_shipped_proofs_of_registry_packages() {
         "a shipped proof stood in for `verify`:\n{stdout}"
     );
     assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
+    assert_bundle_not_read(&out);
 
     let out = locked_run_over_refuted(&base, &reg, &manifest, "build");
     assert!(
@@ -1265,6 +1269,7 @@ fn verify_and_build_locked_ignore_shipped_proofs_of_registry_packages() {
         "{}",
         stderr(&out)
     );
+    assert_bundle_not_read(&out);
 }
 
 #[test]
@@ -1284,8 +1289,13 @@ fn proofs_planted_in_the_source_cache_are_ignored() {
     assert_eq!(entries.len(), 1, "{entries:?}");
     let proofs = cache.join("registry/src").join(&entries[0]).join("proofs");
     fs::create_dir_all(&proofs).unwrap();
-    let planted = forged_bundle("trout-http", "0.3.0", REFUTED_SRC);
-    fs::write(proofs.join("f.alethe"), planted.contents).unwrap();
+    for planted in forged_bundle() {
+        fs::write(
+            proofs.parent().unwrap().join(&planted.path),
+            planted.contents,
+        )
+        .unwrap();
+    }
 
     let m = manifest.to_str().unwrap();
     let out = trout(
@@ -1300,6 +1310,7 @@ fn proofs_planted_in_the_source_cache_are_ignored() {
         "a planted proof stood in for local verification:\n{stdout}"
     );
     assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
+    assert_bundle_not_read(&out);
 }
 
 #[test]

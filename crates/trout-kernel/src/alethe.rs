@@ -7,6 +7,10 @@
 //! a refutation (`(cl)` / `false`) of the negated verification condition.
 
 use crate::sha256::sha256_prefixed;
+use crate::sorts::{
+    Signature, Sort, check_arg_sorts, check_clause_sorts, check_signature, literal_sort,
+    require_numeric, sort_of,
+};
 use crate::verdict::UnknownReason;
 use std::collections::BTreeMap;
 
@@ -53,6 +57,10 @@ pub struct CheckedCertificate {
     pub cert_hash: String,
     pub step_count: usize,
     pub assumption_count: usize,
+    /// Every top-level `assume` formula (made outside any `anchor`) in certificate order,
+    /// after `:named` expansion. An anchor's own `assume`s are discharged by its closing
+    /// `subproof` step, so they are not listed.
+    pub assumptions: Vec<SExpr>,
 }
 
 /// Exact reduced rational number (`den > 0`) using overflow-checked `i128` arithmetic.
@@ -174,14 +182,22 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a.max(1)
 }
 
+/// One open `anchor`. Every id defined while it is open is visible only until its
+/// matching `subproof` step closes it.
 #[derive(Debug, Clone)]
 struct AnchorScope {
     step_id: String,
+    assumption_ids: Vec<String>,
     assumptions: Vec<SExpr>,
+    defined_ids: Vec<String>,
     last_clause: Option<SExpr>,
 }
 
-/// Parses and deterministically verifies a hole-free Alethe proof certificate.
+/// Parses and deterministically verifies a hole-free Alethe proof certificate against the
+/// obligation's signature `sig`.
+///
+/// Every `assume` formula, `step` clause and `:args` term is first checked to be
+/// well-sorted under `sig` (see [`crate::sorts`]); only then does any rule checker run.
 ///
 /// Documented accepted rules (v0.1.4 kernel subset):
 /// - Commands: `assume`, `step`, `anchor`, and term-sharing `(! term :named @p_k)`.
@@ -198,7 +214,11 @@ struct AnchorScope {
 ///
 /// Any `hole`, `trust`, `trust_f`, `oracle`, `sorry`, `admit`, or unknown rule is
 /// strictly rejected.
-pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelError> {
+pub fn check_alethe_proof(
+    cert_src: &str,
+    sig: &Signature,
+) -> Result<CheckedCertificate, KernelError> {
+    check_signature(sig)?;
     let raw_exprs = parse_sexprs(cert_src)?;
     if raw_exprs.is_empty() {
         return Err(KernelError {
@@ -228,6 +248,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
     let mut named_terms: BTreeMap<String, SExpr> = BTreeMap::new();
     let mut anchors: Vec<AnchorScope> = Vec::new();
     let mut assumption_count = 0usize;
+    let mut assumptions: Vec<SExpr> = Vec::new();
     let mut step_count = 0usize;
     let mut derived_false = false;
 
@@ -254,8 +275,14 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     .ok_or_else(|| invalid("`assume` id must be an atom"))?
                     .to_string();
                 let expanded = expand_named(&items[2], &mut named_terms)?;
+                check_clause_sorts(&expanded, sig)?;
+                reject_scoped_redefinition(&id, &anchors, &env)?;
                 if let Some(scope) = anchors.last_mut() {
+                    scope.assumption_ids.push(id.clone());
                     scope.assumptions.push(expanded.clone());
+                    scope.defined_ids.push(id.clone());
+                } else {
+                    assumptions.push(expanded.clone());
                 }
                 env.insert(id, expanded);
                 assumption_count += 1;
@@ -274,7 +301,9 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     target_step.ok_or_else(|| invalid("`anchor` missing `:step <id>`"))?;
                 anchors.push(AnchorScope {
                     step_id,
+                    assumption_ids: Vec::new(),
                     assumptions: Vec::new(),
+                    defined_ids: Vec::new(),
                     last_clause: None,
                 });
             }
@@ -291,7 +320,7 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                 let clause = expand_named(&items[2], &mut named_terms)?;
                 let mut rule: Option<&str> = None;
                 let mut premise_ids: Vec<&str> = Vec::new();
-                let mut discharge_ids: Vec<&str> = Vec::new();
+                let mut discharge_ids: Option<Vec<&str>> = None;
                 let mut args: Vec<SExpr> = Vec::new();
 
                 let mut idx = 3;
@@ -321,11 +350,12 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                             let dlist = items[idx + 1]
                                 .as_list()
                                 .ok_or_else(|| invalid("`:discharge` must be a list of IDs"))?;
+                            let ids = discharge_ids.get_or_insert_with(Vec::new);
                             for d in dlist {
                                 let did = d
                                     .as_atom()
                                     .ok_or_else(|| invalid("discharge ID must be an atom"))?;
-                                discharge_ids.push(did);
+                                ids.push(did);
                             }
                         }
                         ":args" => {
@@ -359,6 +389,12 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                     });
                 }
 
+                // Well-sortedness comes before any rule checker sees the step.
+                check_clause_sorts(&clause, sig)?;
+                for arg in &args {
+                    check_arg_sorts(arg, sig)?;
+                }
+
                 if rule_name == "subproof" {
                     let scope = anchors
                         .pop()
@@ -369,8 +405,17 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                             scope.step_id
                         )));
                     }
-                    verify_subproof(&clause, &scope, &discharge_ids, &env)?;
+                    verify_subproof(&clause, &scope, discharge_ids.as_deref())?;
+                    // Close the scope: nothing defined inside it stays citable.
+                    for inner in &scope.defined_ids {
+                        env.remove(inner);
+                    }
+                    reject_scoped_redefinition(&id, &anchors, &env)?;
+                    if let Some(parent) = anchors.last_mut() {
+                        parent.defined_ids.push(id.clone());
+                    }
                 } else {
+                    reject_scoped_redefinition(&id, &anchors, &env)?;
                     let mut premises = Vec::with_capacity(premise_ids.len());
                     for pid in &premise_ids {
                         let p = env.get(*pid).ok_or_else(|| {
@@ -378,9 +423,10 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
                         })?;
                         premises.push(p);
                     }
-                    verify_rule(rule_name, &clause, &premises, &args)?;
+                    verify_rule(rule_name, &clause, &premises, &args, sig)?;
                     if let Some(scope) = anchors.last_mut() {
                         scope.last_clause = Some(clause.clone());
+                        scope.defined_ids.push(id.clone());
                     }
                 }
 
@@ -415,7 +461,23 @@ pub fn check_alethe_proof(cert_src: &str) -> Result<CheckedCertificate, KernelEr
         cert_hash: sha256_prefixed(canonical_all.as_bytes()),
         step_count,
         assumption_count,
+        assumptions,
     })
+}
+
+/// Inside an open `anchor`, an id may not be defined again while an earlier definition
+/// is still in scope (an anchor assumption, a step, or an enclosing id).
+fn reject_scoped_redefinition(
+    id: &str,
+    anchors: &[AnchorScope],
+    env: &BTreeMap<String, SExpr>,
+) -> Result<(), KernelError> {
+    if !anchors.is_empty() && env.contains_key(id) {
+        return Err(invalid(&format!(
+            "id `{id}` is redefined inside an open `anchor` scope"
+        )));
+    }
+    Ok(())
 }
 
 /// Expands Alethe DAG sharing macros `(! <term> :named @p_k)` into structural S-expressions.
@@ -464,7 +526,7 @@ fn unwrap_cl(expr: &SExpr) -> &SExpr {
     expr
 }
 
-fn clause_literals(expr: &SExpr) -> Vec<SExpr> {
+pub(crate) fn clause_literals(expr: &SExpr) -> Vec<SExpr> {
     if let SExpr::List(xs) = expr
         && xs.first().and_then(SExpr::as_atom) == Some("cl")
     {
@@ -491,30 +553,49 @@ fn is_complementary(a: &SExpr, b: &SExpr) -> bool {
     is_negation_of(a, b) || is_negation_of(b, a)
 }
 
+/// Checks a `subproof` step closing `scope`. When `:discharge` is given it must name
+/// exactly the anchor's own assumption ids, each once; when absent, all of them are used.
 fn verify_subproof(
     clause: &SExpr,
     scope: &AnchorScope,
-    discharge_ids: &[&str],
-    env: &BTreeMap<String, SExpr>,
+    discharge_ids: Option<&[&str]>,
 ) -> Result<(), KernelError> {
     let derived = scope
         .last_clause
         .as_ref()
         .ok_or_else(|| invalid("`subproof` had no derived step inside anchor"))?;
-    let out_lits = clause_literals(clause);
-    let mut expected: Vec<SExpr> = Vec::new();
-    if !discharge_ids.is_empty() {
-        for did in discharge_ids {
-            let a = env
-                .get(*did)
-                .ok_or_else(|| invalid(&format!("unknown discharge assumption `{did}`")))?;
-            expected.push(make_not(unwrap_cl(a)));
+    if let Some(ids) = discharge_ids {
+        for (i, did) in ids.iter().enumerate() {
+            if !scope.assumption_ids.iter().any(|a| a == did) {
+                return Err(invalid(&format!(
+                    "`subproof` `{}` discharges `{did}`, which is not an assumption of its anchor",
+                    scope.step_id
+                )));
+            }
+            if ids[..i].contains(did) {
+                return Err(invalid(&format!(
+                    "`subproof` `{}` discharges `{did}` more than once",
+                    scope.step_id
+                )));
+            }
         }
-    } else {
-        for a in &scope.assumptions {
-            expected.push(make_not(unwrap_cl(a)));
+        if let Some(missing) = scope
+            .assumption_ids
+            .iter()
+            .find(|a| !ids.contains(&a.as_str()))
+        {
+            return Err(invalid(&format!(
+                "`subproof` `{}` does not discharge anchor assumption `{missing}`",
+                scope.step_id
+            )));
         }
     }
+    let out_lits = clause_literals(clause);
+    let mut expected: Vec<SExpr> = scope
+        .assumptions
+        .iter()
+        .map(|a| make_not(unwrap_cl(a)))
+        .collect();
     for lit in clause_literals(derived) {
         if lit.as_atom() != Some("false") {
             expected.push(lit);
@@ -534,6 +615,7 @@ fn verify_rule(
     clause: &SExpr,
     premises: &[&SExpr],
     args: &[SExpr],
+    sig: &Signature,
 ) -> Result<(), KernelError> {
     let target = unwrap_cl(clause);
     let lits = clause_literals(clause);
@@ -915,17 +997,17 @@ fn verify_rule(
         | "sum_simplify"
         | "prod_simplify"
         | "minus_simplify"
-        | "unary_minus_simplify" => verify_poly_eq(target),
-        "comp_simplify" => verify_comp_simplify(target),
-        "la_rw_eq" => verify_la_rw_eq(target),
+        | "unary_minus_simplify" => verify_poly_eq(target, sig),
+        "comp_simplify" => verify_comp_simplify(target, sig),
+        "la_rw_eq" => verify_la_rw_eq(target, sig),
         "bool_simplify" | "not_simplify" | "and_simplify" | "or_simplify" | "implies_simplify"
-        | "equiv_simplify" | "eq_simplify" | "nary_elim" => verify_bool_or_eq_simplify(target),
+        | "equiv_simplify" | "eq_simplify" | "nary_elim" => verify_bool_or_eq_simplify(target, sig),
         "ac_simp"
         | "all_simplify"
         | "rare_rewrite"
         | "dsl_rewrite"
         | "evaluate"
-        | "arith_poly_norm_rel" => verify_semantic_rewrite(target, premises),
+        | "arith_poly_norm_rel" => verify_semantic_rewrite(target, premises, sig),
         "eq_resolve" => verify_eq_resolve(target, premises),
         "eq_reflexive" => {
             if lits.len() == 1
@@ -942,9 +1024,9 @@ fn verify_rule(
         "eq_congruent" => verify_eq_congruent(&lits),
         "eq_congruent_pred" => verify_eq_congruent_pred(&lits),
         "resolution" | "th_resolution" => verify_resolution(clause, premises, args),
-        "la_generic" => verify_la_generic(clause, premises, args),
-        "la_mult_pos" => verify_la_mult(target, true),
-        "la_mult_neg" => verify_la_mult(target, false),
+        "la_generic" => verify_la_generic(clause, premises, args, sig),
+        "la_mult_pos" => verify_la_mult(target, true, sig),
+        "la_mult_neg" => verify_la_mult(target, false, sig),
         "la_totality" => {
             if lits.len() == 2
                 && let (SExpr::List(a), SExpr::List(b)) = (&lits[0], &lits[1])
@@ -1156,6 +1238,7 @@ fn verify_la_generic(
     clause: &SExpr,
     premises: &[&SExpr],
     args: &[SExpr],
+    sig: &Signature,
 ) -> Result<(), KernelError> {
     let target_ineqs: Vec<SExpr> = if !premises.is_empty() {
         if !is_false_clause(clause) {
@@ -1189,14 +1272,15 @@ fn verify_la_generic(
     };
 
     // Check exact Farkas combination; try normal Eq sign first, then negated Eq sign (since `(-w)*0 == 0`).
-    try_farkas_combination(&target_ineqs, &weights, false)
-        .or_else(|_| try_farkas_combination(&target_ineqs, &weights, true))
+    try_farkas_combination(&target_ineqs, &weights, false, sig)
+        .or_else(|_| try_farkas_combination(&target_ineqs, &weights, true, sig))
 }
 
 fn try_farkas_combination(
     target_ineqs: &[SExpr],
     weights: &[Rat],
     negate_eq: bool,
+    sig: &Signature,
 ) -> Result<(), KernelError> {
     let mut coeffs: BTreeMap<String, Rat> = BTreeMap::new();
     let mut const_lhs = Rat::ZERO; // normalized form: sum(c_i * x_i) + const_lhs <= 0 (or < 0)
@@ -1206,7 +1290,7 @@ fn try_farkas_combination(
         if w.is_zero() {
             continue;
         }
-        let (kind, vars, c_lhs) = parse_linear_rel(ineq)?;
+        let (kind, vars, c_lhs) = parse_linear_rel(ineq, sig)?;
         // Determine sound multiplier for `vars + c_lhs <= 0` (or `< 0`):
         // - `<=` / `<`: strictly positive `+|w|` preserves `<= 0` / `< 0`
         // - `>=` / `>`: strictly negative `-|w|` flips `>= 0` / `> 0` into `<= 0` / `< 0`
@@ -1295,7 +1379,10 @@ fn negate_for_farkas(lit: &SExpr) -> Result<SExpr, KernelError> {
 }
 
 /// Parses `(op lhs rhs)` into `(IneqKind, vars, const_lhs)` where `lhs - rhs = vars + const_lhs`.
-fn parse_linear_rel(expr: &SExpr) -> Result<(IneqKind, BTreeMap<String, Rat>, Rat), KernelError> {
+fn parse_linear_rel(
+    expr: &SExpr,
+    sig: &Signature,
+) -> Result<(IneqKind, BTreeMap<String, Rat>, Rat), KernelError> {
     let SExpr::List(xs) = expr else {
         return Err(invalid("linear relation must be a list"));
     };
@@ -1313,8 +1400,8 @@ fn parse_linear_rel(expr: &SExpr) -> Result<(IneqKind, BTreeMap<String, Rat>, Ra
         "=" => IneqKind::Eq,
         _ => return Err(invalid(&format!("unsupported linear operator `{op}`"))),
     };
-    let (mut vars, lhs_k) = parse_linear_term(&xs[1])?;
-    let (rhs_vars, rhs_k) = parse_linear_term(&xs[2])?;
+    let (mut vars, lhs_k) = parse_linear_term(&xs[1], sig)?;
+    let (rhs_vars, rhs_k) = parse_linear_term(&xs[2], sig)?;
     for (v, c) in rhs_vars {
         let entry = vars.entry(v).or_insert(Rat::ZERO);
         *entry = entry.sub(c)?;
@@ -1323,12 +1410,19 @@ fn parse_linear_rel(expr: &SExpr) -> Result<(IneqKind, BTreeMap<String, Rat>, Ra
     Ok((kind, vars, c_lhs))
 }
 
-fn parse_linear_term(expr: &SExpr) -> Result<(BTreeMap<String, Rat>, Rat), KernelError> {
+/// Parses a linear `Int`/`Real` term. Only numeric literals are constants, and only
+/// numeric-sorted symbols and applications are variables: `true`, `false` and any other
+/// non-numeric term are rejected.
+fn parse_linear_term(
+    expr: &SExpr,
+    sig: &Signature,
+) -> Result<(BTreeMap<String, Rat>, Rat), KernelError> {
     match expr {
         SExpr::Atom(s) => {
-            if let Ok(r) = parse_rat_atom(s) {
-                Ok((BTreeMap::new(), r))
+            if literal_sort(s).is_some() {
+                Ok((BTreeMap::new(), parse_rat_atom(s)?))
             } else {
+                require_numeric(expr, sig)?;
                 let mut m = BTreeMap::new();
                 m.insert(s.clone(), Rat::from_int(1));
                 Ok((m, Rat::ZERO))
@@ -1340,7 +1434,7 @@ fn parse_linear_term(expr: &SExpr) -> Result<(BTreeMap<String, Rat>, Rat), Kerne
                 .ok_or_else(|| invalid("expected term operator"))?;
             match op {
                 "-" if xs.len() == 2 => {
-                    let (m, k) = parse_linear_term(&xs[1])?;
+                    let (m, k) = parse_linear_term(&xs[1], sig)?;
                     let mut out = BTreeMap::new();
                     for (v, c) in m {
                         out.insert(v, c.neg()?);
@@ -1355,7 +1449,7 @@ fn parse_linear_term(expr: &SExpr) -> Result<(BTreeMap<String, Rat>, Rat), Kerne
                     let mut acc_m: BTreeMap<String, Rat> = BTreeMap::new();
                     let mut acc_k = Rat::ZERO;
                     for sub in &xs[1..] {
-                        let (m, k) = parse_linear_term(sub)?;
+                        let (m, k) = parse_linear_term(sub, sig)?;
                         for (v, c) in m {
                             let e = acc_m.entry(v).or_insert(Rat::ZERO);
                             *e = e.add(c)?;
@@ -1365,8 +1459,8 @@ fn parse_linear_term(expr: &SExpr) -> Result<(BTreeMap<String, Rat>, Rat), Kerne
                     Ok((acc_m, acc_k))
                 }
                 "-" if xs.len() == 3 => {
-                    let (mut m1, k1) = parse_linear_term(&xs[1])?;
-                    let (m2, k2) = parse_linear_term(&xs[2])?;
+                    let (mut m1, k1) = parse_linear_term(&xs[1], sig)?;
+                    let (m2, k2) = parse_linear_term(&xs[2], sig)?;
                     for (v, c) in m2 {
                         let e = m1.entry(v).or_insert(Rat::ZERO);
                         *e = e.sub(c)?;
@@ -1374,9 +1468,9 @@ fn parse_linear_term(expr: &SExpr) -> Result<(BTreeMap<String, Rat>, Rat), Kerne
                     Ok((m1, k1.sub(k2)?))
                 }
                 "*" if xs.len() >= 3 => {
-                    let (mut acc_m, mut acc_k) = parse_linear_term(&xs[1])?;
+                    let (mut acc_m, mut acc_k) = parse_linear_term(&xs[1], sig)?;
                     for sub in &xs[2..] {
-                        let (m2, k2) = parse_linear_term(sub)?;
+                        let (m2, k2) = parse_linear_term(sub, sig)?;
                         if acc_m.is_empty() {
                             let mut out = BTreeMap::new();
                             for (v, c) in m2 {
@@ -1398,7 +1492,8 @@ fn parse_linear_term(expr: &SExpr) -> Result<(BTreeMap<String, Rat>, Rat), Kerne
                     Ok((acc_m, acc_k))
                 }
                 _ => {
-                    // Treat uninterpreted application `(f x)` as an opaque linear variable atom
+                    // A numeric application `(f x)` is an opaque linear variable atom.
+                    require_numeric(expr, sig)?;
                     let mut m = BTreeMap::new();
                     m.insert(expr.canonical(), Rat::from_int(1));
                     Ok((m, Rat::ZERO))
@@ -1409,7 +1504,12 @@ fn parse_linear_term(expr: &SExpr) -> Result<(BTreeMap<String, Rat>, Rat), Kerne
     }
 }
 
+/// Reads a numeral, decimal or rational literal. Only atoms [`literal_sort`] classifies are
+/// numbers: `i128::from_str` alone would also read a declarable symbol such as `+5`.
 fn parse_rat_atom(s: &str) -> Result<Rat, KernelError> {
+    if literal_sort(s).is_none() {
+        return Err(invalid(&format!("not a rational atom: `{s}`")));
+    }
     if let Ok(n) = s.parse::<i128>() {
         return Ok(Rat::from_int(n));
     }
@@ -1568,16 +1668,21 @@ fn poly_mul(a: &Poly, b: &Poly) -> Result<Poly, KernelError> {
     Ok(out)
 }
 
-fn parse_poly(expr: &SExpr) -> Result<Poly, KernelError> {
+/// Parses an `Int`/`Real` polynomial. Only numeric literals are constants, and only
+/// numeric-sorted symbols and applications are variables: `true`, `false` and any other
+/// non-numeric term are rejected.
+fn parse_poly(expr: &SExpr, sig: &Signature) -> Result<Poly, KernelError> {
     match expr {
         SExpr::Atom(s) => {
-            if let Ok(r) = parse_rat_atom(s) {
+            if literal_sort(s).is_some() {
+                let r = parse_rat_atom(s)?;
                 let mut p = BTreeMap::new();
                 if !r.is_zero() {
                     p.insert(Vec::new(), r);
                 }
                 Ok(p)
             } else {
+                require_numeric(expr, sig)?;
                 let mut p = BTreeMap::new();
                 p.insert(vec![s.clone()], Rat::from_int(1));
                 Ok(p)
@@ -1589,24 +1694,24 @@ fn parse_poly(expr: &SExpr) -> Result<Poly, KernelError> {
                 "+" => {
                     let mut acc = BTreeMap::new();
                     for sub in &xs[1..] {
-                        let sp = parse_poly(sub)?;
+                        let sp = parse_poly(sub, sig)?;
                         acc = poly_add(&acc, &sp)?;
                     }
                     Ok(acc)
                 }
-                "-" if xs.len() == 2 => poly_neg(&parse_poly(&xs[1])?),
+                "-" if xs.len() == 2 => poly_neg(&parse_poly(&xs[1], sig)?),
                 "-" if xs.len() >= 3 => {
-                    let mut acc = parse_poly(&xs[1])?;
+                    let mut acc = parse_poly(&xs[1], sig)?;
                     for sub in &xs[2..] {
-                        let sp = parse_poly(sub)?;
+                        let sp = parse_poly(sub, sig)?;
                         acc = poly_sub(&acc, &sp)?;
                     }
                     Ok(acc)
                 }
                 "*" if xs.len() >= 2 => {
-                    let mut acc = parse_poly(&xs[1])?;
+                    let mut acc = parse_poly(&xs[1], sig)?;
                     for sub in &xs[2..] {
-                        let sp = parse_poly(sub)?;
+                        let sp = parse_poly(sub, sig)?;
                         acc = poly_mul(&acc, &sp)?;
                     }
                     Ok(acc)
@@ -1619,8 +1724,9 @@ fn parse_poly(expr: &SExpr) -> Result<Poly, KernelError> {
                     }
                     Ok(p)
                 }
-                "to_real" if xs.len() == 2 => parse_poly(&xs[1]),
+                "to_real" if xs.len() == 2 => parse_poly(&xs[1], sig),
                 _ => {
+                    require_numeric(expr, sig)?;
                     let mut p = BTreeMap::new();
                     p.insert(vec![expr.canonical()], Rat::from_int(1));
                     Ok(p)
@@ -1632,15 +1738,15 @@ fn parse_poly(expr: &SExpr) -> Result<Poly, KernelError> {
 }
 
 /// Sound polynomial identity verification: accepts `(= lhs rhs)` iff `poly(lhs) == poly(rhs)`.
-fn verify_poly_eq(target: &SExpr) -> Result<(), KernelError> {
+fn verify_poly_eq(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
     let SExpr::List(xs) = target else {
         return Err(invalid("polynomial rewrite must be `(= lhs rhs)`"));
     };
     if xs.len() != 3 || xs[0].as_atom() != Some("=") {
         return Err(invalid("polynomial rewrite must be `(= lhs rhs)`"));
     }
-    let lhs = parse_poly(&xs[1])?;
-    let rhs = parse_poly(&xs[2])?;
+    let lhs = parse_poly(&xs[1], sig)?;
+    let rhs = parse_poly(&xs[2], sig)?;
     if lhs == rhs {
         Ok(())
     } else {
@@ -1661,12 +1767,12 @@ enum NormComp {
     NeZero(Poly),
 }
 
-fn normalize_comp(expr: &SExpr) -> Result<NormComp, KernelError> {
+fn normalize_comp(expr: &SExpr, sig: &Signature) -> Result<NormComp, KernelError> {
     match expr {
         SExpr::Atom(s) if s == "true" => Ok(NormComp::Const(true)),
         SExpr::Atom(s) if s == "false" => Ok(NormComp::Const(false)),
         SExpr::List(xs) if xs.len() == 2 && xs[0].as_atom() == Some("not") => {
-            match normalize_comp(&xs[1])? {
+            match normalize_comp(&xs[1], sig)? {
                 NormComp::Const(b) => Ok(NormComp::Const(!b)),
                 NormComp::LeZero(p) => Ok(NormComp::LtZero(poly_neg(&p)?)),
                 NormComp::LtZero(p) => Ok(NormComp::LeZero(poly_neg(&p)?)),
@@ -1676,7 +1782,7 @@ fn normalize_comp(expr: &SExpr) -> Result<NormComp, KernelError> {
         }
         SExpr::List(xs) if xs.len() == 3 => {
             let op = xs[0].as_atom().unwrap_or("");
-            let diff = poly_sub(&parse_poly(&xs[1])?, &parse_poly(&xs[2])?)?;
+            let diff = poly_sub(&parse_poly(&xs[1], sig)?, &parse_poly(&xs[2], sig)?)?;
             let is_const = diff.keys().all(Vec::is_empty);
             let cval = diff.get(&Vec::new()).copied().unwrap_or(Rat::ZERO);
             match op {
@@ -1760,15 +1866,15 @@ fn comps_equivalent(l: &NormComp, r: &NormComp) -> Result<bool, KernelError> {
 /// Sound comparison equivalence verification: accepts `(= lhs rhs)` iff both sides normalize
 /// to the exact same canonical comparison relation (up to positive rational scalar factor for
 /// `<=`/`<`, or nonzero scalar factor for `=`/`!=`).
-fn verify_comp_simplify(target: &SExpr) -> Result<(), KernelError> {
+fn verify_comp_simplify(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
     let SExpr::List(xs) = target else {
         return Err(invalid("`comp_simplify` requires `(= lhs rhs)`"));
     };
     if xs.len() != 3 || xs[0].as_atom() != Some("=") {
         return Err(invalid("`comp_simplify` requires `(= lhs rhs)`"));
     }
-    let l = normalize_comp(&xs[1])?;
-    let r = normalize_comp(&xs[2])?;
+    let l = normalize_comp(&xs[1], sig)?;
+    let r = normalize_comp(&xs[2], sig)?;
     if comps_equivalent(&l, &r)? {
         Ok(())
     } else {
@@ -1778,7 +1884,7 @@ fn verify_comp_simplify(target: &SExpr) -> Result<(), KernelError> {
 
 /// Sound `la_mult_pos` / `la_mult_neg`:
 /// Verifies `(=> (and (< c 0) (op1 a b)) (op2 (* c a) (* c b)))` (and `> c 0` for pos).
-fn verify_la_mult(target: &SExpr, is_pos: bool) -> Result<(), KernelError> {
+fn verify_la_mult(target: &SExpr, is_pos: bool, sig: &Signature) -> Result<(), KernelError> {
     let SExpr::List(imp) = target else {
         return Err(invalid("`la_mult` requires `(=> (and cond rel1) rel2)`"));
     };
@@ -1826,8 +1932,8 @@ fn verify_la_mult(target: &SExpr, is_pos: bool) -> Result<(), KernelError> {
     if !op_ok {
         return Err(invalid("`la_mult` comparison direction mismatch"));
     }
-    let p1 = poly_sub(&parse_poly(&r1[1])?, &parse_poly(&r1[2])?)?;
-    let p2 = poly_sub(&parse_poly(&r2[1])?, &parse_poly(&r2[2])?)?;
+    let p1 = poly_sub(&parse_poly(&r1[1], sig)?, &parse_poly(&r1[2], sig)?)?;
+    let p2 = poly_sub(&parse_poly(&r2[1], sig)?, &parse_poly(&r2[2], sig)?)?;
     let mut scaled = BTreeMap::new();
     for (m, coeff) in &p1 {
         let v = coeff.mul(c)?;
@@ -1843,7 +1949,7 @@ fn verify_la_mult(target: &SExpr, is_pos: bool) -> Result<(), KernelError> {
 }
 
 /// Sound `la_rw_eq`: verifies `(= (= a b) (and (<= a b) (<= b a)))` (and flipped `>=`/order forms).
-fn verify_la_rw_eq(target: &SExpr) -> Result<(), KernelError> {
+fn verify_la_rw_eq(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
     let SExpr::List(xs) = target else {
         return Err(invalid("`la_rw_eq` requires `(= lhs rhs)`"));
     };
@@ -1861,18 +1967,16 @@ fn verify_la_rw_eq(target: &SExpr) -> Result<(), KernelError> {
         {
             return Ok(false);
         }
-        let le_ab = normalize_comp(&SExpr::List(vec![
-            SExpr::Atom("<=".into()),
-            eq[1].clone(),
-            eq[2].clone(),
-        ]))?;
-        let le_ba = normalize_comp(&SExpr::List(vec![
-            SExpr::Atom("<=".into()),
-            eq[2].clone(),
-            eq[1].clone(),
-        ]))?;
-        let c1 = normalize_comp(&conj[1])?;
-        let c2 = normalize_comp(&conj[2])?;
+        let le_ab = normalize_comp(
+            &SExpr::List(vec![SExpr::Atom("<=".into()), eq[1].clone(), eq[2].clone()]),
+            sig,
+        )?;
+        let le_ba = normalize_comp(
+            &SExpr::List(vec![SExpr::Atom("<=".into()), eq[2].clone(), eq[1].clone()]),
+            sig,
+        )?;
+        let c1 = normalize_comp(&conj[1], sig)?;
+        let c2 = normalize_comp(&conj[2], sig)?;
         let direct = comps_equivalent(&c1, &le_ab)? && comps_equivalent(&c2, &le_ba)?;
         let swapped = comps_equivalent(&c1, &le_ba)? && comps_equivalent(&c2, &le_ab)?;
         Ok(direct || swapped)
@@ -1887,7 +1991,11 @@ fn verify_la_rw_eq(target: &SExpr) -> Result<(), KernelError> {
 /// Sound semantic rewrite verifier for `rare_rewrite`, `dsl_rewrite`, `evaluate`, `ac_simp`,
 /// `all_simplify`, and `arith_poly_norm_rel`. Never trusts the rewrite rule name — independently
 /// proves algebraic, comparison, or propositional equivalence (optionally using equality premises).
-fn verify_semantic_rewrite(target: &SExpr, premises: &[&SExpr]) -> Result<(), KernelError> {
+fn verify_semantic_rewrite(
+    target: &SExpr,
+    premises: &[&SExpr],
+    sig: &Signature,
+) -> Result<(), KernelError> {
     let check_uncond = |eq_expr: &SExpr| -> Result<(), KernelError> {
         if let SExpr::List(xs) = eq_expr
             && xs.len() == 3
@@ -1896,10 +2004,10 @@ fn verify_semantic_rewrite(target: &SExpr, premises: &[&SExpr]) -> Result<(), Ke
         {
             return Ok(());
         }
-        verify_poly_eq(eq_expr)
-            .or_else(|_| verify_comp_simplify(eq_expr))
-            .or_else(|_| verify_la_rw_eq(eq_expr))
-            .or_else(|_| verify_bool_or_eq_simplify(eq_expr))
+        verify_poly_eq(eq_expr, sig)
+            .or_else(|_| verify_comp_simplify(eq_expr, sig))
+            .or_else(|_| verify_la_rw_eq(eq_expr, sig))
+            .or_else(|_| verify_bool_or_eq_simplify(eq_expr, sig))
     };
 
     if check_uncond(target).is_ok() {
@@ -2113,7 +2221,7 @@ fn verify_eq_congruent_pred(lits: &[SExpr]) -> Result<(), KernelError> {
 }
 
 /// Exact truth-table equivalence checker for propositional/equality rewrites (`<= 6` atoms).
-fn verify_bool_or_eq_simplify(target: &SExpr) -> Result<(), KernelError> {
+fn verify_bool_or_eq_simplify(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
     let SExpr::List(xs) = target else {
         return Err(invalid("boolean/eq simplify requires `(= lhs rhs)`"));
     };
@@ -2161,8 +2269,8 @@ fn verify_bool_or_eq_simplify(target: &SExpr) -> Result<(), KernelError> {
     }
     // General truth-table equivalence over atomic subformulas (max 6 atoms => 64 rows)
     let mut atoms: Vec<SExpr> = Vec::new();
-    collect_bool_atoms(&xs[1], &mut atoms);
-    collect_bool_atoms(&xs[2], &mut atoms);
+    collect_bool_atoms(&xs[1], &mut atoms, sig)?;
+    collect_bool_atoms(&xs[2], &mut atoms, sig)?;
     if atoms.len() > 6 {
         return Err(invalid(
             "boolean simplify exceeds kernel 6-atom truth-table bound",
@@ -2181,13 +2289,19 @@ fn verify_bool_or_eq_simplify(target: &SExpr) -> Result<(), KernelError> {
     Ok(())
 }
 
-fn collect_bool_atoms(expr: &SExpr, atoms: &mut Vec<SExpr>) {
+/// Collects the atoms of a Boolean formula for the truth table. Every atom must be a
+/// `Bool`-sorted term.
+fn collect_bool_atoms(
+    expr: &SExpr,
+    atoms: &mut Vec<SExpr>,
+    sig: &Signature,
+) -> Result<(), KernelError> {
     match expr {
         SExpr::Atom(s) if s == "true" || s == "false" => {}
         SExpr::List(xs) if !xs.is_empty() => match xs[0].as_atom() {
             Some("not" | "and" | "or" | "=>" | "xor") => {
                 for sub in &xs[1..] {
-                    collect_bool_atoms(sub, atoms);
+                    collect_bool_atoms(sub, atoms, sig)?;
                 }
             }
             Some("=") if xs.len() == 3 => {
@@ -2200,24 +2314,34 @@ fn collect_bool_atoms(expr: &SExpr, atoms: &mut Vec<SExpr>) {
                     ),
                 };
                 if is_bool_side(&xs[1]) || is_bool_side(&xs[2]) {
-                    collect_bool_atoms(&xs[1], atoms);
-                    collect_bool_atoms(&xs[2], atoms);
-                } else if !atoms.contains(expr) {
-                    atoms.push(expr.clone());
+                    collect_bool_atoms(&xs[1], atoms, sig)?;
+                    collect_bool_atoms(&xs[2], atoms, sig)?;
+                } else {
+                    push_bool_atom(expr, atoms, sig)?;
                 }
             }
-            _ => {
-                if !atoms.contains(expr) {
-                    atoms.push(expr.clone());
-                }
-            }
+            _ => push_bool_atom(expr, atoms, sig)?,
         },
-        _ => {
-            if !atoms.contains(expr) {
-                atoms.push(expr.clone());
-            }
-        }
+        _ => push_bool_atom(expr, atoms, sig)?,
     }
+    Ok(())
+}
+
+fn push_bool_atom(
+    expr: &SExpr,
+    atoms: &mut Vec<SExpr>,
+    sig: &Signature,
+) -> Result<(), KernelError> {
+    if sort_of(expr, sig)? != Sort::Bool {
+        return Err(invalid(&format!(
+            "truth-table atom `{}` is not Bool",
+            expr.canonical()
+        )));
+    }
+    if !atoms.contains(expr) {
+        atoms.push(expr.clone());
+    }
+    Ok(())
 }
 
 fn eval_bool_formula(expr: &SExpr, atoms: &[SExpr], mask: usize) -> Result<bool, KernelError> {
@@ -2266,11 +2390,13 @@ fn eval_bool_formula(expr: &SExpr, atoms: &[SExpr], mask: usize) -> Result<bool,
     }
 }
 
+/// Reads an integer numeral; only atoms [`literal_sort`] classifies as `Int` are numerals.
 fn parse_i128(sexpr: &SExpr) -> Result<i128, KernelError> {
     match sexpr {
-        SExpr::Atom(s) => s
+        SExpr::Atom(s) if literal_sort(s) == Some(Sort::Int) => s
             .parse::<i128>()
-            .map_err(|_| invalid(&format!("expected integer atom, found `{s}`"))),
+            .map_err(|_| invalid(&format!("integer atom out of range: `{s}`"))),
+        SExpr::Atom(s) => Err(invalid(&format!("expected integer atom, found `{s}`"))),
         SExpr::List(xs) if xs.len() == 2 && xs[0].as_atom() == Some("-") => {
             let n = parse_i128(&xs[1])?;
             n.checked_neg()
@@ -2376,5 +2502,67 @@ fn parse_one(tokens: &[String], pos: &mut usize) -> Result<SExpr, KernelError> {
     } else {
         *pos += 1;
         Ok(SExpr::Atom(tok.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(src: &str) -> SExpr {
+        parse_sexprs(src).expect("term parses").remove(0)
+    }
+
+    fn sig() -> Signature {
+        let mut sig = Signature::default();
+        sig.consts.insert("x".into(), Sort::Int);
+        sig.consts.insert("p".into(), Sort::Bool);
+        sig
+    }
+
+    // These parsers also run on terms the sort pass has accepted, such as the sides of a
+    // Boolean `=`, so they must check sorts themselves rather than read any atom as a variable.
+    #[test]
+    fn arithmetic_parsing_accepts_only_numeric_terms() {
+        let sig = sig();
+        for ok in ["x", "(+ x 1)", "(* 2 x)", "-3", "3/2", "(ite p x 0)"] {
+            assert!(parse_linear_term(&term(ok), &sig).is_ok(), "{ok}");
+            assert!(parse_poly(&term(ok), &sig).is_ok(), "{ok}");
+        }
+        for bad in [
+            "p",
+            "true",
+            "false",
+            "(+ x p)",
+            "(not p)",
+            "y",
+            "(ite p p p)",
+        ] {
+            assert!(parse_linear_term(&term(bad), &sig).is_err(), "{bad}");
+            assert!(parse_poly(&term(bad), &sig).is_err(), "{bad}");
+        }
+        assert!(parse_linear_rel(&term("(= p true)"), &sig).is_err());
+        assert!(normalize_comp(&term("(= p true)"), &sig).is_err());
+        // A numeral too large for the kernel is an error, never a variable.
+        // A declarable symbol that `i128::from_str` would read is never a number.
+        for plus in ["+5", "+1.5", "1/+2", ".5", "-.5"] {
+            assert!(parse_rat(&term(plus)).is_err(), "{plus}");
+            assert!(parse_i128(&term(plus)).is_err(), "{plus}");
+            assert!(parse_linear_term(&term(&format!("(/ {plus} 1)")), &sig).is_err());
+            assert!(parse_poly(&term(&format!("(/ {plus} 1)")), &sig).is_err());
+        }
+        let huge = "1000000000000000000000000000000000000000000";
+        assert!(parse_linear_term(&term(huge), &sig).is_err());
+        assert!(parse_poly(&term(huge), &sig).is_err());
+    }
+
+    #[test]
+    fn truth_table_atoms_must_be_bool() {
+        let sig = sig();
+        let mut atoms = Vec::new();
+        assert!(collect_bool_atoms(&term("(and p (<= x 0))"), &mut atoms, &sig).is_ok());
+        assert_eq!(atoms, vec![term("p"), term("(<= x 0)")]);
+        assert!(collect_bool_atoms(&term("(and p 0)"), &mut Vec::new(), &sig).is_err());
+        assert!(collect_bool_atoms(&term("(or x p)"), &mut Vec::new(), &sig).is_err());
     }
 }

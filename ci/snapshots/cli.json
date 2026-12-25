@@ -235,10 +235,25 @@
     ]
   },
   "verify": {
+    "bundle_diagnostics": [],
     "check_diagnostics": [],
     "disk_proof_hits": "integer",
     "disk_proof_writes": "integer",
     "lock_violations": [],
+    "package_counts": [
+      {
+        "obligations": "integer",
+        "package": "string",
+        "proven_bundled": "integer",
+        "proven_local_tier1": "integer",
+        "proven_tier0": "integer",
+        "refuted": "integer",
+        "tier1_vcs_bundled": "integer",
+        "tier1_vcs_local": "integer",
+        "trust_exempt": "integer",
+        "unknown": "integer"
+      }
+    ],
     "reports": [
       {
         "cache_key": "string",
@@ -265,10 +280,25 @@
     "verified": "boolean"
   },
   "verify_refuted": {
+    "bundle_diagnostics": [],
     "check_diagnostics": [],
     "disk_proof_hits": "integer",
     "disk_proof_writes": "integer",
     "lock_violations": [],
+    "package_counts": [
+      {
+        "obligations": "integer",
+        "package": "string",
+        "proven_bundled": "integer",
+        "proven_local_tier1": "integer",
+        "proven_tier0": "integer",
+        "refuted": "integer",
+        "tier1_vcs_bundled": "integer",
+        "tier1_vcs_local": "integer",
+        "trust_exempt": "integer",
+        "unknown": "integer"
+      }
+    ],
     "reports": [
       {
         "counterexample": {
@@ -323,10 +353,25 @@
     "verified": "boolean"
   },
   "verify_unknown": {
+    "bundle_diagnostics": [],
     "check_diagnostics": [],
     "disk_proof_hits": "integer",
     "disk_proof_writes": "integer",
     "lock_violations": [],
+    "package_counts": [
+      {
+        "obligations": "integer",
+        "package": "string",
+        "proven_bundled": "integer",
+        "proven_local_tier1": "integer",
+        "proven_tier0": "integer",
+        "refuted": "integer",
+        "tier1_vcs_bundled": "integer",
+        "tier1_vcs_local": "integer",
+        "trust_exempt": "integer",
+        "unknown": "integer"
+      }
+    ],
     "reports": [
       {
         "detail": "string",

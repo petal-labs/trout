@@ -645,6 +645,7 @@ mod tests {
             obligations: vec![],
             overall,
             spec_gap: None,
+            package: String::new(),
         }
     }
 

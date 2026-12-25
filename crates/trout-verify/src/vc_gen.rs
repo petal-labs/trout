@@ -14,13 +14,13 @@
 
 pub(crate) mod structured;
 
-use crate::smt::{cvc5_available, solve_with_cvc5_alethe};
+use crate::tier1::{ProofEvidence, prove_tier1, tier1_available};
 use crate::{Callee, Callees, ObligationResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
 use trout_kernel::{
-    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
+    ProofCacheKeyInput, ProofStatus, ProofTier, Signature, UnknownReason, ValidatedCounterexample,
     check_alethe_proof, compute_proof_cache_key,
 };
 use trout_syntax::ast::*;
@@ -1700,6 +1700,7 @@ fn sym_exec_call(
                                     ),
                                     span: call_span,
                                     contract_span: Some(req.span),
+                                    evidence: crate::tier0_evidence(&status),
                                     status,
                                 });
                                 return None;
@@ -1732,6 +1733,7 @@ fn sym_exec_call(
                                 ),
                                 span: call_span,
                                 contract_span: Some(req.span),
+                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Refuted { counterexample: ce },
                             });
                         } else {
@@ -1743,6 +1745,7 @@ fn sym_exec_call(
                                 ),
                                 span: call_span,
                                 contract_span: Some(req.span),
+                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Unknown {
                                     reason: UnknownReason::UnsupportedTheory,
                                     detail: format!(
@@ -1760,6 +1763,7 @@ fn sym_exec_call(
                 let status = req_status.unwrap_or_else(|| {
                     crate::prove_via_alethe(
                         "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
+                        &Signature::default(),
                         &format!("(vc call_req {}->{callee_name} tautology)", ctx.qname),
                         ctx.spec_hash,
                         ctx.policy,
@@ -1773,6 +1777,7 @@ fn sym_exec_call(
                     message: format!("Precondition of `{callee_name}` at call site: proven."),
                     span: call_span,
                     contract_span: Some(req.span),
+                    evidence: crate::tier0_evidence(&status),
                     status,
                 });
             }
@@ -2639,21 +2644,20 @@ fn emit_and_check_farkas_cert(
         arg_strs.join(" ")
     ));
     let cert_src = lines.join("\n");
+    // Every Fourier-Motzkin variable is an `Int` constant.
+    let sig = crate::int_signature(atoms.iter().flat_map(|a| a.lhs.terms.keys().cloned()));
     let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
         regenerated_vc_sexpr: vc_label,
         target_arith_profile: TARGET_ARITH_PROFILE,
         transitive_def_hashes: &[spec_hash.to_string()],
         verifier_policy: &policy.canonical_str(),
     });
-    match check_alethe_proof(&cert_src) {
-        Ok(checked) => {
-            crate::bundle::record_verified_cert(&checked.cert_hash, &cert_src);
-            ProofStatus::Proven {
-                cert_hash: checked.cert_hash,
-                tier: ProofTier::Tier0Builtin,
-                cache_key,
-            }
-        }
+    match check_alethe_proof(&cert_src, &sig) {
+        Ok(checked) => ProofStatus::Proven {
+            cert_hash: checked.cert_hash,
+            tier: ProofTier::Tier0Builtin,
+            cache_key,
+        },
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
@@ -2913,6 +2917,8 @@ pub(crate) fn verify_general_fn_with_callees(
     };
 
     let mut obligations = Vec::new();
+    // The sources of the postcondition's path VC proofs.
+    let mut evidence = BTreeSet::new();
     let mut all_paths: Vec<(SymState, SymVal)> = Vec::new();
     for r_conj in &req_dnf {
         let Some(paths) = sym_exec_block(
@@ -2965,10 +2971,12 @@ pub(crate) fn verify_general_fn_with_callees(
                                 ),
                                 span: impl_decl.sig.span,
                                 contract_span: Some(ens.span),
+                                evidence: crate::tier0_evidence(&status),
                                 status,
                             });
                             return Some(obligations);
                         }
+                        evidence.insert(ProofEvidence::Tier0);
                         ctx.proven_count += 1;
                         ctx.last_proven = Some(status);
                     }
@@ -2991,20 +2999,42 @@ pub(crate) fn verify_general_fn_with_callees(
                                 ),
                                 span: impl_decl.sig.span,
                                 contract_span: Some(ens.span),
+                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Refuted { counterexample: ce },
                             });
                             return Some(obligations);
                         }
-                        // Rational SAT point had no integer counterexample:
-                        // escalate to live Tier 1 cvc5 on monic VC if installed, else honest Unknown!
-                        if cvc5_available()
+                        // Rational SAT point had no integer counterexample: escalate the monic
+                        // VC to Tier 1 (bundled evidence or local cvc5), else honest Unknown!
+                        if tier1_available()
                             && let Some(smt) = format_monic_qflra_vc(qname, &atoms)
                         {
-                            let t1 = solve_with_cvc5_alethe(&smt, spec_hash, policy);
-                            if t1.is_proven() {
+                            let (t1, source) = prove_tier1(&smt, spec_hash, policy);
+                            if let Some(source) = source {
+                                evidence.insert(source);
                                 ctx.proven_count += 1;
                                 ctx.last_proven = Some(t1);
                                 continue;
+                            }
+                            if let ProofStatus::Unknown {
+                                reason:
+                                    UnknownReason::CertificateInvalid
+                                    | UnknownReason::CertificateHoleRejected,
+                                ..
+                            } = t1
+                            {
+                                obligations.push(ObligationResult {
+                                    code: "V0402",
+                                    kind: "certificate_check_failed",
+                                    message: format!(
+                                        "Tier 1 certificate failed the obligation check for `{qname}`."
+                                    ),
+                                    span: impl_decl.sig.span,
+                                    contract_span: Some(ens.span),
+                                    evidence: BTreeSet::new(),
+                                    status: t1,
+                                });
+                                return Some(obligations);
                             }
                         }
                         obligations.push(ObligationResult {
@@ -3015,6 +3045,7 @@ pub(crate) fn verify_general_fn_with_callees(
                             ),
                             span: impl_decl.sig.span,
                             contract_span: Some(ens.span),
+                            evidence: BTreeSet::new(),
                             status: ProofStatus::Unknown {
                                 reason: UnknownReason::CounterexampleSpurious,
                                 detail: "fractional linear relaxation witness did not validate as an integer counterexample".into(),
@@ -3033,6 +3064,7 @@ pub(crate) fn verify_general_fn_with_callees(
     let st = ctx.last_proven.unwrap_or_else(|| {
         crate::prove_via_alethe(
             "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
+            &Signature::default(),
             &format!("(vc general_post {qname} tautology)"),
             spec_hash,
             policy,
@@ -3049,6 +3081,11 @@ pub(crate) fn verify_general_fn_with_callees(
         ),
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
+        evidence: if evidence.is_empty() {
+            crate::tier0_evidence(&st)
+        } else {
+            evidence
+        },
         status: st,
     });
     Some(obligations)
@@ -3277,7 +3314,7 @@ pub fn impossible_order(a: i64, b: i64, c: i64) -> i64
 
     #[test]
     fn general_ast_to_smt_live_cvc5_alethe_verification_when_installed() {
-        if !cvc5_available() {
+        if !crate::smt::cvc5_available() {
             return;
         }
         let src = r#"
@@ -3325,11 +3362,8 @@ pub fn transitive_bound(a: i64, b: i64, c: i64) -> i64
                 let vcs = extract_monic_smtlib2_vcs(&decl.sig, decl)
                     .expect("AST-to-SMT extraction failed");
                 for (i, vc) in vcs.iter().enumerate() {
-                    let st = solve_with_cvc5_alethe(
-                        vc,
-                        "sha256:general-ast-ci",
-                        &VerifierPolicy::default(),
-                    );
+                    let (st, _) =
+                        prove_tier1(vc, "sha256:general-ast-ci", &VerifierPolicy::default());
                     eprintln!("live cvc5 AST VC [{} #{i}] -> {st:?}", decl.sig.name);
                     assert!(
                         matches!(

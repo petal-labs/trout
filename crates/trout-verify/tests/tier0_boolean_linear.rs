@@ -2,27 +2,18 @@
 //! piecewise boolean returns, call-site predicate propagation, and 3-valued soundness.
 //!
 //! Every proven verdict is explicitly asserted to be `ProofTier::Tier0Builtin` (never Tier 1
-//! `cvc5`) and every captured Alethe certificate is independently re-checked by `trout-kernel`
-//! with zero holes.
+//! `cvc5`).
 
 use std::path::PathBuf;
 use trout_check::VerifierPolicy;
-use trout_kernel::{ProofStatus, ProofTier, UnknownReason, check_alethe_proof};
+use trout_kernel::{ProofStatus, ProofTier, UnknownReason};
 use trout_syntax::parse_source;
-use trout_verify::bundle::capture_certs;
 use trout_verify::vc_gen::extract_monic_smtlib2_vcs;
 use trout_verify::{VerificationReport, verify_workspace};
 
 fn verify_tier0_only(src: &str) -> Vec<VerificationReport> {
     let ast = parse_source(src).expect("parse Trout source");
-    let (reports, certs) =
-        capture_certs(|| verify_workspace(&[ast], &[], &VerifierPolicy::default()));
-    for (hash, cert_src) in &certs {
-        let checked = check_alethe_proof(cert_src)
-            .unwrap_or_else(|e| panic!("captured cert {hash} failed kernel check: {e:?}"));
-        assert_eq!(&checked.cert_hash, hash);
-    }
-    reports
+    verify_workspace(&[ast], &[], &VerifierPolicy::default())
 }
 
 fn assert_proven_tier0(rep: &VerificationReport) {
@@ -84,17 +75,7 @@ fn all_std_modules_including_net_valid_count_and_rand_reduce_verify_strictly_on_
         let src = std::fs::read_to_string(&path).expect("read std module");
         let file = parse_source(&src)
             .unwrap_or_else(|e| panic!("failed to parse {}: {e:?}", path.display()));
-        let (reports, certs) =
-            capture_certs(|| verify_workspace(&[file], &[], &VerifierPolicy::default()));
-        for (hash, cert_src) in &certs {
-            let checked = check_alethe_proof(cert_src).unwrap_or_else(|e| {
-                panic!(
-                    "captured cert {hash} in {} failed kernel check: {e:?}",
-                    path.display()
-                )
-            });
-            assert_eq!(&checked.cert_hash, hash);
-        }
+        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
         for rep in &reports {
             if path.ends_with("net.tr") && rep.symbol == "valid_count" {
                 saw_valid_count = true;

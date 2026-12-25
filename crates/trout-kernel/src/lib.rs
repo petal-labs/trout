@@ -3,11 +3,13 @@
 pub mod alethe;
 pub mod json;
 pub mod sha256;
+pub mod sorts;
 pub mod verdict;
 
-pub use alethe::{CheckedCertificate, KernelError, SExpr, check_alethe_proof};
+pub use alethe::{CheckedCertificate, KernelError, SExpr, check_alethe_proof, parse_sexprs};
 pub use json::JsonVal;
 pub use sha256::{Sha256, sha256_hex, sha256_prefixed};
+pub use sorts::{FunSort, Signature, Sort};
 pub use verdict::{
     KERNEL_VERSION, ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason,
     ValidatedCounterexample, compute_proof_cache_key,
@@ -16,6 +18,25 @@ pub use verdict::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The constants and functions the certificates below use.
+    fn sig() -> Signature {
+        let mut sig = Signature::default();
+        for p in ["p", "q", "r"] {
+            sig.consts.insert(p.into(), Sort::Bool);
+        }
+        for x in ["x", "y", "z", "a", "b", "n", "p_rem"] {
+            sig.consts.insert(x.into(), Sort::Int);
+        }
+        sig.funs.insert(
+            "f".into(),
+            FunSort {
+                args: vec![Sort::Int],
+                ret: Sort::Int,
+            },
+        );
+        sig
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {
@@ -41,10 +62,198 @@ mod tests {
             (assume h2 (>= x 11))
             (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))
         "#;
-        let checked = check_alethe_proof(cert).expect("valid Farkas proof must pass");
+        let checked = check_alethe_proof(cert, &sig()).expect("valid Farkas proof must pass");
         assert_eq!(checked.step_count, 1);
         assert_eq!(checked.assumption_count, 2);
         assert!(checked.cert_hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn checked_certificate_lists_top_level_assumptions() {
+        let cert = r#"
+            (assume h1 (<= x 10))
+            (assume h2 (>= x 11))
+            (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))
+        "#;
+        let checked = check_alethe_proof(cert, &sig()).expect("valid Farkas proof must pass");
+        let expected = parse_sexprs("(<= x 10) (>= x 11)").expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
+        assert_eq!(checked.assumptions.len(), checked.assumption_count);
+    }
+
+    #[test]
+    fn anchor_assumptions_are_not_top_level() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h_sub q)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h_sub))
+        (assume a2 q)
+        (step t3 (cl) :rule resolution :premises (t2 a2))
+        "#;
+        let checked = check_alethe_proof(cert, &sig()).expect("anchor subproof must verify");
+        let expected = parse_sexprs("p (not p) q").expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
+    }
+
+    fn assert_invalid_naming(cert: &str, id: &str) {
+        let err = check_alethe_proof(cert, &sig()).expect_err("certificate must be rejected");
+        assert_eq!(err.reason, UnknownReason::CertificateInvalid);
+        assert!(
+            err.message.contains(&format!("`{id}`")),
+            "message must name `{id}`: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn anchor_assumption_cannot_be_cited_after_subproof() {
+        let cert = r#"
+        (assume a0 (<= x 10))
+        (anchor :step t2)
+        (assume h (>= x 11))
+        (step t1 (cl) :rule la_generic :premises (a0 h) :args (1 1))
+        (step t2 (cl (not (>= x 11))) :rule subproof :discharge (h))
+        (step t3 (cl) :rule la_generic :premises (a0 h) :args (1 1))
+        "#;
+        assert_invalid_naming(cert, "h");
+    }
+
+    #[test]
+    fn inner_step_cannot_be_cited_after_subproof() {
+        let cert = r#"
+        (assume a0 (<= x 10))
+        (anchor :step t2)
+        (assume h (>= x 11))
+        (step t1 (cl) :rule la_generic :premises (a0 h) :args (1 1))
+        (step t2 (cl (not (>= x 11))) :rule subproof :discharge (h))
+        (step t3 (cl) :rule contraction :premises (t1))
+        "#;
+        assert_invalid_naming(cert, "t1");
+    }
+
+    #[test]
+    fn discharge_must_name_only_the_anchors_assumptions() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h_sub q)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not p)) :rule subproof :discharge (a0))
+        (step t3 (cl) :rule resolution :premises (t2 a0))
+        "#;
+        assert_invalid_naming(cert, "a0");
+    }
+
+    #[test]
+    fn discharge_must_cover_all_anchor_assumptions() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h1 q)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h1))
+        (assume a2 q)
+        (step t3 (cl) :rule resolution :premises (t2 a2))
+        "#;
+        assert_invalid_naming(cert, "h2");
+    }
+
+    #[test]
+    fn inner_step_cannot_reuse_anchor_assumption_id() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t2)
+        (assume h q)
+        (step h (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h))
+        (assume a2 q)
+        (step t3 (cl) :rule resolution :premises (t2 a2))
+        "#;
+        assert_invalid_naming(cert, "h");
+    }
+
+    #[test]
+    fn nested_subproof_id_cannot_be_cited_after_outer_anchor_closes() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t4)
+        (assume h1 q)
+        (anchor :step t2)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not r)) :rule subproof :discharge (h2))
+        (step t3 (cl (not r)) :rule contraction :premises (t2))
+        (step t4 (cl (not q) (not r)) :rule subproof :discharge (h1))
+        (assume a3 r)
+        (step t5 (cl) :rule resolution :premises (t2 a3))
+        "#;
+        assert_invalid_naming(cert, "t2");
+    }
+
+    #[test]
+    fn discharge_cannot_name_an_enclosing_anchors_assumption() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t4)
+        (assume h1 q)
+        (anchor :step t2)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not q)) :rule subproof :discharge (h1))
+        (step t3 (cl (not q)) :rule contraction :premises (t2))
+        (step t4 (cl (not q)) :rule subproof :discharge (h1))
+        (assume a2 q)
+        (step t5 (cl) :rule resolution :premises (t4 a2))
+        "#;
+        assert_invalid_naming(cert, "h1");
+    }
+
+    #[test]
+    fn valid_nested_subproof_still_accepted() {
+        let cert = r#"
+        (assume a0 p)
+        (assume a1 (not p))
+        (anchor :step t4)
+        (assume h1 q)
+        (anchor :step t2)
+        (assume h2 r)
+        (step t1 (cl) :rule resolution :premises (a0 a1))
+        (step t2 (cl (not r)) :rule subproof :discharge (h2))
+        (step t3 (cl (not r)) :rule contraction :premises (t2))
+        (step t4 (cl (not q) (not r)) :rule subproof :discharge (h1))
+        (assume a2 q)
+        (assume a3 r)
+        (step t5 (cl) :rule resolution :premises (t4 a2 a3))
+        "#;
+        let checked = check_alethe_proof(cert, &sig()).expect("nested subproof must verify");
+        let expected = parse_sexprs("p (not p) q r").expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
+        assert_eq!(checked.step_count, 5);
+    }
+
+    #[test]
+    fn named_assumptions_are_expanded() {
+        let cert = r#"
+        (
+          (assume a0 (>= p_rem (! (+ (* n 8) 23) :named @p_1)))
+          (assume a1 (< p_rem @p_1))
+          (step t1 (cl (not (>= p_rem @p_1)) (not (< p_rem @p_1))) :rule la_generic :args ((- (/ 1 2)) (/ 1 2)))
+          (step t2 (cl) :rule resolution :premises (t1 a0 a1) :args ((>= p_rem @p_1) false (< p_rem @p_1) false))
+        )
+        "#;
+        let checked = check_alethe_proof(cert, &sig()).expect("cvc5-style LIA proof must verify");
+        let expected = parse_sexprs("(>= p_rem (+ (* n 8) 23)) (< p_rem (+ (* n 8) 23))")
+            .expect("formulas parse");
+        assert_eq!(checked.assumptions, expected);
     }
 
     #[test]
@@ -53,14 +262,14 @@ mod tests {
             (assume h1 (<= x 10))
             (step t1 (cl) :rule hole :premises (h1))
         "#;
-        let err = check_alethe_proof(hole_cert).unwrap_err();
+        let err = check_alethe_proof(hole_cert, &sig()).unwrap_err();
         assert_eq!(err.reason, UnknownReason::CertificateHoleRejected);
 
         let trust_cert = r#"
             (assume h1 (<= x 10))
             (step t1 (cl) :rule trust :premises (h1))
         "#;
-        let err2 = check_alethe_proof(trust_cert).unwrap_err();
+        let err2 = check_alethe_proof(trust_cert, &sig()).unwrap_err();
         assert_eq!(err2.reason, UnknownReason::CertificateHoleRejected);
     }
 
@@ -72,7 +281,7 @@ mod tests {
             (assume h2 (>= x 5))
             (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))
         "#;
-        let err = check_alethe_proof(bogus).unwrap_err();
+        let err = check_alethe_proof(bogus, &sig()).unwrap_err();
         assert_eq!(err.reason, UnknownReason::CertificateInvalid);
     }
 
@@ -87,7 +296,7 @@ mod tests {
             i64::MIN,
             i64::MAX
         );
-        assert!(check_alethe_proof(&valid).is_ok());
+        assert!(check_alethe_proof(&valid, &sig()).is_ok());
 
         let invalid = format!(
             "(assume h1 (not (in_range -1000001000000 9223372036854775808 {} {})))\n\
@@ -98,7 +307,7 @@ mod tests {
             i64::MAX
         );
         assert_eq!(
-            check_alethe_proof(&invalid).unwrap_err().reason,
+            check_alethe_proof(&invalid, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
     }
@@ -115,7 +324,8 @@ mod tests {
           (step t2 (cl) :rule resolution :premises (t1 a0 a1) :args ((>= p_rem @p_1) false (< p_rem @p_1) false))
         )
         "#;
-        let checked = check_alethe_proof(cvc5_lia).expect("cvc5-style LIA proof must verify");
+        let checked =
+            check_alethe_proof(cvc5_lia, &sig()).expect("cvc5-style LIA proof must verify");
         assert_eq!(checked.assumption_count, 2);
         assert_eq!(checked.step_count, 2);
 
@@ -130,13 +340,14 @@ mod tests {
           (step t3 (cl) :rule resolution :premises (t2 a2))
         )
         "#;
-        let checked_uf = check_alethe_proof(cvc5_uf).expect("cvc5-style UF proof must verify");
+        let checked_uf =
+            check_alethe_proof(cvc5_uf, &sig()).expect("cvc5-style UF proof must verify");
         assert_eq!(checked_uf.step_count, 3);
 
         // Negative check: `trust_f` and invalid rational Farkas weights MUST be rejected!
         let bad_trust = "(assume a0 (<= x 5))\n(step t1 (cl) :rule trust_f :premises (a0))";
         assert_eq!(
-            check_alethe_proof(bad_trust).unwrap_err().reason,
+            check_alethe_proof(bad_trust, &sig()).unwrap_err().reason,
             UnknownReason::CertificateHoleRejected
         );
         let bad_farkas = r#"
@@ -148,7 +359,7 @@ mod tests {
         )
         "#;
         assert_eq!(
-            check_alethe_proof(bad_farkas).unwrap_err().reason,
+            check_alethe_proof(bad_farkas, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
     }
@@ -165,7 +376,7 @@ mod tests {
         (assume a2 q)
         (step t3 (cl) :rule resolution :premises (t2 a2))
         "#;
-        let checked = check_alethe_proof(cert).expect("anchor subproof must verify");
+        let checked = check_alethe_proof(cert, &sig()).expect("anchor subproof must verify");
         assert_eq!(checked.step_count, 3);
     }
 
@@ -179,7 +390,7 @@ mod tests {
         (step t3 (cl (= (and p (and q r)) (and r p q))) :rule bool_simplify)
         (step t4 (cl) :rule resolution :premises (a0 a1))
         "#;
-        assert!(check_alethe_proof(valid).is_ok());
+        assert!(check_alethe_proof(valid, &sig()).is_ok());
 
         let bogus_poly = r#"
         (assume a0 p)
@@ -188,7 +399,7 @@ mod tests {
         (step t2 (cl) :rule resolution :premises (a0 a1))
         "#;
         assert_eq!(
-            check_alethe_proof(bogus_poly).unwrap_err().reason,
+            check_alethe_proof(bogus_poly, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
 
@@ -199,7 +410,7 @@ mod tests {
         (step t2 (cl) :rule resolution :premises (a0 a1))
         "#;
         assert_eq!(
-            check_alethe_proof(bogus_comp).unwrap_err().reason,
+            check_alethe_proof(bogus_comp, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
 
@@ -210,7 +421,7 @@ mod tests {
         (step t2 (cl) :rule resolution :premises (a0 a1))
         "#;
         assert_eq!(
-            check_alethe_proof(bogus_bool).unwrap_err().reason,
+            check_alethe_proof(bogus_bool, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
     }
@@ -230,7 +441,7 @@ mod tests {
         (step t4 (cl (>= p_rem (+ 23 (* n 8)))) :rule eq_resolve :premises (a0 t1))
         (step t5 (cl) :rule resolution :premises (a0 a1))
         "#;
-        assert!(check_alethe_proof(valid_rare).is_ok());
+        assert!(check_alethe_proof(valid_rare, &sig()).is_ok());
 
         // Negative soundness check: forged `rare_rewrite` claiming `x <= 5` equals `x <= 6`
         // MUST be rejected even when labeled with a valid-looking cvc5 RARE rule name!
@@ -242,7 +453,7 @@ mod tests {
         (step t2 (cl) :rule resolution :premises (a0 a1))
         "#;
         assert_eq!(
-            check_alethe_proof(forged_rare).unwrap_err().reason,
+            check_alethe_proof(forged_rare, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
 
@@ -255,7 +466,7 @@ mod tests {
         (step t2 (cl) :rule resolution :premises (a0 a1))
         "#;
         assert_eq!(
-            check_alethe_proof(forged_sign).unwrap_err().reason,
+            check_alethe_proof(forged_sign, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
 
@@ -267,7 +478,7 @@ mod tests {
         (step t2 (cl (not (<= x 5)) (not (>= x 6))) :rule la_generic :args (1/1 1/1))
         (step t3 (cl) :rule resolution :premises (a0 a1))
         "#;
-        assert!(check_alethe_proof(valid_mult).is_ok());
+        assert!(check_alethe_proof(valid_mult, &sig()).is_ok());
 
         // Negative: `la_mult_neg` preserving `>=` instead of flipping to `<=` MUST fail!
         let bogus_mult = r#"
@@ -277,7 +488,7 @@ mod tests {
         (step t2 (cl) :rule resolution :premises (a0 a1))
         "#;
         assert_eq!(
-            check_alethe_proof(bogus_mult).unwrap_err().reason,
+            check_alethe_proof(bogus_mult, &sig()).unwrap_err().reason,
             UnknownReason::CertificateInvalid
         );
     }

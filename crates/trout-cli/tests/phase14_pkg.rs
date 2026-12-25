@@ -5,8 +5,8 @@
 //!   (1) silent ambient `! Net` / `! FS` in dependency denied unless granted in root `allow_effects`
 //!   (2) transitive `trusted extern "C"` and `@unverified` fail `--strict` without root `[trust]`
 //!   and are surfaced in `trout query trust-audit` & locked in `trout.lock.spec`
-//!   (3) tampered dependency source (`L0201`) and tampered bundled Alethe certificate rejected by
-//!   `trout-kernel` (`certificate_invalid` / `certificate_hole_rejected`)
+//!   (3) tampered dependency source (`L0201`) and tampered bundle v2 certificates (`:rule hole`,
+//!   corrupt Farkas weights) under a dependency VC's true key rejected by `trout-kernel` (`V0106`)
 //! - `trout add`, `trout remove`, `trout update`, `trout fetch`, `trout vendor` (all `--json`)
 //! - 100% offline reproducible verification & native binary execution after deleting git remotes & cache!
 
@@ -52,6 +52,57 @@ fn run_trout(args: &[&str], cache_dir: &Path) -> std::process::Output {
         .env("TROUT_CACHE_DIR", cache_dir)
         .output()
         .expect("trout binary failed to start")
+}
+
+/// The `status` of `symbol`'s report in `trout verify --json` output.
+fn report_status(json: &str, symbol: &str) -> String {
+    use trout_kernel::JsonVal;
+    use trout_lsp::json_rpc::{json_obj_get, json_str, parse_json};
+    let root = parse_json(json).unwrap();
+    let Some(JsonVal::Array(reports)) = json_obj_get(&root, "reports") else {
+        panic!("no reports: {json}");
+    };
+    reports
+        .iter()
+        .find(|r| json_obj_get(r, "symbol").and_then(json_str) == Some(symbol))
+        .and_then(|r| json_obj_get(r, "status").and_then(json_str))
+        .unwrap_or_else(|| panic!("no report for `{symbol}`: {json}"))
+        .to_string()
+}
+
+/// Verifies `manifest` with a cvc5 that saves the one VC it is given and answers `unknown`.
+/// Returns that VC's `vc_key` and its asserted formulas.
+#[cfg(unix)]
+fn escalated_vc(base: &Path, manifest: &Path, cache: &Path) -> (String, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+    let vc_path = base.join("escalated.smt2");
+    let fake = base.join("fake_cvc5");
+    fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'This is cvc5 version 1.3.2 [fake]'; exit 0; fi\n/bin/cat > '{}'\necho unknown\n",
+            vc_path.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = Command::new(trout_bin())
+        .args(["verify", "--manifest", manifest.to_str().unwrap()])
+        .env("TROUT_CACHE_DIR", cache)
+        .env("TROUT_CVC5", &fake)
+        .output()
+        .unwrap();
+    let vc = fs::read_to_string(&vc_path).expect("the dependency must escalate to Tier 1");
+    let key = trout_verify::tier1::vc_key(
+        &trout_verify::tier1::canonical_vc(&vc).unwrap(),
+        &trout_check::VerifierPolicy::default(),
+    );
+    let asserts = vc
+        .lines()
+        .filter_map(|l| l.strip_prefix("(assert ")?.strip_suffix(')'))
+        .map(str::to_string)
+        .collect();
+    (key, asserts)
 }
 
 fn write_pkg(dir: &Path, toml: &str, entry: &str, src: &str) {
@@ -401,6 +452,7 @@ fn workspace_mvs_cli_commands_update_and_offline_vendor_build() {
 }
 
 #[test]
+#[cfg(unix)]
 fn negative_security_ambient_effects_transitive_trust_and_tampered_source_and_alethe_cert() {
     let base = fresh_dir("security");
     let cache = base.join("cache");
@@ -600,7 +652,8 @@ fn negative_security_ambient_effects_transitive_trust_and_tampered_source_and_al
         "use cert_dep\npub fn main() -> i64 { cert_dep::safe_inc(41) }\n",
     );
 
-    // Emit genuine hole-free bundled Alethe proof certificates inside `cert_dep/proofs/`
+    // `--emit-proofs` exports Tier 1 certificates only. `safe_inc` is proven by Tier 0, so a
+    // cold run finds nothing to export and writes nothing.
     let emit = run_trout(
         &[
             "verify",
@@ -613,13 +666,17 @@ fn negative_security_ambient_effects_transitive_trust_and_tampered_source_and_al
     );
     assert!(
         emit.status.success(),
-        "failed emitting proof bundle: {}",
+        "verify --emit-proofs failed: {}",
         String::from_utf8_lossy(&emit.stderr)
     );
-    let cert_file = cert_dep.join("proofs/safe_inc.alethe");
-    assert!(cert_file.is_file());
+    assert!(
+        String::from_utf8_lossy(&emit.stderr).contains("no Tier 1 certificates to export"),
+        "{}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    assert!(!cert_dep.join("proofs").exists());
 
-    // Fetch lockfile and verify with genuine bundled certificate -> PASSES via trout-kernel!
+    // Fetch lockfile and verify the dependency locally -> PASSES.
     assert!(
         run_trout(
             &[
@@ -632,7 +689,7 @@ fn negative_security_ambient_effects_transitive_trust_and_tampered_source_and_al
         .status
         .success()
     );
-    let verify_bundled = run_trout(
+    let verify_locked = run_trout(
         &[
             "verify",
             "--locked",
@@ -643,17 +700,13 @@ fn negative_security_ambient_effects_transitive_trust_and_tampered_source_and_al
         &cache,
     );
     assert!(
-        verify_bundled.status.success(),
-        "bundled proof verify failed: {}\n{}",
-        String::from_utf8_lossy(&verify_bundled.stderr),
-        String::from_utf8_lossy(&verify_bundled.stdout)
+        verify_locked.status.success(),
+        "locked verify failed: {}\n{}",
+        String::from_utf8_lossy(&verify_locked.stderr),
+        String::from_utf8_lossy(&verify_locked.stdout)
     );
-    let vb_json = String::from_utf8(verify_bundled.stdout).unwrap();
-    assert!(vb_json.contains("\"verified\": true"));
-    assert!(
-        vb_json.contains("bundled_alethe_kernel_verified"),
-        "{vb_json}"
-    );
+    let vl_json = String::from_utf8(verify_locked.stdout).unwrap();
+    assert!(vl_json.contains("\"verified\": true"), "{vl_json}");
 
     // Tamper A: modify dependency source file -> rejected with L0201!
     fs::write(
@@ -675,64 +728,74 @@ fn negative_security_ambient_effects_transitive_trust_and_tampered_source_and_al
         "{}",
         String::from_utf8_lossy(&tampered_src.stderr)
     );
-
-    // Restore source, then Tamper B: tamper with bundled Alethe certificate (`:rule hole`) -> rejected by trout-kernel!
     fs::write(cert_dep.join("src/lib.tr"), cert_dep_src).unwrap();
-    let orig_cert = fs::read_to_string(&cert_file).unwrap();
-    let headers: String = orig_cert
-        .lines()
-        .take_while(|l| l.trim_start().starts_with(';'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(
-        &cert_file,
-        format!("{headers}\n(assume h0 (<= x 1))\n(step t0 (cl) :rule hole :premises (h0))\n"),
-    )
-    .unwrap();
-    let tampered_hole = run_trout(
-        &[
-            "verify",
-            "--json",
-            "--manifest",
-            app_cert.join("trout.toml").to_str().unwrap(),
-        ],
-        &cache,
-    );
-    assert!(!tampered_hole.status.success());
-    let hole_json = String::from_utf8(tampered_hole.stdout).unwrap();
-    assert!(hole_json.contains("\"verified\": false"), "{hole_json}");
-    assert!(
-        hole_json.contains("certificate_hole_rejected") && hole_json.contains("trout-kernel"),
-        "{hole_json}"
-    );
 
-    // Tamper C: corrupt Farkas weights in bundled Alethe certificate -> rejected by trout-kernel!
-    fs::write(
-        &cert_file,
+    // Tamper B and C: a dependency ships bundle v2 files under the true key of its own
+    // escalating VC (`gap` is satisfiable over the reals, so it reaches Tier 1). A `:rule
+    // hole` certificate, then one with corrupt Farkas weights, are rejected by trout-kernel
+    // with `V0106` and never prove the obligation.
+    let hole_dep = base.join("hole_dep");
+    let app_hole = base.join("app_hole");
+    write_pkg(
+        &hole_dep,
+        "[package]\nname = \"hole_dep\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+        "lib.tr",
+        "pub fn gap(x: i64, y: i64) -> i64\n  req x + y == 1 && x - y == 0\n  ens ret == 7\n{\n    5\n}\n",
+    );
+    write_pkg(
+        &app_hole,
+        "[package]\nname = \"app_hole\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n\
+         [dependencies]\nhole_dep = { path = \"../hole_dep\" }\n",
+        "main.tr",
+        "use hole_dep\npub fn main() -> i64 { 0 }\n",
+    );
+    let app_hole_manifest = app_hole.join("trout.toml");
+    let (key, asserts) = escalated_vc(&base, &app_hole_manifest, &cache);
+    let cert_file = hole_dep.join("proofs").join(format!("{key}.alethe"));
+    let header = format!(
+        "; trout-proof-bundle-v2\n; vc_sha256: {key}\n; package: hole_dep\n; symbol: gap\n"
+    );
+    fs::create_dir_all(hole_dep.join("proofs")).unwrap();
+    let atoms: Vec<&String> = asserts.iter().filter(|a| !a.starts_with("(not ")).collect();
+    let tampered = [
         format!(
-            "{headers}\n(assume h1 (<= x 10))\n(assume h2 (>= x 5))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))\n"
+            "{header}(assume h0 {})\n(step t0 (cl) :rule hole :premises (h0))\n",
+            asserts[0]
         ),
-    )
-    .unwrap();
-    let tampered_farkas = run_trout(
-        &[
-            "verify",
-            "--json",
-            "--manifest",
-            app_cert.join("trout.toml").to_str().unwrap(),
-        ],
-        &cache,
-    );
-    assert!(!tampered_farkas.status.success());
-    let farkas_json = String::from_utf8(tampered_farkas.stdout).unwrap();
-    assert!(farkas_json.contains("\"verified\": false"), "{farkas_json}");
-    assert!(
-        farkas_json.contains("certificate_invalid") && farkas_json.contains("trout-kernel"),
-        "{farkas_json}"
-    );
+        format!(
+            "{header}(assume h1 {})\n(assume h2 {})\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))\n",
+            atoms[0], atoms[1]
+        ),
+    ];
+    for (cert, rejection) in tampered.iter().zip(["hole", "la_generic"]) {
+        fs::write(&cert_file, cert).unwrap();
+        let out = run_trout(
+            &[
+                "verify",
+                "--json",
+                "--manifest",
+                app_hole_manifest.to_str().unwrap(),
+            ],
+            &cache,
+        );
+        assert!(!out.status.success());
+        let json = String::from_utf8(out.stdout).unwrap();
+        assert!(json.contains("\"verified\": false"), "{json}");
+        assert_eq!(
+            report_status(&json, "pkg__hole_dep__gap"),
+            "unknown",
+            "{json}"
+        );
+        assert!(
+            json.contains("\"code\": \"V0106\"")
+                && json.contains(&cert_file.canonicalize().unwrap().display().to_string())
+                && json.contains(rejection),
+            "{json}"
+        );
+    }
 
-    // Fallback: deleting `proofs/` falls back cleanly to local `trout-verify` + global cache (`TROUT_CACHE_DIR`)!
-    fs::remove_dir_all(cert_dep.join("proofs")).unwrap();
+    // Local verification of `app_cert` is answered from the global cache (`TROUT_CACHE_DIR`)
+    // on a warm run.
     let fallback_cold = run_trout(
         &[
             "verify",

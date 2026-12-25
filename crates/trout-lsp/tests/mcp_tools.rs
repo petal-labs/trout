@@ -196,3 +196,64 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+/// `trout_verify` reads each dependency's bundle and reports its problems under
+/// `bundle_diagnostics`, like `trout verify --json`.
+#[test]
+fn mcp_verify_reports_bundle_diagnostics() {
+    let dir = std::env::temp_dir().join(format!("trout_mcp_bundle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("calc/src")).unwrap();
+    std::fs::create_dir_all(dir.join("calc/proofs")).unwrap();
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    std::fs::write(
+        dir.join("calc/trout.toml"),
+        "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nentry = \"src/lib.tr\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("calc/src/lib.tr"),
+        "pub fn inc(x: i64) -> i64\n  req x >= 0 && x <= 1000\n  ens ret == x + 1\n{\n    x + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/trout.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n\n[dependencies]\ncalc = { path = \"../calc\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/main.tr"),
+        "use calc\npub fn main() -> i64 { calc::inc(1) }\n",
+    )
+    .unwrap();
+    let legacy = dir.join("calc/proofs/inc.alethe");
+    std::fs::write(
+        &legacy,
+        "; trout-proof-bundle-v1\n; package: calc\n; symbol: inc\n(assume h0 (<= x 1))\n",
+    )
+    .unwrap();
+
+    let msgs = call_mcp_lines(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"trout_verify","arguments":{{"manifest":"{}"}}}}}}"#,
+            dir.join("app/trout.toml").display()
+        ),
+    ]);
+    let verify = tool_payload(&msgs, 2);
+    assert_eq!(
+        json_obj_get(&verify, "verified").and_then(json_bool),
+        Some(true)
+    );
+    let Some(JsonVal::Array(diags)) = json_obj_get(&verify, "bundle_diagnostics") else {
+        panic!("expected bundle_diagnostics: {verify:?}");
+    };
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    let field = |k| json_obj_get(&diags[0], k).and_then(json_str);
+    assert_eq!(field("severity"), Some("warning"));
+    assert_eq!(field("code"), Some("V0105"));
+    assert_eq!(field("package"), Some("calc"));
+    assert_eq!(field("path"), Some(legacy.to_str().unwrap()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

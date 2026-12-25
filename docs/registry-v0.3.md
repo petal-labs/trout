@@ -218,6 +218,56 @@ version or changing its `record_sha256` is rejected. Owners may change only as Â
 Publisher proof counts are statements, not proof: consumers check bundled certificates
 locally and run `trout-verify` for anything uncovered (see #30).
 
+### Proof bundles (format v2)
+
+A package may ship Tier 1 (cvc5) certificates in `proofs/`, one file per verification
+condition, named `proofs/<vc_key>.alethe`. A file starts with these two header lines:
+
+```
+; trout-proof-bundle-v2
+; vc_sha256: <vc_key>
+```
+
+`vc_sha256` must equal the file name without `.alethe`. The `; package:` and `; symbol:`
+lines that follow are informative and are never trusted.
+
+`vc_key` is the lowercase hex SHA-256 of these fields, each followed by a NUL byte:
+the tag `trout-tier1-vc-v1`, the kernel version, the target arithmetic profile, the
+verifier policy's canonical string, the canonical `set-logic` command (empty if there is
+none), each canonical declaration, and each canonical `(assert f)`, in source order.
+Comments are dropped. A certificate therefore serves exactly one obligation under one
+policy, and any change to the obligation or the policy changes its key.
+
+A bundle file is used only if it is a regular file (a symlink is not followed) of at most
+16 MiB. Trout rechecks every certificate it uses with `trout-kernel`:
+
+- The kernel checks the certificate against a signature taken from the obligation's
+  declarations. Clause literals must be Bool, `=` takes operands of one sort, arithmetic
+  takes Int or Real, undeclared symbols are rejected, and a declared name may not look
+  like a numeral.
+- Assumptions made inside an `anchor`/`subproof` are scoped to it. `:discharge` must name
+  exactly the anchor's own assumptions, and an id cannot be redefined while an anchor is
+  open.
+- Every top-level `assume` must equal a formula the obligation asserts, and a certificate
+  that uses none of the obligation's assertions is rejected.
+
+A version 1 file (`; trout-proof-bundle-v1`) is ignored with `warning[V0105]`. A file that
+is rejected, unreadable or in conflict with another file gives `error[V0106]`, and that
+obligation is verified locally instead. The terminal shows the file path and a fixed summary for each
+code; the detailed reason, which can quote the dependency's certificate, appears only in
+`trout verify --json` under `bundle_diagnostics`.
+
+A package's proofs serve only that package's own obligations. The full verification always
+runs: a bundle never makes Trout skip a function. A symbol with any bundle-proven
+obligation is never written to the disk cache, and the cache key covers bundle contents.
+
+`trout verify --emit-proofs DIR` runs cold and writes only the root package's own
+certificates that cvc5 produced and the kernel checked locally. With nothing to export it
+prints `note: no Tier 1 certificates to export` and writes no files.
+
+Today Tier 1 escalation rarely or never proves real Trout functions, because the VC it
+sends to cvc5 is a real-arithmetic relaxation. Bundles are usually empty.
+
 ## 6. Release signatures (Sigstore)
 
 Release records are signed with Sigstore keyless signing. The client supports the
@@ -722,8 +772,9 @@ An `unknown` or `refuted` obligation is refused with `E0177`, naming the package
 symbol and obligation. `E0177` also refuses a registry package that makes an
 `@test`/`@sim_test` item `pub`. Obligations that need cvc5 when none is installed are
 refused with `E0178`, which is never a warning. Shipped proofs (a declared bundle, or
-`proofs/*.alethe` in the archive) are only integrity-checked. They never discharge an
-obligation, and nothing is promoted from `unknown`, `refuted`, FFI or `@unverified` to
+`proofs/*.alethe` in the archive) of a registry package are only integrity-checked. They
+never discharge an obligation (bundles are used only for path, git and workspace
+packages, and only for their own obligations), and nothing is promoted from `unknown`, `refuted`, FFI or `@unverified` to
 proven.
 
 | Command | Registry access | Writes | What runs for registry packages |

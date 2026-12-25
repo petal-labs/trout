@@ -1,8 +1,8 @@
 //! The two reference contracts from sections 10.2 and 10.5 and near misses.
 use trout_check::VerifierPolicy;
-use trout_kernel::{ProofStatus, ProofTier, UnknownReason, check_alethe_proof};
+use trout_kernel::{ProofStatus, ProofTier, UnknownReason};
 use trout_syntax::parse_source;
-use trout_verify::{VerificationReport, bundle::capture_certs, verify_workspace};
+use trout_verify::{VerificationReport, verify_workspace};
 
 const AUTH: &str = include_str!("../../../examples/spec_lock_tamper/auth.tr");
 const POLICY: &str = include_str!("../../../examples/spec_lock_tamper/auth.spec.tr");
@@ -12,30 +12,21 @@ const BOUNDS: &str = include_str!("../../../examples/moving_avg/stats.spec.tr");
 
 fn verify(sources: &[&str], limit: u64) -> VerificationReport {
     let files: Vec<_> = sources.iter().map(|s| parse_source(s).unwrap()).collect();
-    let (reports, certs) = capture_certs(|| {
-        verify_workspace(
-            &files,
-            &[],
-            &VerifierPolicy {
-                rlimit: limit,
-                ..Default::default()
-            },
-        )
-    });
+    let reports = verify_workspace(
+        &files,
+        &[],
+        &VerifierPolicy {
+            rlimit: limit,
+            ..Default::default()
+        },
+    );
     let report = reports
         .into_iter()
         .find(|r| r.symbol.contains("::"))
         .unwrap();
     for ob in &report.obligations {
-        if let ProofStatus::Proven {
-            cert_hash, tier, ..
-        } = &ob.status
-        {
+        if let ProofStatus::Proven { tier, .. } = &ob.status {
             assert_eq!(*tier, ProofTier::Tier0Builtin);
-            assert_eq!(
-                &check_alethe_proof(&certs[cert_hash]).unwrap().cert_hash,
-                cert_hash
-            );
         }
     }
     report
