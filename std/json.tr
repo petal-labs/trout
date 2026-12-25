@@ -471,39 +471,14 @@ pub fn as_f64(v: Value) -> Option[f64] {
     }
 }
 
-fn utf8_width(scalar: i64) -> i64
-  ens ret >= 1 && ret <= 4
-  ens (ret == 1) == (scalar < 128)
-{
-    if scalar < 128 {
-        1
-    } else if scalar < 2048 {
-        2
-    } else if scalar < 65536 {
-        3
-    } else {
-        4
-    }
-}
-
 fn write_scalar(mut b: Bytes, pos: i64, scalar: i64) -> i64 {
-    let width = utf8_width(scalar)
-    if width == 1 {
-        b[pos] = scalar as u8
-    } else {
-        let lead = if width == 2 {
-            192
-        } else if width == 3 {
-            224
-        } else {
-            240
-        }
-        b[pos] = (lead + (scalar >> (6 * (width - 1)))) as u8
-        for k in 1..width {
-            b[pos + k] = (128 + (scalar >> (6 * (width - k - 1))) % 64) as u8
-        }
+    match text::char_from_u32(scalar as u32) {
+        Some(ch) => match text::encode_utf8(ch, mut b, pos) {
+            Some(w) => pos + w,
+            None => pos,
+        },
+        None => pos,
     }
-    pos + width
 }
 
 fn decoded_bytes(mut b: Bytes, s: Str, start: i64, end: i64) {
@@ -525,13 +500,17 @@ fn decoded_bytes(mut b: Bytes, s: Str, start: i64, end: i64) {
 
 // Input is the interior of a string already checked by string_end. Size the
 // UTF-8 result before writing it so long escape sequences only cost their
-// decoded length. Short escaped strings use function-local scratch storage.
+// decoded length via zero-copy Bytes::into_str.
 fn decode_string(mut p: @stack, s: Str, start: i64, end: i64) -> Result[Str, JsonError] @p ! Alloc(p) {
     let mut i = start
     let mut n = 0
     while i < end {
         if core::octet(s, i) == 92 {
-            n += utf8_width(escaped(s, i + 1))
+            let scalar = escaped(s, i + 1)
+            n += match text::char_from_u32(scalar as u32) {
+                Some(ch) => ch.utf8_len(),
+                None => 0,
+            }
             i = escape_end(s, i + 1)
         } else {
             n += 1
@@ -544,25 +523,12 @@ fn decode_string(mut p: @stack, s: Str, start: i64, end: i64) -> Result[Str, Jso
             Err(_) => Err(JsonPoolFull),
         }
     }
-    pool scratch = StackPool::fixed(272)
-    let mut bytes = if n <= 256 {
-        match Bytes::try_alloc(mut scratch, n, 0) {
-            Ok(b) => b,
-            Err(_) => return Err(JsonPoolFull),
-        }
-    } else {
-        // Reserve room for both the mutable staging bytes and the immutable
-        // result before consuming any of the caller's pool.
-        if n > p.remaining() / 2 - layout_of[u8](0) {
-            return Err(JsonPoolFull)
-        }
-        match Bytes::try_alloc(mut p, n, 0) {
-            Ok(b) => b,
-            Err(_) => return Err(JsonPoolFull),
-        }
+    let mut bytes = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(JsonPoolFull),
     }
     decoded_bytes(mut bytes, s, start, end)
-    match Str::from_bytes(mut p, bytes) {
+    match Bytes::into_str(move bytes) {
         Ok(out) => Ok(out),
         Err(_) => Err(JsonPoolFull),
     }
@@ -1401,14 +1367,15 @@ fn json_kinds_and_large_escaped_strings() {
             return
         },
     }
-    pool short = StackPool::fixed(633)
+    // 1x pool budget via Bytes::into_str: 16-byte header + 301 bytes = 317 bytes.
+    pool short = StackPool::fixed(316)
     let before = short.remaining()
     assert(match as_str(mut short, v) {
         Ok(_) => false,
         Err(_) => true,
     })
     assert_eq(short.remaining(), before)
-    pool exact = StackPool::fixed(634)
+    pool exact = StackPool::fixed(317)
     let decoded = match as_str(mut exact, v) {
         Ok(opt) => opt,
         Err(_) => {
@@ -1423,6 +1390,7 @@ fn json_kinds_and_large_escaped_strings() {
             return
         },
     }
+    assert_eq(exact.remaining(), 0)
     assert_eq(s.len, 301)
     assert_eq(core::octet(s, 299), 120)
     assert_eq(core::octet(s, 300), 10)

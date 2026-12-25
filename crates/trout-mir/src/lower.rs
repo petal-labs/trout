@@ -4253,6 +4253,8 @@ impl<'a> FnLowerer<'a> {
             match disp.as_str() {
                 "Bytes::try_alloc" => return self.lower_bytes_try_alloc(args),
                 "Bytes::from_str" => return self.copy_text(args, ResolvedTy::Bytes, false),
+                "Bytes::into_str" => return self.freeze_text(args, false),
+                "Bytes::into_str_prefix" => return self.freeze_text(args, true),
                 "Str::from_lit" => return self.copy_text(args, ResolvedTy::Str, false),
                 "Str::from_bytes" => return self.copy_text(args, ResolvedTy::Str, true),
                 "Box::try_new_in" => {

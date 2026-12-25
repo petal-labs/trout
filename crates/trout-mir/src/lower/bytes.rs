@@ -464,4 +464,105 @@ impl FnLowerer<'_> {
             ty: res_ty,
         })
     }
+
+    pub(super) fn freeze_text(
+        &mut self,
+        args: &[CallArg],
+        with_len: bool,
+    ) -> Result<LoweredVal, LowerError> {
+        let expected_args = if with_len { 2 } else { 1 };
+        if args.len() != expected_args {
+            return Err(err(if with_len {
+                "`Bytes::into_str_prefix(move b, len)` requires 2 arguments"
+            } else {
+                "`Bytes::into_str(move b)` requires 1 argument"
+            }));
+        }
+        if args[0].mode != ParamMode::Move {
+            return Err(err(
+                "`Bytes::into_str` requires moving its `Bytes` argument with `move`",
+            ));
+        }
+        let bv = self.lower_expr(&args[0].expr, Some(&ResolvedTy::Bytes))?;
+        if bv.ty() != ResolvedTy::Bytes {
+            return Err(err("`Bytes::into_str` requires a `Bytes` value"));
+        }
+        let (ptr, cap_len) = self.ensure_bytes_parts(bv)?;
+
+        let ok_loc = self.fresh_local("fs_ok", MirType::I64);
+        self.emit(MirStmt::Assign {
+            dst: ok_loc.clone(),
+            val: MirOperand::ConstI64(0),
+        });
+        let target_len = if with_len {
+            let req = self.int_expr(&args[1].expr)?;
+            let len_loc = self.fresh_local("fs_len", MirType::I64);
+            self.emit(MirStmt::Assign {
+                dst: len_loc.clone(),
+                val: req,
+            });
+            let check_hi = self.fresh_bb("fs_check_hi");
+            let check_utf8 = self.fresh_bb("fs_check_utf8");
+            let done = self.fresh_bb("fs_done");
+            self.terminate(MirTerminator::BranchCmp {
+                lhs: MirOperand::Local(len_loc.clone()),
+                cmp: MirCmp::Ge,
+                rhs: MirOperand::ConstI64(0),
+                then_bb: check_hi.clone(),
+                else_bb: done.clone(),
+            });
+            self.start_block(check_hi);
+            self.terminate(MirTerminator::BranchCmp {
+                lhs: MirOperand::Local(len_loc.clone()),
+                cmp: MirCmp::Le,
+                rhs: MirOperand::Local(cap_len),
+                then_bb: check_utf8.clone(),
+                else_bb: done.clone(),
+            });
+            self.start_block(check_utf8);
+            let valid = self.runtime_call(
+                "trout_rt_utf8",
+                MirType::I64,
+                vec![
+                    (MirOperand::Local(ptr.clone()), MirType::PtrI64),
+                    (MirOperand::Local(len_loc.clone()), MirType::I64),
+                ],
+            );
+            let is_ok = self.compare(valid, MirCmp::Ne, MirOperand::ConstI64(0));
+            self.emit(MirStmt::Assign {
+                dst: ok_loc.clone(),
+                val: is_ok,
+            });
+            self.terminate(MirTerminator::Jump(done.clone()));
+            self.start_block(done);
+            len_loc
+        } else {
+            let valid = self.runtime_call(
+                "trout_rt_utf8",
+                MirType::I64,
+                vec![
+                    (MirOperand::Local(ptr.clone()), MirType::PtrI64),
+                    (MirOperand::Local(cap_len.clone()), MirType::I64),
+                ],
+            );
+            let is_ok = self.compare(valid, MirCmp::Ne, MirOperand::ConstI64(0));
+            self.emit(MirStmt::Assign {
+                dst: ok_loc.clone(),
+                val: is_ok,
+            });
+            cap_len
+        };
+
+        let res_ty = ResolvedTy::Enum {
+            name: "Result".into(),
+            type_args: vec![
+                ResolvedTy::Str,
+                ResolvedTy::Enum {
+                    name: "Utf8Error".into(),
+                    type_args: vec![],
+                },
+            ],
+        };
+        self.view_result(res_ty, ok_loc, ptr, target_len, MirOperand::ConstI64(0))
+    }
 }

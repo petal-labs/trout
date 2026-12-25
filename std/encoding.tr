@@ -369,8 +369,8 @@ fn quote_info(s: Str) -> (bool, i64) {
     (quote, escapes)
 }
 
-/// Write one record without a trailing CRLF. A nonempty result uses two
-/// layout_of[u8](n) allocations for assembly and the immutable UTF-8 copy.
+/// Write one record without a trailing CRLF. Uses a single layout_of[u8](n)
+/// allocation frozen in place via Bytes::into_str.
 pub fn csv_format_row(mut p: @stack, fields: Slice[Str]) -> Result[Str, EncodingError] @p ! Alloc(p) {
     if fields.len == 0 {
         return Ok("")
@@ -395,9 +395,6 @@ pub fn csv_format_row(mut p: @stack, fields: Slice[Str]) -> Result[Str, Encoding
     }
     if size == 0 {
         return Ok("")
-    }
-    if size > p.remaining() / 2 - layout_of[u8](0) {
-        return Err(EncodingPoolFull)
     }
     let mut buf = match Bytes::try_alloc(mut p, size, 0) {
         Ok(v) => v,
@@ -432,7 +429,7 @@ pub fn csv_format_row(mut p: @stack, fields: Slice[Str]) -> Result[Str, Encoding
             pos += 1
         }
     }
-    match Str::from_bytes(mut p, buf) {
+    match Bytes::into_str(move buf) {
         Ok(v) => Ok(v),
         Err(_) => Err(EncodingPoolFull),
     }

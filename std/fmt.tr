@@ -1,5 +1,7 @@
 use std::bytes
 
+use std::text
+
 pub struct Writer {
     buffer: Bytes,
     used: i64,
@@ -66,6 +68,12 @@ pub fn finish(mut p: @stack, w: Writer) -> Result[Str, PoolFull] ! Alloc(p) {
     }
 }
 
+/// Consume the writer and freeze its written UTF-8 prefix in place with zero extra allocation.
+pub fn into_str(move w: Writer) -> Result[Str, Utf8Error] {
+    let b = w.buffer
+    Bytes::into_str_prefix(move b, w.used)
+}
+
 fn append_digits(mut b: Bytes, off: i64, n: u64, radix: u64, negative: bool) -> i64 {
     let mut digits = 1
     let mut rest = n
@@ -114,6 +122,20 @@ impl Writer {
         b[self.used] = byte
         self.used += 1
         true
+    }
+
+    pub fn write_char(mut self, c: text::Char) -> bool {
+        if self.used < 0 || self.used > self.buffer.len {
+            return false
+        }
+        let mut b = self.buffer
+        match text::encode_utf8(c, mut b, self.used) {
+            Some(n) => {
+                self.used += n
+                true
+            },
+            None => false,
+        }
     }
 
     pub fn write_str(mut self, s: Str) -> bool {
@@ -211,10 +233,19 @@ impl Writer {
     pub fn finish(self, mut p: @stack) -> Result[Str, PoolFull] ! Alloc(p) {
         finish(mut p, self)
     }
+
+    pub fn into_str(move self) -> Result[Str, Utf8Error] {
+        let b = self.buffer
+        Bytes::into_str_prefix(move b, self.used)
+    }
 }
 
 pub fn write_byte(mut w: Writer, byte: u8) -> bool {
     w.write_byte(byte)
+}
+
+pub fn write_char(mut w: Writer, c: text::Char) -> bool {
+    w.write_char(c)
 }
 
 pub fn write_str(mut w: Writer, s: Str) -> bool {
@@ -632,4 +663,67 @@ fn zero_copy_view_and_immutable_snapshot_budgets() {
     assert(w.write_u64(9))
     assert_eq(core::octet(view, 0), 57)
     assert_eq(s, "-123")
+}
+
+@test
+fn write_char_and_zero_copy_into_str() {
+    // 16-byte pool header + 7 bytes ("é🐟!"): 2 + 4 + 1 = 7 bytes => 23 bytes exact 1x budget.
+    pool p = StackPool::fixed(23)
+    let mut w = match writer(mut p, 7) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(p.remaining(), 0)
+    let e_acute = match text::char_from_u32(233 as u32) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let fish = match text::char_from_u32(128031 as u32) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let bang = match text::char_from_u32(33 as u32) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_char(e_acute))
+    assert(write_char(mut w, fish))
+    assert(w.write_char(bang))
+    assert(!w.write_char(bang))
+    assert_eq(w.written(), 7)
+    let s = match w.into_str() {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(p.remaining(), 0)
+    assert_eq(s, "é🐟!")
+    // Also verify invalid UTF-8 written via write_byte is rejected by into_str.
+    pool p2 = StackPool::fixed(32)
+    let mut w2 = match writer(mut p2, 4) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w2.write_byte(255 as u8))
+    assert(match into_str(move w2) {
+        Ok(_) => false,
+        Err(_) => true,
+    })
 }
