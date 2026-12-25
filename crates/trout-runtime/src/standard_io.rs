@@ -201,11 +201,7 @@ fn host_symlink(target: &Path, link: &Path) -> io::Result<()> {
     {
         std::os::unix::fs::symlink(target, link)
     }
-    #[cfg(target_os = "wasi")]
-    {
-        std::os::wasi::fs::symlink_path(target, link)
-    }
-    #[cfg(not(any(unix, target_os = "wasi")))]
+    #[cfg(not(unix))]
     {
         let _ = (target, link);
         Err(ErrorKind::Unsupported.into())
@@ -1757,6 +1753,10 @@ impl FileTable {
         if let Some(op) = crate::crypto::operation(op) {
             return self.crypto.input(op, buf, arg);
         }
+        self.fs_and_service_input(op, buf, arg, owner)
+    }
+
+    fn fs_and_service_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if let Some((op, name)) = Op::path_op(op) {
             let result = match self.path_operation(op, buf, owner) {
                 Ok(v) => v,
@@ -2392,11 +2392,14 @@ mod tests {
     #[test]
     fn virtual_open_options_random_access_links_metadata_and_streaming_dir() {
         let mut t = FileTable::simulated();
-        assert_eq!(t.input(Op::FileMkdirAll as i64, b"root/sub", 0, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileMkdirAll as i64, b"root/sub", 0, 0),
+            0
+        );
 
         // O_RDWR | O_CREAT | O_EXCL
         let flags_excl = OPEN_READ | OPEN_WRITE | OPEN_CREATE_NEW;
-        let f = t.input(
+        let f = t.fs_and_service_input(
             Op::FileOpenWith as i64,
             b"root/sub/data.bin",
             flags_excl,
@@ -2404,7 +2407,7 @@ mod tests {
         );
         assert!(f > 0);
         assert_eq!(
-            t.input(
+            t.fs_and_service_input(
                 Op::FileOpenWith as i64,
                 b"root/sub/data.bin",
                 flags_excl,
@@ -2414,22 +2417,37 @@ mod tests {
         );
 
         // Sequential write advances cursor to 10; write_at / read_at preserve cursor!
-        assert_eq!(t.input(Op::FileWrite as i64, b"0123456789", f, 0), 10);
-        assert_eq!(t.input(Op::FileOffset as i64, &[], 2, 0), 0);
-        assert_eq!(t.input(Op::FileWriteAt as i64, b"XY", f, 0), 2);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileWrite as i64, b"0123456789", f, 0),
+            10
+        );
+        assert_eq!(t.fs_and_service_input(Op::FileOffset as i64, &[], 2, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileWriteAt as i64, b"XY", f, 0),
+            2
+        );
         let mut peek = [0u8; 4];
-        assert_eq!(t.input(Op::FileOffset as i64, &[], 1, 0), 0);
+        assert_eq!(t.fs_and_service_input(Op::FileOffset as i64, &[], 1, 0), 0);
         assert_eq!(t.output(Op::FileReadAt as i64, &mut peek, f), 4);
         assert_eq!(&peek, b"1XY4");
         // Cursor is still at 10 (tell = seek(Current(0))).
         let mut tell_arg = [0u8; 16];
         tell_arg[8..16].copy_from_slice(&1i64.to_le_bytes());
-        assert_eq!(t.input(Op::FileSeek as i64, &tell_arg, f, 0), 10);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileSeek as i64, &tell_arg, f, 0),
+            10
+        );
 
         // sync_all, sync_data, set_len
-        assert_eq!(t.input(Op::FileSyncAll as i64, &[], f, 0), 0);
-        assert_eq!(t.input(Op::FileSyncData as i64, &[], f, 0), 0);
-        assert_eq!(t.input(Op::FileSetLen as i64, &6i64.to_le_bytes(), f, 0), 0);
+        assert_eq!(t.fs_and_service_input(Op::FileSyncAll as i64, &[], f, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileSyncData as i64, &[], f, 0),
+            0
+        );
+        assert_eq!(
+            t.fs_and_service_input(Op::FileSetLen as i64, &6i64.to_le_bytes(), f, 0),
+            0
+        );
         let mut meta = [0u8; 40];
         assert_eq!(t.output(Op::FileHandleMetadata as i64, &mut meta, f), 40);
         assert_eq!(i64::from_le_bytes(meta[0..8].try_into().unwrap()), 6);
@@ -2440,22 +2458,37 @@ mod tests {
         assert!(t.close(f));
 
         // Symlink, hard link, copy, metadata vs symlink_metadata, read_link, canonicalize
-        assert_eq!(t.input(Op::FileTarget as i64, b"sub/data.bin", 0, 0), 0);
-        assert_eq!(t.input(Op::FileSymlink as i64, b"root/link.bin", 0, 0), 0);
-        assert_eq!(t.input(Op::FileIsSymlink as i64, b"root/link.bin", 0, 0), 1);
         assert_eq!(
-            t.input(Op::FileIsSymlink as i64, b"root/sub/data.bin", 0, 0),
+            t.fs_and_service_input(Op::FileTarget as i64, b"sub/data.bin", 0, 0),
+            0
+        );
+        assert_eq!(
+            t.fs_and_service_input(Op::FileSymlink as i64, b"root/link.bin", 0, 0),
+            0
+        );
+        assert_eq!(
+            t.fs_and_service_input(Op::FileIsSymlink as i64, b"root/link.bin", 0, 0),
+            1
+        );
+        assert_eq!(
+            t.fs_and_service_input(Op::FileIsSymlink as i64, b"root/sub/data.bin", 0, 0),
             0
         );
 
-        assert_eq!(t.input(Op::FileTarget as i64, b"root/link.bin", 0, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileTarget as i64, b"root/link.bin", 0, 0),
+            0
+        );
         assert_eq!(t.output(Op::FileSymlinkMetadata as i64, &mut meta, 0), 40);
         assert_eq!(
             i64::from_le_bytes(meta[8..16].try_into().unwrap()),
             FT_SYMLINK
         );
 
-        assert_eq!(t.input(Op::FileTarget as i64, b"root/link.bin", 0, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileTarget as i64, b"root/link.bin", 0, 0),
+            0
+        );
         assert_eq!(t.output(Op::FileMetadata as i64, &mut meta, 0), 40);
         assert_eq!(
             i64::from_le_bytes(meta[8..16].try_into().unwrap()),
@@ -2464,27 +2497,39 @@ mod tests {
         assert_eq!(i64::from_le_bytes(meta[0..8].try_into().unwrap()), 6);
 
         let mut path_buf = [0u8; 64];
-        assert_eq!(t.input(Op::FileTarget as i64, b"root/link.bin", 0, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileTarget as i64, b"root/link.bin", 0, 0),
+            0
+        );
         let rl = t.output(Op::FileReadLink as i64, &mut path_buf, 0) as usize;
         assert_eq!(&path_buf[..rl], b"sub/data.bin");
 
-        assert_eq!(t.input(Op::FileTarget as i64, b"root/./link.bin", 0, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileTarget as i64, b"root/./link.bin", 0, 0),
+            0
+        );
         let cn = t.output(Op::FileCanonicalize as i64, &mut path_buf, 0) as usize;
         assert_eq!(&path_buf[..cn], b"/root/sub/data.bin");
 
         assert_eq!(
-            t.input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
+            t.fs_and_service_input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
             0
         );
-        assert_eq!(t.input(Op::FileHardLink as i64, b"root/hard.bin", 0, 0), 0);
         assert_eq!(
-            t.input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
+            t.fs_and_service_input(Op::FileHardLink as i64, b"root/hard.bin", 0, 0),
             0
         );
-        assert_eq!(t.input(Op::FileCopy as i64, b"root/copy.bin", 0, 0), 6);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
+            0
+        );
+        assert_eq!(
+            t.fs_and_service_input(Op::FileCopy as i64, b"root/copy.bin", 0, 0),
+            6
+        );
 
         // Streaming Dir + automatic release on pool exit
-        let d = t.input(Op::DirOpen as i64, b"root", 0, 20);
+        let d = t.fs_and_service_input(Op::DirOpen as i64, b"root", 0, 20);
         assert!(d > 0);
         let mut entries = Vec::new();
         let mut ebuf = [0u8; 64];
@@ -2516,7 +2561,13 @@ mod tests {
         assert_eq!(t.active(), 0);
 
         // remove_dir_all
-        assert_eq!(t.input(Op::FileRemoveDirAll as i64, b"root", 0, 0), 0);
-        assert_eq!(t.input(Op::FileExists as i64, b"root", 0, 0), 0);
+        assert_eq!(
+            t.fs_and_service_input(Op::FileRemoveDirAll as i64, b"root", 0, 0),
+            0
+        );
+        assert_eq!(
+            t.fs_and_service_input(Op::FileExists as i64, b"root", 0, 0),
+            0
+        );
     }
 }
