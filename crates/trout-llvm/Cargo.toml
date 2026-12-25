@@ -6,13 +6,13 @@ license.workspace = true
 
 [dependencies]
 trout-mir = { path = "../trout-mir" }
+trout-runtime = { path = "../trout-runtime" }
 
 trout-check = { path = "../trout-check" }
 
 [dev-dependencies]
 trout-cranelift = { path = "../trout-cranelift" }
 trout-lir = { path = "../trout-lir" }
-trout-runtime = { path = "../trout-runtime" }
 trout-syntax = { path = "../trout-syntax" }
 trout-verify = { path = "../trout-verify" }
 

@@ -11,6 +11,7 @@ hmac = { version = "0.13", features = ["zeroize"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
 trout-kernel = { path = "../trout-kernel" }
 zeroize = "1.9"
+subtle = { version = "2.6", default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["net", "os-poll", "os-ext"] }
@@ -22,6 +23,10 @@ x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
 
 [target.'cfg(any(not(target_family = "wasm"), target_os = "wasi"))'.dependencies]
 getrandom = "0.4.4"
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+# Stable std does not expose WASI device/inode metadata.
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4.6", default-features = false }

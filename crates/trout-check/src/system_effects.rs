@@ -1,5 +1,5 @@
 //! Check the authority of calls, effect-polymorphic callbacks, and simulator entry points.
-use crate::checker::{CallableSigs, CheckDiagnostic, ResolvedCallEffects};
+use crate::checker::{CallableSigs, CheckDiagnostic, ResolvedCalls};
 use std::collections::{BTreeSet, HashMap};
 use trout_syntax::{ast::*, span::Span, visit};
 
@@ -184,7 +184,7 @@ pub(super) fn check(
     files: &[SourceFile],
     policy: &crate::pkg::PackagePolicy,
     sigs: &CallableSigs,
-    resolved_call_effects: &HashMap<(usize, Span), ResolvedCallEffects>,
+    resolved_calls: &ResolvedCalls,
     out: &mut Vec<CheckDiagnostic>,
 ) {
     let probes: HashMap<_, _> = files
@@ -297,12 +297,12 @@ pub(super) fn check(
                         }
                     }
                 }
-                let resolved = resolved_call_effects.get(&(file_idx, e.span));
+                let resolved = resolved_calls.get(&(file_idx, e.span));
                 if let Some(res) = resolved {
                     required.extend(res.effects.iter().map(String::as_str));
                 }
                 if let Some(sig) = sigs.callee(callee) {
-                    if !resolved.is_some_and(|r| r.exact_method) {
+                    if !resolved.is_some_and(|r| r.method.is_some()) {
                         if sig_has_async(sig) {
                             required.insert("Async");
                         }
@@ -407,6 +407,7 @@ pub(super) fn check(
                 }
             }
             super::linear::check(f, file, sigs, out);
+            crate::bytes_freeze::check(f, sigs, file_idx, resolved_calls, out);
         }
     }
 }

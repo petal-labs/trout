@@ -1,9 +1,11 @@
 //! Bind standard symbols before passing the same AST to the checker, verifier and backends.
 use super::*;
+
 #[derive(Default)]
 pub(super) struct Symbols {
     names: BTreeMap<String, BTreeMap<String, bool>>,
     fractional_clock_types: BTreeSet<String>,
+    struct_aliases: BTreeMap<String, String>,
 }
 fn item_name(i: &TopItemKind) -> Option<&str> {
     match i {
@@ -50,7 +52,69 @@ pub(super) fn symbols(units: &[SourceUnit]) -> Result<Symbols, ManifestError> {
             }
         }
     }
+    result.struct_aliases = struct_aliases(units, &result)?;
     Ok(result)
+}
+
+// Resolve transparent aliases to concrete standard structs in their defining
+// module. All later phases then see the original type, including its inherent
+// methods, spec implementations, region, and linear-handle restrictions.
+fn struct_aliases(
+    units: &[SourceUnit],
+    symbols: &Symbols,
+) -> Result<BTreeMap<String, String>, ManifestError> {
+    let mut structs = BTreeSet::new();
+    let mut direct = BTreeMap::new();
+    for (_, _, file) in units {
+        let Some(module) = &file.std_module else {
+            continue;
+        };
+        let binder = Bind::new(file, symbols)?;
+        for item in &file.items {
+            match &item.kind {
+                TopItemKind::Struct(d) if item.is_pub && d.generics.is_empty() => {
+                    structs.insert(qualified(module, &d.name));
+                }
+                TopItemKind::TypeAlias(d) if d.generics.is_empty() => {
+                    if let Some(TypeExpr {
+                        kind:
+                            TypeKind::Named {
+                                path,
+                                args,
+                                member: None,
+                                region: None,
+                            },
+                        ..
+                    }) = &d.target
+                        && args.is_empty()
+                    {
+                        let mut target = path.clone();
+                        binder.resolve_path(&mut target)?;
+                        if target.segments.len() == 1 {
+                            direct
+                                .insert(qualified(module, &d.name), target.last_ident().to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for (alias, target) in &direct {
+        let mut name = target;
+        let mut seen = BTreeSet::new();
+        while let Some(next) = direct.get(name) {
+            if !seen.insert(name) {
+                return Err(error(format!("cyclic standard type alias {alias}")));
+            }
+            name = next;
+        }
+        if structs.contains(name) {
+            resolved.insert(alias.clone(), name.clone());
+        }
+    }
+    Ok(resolved)
 }
 struct Bind<'a> {
     module: Option<String>,
@@ -80,30 +144,35 @@ fn qualified(module: &str, name: &str) -> String {
     encoded.join("__")
 }
 pub(super) fn file(ast: &mut SourceFile, symbols: &Symbols) -> Result<(), ManifestError> {
-    let mut b = Bind {
-        module: ast.std_module.clone(),
-        locals: BTreeSet::new(),
-        imports: BTreeMap::new(),
-        symbols,
-    };
-    for i in &ast.imports {
-        let n = import_path(i);
-        // An implicit prelude import contributes its module to the dependency graph.
-        // Only explicit imports introduce aliases into the source namespace.
-        if !n.starts_with("std::") || i.span.end == 0 {
-            continue;
-        }
-        let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
-        if b.imports.insert(alias.into(), n).is_some() {
-            return Err(error(format!("duplicate module alias {alias}")));
-        }
-    }
+    let mut b = Bind::new(ast, symbols)?;
     for i in &mut ast.items {
         b.item(i)?;
     }
     Ok(())
 }
-impl Bind<'_> {
+impl<'a> Bind<'a> {
+    fn new(ast: &SourceFile, symbols: &'a Symbols) -> Result<Self, ManifestError> {
+        let mut b = Bind {
+            module: ast.std_module.clone(),
+            locals: BTreeSet::new(),
+            imports: BTreeMap::new(),
+            symbols,
+        };
+        for i in &ast.imports {
+            let n = import_path(i);
+            // An implicit prelude import contributes its module to the dependency graph.
+            // Only explicit imports introduce aliases into the source namespace.
+            if !n.starts_with("std::") || i.span.end == 0 {
+                continue;
+            }
+            let alias = i.alias.as_deref().unwrap_or(i.path.last_ident());
+            if b.imports.insert(alias.into(), n).is_some() {
+                return Err(error(format!("duplicate module alias {alias}")));
+            }
+        }
+        Ok(b)
+    }
+
     fn local(&self, n: &mut String) {
         if let Some(module) = &self.module
             && self.symbols.names[module].contains_key(n)
@@ -112,6 +181,15 @@ impl Bind<'_> {
         }
     }
     fn path(&self, p: &mut trout_syntax::ast::Path) -> Result<(), ManifestError> {
+        self.resolve_path(p)?;
+        if let Some(head) = p.segments.first_mut()
+            && let Some(target) = self.symbols.struct_aliases.get(&head.name)
+        {
+            head.name.clone_from(target);
+        }
+        Ok(())
+    }
+    fn resolve_path(&self, p: &mut trout_syntax::ast::Path) -> Result<(), ManifestError> {
         let names: Vec<_> = p.segments.iter().map(|s| s.name.as_str()).collect();
         if names.iter().any(|s| s.starts_with("std__")) {
             return Err(error("standard symbols must be accessed through an import"));
@@ -417,6 +495,9 @@ impl Bind<'_> {
                 }
                 if !self.locals.contains(n) {
                     self.local(n);
+                    if let Some(target) = self.symbols.struct_aliases.get(n) {
+                        n.clone_from(target);
+                    }
                 }
             }
             ExprKind::Call { callee, args } => {
@@ -544,5 +625,69 @@ impl Bind<'_> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn module(name: &str, source: &str) -> SourceUnit {
+        let mut file = parse_source(source).unwrap();
+        file.std_module = Some(name.into());
+        (PathBuf::new(), source.into(), file)
+    }
+
+    #[test]
+    fn chained_struct_aliases_bind_to_the_original_declaration() {
+        let units = [
+            module("std::storage", "pub struct Handle { n: i64 }"),
+            module(
+                "std::io",
+                "use std::storage as s\npub type Handle = s::Handle",
+            ),
+            module("std::api", "use std::io\npub type Reader = io::Handle"),
+        ];
+        let symbols = symbols(&units).unwrap();
+        let mut consumer =
+            parse_source("use std::api\nfn me(r: api::Reader) -> api::Reader { r }").unwrap();
+        file(&mut consumer, &symbols).unwrap();
+        let TopItemKind::Fn(f) = &consumer.items[0].kind else {
+            panic!()
+        };
+        let Some(TypeExpr {
+            kind: TypeKind::Named { path, .. },
+            ..
+        }) = &f.sig.ret_type
+        else {
+            panic!()
+        };
+        assert_eq!(path.last_ident(), "std__storage__Handle");
+    }
+
+    #[test]
+    fn aliases_check_visibility_and_reject_cycles() {
+        let units = [
+            module("std::storage", "struct Hidden { n: i64 }"),
+            module(
+                "std::io",
+                "use std::storage\npub type Handle = storage::Hidden",
+            ),
+        ];
+        assert!(
+            symbols(&units)
+                .err()
+                .unwrap()
+                .message
+                .contains("private standard symbol std::storage::Hidden")
+        );
+        let cycle = module("std::io", "pub type A = B\npub type B = A");
+        assert!(
+            symbols(&[cycle])
+                .err()
+                .unwrap()
+                .message
+                .contains("cyclic standard type alias")
+        );
     }
 }

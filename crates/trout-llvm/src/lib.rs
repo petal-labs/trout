@@ -101,6 +101,10 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "declare void @llvm.assume(i1 noundef)");
+    let _ = writeln!(
+        out,
+        "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)"
+    );
     if target == TargetProfile::MACOS_ARM64 {
         let _ = writeln!(out, "declare void @trout_rt_probe_stack(i64)");
     }
@@ -574,6 +578,26 @@ fn emit_fn(
                     let _ = writeln!(out, "  store ptr {v}, ptr {gep}, align 8");
                 }
                 MirStmt::Call { dst, callee, args } => {
+                    if callee == "trout_rt_output"
+                        && let [
+                            (MirOperand::ConstI64(op), _),
+                            (MirOperand::Local(base), _),
+                            (len, _),
+                            _,
+                        ] = args.as_slice()
+                        && *op == trout_runtime::standard_io::Op::Zeroize as i64
+                    {
+                        let ptr = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                        let len = load_operand(out, len, &mfn.locals, &mut next_tmp);
+                        let _ = writeln!(
+                            out,
+                            "  call void @llvm.memset.p0.i64(ptr {ptr}, i8 0, i64 {len}, i1 true)"
+                        );
+                        if let Some(d) = dst {
+                            let _ = writeln!(out, "  store i64 {len}, ptr %{d}.slot, align 8");
+                        }
+                        continue;
+                    }
                     let mut rendered_args = Vec::with_capacity(args.len());
                     for (op, ty) in args {
                         let lty = mir_ty_to_llvm(*ty);
