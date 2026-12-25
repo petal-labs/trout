@@ -55,7 +55,7 @@ use std::io::{self, Write};
 #[inline]
 pub fn write_line(bytes: &[u8]) {
     #[cfg(unix)]
-    if crate::signals::catch_sigpipe().is_err() {
+    if crate::sigpipe::catch_sigpipe().is_err() {
         std::process::exit(1);
     }
     let mut out = io::stdout().lock();
@@ -71,7 +71,7 @@ pub fn write_line(bytes: &[u8]) {
 #[inline]
 pub fn print_i64(value: i64) {
     #[cfg(unix)]
-    if crate::signals::catch_sigpipe().is_err() {
+    if crate::sigpipe::catch_sigpipe().is_err() {
         std::process::exit(1);
     }
     if writeln!(io::stdout().lock(), "{value}").is_err() {

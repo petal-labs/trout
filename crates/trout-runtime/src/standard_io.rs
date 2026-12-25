@@ -1874,7 +1874,7 @@ impl FileTable {
             ]
             .iter()
             .any(|write| *write as i64 == op)
-            && let Err(e) = crate::signals::catch_sigpipe()
+            && let Err(e) = crate::sigpipe::catch_sigpipe()
         {
             return io_error_code(e.kind());
         }

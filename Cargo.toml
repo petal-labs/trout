@@ -28,7 +28,10 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# Keep the small ABI modules in separate archive members. Otherwise rustc can
-# merge console output with host services and pull TLS initializers into println.
+# Keep console output and SIGPIPE setup in separate archive members from host
+# services. Otherwise linking a scalar println can also pull in TLS initializers.
+[profile.release.package.trout-runtime]
+codegen-units = 256
+
 [profile.release.package.trout-rt-abi]
 codegen-units = 256

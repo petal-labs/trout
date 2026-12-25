@@ -211,6 +211,12 @@ fn standalone_println_binary_dead_strips_unused_runtime_and_preserves_sim_when_r
             "9\n",
             "{label} produced wrong stdout"
         );
+        // The C entry bypasses Rust's SIGPIPE setup. Scalar println reports a
+        // write failure with exit status 1 even when the reader is already gone.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let closed = Command::new(&bin).stdout(writer).status().unwrap();
+        assert_eq!(closed.code(), Some(1), "{label} writing to a closed pipe");
 
         let nm_out = read_nm_symbols(&bin);
         assert!(

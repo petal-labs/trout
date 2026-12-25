@@ -17,6 +17,8 @@ mod services;
 mod shared_pool;
 #[cfg(unix)]
 mod signals;
+#[cfg(unix)]
+mod sigpipe;
 pub mod standard;
 pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;
