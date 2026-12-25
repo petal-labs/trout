@@ -15,6 +15,7 @@ pub fn linear_handle(name: &str) -> bool {
         name,
         "std__crypto__Sha256"
             | "std__fs__File"
+            | "std__fs__Dir"
             | "std__net__TcpListener"
             | "std__net__TcpStream"
             | "std__net__UdpSocket"
@@ -218,9 +219,34 @@ impl Check<'_> {
                 let sig = self.sigs.callee(base);
                 let mut payload = false;
                 let mut generic_linear_returned = false;
+                let method_receiver_in_callee = matches!(&base.kind, ExprKind::Field { .. })
+                    && sig
+                        .is_some_and(|s| matches!(s.params.first(), Some(Param::Receiver { .. })));
+                if let ExprKind::Field { target, .. } = &base.kind {
+                    let receiver_move = sig.is_some_and(|s| {
+                        matches!(
+                            s.params.first(),
+                            Some(Param::Receiver {
+                                mode: ParamMode::Move,
+                                ..
+                            })
+                        )
+                    });
+                    let r = self.expr(target, env, receiver_move);
+                    if r && let Some(s) = sig
+                        && s.ret_type.as_ref().is_some_and(|rt| {
+                            s.generics
+                                .iter()
+                                .any(|g| !g.is_effect && type_mentions_generic(rt, &g.name))
+                        })
+                    {
+                        generic_linear_returned = true;
+                    }
+                }
+                let param_offset = usize::from(method_receiver_in_callee);
                 for (i, a) in args.iter().enumerate() {
                     let constructor = matches!(n, "Some" | "Ok" | "Err");
-                    let param = sig.and_then(|s| s.params.get(i));
+                    let param = sig.and_then(|s| s.params.get(i + param_offset));
                     let receiver_move = matches!(
                         param,
                         Some(Param::Receiver {

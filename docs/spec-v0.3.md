@@ -86,7 +86,7 @@ Printing imports functions from module `trout`. Each import returns void and wri
 | --- | --- | --- | --- |
 | Integers, strict floats, fixed stack pools and slices | Yes | Yes | Yes |
 | UTF-8 helpers, typed pools, virtual pool allocation, float runtime helpers | Native runtime | WASI runtime archive | Freestanding runtime archive |
-| Stdio and files | OS streams and files | WASI streams and preopened directories | Host print imports. No ambient filesystem. |
+| Stdio and files | OS streams and full `std::fs` (`OpenOptions`, `seek`/`read_at`/`write_at`, `sync_*`, `set_len`, metadata, symlinks/hard links, `canonicalize`, `copy_file`, `remove_dir_all`, streaming `Dir`) | WASI streams and `std::fs` under preopened directories (`canonicalize` returns `FsError::Unsupported`) | Host print imports. `std::fs` returns `FsError::Unsupported`. |
 | Clock and `std::rand` outside simulation | OS clock and entropy | Monotonic clock reads. Live timer waits and `std::rand` report failure. | Host clock and `std::rand` unavailable |
 | `crypto::secure_fill` outside simulation | OS cryptographic random source | Host entropy through `random_get` | `EntropyUnavailable` |
 | Seeded virtual time, RNG, filesystem and sockets in `@sim_test` | Yes | Yes | Use WASI for the CLI simulation harness |

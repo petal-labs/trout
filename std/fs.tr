@@ -6,6 +6,43 @@ pub struct File @p {
     handle: i64,
 }
 
+pub struct OpenOptions {
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    pub create: bool,
+    pub create_new: bool,
+    pub truncate: bool,
+}
+
+pub fn open_options() -> OpenOptions {
+    OpenOptions { read: false, write: false, append: false, create: false, create_new: false, truncate: false }
+}
+
+pub enum FileType {
+    RegularFile,
+    Directory,
+    Symlink,
+    Other,
+}
+
+pub struct Metadata {
+    pub len: i64,
+    pub file_type: FileType,
+    pub readonly: bool,
+    pub mode: u32,
+    pub modified_ms: i64,
+}
+
+pub struct Dir @p {
+    handle: i64,
+}
+
+pub struct DirEntry @p {
+    pub name: Str,
+    pub file_type: FileType,
+}
+
 pub enum FsError {
     OpenFailed,
     ReadFailed,
@@ -58,6 +95,62 @@ fn error_from_code(code: i64, fallback: FsError) -> FsError {
     }
 }
 
+fn file_type_from_tag(tag: i64) -> FileType {
+    if tag == 0 {
+        RegularFile
+    } else if tag == 1 {
+        Directory
+    } else if tag == 2 {
+        Symlink
+    } else {
+        Other
+    }
+}
+
+fn read_i64_le(buf: Bytes, offset: i64) -> i64 {
+    let mut out: u64 = 0 as u64
+    for i in 0..8 {
+        let b = (core::octet(buf, offset + i) as u64) & (255 as u64)
+        out = out | (b << ((i * 8) as u64))
+    }
+    out as i64
+}
+
+fn decode_metadata(buf: Bytes) -> Result[Metadata, FsError] {
+    if buf.len < 40 {
+        return Err(ReadFailed)
+    }
+    let len = read_i64_le(buf, 0)
+    let ft = file_type_from_tag(read_i64_le(buf, 8))
+    let readonly = read_i64_le(buf, 16) != 0
+    let mode = read_i64_le(buf, 24) as u32
+    let modified_ms = read_i64_le(buf, 32)
+    Ok(Metadata { len: len, file_type: ft, readonly: readonly, mode: mode, modified_ms: modified_ms })
+}
+
+fn open_options_flags(opts: OpenOptions) -> i64 {
+    let mut flags = 0
+    if opts.read {
+        flags = flags | 1
+    }
+    if opts.write {
+        flags = flags | 2
+    }
+    if opts.append {
+        flags = flags | 4
+    }
+    if opts.create {
+        flags = flags | 8
+    }
+    if opts.create_new {
+        flags = flags | 16
+    }
+    if opts.truncate {
+        flags = flags | 32
+    }
+    flags
+}
+
 fn seek_handle(handle: i64, pos: io::SeekFrom) -> i64 ! FS {
     match pos {
         io::Start(off) => core::fs_seek(handle, off, 0),
@@ -100,6 +193,61 @@ impl io::Seek for File {
     }
 }
 
+impl File {
+    pub fn tell(mut self) -> Result[i64, FsError] ! FS {
+        let n = core::fs_seek(self.handle, 0, 1)
+        if n < 0 {
+            return Err(error_from_code(n, ReadFailed))
+        }
+        Ok(n)
+    }
+
+    pub fn read_at(self, offset: i64, mut buf: Bytes) -> Result[i64, FsError] ! FS {
+        let n = core::fs_read_at(self.handle, offset, mut buf)
+        if n < 0 {
+            return Err(error_from_code(n, ReadFailed))
+        }
+        Ok(n)
+    }
+
+    pub fn write_at(mut self, offset: i64, data: Bytes) -> Result[i64, FsError] ! FS {
+        let n = core::fs_write_at(self.handle, offset, data)
+        if n < 0 {
+            return Err(error_from_code(n, WriteFailed))
+        }
+        Ok(n)
+    }
+
+    pub fn sync_all(mut self) -> Result[bool, FsError] ! FS {
+        mutation(core::fs_sync_all("", self.handle))
+    }
+
+    pub fn sync_data(mut self) -> Result[bool, FsError] ! FS {
+        mutation(core::fs_sync_data("", self.handle))
+    }
+
+    pub fn set_len(mut self, size: i64) -> Result[bool, FsError] ! FS {
+        mutation(core::fs_set_len(self.handle, size))
+    }
+
+    pub fn metadata(self) -> Result[Metadata, FsError] ! FS {
+        pool scratch = StackPool::fixed(64)
+        let mut out = match Bytes::try_alloc(mut scratch, 40, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(FsPoolFull),
+        }
+        let n = core::fs_file_metadata(mut out, self.handle)
+        if n < 0 {
+            return Err(error_from_code(n, ReadFailed))
+        }
+        decode_metadata(out)
+    }
+
+    pub fn close(move self) -> bool ! FS {
+        core::fs_close("", self.handle) == 0
+    }
+}
+
 pub fn open(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
     let id = core::fs_open(mut p, path)
     if id < 0 {
@@ -110,6 +258,15 @@ pub fn open(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p)
 
 pub fn create(mut p: @stack, path: Str) -> Result[File, FsError] @p ! FS, Alloc(p) {
     let id = core::fs_create(mut p, path)
+    if id < 0 {
+        return Err(error_from_code(id, OpenFailed))
+    }
+    Ok(File { handle: id })
+}
+
+pub fn open_with(mut p: @stack, path: Str, opts: OpenOptions) -> Result[File, FsError] @p ! FS, Alloc(p) {
+    let flags = open_options_flags(opts)
+    let id = core::fs_open_with(mut p, path, flags)
     if id < 0 {
         return Err(error_from_code(id, OpenFailed))
     }
@@ -142,6 +299,164 @@ pub fn seek(mut f: File, pos: io::SeekFrom) -> Result[i64, FsError] ! FS {
         return Err(error_from_code(n, ReadFailed))
     }
     Ok(n)
+}
+
+pub fn tell(mut f: File) -> Result[i64, FsError] ! FS {
+    f.tell()
+}
+
+pub fn read_at(f: File, offset: i64, mut buf: Bytes) -> Result[i64, FsError] ! FS {
+    f.read_at(offset, mut buf)
+}
+
+pub fn write_at(mut f: File, offset: i64, data: Bytes) -> Result[i64, FsError] ! FS {
+    f.write_at(offset, data)
+}
+
+pub fn sync_all(mut f: File) -> Result[bool, FsError] ! FS {
+    f.sync_all()
+}
+
+pub fn sync_data(mut f: File) -> Result[bool, FsError] ! FS {
+    f.sync_data()
+}
+
+pub fn set_len(mut f: File, size: i64) -> Result[bool, FsError] ! FS {
+    f.set_len(size)
+}
+
+pub fn file_metadata(f: File) -> Result[Metadata, FsError] ! FS {
+    f.metadata()
+}
+
+pub fn metadata(path: Str) -> Result[Metadata, FsError] ! FS {
+    pool scratch = StackPool::fixed(64)
+    let mut out = match Bytes::try_alloc(mut scratch, 40, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let n = core::fs_metadata(path, mut out)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
+    decode_metadata(out)
+}
+
+pub fn symlink_metadata(path: Str) -> Result[Metadata, FsError] ! FS {
+    pool scratch = StackPool::fixed(64)
+    let mut out = match Bytes::try_alloc(mut scratch, 40, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let n = core::fs_symlink_metadata(path, mut out)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
+    decode_metadata(out)
+}
+
+pub fn is_symlink(path: Str) -> bool ! FS {
+    core::fs_is_symlink(path) == 1
+}
+
+pub fn symlink(target: Str, link: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_symlink(target, link))
+}
+
+pub fn hard_link(src: Str, dst: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_hard_link(src, dst))
+}
+
+pub fn read_link(mut p: @stack, path: Str, limit: i64) -> Result[Str, FsError] @p ! FS, Alloc(p) {
+    if limit < 0 {
+        return Err(InvalidInput)
+    }
+    let mut buf = match Bytes::try_alloc(mut p, limit, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let n = core::fs_read_link(path, mut buf)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
+    let used = match core::view(buf, 0, n) {
+        Some(v) => v,
+        None => return Err(ReadFailed),
+    }
+    checked_text(mut p, used)
+}
+
+pub fn canonicalize(mut p: @stack, path: Str, limit: i64) -> Result[Str, FsError] @p ! FS, Alloc(p) {
+    if limit < 0 {
+        return Err(InvalidInput)
+    }
+    let mut buf = match Bytes::try_alloc(mut p, limit, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let n = core::fs_canonicalize(path, mut buf)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
+    let used = match core::view(buf, 0, n) {
+        Some(v) => v,
+        None => return Err(ReadFailed),
+    }
+    checked_text(mut p, used)
+}
+
+pub fn copy_file(from: Str, to: Str) -> Result[i64, FsError] ! FS {
+    let n = core::fs_copy(from, to)
+    if n < 0 {
+        return Err(error_from_code(n, WriteFailed))
+    }
+    Ok(n)
+}
+
+pub fn remove_dir_all(path: Str) -> Result[bool, FsError] ! FS {
+    mutation(core::fs_remove_dir_all(path))
+}
+
+pub fn open_dir(mut p: @stack, path: Str) -> Result[Dir, FsError] @p ! FS, Alloc(p) {
+    let id = core::fs_open_dir(mut p, path)
+    if id < 0 {
+        return Err(error_from_code(id, OpenFailed))
+    }
+    Ok(Dir { handle: id })
+}
+
+pub fn close_dir(move dir: Dir) -> bool ! FS {
+    core::fs_close_dir("", dir.handle) == 0
+}
+
+impl Dir {
+    pub fn next_entry(mut self, mut p: @stack, max_name_bytes: i64) -> Result[Option[DirEntry], FsError] @p ! FS, Alloc(p) {
+        if max_name_bytes < 0 || max_name_bytes == i64::MAX {
+            return Err(InvalidInput)
+        }
+        let mut buf = match Bytes::try_alloc(mut p, max_name_bytes + 1, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(FsPoolFull),
+        }
+        let n = core::fs_dir_next(mut buf, self.handle)
+        if n < 0 {
+            return Err(error_from_code(n, ReadFailed))
+        }
+        if n == 0 {
+            return Ok(None)
+        }
+        let ft = file_type_from_tag(core::octet(buf, 0))
+        let name_bytes = match core::view(buf, 1, n) {
+            Some(v) => v,
+            None => return Err(ReadFailed),
+        }
+        let name = checked_text(mut p, name_bytes)?
+        Ok(Some(DirEntry { name: name, file_type: ft }))
+    }
+
+    pub fn close(move self) -> bool ! FS {
+        core::fs_close_dir("", self.handle) == 0
+    }
 }
 
 fn read_all(mut p: @stack, mut f: File) -> Result[Bytes, FsError] @p ! FS, Alloc(p) {
@@ -565,4 +880,155 @@ fn file_specs_buffered_io_seek_and_error_kinds() ! FS {
     }, 11)
     assert(close(move rf2))
     assert_eq(dst.position(), 11)
+}
+
+@sim_test
+fn open_options_random_access_metadata_links_and_streaming_dir() ! FS {
+    pool p = StackPool::fixed(4096)
+    assert(match create_dir_all("ws/sub") {
+        Ok(true) => true,
+        _ => false,
+    })
+    let excl = OpenOptions { read: true, write: true, append: false, create: false, create_new: true, truncate: false }
+    let mut f = match open_with(mut p, "ws/sub/log.bin", excl) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match open_with(mut p, "ws/sub/log.bin", excl) {
+        Err(AlreadyExists) => true,
+        _ => false,
+    })
+    let init = match Bytes::from_str(mut p, "abcdefghij") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(write(mut f, init), 10)
+    assert_eq(match f.tell() {
+        Ok(pos) => pos,
+        Err(_) => -1,
+    }, 10)
+    let patch = match Bytes::from_str(mut p, "XY") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match f.write_at(2, patch) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 2)
+    let mut peek = match Bytes::try_alloc(mut p, 4, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match f.read_at(1, mut peek) {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 4)
+    assert_eq(core::octet(peek, 0), 98)
+    assert_eq(core::octet(peek, 1), 88)
+    assert_eq(core::octet(peek, 2), 89)
+    assert_eq(core::octet(peek, 3), 101)
+    assert_eq(match f.tell() {
+        Ok(pos) => pos,
+        Err(_) => -1,
+    }, 10)
+    assert(match f.sync_all() {
+        Ok(true) => true,
+        _ => false,
+    })
+    assert(match f.sync_data() {
+        Ok(true) => true,
+        _ => false,
+    })
+    assert(match f.set_len(6) {
+        Ok(true) => true,
+        _ => false,
+    })
+    assert(match f.metadata() {
+        Ok(m) => m.len == 6 && m.file_type == RegularFile && !m.readonly,
+        Err(_) => false,
+    })
+    assert(f.close())
+    assert(match symlink("sub/log.bin", "ws/log.link") {
+        Ok(true) => true,
+        _ => false,
+    })
+    assert(is_symlink("ws/log.link"))
+    assert(!is_symlink("ws/sub/log.bin"))
+    assert(match symlink_metadata("ws/log.link") {
+        Ok(m) => m.file_type == Symlink,
+        Err(_) => false,
+    })
+    assert(match metadata("ws/log.link") {
+        Ok(m) => m.file_type == RegularFile && m.len == 6,
+        Err(_) => false,
+    })
+    assert_eq(match read_link(mut p, "ws/log.link", 64) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "sub/log.bin")
+    assert_eq(match canonicalize(mut p, "ws/./log.link", 64) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "/ws/sub/log.bin")
+    assert(match hard_link("ws/sub/log.bin", "ws/log.hard") {
+        Ok(true) => true,
+        _ => false,
+    })
+    assert_eq(match copy_file("ws/sub/log.bin", "ws/log.copy") {
+        Ok(n) => n,
+        Err(_) => -1,
+    }, 6)
+    // Streaming open_dir + Dir::next_entry in a per-entry inner pool, plus pool-exit Dir cleanup.
+    {
+        pool dp = StackPool::fixed(128)
+        let mut d = match open_dir(mut dp, "ws") {
+            Ok(x) => x,
+            Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        let mut count = 0
+        let mut saw_symlink = false
+        let mut saw_dir = false
+        while true {
+            pool ep = StackPool::fixed(256)
+            match d.next_entry(mut ep, 64) {
+                Ok(Some(e)) => {
+                    count += 1
+                    if e.name == "log.link" && e.file_type == Symlink {
+                        saw_symlink = true
+                    }
+                    if e.name == "sub" && e.file_type == Directory {
+                        saw_dir = true
+                    }
+                },
+                Ok(None) => break,
+                Err(_) => {
+                    assert(false)
+                    return
+                },
+            }
+        }
+        assert_eq(count, 4)
+        assert(saw_symlink)
+        assert(saw_dir)
+    }
+    assert(match remove_dir_all("ws") {
+        Ok(true) => true,
+        _ => false,
+    })
+    assert(!path_exists("ws"))
 }
