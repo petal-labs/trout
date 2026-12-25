@@ -364,7 +364,7 @@ pub(crate) fn verify<'a>(
     let has_ens = !only_calls && sig.contracts.iter().any(|c| c.kind == ContractKind::Ens);
     let full = !only_calls && exec::applies(sig, decl, callees);
     let whole = (decl.body.stmts.as_slice(), decl.body.tail.as_deref());
-    let calls = call_prefix(&decl.body, callees);
+    let calls = call_prefix(decl, callees);
     let (stmts, tail) = if full {
         whole
     } else {

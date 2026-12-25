@@ -129,15 +129,107 @@ pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &Callees<'_>) -> bool
         || index && sig.params.iter().any(|p|matches!(p,Param::Named{ty:ParamType::Type(t),..} if matches!(&t.kind,TypeKind::Array{..}) || matches!(&t.kind,TypeKind::Named{path,..} if path.last_ident()=="Slice"||path.last_ident()=="MutSlice")))
 }
 
+// A first-class function can introduce a precondition without being called
+// here. A concrete value parameter at the same spelling cannot introduce one.
+// Keep the conservative lookup if an inner binding could shadow that parameter.
+fn value_parameters<'a>(decl: &'a FnDecl, callees: &Callees<'_>) -> BTreeSet<&'a str> {
+    let mut values: BTreeSet<_> = decl
+        .sig
+        .params
+        .iter()
+        .filter_map(|p| {
+            let Param::Named { name, ty, .. } = p else {
+                return None;
+            };
+            let data = match ty {
+                ParamType::StackPool => true,
+                ParamType::Type(t) => match &t.kind {
+                    TypeKind::Named {
+                        path, member: None, ..
+                    } => {
+                        let ty = path.last_ident();
+                        !decl.sig.generics.iter().any(|g| g.name == ty)
+                            && (trout_syntax::is_primitive_type(ty)
+                                || trout_check::callable_keys::is_builtin_receiver_type(ty)
+                                || callees.records.contains_key(ty))
+                    }
+                    TypeKind::Tuple(_) | TypeKind::Array { .. } => true,
+                    _ => false,
+                },
+            };
+            (data && callees.get(name).is_some_and(has_precondition)).then_some(name.as_str())
+        })
+        .collect();
+    if values.is_empty() {
+        return values;
+    }
+    fn pattern(p: &Pattern, values: &mut BTreeSet<&str>) {
+        match p {
+            Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
+                values.remove(n.as_str());
+            }
+            Pattern::Tuple(args, _) | Pattern::Variant { args, .. } => {
+                for arg in args {
+                    pattern(arg, values);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn bindings(b: &Block, values: &mut BTreeSet<&str>) {
+        for st in &b.stmts {
+            match &st.kind {
+                StmtKind::Let { pattern: p, .. } => pattern(p, values),
+                StmtKind::Pool { name, .. } => {
+                    values.remove(name.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    bindings(&decl.body, &mut values);
+    trout_syntax::visit::block(&decl.body, &mut |e| match &e.kind {
+        ExprKind::Block(b)
+        | ExprKind::If { then_branch: b, .. }
+        | ExprKind::While { body: b, .. } => bindings(b, &mut values),
+        ExprKind::For { var, body, .. }
+        | ExprKind::AsyncScope {
+            scope_var: var,
+            body,
+            ..
+        } => {
+            values.remove(var.as_str());
+            bindings(body, &mut values);
+        }
+        ExprKind::Quant { var, .. } => {
+            values.remove(var.as_str());
+        }
+        ExprKind::Closure { params, .. } => {
+            for name in params {
+                values.remove(name.as_str());
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for arm in arms {
+                pattern(&arm.pattern, &mut values);
+            }
+        }
+        _ => {}
+    });
+    values
+}
+
 /// Find the last top-level statement with a precondition to check. A caller
 /// with no other obligations need not model unrelated code after that point.
 pub(crate) fn call_prefix<'a>(
-    body: &'a Block,
+    decl: &'a FnDecl,
     callees: &Callees<'_>,
 ) -> Option<(&'a [Stmt], Option<&'a Expr>)> {
-    let needs = |e: &Expr| contains_required_call(e, callees);
+    let body = &decl.body;
+    let values = value_parameters(decl, callees);
+    let needs = |e: &Expr| contains_required_call(e, callees, &values);
     // A local alias may be invoked anywhere after the binding.
-    if binds_function(body, callees) || body.tail.as_deref().is_some_and(needs) {
+    if binds_function(body, callees, &values) || body.tail.as_deref().is_some_and(needs) {
         return Some((&body.stmts, body.tail.as_deref()));
     }
     body.stmts
@@ -155,11 +247,12 @@ fn has_precondition(f: &Callee<'_>) -> bool {
     f.requirements().next().is_some()
 }
 
-fn contracted_function(expr: &Expr, callees: &Callees<'_>) -> bool {
+fn contracted_function(expr: &Expr, callees: &Callees<'_>, values: &BTreeSet<&str>) -> bool {
     // A computed function value may carry a requirement even when the
     // invocation itself only names a local. Keep unresolved targets unknown.
-    let check = |e: &Expr| contracted_function(e, callees);
+    let check = |e: &Expr| contracted_function(e, callees, values);
     match &unwrap_grouped(expr).kind {
+        ExprKind::Ident(name) if values.contains(name.as_str()) => false,
         ExprKind::Block(b) => b.tail.as_deref().is_some_and(check),
         ExprKind::If {
             then_branch,
@@ -182,17 +275,17 @@ fn contracted_function(expr: &Expr, callees: &Callees<'_>) -> bool {
     }
 }
 
-fn binds_function(body: &Block, callees: &Callees<'_>) -> bool {
+fn binds_function(body: &Block, callees: &Callees<'_>, values: &BTreeSet<&str>) -> bool {
     body.stmts.iter().any(|st| match &st.kind {
         StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => {
-            contracted_function(value, callees)
-                || matches!(&unwrap_grouped(value).kind, ExprKind::Closure { body, .. } if contains_required_call(body, callees))
+            contracted_function(value, callees, values)
+                || matches!(&unwrap_grouped(value).kind, ExprKind::Closure { body, .. } if contains_required_call(body, callees, values))
         }
         _ => false,
     })
 }
 
-fn contains_required_call(expr: &Expr, callees: &Callees<'_>) -> bool {
+fn contains_required_call(expr: &Expr, callees: &Callees<'_>, values: &BTreeSet<&str>) -> bool {
     let mut found = false;
     // Use the full syntax walker: an ordinary call can be nested in a cast,
     // an output argument, a match arm, or any other executable expression.
@@ -203,17 +296,17 @@ fn contains_required_call(expr: &Expr, callees: &Callees<'_>) -> bool {
             | ExprKind::While { body: b, .. }
             | ExprKind::For { body: b, .. } = &e.kind
             {
-                found |= binds_function(b, callees);
+                found |= binds_function(b, callees, values);
             }
             return;
         };
         let (target, _) = super::specialize::call_target(callee);
         found |= matches!(&target.kind, ExprKind::Field { name, .. } if name == "alloc_slice" || name == "alloc")
             || matches_callee(callee, callees, has_precondition)
-            || contracted_function(target, callees)
+            || contracted_function(target, callees, values)
             || args
                 .iter()
-                .any(|arg| contracted_function(&arg.expr, callees));
+                .any(|arg| contracted_function(&arg.expr, callees, values));
     });
     found
 }
@@ -383,7 +476,7 @@ impl Engine<'_> {
         };
         if let ExprKind::Closure { body, .. } = &inner.kind {
             // The closure's invocation environment is not modeled here.
-            if contains_required_call(body, self.callees) {
+            if contains_required_call(body, self.callees, &BTreeSet::new()) {
                 return None;
             }
             s.types.insert(name.into(), "closure".into());

@@ -1194,7 +1194,7 @@ fn check_postcondition_obligations(
         && let [ens] = ens_clauses.as_slice()
         && matches!(ens.expr.kind, ExprKind::Match { .. })
         && expr_mentions_ident(&ens.expr, "dep_edges")
-        && vc_gen::structured::call_prefix(&impl_decl.body, callees).is_none()
+        && vc_gen::structured::call_prefix(impl_decl, callees).is_none()
     {
         let mutates_dep_before_node_without_rollback =
             has_push_slice_try_before_insert_without_rollback(&impl_decl.body);
