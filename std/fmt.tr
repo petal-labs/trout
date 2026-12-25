@@ -2,6 +2,8 @@ use std::bytes
 
 use std::text
 
+use std::unicode
+
 pub struct Writer {
     buffer: Bytes,
     used: i64,
@@ -74,17 +76,25 @@ pub fn into_str(move w: Writer) -> Result[Str, Utf8Error] {
     Bytes::into_str_prefix(move b, w.used)
 }
 
-fn append_digits(mut b: Bytes, off: i64, n: u64, radix: u64, negative: bool) -> i64 {
+fn append_digits(mut b: Bytes, off: i64, n: u64, radix: u64, negative: bool, upper: bool, width: i64) -> i64 {
+    if width < 0 || radix < 2 || radix > 36 {
+        return 0
+    }
     let mut digits = 1
     let mut rest = n
     while rest >= radix {
         rest = rest / radix
         digits += 1
     }
-    let len = if negative {
+    let required = if negative {
         digits + 1
     } else {
         digits
+    }
+    let len = if width > required {
+        width
+    } else {
+        required
     }
     if len > free_capacity(b.len, off) {
         return 0
@@ -97,9 +107,21 @@ fn append_digits(mut b: Bytes, off: i64, n: u64, radix: u64, negative: bool) -> 
         b[pos] = (if d < 10 {
             48 + d
         } else {
-            87 + d
+            (if upper {
+                55
+            } else {
+                87
+            }) + d
         }) as u8
         rest = rest / radix
+    }
+    let fill_at = if negative {
+        off + 1
+    } else {
+        off
+    }
+    for i in 0..(len - required) {
+        b[fill_at + i] = 48
     }
     if negative {
         b[off] = 45
@@ -174,23 +196,87 @@ impl Writer {
             bits
         }
         let mut b = self.buffer
-        let len = append_digits(mut b, self.used, magnitude, 10, n < 0)
+        let len = append_digits(mut b, self.used, magnitude, 10, n < 0, false, 0)
         self.used += len
         len > 0
     }
 
     pub fn write_u64(mut self, n: u64) -> bool {
+        self.unsigned_digits(n, 10, false, 0)
+    }
+
+    pub fn write_hex(mut self, n: u64) -> bool {
+        self.unsigned_digits(n, 16, false, 0)
+    }
+
+    fn unsigned_digits(mut self, n: u64, radix: i64, upper: bool, width: i64) -> bool {
         let mut b = self.buffer
-        let len = append_digits(mut b, self.used, n, 10, false)
+        let len = append_digits(mut b, self.used, n, radix as u64, false, upper, width)
         self.used += len
         len > 0
     }
 
-    pub fn write_hex(mut self, n: u64) -> bool {
-        let mut b = self.buffer
-        let len = append_digits(mut b, self.used, n, 16, false)
-        self.used += len
-        len > 0
+    pub fn write_hex_upper(mut self, n: u64) -> bool {
+        self.unsigned_digits(n, 16, true, 0)
+    }
+
+    pub fn write_hex_padded(mut self, n: u64, width: i64) -> bool {
+        self.unsigned_digits(n, 16, false, width)
+    }
+
+    pub fn write_radix(mut self, n: u64, radix: i64) -> bool {
+        self.unsigned_digits(n, radix, false, 0)
+    }
+
+    pub fn write_bin(mut self, n: u64) -> bool {
+        self.write_radix(n, 2)
+    }
+
+    pub fn write_oct(mut self, n: u64) -> bool {
+        self.write_radix(n, 8)
+    }
+
+    pub fn write_f64_fixed(mut self, x: f64, decimals: i64) -> bool {
+        if decimals < 0 {
+            return false
+        }
+        let mut tail = match core::view(self.buffer, self.used, self.buffer.len) {
+            Some(v) => v,
+            None => return false,
+        }
+        let n = core::write_decimal_fixed(mut tail, core::bits(x), decimals)
+        if n < 0 {
+            return false
+        }
+        self.used += n
+        true
+    }
+
+    fn fill_columns(mut self, columns: i64, fill: text::Char, size: i64) {
+        for i in 0..(columns / size) {
+            let _ = self.write_char(fill)
+        }
+        if columns % size != 0 {
+            let _ = self.write_byte(32)
+        }
+    }
+
+    fn append_padded(mut self, s: Str, fill: text::Char, pad: Padding) -> bool {
+        if pad.bytes > remaining(self) {
+            return false
+        }
+        self.fill_columns(pad.left, fill, pad.fill_width)
+        let _ = self.write_str(s)
+        self.fill_columns(pad.right, fill, pad.fill_width)
+        true
+    }
+
+    pub fn write_padded(mut self, s: Str, width: i64, fill: text::Char, align: Align) -> bool {
+        let pad = match padding(s, width, fill, align) {
+            Some(v) => v,
+            None => return false,
+        }
+        self.append_padded(s, fill, pad)
     }
 
     pub fn write_f64(mut self, n: f64) -> bool {
@@ -280,6 +366,70 @@ pub fn write_bool(mut w: Writer, b: bool) -> bool {
     w.write_bool(b)
 }
 
+pub enum Align {
+    Left,
+    Right,
+    Center,
+}
+
+struct Padding {
+    left: i64,
+    right: i64,
+    bytes: i64,
+    fill_width: i64,
+}
+
+fn padding(s: Str, width: i64, fill: text::Char, align: Align) -> Option[Padding] {
+    if width < 0 {
+        return None
+    }
+    let used = unicode::str_width(s)
+    if used >= width {
+        return Some(Padding { left: 0, right: 0, bytes: s.len, fill_width: 1 })
+    }
+    let fw = unicode::char_width(fill)
+    if fw <= 0 {
+        return None
+    }
+    let gap = width - used
+    let left = match align {
+        Left => 0,
+        Right => gap,
+        Center => gap / 2,
+    }
+    let right = gap - left
+    let count = left / fw + right / fw
+    let spaces = left % fw + right % fw
+    if spaces > i64::MAX - s.len {
+        return None
+    }
+    let base = s.len + spaces
+    let size = fill.utf8_len()
+    if count > (i64::MAX - base) / size {
+        return None
+    }
+    Some(Padding { left: left, right: right, bytes: base + count * size, fill_width: fw })
+}
+
+/// Pad to terminal display columns in one pool allocation. A leftover column uses a space.
+pub fn padded(mut p: @stack, s: Str, width: i64, fill: text::Char, align: Align) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    let pad = match padding(s, width, fill, align) {
+        Some(v) => v,
+        None => return Err(PoolFull),
+    }
+    if pad.bytes == 0 {
+        return Ok("")
+    }
+    let mut w = writer(mut p, pad.bytes)?
+    if !w.append_padded(s, fill, pad) {
+        return Err(PoolFull)
+    }
+    match w.into_str() {
+        Ok(out) => Ok(out),
+        Err(_) => Err(PoolFull),
+    }
+}
+
 fn decimal_digit(b: i64) -> i64
   ens (ret == -1 && (b < 48 || b > 57)) || (ret >= 0 && ret <= 9 && ret == b - 48)
 {
@@ -359,6 +509,87 @@ pub fn format_i64(mut p: @stack, n: i64) -> Result[Str, PoolFull] ! Alloc(p) {
     }
 }
 
+pub fn parse_i8(s: Str) -> Option[i8] {
+    let n = parse_i64(s)?
+    if n < -128 || n > 127 {
+        return None
+    }
+    Some(n as i8)
+}
+
+pub fn format_i8(mut p: @stack, n: i8) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    format_i64(mut p, n as i64)
+}
+
+pub fn parse_i16(s: Str) -> Option[i16] {
+    let n = parse_i64(s)?
+    if n < -32768 || n > 32767 {
+        return None
+    }
+    Some(n as i16)
+}
+
+pub fn format_i16(mut p: @stack, n: i16) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    format_i64(mut p, n as i64)
+}
+
+pub fn parse_i32(s: Str) -> Option[i32] {
+    let n = parse_i64(s)?
+    if n < -2147483648 || n > 2147483647 {
+        return None
+    }
+    Some(n as i32)
+}
+
+pub fn format_i32(mut p: @stack, n: i32) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    format_i64(mut p, n as i64)
+}
+
+pub fn parse_u8(s: Str) -> Option[u8] {
+    let n = parse_u64(s)?
+    if n > 255 {
+        return None
+    }
+    Some(n as u8)
+}
+
+pub fn format_u8(mut p: @stack, n: u8) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    format_u64(mut p, n as u64)
+}
+
+pub fn parse_u16(s: Str) -> Option[u16] {
+    let n = parse_u64(s)?
+    if n > 65535 {
+        return None
+    }
+    Some(n as u16)
+}
+
+pub fn format_u16(mut p: @stack, n: u16) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    format_u64(mut p, n as u64)
+}
+
+pub fn parse_u32(s: Str) -> Option[u32] {
+    let n = parse_u64(s)?
+    if n > 4294967295 {
+        return None
+    }
+    Some(n as u32)
+}
+
+pub fn format_u32(mut p: @stack, n: u32) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    format_u64(mut p, n as u64)
+}
+
+pub fn parse_usize(s: Str) -> Option[usize] {
+    let n = parse_u64(s)?
+    Some(n as usize)
+}
+
+pub fn format_usize(mut p: @stack, n: usize) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    format_u64(mut p, n as u64)
+}
+
 pub fn format_bool(v: bool) -> Str {
     if v {
         "true"
@@ -431,24 +662,43 @@ pub fn join(mut p: @stack, parts: Slice[Str], sep: Str) -> Result[Str, PoolFull]
     finish(mut p, w)
 }
 
-pub fn parse_u64(s: Str) -> Option[u64] {
-    let mut i = 0
-    if core::octet(s, 0) == 43 {
-        i = 1
-    }
-    if i == s.len {
+fn radix_digits(s: Str, at: i64, radix: i64) -> Option[u64] {
+    if radix < 2 || radix > 36 || at >= s.len {
         return None
     }
+    let base = radix as u64
+    let max = (0 as u64) -% (1 as u64)
     let mut n: u64 = 0
-    while i < s.len {
-        let d = decimal_digit(core::octet(s, i))
-        if d < 0 || n > 1844674407370955161 || (n == 1844674407370955161 && d > 5) {
+    for i in at..s.len {
+        let b = core::octet(s, i)
+        let digit = if b >= 48 && b <= 57 {
+            b - 48
+        } else if b >= 65 && b <= 90 {
+            b - 55
+        } else if b >= 97 && b <= 122 {
+            b - 87
+        } else {
             return None
         }
-        n = n *% 10 +% (d as u64)
-        i += 1
+        if digit >= radix || n > (max -% (digit as u64)) / base {
+            return None
+        }
+        n = n *% base +% (digit as u64)
     }
     Some(n)
+}
+
+pub fn parse_radix(s: Str, radix: i64) -> Option[u64] {
+    let at = if core::octet(s, 0) == 43 {
+        1
+    } else {
+        0
+    }
+    radix_digits(s, at, radix)
+}
+
+pub fn parse_u64(s: Str) -> Option[u64] {
+    parse_radix(s, 10)
 }
 
 fn unsigned(mut p: @stack, n: u64, radix: u64) -> Result[Str, PoolFull] ! Alloc(p) {
@@ -492,27 +742,7 @@ pub fn parse_hex(s: Str) -> Option[u64] {
     if core::octet(s, 0) == 48 && (core::octet(s, 1) == 120 || core::octet(s, 1) == 88) {
         at = 2
     }
-    if at == s.len {
-        return None
-    }
-    let mut n: u64 = 0
-    for i in at..s.len {
-        let b = core::octet(s, i)
-        let d = if b >= 48 && b <= 57 {
-            b - 48
-        } else if b >= 65 && b <= 70 {
-            b - 55
-        } else if b >= 97 && b <= 102 {
-            b - 87
-        } else {
-            return None
-        }
-        if n > 1152921504606846975 {
-            return None
-        }
-        n = n *% 16 +% (d as u64)
-    }
-    Some(n)
+    radix_digits(s, at, 16)
 }
 
 pub fn parse_bool(s: Str) -> Option[bool] {
@@ -725,5 +955,129 @@ fn write_char_and_zero_copy_into_str() {
     assert(match into_str(move w2) {
         Ok(_) => false,
         Err(_) => true,
+    })
+}
+
+@test
+fn radix_precision_and_terminal_padding() {
+    pool p = StackPool::fixed(256)
+    let mut w = match writer(mut p, 100) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_hex_upper(43981))
+    assert(w.write_byte(32))
+    assert(w.write_hex_padded(42, 4))
+    assert(w.write_byte(32))
+    assert(w.write_bin(10))
+    assert(w.write_byte(32))
+    assert(w.write_oct(15))
+    assert(w.write_byte(32))
+    assert(w.write_radix(1295, 36))
+    assert(w.write_byte(32))
+    assert(w.write_f64_fixed(1.125, 2))
+    assert(w.write_byte(32))
+    assert(w.write_f64_fixed(1.375, 2))
+    assert(w.write_byte(32))
+    assert(w.write_f64_fixed(core::from_bits(i64::MIN), 3))
+    assert(match w.finish(mut p) {
+        Ok(v) => v.eq("ABCD 002a 1010 17 zz 1.12 1.38 -0.000"),
+        Err(_) => false,
+    })
+    let before = w.written()
+    assert(!w.write_radix(1, 37) && !w.write_hex_padded(1, -1))
+    assert(!w.write_f64_fixed(1.0, i64::MAX) && !w.write_f64_fixed(1.0, -1))
+    assert_eq(w.written(), before)
+    w.clear()
+    let wide = match text::char_from_u32(29483 as u32) {
+        Some(c) => c,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_padded("é", 6, wide, Center))
+    assert(match w.finish(mut p) {
+        Ok(v) => v.eq("猫é猫 "),
+        Err(_) => false,
+    })
+    assert(match parse_radix("Zz", 36) {
+        Some(v) => v == 1295,
+        None => false,
+    })
+    assert(match parse_radix("10000000000000000", 16) {
+        None => true,
+        _ => false,
+    })
+    let u64_max = (0 as u64) -% (1 as u64)
+    assert(match parse_radix("3w5e11264sgsf", 36) {
+        Some(v) => v == u64_max,
+        None => false,
+    })
+    assert(match parse_u64("18446744073709551615") {
+        Some(v) => v == u64_max,
+        None => false,
+    })
+    assert(match parse_u64("18446744073709551616") {
+        None => true,
+        _ => false,
+    })
+    assert(match parse_u8("256") {
+        None => true,
+        _ => false,
+    })
+    assert(match parse_i8("-128") {
+        Some(v) => v == -128,
+        None => false,
+    })
+    assert(match parse_i16("32768") {
+        None => true,
+        _ => false,
+    })
+    assert(match parse_u32("4294967295") {
+        Some(v) => (v as u64) == 4294967295,
+        None => false,
+    })
+    assert(match format_i32(mut p, -2147483648 as i32) {
+        Ok(v) => v.eq("-2147483648"),
+        Err(_) => false,
+    })
+    assert(match format_u16(mut p, 65535 as u16) {
+        Ok(v) => v.eq("65535"),
+        Err(_) => false,
+    })
+}
+
+@test
+fn fixed_format_long_fraction_and_short_writer() {
+    pool p = StackPool::fixed(1320)
+    let mut w = match writer(mut p, 1100) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_f64_fixed(0.5, 1098))
+    let v = w.finish_view()
+    assert_eq(v.len, 1100)
+    assert_eq(core::octet(v, 2), 53)
+    assert_eq(core::octet(v, 1099), 48)
+    w.clear()
+    assert(w.write_str("old"))
+    let snap = w.finish_view()
+    w.clear()
+    assert(!w.write_f64_fixed(9.25, 1500))
+    assert_eq(w.written(), 0)
+    assert_eq(core::octet(snap, 0), 111)
+    assert(w.write_f64_fixed(core::from_bits(9218868437227405312), i64::MAX))
+    assert(w.write_byte(32))
+    assert(w.write_f64_fixed(core::from_bits(9221120237041090560), i64::MAX))
+    assert(match w.finish(mut p) {
+        Ok(s) => s.eq("inf NaN"),
+        Err(_) => false,
     })
 }

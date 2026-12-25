@@ -745,3 +745,42 @@ fn main() {
     let out = p.cmd(&["build", "src/main.tr", "-o", "app.o"], None);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("hash keys"));
 }
+
+#[test]
+fn option_and_result_forward_effects_only_when_the_callback_runs() {
+    parity(
+        r#"use std::option
+use std::result
+fn marked(x: i64) -> i64 ! IO { println(x) x + 1 }
+fn next(x: i64) -> Option[i64] ! IO { Some(marked(x)) }
+fn checked(x: i64) -> Result[i64, i64] ! IO { Ok(marked(x)) }
+fn main() -> i64 ! IO {
+    let absent: Option[i64] = None
+    let bad: Result[i64, i64] = Err(7)
+    let a = option::map[i64, i64](Some(1), marked)
+    let b = option::and_then[i64, i64](a, next)
+    let _ = option::and_then[i64, i64](absent, next)
+    let _ = result::and_then[i64, i64, i64](bad, checked)
+    let c = result::map_err[i64, i64, i64](bad, marked)
+    let d = result::map[i64, i64, i64](Ok(3), marked)
+    let f = result::and_then[i64, i64, i64](d, checked)
+    if option::unwrap_or[i64](b, 0) != 3 || result::unwrap_or[i64, i64](f, 0) != 5 { return 1 }
+    match c { Err(x) => x - 8, Ok(_) => 2 }
+}"#,
+        "1\n2\n7\n3\n4\n",
+    );
+    let p = Project::new();
+    p.write(
+        "src/main.tr",
+        r#"use std::option
+fn effect(x: i64) -> i64 ! IO { println(x) x }
+fn main() -> i64 { option::unwrap_or[i64](option::map[i64, i64](Some(1), effect), 0) }
+"#,
+    );
+    let denied = p.cmd(&["check"], None);
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("E0316"),
+        "{denied:?}"
+    );
+}

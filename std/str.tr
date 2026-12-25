@@ -1,5 +1,9 @@
 use std::text as shared
 
+use std::unicode
+
+use std::fmt
+
 pub fn char_from_u32(v: u32) -> Option[shared::Char] {
     shared::char_from_u32(v)
 }
@@ -86,10 +90,6 @@ pub fn ends_with(s: Str, needle: Str) -> bool {
     shared::matches_at[Str](s, needle, s.len - needle.len)
 }
 
-fn whitespace(c: i64) -> bool {
-    shared::space(c) || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
-}
-
 pub fn is_char_boundary(s: Str, at: i64) -> bool {
     if at < 0 || at > s.len {
         return false
@@ -131,36 +131,60 @@ pub fn ceil_char_boundary(s: Str, at: i64) -> i64 {
 }
 
 pub fn trim_start(s: Str) -> Str {
-    let mut lo = 0
-    while lo < s.len && whitespace(shared::decode[Str](s, lo)) {
-        lo += shared::lead_width(core::octet(s, lo))
-    }
-    match core::view(s, lo, s.len) {
-        Some(v) => v,
-        None => s,
-    }
+    trim_start_matches(s, unicode::is_whitespace)
 }
 
 pub fn trim_end(s: Str) -> Str {
+    trim_end_matches(s, unicode::is_whitespace)
+}
+
+pub fn trim(s: Str) -> Str {
+    trim_matches(s, unicode::is_whitespace)
+}
+
+fn trim_by[!E](s: Str, left: bool, right: bool, matches: fn(shared::Char) -> bool ! E) -> Str ! E {
+    let mut lo = 0
     let mut hi = s.len
-    while hi > 0 {
-        let mut start = hi - 1
-        while start > 0 && core::octet(s, start) >= 128 && core::octet(s, start) < 192 {
-            start -= 1
+    if left {
+        while lo < hi {
+            let (c, next) = match next_char(s, lo) {
+                Some(pair) => pair,
+                None => break,
+            }
+            if !matches(c) {
+                break
+            }
+            lo = next
         }
-        if !whitespace(shared::decode[Str](s, start)) {
-            break
-        }
-        hi = start
     }
-    match core::view(s, 0, hi) {
+    if right {
+        while hi > lo {
+            let (c, prev) = match prev_codepoint(s, hi) {
+                Some(pair) => pair,
+                None => break,
+            }
+            if !matches(c) {
+                break
+            }
+            hi = prev
+        }
+    }
+    match core::view(s, lo, hi) {
         Some(v) => v,
         None => s,
     }
 }
 
-pub fn trim(s: Str) -> Str {
-    trim_end(trim_start(s))
+pub fn trim_start_matches[!E](s: Str, matches: fn(shared::Char) -> bool ! E) -> Str ! E {
+    trim_by(s, true, false, matches)
+}
+
+pub fn trim_end_matches[!E](s: Str, matches: fn(shared::Char) -> bool ! E) -> Str ! E {
+    trim_by(s, false, true, matches)
+}
+
+pub fn trim_matches[!E](s: Str, matches: fn(shared::Char) -> bool ! E) -> Str ! E {
+    trim_by(s, true, true, matches)
 }
 
 pub fn split(s: Str, delimiter: Str) -> Option[(Str, Str)] {
@@ -393,22 +417,22 @@ pub fn next_split(s: Str, delim: Str, at: i64) -> Option[(Str, i64)] {
 fn next_whitespace_word(s: Str, at: i64) -> Option[(Str, i64)] {
     let mut start = at
     while start < s.len {
-        let cp = shared::decode[Str](s, start)
-        if cp < 0 || !whitespace(cp) {
+        let (c, next) = next_char(s, start)?
+        if !unicode::is_whitespace(c) {
             break
         }
-        start += shared::lead_width(core::octet(s, start))
+        start = next
     }
     if start >= s.len {
         return None
     }
     let mut end = start
     while end < s.len {
-        let cp = shared::decode[Str](s, end)
-        if cp < 0 || whitespace(cp) {
+        let (c, next) = next_char(s, end)?
+        if unicode::is_whitespace(c) {
             break
         }
-        end += shared::lead_width(core::octet(s, end))
+        end = next
     }
     cursor_view(s, start, end, end)
 }
@@ -539,16 +563,29 @@ fn copy_text(mut dst: Bytes, off: i64, s: Str) -> i64 {
 }
 
 pub fn replace(mut p: @stack, s: Str, from: Str, to: Str) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    replace_n(mut p, s, from, to, i64::MAX)
+}
+
+/// Replace at most limit nonoverlapping matches. An empty pattern matches
+/// scalar boundaries, including both ends. A negative limit is invalid.
+pub fn replace_n(mut p: @stack, s: Str, from: Str, to: Str, limit: i64) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    if limit < 0 {
+        return Err(PoolFull)
+    }
     let mut hits = 0
     let mut at = 0
     if from.len == 0 {
         let scalars = char_count(s)
-        if scalars == i64::MAX {
+        if scalars == i64::MAX && limit == i64::MAX {
             return Err(PoolFull)
         }
-        hits = scalars + 1
+        hits = if scalars < limit {
+            scalars + 1
+        } else {
+            limit
+        }
     } else {
-        while at < s.len {
+        while at < s.len && hits < limit {
             if shared::matches_at[Str](s, from, at) {
                 hits += 1
                 at += from.len
@@ -574,22 +611,25 @@ pub fn replace(mut p: @stack, s: Str, from: Str, to: Str) -> Result[Str, PoolFul
     // Single 1x allocation frozen in place via zero-copy Bytes::into_str.
     let mut out = Bytes::try_alloc(mut p, len, 0)?
     let mut pos = 0
+    let mut remaining = hits
     at = 0
     while at < s.len {
-        if from.len > 0 && shared::matches_at[Str](s, from, at) {
+        if remaining > 0 && from.len > 0 && shared::matches_at[Str](s, from, at) {
             pos = copy_text(mut out, pos, to)
             at += from.len
+            remaining -= 1
         } else {
             let byte = core::octet(s, at)
-            if from.len == 0 && (byte < 128 || byte >= 192) {
+            if remaining > 0 && from.len == 0 && (byte < 128 || byte >= 192) {
                 pos = copy_text(mut out, pos, to)
+                remaining -= 1
             }
             out[pos] = byte as u8
             pos += 1
             at += 1
         }
     }
-    if from.len == 0 {
+    if remaining > 0 && from.len == 0 {
         let _ = copy_text(mut out, pos, to)
     }
     match Bytes::into_str(move out) {
@@ -884,4 +924,164 @@ fn char_navigation_lossy_and_search_helpers() {
     }
     assert_eq(last_ch.as_i64(), 65)
     assert_eq(end_off, 13)
+}
+
+pub fn pad_left(mut p: @stack, s: Str, width: i64, fill: shared::Char) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    fmt::padded(mut p, s, width, fill, fmt::Right)
+}
+
+pub fn pad_right(mut p: @stack, s: Str, width: i64, fill: shared::Char) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    fmt::padded(mut p, s, width, fill, fmt::Left)
+}
+
+// The short escapes are a backslash followed by this ASCII byte.
+fn debug_escape(cp: i64) -> i64 {
+    match cp {
+        0 => 48,
+        9 => 116,
+        10 => 110,
+        13 => 114,
+        34 => 34,
+        39 => 39,
+        92 => 92,
+        _ => -1,
+    }
+}
+
+fn hex_digits(cp: i64) -> i64 {
+    let mut n = cp
+    let mut width = 1
+    while n >= 16 {
+        n = n / 16
+        width += 1
+    }
+    width
+}
+
+/// Escape control and non-printable scalars using lowercase Unicode hex.
+pub fn escape_debug(mut p: @stack, s: Str) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut at = 0
+    let mut size = 0
+    while at < s.len {
+        let (c, next) = match next_char(s, at) {
+            Some(pair) => pair,
+            None => return Err(PoolFull),
+        }
+        let cp = c.as_i64()
+        let n = if debug_escape(cp) >= 0 {
+            2
+        } else if unicode::is_printable(c) {
+            next - at
+        } else {
+            4 + hex_digits(cp)
+        }
+        if size > i64::MAX - n {
+            return Err(PoolFull)
+        }
+        size += n
+        at = next
+    }
+    let mut out = Bytes::try_alloc(mut p, size, 0)?
+    let mut pos = 0
+    at = 0
+    while at < s.len {
+        let (c, next) = match next_char(s, at) {
+            Some(pair) => pair,
+            None => return Err(PoolFull),
+        }
+        let cp = c.as_i64()
+        let short = debug_escape(cp)
+        if short >= 0 {
+            out[pos] = 92
+            out[pos + 1] = short as u8
+            pos += 2
+        } else if unicode::is_printable(c) {
+            for i in at..next {
+                out[pos] = core::octet(s, i) as u8
+                pos += 1
+            }
+        } else {
+            out[pos] = 92
+            out[pos + 1] = 117
+            out[pos + 2] = 123
+            let count = hex_digits(cp)
+            let mut value = cp
+            for i in 0..count {
+                out[pos + 2 + count - i] = core::octet("0123456789abcdef", value % 16) as u8
+                value = value / 16
+            }
+            pos += 3 + count
+            out[pos] = 125
+            pos += 1
+        }
+        at = next
+    }
+    match Bytes::into_str(move out) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+@test
+fn unicode_trim_replace_pad_and_escape() {
+    let sample = "猫étext猫é"
+    assert_eq(trim_matches(sample, |c| c.as_i64() == 29483 || c.as_i64() == 233), "text")
+    assert_eq(trim_start_matches(sample, |c| !c.is_ascii()), "text猫é")
+    assert_eq(trim_end_matches(sample, |c| !c.is_ascii()), "猫étext")
+    assert_eq(trim_matches("🐟🐟", |c| c.as_i64() == 128031), "")
+    pool p = StackPool::fixed(512)
+    assert(match replace_n(mut p, "ééé", "é", "x", 2) {
+        Ok(v) => v.eq("xxé"),
+        Err(_) => false,
+    })
+    assert(match replace_n(mut p, "猫é", "", "-", 2) {
+        Ok(v) => v.eq("-猫-é"),
+        Err(_) => false,
+    })
+    assert(match replace_n(mut p, "猫é", "", "-", 3) {
+        Ok(v) => v.eq("-猫-é-"),
+        Err(_) => false,
+    })
+    assert(match replace_n(mut p, "", "", "-", 1) {
+        Ok(v) => v.eq("-"),
+        Err(_) => false,
+    })
+    assert(match replace_n(mut p, "aaaa", "aa", "x", 0) {
+        Ok(v) => v.eq("aaaa"),
+        Err(_) => false,
+    })
+    let fill = match char_from_u32(46 as u32) {
+        Some(c) => c,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match pad_left(mut p, "猫é", 5, fill) {
+        Ok(v) => v.eq("..猫é"),
+        Err(_) => false,
+    })
+    assert(match pad_right(mut p, "猫é", 5, fill) {
+        Ok(v) => v.eq("猫é.."),
+        Err(_) => false,
+    })
+    // U+0085, U+00A0, and U+200D use long escapes, while ordinary Unicode stays visible.
+    assert(match escape_debug(mut p, "猫👩‍🚀 \r\n\t") {
+        Ok(v) => v.eq("猫👩\\u{200d}🚀\\u{a0}\\u{85}\\r\\n\\t"),
+        Err(_) => false,
+    })
+    pool short = StackPool::fixed(17)
+    assert(match escape_debug(mut short, "\n") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+    pool exact = StackPool::fixed(18)
+    assert(match escape_debug(mut exact, "\n") {
+        Ok(v) => v.eq("\\n"),
+        Err(_) => false,
+    })
+    assert_eq(exact.remaining(), 0)
 }
