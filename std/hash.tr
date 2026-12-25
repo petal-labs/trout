@@ -1,35 +1,9 @@
 use std::bytes
 
-// Trout v0.1 has shifts and wrapping arithmetic. This nibble table implements
-// XOR for two 4-bit inputs. Rows and columns are indexed by the two nibbles.
-fn xor_nibble(a: u32, b: u32) -> u32 {
-    let table = "ABCDEFGHIJKLMNOPBADCFEHGJILKNMPOCDABGHEFKLIJOPMNDCBAHGFELKJIPONMEFGHABCDMNOPIJKLFEHGBADCNMPOJILKGHEFCDABOPMNKLIJHGFEDCBAPONMLKJIIJKLMNOPABCDEFGHJILKNMPOBADCFEHGKLIJOPMNCDABGHEFLKJIPONMDCBAHGFEMNOPIJKLEFGHABCDNMPOJILKFEHGBADCOPMNKLIJGHEFCDABPONMLKJIHGFEDCBA"
-    (core::octet(table, (a * 16 + b) as i64) - 65) as u32
-}
-
-fn xor_word(a: u32, b: u32) -> u32 {
-    let mut x = a
-    let mut y = b
-    let mut value: u32 = 0
-    for i in 0..8 {
-        let nibble = xor_nibble(x % 16, y % 16)
-        value = value +% (nibble << (4 * i))
-        x = x >> 4
-        y = y >> 4
-    }
-    return value
-}
-
-fn xor_byte(a: u32, b: u32) -> u32 {
-    xor_nibble(a % 16, b % 16) + 16 * xor_nibble(a / 16, b / 16)
-}
-
 fn fnv[T](data: T) -> u64 {
-    let mut value = ((3421674724 as u64) << 32) +% 2216829733
+    let mut value = ((3421674724 as u64) << 32) | 2216829733
     for i in 0..data.len {
-        let low = value % 256
-        let mixed = xor_byte(low as u32, core::octet(data, i) as u32)
-        value = (value -% low +% (mixed as u64)) *% 1099511628211
+        value = (value ^ (core::octet(data, i) as u64)) *% 1099511628211
     }
     return value
 }
@@ -48,33 +22,20 @@ pub fn crc32(data: Bytes) -> u32 {
     let mut state: u32 = 4294967295
     for i in 0..data.len {
         let byte = core::octet(data, i) as u32
-        let low = xor_nibble(state % 16, byte % 16)
+        let low = (state ^ byte) & 15
         let term = match core::get(table, low as i64) {
             Some(v) => v,
             None => return 0,
         }
-        state = xor_word(state >> 4, term)
-        let high = xor_nibble(state % 16, byte / 16)
+        state = (state >> 4) ^ term
+        let high = (state ^ (byte >> 4)) & 15
         let term = match core::get(table, high as i64) {
             Some(v) => v,
             None => return 0,
         }
-        state = xor_word(state >> 4, term)
+        state = (state >> 4) ^ term
     }
-    4294967295 - state
-}
-
-fn rotate_right(word: u32, n: i64) -> u32 {
-    (word >> n) +% (word << (32 - n))
-}
-
-fn mix(a: u32, b: u32, c: u32) -> u32 {
-    xor_word(xor_word(a, b), c)
-}
-
-// a + b == (a XOR b) + 2 * (a AND b). Widen before adding.
-fn both(a: u32, b: u32, either: u32) -> u32 {
-    (((a as u64) + (b as u64) - (either as u64)) / 2) as u32
+    ~state
 }
 
 // Schedule and state sizes are fixed by sha256. Keep indexed reads fallible
@@ -89,8 +50,8 @@ fn word(words: Slice[u32], i: i64) -> Result[u32, PoolFull] {
 fn expand(mut w: Slice[u32], i: i64) -> Result[bool, PoolFull] {
     let x = word(w, i - 15)?
     let y = word(w, i - 2)?
-    let s0 = mix(rotate_right(x, 7), rotate_right(x, 18), x >> 3)
-    let s1 = mix(rotate_right(y, 17), rotate_right(y, 19), y >> 10)
+    let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
+    let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10)
     let value = word(w, i - 16)? +% s0 +% word(w, i - 7)? +% s1
     let _ = core::set(mut w, i, value)
     Ok(true)
@@ -110,13 +71,11 @@ fn compress(mut state: Slice[u32], mut w: Slice[u32]) -> Result[bool, PoolFull] 
     let mut g = word(state, 6)?
     let mut h = word(state, 7)?
     for i in 0..64 {
-        let sum1 = mix(rotate_right(e, 6), rotate_right(e, 11), rotate_right(e, 25))
-        let fg = xor_word(f, g)
-        let choose = xor_word(g, both(e, fg, xor_word(e, fg)))
+        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25)
+        let choose = (e & f) ^ (~e & g)
         let t1 = h +% sum1 +% choose +% word(k, i)? +% word(w, i)?
-        let sum0 = mix(rotate_right(a, 2), rotate_right(a, 13), rotate_right(a, 22))
-        let ab = xor_word(a, b)
-        let majority = both(a, b, ab) +% both(ab, c, xor_word(ab, c))
+        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
         let t2 = sum0 +% majority
         h = g
         g = f

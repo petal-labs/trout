@@ -1963,6 +1963,21 @@ fn eval_frame_expr(
             });
             Ok(MirOperand::Local(dst))
         }
+        ExprKind::Unary {
+            op: UnaryOp::BitNot,
+            expr: inner,
+        } => {
+            let v = eval_frame_expr(inner, slot_map, locals, stmts, tmp_id)?;
+            let dst = fresh_i64("bnot", locals, tmp_id);
+            stmts.push(MirStmt::BinOp {
+                dst: dst.clone(),
+                op: MirBinOp::BitXor,
+                lhs: v,
+                rhs: MirOperand::ConstI64(-1),
+                nsw: false,
+            });
+            Ok(MirOperand::Local(dst))
+        }
         ExprKind::Binary { op, lhs, rhs } => {
             let l = eval_frame_expr(lhs, slot_map, locals, stmts, tmp_id)?;
             let r = eval_frame_expr(rhs, slot_map, locals, stmts, tmp_id)?;
@@ -1972,6 +1987,11 @@ fn eval_frame_expr(
                 BinOp::Mul => MirBinOp::Mul,
                 BinOp::Div => MirBinOp::Div,
                 BinOp::Rem => MirBinOp::Rem,
+                BinOp::BitAnd => MirBinOp::BitAnd,
+                BinOp::BitOr => MirBinOp::BitOr,
+                BinOp::BitXor => MirBinOp::BitXor,
+                BinOp::Shl => MirBinOp::Shl,
+                BinOp::Shr => MirBinOp::Shr,
                 _ => {
                     return Err(LowerError {
                         message: format!("unsupported binary op `{op:?}` in async state machine"),

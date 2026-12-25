@@ -77,6 +77,16 @@ pub enum MirBinOp {
     BitAnd,
     BitOr,
     BitXor,
+    Rotl,
+    Rotr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirBitUnOp {
+    Clz,
+    Ctz,
+    Popcnt,
+    Bswap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +123,12 @@ pub enum MirStmt {
         lhs: MirOperand,
         rhs: MirOperand,
         nsw: bool,
+    },
+    /// Hardware 64-bit unary bit intrinsic (`clz`, `ctz`, `popcnt`, `bswap`).
+    BitUnOp {
+        dst: String,
+        op: MirBitUnOp,
+        val: MirOperand,
     },
     /// Strict deterministic IEEE-754 binary64 arithmetic (never `-ffast-math`).
     FBinOp {

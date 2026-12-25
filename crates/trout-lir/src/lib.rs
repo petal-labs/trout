@@ -396,6 +396,7 @@ impl<'a> ExecContext<'a> {
                         .ok_or_else(|| RuntimeTrap::IntegerOverflow("negation".into())),
                     (UnaryOp::Neg, Val::Float(f)) => Ok(Flow::Val(Val::Float(-f))),
                     (UnaryOp::Not, Val::Bool(b)) => Ok(Flow::Val(Val::Bool(!b))),
+                    (UnaryOp::BitNot, Val::Int(n)) => Ok(Flow::Val(Val::Int(!n))),
                     _ => Err(RuntimeTrap::TypeError("invalid unary operand".into())),
                 }
             }
@@ -957,6 +958,11 @@ fn eval_bin_op(op: BinOp, lhs: Val, rhs: Val) -> Result<Val, RuntimeTrap> {
             BinOp::AddSat => Val::Int(a.saturating_add(b)),
             BinOp::SubSat => Val::Int(a.saturating_sub(b)),
             BinOp::MulSat => Val::Int(a.saturating_mul(b)),
+            BinOp::BitAnd => Val::Int(a & b),
+            BinOp::BitOr => Val::Int(a | b),
+            BinOp::BitXor => Val::Int(a ^ b),
+            BinOp::Shl => Val::Int(a.wrapping_shl(b as u32)),
+            BinOp::Shr => Val::Int(a.wrapping_shr(b as u32)),
             BinOp::Eq => Val::Bool(a == b),
             BinOp::Ne => Val::Bool(a != b),
             BinOp::Lt => Val::Bool(a < b),

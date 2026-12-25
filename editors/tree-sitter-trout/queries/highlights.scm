@@ -179,6 +179,9 @@
   "&&"
   "||"
   "!"
+  "~"
+  "&"
+  "^"
   "<<"
   ">>"
   ".."
@@ -210,3 +213,6 @@
   ";"
   "|"
 ] @punctuation.delimiter
+
+(binary_expression
+  operator: "|" @operator)

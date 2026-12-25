@@ -138,6 +138,41 @@ impl Engine<'_> {
                 }
                 Some(result)
             }
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                expr,
+            } => {
+                let v = self.linear(s, expr)?;
+                let ty = self.operand_type(s, expr);
+                let mask = match ty.as_deref() {
+                    Some("u8") => Some(0xFF_i128),
+                    Some("u16") => Some(0xFFFF_i128),
+                    Some("u32") => Some(0xFFFF_FFFF_i128),
+                    Some("u64" | "usize") => Some(u64::MAX as i128),
+                    _ => None,
+                };
+                if let Some(m) = mask {
+                    if let Some(c) = v.as_const()
+                        && c.den == 1
+                        && c.num >= 0
+                        && c.num <= m
+                    {
+                        return Some(LinExpr::from_const(m - c.num));
+                    }
+                    let res = self.fresh();
+                    assume(s, &le(&LinExpr::from_const(0), &res)?)?;
+                    assume(s, &le(&res, &LinExpr::from_const(m))?)?;
+                    return Some(res);
+                }
+                if matches!(ty.as_deref(), Some("i8" | "i16" | "i32" | "i64" | "isize"))
+                    && let Some(c) = v.as_const()
+                    && c.den == 1
+                    && let Ok(n) = i64::try_from(c.num)
+                {
+                    return Some(LinExpr::from_const((!n) as i128));
+                }
+                Some(self.fresh())
+            }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.linear(s, lhs)?;
                 let b = self.linear(s, rhs)?;
@@ -157,6 +192,40 @@ impl Engine<'_> {
                         self.divide(s, &a, divisor.num, *op)
                     }
                     BinOp::Rem if self.calls_only => Some(self.fresh()),
+                    BinOp::BitAnd => {
+                        if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const())
+                            && ca.den == 1
+                            && cb.den == 1
+                            && let (Ok(la), Ok(lb)) = (i64::try_from(ca.num), i64::try_from(cb.num))
+                        {
+                            Some(LinExpr::from_const((la & lb) as i128))
+                        } else {
+                            let res = self.fresh();
+                            for c in [a.as_const(), b.as_const()].into_iter().flatten() {
+                                if c.den == 1 && c.num >= 0 && c.num <= i64::MAX as i128 {
+                                    assume(s, &le(&LinExpr::from_const(0), &res)?)?;
+                                    assume(s, &le(&res, &LinExpr::from_const(c.num))?)?;
+                                }
+                            }
+                            Some(res)
+                        }
+                    }
+                    BinOp::BitOr | BinOp::BitXor => {
+                        if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const())
+                            && ca.den == 1
+                            && cb.den == 1
+                            && let (Ok(la), Ok(lb)) = (i64::try_from(ca.num), i64::try_from(cb.num))
+                        {
+                            let v = if *op == BinOp::BitOr {
+                                la | lb
+                            } else {
+                                la ^ lb
+                            };
+                            Some(LinExpr::from_const(v as i128))
+                        } else {
+                            Some(self.fresh())
+                        }
+                    }
                     BinOp::SubSat
                     | BinOp::AddSat
                     | BinOp::MulSat

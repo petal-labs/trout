@@ -97,9 +97,146 @@ impl FnLowerer<'_> {
                     ty: ResolvedTy::F64,
                 }
             }
+            (
+                "core::leading_zeros"
+                | "core::trailing_zeros"
+                | "core::count_ones"
+                | "core::swap_bytes",
+                [v],
+            ) => {
+                let val = self.lower_expr(&v.expr, None)?;
+                let name = path.strip_prefix("core::").unwrap_or(path);
+                self.lower_bit_intrinsic(name, val, None)?
+            }
+            ("core::rotate_left" | "core::rotate_right", [v, shift]) => {
+                let val = self.lower_expr(&v.expr, None)?;
+                let sh = self.int_expr(&shift.expr)?;
+                let name = path.strip_prefix("core::").unwrap_or(path);
+                self.lower_bit_intrinsic(name, val, Some(sh))?
+            }
             _ => return Ok(None),
         };
         Ok(Some(v))
+    }
+
+    pub(super) fn lower_bit_intrinsic(
+        &mut self,
+        name: &str,
+        val: LoweredVal,
+        shift: Option<MirOperand>,
+    ) -> Result<LoweredVal, LowerError> {
+        let LoweredVal::Scalar {
+            op,
+            ty: ResolvedTy::Int(kind),
+        } = val
+        else {
+            return Err(err(format!("`{name}` requires an integer operand")));
+        };
+        if kind == IntKind::Bool {
+            return Err(err(format!("`{name}` requires an integer operand")));
+        }
+        let width = kind.bit_width();
+        let mask = kind.width_mask();
+        let emit_un = |this: &mut Self, uop: MirBitUnOp, v: MirOperand| -> MirOperand {
+            let dst = this.fresh_local("bit", MirType::I64);
+            this.emit(MirStmt::BitUnOp {
+                dst: dst.clone(),
+                op: uop,
+                val: v,
+            });
+            Local(dst)
+        };
+        match name {
+            "leading_zeros" => {
+                let input = match (mask, kind.is_signed()) {
+                    (Some(m), true) => self.math(MirBinOp::BitAnd, op, C(m)),
+                    _ => op,
+                };
+                let raw = emit_un(self, MirBitUnOp::Clz, input);
+                let out = if width < 64 {
+                    self.math(MirBinOp::Sub, raw, C(i64::from(64 - width)))
+                } else {
+                    raw
+                };
+                Ok(integer(out))
+            }
+            "trailing_zeros" => {
+                let input = if width < 64 {
+                    self.math(MirBinOp::BitOr, op, C(1_i64 << width))
+                } else {
+                    op
+                };
+                Ok(integer(emit_un(self, MirBitUnOp::Ctz, input)))
+            }
+            "count_ones" => {
+                let input = match (mask, kind.is_signed()) {
+                    (Some(m), true) => self.math(MirBinOp::BitAnd, op, C(m)),
+                    _ => op,
+                };
+                Ok(integer(emit_un(self, MirBitUnOp::Popcnt, input)))
+            }
+            "swap_bytes" => {
+                let out = if width == 8 {
+                    op
+                } else {
+                    let swapped = emit_un(self, MirBitUnOp::Bswap, op);
+                    if width < 64 {
+                        let shift_op = if kind.is_signed() {
+                            MirBinOp::Shr
+                        } else {
+                            MirBinOp::UShr
+                        };
+                        self.math(shift_op, swapped, C(i64::from(64 - width)))
+                    } else {
+                        swapped
+                    }
+                };
+                Ok(LoweredVal::Scalar {
+                    op: out,
+                    ty: ResolvedTy::Int(kind),
+                })
+            }
+            "rotate_left" | "rotate_right" => {
+                let Some(sh) = shift else {
+                    return Err(err(format!("`{name}` requires a rotation count")));
+                };
+                let left = name == "rotate_left";
+                let out = if width == 64 {
+                    self.math(if left { MirBinOp::Rotl } else { MirBinOp::Rotr }, op, sh)
+                } else {
+                    let m = mask.expect("narrow integer has width mask");
+                    let masked = if kind.is_signed() {
+                        self.math(MirBinOp::BitAnd, op, C(m))
+                    } else {
+                        op
+                    };
+                    let k = self.math(MirBinOp::BitAnd, sh, C(i64::from(width - 1)));
+                    let inv = self.math(MirBinOp::Sub, C(i64::from(width)), k.clone());
+                    let combined = if left {
+                        let hi = self.math(MirBinOp::Shl, masked.clone(), k);
+                        let lo = self.math(MirBinOp::UShr, masked, inv);
+                        self.math(MirBinOp::BitOr, hi, lo)
+                    } else {
+                        let lo = self.math(MirBinOp::UShr, masked.clone(), k);
+                        let hi = self.math(MirBinOp::Shl, masked, inv);
+                        self.math(MirBinOp::BitOr, lo, hi)
+                    };
+                    let wrapped = self.math(MirBinOp::BitAnd, combined, C(m));
+                    if kind.is_signed() {
+                        let pad = C(i64::from(64 - width));
+                        let lifted = self.math(MirBinOp::Shl, wrapped, pad.clone());
+                        self.math(MirBinOp::Shr, lifted, pad)
+                    } else {
+                        wrapped
+                    }
+                };
+                Ok(LoweredVal::Scalar {
+                    op: out,
+                    ty: ResolvedTy::Int(kind),
+                })
+            }
+            _ => Err(err(format!("unknown bit intrinsic `{name}`"))),
+        }
     }
     pub(super) fn check_element_type(
         elem: &ResolvedTy,

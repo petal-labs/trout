@@ -14,11 +14,14 @@ const PREC = {
   AND: 3,
   CMP: 4,
   RANGE: 5,
-  ADD: 6,
-  MUL: 7,
-  CAST: 8,
-  UNARY: 9,
-  POSTFIX: 10,
+  BIT_OR: 6,
+  BIT_XOR: 7,
+  BIT_AND: 8,
+  ADD: 9,
+  MUL: 10,
+  CAST: 11,
+  UNARY: 12,
+  POSTFIX: 13,
 };
 
 /**
@@ -673,7 +676,7 @@ module.exports = grammar({
     ),
 
     unary_expression: $ => prec(PREC.UNARY, seq(
-      field('operator', choice('-', '!')),
+      field('operator', choice('-', '!', '~')),
       field('operand', $._non_struct_expression),
     )),
 
@@ -690,6 +693,9 @@ module.exports = grammar({
         [PREC.AND, '&&'],
         [PREC.CMP, choice('==', '!=', '<', '<=', '>', '>=')],
         [PREC.RANGE, '..'],
+        [PREC.BIT_OR, '|'],
+        [PREC.BIT_XOR, '^'],
+        [PREC.BIT_AND, '&'],
         [PREC.ADD, choice('+', '-', '+%', '-%', '+|', '-|', '+?', '-?')],
         [PREC.MUL, choice('*', '/', '%', '*%', '*|', '*?', '<<', '>>')],
       ];

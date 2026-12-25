@@ -180,6 +180,8 @@ pub enum TokenKind {
     Question, // ?
     Pipe,     // |
     Amp,      // &
+    Caret,    // ^
+    Tilde,    // ~
     Eq,       // =
     EqEq,     // ==
     BangEq,   // !=
@@ -452,6 +454,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
             b'%' => {
                 i += 1;
                 TokenKind::Percent
+            }
+            b'^' => {
+                i += 1;
+                TokenKind::Caret
+            }
+            b'~' => {
+                i += 1;
+                TokenKind::Tilde
             }
             b'"' => {
                 i += 1;
