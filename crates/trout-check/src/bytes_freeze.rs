@@ -39,7 +39,10 @@ fn collect_pattern_names(pat: &Pattern, out: &mut BTreeSet<String>) {
 }
 
 pub(crate) fn is_buffer_name(name: &str) -> bool {
-    matches!(name, "Bytes" | "Writer" | "std__fmt__Writer")
+    matches!(
+        name,
+        "Bytes" | "Writer" | "std__fmt__Writer" | "std__json__JsonWriter"
+    )
 }
 
 pub(crate) fn is_bytes_or_writer_type(t: &TypeExpr) -> bool {
@@ -177,6 +180,8 @@ fn is_fresh_buffer_producer(callee: &Expr) -> bool {
             | "fmt::writer"
             | "std::fmt::writer"
             | "std__fmt__writer"
+            | "std__json__writer"
+            | "std__json__writer_pretty"
             | "writer"
     )
 }
