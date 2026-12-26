@@ -426,9 +426,8 @@ pub fn check_workspace_with_policy(
     }
 
     // Pass 2: Check all function implementations and top-level functions
-    let mut all_impl_fns: Vec<(String, bool, Option<&str>, &FnDecl)> = Vec::new();
-    // The file of each `all_impl_fns` entry, for looking up its resolved calls.
-    let mut impl_fn_files: Vec<usize> = Vec::new();
+    // (qualified name, verified, package, declaration, file index)
+    let mut all_impl_fns: Vec<ImplFn<'_>> = Vec::new();
     for (file_idx, file) in files.iter().enumerate() {
         let pkg_name = file.package_id.as_deref();
         let dep_pol = pkg_name.and_then(|p| pkg_policy.packages.get(p));
@@ -485,8 +484,7 @@ pub fn check_workspace_with_policy(
                         );
                     }
                     surface.push(build_surface_fn("", &f.sig, is_ver, false));
-                    all_impl_fns.push((f.sig.name.clone(), is_ver, pkg_name, f));
-                    impl_fn_files.push(file_idx);
+                    all_impl_fns.push((f.sig.name.clone(), is_ver, pkg_name, f, file_idx));
                 }
                 TopItemKind::Impl(imp) => {
                     let prefix = imp.path.display_str();
@@ -542,8 +540,7 @@ pub fn check_workspace_with_policy(
                                     &mut diagnostics,
                                 );
                             }
-                            all_impl_fns.push((qname, is_ver, pkg_name, f));
-                            impl_fn_files.push(file_idx);
+                            all_impl_fns.push((qname, is_ver, pkg_name, f, file_idx));
                         }
                     }
                 }
@@ -552,7 +549,7 @@ pub fn check_workspace_with_policy(
         }
     }
 
-    for ((qname, is_verified, pkg_name, f), &file_idx) in all_impl_fns.iter().zip(&impl_fn_files) {
+    for &(ref qname, is_verified, pkg_name, f, file_idx) in &all_impl_fns {
         let effs: Vec<String> = f.sig.effects.iter().map(format_effect).collect();
         effect_map.insert(qname.clone(), effs);
         let owner = pkg_name
@@ -562,7 +559,7 @@ pub fn check_workspace_with_policy(
 
         check_fn_decl(
             qname,
-            *is_verified,
+            is_verified,
             f,
             &fn_sigs,
             &ghost_names,
@@ -587,7 +584,7 @@ pub fn check_workspace_with_policy(
     let max_iters = (all_impl_fns.len() + 2).min(16);
     for _ in 0..max_iters {
         let mut changed = false;
-        for (qname, _, _, f) in &all_impl_fns {
+        for (qname, _, _, f, _) in &all_impl_fns {
             if fn_has_direct_async(&f.sig) {
                 let layout = compute_async_frame_layout(f, &struct_layouts, &short_frames);
                 if short_frames.get(&f.sig.name) != Some(&layout) {
@@ -778,10 +775,11 @@ pub(crate) struct CallableSigs {
     /// call path (and `Type::name` for an impl of a spec for a type), and generic methods
     /// by `Type::name` for a path written in source.
     callables: BTreeMap<String, FnSig>,
-    /// Methods with a receiver, by name: what a `.name()` call reaches. The receiver type
-    /// is not known here, so of several methods with one name the first is used, as on
-    /// main; no other callable's signature ever takes their place. A generic method on a
-    /// named type is not here: its calls are rewritten, and reach `generic_methods`.
+    /// Methods with a receiver, by name: the base signature (params, contracts) of a
+    /// name's `unknown_receiver` entry. A spec declaration replaces an impl method, else
+    /// the first impl method is kept. Only `index_unknown_receivers` reads it. A generic
+    /// method on a named type is not here: its calls are rewritten, and reach
+    /// `generic_methods`.
     methods: BTreeMap<String, FnSig>,
     /// Generic methods on a named type by `Type::name`, for the identifiers the checker
     /// rewrites their calls to. Never consulted for anything written in source.
@@ -824,6 +822,20 @@ fn merge_effects(into: &mut FnSig, from: &FnSig) {
             });
         }
     }
+}
+
+/// Of candidate methods `(key, unverified, approved)`, the `@unverified` one a call is
+/// charged: one the root does not trust first, so the call is approved only if every
+/// tainting candidate is.
+fn pick_taint<K>(candidates: impl Iterator<Item = (K, bool, bool)>) -> Option<(K, bool)> {
+    let mut fallback = None;
+    for (key, _, approved) in candidates.filter(|(_, unverified, _)| *unverified) {
+        if !approved {
+            return Some((key, false));
+        }
+        fallback.get_or_insert((key, true));
+    }
+    fallback
 }
 
 /// The key of a generic method call the checker rewrote (`s.m(x)` to `S::m(s, x)`): the
@@ -959,10 +971,7 @@ impl CallableSigs {
     pub(crate) fn callee(&self, callee: &Expr) -> Option<&FnSig> {
         match &callee.kind {
             ExprKind::Bracket { target, .. } | ExprKind::Grouped(target) => self.callee(target),
-            ExprKind::Field { name, .. } => self
-                .unknown_receiver
-                .get(name)
-                .or_else(|| self.methods.get(name)),
+            ExprKind::Field { name, .. } => self.unknown_receiver.get(name),
             _ => self.value(callee),
         }
     }
@@ -981,12 +990,13 @@ impl CallableSigs {
             .flatten()
             .filter(|m| m.key == key)
             .map(|m| (m.unverified, m.approved));
-        let mut tainted = generic.into_iter().chain(plain).filter(|(u, _)| *u);
-        tainted
-            .clone()
-            .find(|(_, approved)| !approved)
-            .or_else(|| tainted.next())
-            .map(|(_, approved)| (key.to_owned(), approved))
+        pick_taint(
+            generic
+                .into_iter()
+                .chain(plain)
+                .map(|(unverified, approved)| (key, unverified, approved)),
+        )
+        .map(|(key, approved)| (key.to_owned(), approved))
     }
 
     /// The `@unverified` function a call's callee reaches, if it is one: its key, and
@@ -1020,14 +1030,8 @@ impl CallableSigs {
                     .into_iter()
                     .flatten()
                     .map(|m| (&m.key, m.unverified, m.approved));
-                let mut tainted = generic
-                    .chain(plain)
-                    .filter(|(_, unverified, _)| *unverified);
-                return tainted
-                    .clone()
-                    .find(|(_, _, approved)| !approved)
-                    .or_else(|| tainted.next())
-                    .map(|(key, _, approved)| (key.clone(), approved));
+                return pick_taint(generic.chain(plain))
+                    .map(|(key, approved)| (key.clone(), approved));
             }
             ExprKind::Ident(n) => self.key(n),
             ExprKind::Path(p) => self.key(&p.display_str()),
@@ -2858,13 +2862,17 @@ fn fn_is_async_polymorphic(sig: &FnSig) -> bool {
         })
 }
 
+/// A function body to check: qualified name, whether it is verified, its package, its
+/// declaration, and its file's index.
+type ImplFn<'a> = (String, bool, Option<&'a str>, &'a FnDecl, usize);
+
 fn discover_poly_async_instantiations(
-    all_impl_fns: &[(String, bool, Option<&str>, &FnDecl)],
+    all_impl_fns: &[ImplFn<'_>],
     fn_sigs: &CallableSigs,
 ) -> BTreeSet<String> {
     let poly_short_to_q: BTreeMap<String, Vec<String>> = {
         let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (qname, _, _, f) in all_impl_fns {
+        for (qname, _, _, f, _) in all_impl_fns {
             if fn_is_async_polymorphic(&f.sig) {
                 map.entry(f.sig.name.clone())
                     .or_default()
@@ -2877,7 +2885,7 @@ fn discover_poly_async_instantiations(
     let max_iters = (all_impl_fns.len() + 2).min(12);
     for _ in 0..max_iters {
         let mut changed = false;
-        for (qname, _, _, f) in all_impl_fns {
+        for (qname, _, _, f, _) in all_impl_fns {
             let caller_is_async = fn_has_direct_async(&f.sig)
                 || async_instantiated.contains(qname)
                 || async_instantiated.contains(&f.sig.name);

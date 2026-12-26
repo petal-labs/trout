@@ -320,3 +320,93 @@ fn spec_path_charges_a_system_effect_named_variable() {
     assert!(out.contains("requires ! IO"), "{out}");
     clean_up(&file);
 }
+
+const IMPL_U_ASYNC: &str = "impl U {\n    pub fn m(self) -> i64 ! Async {\n        2\n    }\n}\n\n";
+
+#[test]
+fn typed_call_in_a_sync_callback_is_not_charged_another_types_async() {
+    let src = format!(
+        "{STRUCTS_SU}{IMPL_S_PURE}{IMPL_U_ASYNC}\
+         fn apply(f: fn(i64) -> i64, x: i64) -> i64 {{\n    f(x)\n}}\n\n\
+         pub fn caller() -> i64 {{\n    apply(|x| {{\n        let s = S {{ v: x }}\n        s.m()\n    }}, 1)\n}}\n\n\
+         fn main() -> i64 ! IO {{\n    println(caller())\n    0\n}}\n"
+    );
+    let file = write_program("typed_sync_callback", &src);
+    let check = trout(&["check"], &file);
+    assert!(check.status.success(), "check failed:\n{}", text(&check));
+    clean_up(&file);
+}
+
+#[test]
+fn unresolved_call_in_a_sync_callback_answers_for_an_async_same_named_method() {
+    let src = format!(
+        "{STRUCTS_SU}{IMPL_S_PURE}{IMPL_U_ASYNC}{MAKE_APPLY}\
+         pub fn caller() -> i64 {{\n    apply(|u| u.m(), make())\n}}\n\n\
+         fn main() -> i64 ! IO {{\n    println(caller())\n    0\n}}\n"
+    );
+    let file = write_program("unresolved_sync_callback", &src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "check passed:\n{out}");
+    assert!(out.contains("E0316"), "{out}");
+    clean_up(&file);
+}
+
+#[test]
+fn spec_path_value_passed_as_a_callback_is_charged() {
+    let src = format!(
+        "{SPEC_P}{STRUCT_S}{IMPL_P_FOR_S}fn apply(f: fn() -> i64) -> i64 {{\n    f()\n}}\n\n\
+         pub fn pure_caller() -> i64 {{\n    apply(P::g)\n}}\n\n{MAIN}"
+    );
+    let file = write_program("spec_path_value", &src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "check passed:\n{out}");
+    assert!(out.contains("E0316"), "{out}");
+    clean_up(&file);
+}
+
+#[test]
+fn grouped_unresolved_callee_is_charged() {
+    let src = receiver_program(
+        &format!("{IMPL_S_PURE}{IMPL_U_IO}"),
+        "apply(|u| (u.m)(), make())",
+    );
+    let file = write_program("grouped_callee", &src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "check passed:\n{out}");
+    assert!(out.contains("E0316"), "{out}");
+    clean_up(&file);
+}
+
+#[test]
+fn typed_self_call_to_an_unverified_method_is_refused_under_strict() {
+    let src = "struct U {\n    v: i64,\n}\n\n\
+         impl U {\n    @unverified\n    pub fn w(self) -> i64 {\n        2\n    }\n\n\
+         \x20   pub fn a(self) -> i64 {\n        self.w()\n    }\n}\n\n\
+         fn main() -> i64 ! IO {\n    let u = U { v: 0 }\n    println(u.a())\n    0\n}\n";
+    assert_strict_taint("typed_self", src);
+}
+
+#[test]
+fn typed_call_on_a_generic_struct_to_an_unverified_method_is_refused_under_strict() {
+    let src = "struct B[T] {\n    v: T,\n}\n\n\
+         impl B[T] {\n    @unverified\n    pub fn w(self) -> i64 {\n        2\n    }\n}\n\n\
+         pub fn caller() -> i64 {\n    let b = B { v: 1 }\n    b.w()\n}\n\n\
+         fn main() -> i64 ! IO {\n    println(caller())\n    0\n}\n";
+    assert_strict_taint("typed_generic_struct", src);
+}
+
+#[test]
+fn contract_typed_call_keeps_its_own_effects() {
+    let src = format!(
+        "{STRUCTS_SU}{IMPL_S_PURE}impl U {{\n    pub fn m(self) -> i64 ! Thread {{\n        2\n    }}\n}}\n\n\
+         pub fn guarded(s: S) -> i64\n    req s.m() > 0\n{{\n    1\n}}\n\n\
+         fn main() -> i64 ! IO {{\n    println(guarded(S {{ v: 0 }}))\n    0\n}}\n"
+    );
+    let file = write_program("contract_typed", &src);
+    let check = trout(&["check"], &file);
+    assert!(check.status.success(), "check failed:\n{}", text(&check));
+    clean_up(&file);
+}
