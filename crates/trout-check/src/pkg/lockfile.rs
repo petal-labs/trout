@@ -1,7 +1,7 @@
 //! Unified, deterministic, content-addressed `trout.lock` serializer, parser, and verifier.
 //!
 //! Pins exact package versions/commits, SHA-256 source-tree Merkle hashes, verified
-//! spec closure hashes, optional proof bundle hashes, dependency edges, declarative FFI
+//! spec closure hashes, dependency edges, declarative FFI
 //! descriptors, trust status, and root-granted capability sets.
 
 use crate::manifest::ManifestError;
@@ -24,7 +24,6 @@ pub struct LockedPackage {
     pub registry: Option<RegistryPin>,
     pub source_hash: String,
     pub spec_closure_hash: String,
-    pub proof_bundle_hash: Option<String>,
     pub allow_effects: Vec<String>,
     pub trusted: bool,
     pub ffi_libs: Vec<String>,
@@ -108,11 +107,6 @@ impl Lockfile {
             h.update(b"spec_closure_hash=");
             h.update(p.spec_closure_hash.as_bytes());
             h.update(b"\0");
-            if let Some(pb) = &p.proof_bundle_hash {
-                h.update(b"proof_bundle_hash=");
-                h.update(pb.as_bytes());
-                h.update(b"\0");
-            }
             h.update(if p.trusted {
                 b"trusted=1\0"
             } else {
@@ -204,9 +198,6 @@ impl Lockfile {
                 "spec_closure_hash = \"{}\"\n",
                 escape_str(&p.spec_closure_hash)
             ));
-            if let Some(pb) = &p.proof_bundle_hash {
-                out.push_str(&format!("proof_bundle_hash = \"{}\"\n", escape_str(pb)));
-            }
             out.push_str(&format!(
                 "allow_effects = {}\n",
                 format_str_array(&p.allow_effects)
@@ -250,7 +241,6 @@ impl Lockfile {
                         registry: None,
                         source_hash: String::new(),
                         spec_closure_hash: String::new(),
-                        proof_bundle_hash: None,
                         allow_effects: Vec::new(),
                         trusted: false,
                         ffi_libs: Vec::new(),
@@ -278,7 +268,14 @@ impl Lockfile {
                     "archive_sha256" => pending.archive_sha256 = Some(parse_str(val, line_no)?),
                     "source_hash" => pkg.source_hash = parse_str(val, line_no)?,
                     "spec_closure_hash" => pkg.spec_closure_hash = parse_str(val, line_no)?,
-                    "proof_bundle_hash" => pkg.proof_bundle_hash = Some(parse_str(val, line_no)?),
+                    "proof_bundle_hash" => {
+                        return Err(ManifestError {
+                            code: "L0201",
+                            message: format!(
+                                "trout.lock:{line_no}: `proof_bundle_hash` is no longer supported; regenerate the lockfile: delete `trout.lock` and run `trout fetch`"
+                            ),
+                        });
+                    }
                     "allow_effects" => pkg.allow_effects = parse_str_array(val, line_no)?,
                     "trusted" => {
                         pkg.trusted = val.parse().map_err(|_| ManifestError {
@@ -537,7 +534,6 @@ mod tests {
                 registry: None,
                 source_hash: "sha256:aaa".into(),
                 spec_closure_hash: "sha256:bbb".into(),
-                proof_bundle_hash: Some("sha256:ccc".into()),
                 allow_effects: vec!["Net".into(), "Clock".into(), "Net".into()],
                 trusted: false,
                 ffi_libs: vec![],
@@ -553,7 +549,6 @@ mod tests {
                 registry: None,
                 source_hash: "sha256:111".into(),
                 spec_closure_hash: "sha256:222".into(),
-                proof_bundle_hash: None,
                 allow_effects: vec![],
                 trusted: false,
                 ffi_libs: vec!["sqlite3".into()],

@@ -96,33 +96,6 @@ pub fn compute_tree_merkle_hash_with_manifest(
     Ok(format!("sha256:{}", merkle.finalize_hex()))
 }
 
-/// Computes a deterministic SHA-256 Merkle hash over optional bundled Alethe certificates
-/// in `<pkg_dir>/proofs/*.alethe`, returning `None` if no bundled proofs exist.
-pub fn compute_proof_bundle_hash(pkg_dir: &Path) -> Result<Option<String>, ManifestError> {
-    let root = pkg_dir.canonicalize().map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed canonicalizing `{}`: {e}", pkg_dir.display()),
-    })?;
-    let proofs_dir = root.join("proofs");
-    if !proofs_dir.is_dir() {
-        return Ok(None);
-    }
-    let mut leaves: BTreeMap<String, String> = BTreeMap::new();
-    collect_proof_files(&root, &proofs_dir, &mut leaves)?;
-    if leaves.is_empty() {
-        return Ok(None);
-    }
-    let mut merkle = Sha256::new();
-    merkle.update(b"trout-proof-bundle-merkle-v1\0");
-    for (rel_path, leaf_hash) in &leaves {
-        merkle.update(rel_path.as_bytes());
-        merkle.update(b"=");
-        merkle.update(leaf_hash.as_bytes());
-        merkle.update(b"\0");
-    }
-    Ok(Some(format!("sha256:{}", merkle.finalize_hex())))
-}
-
 fn collect_source_files(
     root: &Path,
     dir: &Path,
@@ -202,50 +175,9 @@ fn file_leaf_hash(rel: &str, bytes: &[u8]) -> String {
     format!("sha256:{}", fh.finalize_hex())
 }
 
-fn collect_proof_files(
-    root: &Path,
-    dir: &Path,
-    leaves: &mut BTreeMap<String, String>,
-) -> Result<(), ManifestError> {
-    let entries = fs::read_dir(dir).map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed reading proofs dir `{}`: {e}", dir.display()),
-    })?;
-    let mut paths = Vec::new();
-    for entry in entries {
-        paths.push(
-            entry
-                .map_err(|e| ManifestError {
-                    code: "E0150",
-                    message: format!("failed reading proofs entry: {e}"),
-                })?
-                .path(),
-        );
-    }
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_proof_files(root, &path, leaves)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("alethe") {
-            let rel = relative_posix(root, &path)?;
-            let bytes = fs::read(&path).map_err(|e| ManifestError {
-                code: "E0150",
-                message: format!("failed reading proof `{}`: {e}", path.display()),
-            })?;
-            let mut fh = Sha256::new();
-            fh.update(b"trout-proof-file-v1\0");
-            fh.update(rel.as_bytes());
-            fh.update(b"\0");
-            fh.update(&(bytes.len() as u64).to_le_bytes());
-            fh.update(&bytes);
-            leaves.insert(rel, format!("sha256:{}", fh.finalize_hex()));
-        }
-    }
-    Ok(())
-}
-
-/// Copies a package's reproducible source files (`trout.toml`, `*.tr`, and `proofs/*.alethe`)
-/// into `dest_dir` cleanly (removing stale files first, excluding `.git` and build outputs).
+/// Copies a package's reproducible source files (`trout.toml` and `*.tr`, skipping the
+/// same directories [`compute_tree_merkle_hash`] skips) into `dest_dir` cleanly (removing
+/// stale files first).
 pub fn copy_package_tree(src_dir: &Path, dest_dir: &Path) -> Result<(), ManifestError> {
     let root = src_dir.canonicalize().map_err(|e| ManifestError {
         code: "E0150",
@@ -279,7 +211,13 @@ fn copy_dir_filtered(root: &Path, cur: &Path, dest_root: &Path) -> Result<(), Ma
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if matches!(
             name,
-            ".git" | "target" | ".trout-cache" | "vendor" | "trout.lock" | "trout.lock.spec"
+            ".git"
+                | "target"
+                | ".trout-cache"
+                | "vendor"
+                | "proofs"
+                | "trout.lock"
+                | "trout.lock.spec"
         ) {
             continue;
         }
@@ -294,7 +232,7 @@ fn copy_dir_filtered(root: &Path, cur: &Path, dest_root: &Path) -> Result<(), Ma
                 message: format!("failed creating `{}`: {e}", target.display()),
             })?;
             copy_dir_filtered(root, &path, dest_root)?;
-        } else if name == "trout.toml" || name.ends_with(".tr") || name.ends_with(".alethe") {
+        } else if name == "trout.toml" || name.ends_with(".tr") {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| ManifestError {
                     code: "E0150",
@@ -592,6 +530,39 @@ fn run_git(args: &[&str], extra_env: Option<(&str, &str)>) -> Result<String, Man
 mod tests {
     use super::*;
 
+    /// A `proofs/` folder is not package source: it changes no hash and is not copied.
+    #[test]
+    fn proofs_folder_does_not_change_package_hash() {
+        let dir = std::env::temp_dir().join(format!("trout_proofs_hash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("trout.toml"),
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.tr"), "pub fn f() -> i64 { 1 }\n").unwrap();
+        let before = compute_tree_merkle_hash(&dir).unwrap();
+
+        fs::create_dir_all(dir.join("proofs")).unwrap();
+        fs::write(dir.join("proofs/x.alethe"), "legacy bundle\n").unwrap();
+        fs::write(dir.join("src/stray.alethe"), "legacy bundle\n").unwrap();
+        assert_eq!(compute_tree_merkle_hash(&dir).unwrap(), before);
+
+        let copy = std::env::temp_dir().join(format!("trout_proofs_copy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&copy);
+        copy_package_tree(&dir, &copy).unwrap();
+        assert!(!copy.join("proofs").exists(), "proofs/ was copied");
+        assert!(
+            !copy.join("src/stray.alethe").exists(),
+            ".alethe was copied"
+        );
+        assert!(copy.join("src/lib.tr").is_file());
+        assert_eq!(compute_tree_merkle_hash(&copy).unwrap(), before);
+        let _ = fs::remove_dir_all(&copy);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn merkle_hash_is_deterministic_and_detects_tampering_and_build_scripts() {
         let dir = std::env::temp_dir().join(format!("trout_merkle_{}", std::process::id()));
@@ -608,23 +579,12 @@ mod tests {
         let h1 = compute_tree_merkle_hash(&dir).unwrap();
         let h2 = compute_tree_merkle_hash(&dir).unwrap();
         assert_eq!(h1, h2);
-        assert!(compute_proof_bundle_hash(&dir).unwrap().is_none());
-
-        // Add proof file -> proof bundle hash present, source hash unchanged
-        fs::create_dir_all(dir.join("proofs")).unwrap();
-        fs::write(dir.join("proofs/f.alethe"), "(assume h1 (= 0 0))\n").unwrap();
-        assert_eq!(compute_tree_merkle_hash(&dir).unwrap(), h1);
-        assert!(compute_proof_bundle_hash(&dir).unwrap().is_some());
 
         // Copy tree to vendor dir -> identical Merkle hash
         let vendor = std::env::temp_dir().join(format!("trout_merkle_copy_{}", std::process::id()));
         let _ = fs::remove_dir_all(&vendor);
         copy_package_tree(&dir, &vendor).unwrap();
         assert_eq!(compute_tree_merkle_hash(&vendor).unwrap(), h1);
-        assert_eq!(
-            compute_proof_bundle_hash(&vendor).unwrap(),
-            compute_proof_bundle_hash(&dir).unwrap()
-        );
         let _ = fs::remove_dir_all(&vendor);
 
         // Tamper with source file -> Merkle hash MUST change

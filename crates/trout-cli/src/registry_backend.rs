@@ -440,7 +440,6 @@ mod tests {
             tag: None,
             source_hash: String::new(),
             spec_closure_hash: String::new(),
-            proof_bundle_hash: None,
             allow_effects: vec![],
             trusted: false,
             dep_aliases: BTreeMap::new(),

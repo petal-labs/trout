@@ -456,7 +456,6 @@ pub fn build_record(staged: &Staged, summary: &DerivedSummary) -> ReleaseRecord 
         },
         source_tree_hash: summary.source_tree_hash.clone(),
         spec_closure_hash: summary.spec_closure_hash.clone(),
-        proof_manifest: None,
         toolchain: summary.toolchain.clone(),
         verifier_profile: summary.verifier_profile.clone(),
         effects: sorted_unique(&summary.effects),
@@ -501,7 +500,6 @@ pub fn compare_record(
         archive,
         source_tree_hash,
         spec_closure_hash,
-        proof_manifest,
         toolchain,
         verifier_profile,
         effects,
@@ -871,7 +869,6 @@ mod tests {
         let staged = stage(&dir).unwrap();
         let record = build_record(&staged, &summary());
         assert_eq!(record.registry_id, "trout:public");
-        assert_eq!(record.proof_manifest, None);
         assert_eq!(record.effects, ["FFI", "IO"]);
         assert_eq!(
             record.archive,
@@ -899,10 +896,6 @@ mod tests {
         record.archive.size += 1;
         record.source_tree_hash = format!("sha256:{}", "c".repeat(64));
         record.spec_closure_hash = format!("sha256:{}", "d".repeat(64));
-        record.proof_manifest = Some(Blob {
-            sha256: "e".repeat(64),
-            size: 1,
-        });
         record.toolchain = "trout 9".into();
         record.verifier_profile = "fast".into();
         record.effects = vec!["IO".into()];
@@ -919,7 +912,6 @@ mod tests {
             "archive",
             "source_tree_hash",
             "spec_closure_hash",
-            "proof_manifest",
             "toolchain",
             "verifier_profile",
             "effects",

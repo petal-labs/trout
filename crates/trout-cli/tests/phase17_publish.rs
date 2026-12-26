@@ -2008,16 +2008,6 @@ mod admission {
                 true,
             ),
             (
-                "proof_manifest",
-                |r, _| {
-                    r.proof_manifest = Some(Blob {
-                        sha256: "0".repeat(64),
-                        size: 1,
-                    })
-                },
-                true,
-            ),
-            (
                 "toolchain",
                 |r, _| r.toolchain = "trout 0.0.0+0000000".into(),
                 true,

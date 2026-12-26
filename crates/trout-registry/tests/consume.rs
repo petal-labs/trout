@@ -14,7 +14,7 @@ use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_ta
 use trout_registry::client::{RegistryClient, blob_rel_path};
 use trout_registry::consume::{ConsumeConfig, FeedRelease, RegistryConsumer};
 use trout_registry::encoding::{FixedClock, UnixTime, hex_encode};
-use trout_registry::model::{Blob, KeySet, ReleaseRecord};
+use trout_registry::model::{KeySet, ReleaseRecord};
 use trout_registry::state::StateDir;
 use trout_registry::testkit::{
     BundleSpec, Fixture, ed_key, ed_pub, fixture_now, t, workflow_identity,
@@ -115,14 +115,6 @@ fn publish_as(
     );
     f.publish_with(record, &archive, &spec);
     archive
-}
-
-/// Declares a proof bundle in the record; the caller decides what the feed serves.
-fn declare_bundle(record: &mut ReleaseRecord, bundle: &[u8]) {
-    record.proof_manifest = Some(Blob {
-        sha256: sha(bundle),
-        size: bundle.len() as u64,
-    });
 }
 
 fn blob_feed_path(bytes_sha: &str) -> String {
@@ -228,12 +220,7 @@ fn materialize_fresh(
 #[test]
 fn materialize_accepts_fixture_release() {
     let mut f = public_fixture();
-    let bundle = b"proof bundle bytes".to_vec();
-    let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
-        declare_bundle(r, &bundle)
-    });
-    f.files
-        .insert(blob_feed_path(&sha(&bundle)), bundle.clone());
+    let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     publish(
         &mut f,
         "trout-http",
@@ -276,20 +263,43 @@ fn materialize_accepts_fixture_release() {
     assert!(dir.join("src/lib.tr").is_file());
     let (_, tree) = package_archive("trout-json-extra", "1.0.0", &[]);
     assert_eq!(compute_tree_merkle_hash(&dir).unwrap(), tree);
-    // The archive and the declared bundle are in the blob store.
+    // The archive is in the blob store.
     let blobs = cache.join("registry");
     assert_eq!(
         std::fs::read(blobs.join(blob_feed_path(&pin.archive_sha256))).unwrap(),
         archive
     );
-    assert_eq!(
-        std::fs::read(blobs.join(blob_feed_path(&sha(&bundle)))).unwrap(),
-        bundle
-    );
     let http = c
         .materialize("trout-http", &semver("0.3.0"), &rel.pin)
         .unwrap();
     assert!(http.join("trout.toml").is_file());
+    assert_no_staging(&cache);
+}
+
+/// A release signed while publishing ran cvc5 keeps its old `verifier_profile` and its
+/// explicit `"proof_manifest":null`, and is still consumed.
+#[test]
+fn cvc5_era_records_still_parse_and_consume() {
+    const CVC5_PROFILE: &str =
+        "cvc5 1.3.2;rlimit=500000;target=lp64-ieee754-strict-v0.1;kernel=trout-kernel-0.1.0";
+    let mut f = public_fixture();
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
+        r.verifier_profile = CVC5_PROFILE.into();
+    });
+    let text = String::from_utf8(f.files["releases/trout-json-extra/1.0.0.json"].clone()).unwrap();
+    assert!(text.contains("\"proof_manifest\":null"), "{text}");
+    assert!(
+        text.contains(&format!("\"verifier_profile\":\"{CVC5_PROFILE}\"")),
+        "{text}"
+    );
+    let record = ReleaseRecord::parse(text.as_bytes()).unwrap();
+    assert_eq!(record.verifier_profile, CVC5_PROFILE);
+    assert_eq!(record.to_bytes(), text.as_bytes());
+
+    let (r, cache) = materialize_fresh(&f, "trout-json-extra", "1.0.0");
+    let dir = r.unwrap();
+    assert!(dir.join("trout.toml").is_file());
+    assert!(dir.join("src/lib.tr").is_file());
     assert_no_staging(&cache);
 }
 
@@ -308,46 +318,6 @@ fn changed_archive_byte_fails_and_leaves_no_staging() {
     assert!(e.message.contains("`archive`"), "{e}");
     assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
     assert!(!cache.join("registry").join(&path).exists());
-    assert_no_staging(&cache);
-}
-
-#[test]
-fn stripped_declared_bundle_fails() {
-    let mut f = public_fixture();
-    let bundle = b"proof bundle bytes".to_vec();
-    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
-        declare_bundle(r, &bundle)
-    });
-    let (r, cache) = materialize_fresh(&f, "trout-json-extra", "1.0.0");
-    let e = expect_err(r);
-    assert_eq!(e.code, "E0516", "{e}");
-    assert!(e.message.contains("`proof_manifest`"), "{e}");
-    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
-    assert_no_staging(&cache);
-}
-
-#[test]
-fn modified_declared_bundle_fails() {
-    let mut f = public_fixture();
-    let bundle = b"proof bundle bytes".to_vec();
-    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
-        declare_bundle(r, &bundle)
-    });
-    f.files.insert(
-        blob_feed_path(&sha(&bundle)),
-        b"proof bundle bytez".to_vec(),
-    );
-    let (r, cache) = materialize_fresh(&f, "trout-json-extra", "1.0.0");
-    let e = expect_err(r);
-    assert_eq!(e.code, "E0510", "{e}");
-    assert!(e.message.contains("`proof_manifest`"), "{e}");
-    assert_eq!(entries(&src_dir(&cache)), Vec::<String>::new());
-    assert!(
-        !cache
-            .join("registry")
-            .join(blob_feed_path(&sha(&bundle)))
-            .exists()
-    );
     assert_no_staging(&cache);
 }
 
@@ -503,12 +473,7 @@ fn concurrent_materialize_shares_cache() {
 #[test]
 fn import_from_dir_offline_then_materialize() {
     let mut f = public_fixture();
-    let bundle = b"proof bundle bytes".to_vec();
-    publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
-        declare_bundle(r, &bundle)
-    });
-    f.files
-        .insert(blob_feed_path(&sha(&bundle)), bundle.clone());
+    publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     let vendor = write_feed(&f);
     let cache = temp_dir("cache");
     let offline = |vendor_feed: Option<PathBuf>| {
@@ -1030,12 +995,7 @@ fn feed_files(dir: &Path) -> Vec<String> {
 #[test]
 fn export_feed_carries_only_what_the_releases_need_and_imports_offline() {
     let mut f = public_fixture();
-    let bundle = b"proof bundle bytes".to_vec();
-    let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |r| {
-        declare_bundle(r, &bundle)
-    });
-    f.files
-        .insert(blob_feed_path(&sha(&bundle)), bundle.clone());
+    let archive = publish(&mut f, "trout-json-extra", "1.0.0", &[], |_| {});
     publish(&mut f, "trout-json-extra", "1.1.0", &[], |_| {});
     publish(&mut f, "trout-http", "0.3.0", &[], |_| {});
     f.rotate_root(None, |_| {});
@@ -1070,7 +1030,6 @@ fn export_feed_carries_only_what_the_releases_need_and_imports_offline() {
         "releases/trout-json-extra/1.0.0.json".into(),
         "releases/trout-json-extra/1.0.0.sigstore.json".into(),
         blob_feed_path(&sha(&archive)),
-        blob_feed_path(&sha(&bundle)),
     ];
     want.sort();
     assert_eq!(feed_files(&dest), want);

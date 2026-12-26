@@ -77,9 +77,6 @@ fn pkg_to_json(pkg: &ResolvedPackage) -> JsonVal {
         "spec_closure_hash".into(),
         JsonVal::Str(pkg.spec_closure_hash.clone()),
     );
-    if let Some(pb) = &pkg.proof_bundle_hash {
-        o.insert("proof_bundle_hash".into(), JsonVal::Str(pb.clone()));
-    }
     o.insert(
         "allow_effects".into(),
         JsonVal::Array(

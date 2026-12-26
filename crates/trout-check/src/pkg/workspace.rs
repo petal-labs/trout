@@ -16,9 +16,8 @@ use crate::pkg::mvs::{
 use crate::pkg::registry::{DeclaredSurface, RegistryBackend, RegistryVersion};
 use crate::pkg::semver::{SemVer, VersionReq};
 use crate::pkg::source::{
-    GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash,
-    compute_tree_merkle_hash_with_manifest, copy_package_tree, global_cache_dir,
-    validate_no_build_scripts,
+    GitCache, compute_tree_merkle_hash, compute_tree_merkle_hash_with_manifest, copy_package_tree,
+    global_cache_dir, validate_no_build_scripts,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -196,7 +195,6 @@ pub struct ResolvedPackage {
     pub tag: Option<String>,
     pub source_hash: String,
     pub spec_closure_hash: String,
-    pub proof_bundle_hash: Option<String>,
     pub allow_effects: Vec<String>,
     pub trusted: bool,
     pub dep_aliases: BTreeMap<String, String>,
@@ -626,7 +624,6 @@ pub fn resolve_workspace(
             .filter(|(path, _)| *path == pkg_dir.join("trout.toml"))
             .map(|(_, text)| text.as_bytes());
         let source_hash = compute_tree_merkle_hash_with_manifest(&pkg_dir, pending_manifest)?;
-        let proof_bundle_hash = compute_proof_bundle_hash(&pkg_dir)?;
         let spec_closure_hash = compute_package_spec_closure(&pkg_dir, &verifier_policy)?;
 
         // Build alias map for this package's imports
@@ -689,7 +686,6 @@ pub fn resolve_workspace(
             registry: rel.registry.clone(),
             source_hash: source_hash.clone(),
             spec_closure_hash: spec_closure_hash.clone(),
-            proof_bundle_hash: proof_bundle_hash.clone(),
             allow_effects: allow_effects.clone(),
             trusted,
             ffi_libs: ffi_libs_names,
@@ -710,7 +706,6 @@ pub fn resolve_workspace(
                 tag: rel.tag.clone(),
                 source_hash,
                 spec_closure_hash,
-                proof_bundle_hash,
                 allow_effects,
                 trusted,
                 dep_aliases,

@@ -21,8 +21,8 @@ pub use mvs::{MvsMode, MvsResolution, RegistryPin};
 pub use registry::{DeclaredSurface, RegistryBackend, RegistryRelease, RegistryVersion};
 pub use semver::{SemVer, VersionReq, VersionReqKind};
 pub use source::{
-    FORBIDDEN_BUILD_SCRIPTS, GitCache, compute_proof_bundle_hash, compute_tree_merkle_hash,
-    copy_package_tree, global_cache_dir, validate_no_build_scripts,
+    FORBIDDEN_BUILD_SCRIPTS, GitCache, compute_tree_merkle_hash, copy_package_tree,
+    global_cache_dir, validate_no_build_scripts,
 };
 pub use workspace::{
     CapabilityWideningViolation, DependencyPolicy, PackagePolicy, PlannedPackage, ResolveOptions,

@@ -1446,6 +1446,32 @@ fn release_record_requires_explicit_proof_manifest() {
     assert_eq!(rec.to_bytes(), text.as_bytes());
 }
 
+/// Proof bundles are gone: a record may only declare `proof_manifest` as `null`.
+#[test]
+fn record_with_proof_manifest_object_is_rejected() {
+    let f = Fixture::example();
+    let text = String::from_utf8(f.files["releases/trout-http/0.3.0.json"].clone()).unwrap();
+    let blob = format!(
+        "\"proof_manifest\":{{\"sha256\":\"{}\",\"size\":1}},",
+        "e".repeat(64)
+    );
+    let declared = text.replace("\"proof_manifest\":null,", &blob);
+    assert_ne!(declared, text);
+    let e = trout_registry::model::ReleaseRecord::parse(declared.as_bytes()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Schema);
+    assert!(e.message.contains("`proof_manifest`"), "{e}");
+    assert!(e.message.contains("null"), "{e}");
+    for other in ["true", "\"\"", "[]", "0"] {
+        let bad = text.replace(
+            "\"proof_manifest\":null,",
+            &format!("\"proof_manifest\":{other},"),
+        );
+        let e = trout_registry::model::ReleaseRecord::parse(bad.as_bytes()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Schema, "{other}");
+        assert!(e.message.contains("`proof_manifest`"), "{other}: {e}");
+    }
+}
+
 #[test]
 fn release_record_refuses_surface_names_that_are_not_identifiers() {
     let f = Fixture::example();
