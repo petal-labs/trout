@@ -1,0 +1,95 @@
+use std::fmt
+
+use std::json
+
+fn build_ndjson(mut p: @stack, records: i64) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    let mut w = fmt::writer(mut p, records * 96)?
+    for i in 0..records {
+        let lat = ((i * 37 + 13) % 500) + 1
+        let ok_str = if (i % 5) != 0 {
+            "true"
+        } else {
+            "false"
+        }
+        let rem = i % 4
+        let svc = if rem == 0 {
+            "auth"
+        } else if rem == 1 {
+            "billing"
+        } else if rem == 2 {
+            "search"
+        } else {
+            "ingest"
+        }
+        let _ = w.write_str("{\"id\":")
+        let _ = w.write_i64(i)
+        let _ = w.write_str(",\"service\":\"")
+        let _ = w.write_str(svc)
+        let _ = w.write_str("\",\"latency_ms\":")
+        let _ = w.write_i64(lat)
+        let _ = w.write_str(",\"ok\":")
+        let _ = w.write_str(ok_str)
+        let _ = w.write_str(",\"region\":\"us-west-2\"}\n")
+    }
+    fmt::finish(mut p, w)
+}
+
+fn parse_all(payload: Str) -> i64 {
+    let mut acc: i64 = 0
+    let mut cursor: i64 = 0
+    while cursor < payload.len {
+        match json::next_value(payload, cursor) {
+            Ok(opt) => match opt {
+                Some(pair) => {
+                    let (v, next) = pair
+                    let id = match json::field(v, "id") {
+                        Some(f) => match json::as_i64(f) {
+                            Some(n) => n,
+                            None => 0,
+                        },
+                        None => 0,
+                    }
+                    let lat = match json::field(v, "latency_ms") {
+                        Some(f) => match json::as_i64(f) {
+                            Some(n) => n,
+                            None => 0,
+                        },
+                        None => 0,
+                    }
+                    let ok = match json::field(v, "ok") {
+                        Some(f) => match json::as_bool(f) {
+                            Some(b) => if b {
+                                1
+                            } else {
+                                0
+                            },
+                            None => 0,
+                        },
+                        None => 0,
+                    }
+                    acc += id + lat * 3 + ok * 7
+                    cursor = next
+                },
+                None => {
+                    return acc
+                },
+            },
+            Err(_) => {
+                return -1
+            },
+        }
+    }
+    acc
+}
+
+pub fn main() -> i64 ! IO, Mem {
+    let records: i64 = 40000
+    pool p = StackPool::virtual(records * 220 + 65536)
+    let payload = match build_ndjson(mut p, records) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    let acc = parse_all(payload)
+    println(acc)
+    0
+}

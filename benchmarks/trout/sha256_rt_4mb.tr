@@ -1,0 +1,43 @@
+use std::crypto
+
+fn make_buffer(mut p: @stack, len: i64) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut buf = Bytes::try_alloc(mut p, len, 0)?
+    let mut state: u64 = ((2654435769 as u64) << 32) | 2135587861
+    for i in 0..len {
+        state = state ^ (state >> 12)
+        state = state ^ (state << 25)
+        state = state ^ (state >> 27)
+        let out = state *% (2685821657736338717 as u64)
+        buf[i] = (out >> 56) as u8
+    }
+    Ok(buf)
+}
+
+pub fn main() -> i64 ! IO, Mem {
+    let len: i64 = 2 * 1024 * 1024
+    pool p = StackPool::virtual(len + 65536)
+    let mut buf = match make_buffer(mut p, len) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    let mut acc: i64 = 0
+    for r in 0..4 {
+        buf[0] = r as u8
+        let mut h = match crypto::sha256_init(mut p) {
+            Ok(s) => s,
+            Err(_) => return 2,
+        }
+        let _ = match crypto::sha256_update(mut h, buf) {
+            Ok(_) => true,
+            Err(_) => return 3,
+        }
+        let d = match crypto::sha256_finalize(move h) {
+            Ok(dg) => dg,
+            Err(_) => return 4,
+        }
+        let head = (core::octet(d, 0) << 24) | (core::octet(d, 1) << 16) | (core::octet(d, 2) << 8) | core::octet(d, 3)
+        acc += head
+    }
+    println(acc)
+    0
+}

@@ -1,0 +1,7 @@
+out/
+target/
+__pycache__/
+*.bin
+*.o
+*.ll
+*.wasm
