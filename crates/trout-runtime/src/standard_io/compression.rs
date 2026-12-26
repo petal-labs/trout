@@ -460,26 +460,34 @@ mod tests {
     #[test]
     fn providers_release_on_finish_close_and_pool_exit() {
         for mut table in [FileTable::default(), FileTable::simulated()] {
-            let open = |t: &mut FileTable, owner| t.input(Op::ZstdEncode as i64, b"", 1024, owner);
+            let open = |t: &mut FileTable, owner| {
+                t.compression_input(Op::ZstdEncode as i64, b"", 1024, owner)
+            };
             let outer = open(&mut table, 100);
             let inner = open(&mut table, 120);
             assert_eq!(table.active(), 2);
             assert_eq!(
-                table.input(Op::CompressionUpdate as i64, b"abc", inner, 0),
+                table.compression_input(Op::CompressionUpdate as i64, b"abc", inner, 0),
                 0
             );
             table.release(120, 1);
             assert_eq!(table.active(), 1);
             assert_eq!(
-                table.input(Op::CompressionFinish as i64, b"", inner, 0),
+                table.compression_input(Op::CompressionFinish as i64, b"", inner, 0),
                 STATE
             );
-            assert_eq!(table.input(Op::CompressionFinish as i64, b"", outer, 0), 0);
             assert_eq!(
-                table.input(Op::CompressionFinish as i64, b"", outer, 0),
+                table.compression_input(Op::CompressionFinish as i64, b"", outer, 0),
+                0
+            );
+            assert_eq!(
+                table.compression_input(Op::CompressionFinish as i64, b"", outer, 0),
                 STATE
             );
-            assert_eq!(table.input(Op::CompressionClose as i64, b"", outer, 0), 0);
+            assert_eq!(
+                table.compression_input(Op::CompressionClose as i64, b"", outer, 0),
+                0
+            );
             assert_eq!(table.active(), 0);
         }
     }
@@ -500,17 +508,17 @@ mod tests {
             (&trailing[..], 8193, 8193, INVALID),
         ] {
             let mut t = FileTable::default();
-            let id = t.input(Op::BrotliDecode as i64, b"", limit, 7);
+            let id = t.compression_input(Op::BrotliDecode as i64, b"", limit, 7);
             assert_eq!(
-                t.input(Op::CompressionBudget as i64, &budget.to_le_bytes(), id, 0),
+                t.compression_input(Op::CompressionBudget as i64, &budget.to_le_bytes(), id, 0),
                 0
             );
-            t.input(Op::CompressionUpdate as i64, data, id, 0);
-            let finish = t.input(Op::CompressionFinish as i64, b"", id, 0);
+            t.compression_input(Op::CompressionUpdate as i64, data, id, 0);
+            let finish = t.compression_input(Op::CompressionFinish as i64, b"", id, 0);
             let status = if finish < 0 {
                 finish
             } else {
-                t.input(Op::CompressionAvailable as i64, b"", id, 0)
+                t.compression_input(Op::CompressionAvailable as i64, b"", id, 0)
             };
             assert_eq!(status, expected);
             assert!(t.compression[&id].1.output.data.capacity() <= budget as usize);
@@ -541,17 +549,17 @@ mod tests {
             ),
         ] {
             let mut table = FileTable::default();
-            let id = table.input(Op::ZstdDecode as i64, b"", 5, 8);
+            let id = table.compression_input(Op::ZstdDecode as i64, b"", 5, 8);
             for byte in wire.chunks(1) {
-                table.input(Op::CompressionUpdate as i64, byte, id, 0);
+                table.compression_input(Op::CompressionUpdate as i64, byte, id, 0);
             }
             assert_eq!(
-                table.input(Op::CompressionFinish as i64, b"", id, 0),
+                table.compression_input(Op::CompressionFinish as i64, b"", id, 0),
                 expected
             );
             if expected == 0 {
                 let mut buf = [0; 5];
-                assert_eq!(table.output(Op::CompressionRead as i64, &mut buf, id), 5);
+                assert_eq!(table.compression_read(id, &mut buf), 5);
                 assert_eq!(&buf, b"trout");
             }
         }
