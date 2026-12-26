@@ -34,9 +34,8 @@ To preserve acyclic crate dependencies (`trout-registry` depends on `trout-check
 
 Every proof obligation of every resolved registry package is derived from the resolved source, transitive specs, and local verifier context, and verified locally:
 
-- Release records with `proof_manifest: null` are verified directly by the local verifier.
-- If a release record declares a `proof_manifest`, the client fetches and integrity-checks its digest (failing if missing or modified), but does not skip local obligations based on its contents.
-- When a package's obligations require `cvc5` and `cvc5` is unavailable, acceptance fails hard (`E0178`) rather than downgrading to a warning.
+- Release records must carry `proof_manifest: null`. The field stays in the schema, and the client never uses a declared manifest to skip local obligations.
+- Every obligation that is not proven is refused with `E0177`, never downgraded to a warning. `E0178` no longer exists.
 
 ### 3. Explicit Grant Review UX (Refuse-and-Re-run)
 
@@ -86,7 +85,7 @@ For each selected registry package:
 1. Authenticate via `verify_locked` (when locked: ignores yanks, enforces revocations) or `release()` (when resolving fresh).
 2. Fetch the archive (checking size and SHA-256), extract into staging under `<name>-<version>` with safe-extraction limits, and reject build scripts.
 3. Recompute `source_tree_hash` and verify the extracted manifest's name, version, and dependency edges match the signed record; rename into `src/` on match, or delete staging and fail on mismatch.
-4. If `proof_manifest` is non-null, fetch and verify its digest.
+4. A non-null `proof_manifest` is refused.
 5. Run the standard workspace pipeline: capability policy, type/effect checker, spec closure, and verifier.
 6. Compare locally derived package-owned facts against the signed record (`E0176`):
    - **Compared strictly:** archive digest/size, `source_tree_hash`, manifest name/version/dependency edges, non-`@test` ambient `effects`, `ffi`, and `unverified`.

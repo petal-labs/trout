@@ -1,11 +1,12 @@
 //! Unified, deterministic, content-addressed `trout.lock` serializer, parser, and verifier.
 //!
 //! Pins exact package versions/commits, SHA-256 source-tree Merkle hashes, verified
-//! spec closure hashes, optional proof bundle hashes, dependency edges, declarative FFI
+//! spec closure hashes, dependency edges, declarative FFI
 //! descriptors, trust status, and root-granted capability sets.
 
 use crate::manifest::ManifestError;
 use crate::pkg::mvs::RegistryPin;
+use std::path::Path;
 use trout_kernel::Sha256;
 
 pub const LOCKFILE_VERSION: u64 = 2;
@@ -24,7 +25,6 @@ pub struct LockedPackage {
     pub registry: Option<RegistryPin>,
     pub source_hash: String,
     pub spec_closure_hash: String,
-    pub proof_bundle_hash: Option<String>,
     pub allow_effects: Vec<String>,
     pub trusted: bool,
     pub ffi_libs: Vec<String>,
@@ -108,11 +108,6 @@ impl Lockfile {
             h.update(b"spec_closure_hash=");
             h.update(p.spec_closure_hash.as_bytes());
             h.update(b"\0");
-            if let Some(pb) = &p.proof_bundle_hash {
-                h.update(b"proof_bundle_hash=");
-                h.update(pb.as_bytes());
-                h.update(b"\0");
-            }
             h.update(if p.trusted {
                 b"trusted=1\0"
             } else {
@@ -204,9 +199,6 @@ impl Lockfile {
                 "spec_closure_hash = \"{}\"\n",
                 escape_str(&p.spec_closure_hash)
             ));
-            if let Some(pb) = &p.proof_bundle_hash {
-                out.push_str(&format!("proof_bundle_hash = \"{}\"\n", escape_str(pb)));
-            }
             out.push_str(&format!(
                 "allow_effects = {}\n",
                 format_str_array(&p.allow_effects)
@@ -221,7 +213,18 @@ impl Lockfile {
         out
     }
 
+    /// Parse a lockfile; diagnostics name it `trout.lock`.
     pub fn parse_toml(src: &str) -> Result<Self, ManifestError> {
+        Self::parse_labeled(src, "trout.lock")
+    }
+
+    /// Parse the lockfile read from `path`; diagnostics name `path`, so a workspace
+    /// member is told which lockfile (the workspace root's) to act on.
+    pub fn parse_toml_at(src: &str, path: &Path) -> Result<Self, ManifestError> {
+        Self::parse_labeled(src, &path.display().to_string())
+    }
+
+    fn parse_labeled(src: &str, label: &str) -> Result<Self, ManifestError> {
         let mut resolver: Option<String> = None;
         let mut lock_hash: Option<String> = None;
         let mut packages: Vec<LockedPackage> = Vec::new();
@@ -235,7 +238,7 @@ impl Lockfile {
             }
             if line == "[[package]]" {
                 if let Some(pending) = current.take() {
-                    packages.push(pending.finalize(line_no)?);
+                    packages.push(pending.finalize(line_no, label)?);
                 }
                 current = Some(PendingPackage {
                     record_sha256: None,
@@ -250,7 +253,6 @@ impl Lockfile {
                         registry: None,
                         source_hash: String::new(),
                         spec_closure_hash: String::new(),
-                        proof_bundle_hash: None,
                         allow_effects: Vec::new(),
                         trusted: false,
                         ffi_libs: Vec::new(),
@@ -261,37 +263,48 @@ impl Lockfile {
             }
             let (k, v) = line.split_once('=').ok_or_else(|| ManifestError {
                 code: "L0201",
-                message: format!("trout.lock:{line_no}: expected `key = value`"),
+                message: format!("{label}:{line_no}: expected `key = value`"),
             })?;
             let key = k.trim();
             let val = v.trim();
             if let Some(pending) = current.as_mut() {
                 let pkg = &mut pending.pkg;
                 match key {
-                    "name" => pkg.name = parse_str(val, line_no)?,
-                    "version" => pkg.version = parse_str(val, line_no)?,
-                    "source" => pkg.source = parse_str(val, line_no)?,
-                    "path" => pkg.path = Some(parse_str(val, line_no)?),
-                    "rev" => pkg.rev = Some(parse_str(val, line_no)?),
-                    "tag" => pkg.tag = Some(parse_str(val, line_no)?),
-                    "record_sha256" => pending.record_sha256 = Some(parse_str(val, line_no)?),
-                    "archive_sha256" => pending.archive_sha256 = Some(parse_str(val, line_no)?),
-                    "source_hash" => pkg.source_hash = parse_str(val, line_no)?,
-                    "spec_closure_hash" => pkg.spec_closure_hash = parse_str(val, line_no)?,
-                    "proof_bundle_hash" => pkg.proof_bundle_hash = Some(parse_str(val, line_no)?),
-                    "allow_effects" => pkg.allow_effects = parse_str_array(val, line_no)?,
+                    "name" => pkg.name = parse_str(val, line_no, label)?,
+                    "version" => pkg.version = parse_str(val, line_no, label)?,
+                    "source" => pkg.source = parse_str(val, line_no, label)?,
+                    "path" => pkg.path = Some(parse_str(val, line_no, label)?),
+                    "rev" => pkg.rev = Some(parse_str(val, line_no, label)?),
+                    "tag" => pkg.tag = Some(parse_str(val, line_no, label)?),
+                    "record_sha256" => {
+                        pending.record_sha256 = Some(parse_str(val, line_no, label)?)
+                    }
+                    "archive_sha256" => {
+                        pending.archive_sha256 = Some(parse_str(val, line_no, label)?)
+                    }
+                    "source_hash" => pkg.source_hash = parse_str(val, line_no, label)?,
+                    "spec_closure_hash" => pkg.spec_closure_hash = parse_str(val, line_no, label)?,
+                    "proof_bundle_hash" => {
+                        return Err(ManifestError {
+                            code: "L0201",
+                            message: format!(
+                                "{label}:{line_no}: `proof_bundle_hash` is no longer supported; regenerate the lockfile: delete `{label}` and run `trout fetch`"
+                            ),
+                        });
+                    }
+                    "allow_effects" => pkg.allow_effects = parse_str_array(val, line_no, label)?,
                     "trusted" => {
                         pkg.trusted = val.parse().map_err(|_| ManifestError {
                             code: "L0201",
-                            message: format!("trout.lock:{line_no}: invalid bool `{val}`"),
+                            message: format!("{label}:{line_no}: invalid bool `{val}`"),
                         })?;
                     }
-                    "ffi_libs" => pkg.ffi_libs = parse_str_array(val, line_no)?,
-                    "dependencies" => pkg.dependencies = parse_str_array(val, line_no)?,
+                    "ffi_libs" => pkg.ffi_libs = parse_str_array(val, line_no, label)?,
+                    "dependencies" => pkg.dependencies = parse_str_array(val, line_no, label)?,
                     other => {
                         return Err(ManifestError {
                             code: "L0201",
-                            message: format!("trout.lock:{line_no}: unknown package key `{other}`"),
+                            message: format!("{label}:{line_no}: unknown package key `{other}`"),
                         });
                     }
                 }
@@ -300,32 +313,30 @@ impl Lockfile {
                     "version" => {
                         let v: u64 = val.parse().map_err(|_| ManifestError {
                             code: "L0201",
-                            message: format!("trout.lock:{line_no}: invalid lockfile version"),
+                            message: format!("{label}:{line_no}: invalid lockfile version"),
                         })?;
                         if v > LOCKFILE_VERSION {
                             return Err(ManifestError {
                                 code: "E0172",
                                 message: format!(
-                                    "trout.lock:{line_no}: lockfile version {v} was written by a newer trout (this trout reads versions 1 and {LOCKFILE_VERSION}); upgrade trout to read it"
+                                    "{label}:{line_no}: lockfile version {v} was written by a newer trout (this trout reads versions 1 and {LOCKFILE_VERSION}); upgrade trout to read it"
                                 ),
                             });
                         }
                     }
-                    "resolver" => resolver = Some(parse_str(val, line_no)?),
-                    "lock_hash" => lock_hash = Some(parse_str(val, line_no)?),
+                    "resolver" => resolver = Some(parse_str(val, line_no, label)?),
+                    "lock_hash" => lock_hash = Some(parse_str(val, line_no, label)?),
                     other => {
                         return Err(ManifestError {
                             code: "L0201",
-                            message: format!(
-                                "trout.lock:{line_no}: unknown top-level key `{other}`"
-                            ),
+                            message: format!("{label}:{line_no}: unknown top-level key `{other}`"),
                         });
                     }
                 }
             }
         }
         if let Some(pending) = current.take() {
-            packages.push(pending.finalize(src.lines().count().max(1))?);
+            packages.push(pending.finalize(src.lines().count().max(1), label)?);
         }
 
         let lock = Self {
@@ -334,7 +345,7 @@ impl Lockfile {
             resolver: resolver.unwrap_or_else(|| LOCKFILE_RESOLVER.to_string()),
             lock_hash: lock_hash.ok_or_else(|| ManifestError {
                 code: "L0201",
-                message: "trout.lock missing required `lock_hash`".to_string(),
+                message: format!("{label} missing required `lock_hash`"),
             })?,
             packages,
         };
@@ -352,7 +363,7 @@ struct PendingPackage {
 }
 
 impl PendingPackage {
-    fn finalize(self, line_no: usize) -> Result<LockedPackage, ManifestError> {
+    fn finalize(self, line_no: usize, label: &str) -> Result<LockedPackage, ManifestError> {
         let Self {
             mut pkg,
             record_sha256,
@@ -362,7 +373,7 @@ impl PendingPackage {
             return Err(ManifestError {
                 code: "L0201",
                 message: format!(
-                    "trout.lock:{line_no}: `[[package]]` missing required `name`, `version`, or `source`"
+                    "{label}:{line_no}: `[[package]]` missing required `name`, `version`, or `source`"
                 ),
             });
         }
@@ -373,14 +384,14 @@ impl PendingPackage {
                     Some(v) => Err(ManifestError {
                         code: "E0171",
                         message: format!(
-                            "trout.lock:{line_no}: registry package `{}` has malformed `{key}` `{v}` (expected 64 lowercase hex characters)",
+                            "{label}:{line_no}: registry package `{}` has malformed `{key}` `{v}` (expected 64 lowercase hex characters)",
                             pkg.name
                         ),
                     }),
                     None => Err(ManifestError {
                         code: "E0171",
                         message: format!(
-                            "trout.lock:{line_no}: registry package `{}` is missing `{key}`",
+                            "{label}:{line_no}: registry package `{}` is missing `{key}`",
                             pkg.name
                         ),
                     }),
@@ -395,7 +406,7 @@ impl PendingPackage {
                 return Err(ManifestError {
                     code: "E0171",
                     message: format!(
-                        "trout.lock:{line_no}: package `{}` has registry digests but source `{}` is not `registry+<id>`",
+                        "{label}:{line_no}: package `{}` has registry digests but source `{}` is not `registry+<id>`",
                         pkg.name, pkg.source
                     ),
                 });
@@ -441,7 +452,7 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-fn parse_str(val: &str, line: usize) -> Result<String, ManifestError> {
+fn parse_str(val: &str, line: usize, label: &str) -> Result<String, ManifestError> {
     let trimmed = val.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
         let inner = &trimmed[1..trimmed.len() - 1];
@@ -466,17 +477,17 @@ fn parse_str(val: &str, line: usize) -> Result<String, ManifestError> {
     } else {
         Err(ManifestError {
             code: "L0201",
-            message: format!("trout.lock:{line}: expected quoted string, found `{val}`"),
+            message: format!("{label}:{line}: expected quoted string, found `{val}`"),
         })
     }
 }
 
-fn parse_str_array(val: &str, line: usize) -> Result<Vec<String>, ManifestError> {
+fn parse_str_array(val: &str, line: usize, label: &str) -> Result<Vec<String>, ManifestError> {
     let trimmed = val.trim();
     if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
         return Err(ManifestError {
             code: "L0201",
-            message: format!("trout.lock:{line}: expected array `[...]`"),
+            message: format!("{label}:{line}: expected array `[...]`"),
         });
     }
     let inner = trimmed[1..trimmed.len() - 1].trim();
@@ -506,7 +517,7 @@ fn parse_str_array(val: &str, line: usize) -> Result<Vec<String>, ManifestError>
         if ch == ',' && !in_str {
             let item = cur.trim();
             if !item.is_empty() {
-                out.push(parse_str(item, line)?);
+                out.push(parse_str(item, line, label)?);
             }
             cur.clear();
         } else {
@@ -515,7 +526,7 @@ fn parse_str_array(val: &str, line: usize) -> Result<Vec<String>, ManifestError>
     }
     let tail = cur.trim();
     if !tail.is_empty() {
-        out.push(parse_str(tail, line)?);
+        out.push(parse_str(tail, line, label)?);
     }
     Ok(out)
 }
@@ -537,7 +548,6 @@ mod tests {
                 registry: None,
                 source_hash: "sha256:aaa".into(),
                 spec_closure_hash: "sha256:bbb".into(),
-                proof_bundle_hash: Some("sha256:ccc".into()),
                 allow_effects: vec!["Net".into(), "Clock".into(), "Net".into()],
                 trusted: false,
                 ffi_libs: vec![],
@@ -553,7 +563,6 @@ mod tests {
                 registry: None,
                 source_hash: "sha256:111".into(),
                 spec_closure_hash: "sha256:222".into(),
-                proof_bundle_hash: None,
                 allow_effects: vec![],
                 trusted: false,
                 ffi_libs: vec!["sqlite3".into()],

@@ -790,9 +790,6 @@ impl<C: Clock> RegistryClient<C> {
                         report.imported.push(path);
                         report.imported.push(pname.bundle_path(&version));
                         self.import_blob(feed, &rel.record.archive, report)?;
-                        if let Some(pm) = &rel.record.proof_manifest {
-                            self.import_blob(feed, pm, report)?;
-                        }
                     }
                     Err(e) if e.kind == ErrorKind::Revoked => report.revoked.push(path),
                     Err(e) => return Err(e),

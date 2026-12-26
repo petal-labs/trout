@@ -26,7 +26,6 @@ use trout_registry::archive::{ArchiveLimits, extract_tar};
 use trout_registry::model::ProofCounts;
 use trout_registry::publish::{DerivedSummary, PUBLIC_REGISTRY_ID, Staged, build_record, stage};
 use trout_registry::summary::own_surface_counted_with;
-use trout_verify::smt::discover_cvc5;
 
 use crate::grants::publish_grant_review;
 use crate::registry_accept::{AcceptError, Accepted, accept_resolution, write_lock};
@@ -106,61 +105,17 @@ fn check_toolchain(toolchain: &str) -> Result<(), String> {
     }
 }
 
-/// Extracts `1.3.2` from `This is cvc5 version 1.3.2 [git tag ...]`.
-fn parse_cvc5_version(output: &str) -> Option<String> {
-    let line = output.lines().next()?;
-    let mut words = line.split_whitespace();
-    words.find(|w| *w == "version")?;
-    let version = words.next()?;
-    version
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        .then(|| version.to_string())
+/// `tier0;<policy>`, the verifier profile named in release records. Records written
+/// before Tier 1 was removed carry `cvc5 <version>;<policy>` and stay readable.
+pub fn verifier_profile(policy: &VerifierPolicy) -> String {
+    format!("tier0;{}", policy.canonical_str())
 }
 
-/// The diagnostic for a missing cvc5.
-pub(crate) const CVC5_MISSING: &str =
-    "cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`";
-
-/// The version of the cvc5 the verifier itself would use, from `cvc5 --version`.
-fn cvc5_version() -> Result<String, String> {
-    let Some(cvc5) = discover_cvc5() else {
-        return Err(CVC5_MISSING.to_string());
-    };
-    let out = Command::new(&cvc5)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run `{} --version`: {e}", cvc5.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "`{} --version` failed with {}",
-            cvc5.display(),
-            out.status
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_cvc5_version(&text).ok_or_else(|| {
-        format!(
-            "cannot read the cvc5 version from `{}`",
-            text.lines().next().unwrap_or("").trim()
-        )
-    })
-}
-
-/// `cvc5 <version>;<policy>`, the verifier profile named in release records. Runs
-/// `cvc5 --version` on the binary the verifier itself would use.
-pub fn verifier_profile(policy: &VerifierPolicy) -> Result<String, String> {
-    let version = cvc5_version()?;
-    Ok(format!("cvc5 {version};{}", policy.canonical_str()))
-}
-
-/// Checks that this build can name the pinned toolchain values a release record carries:
-/// a known build commit and a cvc5 whose version can be read. Admission treats a failure
-/// as "could not decide", since it is not the release's fault.
+/// Checks that this build can name the pinned toolchain a release record carries: a known
+/// build commit. Admission treats a failure as "could not decide", since it is not the
+/// release's fault.
 pub fn check_pin_available() -> Result<(), String> {
-    check_toolchain(&toolchain_string())?;
-    cvc5_version().map(|_| ())
+    check_toolchain(&toolchain_string())
 }
 
 /// Every `.tr` file under `dir`, relative and sorted.
@@ -618,9 +573,8 @@ pub fn run_gates(extracted: &Path, which: Gates, origin: &DependencyOrigin) -> G
         // cannot name them fails the verify gate.
         let policy = manifest.verifier_policy();
         let toolchain = toolchain_string();
-        let pinned = check_toolchain(&toolchain).and_then(|()| verifier_profile(&policy));
-        let profile = match pinned {
-            Ok(profile) => Some(profile),
+        let profile = match check_toolchain(&toolchain) {
+            Ok(()) => Some(verifier_profile(&policy)),
             Err(e) => {
                 fail(&mut report, format!("verify: {e}"));
                 report.verify = Some(false);
@@ -1583,13 +1537,11 @@ mod tests {
     }
 
     #[test]
-    fn cvc5_version_is_read_from_the_banner() {
-        assert_eq!(
-            parse_cvc5_version("This is cvc5 version 1.3.2 [git tag 1.3.2 branch HEAD]\n"),
-            Some("1.3.2".to_string())
-        );
-        assert_eq!(parse_cvc5_version("cvc5 something else"), None);
-        assert_eq!(parse_cvc5_version(""), None);
+    fn publish_profile_is_tier0() {
+        let policy = VerifierPolicy::default();
+        let profile = verifier_profile(&policy);
+        assert!(profile.starts_with("tier0;"), "{profile}");
+        assert!(profile.ends_with(&policy.canonical_str()), "{profile}");
     }
 
     #[test]

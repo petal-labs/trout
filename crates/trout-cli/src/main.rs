@@ -126,8 +126,7 @@ fn print_usage() {
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout doc [--format html|markdown] [-o DIR] [--no-verify] [--json] [--manifest trout.toml | <files...>]\n\
-         \x20 trout doctor [--require-cvc5] [--json]\n\
-         \x20 trout setup cvc5 [--dir DIR] [--archive PATH] [--force] [--json]\n\
+         \x20 trout doctor [--json]\n\
          \x20 trout setup sysroot <TRIPLE> [--bundle DIR | [--sysroot DIR] --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
          \x20 trout guide [topic] [--json]\n\
          \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\

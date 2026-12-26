@@ -665,8 +665,7 @@ fn admit_checks(
 }
 
 /// Checks what the gates need from this machine rather than from the release: the trout
-/// binary itself and, for the static gates, the pinned toolchain values (a known build
-/// commit and a cvc5 whose version can be read).
+/// binary itself and, for the static gates, the pinned toolchain (a known build commit).
 fn check_gate_environment(gates: Gates) -> Result<(), String> {
     std::env::current_exe().map_err(|e| format!("cannot locate the trout binary: {e}"))?;
     if gates == Gates::Static {

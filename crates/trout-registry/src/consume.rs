@@ -5,8 +5,8 @@
 //! directory. Under `<cache>/registry/` it keeps:
 //!
 //! - `<id>/state/`: the client's verified metadata (`trout:public` uses `trout-public`);
-//! - `blobs/sha256/<aa>/<hex>`: archives and declared proof bundles, written only after
-//!   their size and digest match the signed record;
+//! - `blobs/sha256/<aa>/<hex>`: archives, written only after their size and digest match
+//!   the signed record;
 //! - `staging/<unique>/`: where archives are extracted and checked, always removed;
 //! - `src/<name>-<version>-<archive8>/`: the immutable accepted source cache, entered only
 //!   by rename from staging once the tree hash, manifest name, version and dependency
@@ -225,11 +225,6 @@ impl<C: Clock + Send> RegistryConsumer<C> {
             },
             ManifestCheck::Mismatch(e) => ctx(e),
         })?;
-        if let Some(pm) = &record.proof_manifest {
-            inner
-                .blob(&self.registry_dir, pm)
-                .map_err(|e| ctx(field_err("proof_manifest", e)))?;
-        }
         drop(inner);
         staging.promote(&dest).map_err(ctx)?;
         Ok(dest)
@@ -248,8 +243,8 @@ impl<C: Clock + Send> RegistryConsumer<C> {
     /// Writes into `dest`, in feed layout, the verified metadata and blobs `releases` need
     /// offline: the root chain up to the newest verified root (root 1 is the trust
     /// anchor), `registry.json`, the version list of each package, each release record
-    /// and Sigstore bundle, and each archive and declared proof bundle at its relative
-    /// `blobs/sha256/<aa>/<hex>` path. Nothing else is written and nothing is fetched:
+    /// and Sigstore bundle, and each archive at its relative `blobs/sha256/<aa>/<hex>`
+    /// path. Nothing else is written and nothing is fetched:
     /// every file comes from the verified state or the blob store. Whoever imports `dest`
     /// verifies all of it again from the anchor.
     pub fn export_feed(&self, dest: &Path, releases: &[FeedRelease]) -> Result<()> {
@@ -298,10 +293,8 @@ impl<C: Clock + Send> RegistryConsumer<C> {
             files.insert(record_path, bytes);
             let bundle_path = name.bundle_path(&rel.version);
             files.insert(bundle_path.clone(), self.verified(&bundle_path)?);
-            for blob in std::iter::once(&record.archive).chain(&record.proof_manifest) {
-                let path = format!("blobs/{}", blob_rel_path(&blob.sha256));
-                files.insert(path, self.stored_blob(blob)?);
-            }
+            let path = format!("blobs/{}", blob_rel_path(&record.archive.sha256));
+            files.insert(path, self.stored_blob(&record.archive)?);
         }
         for path in signed {
             let sig = format!("{path}.sig");

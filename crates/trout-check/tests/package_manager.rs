@@ -998,7 +998,6 @@ fn registry_locked_package() -> trout_check::pkg::LockedPackage {
         }),
         source_hash: "sha256:1111".into(),
         spec_closure_hash: "sha256:2222".into(),
-        proof_bundle_hash: None,
         allow_effects: vec![],
         trusted: false,
         ffi_libs: vec![],
@@ -1044,7 +1043,7 @@ fn v1_lock_reads_and_rewrites_as_v2_unchanged() {
     let v1 = r#"# Trout Lockfile v1 (auto-generated — do not edit manually)
 version = 1
 resolver = "mvs-v1"
-lock_hash = "sha256:f8f977b2ed1e26ab52285dab02dd8bc56470ec071d2ee2f9ecaee64fb7c4fb5e"
+lock_hash = "sha256:52c18e215f4b2af7ef76ee9d546a644913d4d46742ae9217c8c4e964132bbf01"
 
 [[package]]
 name = "app"
@@ -1066,7 +1065,6 @@ rev = "0123456789abcdef0123456789abcdef01234567"
 tag = "v1.2.0"
 source_hash = "sha256:cccc"
 spec_closure_hash = "sha256:dddd"
-proof_bundle_hash = "sha256:eeee"
 allow_effects = []
 trusted = true
 ffi_libs = []
@@ -1086,6 +1084,87 @@ dependencies = []
     assert_eq!(pkg_lines(&rewritten), pkg_lines(v1));
     // The rewritten lock parses back to the same content.
     assert_eq!(Lockfile::parse_toml(&rewritten).unwrap(), lock);
+}
+
+/// A lock written while packages could ship proof bundles is refused with the way out.
+#[test]
+fn lockfile_with_proof_bundle_hash_is_rejected() {
+    let text = Lockfile::from_packages(vec![registry_locked_package()])
+        .to_toml()
+        .replace(
+            "allow_effects = []\n",
+            "proof_bundle_hash = \"sha256:eeee\"\nallow_effects = []\n",
+        );
+    assert!(text.contains("proof_bundle_hash = \"sha256:eeee\""));
+    let err = Lockfile::parse_toml(&text).unwrap_err();
+    assert_eq!(err.code, "L0201", "{}", err.message);
+    assert!(
+        err.message.contains("`proof_bundle_hash`"),
+        "{}",
+        err.message
+    );
+    assert!(err.message.contains("regenerate"), "{}", err.message);
+    assert!(err.message.contains("trout fetch"), "{}", err.message);
+}
+
+/// Resolving from a workspace member names the workspace root's lockfile, the one to delete.
+#[test]
+fn proof_bundle_hash_rejection_from_a_member_names_the_workspace_lockfile() {
+    let ws = fresh_temp_dir("pbh_member");
+    fs::write(ws.join("trout.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+    write_pkg(
+        &ws.join("app"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n",
+        "main.tr",
+        "pub fn main() -> i64 { 0 }\n",
+    );
+    let text = Lockfile::from_packages(vec![registry_locked_package()])
+        .to_toml()
+        .replace(
+            "allow_effects = []\n",
+            "proof_bundle_hash = \"sha256:eeee\"\nallow_effects = []\n",
+        );
+    let lock_path = ws.join("trout.lock");
+    fs::write(&lock_path, text).unwrap();
+    let opts = ResolveOptions {
+        cache_dir: Some(ws.join("cache")),
+        ..ResolveOptions::default()
+    };
+    let err = resolve_workspace(&ws.join("app"), &opts).unwrap_err();
+    // The workspace root is reported in canonical form (e.g. `/private/var` on macOS).
+    let lock_path = lock_path.canonicalize().unwrap();
+    fs::remove_dir_all(&ws).unwrap();
+    assert_eq!(err.code, "L0201", "{}", err.message);
+    assert!(
+        err.message.contains("`proof_bundle_hash`"),
+        "{}",
+        err.message
+    );
+    let delete = format!("delete `{}`", lock_path.display());
+    assert!(err.message.contains(&delete), "{}", err.message);
+}
+
+#[test]
+fn parse_toml_at_names_the_given_path() {
+    let text = Lockfile::from_packages(vec![registry_locked_package()])
+        .to_toml()
+        .replace(
+            "allow_effects = []\n",
+            "proof_bundle_hash = \"sha256:eeee\"\nallow_effects = []\n",
+        );
+    let path = Path::new("/ws/root/trout.lock");
+    let err = Lockfile::parse_toml_at(&text, path).unwrap_err();
+    assert_eq!(err.code, "L0201", "{}", err.message);
+    assert!(
+        err.message.starts_with("/ws/root/trout.lock:"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("delete `/ws/root/trout.lock`"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]

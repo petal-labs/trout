@@ -35,9 +35,9 @@ const PLAIN_SRC: &str = "pub fn f() -> i64 {\n    1\n}\n";
 const NET_SRC: &str = "pub fn f() -> i64 ! Net {\n    1\n}\n";
 /// A contract the local verifier refutes in Tier 0 (a validated counterexample).
 const REFUTED_SRC: &str = "pub fn f() -> i64\n  ens ret >= 2\n{\n    1\n}\n";
-/// A contract Tier 0 proves: one obligation, proven without cvc5.
+/// A contract Tier 0 proves: one obligation.
 const PROVEN_SRC: &str = "pub fn f() -> i64\n  ens ret >= 1\n{\n    1\n}\n";
-/// A nonlinear contract Tier 0 cannot decide: it needs Tier 1 (cvc5).
+/// A nonlinear contract Tier 0 cannot decide: its obligation stays `unknown`.
 const NONLINEAR_SRC: &str = "pub fn f(x: i64, y: i64) -> i64\n  req x >= 1 && x <= 1000 && y >= 1 && y <= 1000\n  ens ret >= x\n{\n    x * y\n}\n";
 
 fn trout_bin() -> &'static str {
@@ -887,35 +887,17 @@ fn add_verified_package_writes_manifest_and_lock() {
     );
 }
 
-/// Whether the `trout` binary finds a cvc5 under `envs`.
-fn cvc5_found(envs: &[(&str, &Path)]) -> bool {
-    let out = Command::new(trout_bin())
-        .args(["doctor", "--json"])
-        .envs(envs.iter().copied())
-        .output()
-        .expect("run trout doctor");
-    let doc = parse_json(&String::from_utf8_lossy(&out.stdout)).expect("doctor JSON");
-    json_obj_get(&doc, "cvc5")
-        .and_then(|c| json_obj_get(c, "available"))
-        .and_then(json_bool)
-        .expect("doctor reports cvc5.available")
-}
-
+/// An obligation Tier 0 cannot decide is refused with E0177 like any other non-proven
+/// obligation; acceptance never points at an external solver.
 #[test]
-fn add_without_cvc5_when_needed_fails() {
-    if skip_in_release("add_without_cvc5_when_needed_fails") {
+fn add_refuses_an_obligation_tier0_cannot_decide() {
+    if skip_in_release("add_refuses_an_obligation_tier0_cannot_decide") {
         return;
     }
-    let base = fresh_dir("add-nocvc5");
+    let base = fresh_dir("add-undecided");
     let home = base.join("home");
     fs::create_dir_all(&home).unwrap();
-    let envs: [(&str, &Path); 2] = [("TROUT_CVC5", Path::new("/nonexistent")), ("HOME", &home)];
-    if cvc5_found(&envs) {
-        eprintln!(
-            "SKIPPED add_without_cvc5_when_needed_fails: a cvc5 is installed on PATH, so no obligation can be made to need a missing cvc5"
-        );
-        return;
-    }
+    let envs: [(&str, &Path); 1] = [("HOME", &home)];
     let mut f = fixture();
     publish(&mut f, "trout-http", "0.3.0", NONLINEAR_SRC, &[]);
     let reg = write_registry(&f, &base);
@@ -932,16 +914,18 @@ fn add_without_cvc5_when_needed_fails() {
         &envs,
     );
     let err = stderr(&out);
-    assert!(!out.status.success(), "accepted without cvc5");
-    assert!(err.contains("E0178"), "{err}");
     assert!(
-        err.contains("cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`"),
+        !out.status.success(),
+        "an undecided obligation was accepted"
+    );
+    assert!(err.contains("E0177"), "{err}");
+    assert!(err.contains("is unknown"), "{err}");
+    assert!(
+        err.contains("registry package `trout-http` failed local verification"),
         "{err}"
     );
-    assert!(
-        err.contains("required to verify registry package `trout-http`"),
-        "{err}"
-    );
+    assert!(!err.contains("E0178"), "{err}");
+    assert!(!err.contains("cvc5"), "{err}");
     assert!(!err.contains("warning"), "{err}");
     assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
     assert!(!lock_path(&manifest).exists(), "trout.lock written");
@@ -1151,55 +1135,25 @@ fn verify_locked_verifies_registry_obligations_locally() {
     assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
 }
 
-/// Shipped `proofs/` files naming `f` in their headers, in the formats the removed Tier 1
-/// bundle reader diagnosed (`V0105` for a legacy v1 file, `V0106` for a misnamed or unusable
-/// v2 file). A run whose stderr has neither never read the directory (see
-/// [`assert_bundle_not_read`]).
-fn forged_bundle() -> Vec<ArchiveEntry> {
-    let key = "1".repeat(64);
-    let cert = "(assume h1 (<= a b))\n(assume h2 (>= a (+ b 1)))\n\
-                (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
-    let v2 = format!(
-        "; trout-proof-bundle-v2\n; vc_sha256: {key}\n; package: trout-http\n; symbol: f\n{cert}\n"
-    );
-    let v1 = format!(
-        "; trout-proof-bundle-v1\n; package: trout-http\n; symbol: f\n\
-         ; spec_closure_hash: sha256:00\n; vc_sha256: sha256:00\n{cert}\n"
-    );
-    vec![
-        ArchiveEntry {
-            path: format!("proofs/{key}.alethe"),
-            contents: v2.clone().into_bytes(),
-        },
-        ArchiveEntry {
-            path: "proofs/f.alethe".into(),
-            contents: v1.into_bytes(),
-        },
-        ArchiveEntry {
-            path: format!("proofs/{}.alethe", "0".repeat(64)),
-            contents: v2.into_bytes(),
-        },
-    ]
-}
-
-/// The run read no `proofs/` directory: none of [`forged_bundle`]'s files was diagnosed.
-fn assert_bundle_not_read(out: &Output) {
-    let err = stderr(out);
-    assert!(
-        !err.contains("V0105") && !err.contains("V0106"),
-        "a registry package's proofs/ was read:\n{err}"
-    );
+/// Publishes `trout-http` 0.3.0 with a refuted `f` and a `proofs/` directory in its archive:
+/// a dependency's shipped `proofs/` is never read, so it cannot make `f` pass.
+fn publish_refuted_shipping_proofs(f: &mut Fixture) {
+    let proofs = vec![ArchiveEntry {
+        path: "proofs/x.alethe".into(),
+        contents: b"not a certificate\n".to_vec(),
+    }];
+    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, proofs);
+    publish_archive(f, "trout-http", "0.3.0", &[], built, &[], |_| {});
 }
 
 #[test]
-fn add_ignores_shipped_proofs_of_registry_packages() {
-    if skip_in_release("add_ignores_shipped_proofs_of_registry_packages") {
+fn add_refuses_a_refuted_registry_package_that_ships_proofs() {
+    if skip_in_release("add_refuses_a_refuted_registry_package_that_ships_proofs") {
         return;
     }
-    let base = fresh_dir("add-bundle");
+    let base = fresh_dir("add-proofs");
     let mut f = fixture();
-    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, forged_bundle());
-    publish_archive(&mut f, "trout-http", "0.3.0", &[], built, &[], |_| {});
+    publish_refuted_shipping_proofs(&mut f);
     let reg = write_registry(&f, &base);
     let manifest = write_plain_app(&base);
     let m = manifest.to_str().unwrap();
@@ -1212,10 +1166,9 @@ fn add_ignores_shipped_proofs_of_registry_packages() {
     );
     assert!(
         !out.status.success(),
-        "a shipped proof stood in for local verification"
+        "a refuted registry package shipping proofs/ was added"
     );
     assert_names_refuted_obligation(&stderr(&out));
-    assert_bundle_not_read(&out);
     assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
     assert!(!lock_path(&manifest).exists(), "trout.lock written");
 }
@@ -1232,15 +1185,14 @@ fn locked_run_over_refuted(base: &Path, reg: &Registry, manifest: &Path, cmd: &s
 }
 
 #[test]
-fn verify_and_build_locked_ignore_shipped_proofs_of_registry_packages() {
-    if skip_in_release("verify_and_build_locked_ignore_shipped_proofs_of_registry_packages") {
+fn verify_and_build_locked_refuse_a_refuted_registry_package() {
+    if skip_in_release("verify_and_build_locked_refuse_a_refuted_registry_package") {
         return;
     }
     let symbol = qualified_pkg_symbol("trout-http", "f");
-    let base = fresh_dir("locked-bundle");
+    let base = fresh_dir("locked-refuted");
     let mut f = fixture();
-    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, forged_bundle());
-    publish_archive(&mut f, "trout-http", "0.3.0", &[], built, &[], |_| {});
+    publish_refuted_shipping_proofs(&mut f);
     let reg = write_registry(&f, &base);
     let manifest = write_app(&base, "^0.3.0");
     seed_lock(&f, &reg, &manifest, &base.join("seed-cache"));
@@ -1249,15 +1201,14 @@ fn verify_and_build_locked_ignore_shipped_proofs_of_registry_packages() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         !out.status.success(),
-        "a shipped proof stood in for `verify`:\n{stdout}"
+        "a refuted registry package passed `verify`:\n{stdout}"
     );
     assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
-    assert_bundle_not_read(&out);
 
     let out = locked_run_over_refuted(&base, &reg, &manifest, "build");
     assert!(
         !out.status.success(),
-        "a shipped proof stood in for `build`:\nstdout: {}\nstderr: {}",
+        "a refuted registry package passed `build`:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         stderr(&out)
     );
@@ -1266,48 +1217,6 @@ fn verify_and_build_locked_ignore_shipped_proofs_of_registry_packages() {
         "{}",
         stderr(&out)
     );
-    assert_bundle_not_read(&out);
-}
-
-#[test]
-fn proofs_planted_in_the_source_cache_are_ignored() {
-    if skip_in_release("proofs_planted_in_the_source_cache_are_ignored") {
-        return;
-    }
-    let symbol = qualified_pkg_symbol("trout-http", "f");
-    let base = fresh_dir("planted-bundle");
-    let mut f = fixture();
-    publish(&mut f, "trout-http", "0.3.0", REFUTED_SRC, &[]);
-    let reg = write_registry(&f, &base);
-    let manifest = write_app(&base, "^0.3.0");
-    let cache = base.join("cache");
-    seed_lock(&f, &reg, &manifest, &cache);
-    let entries = src_entries(&cache);
-    assert_eq!(entries.len(), 1, "{entries:?}");
-    let proofs = cache.join("registry/src").join(&entries[0]).join("proofs");
-    fs::create_dir_all(&proofs).unwrap();
-    for planted in forged_bundle() {
-        fs::write(
-            proofs.parent().unwrap().join(&planted.path),
-            planted.contents,
-        )
-        .unwrap();
-    }
-
-    let m = manifest.to_str().unwrap();
-    let out = trout(
-        &["verify", "--locked", m],
-        &reg.feed.display().to_string(),
-        Some(&reg.anchor),
-        &cache,
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !out.status.success(),
-        "a planted proof stood in for local verification:\n{stdout}"
-    );
-    assert!(stdout.contains(&format!("{symbol} -> refuted")), "{stdout}");
-    assert_bundle_not_read(&out);
 }
 
 #[test]
@@ -1501,8 +1410,8 @@ fn add_accepts_a_package_with_private_tests() {
     assert!(lock.contains(&record_sha), "{lock}");
 }
 
-/// An `unknown` obligation (here deterministic: a solver budget of 0, with or without
-/// cvc5) refuses acceptance with E0177, as a refuted one does.
+/// An `unknown` obligation (here deterministic: a solver budget of 0) refuses acceptance
+/// with E0177, as a refuted one does.
 #[test]
 fn add_refuses_an_unknown_obligation() {
     if skip_in_release("add_refuses_an_unknown_obligation") {
@@ -2914,42 +2823,6 @@ fn vendored_lying_record_fails_offline() {
     assert!(!out.status.success(), "lying vendored record accepted");
     assert!(err.contains("`dependencies`"), "{err}");
     assert!(src_entries(&cache).is_empty(), "nothing extracted");
-}
-
-/// A release that declares a `proof_manifest` is vendored with that blob and builds
-/// offline; without the blob the offline build fails naming the field.
-#[test]
-fn vendored_proof_manifest_works_offline_and_stripped_fails() {
-    if skip_in_release("vendored_proof_manifest_works_offline_and_stripped_fails") {
-        return;
-    }
-    let base = fresh_dir("vendor-proofs");
-    let mut f = fixture();
-    let proofs = b"fixture proof manifest\n".to_vec();
-    let proofs_sha = trout_kernel::sha256_hex(&proofs);
-    publish_record(&mut f, "trout-http", "0.3.0", &[], PLAIN_SRC, &[], |r| {
-        r.proof_manifest = Some(trout_registry::model::Blob {
-            sha256: proofs_sha.clone(),
-            size: proofs.len() as u64,
-        });
-    });
-    f.files.insert(blob_rel(&proofs_sha), proofs.clone());
-    let reg = write_registry(&f, &base);
-    let manifest = write_app(&base, "^0.3.0");
-    let clean = vendor_then_copy(&base, &reg, &manifest);
-    let blob = feed_dir(&clean).join(blob_rel(&proofs_sha));
-    assert_eq!(fs::read(&blob).unwrap(), proofs);
-
-    let m = clean.to_str().unwrap();
-    let build = ["build", "--locked", "--offline", "--manifest", m];
-    let out = offline_run(&build, &reg, &base.join("clean").join("cache"));
-    assert!(out.status.success(), "{}", stderr(&out));
-
-    fs::remove_file(&blob).unwrap();
-    let out = offline_run(&build, &reg, &base.join("clean").join("cache2"));
-    let err = stderr(&out);
-    assert!(!out.status.success(), "stripped proof manifest accepted");
-    assert!(err.contains("`proof_manifest`"), "{err}");
 }
 
 /// The vendored version list and `registry.json` are imported only under their signatures.

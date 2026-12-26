@@ -747,8 +747,6 @@ pub struct ReleaseRecord {
     pub archive: Blob,
     pub source_tree_hash: String,
     pub spec_closure_hash: String,
-    /// `None` means the publisher explicitly declares no bundled proofs.
-    pub proof_manifest: Option<Blob>,
     pub toolchain: String,
     pub verifier_profile: String,
     pub effects: Vec<String>,
@@ -858,16 +856,23 @@ impl ReleaseRecord {
                 req,
             });
         }
-        let proof_manifest = match f.get("proof_manifest") {
-            Some(Value::Null) => None,
-            Some(v @ Value::Object(_)) => Some(parse_blob(&Fields::new("proof_manifest", v)?)?),
-            _ => {
+        // Records signed while packages could ship proof bundles name the field; it stays
+        // required, and only `null` (no bundle) is accepted.
+        match f.get("proof_manifest") {
+            Some(Value::Null) => {}
+            Some(_) => {
                 return err(
                     ErrorKind::Schema,
-                    "missing required field `proof_manifest` (object, or null for explicit absence)",
+                    "`proof_manifest` must be null: proof bundles are no longer supported",
                 );
             }
-        };
+            None => {
+                return err(
+                    ErrorKind::Schema,
+                    "missing required field `proof_manifest` (must be null)",
+                );
+            }
+        }
         let effects = f.str_list("effects")?;
         for e in &effects {
             if !trout_check::manifest::TroutManifest::is_ambient_effect(e) {
@@ -911,7 +916,6 @@ impl ReleaseRecord {
             archive: parse_blob(&f.object("archive")?)?,
             source_tree_hash: f.prefixed_sha256("source_tree_hash")?,
             spec_closure_hash: f.prefixed_sha256("spec_closure_hash")?,
-            proof_manifest,
             toolchain: f.str("toolchain")?.to_string(),
             verifier_profile: f.str("verifier_profile")?.to_string(),
             effects,
@@ -946,10 +950,7 @@ impl ReleaseRecord {
             "spec_closure_hash".into(),
             s(self.spec_closure_hash.as_str()),
         );
-        m.insert(
-            "proof_manifest".into(),
-            self.proof_manifest.as_ref().map_or(Value::Null, blob_value),
-        );
+        m.insert("proof_manifest".into(), Value::Null);
         m.insert("toolchain".into(), s(self.toolchain.as_str()));
         m.insert("verifier_profile".into(), s(self.verifier_profile.as_str()));
         m.insert("effects".into(), str_array(&self.effects));

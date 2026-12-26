@@ -13,8 +13,6 @@ trout --version
 trout doctor
 ```
 
-A warning about the optional `cvc5` solver is fine for this chapter. Trout does not need it to prove contracts.
-
 To target WebAssembly, build the development CLI from source. You can call exported functions from JavaScript or run a WASI command on the same machine. [Build from source](https://github.com/petal-labs/trout/blob/main/CONTRIBUTING.md#build-from-source) · [Running Trout on WebAssembly](./webassembly.md)
 
 ## Your first project

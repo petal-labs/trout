@@ -599,7 +599,6 @@ impl Fixture {
                 "sha256:{}",
                 hex_encode(&Sha256::digest([archive, b"spec"].concat()))
             ),
-            proof_manifest: None,
             toolchain: "trout 0.3.0".into(),
             verifier_profile: "trout-verify-v0.3".into(),
             effects: if ffi {

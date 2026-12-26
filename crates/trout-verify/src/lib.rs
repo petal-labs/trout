@@ -4,7 +4,6 @@
 pub mod cache;
 mod ghost;
 mod moving_avg;
-pub mod smt;
 pub mod vc_gen;
 
 use std::collections::{BTreeMap, BTreeSet};

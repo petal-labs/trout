@@ -30,7 +30,6 @@ Project commands look for `trout.toml` in the current directory and its parents.
 | `trout verify --cache-dir DIR` | Reuse proof results on disk. |
 | `trout spec lock -o trout.lock.spec` | Record named specs, their dependencies, trust settings and verifier policy. Omit `-o` to print the lock. |
 | `trout verify --lock-baseline FILE` | Compare the current rules and local lock against an approved lock file. |
-| `trout setup cvc5` | Install the optional cvc5 1.3.2 solver under `~/.trout/bin` after checking its SHA-256 digest. Confirm with `trout doctor --require-cvc5`. |
 
 Read [Contracts, specs, and Alethe proofs](book/src/formal-verification.md) for a worked example. Set the solver's resource budget with `--rlimit N` or `[verify]` in `trout.toml`.
 

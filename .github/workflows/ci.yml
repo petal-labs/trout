@@ -30,19 +30,15 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Install pinned cvc5
-        run: bash ci/install-cvc5.sh
-
       - name: Install Linux ThinLTO linker
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lld
 
-      - name: Verify native host, live solver, and standalone runtime archive
+      - name: Verify native host and standalone runtime archive
         env:
           EXPECTED_ARCH: ${{ runner.os == 'macOS' && 'arm64' || 'x86_64' }}
         run: |
           test "$(uname -m)" = "$EXPECTED_ARCH"
-          cvc5 --version
           cargo build --locked -p trout-rt-abi -p trout-cli
           test -s target/debug/libtrout_rt.a
           cp target/debug/trout "$RUNNER_TEMP/trout"
@@ -55,13 +51,13 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run full workspace unit, CLI, LSP/MCP, DST, cvc5, and 3-way differential tests
+      - name: Run full workspace unit, CLI, LSP/MCP, DST, and 3-way differential tests
         run: cargo test --workspace -- --nocapture
 
       - name: Format, verify, and test the shipped standard library on both native backends
         run: |
           target/debug/trout --version
-          target/debug/trout doctor --json --require-cvc5
+          target/debug/trout doctor --json
           target/debug/trout fmt --check std/*.tr
           target/debug/trout verify --strict std/*.tr
           target/debug/trout test --backend cranelift std/*.tr
@@ -144,10 +140,8 @@ jobs:
       - uses: bytecodealliance/actions/wasmtime/setup@v1
         with:
           version: "36.0.2"
-      - name: Install clang, wasm-ld and pinned cvc5
-        run: |
-          sudo apt-get update && sudo apt-get install -y clang lld
-          bash ci/install-cvc5.sh
+      - name: Install clang and wasm-ld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Build and install each target's runtime bundle
         run: |
           cargo build --locked -p trout-cli
@@ -155,7 +149,7 @@ jobs:
             bash ci/package-wasm-sysroot.sh "$target" "$RUNNER_TEMP/$target"
             target/debug/trout setup sysroot "$target" --bundle "$RUNNER_TEMP/$target"
           done
-          target/debug/trout doctor --json --require-cvc5 | jq -e '.cross_linking |
+          target/debug/trout doctor --json | jq -e '.cross_linking |
             .wasm_ld_available and (.wasm_runners | has("node") and has("wasmtime")) and
             any(.sysroots[]; .target == "wasm32-wasip1" and .has_sysroot and .has_runtime) and
             any(.sysroots[]; .target == "wasm32-unknown-unknown" and .has_runtime)'
@@ -216,8 +210,6 @@ jobs:
           fallback: none
       - name: Audit locked dependencies
         run: cargo deny --locked check advisories bans licenses
-      - name: Install pinned cvc5 for live solver coverage
-        run: bash ci/install-cvc5.sh
       - name: Measure each core crate across the full workspace suite
         run: |
           cargo llvm-cov --workspace --locked --json --summary-only --output-path coverage.json
@@ -263,10 +255,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install lld and pinned cvc5
-        run: |
-          sudo apt-get update && sudo apt-get install -y lld
-          bash ci/install-cvc5.sh
+      - name: Install lld
+        run: sudo apt-get update && sudo apt-get install -y lld
       - name: Package minimal x86_64-unknown-linux-gnu sysroot + libtrout_rt.a bundle
         run: bash ci/package-linux-sysroot.sh "$RUNNER_TEMP/linux-x86_64-sysroot"
       - name: Verify Linux -> aarch64-apple-darwin cross-object emission (Cranelift + LLVM O3)
@@ -297,10 +287,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install lld and pinned cvc5 on Apple Silicon
-        run: |
-          brew install lld
-          bash ci/install-cvc5.sh
+      - name: Install lld on Apple Silicon
+        run: brew install lld
       - name: Download Linux x86_64 sysroot bundle
         uses: actions/download-artifact@v4
         with:
@@ -311,7 +299,7 @@ jobs:
           test "$(uname -m)" = "arm64"
           cargo build --locked -p trout-cli
           target/debug/trout setup sysroot x86_64-unknown-linux-gnu --bundle "$RUNNER_TEMP/linux-x86_64-sysroot" --force --json
-          target/debug/trout doctor --json --require-cvc5
+          target/debug/trout doctor --json
           mkdir -p "$RUNNER_TEMP/cross-bins"
           target/debug/trout build --bin --target x86_64-unknown-linux-gnu -o "$RUNNER_TEMP/cross-bins/poly-cranelift" examples/runnable/async_effect_poly.tr
           target/debug/trout build --bin --release --target x86_64-unknown-linux-gnu -o "$RUNNER_TEMP/cross-bins/poly-llvm" examples/runnable/async_effect_poly.tr

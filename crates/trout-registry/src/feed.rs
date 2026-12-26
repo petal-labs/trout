@@ -776,19 +776,6 @@ fn apply_hooked(
                     AdmitOutcome::New { record, .. } => record,
                 };
                 let version = record.version.clone();
-                if let Some(pm) = &record.proof_manifest {
-                    let rel = format!("blobs/{}", blob_rel_path(&pm.sha256));
-                    if existing(feed, &rel)?.is_none() && !files.contains_key(&rel) {
-                        return err(
-                            ErrorKind::Publish,
-                            format!(
-                                "`{name}` {version} names a proof manifest blob {} that the feed \
-                                 does not hold and the change does not supply",
-                                pm.sha256
-                            ),
-                        );
-                    }
-                }
                 let pname = PackageName::parse(&name)?;
                 write_once(
                     feed,

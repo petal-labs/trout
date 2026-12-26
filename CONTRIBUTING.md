@@ -15,11 +15,10 @@ To work from a checkout without installing Trout, use `cargo run -p trout-cli --
 
 ## Run the checks
 
-From the repository root, run the workspace checks before opening a pull request. CI uses cvc5 1.3.2 on Linux x86-64 and macOS Apple Silicon for the live solver tests.
+From the repository root, run the workspace checks before opening a pull request.
 
 ```sh
-trout setup cvc5
-trout doctor --require-cvc5
+trout doctor
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -41,7 +40,7 @@ The [WebAssembly examples](examples/wasm/) run with Node.js for freestanding mod
 
 ### Additional CI checks
 
-For the [PR checks](.github/workflows/ci.yml), install Python 3.11+, `cargo-deny`, `cargo-llvm-cov` and Rust's `llvm-tools-preview` component. Put cvc5 1.3.2 on `PATH` for the coverage run.
+For the [PR checks](.github/workflows/ci.yml), install Python 3.11+, `cargo-deny`, `cargo-llvm-cov` and Rust's `llvm-tools-preview` component.
 
 ```sh
 python3 ci/quality.py
