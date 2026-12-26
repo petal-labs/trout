@@ -7,7 +7,7 @@ A bounded-memory recursive text search CLI written in Trout.
 - **Explicit capabilities**: `main` declares `! FS, IO, Env` — no ambient heap (`! Mem`), network, or clock access. A pure `! FS` traversal entry point (`run_search_fs`) lets `@sim_test` deterministically exercise recursive search on `SimRuntime` without mocking `IO`.
 - **Bounded `@stack` pool per file**: Each file is read and UTF-8-validated inside a scoped `StackPool::fixed(131200)` (holding up to 64 KiB raw bytes plus its immutable `Str` copy and pool headers). Files exceeding `--max-bytes` or triggering `FsPoolFull` / `Utf8Error::PoolFull` are skipped and counted as oversized; binary files (NUL bytes or `Utf8Error::InvalidUtf8`) are skipped and counted as binary.
 - **Stdlib dogfooding**: Uses `std::cli` (`parse_known`, `has_flag`, `option_str`, `positionals`), `std::env` (`args`, `exit_code`), `std::fs` (`read_dir`, `is_dir`, `is_file`, `path_exists`, `read_file`), `std::path` (`normalize`, `join`, `basename`), `std::str` (`contains`, `next_line`, `to_ascii_lower`, `eq_ignore_ascii_case`, `slice`), `std::fmt` (`writer`, `write_i64`, `parse_i64`, `finish_view`), and `std::io` (`buffered_writer`, `write_str`, `write_line`, `put`, `flush`, `stdout_text`, `eprintln`).
-- **Tier 0 verified contracts**: `clamp_max_bytes`, `clamp_max_depth`, `file_pool_budget`, `next_depth`, `advance_depth`, `max_search_start`, and `SearchStats` accounting methods carry `req`/`ens` contracts proved under `trout verify --strict` without requiring `cvc5`.
+- **Tier 0 verified contracts**: `clamp_max_bytes`, `clamp_max_depth`, `file_pool_budget`, `next_depth`, `advance_depth`, `max_search_start`, and `SearchStats` accounting methods carry `req`/`ens` contracts proved under `trout verify --strict`.
 
 ## Usage
 
@@ -35,7 +35,7 @@ Run from `examples/apps/tgrep`:
 # Check formatting
 trout fmt --check
 
-# Verify all formal contracts (passes on Tier 0 without cvc5)
+# Verify all formal contracts (passes on Tier 0)
 trout verify --strict
 
 # Run unit tests and deterministic @sim_test on Cranelift and LLVM -O3

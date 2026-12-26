@@ -40,8 +40,6 @@ class Trout < Formula
     <<~EOS
       Verify your C compiler and ThinLTO toolchain:
         trout doctor
-      Optional — install the pinned Tier 1 SMT solver (cvc5 1.3.2) into ~/.trout/bin:
-        trout setup cvc5
       Read the built-in offline language & tooling guide:
         trout guide
     EOS

@@ -5,7 +5,7 @@ A standalone Trout starter application demonstrating deterministic network fault
 ## Structure
 
 - `trout.toml` — strict verification (`strict = true`, `rlimit = 500_000`) and zero trusted modules (`modules = []`).
-- `src/policy.tr` — formally verified pure retry, exponential backoff cap, timeout clamping, and frame-bound contracts (`RetryBudget`, `clamp_timeout_ms`, `next_backoff_ms`, `remaining_attempts`, `bounded_frame_len`), all proved on Tier 0 without `cvc5`.
+- `src/policy.tr` — formally verified pure retry, exponential backoff cap, timeout clamping, and frame-bound contracts (`RetryBudget`, `clamp_timeout_ms`, `next_backoff_ms`, `remaining_attempts`, `bounded_frame_len`), all proved on Tier 0.
 - `src/main.tr` — framed TCP loopback client/server (`std::net::send_all`, `std::net::read_until`, `std::net::fail_next`), virtual-clock backoff (`std::clock`), disjoint subpool concurrency (`async scope`, `p.try_split`, `s.try_join`), seeded property tests (`std::testing`), and a runnable `main()` that executes a live loopback RPC exchange on the host OS.
 
 ## Key Patterns

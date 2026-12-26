@@ -41,12 +41,11 @@ impl Project {
             .unwrap()
     }
 
-    fn cmd_tier0(&self, args: &[&str]) -> Output {
+    fn cmd_no_home(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_trout"))
             .current_dir(&self.0)
             .args(args)
             .env_remove("TROUT_STD_PATH")
-            .env("TROUT_CVC5", "/nonexistent")
             .env("HOME", "/nonexistent")
             .output()
             .unwrap()
@@ -598,7 +597,7 @@ fn main() {}"#,
 }
 
 #[test]
-fn stdlib_contracts_verify_strict_with_and_without_cvc5() {
+fn stdlib_contracts_verify_strict_with_and_without_home() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -619,10 +618,10 @@ fn stdlib_contracts_verify_strict_with_and_without_cvc5() {
     }
 
     let p = Project::new();
-    let with_cvc5 = success(p.cmd(&args));
-    let tier0_only = success(p.cmd_tier0(&args));
+    let default_home = success(p.cmd(&args));
+    let no_home = success(p.cmd_no_home(&args));
 
-    for (label, json) in [("default", &with_cvc5), ("tier0", &tier0_only)] {
+    for (label, json) in [("default", &default_home), ("no_home", &no_home)] {
         for sym in [
             "std__collections__next_slot",
             "std__collections__truncate_target",
@@ -681,7 +680,7 @@ fn main() -> i64 {
 }"#,
     );
     success(p.cmd(&["verify", "--strict", "src/main.tr"]));
-    success(p.cmd_tier0(&["verify", "--strict", "src/main.tr"]));
+    success(p.cmd_no_home(&["verify", "--strict", "src/main.tr"]));
 
     // Violating clamp_i64 `req lo <= hi` or abs_i64 `req x > i64::MIN` must be refuted.
     for bad_src in [
@@ -696,7 +695,7 @@ fn main() -> i64 {
             "expected strict verification failure for:\n{bad_src}"
         );
         assert!(
-            !p.cmd_tier0(&["verify", "--strict", "src/bad.tr"])
+            !p.cmd_no_home(&["verify", "--strict", "src/bad.tr"])
                 .status
                 .success(),
             "expected Tier 0 strict verification failure for:\n{bad_src}"

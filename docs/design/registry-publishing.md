@@ -95,7 +95,7 @@ Because an external index repository cannot query write-permission lists on arbi
 - **Archive format:** Uncompressed POSIX ustar (`<name>-<version>.tar`) generated in-tree with sorted entries under `<name>-<version>/`, normalized modes (`0644`/`0755`), `uid`/`gid` `0`, empty owner names, `mtime` `0`, and regular files/directories only. Identical source trees produce byte-identical archives across hosts.
 - **Strict allowlist:** Includes only the rewritten `trout.toml`, `.tr` files covered by the source tree hash, and top-level `README*`, `LICENSE*`, `NOTICE*`, and `CHANGELOG*`. Symlinks, path escapes, case-folding collisions, and archives exceeding 64 MiB are rejected (`E0519`).
 - **Manifest rewriting:** Workspace-inherited and path dependencies carrying a version are rewritten to registry dependencies; machine-local `path`-only and `git` dependencies (including dev-dependencies) and `[workspace]` tables are rejected at publish/admission time (`E0520`).
-- **Toolchain pinning:** `trout-index` pins the Trout toolchain version/commit and `cvc5` verifier profile in `toolchain.txt`. Admission requires the release record's `toolchain` and `verifier_profile` to match the pinned values so derived hashes and proof counts are reproducible.
+- **Toolchain pinning:** `trout-index` pins the Trout toolchain version/commit and verifier profile (`tier0;<policy>`) in `toolchain.txt`. Admission requires the release record's `toolchain` and `verifier_profile` to match the pinned values so derived hashes and proof counts are reproducible.
 
 ## Operator Tooling (`trout registry`)
 

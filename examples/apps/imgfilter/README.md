@@ -10,7 +10,7 @@ A standalone Trout starter application that reads, filters, and writes Netpbm PP
 - `src/main.tr` — CLI entry point (`std::cli`, `std::fs`, `std::bytes`, `std::fmt`, `std::io`), zero-arg demo mode, and `@sim_test` virtual-FS round-trip test
 - `sample/tiny.ppm` — 4x4 sample RGB `P3` image
 
-## Formally Verified Contracts (Tier 0, no `cvc5` required)
+## Formally Verified Contracts (Tier 0)
 
 All obligations are proved directly by `trout-kernel` on Tier 0 (`0 unknown`, `0 refuted`):
 
