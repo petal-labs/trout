@@ -35,9 +35,9 @@ const PLAIN_SRC: &str = "pub fn f() -> i64 {\n    1\n}\n";
 const NET_SRC: &str = "pub fn f() -> i64 ! Net {\n    1\n}\n";
 /// A contract the local verifier refutes in Tier 0 (a validated counterexample).
 const REFUTED_SRC: &str = "pub fn f() -> i64\n  ens ret >= 2\n{\n    1\n}\n";
-/// A contract Tier 0 proves: one obligation, proven without cvc5.
+/// A contract Tier 0 proves: one obligation.
 const PROVEN_SRC: &str = "pub fn f() -> i64\n  ens ret >= 1\n{\n    1\n}\n";
-/// A nonlinear contract Tier 0 cannot decide: it needs Tier 1 (cvc5).
+/// A nonlinear contract Tier 0 cannot decide: its obligation stays `unknown`.
 const NONLINEAR_SRC: &str = "pub fn f(x: i64, y: i64) -> i64\n  req x >= 1 && x <= 1000 && y >= 1 && y <= 1000\n  ens ret >= x\n{\n    x * y\n}\n";
 
 fn trout_bin() -> &'static str {
@@ -887,35 +887,17 @@ fn add_verified_package_writes_manifest_and_lock() {
     );
 }
 
-/// Whether the `trout` binary finds a cvc5 under `envs`.
-fn cvc5_found(envs: &[(&str, &Path)]) -> bool {
-    let out = Command::new(trout_bin())
-        .args(["doctor", "--json"])
-        .envs(envs.iter().copied())
-        .output()
-        .expect("run trout doctor");
-    let doc = parse_json(&String::from_utf8_lossy(&out.stdout)).expect("doctor JSON");
-    json_obj_get(&doc, "cvc5")
-        .and_then(|c| json_obj_get(c, "available"))
-        .and_then(json_bool)
-        .expect("doctor reports cvc5.available")
-}
-
+/// An obligation Tier 0 cannot decide is refused with E0177 like any other non-proven
+/// obligation; acceptance never points at an external solver.
 #[test]
-fn add_without_cvc5_when_needed_fails() {
-    if skip_in_release("add_without_cvc5_when_needed_fails") {
+fn add_refuses_an_obligation_tier0_cannot_decide() {
+    if skip_in_release("add_refuses_an_obligation_tier0_cannot_decide") {
         return;
     }
-    let base = fresh_dir("add-nocvc5");
+    let base = fresh_dir("add-undecided");
     let home = base.join("home");
     fs::create_dir_all(&home).unwrap();
-    let envs: [(&str, &Path); 2] = [("TROUT_CVC5", Path::new("/nonexistent")), ("HOME", &home)];
-    if cvc5_found(&envs) {
-        eprintln!(
-            "SKIPPED add_without_cvc5_when_needed_fails: a cvc5 is installed on PATH, so no obligation can be made to need a missing cvc5"
-        );
-        return;
-    }
+    let envs: [(&str, &Path); 1] = [("HOME", &home)];
     let mut f = fixture();
     publish(&mut f, "trout-http", "0.3.0", NONLINEAR_SRC, &[]);
     let reg = write_registry(&f, &base);
@@ -932,16 +914,18 @@ fn add_without_cvc5_when_needed_fails() {
         &envs,
     );
     let err = stderr(&out);
-    assert!(!out.status.success(), "accepted without cvc5");
-    assert!(err.contains("E0178"), "{err}");
     assert!(
-        err.contains("cvc5 not found (TROUT_CVC5, ~/.trout/bin, PATH); run `trout setup cvc5`"),
+        !out.status.success(),
+        "an undecided obligation was accepted"
+    );
+    assert!(err.contains("E0177"), "{err}");
+    assert!(err.contains("is unknown"), "{err}");
+    assert!(
+        err.contains("registry package `trout-http` failed local verification"),
         "{err}"
     );
-    assert!(
-        err.contains("required to verify registry package `trout-http`"),
-        "{err}"
-    );
+    assert!(!err.contains("E0178"), "{err}");
+    assert!(!err.contains("cvc5"), "{err}");
     assert!(!err.contains("warning"), "{err}");
     assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
     assert!(!lock_path(&manifest).exists(), "trout.lock written");
@@ -1501,8 +1485,8 @@ fn add_accepts_a_package_with_private_tests() {
     assert!(lock.contains(&record_sha), "{lock}");
 }
 
-/// An `unknown` obligation (here deterministic: a solver budget of 0, with or without
-/// cvc5) refuses acceptance with E0177, as a refuted one does.
+/// An `unknown` obligation (here deterministic: a solver budget of 0) refuses acceptance
+/// with E0177, as a refuted one does.
 #[test]
 fn add_refuses_an_unknown_obligation() {
     if skip_in_release("add_refuses_an_unknown_obligation") {

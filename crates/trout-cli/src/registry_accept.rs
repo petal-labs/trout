@@ -14,10 +14,8 @@ use trout_check::pkg::{
 };
 use trout_check::{CheckOptions, ManifestError};
 use trout_db::TroutDb;
-use trout_kernel::ProofStatus;
 use trout_syntax::ast::{Attr, ImplMemberKind, SourceFile, SpecMemberKind, TopItemKind};
-use trout_verify::smt::cvc5_available;
-use trout_verify::{ObligationResult, VerificationReport};
+use trout_verify::VerificationReport;
 
 /// An accepted resolution and the `trout.lock` it replaces, if there was one.
 pub(crate) struct Accepted {
@@ -195,9 +193,7 @@ fn ensure_none_pending(pending: &BTreeSet<&str>) -> Result<(), ManifestError> {
 }
 
 /// Runs the local verifier over `db` and fails unless every obligation-bearing function of
-/// the registry packages `pkgs` has a proven report. Shipped proofs of registry packages
-/// (`proofs/*.alethe`) are never used: `TroutDb` leaves their roots out of bundle checking
-/// (`trout_db::bundle_package_roots`).
+/// the registry packages `pkgs` has a proven report.
 fn verify_registry_packages(
     db: &mut TroutDb,
     pkgs: &BTreeSet<&str>,
@@ -522,9 +518,7 @@ fn not_verified(owner: &SymbolOwner, why: &str) -> ManifestError {
     }
 }
 
-/// The failure for a non-proven report: the cvc5-missing diagnostic (E0178) when Tier 0
-/// left the obligation undecided and no cvc5 is installed, otherwise E0177. Both name the
-/// package, module, symbol and obligation.
+/// E0177 for a non-proven report, naming the package, module, symbol and obligation.
 fn obligation_failure(owner: &SymbolOwner, report: &VerificationReport) -> ManifestError {
     let obligation = report.obligations.iter().find(|o| !o.status.is_proven());
     let (code, kind, message, status) = match obligation {
@@ -536,15 +530,6 @@ fn obligation_failure(owner: &SymbolOwner, report: &VerificationReport) -> Manif
         module,
         symbol,
     } = owner;
-    if obligation.is_some_and(needs_tier1) && !cvc5_available() {
-        return ManifestError {
-            code: "E0178",
-            message: format!(
-                "{}: required to verify registry package `{package}` (module `{module}`, symbol `{symbol}`, obligation {code} ({kind}))",
-                crate::publish_cmd::CVC5_MISSING
-            ),
-        };
-    }
     let detail = if message.is_empty() {
         String::new()
     } else {
@@ -557,11 +542,6 @@ fn obligation_failure(owner: &SymbolOwner, report: &VerificationReport) -> Manif
             status.tag()
         ),
     }
-}
-
-/// An obligation that Tier 0 left undecided and only Tier 1 (cvc5) can decide.
-fn needs_tier1(ob: &ObligationResult) -> bool {
-    ob.code == "V0402" && matches!(ob.status, ProofStatus::Unknown { .. })
 }
 
 /// The canonical `trout.toml` path a pending edit of `manifest_path` replaces, for
@@ -629,7 +609,7 @@ fn commit_two(
 mod tests {
     use super::*;
     use trout_check::pkg::qualified_pkg_symbol;
-    use trout_kernel::{ProofTier, ValidatedCounterexample};
+    use trout_kernel::{ProofStatus, ProofTier, ValidatedCounterexample};
     use trout_syntax::parse_source;
 
     fn file(pkg: Option<&str>, src: &str) -> SourceFile {

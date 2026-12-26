@@ -79,29 +79,6 @@ fn json_of(out: &Output) -> JsonVal {
     })
 }
 
-/// Whether the verify gate can pass here: it needs a working cvc5 for the verifier profile.
-fn cvc5_available() -> bool {
-    let out = Command::new(trout_bin())
-        .args(["doctor", "--json"])
-        .output()
-        .expect("run trout doctor");
-    let doc = parse_json(&String::from_utf8_lossy(&out.stdout)).expect("doctor JSON");
-    json_obj_get(&doc, "cvc5")
-        .and_then(|c| json_obj_get(c, "available"))
-        .and_then(json_bool)
-        .unwrap_or(false)
-}
-
-fn skip_without_cvc5(test: &str) -> bool {
-    if cvc5_available() {
-        return false;
-    }
-    eprintln!(
-        "SKIPPED {test}: cvc5 is not installed, so the verify gate cannot pass (run `trout setup cvc5`)"
-    );
-    true
-}
-
 fn gate(report: &JsonVal, name: &str) -> Option<bool> {
     json_obj_get(report, "gates")
         .and_then(|g| json_obj_get(g, name))
@@ -110,9 +87,6 @@ fn gate(report: &JsonVal, name: &str) -> Option<bool> {
 
 #[test]
 fn dry_run_text_lists_files_and_gates() {
-    if skip_without_cvc5("dry_run_text_lists_files_and_gates") {
-        return;
-    }
     let dir = package("text");
     let out = publish(&dir, &["--dry-run"]);
     let text = stdout(&out);
@@ -195,18 +169,6 @@ fn dry_run_json_fields() {
     assert_eq!(gate(&report, "check"), Some(true));
     assert_eq!(gate(&report, "test"), Some(true));
 
-    if skip_without_cvc5("dry_run_json_fields (passing-verify part)") {
-        // Without cvc5 the verifier profile cannot be derived: a failed verify gate, no
-        // record, a clear error and a failing exit code.
-        assert_eq!(out.status.code(), Some(1));
-        assert_eq!(gate(&report, "verify"), Some(false));
-        assert!(matches!(
-            json_obj_get(&report, "record"),
-            Some(JsonVal::Null)
-        ));
-        assert!(stdout(&out).contains("cvc5"), "{}", stdout(&out));
-        return;
-    }
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(gate(&report, "verify"), Some(true));
     let record = json_obj_get(&report, "record").unwrap();
@@ -222,8 +184,8 @@ fn dry_run_json_fields() {
     let profile = json_obj_get(record, "verifier_profile")
         .and_then(json_str)
         .unwrap();
-    assert!(profile.starts_with("cvc5 "), "{profile}");
-    assert!(profile.contains(";rlimit="), "{profile}");
+    assert!(profile.starts_with("tier0;"), "{profile}");
+    assert!(profile.contains("rlimit="), "{profile}");
     assert!(matches!(
         json_obj_get(record, "proof_manifest"),
         Some(JsonVal::Null)
@@ -265,10 +227,6 @@ fn dry_run_out_dir_is_reproducible() {
     assert!(out_b.join("report.json").is_file());
 
     let record = "pub-demo-0.1.0.record.json";
-    if skip_without_cvc5("dry_run_out_dir_is_reproducible (record part)") {
-        assert!(!out_a.join(record).exists(), "no record when gates fail");
-        return;
-    }
     assert!(ra.status.success(), "{}", stderr(&ra));
     assert!(rb.status.success(), "{}", stderr(&rb));
     let rec_a = fs::read(out_a.join(record)).unwrap();
@@ -359,9 +317,6 @@ fn int_field(v: &JsonVal, key: &str) -> i128 {
 
 #[test]
 fn trusted_extern_is_listed_as_ffi() {
-    if skip_without_cvc5("trusted_extern_is_listed_as_ffi") {
-        return;
-    }
     let dir = package_with(
         "trusted-extern",
         "\n[trust]\npackages = [\"trust-demo\"]\n",
@@ -399,9 +354,6 @@ pub fn add(a: i64, b: i64) -> i64 {
 
 #[test]
 fn unverified_function_counts_as_trusted_exemption() {
-    if skip_without_cvc5("unverified_function_counts_as_trusted_exemption") {
-        return;
-    }
     let dir = package_with("unverified", "", UNVERIFIED_LIB);
     let dist = dir.parent().unwrap().join("dist");
     let out = publish(&dir, &["--dry-run", "--out", dist.to_str().unwrap()]);
@@ -416,9 +368,6 @@ fn unverified_function_counts_as_trusted_exemption() {
 
 #[test]
 fn test_only_effects_are_not_published() {
-    if skip_without_cvc5("test_only_effects_are_not_published") {
-        return;
-    }
     let dir = package_with("test-effects", "", UNVERIFIED_LIB);
     let out = publish(&dir, &["--dry-run", "--json"]);
     assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
@@ -442,9 +391,6 @@ fn add_unreachable(dir: &Path, src: &str) {
 
 #[test]
 fn unreachable_test_file_does_not_refuse() {
-    if skip_without_cvc5("unreachable_test_file_does_not_refuse") {
-        return;
-    }
     let dir = package_with("unreachable-test", "", UNVERIFIED_LIB);
     add_unreachable(&dir, "@test\nfn orphan() ! Net {\n    assert(1 == 1)\n}\n");
     let out = publish(&dir, &["--dry-run", "--json"]);
@@ -468,9 +414,6 @@ fn unreachable_test_file_does_not_refuse() {
 
 #[test]
 fn test_name_collision_fails_summary() {
-    if skip_without_cvc5("test_name_collision_fails_summary") {
-        return;
-    }
     let dir = package_with(
         "test-collision",
         "",
@@ -531,9 +474,6 @@ fn adds() {
 
 #[test]
 fn methods_sharing_a_name_both_contribute_effects() {
-    if skip_without_cvc5("methods_sharing_a_name_both_contribute_effects") {
-        return;
-    }
     let dir = package_with("impl-effects", "", IMPLS_LIB);
     let out = publish(&dir, &["--dry-run", "--json"]);
     assert!(out.status.success(), "{}\n{}", stdout(&out), stderr(&out));
@@ -547,9 +487,6 @@ fn methods_sharing_a_name_both_contribute_effects() {
 
 #[test]
 fn own_unverified_method_is_listed_and_exempted() {
-    if skip_without_cvc5("own_unverified_method_is_listed_and_exempted") {
-        return;
-    }
     let dir = package_with("impl-unverified", "", IMPLS_LIB);
     let dist = dir.parent().unwrap().join("dist");
     let out = publish(&dir, &["--dry-run", "--out", dist.to_str().unwrap()]);
@@ -569,9 +506,6 @@ fn own_unverified_method_is_listed_and_exempted() {
 /// this package's own and must be counted: ownership comes from the checker, not the name.
 #[test]
 fn own_extern_with_package_like_name_is_counted() {
-    if skip_without_cvc5("own_extern_with_package_like_name_is_counted") {
-        return;
-    }
     let dir = package_with(
         "package-like-extern",
         "\n[trust]\npackages = [\"trust-demo\"]\n",
@@ -622,9 +556,6 @@ fn adds() {
 /// accepts only ambient names in `effects`, so they must not reach the record.
 #[test]
 fn non_ambient_effects_are_not_published() {
-    if skip_without_cvc5("non_ambient_effects_are_not_published") {
-        return;
-    }
     let dir = package_with("non-ambient-effects", "", NON_AMBIENT_LIB);
     let dist = dir.parent().unwrap().join("dist");
     let out = publish(&dir, &["--dry-run", "--out", dist.to_str().unwrap()]);
@@ -1096,6 +1027,127 @@ fn package_in_subdir(label: &str) -> (PathBuf, PathBuf) {
     copy_tree(&fixture_dir(), &pkg);
     git(&repo, &["init", "-q"]);
     (repo, pkg)
+}
+
+/// The `run:` blocks of every "Read the toolchain pin" step in the workflow template,
+/// dedented.
+fn pin_step_scripts() -> Vec<String> {
+    let text = template();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut scripts = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() != "- name: Read the toolchain pin" {
+            i += 1;
+            continue;
+        }
+        let run = (i + 1..lines.len())
+            .find(|&j| lines[j].trim() == "run: |")
+            .expect("the pin step has a `run: |` block");
+        let run_indent = lines[run].len() - lines[run].trim_start().len();
+        let mut body = Vec::new();
+        let mut j = run + 1;
+        while j < lines.len() {
+            let line = lines[j];
+            let indent = line.len() - line.trim_start().len();
+            if !line.trim().is_empty() && indent <= run_indent {
+                break;
+            }
+            body.push(line);
+            j += 1;
+        }
+        let strip = body
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start().len())
+            .min()
+            .unwrap_or(0);
+        let script: Vec<&str> = body
+            .iter()
+            .map(|l| if l.len() >= strip { &l[strip..] } else { "" })
+            .collect();
+        scripts.push(script.join("\n"));
+        i = j;
+    }
+    scripts
+}
+
+/// Runs one pin-step script with `curl` stubbed to serve `toolchain` as `toolchain.txt`.
+fn run_pin_step(dir: &Path, script: &str, toolchain: &str) -> Output {
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let served = dir.join("served-toolchain.txt");
+    fs::write(&served, toolchain).unwrap();
+    let curl = bin.join("curl");
+    fs::write(
+        &curl,
+        "#!/bin/sh\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=$2; shift; fi\n  shift\ndone\ncp \"$SERVED\" \"$out\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let runner_temp = dir.join("runner-temp");
+    fs::create_dir_all(&runner_temp).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    Command::new("bash")
+        .args(["-e", "-c", script])
+        .env("PATH", path)
+        .env("SERVED", &served)
+        .env("RUNNER_TEMP", &runner_temp)
+        .env("GITHUB_OUTPUT", dir.join("github-output"))
+        .env("TROUT_INDEX", "https://example.invalid/trout-index")
+        .output()
+        .expect("run bash")
+}
+
+#[test]
+fn publish_template_accepts_toolchain_without_cvc5() {
+    let text = template();
+    assert!(!text.contains("install-cvc5"), "the template installs cvc5");
+    assert!(!text.contains("cvc5 --version"), "the template checks cvc5");
+
+    let scripts = pin_step_scripts();
+    assert_eq!(scripts.len(), 2, "expected a pin step in gate and in sign");
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let base = scratch("pin-step");
+    for (n, script) in scripts.iter().enumerate() {
+        for (label, toolchain, ok) in [
+            ("bare", format!("trout_commit={commit}\n"), true),
+            (
+                "with-cvc5",
+                format!("trout_commit={commit}\ncvc5=1.3.2\n"),
+                true,
+            ),
+            ("no-commit", "cvc5=1.3.2\n".to_string(), false),
+            ("short-commit", "trout_commit=0123abc\n".to_string(), false),
+        ] {
+            let dir = base.join(format!("{n}-{label}"));
+            fs::create_dir_all(&dir).unwrap();
+            let out = run_pin_step(&dir, script, &toolchain);
+            assert_eq!(
+                out.status.success(),
+                ok,
+                "pin step {n} on {label}: {}{}",
+                stdout(&out),
+                stderr(&out)
+            );
+            if ok {
+                let outputs = fs::read_to_string(dir.join("github-output")).unwrap();
+                assert!(
+                    outputs.lines().any(|l| l == format!("commit={commit}")),
+                    "pin step {n} on {label} wrote {outputs:?}"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
@@ -1861,57 +1913,6 @@ mod admission {
         fs::remove_dir_all(&s.base).unwrap();
     }
 
-    /// A cvc5 whose version cannot be read means this build cannot produce the pinned
-    /// verifier profile: the static gate could not decide.
-    #[test]
-    fn admit_exits_3_when_the_toolchain_pin_is_unsatisfiable() {
-        if skip_without_cvc5("admit_exits_3_when_the_toolchain_pin_is_unsatisfiable") {
-            return;
-        }
-        let mut s = Setup::new("admit-no-pin");
-        s.register("pub-demo", REPO);
-        let (record, archive) = dry_run_release(&s);
-        let files = s.sign(&s.base.join("rel"), &record, &archive, "v0.1.0");
-        let stub = s.base.join("cvc5-garbled");
-        fs::write(&stub, "#!/bin/sh\necho 'not a cvc5 banner'\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let out = Command::new(trout_bin())
-            .args([
-                "registry",
-                "admit",
-                "--feed",
-                s.feed.to_str().unwrap(),
-                "--registrations",
-                s.regs.to_str().unwrap(),
-                "--record",
-                &files[0],
-                "--bundle",
-                &files[1],
-                "--archive",
-                &files[2],
-                "--tag",
-                "v0.1.0",
-                "--gates",
-                "static",
-            ])
-            .env("TROUT_CVC5", &stub)
-            .current_dir(&s.base)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
-        assert_eq!(verdict_str(&out, "status"), "error");
-        assert!(
-            verdict_errors(&out).contains("cvc5"),
-            "{}",
-            verdict_errors(&out)
-        );
-        fs::remove_dir_all(&s.base).unwrap();
-    }
-
     /// Runs `trout publish --dry-run --out dist` on the fixture package; returns the record
     /// and archive bytes.
     fn dry_run_release(s: &Setup) -> (Vec<u8>, Vec<u8>) {
@@ -1928,9 +1929,6 @@ mod admission {
 
     #[test]
     fn admit_accepts_dry_run_release() {
-        if skip_without_cvc5("admit_accepts_dry_run_release") {
-            return;
-        }
         let mut s = Setup::new("admit-ok");
         s.register("pub-demo", REPO);
         let (record, archive) = dry_run_release(&s);
@@ -1971,9 +1969,6 @@ mod admission {
     /// workflow, and must be rejected.
     #[test]
     fn rejects_record_summary_mismatch() {
-        if skip_without_cvc5("rejects_record_summary_mismatch") {
-            return;
-        }
         let mut s = Setup::new("admit-mismatch");
         s.register("pub-demo", REPO);
         let (record_bytes, archive) = dry_run_release(&s);
@@ -2304,9 +2299,6 @@ mod admission {
 
     #[test]
     fn local_publish_end_to_end() {
-        if skip_without_cvc5("local_publish_end_to_end") {
-            return;
-        }
         let mut s = Setup::new("e2e");
         let feed = s.feed.to_str().unwrap().to_string();
         let regs = s.regs.to_str().unwrap().to_string();
@@ -3035,9 +3027,7 @@ mod admission {
 
     #[test]
     fn dry_run_with_registry_dep_passes() {
-        if skip_in_release("dry_run_with_registry_dep_passes")
-            || skip_without_cvc5("dry_run_with_registry_dep_passes")
-        {
+        if skip_in_release("dry_run_with_registry_dep_passes") {
             return;
         }
         let d = dep_setup("dep-dry-run", Leaf::Admitted, LEAF_SRC, &[]);
@@ -3055,9 +3045,7 @@ mod admission {
 
     #[test]
     fn record_lists_registry_dependency() {
-        if skip_in_release("record_lists_registry_dependency")
-            || skip_without_cvc5("record_lists_registry_dependency")
-        {
+        if skip_in_release("record_lists_registry_dependency") {
             return;
         }
         let d = dep_setup("dep-record", Leaf::Admitted, LEAF_SRC, &[]);
@@ -3140,9 +3128,7 @@ mod admission {
 
     #[test]
     fn admit_b_after_c_admitted() {
-        if skip_in_release("admit_b_after_c_admitted")
-            || skip_without_cvc5("admit_b_after_c_admitted")
-        {
+        if skip_in_release("admit_b_after_c_admitted") {
             return;
         }
         let mut d = dep_setup("dep-admit", Leaf::Admitted, LEAF_SRC, &[]);
@@ -3170,9 +3156,7 @@ mod admission {
 
     #[test]
     fn admit_b_rejected_while_c_missing() {
-        if skip_in_release("admit_b_rejected_while_c_missing")
-            || skip_without_cvc5("admit_b_rejected_while_c_missing")
-        {
+        if skip_in_release("admit_b_rejected_while_c_missing") {
             return;
         }
         let mut d = dep_setup("dep-missing", Leaf::Missing, LEAF_SRC, &[]);
@@ -3183,9 +3167,7 @@ mod admission {
 
     #[test]
     fn admit_b_rejected_when_c_only_yanked() {
-        if skip_in_release("admit_b_rejected_when_c_only_yanked")
-            || skip_without_cvc5("admit_b_rejected_when_c_only_yanked")
-        {
+        if skip_in_release("admit_b_rejected_when_c_only_yanked") {
             return;
         }
         let mut d = dep_setup("dep-yanked", Leaf::YankedOnly, LEAF_SRC, &[]);
@@ -3201,9 +3183,7 @@ mod admission {
 
     #[test]
     fn admit_b_rejected_when_c_revoked() {
-        if skip_in_release("admit_b_rejected_when_c_revoked")
-            || skip_without_cvc5("admit_b_rejected_when_c_revoked")
-        {
+        if skip_in_release("admit_b_rejected_when_c_revoked") {
             return;
         }
         let mut d = dep_setup("dep-revoked", Leaf::Revoked, LEAF_SRC, &[]);
@@ -3221,9 +3201,7 @@ mod admission {
     /// anchor) is not the release's fault: exit 3, `status: error`.
     #[test]
     fn admit_exits_3_when_dependency_resolution_cannot_decide() {
-        if skip_in_release("admit_exits_3_when_dependency_resolution_cannot_decide")
-            || skip_without_cvc5("admit_exits_3_when_dependency_resolution_cannot_decide")
-        {
+        if skip_in_release("admit_exits_3_when_dependency_resolution_cannot_decide") {
             return;
         }
         let mut d = dep_setup("dep-undecided", Leaf::Admitted, LEAF_SRC, &[]);
@@ -3267,7 +3245,7 @@ mod admission {
     /// never used, and the configured cache is left byte for byte as it was.
     #[test]
     fn admit_uses_no_network() {
-        if skip_in_release("admit_uses_no_network") || skip_without_cvc5("admit_uses_no_network") {
+        if skip_in_release("admit_uses_no_network") {
             return;
         }
         let mut d = dep_setup("dep-no-network", Leaf::Admitted, LEAF_SRC, &[]);
@@ -3336,9 +3314,7 @@ mod admission {
     /// A record whose `dependencies` disagree with the archive manifest is rejected (E0520).
     #[test]
     fn admit_rejects_record_dependencies_unlike_the_archive() {
-        if skip_in_release("admit_rejects_record_dependencies_unlike_the_archive")
-            || skip_without_cvc5("admit_rejects_record_dependencies_unlike_the_archive")
-        {
+        if skip_in_release("admit_rejects_record_dependencies_unlike_the_archive") {
             return;
         }
         let mut d = dep_setup("dep-edges", Leaf::Admitted, LEAF_SRC, &[]);
@@ -3359,9 +3335,7 @@ mod admission {
     /// problem, not the release's: exit 3.
     #[test]
     fn admit_exits_3_when_the_feed_is_stale() {
-        if skip_in_release("admit_exits_3_when_the_feed_is_stale")
-            || skip_without_cvc5("admit_exits_3_when_the_feed_is_stale")
-        {
+        if skip_in_release("admit_exits_3_when_the_feed_is_stale") {
             return;
         }
         let mut d = dep_setup("dep-stale", Leaf::Expired, LEAF_SRC, &[]);
@@ -3390,9 +3364,7 @@ mod admission {
     /// and from the configured origin (with an empty cache) in a dry run.
     #[test]
     fn registry_dev_dependency_reaches_the_test_gate() {
-        if skip_in_release("registry_dev_dependency_reaches_the_test_gate")
-            || skip_without_cvc5("registry_dev_dependency_reaches_the_test_gate")
-        {
+        if skip_in_release("registry_dev_dependency_reaches_the_test_gate") {
             return;
         }
         let mut d = dep_setup("dep-dev", Leaf::Admitted, LEAF_SRC, &[]);
@@ -3457,9 +3429,6 @@ fn assert_own_surface_matches_publish(dir: &Path) {
 
 #[test]
 fn own_surface_matches_publish_summary() {
-    if skip_without_cvc5("own_surface_matches_publish_summary") {
-        return;
-    }
     assert_own_surface_matches_publish(&package("surface-plain"));
     assert_own_surface_matches_publish(&package_with(
         "surface-trusted-extern",

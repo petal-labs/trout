@@ -191,7 +191,7 @@ fn read_bounded(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-/// HTTPS-only transport using the system `curl`, matching `trout setup cvc5`.
+/// HTTPS-only transport using the system `curl`.
 #[derive(Debug, Clone)]
 pub struct CurlTransport {
     base_url: String,

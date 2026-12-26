@@ -141,101 +141,77 @@ fn trout_doctor_json_reports_toolchain_runtime_compiler_and_thinlto() {
     let cc = json_obj_get(&doc, "c_compiler").unwrap();
     assert_eq!(json_obj_get(cc, "ok").and_then(json_bool), Some(true));
     assert!(json_obj_get(&doc, "thin_lto").is_some());
-    let cvc5 = json_obj_get(&doc, "cvc5").unwrap();
-    assert_eq!(
-        json_obj_get(cvc5, "pinned_version").and_then(json_str),
-        Some("1.3.2")
-    );
+}
+
+/// Collects the object keys at every depth of `v` that mention `needle`.
+fn keys_containing(v: &JsonVal, needle: &str, out: &mut Vec<String>) {
+    match v {
+        JsonVal::Object(map) => {
+            for (k, child) in map {
+                if k.contains(needle) {
+                    out.push(k.clone());
+                }
+                keys_containing(child, needle, out);
+            }
+        }
+        JsonVal::Array(items) => {
+            for child in items {
+                keys_containing(child, needle, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[test]
-fn trout_setup_cvc5_rejects_tampered_archive_and_handles_idempotent_install() {
-    let tmp = std::env::temp_dir().join(format!("trout_setup_cvc5_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
+fn setup_cvc5_is_an_unknown_component() {
+    let home = std::env::temp_dir().join(format!("trout_setup_no_cvc5_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
 
-    // 1. Tampered local archive MUST be rejected by strict SHA-256 verification!
-    let bad_zip = tmp.join("tampered.zip");
-    std::fs::write(&bad_zip, b"not a genuine cvc5 release archive").unwrap();
-    let install_dir = tmp.join("bin");
-
-    let bad_out = Command::new(trout_bin())
-        .args(["setup", "cvc5", "--dir"])
-        .arg(&install_dir)
-        .args(["--archive"])
-        .arg(&bad_zip)
+    let out = Command::new(trout_bin())
+        .args(["setup", "cvc5"])
+        .env("HOME", &home)
+        .env_remove("TROUT_HOME")
         .output()
-        .expect("run trout setup cvc5 with tampered archive");
+        .expect("run trout setup cvc5");
+    assert!(!out.status.success(), "`trout setup cvc5` must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !bad_out.status.success(),
-        "tampered cvc5 archive MUST fail SHA-256 check"
-    );
-    let stderr = String::from_utf8_lossy(&bad_out.stderr);
-    assert!(
-        stderr.contains("SHA-256 mismatch"),
-        "expected SHA-256 mismatch message, got: {stderr}"
+        stderr.contains("unknown setup component"),
+        "expected an unknown-component error, got: {stderr}"
     );
     assert!(
-        !install_dir.join("cvc5").exists(),
-        "tampered binary must never be installed"
+        stderr.contains("sysroot"),
+        "expected the error to list `sysroot`, got: {stderr}"
+    );
+    assert!(
+        !home.join(".trout").join("bin").exists(),
+        "`trout setup cvc5` must not create ~/.trout/bin"
     );
 
-    // 2. If pinned cvc5 1.3.2 is already placed in `--dir`, setup reports `already_installed: true`
-    //    and `trout doctor --json` picks it up via `TROUT_CVC5`.
-    std::fs::create_dir_all(&install_dir).unwrap();
-    let stub = install_dir.join("cvc5");
-    std::fs::write(
-        &stub,
-        "#!/bin/sh\necho 'This is cvc5 version 1.3.2 [stub]'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
-    }
+    let _ = std::fs::remove_dir_all(&home);
+}
 
-    let ok_out = Command::new(trout_bin())
-        .args(["setup", "cvc5", "--dir"])
-        .arg(&install_dir)
-        .arg("--json")
+#[test]
+fn doctor_json_has_no_cvc5() {
+    let out = Command::new(trout_bin())
+        .args(["doctor", "--json"])
         .output()
-        .expect("run idempotent trout setup cvc5");
-    assert!(
-        ok_out.status.success(),
-        "expected idempotent setup success: {}",
-        String::from_utf8_lossy(&ok_out.stderr)
-    );
-    let parsed = parse_json(std::str::from_utf8(&ok_out.stdout).unwrap()).unwrap();
-    assert_eq!(json_obj_get(&parsed, "ok").and_then(json_bool), Some(true));
-    assert_eq!(
-        json_obj_get(&parsed, "already_installed").and_then(json_bool),
-        Some(true)
-    );
+        .expect("run trout doctor --json");
+    let doc = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+    let mut hits = Vec::new();
+    keys_containing(&doc, "cvc5", &mut hits);
+    assert!(hits.is_empty(), "doctor JSON still has cvc5 keys: {hits:?}");
 
-    // Verify `TROUT_CVC5` auto-detection in `trout doctor --json`
-    let doc_out = Command::new(trout_bin())
-        .args(["doctor", "--json", "--require-cvc5"])
-        .env("TROUT_CVC5", &stub)
+    let flag = Command::new(trout_bin())
+        .args(["doctor", "--require-cvc5"])
         .output()
-        .expect("run trout doctor with TROUT_CVC5");
-    assert!(doc_out.status.success());
-    let doc_json = parse_json(std::str::from_utf8(&doc_out.stdout).unwrap()).unwrap();
-    let cvc5 = json_obj_get(&doc_json, "cvc5").unwrap();
-    assert_eq!(
-        json_obj_get(cvc5, "available").and_then(json_bool),
-        Some(true)
+        .expect("run trout doctor --require-cvc5");
+    assert!(!flag.status.success(), "`--require-cvc5` must be rejected");
+    assert!(
+        String::from_utf8_lossy(&flag.stderr).contains("unknown `trout doctor` flag"),
+        "{}",
+        String::from_utf8_lossy(&flag.stderr)
     );
-    assert_eq!(
-        json_obj_get(cvc5, "source").and_then(json_str),
-        Some("TROUT_CVC5")
-    );
-    assert_eq!(
-        json_obj_get(cvc5, "matches_pinned").and_then(json_bool),
-        Some(true)
-    );
-
-    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -58,13 +58,11 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 \
             "$TROUT_INDEX/toolchain.txt" -o "$RUNNER_TEMP/toolchain.txt"
           commit=$(sed -n 's/^trout_commit=//p' "$RUNNER_TEMP/toolchain.txt")
-          cvc5=$(sed -n 's/^cvc5=//p' "$RUNNER_TEMP/toolchain.txt")
-          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$cvc5" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::toolchain.txt must name one trout_commit and one cvc5 version"
+          if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::toolchain.txt must name one trout_commit"
             exit 1
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          echo "cvc5=$cvc5" >> "$GITHUB_OUTPUT"
 
       - name: Check out the package
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,20 +118,6 @@ jobs:
             exit 1
           fi
           echo "$HOME/.trout-pinned/bin" >> "$GITHUB_PATH"
-
-      - name: Install the pinned cvc5
-        run: bash trout-src/ci/install-cvc5.sh
-
-      - name: Check the cvc5 version
-        env:
-          CVC5: ${{ steps.pin.outputs.cvc5 }}
-        run: |
-          banner=$(cvc5 --version)
-          banner=${banner%%$'\n'*}
-          if [[ "$banner" != *"version $CVC5 "* ]]; then
-            echo "::error::installed cvc5 does not match the pinned version"
-            exit 1
-          fi
 
       - name: Check the tag matches the manifest version
         working-directory: package
