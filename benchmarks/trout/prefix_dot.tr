@@ -1,0 +1,36 @@
+fn prefix_dot(n: i64, rounds: i64) -> i64 ! Mem {
+    pool p = StackPool::virtual(n * 24 + 4096)
+    let mut xs = match p.try_alloc_slice[i64](n, 0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    let mut ys = match p.try_alloc_slice[i64](n, 0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    let mut ps = match p.try_alloc_slice[i64](n, 0) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    }
+    for i in 0..n {
+        xs[i] = (i * 3 + 7) % 97
+        ys[i] = (i * 5 + 11) % 89
+    }
+    let mut acc: i64 = 0
+    for round in 0..rounds {
+        let mut running: i64 = round
+        let mut dot: i64 = 0
+        for i in 0..n {
+            running += xs[i]
+            ps[i] = running
+            dot += xs[i] * ys[i] + round
+        }
+        acc += (dot % 1000003) + (ps[n - 1] % 1000003)
+    }
+    acc
+}
+
+pub fn main() -> i64 ! IO, Mem {
+    println(prefix_dot(1000000, 25))
+    0
+}

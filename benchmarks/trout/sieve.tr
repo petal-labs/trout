@@ -1,0 +1,40 @@
+fn run_sieve(limit: i64) -> i64 ! Mem {
+    pool p = StackPool::virtual(limit + 4096)
+    let mut is_prime = match Bytes::try_alloc(mut p, limit + 1, 1) {
+        Ok(b) => b,
+        Err(_) => return -1,
+    }
+    is_prime[0] = 0 as u8
+    is_prime[1] = 0 as u8
+    let mut cand: i64 = 2
+    while cand * cand <= limit {
+        if core::octet(is_prime, cand) != 0 {
+            let mut m = cand * cand
+            while m <= limit {
+                is_prime[m] = 0 as u8
+                m += cand
+            }
+        }
+        cand += 1
+    }
+    let mut count: i64 = 0
+    let mut last: i64 = 0
+    let mut i: i64 = 2
+    while i <= limit {
+        if core::octet(is_prime, i) != 0 {
+            count += 1
+            last = i
+        }
+        i += 1
+    }
+    count * 10000000 + last
+}
+
+pub fn main() -> i64 ! IO, Mem {
+    let mut acc: i64 = 0
+    for _r in 0..5 {
+        acc += run_sieve(2000000)
+    }
+    println(acc)
+    0
+}

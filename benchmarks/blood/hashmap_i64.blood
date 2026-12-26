@@ -1,0 +1,35 @@
+namespace bench.hashmap_i64
+
+@overflow(wrap)
+priv fn next_key(mut state: u64) -> (u64, i64) {
+    state = state ^ (state >> 12)
+    state = state ^ (state << 25)
+    state = state ^ (state >> 27)
+    let k = ((state * 0x2545F4914F6CDD1D) % 200000).to_i64()
+    (state, k)
+}
+
+priv fn run_hashmap(n: u64) -> i64 {
+    let m: Map<i64, i64> = Map.new()
+    let state: u64 = 0x123456789abcdef0
+    for i in 0..n {
+        let pair = next_key(mut state)
+        state = pair.0
+        m.insert(pair.1, i.to_i64() * 3 + 1)
+    }
+    let acc: i64 = 0
+    for q in 0..200000 {
+        if m.lookup(q.to_i64()) is .Some(v) {
+            acc += v
+        }
+    }
+    acc
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: i64 = 0
+    for _r in 0..3 {
+        total += run_hashmap(100000)
+    }
+    std.sys.Stdio.write_out("$total\n")?
+}

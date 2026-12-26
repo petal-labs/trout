@@ -1,0 +1,37 @@
+namespace bench.json_parse
+
+@derive(std.Json)
+priv struct Event {
+    id: i64
+    service: str
+    latency_ms: i64
+    ok: bool
+    r#region: str
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let records: u64 = 40000
+    let lines: Vec<str> = Vec.with_capacity(records)
+    for i in 0..records {
+        let lat = ((i * 37 + 13) % 500) + 1
+        let ok_str = if (i % 5) != 0 { "true" } else { "false" }
+        let rem = i % 4
+        let svc = if rem == 0 {
+            "auth"
+        } else if rem == 1 {
+            "billing"
+        } else if rem == 2 {
+            "search"
+        } else {
+            "ingest"
+        }
+        lines.push("{\"id\":$i,\"service\":\"$svc\",\"latency_ms\":$lat,\"ok\":$ok_str,\"region\":\"us-west-2\"}")
+    }
+    let acc: i64 = 0
+    for i in 0..lines.len() {
+        let ev = std.json.decode<Event>(lines[i])?
+        let ok_num: i64 = if ev.ok { 1 } else { 0 }
+        acc += ev.id + ev.latency_ms * 3 + ok_num * 7
+    }
+    std.sys.Stdio.write_out("$acc\n")?
+}

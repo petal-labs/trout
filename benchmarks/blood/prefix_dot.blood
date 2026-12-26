@@ -1,0 +1,31 @@
+namespace bench.prefix_dot
+
+priv fn prefix_dot(n: u64, rounds: i64) -> i64 {
+    let xs: Vec<i64> = Vec.filled(n, 0)
+    let ys: Vec<i64> = Vec.filled(n, 0)
+    let ps: Vec<i64> = Vec.filled(n, 0)
+
+    for i in 0..n {
+        let ii = i.to_i64()
+        xs[i] = (ii * 3 + 7) % 97
+        ys[i] = (ii * 5 + 11) % 89
+    }
+
+    let acc: i64 = 0
+    for round in 0..rounds {
+        let running: i64 = round
+        let dot: i64 = 0
+        for i in 0..n {
+            running += xs[i]
+            ps[i] = running
+            dot += xs[i] * ys[i] + round
+        }
+        acc += (dot % 1000003) + (ps[n - 1] % 1000003)
+    }
+    acc
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ans = prefix_dot(1000000, 25)
+    std.sys.Stdio.write_out("$ans\n")?
+}

@@ -1,0 +1,4 @@
+pub fn main() -> i64 ! IO {
+    println("hello world")
+    0
+}
