@@ -28,6 +28,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["std", "aw
 
 [target.'cfg(unix)'.dev-dependencies]
 if-addrs = "0.16"
+socket2 = "0.6.7"
 
 [lints]
 workspace = true

@@ -285,6 +285,21 @@ mod tests {
     use crate::services::Services;
 
     #[test]
+    fn interface_output_consumes_the_sized_snapshot() {
+        let mut services = Services::seeded(117);
+        let expected = Network::interfaces(true).unwrap();
+        let mut out = vec![0; expected.len()];
+        let size = expected.len() as i64;
+        assert_eq!(services.input(Op::NetInterfacesSize, &[], 0, 0), size);
+        assert_eq!(services.output(Op::NetInterfaces, &mut [], 0), -24);
+        assert_eq!(services.output(Op::NetInterfaces, &mut out, 0), -5);
+        assert_eq!(services.input(Op::NetInterfacesSize, &[], 0, 0), size);
+        assert_eq!(services.output(Op::NetInterfaces, &mut out, 0), size);
+        assert_eq!(out, expected);
+        assert_eq!(services.output(Op::NetInterfaces, &mut out, 0), -5);
+    }
+
+    #[test]
     fn bsd_link_local_scope_is_kept_separate_from_address_bits() {
         let ip = "fe80:3::ab".parse().unwrap();
         assert_eq!(

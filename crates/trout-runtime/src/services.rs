@@ -31,6 +31,7 @@ pub(crate) struct Services {
     pub(super) wait_ticket: u64,
     timeout: i64,
     resolve_target: Option<(String, u16)>,
+    interface_snapshot: Option<Vec<u8>>,
 }
 impl Default for Services {
     fn default() -> Self {
@@ -59,6 +60,7 @@ impl Services {
             wait_ticket: 0,
             timeout: 0,
             resolve_target: None,
+            interface_snapshot: None,
         }
     }
     fn set_resolve_target(&mut self, host: String, port: u16) {
@@ -371,7 +373,13 @@ impl Services {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
                 self.net.unix_listen(buf, sim, owner, id)
             }
-            Op::NetInterfacesSize => Ok(Network::interfaces(sim)?.len() as i64),
+            Op::NetInterfacesSize => {
+                self.interface_snapshot = None;
+                let snapshot = Network::interfaces(sim)?;
+                let size = snapshot.len() as i64;
+                self.interface_snapshot = Some(snapshot);
+                Ok(size)
+            }
             op if (Op::NetJoinV4 as i64..=Op::NetMulticastIfV6 as i64).contains(&(op as i64)) => {
                 self.net.multicast(op, arg, buf, sim)
             }
@@ -436,7 +444,10 @@ impl Services {
                 Op::NetRecv | Op::NetPeek | Op::NetRecvFrom => s.net.recv(op, arg, buf),
                 Op::NetLocal | Op::NetPeer => s.net.endpoint(arg, op == Op::NetPeer, buf),
                 Op::NetInterfaces => {
-                    let snapshot = Network::interfaces(s.is_sim())?;
+                    let snapshot = s
+                        .interface_snapshot
+                        .take()
+                        .ok_or(io::ErrorKind::InvalidInput)?;
                     let out = buf
                         .get_mut(..snapshot.len())
                         .ok_or(io::ErrorKind::OutOfMemory)?;

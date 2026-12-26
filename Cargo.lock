@@ -1281,6 +1281,7 @@ version = "0.2.0"
 dependencies = [
  "if-addrs",
  "rustls",
+ "socket2",
  "trout-check",
  "trout-cranelift",
  "trout-db",
