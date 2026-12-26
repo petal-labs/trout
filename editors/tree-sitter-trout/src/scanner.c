@@ -2,6 +2,7 @@
 
 enum TokenType {
   SAME_LINE_AT,
+  SAME_LINE_LBRACKET,
 };
 
 void *tree_sitter_trout_external_scanner_create(void) { return NULL; }
@@ -23,7 +24,7 @@ bool tree_sitter_trout_external_scanner_scan(
   const bool *valid_symbols
 ) {
   (void)payload;
-  if (!valid_symbols[SAME_LINE_AT]) {
+  if (!valid_symbols[SAME_LINE_AT] && !valid_symbols[SAME_LINE_LBRACKET]) {
     return false;
   }
 
@@ -32,9 +33,15 @@ bool tree_sitter_trout_external_scanner_scan(
     lexer->advance(lexer, true);
   }
 
-  if (lexer->lookahead == '@') {
+  if (valid_symbols[SAME_LINE_AT] && lexer->lookahead == '@') {
     lexer->advance(lexer, false);
     lexer->result_symbol = SAME_LINE_AT;
+    return true;
+  }
+
+  if (valid_symbols[SAME_LINE_LBRACKET] && lexer->lookahead == '[') {
+    lexer->advance(lexer, false);
+    lexer->result_symbol = SAME_LINE_LBRACKET;
     return true;
   }
 
