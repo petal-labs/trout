@@ -19,6 +19,7 @@ use crate::{Callee, Callees, ObligationResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
+use trout_kernel::alethe::I256;
 use trout_kernel::{
     ProofCacheKeyInput, ProofStatus, ProofTier, Signature, UnknownReason, ValidatedCounterexample,
     check_alethe_proof, compute_proof_cache_key,
@@ -31,52 +32,70 @@ const MAX_DNF_CLAUSES: usize = 64;
 const MAX_FM_VARS: usize = 12;
 const MAX_FM_ROWS: usize = 256;
 
-/// Exact reduced rational (`den > 0`) using overflow-checked `i128` arithmetic.
+/// Exact reduced rational (`den > 0`) using overflow-checked `I256` arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rat {
-    num: i128,
-    den: i128,
+    num: I256,
+    den: I256,
 }
 
 impl Rat {
-    const ZERO: Self = Self { num: 0, den: 1 };
-    const ONE: Self = Self { num: 1, den: 1 };
+    const ZERO: Self = Self {
+        num: I256::ZERO,
+        den: I256::ONE,
+    };
+    const ONE: Self = Self {
+        num: I256::ONE,
+        den: I256::ONE,
+    };
 
-    fn from_int(n: i128) -> Self {
-        Self { num: n, den: 1 }
+    const fn from_int(n: i128) -> Self {
+        Self {
+            num: I256::from_i128(n),
+            den: I256::ONE,
+        }
     }
 
-    fn new(mut num: i128, mut den: i128) -> Option<Self> {
-        if den == 0 {
+    const fn from_i256(n: I256) -> Self {
+        Self {
+            num: n,
+            den: I256::ONE,
+        }
+    }
+
+    fn new(mut num: I256, mut den: I256) -> Option<Self> {
+        if den.is_zero() {
             return None;
         }
-        if den < 0 {
-            num = num.checked_neg()?;
-            den = den.checked_neg()?;
+        if den.is_neg() {
+            num = num.neg();
+            den = den.neg();
         }
-        if num == 0 {
+        if num.is_zero() {
             return Some(Self::ZERO);
         }
-        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
+        let g = num.gcd(den);
         Some(Self {
-            num: num / g,
-            den: den / g,
+            num: num.checked_div(g)?,
+            den: den.checked_div(g)?,
         })
     }
 
     fn neg(self) -> Option<Self> {
         Some(Self {
-            num: self.num.checked_neg()?,
+            num: self.num.neg(),
             den: self.den,
         })
     }
 
     fn add(self, rhs: Self) -> Option<Self> {
-        let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
-        let a = self.num.checked_mul(rhs.den / g)?;
-        let b = rhs.num.checked_mul(self.den / g)?;
+        let g = self.den.gcd(rhs.den);
+        let rhs_den_g = rhs.den.checked_div(g)?;
+        let self_den_g = self.den.checked_div(g)?;
+        let a = self.num.checked_mul(rhs_den_g)?;
+        let b = rhs.num.checked_mul(self_den_g)?;
         let num = a.checked_add(b)?;
-        let den = self.den.checked_mul(rhs.den / g)?;
+        let den = self.den.checked_mul(rhs_den_g)?;
         Self::new(num, den)
     }
 
@@ -85,18 +104,24 @@ impl Rat {
     }
 
     fn mul(self, rhs: Self) -> Option<Self> {
-        if self.num == 0 || rhs.num == 0 {
+        if self.num.is_zero() || rhs.num.is_zero() {
             return Some(Self::ZERO);
         }
-        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
-        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs()) as i128;
-        let num = (self.num / g1).checked_mul(rhs.num / g2)?;
-        let den = (self.den / g2).checked_mul(rhs.den / g1)?;
+        let g1 = self.num.gcd(rhs.den);
+        let g2 = rhs.num.gcd(self.den);
+        let num = self
+            .num
+            .checked_div(g1)?
+            .checked_mul(rhs.num.checked_div(g2)?)?;
+        let den = self
+            .den
+            .checked_div(g2)?
+            .checked_mul(rhs.den.checked_div(g1)?)?;
         Self::new(num, den)
     }
 
     fn div(self, rhs: Self) -> Option<Self> {
-        if rhs.num == 0 {
+        if rhs.num.is_zero() {
             return None;
         }
         let inv = Self::new(rhs.den, rhs.num)?;
@@ -104,45 +129,51 @@ impl Rat {
     }
 
     fn is_zero(self) -> bool {
-        self.num == 0
+        self.num.is_zero()
     }
     fn is_pos(self) -> bool {
-        self.num > 0
+        self.num.is_pos()
     }
     fn is_neg(self) -> bool {
-        self.num < 0
+        self.num.is_neg()
     }
 
     fn cmp_rat(self, other: Self) -> Option<Ordering> {
         let diff = self.sub(other)?;
-        Some(diff.num.cmp(&0))
+        Some(diff.num.cmp(&I256::ZERO))
     }
 
-    fn floor_i128(self) -> i128 {
-        if self.num >= 0 {
-            self.num / self.den
+    fn floor_i256(self) -> I256 {
+        let Some((q, r)) = self.num.div_rem(self.den) else {
+            return I256::ZERO;
+        };
+        if self.num.is_neg() && !r.is_zero() {
+            q.checked_sub(I256::ONE).unwrap_or(q)
         } else {
-            -((-self.num + self.den - 1) / self.den)
+            q
         }
     }
 
-    fn ceil_i128(self) -> i128 {
-        if self.num >= 0 {
-            (self.num + self.den - 1) / self.den
+    fn ceil_i256(self) -> I256 {
+        let Some((q, r)) = self.num.div_rem(self.den) else {
+            return I256::ZERO;
+        };
+        if !self.num.is_neg() && !r.is_zero() {
+            q.checked_add(I256::ONE).unwrap_or(q)
         } else {
-            -((-self.num) / self.den)
+            q
         }
     }
 
     fn to_alethe(self) -> String {
         if self.den == 1 {
-            if self.num < 0 {
-                format!("(- {})", self.num.unsigned_abs())
+            if self.num.is_neg() {
+                format!("(- {})", self.num.abs_string())
             } else {
                 self.num.to_string()
             }
-        } else if self.num < 0 {
-            format!("(- (/ {} {}))", self.num.unsigned_abs(), self.den)
+        } else if self.num.is_neg() {
+            format!("(- (/ {} {}))", self.num.abs_string(), self.den)
         } else {
             format!("(/ {} {})", self.num, self.den)
         }
@@ -150,26 +181,17 @@ impl Rat {
 
     fn to_smt_real(self) -> String {
         if self.den == 1 {
-            if self.num < 0 {
-                format!("(- {})", self.num.unsigned_abs())
+            if self.num.is_neg() {
+                format!("(- {})", self.num.abs_string())
             } else {
                 self.num.to_string()
             }
-        } else if self.num < 0 {
-            format!("(/ (- {}) {})", self.num.unsigned_abs(), self.den)
+        } else if self.num.is_neg() {
+            format!("(/ (- {}) {})", self.num.abs_string(), self.den)
         } else {
             format!("(/ {} {})", self.num, self.den)
         }
     }
-}
-
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a.max(1)
 }
 
 /// Exact rational linear expression: `sum(terms[v] * v) + constant`.
@@ -184,6 +206,13 @@ impl LinExpr {
         Self {
             terms: BTreeMap::new(),
             constant: Rat::from_int(n),
+        }
+    }
+
+    fn from_i256(n: I256) -> Self {
+        Self {
+            terms: BTreeMap::new(),
+            constant: Rat::from_i256(n),
         }
     }
 
@@ -553,30 +582,46 @@ fn pick_witness_in_interval(lo: Option<(Rat, bool)>, hi: Option<(Rat, bool)>) ->
     match (lo, hi) {
         (None, None) => Rat::ZERO,
         (Some((l, s)), None) => {
-            let n = if s { l.floor_i128() + 1 } else { l.ceil_i128() };
-            Rat::from_int(n.max(0))
+            let n = if s {
+                l.floor_i256()
+                    .checked_add(I256::ONE)
+                    .unwrap_or_else(|| l.floor_i256())
+            } else {
+                l.ceil_i256()
+            };
+            Rat::from_i256(n.max(I256::ZERO))
         }
         (None, Some((h, s))) => {
-            let n = if s { h.ceil_i128() - 1 } else { h.floor_i128() };
-            Rat::from_int(n.min(0))
+            let n = if s {
+                h.ceil_i256()
+                    .checked_sub(I256::ONE)
+                    .unwrap_or_else(|| h.ceil_i256())
+            } else {
+                h.floor_i256()
+            };
+            Rat::from_i256(n.min(I256::ZERO))
         }
         (Some((l, ls)), Some((h, hs))) => {
             // Try clean integer inside (l, h) first!
             let int_lo = if ls {
-                l.floor_i128() + 1
+                l.floor_i256()
+                    .checked_add(I256::ONE)
+                    .unwrap_or_else(|| l.floor_i256())
             } else {
-                l.ceil_i128()
+                l.ceil_i256()
             };
             let int_hi = if hs {
-                h.ceil_i128() - 1
+                h.ceil_i256()
+                    .checked_sub(I256::ONE)
+                    .unwrap_or_else(|| h.ceil_i256())
             } else {
-                h.floor_i128()
+                h.floor_i256()
             };
             if int_lo <= int_hi {
-                if int_lo <= 0 && 0 <= int_hi {
+                if int_lo <= I256::ZERO && I256::ZERO <= int_hi {
                     return Rat::ZERO;
                 }
-                return Rat::from_int(int_lo);
+                return Rat::from_i256(int_lo);
             }
             // No integer in open interval; return midpoint rational
             l.add(h).and_then(|s| s.div(Rat::from_int(2))).unwrap_or(l)
@@ -657,7 +702,7 @@ fn is_float_type(ty: &TypeExpr) -> bool {
 fn is_unsigned_int_type(ty: &TypeExpr) -> bool {
     matches!(
         type_last_ident(ty),
-        Some("u8" | "u16" | "u32" | "u64" | "usize")
+        Some("u8" | "u16" | "u32" | "u64" | "u128" | "usize")
     )
 }
 
@@ -844,9 +889,8 @@ fn lower_lin_expr_val(
     ret_val: Option<&SymVal>,
 ) -> Option<LinExpr> {
     match &expr.kind {
-        ExprKind::IntLit(s) => Some(LinExpr::from_const(
-            s.replace('_', "").parse::<i128>().ok()?,
-        )),
+        ExprKind::IntLit(s) => Some(LinExpr::from_i256(I256::parse_trout_int(s)?)),
+        ExprKind::Path(p) => Some(LinExpr::from_i256(structured::int_const_path(p)?)),
         ExprKind::Grouped(inner) => lower_lin_expr_val(inner, env, old_env, ret_val),
         ExprKind::Block(b) if b.stmts.is_empty() => {
             lower_lin_expr_val(b.tail.as_deref()?, env, old_env, ret_val)
@@ -1308,9 +1352,11 @@ fn sym_exec_expr(
         ExprKind::BoolLit(b) => Some(vec![(state, SymVal::Bool(BoolForm::from_const(*b)))]),
         ExprKind::IntLit(s) => Some(vec![(
             state,
-            SymVal::Int(LinExpr::from_const(
-                s.replace('_', "").parse::<i128>().ok()?,
-            )),
+            SymVal::Int(LinExpr::from_i256(I256::parse_trout_int(s)?)),
+        )]),
+        ExprKind::Path(p) => Some(vec![(
+            state,
+            SymVal::Int(LinExpr::from_i256(structured::int_const_path(p)?)),
         )]),
         ExprKind::Ident(name) => {
             let val = state
@@ -1395,8 +1441,8 @@ fn sym_exec_expr(
                 if c.den != 1 {
                     return None;
                 }
-                let n = i64::try_from(c.num).ok()?;
-                out.push((ns, SymVal::Int(LinExpr::from_const((!n) as i128))));
+                let n = i128::try_from(c.num).ok()?;
+                out.push((ns, SymVal::Int(LinExpr::from_const(!n))));
             }
             Some(out)
         }
@@ -1563,17 +1609,18 @@ fn sym_exec_expr(
                                 && cl.den == 1
                                 && cr.den == 1
                                 && let (Ok(la), Ok(lb)) =
-                                    (i64::try_from(cl.num), i64::try_from(cr.num))
+                                    (i128::try_from(cl.num), i128::try_from(cr.num))
                             {
-                                SymVal::Int(LinExpr::from_const((la & lb) as i128))
+                                SymVal::Int(LinExpr::from_const(la & lb))
                             } else {
                                 let res = LinExpr::from_var(format!("@band_{}", ctx.next_id()));
                                 let mut bounded = false;
+                                let max_u128 = I256::from_u128(u128::MAX);
                                 for c in [l.as_const(), r.as_const()].into_iter().flatten() {
-                                    if c.den == 1 && c.num >= 0 && c.num <= i64::MAX as i128 {
+                                    if c.den == 1 && !c.num.is_neg() && c.num <= max_u128 {
                                         rs.guards.push(LinIneq::le(&LinExpr::from_const(0), &res)?);
                                         rs.guards
-                                            .push(LinIneq::le(&res, &LinExpr::from_const(c.num))?);
+                                            .push(LinIneq::le(&res, &LinExpr::from_i256(c.num))?);
                                         bounded = true;
                                     }
                                 }
@@ -1588,14 +1635,14 @@ fn sym_exec_expr(
                                 && cl.den == 1
                                 && cr.den == 1
                                 && let (Ok(la), Ok(lb)) =
-                                    (i64::try_from(cl.num), i64::try_from(cr.num))
+                                    (i128::try_from(cl.num), i128::try_from(cr.num))
                             {
                                 let v = if *op == BinOp::BitOr {
                                     la | lb
                                 } else {
                                     la ^ lb
                                 };
-                                SymVal::Int(LinExpr::from_const(v as i128))
+                                SymVal::Int(LinExpr::from_const(v))
                             } else {
                                 return None;
                             }
@@ -1921,7 +1968,7 @@ fn sym_exec_call(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConcreteVal {
-    Int(i128),
+    Int(I256),
     Bool(bool),
     // Only materialized while replaying the named target in ConcreteCheck::Call.
     CheckedCallback,
@@ -1946,7 +1993,7 @@ enum ConcreteCheck<'a> {
     },
     Arithmetic {
         span: Span,
-        result: Option<i128>,
+        result: Option<I256>,
     },
     ZeroDivisor {
         span: Span,
@@ -1980,9 +2027,9 @@ fn build_concrete_candidates(
                 .is_some_and(|r| r.cmp_rat(Rat::ONE) != Some(Ordering::Less));
             base.insert(name.clone(), ConcreteVal::Bool(b));
         } else {
-            let raw = rat_assign.get(name).map_or(0, |r| r.floor_i128());
+            let raw = rat_assign.get(name).map_or(I256::ZERO, |r| r.floor_i256());
             let v = if sig_env.unsigned_params.contains(name) {
-                raw.max(0)
+                raw.max(I256::ZERO)
             } else {
                 raw
             };
@@ -1994,7 +2041,7 @@ fn build_concrete_candidates(
         if k.starts_with('@') || base.contains_key(k) {
             continue;
         }
-        base.insert(k.clone(), ConcreteVal::Int(r.floor_i128()));
+        base.insert(k.clone(), ConcreteVal::Int(r.floor_i256()));
         int_keys.push(k.clone());
     }
 
@@ -2004,9 +2051,9 @@ fn build_concrete_candidates(
     let mut ceil_map = base.clone();
     for k in &int_keys {
         if let Some(r) = rat_assign.get(k) {
-            let mut v = r.ceil_i128();
+            let mut v = r.ceil_i256();
             if sig_env.unsigned_params.contains(k) {
-                v = v.max(0);
+                v = v.max(I256::ZERO);
             }
             ceil_map.insert(k.clone(), ConcreteVal::Int(v));
         }
@@ -2022,9 +2069,9 @@ fn build_concrete_candidates(
         {
             let mut c = base.clone();
             let v = if sig_env.unsigned_params.contains(lhs_var) {
-                r.floor_i128().max(0)
+                r.floor_i256().max(I256::ZERO)
             } else {
-                r.floor_i128()
+                r.floor_i256()
             };
             c.insert(lhs_var.clone(), ConcreteVal::Int(v));
             candidates.push(c);
@@ -2033,13 +2080,13 @@ fn build_concrete_candidates(
 
     // Small ±1 integer neighborhood probes.
     for k in &int_keys {
-        for delta in [-1i128, 1i128] {
+        for delta in [I256::ONE.neg(), I256::ONE] {
             let mut c = base.clone();
             if let Some(ConcreteVal::Int(v)) = c.get_mut(k) {
                 let Some(next) = v.checked_add(delta) else {
                     continue;
                 };
-                if sig_env.unsigned_params.contains(k) && next < 0 {
+                if sig_env.unsigned_params.contains(k) && next.is_neg() {
                     continue;
                 }
                 *v = next;
@@ -2162,9 +2209,9 @@ fn eval_concrete_witness(
 /// Compatibility wrapper used by `vc_gen::structured::terms::validate_call`.
 fn eval_bool_ast(
     expr: &Expr,
-    env: &BTreeMap<String, i128>,
-    old_env: &BTreeMap<String, i128>,
-    ret: Option<i128>,
+    env: &BTreeMap<String, I256>,
+    old_env: &BTreeMap<String, I256>,
+    ret: Option<I256>,
 ) -> Option<bool> {
     let c_env: BTreeMap<String, ConcreteVal> = env
         .iter()
@@ -2208,7 +2255,8 @@ fn eval_concrete_pure(
     depth: usize,
 ) -> Option<ConcreteVal> {
     match &expr.kind {
-        ExprKind::IntLit(s) => Some(ConcreteVal::Int(s.replace('_', "").parse::<i128>().ok()?)),
+        ExprKind::IntLit(s) => Some(ConcreteVal::Int(I256::parse_trout_int(s)?)),
+        ExprKind::Path(p) => Some(ConcreteVal::Int(structured::int_const_path(p)?)),
         ExprKind::BoolLit(b) => Some(ConcreteVal::Bool(*b)),
         ExprKind::Grouped(inner) => eval_concrete_pure(inner, env, old_env, ret, callees, depth),
         ExprKind::Block(b) if b.stmts.is_empty() => {
@@ -2301,9 +2349,9 @@ fn eval_concrete_pure(
                 };
                 let bytes = trout_check::layout_of_slice(
                     structured::pool::element(items)?,
-                    n.try_into().ok()?,
+                    u64::try_from(n).ok()?,
                 )?;
-                return Some(ConcreteVal::Int(bytes.into()));
+                return Some(ConcreteVal::Int(I256::from_u128(bytes.into())));
             }
             let name = direct_call_name(callee)?;
             let f = *callees.get(&name)?;
@@ -2327,9 +2375,11 @@ fn eval_concrete_pure(
 
 fn eval_concrete_unary(op: UnaryOp, v: ConcreteVal) -> Option<ConcreteVal> {
     match (op, v) {
-        (UnaryOp::Neg, ConcreteVal::Int(n)) => Some(ConcreteVal::Int(n.checked_neg()?)),
+        (UnaryOp::Neg, ConcreteVal::Int(n)) => Some(ConcreteVal::Int(n.neg())),
         (UnaryOp::Not, ConcreteVal::Bool(b)) => Some(ConcreteVal::Bool(!b)),
-        (UnaryOp::BitNot, ConcreteVal::Int(n)) => Some(ConcreteVal::Int(!n)),
+        (UnaryOp::BitNot, ConcreteVal::Int(n)) => {
+            Some(ConcreteVal::Int(n.neg().checked_sub(I256::ONE)?))
+        }
         _ => None,
     }
 }
@@ -2345,20 +2395,70 @@ fn eval_concrete_binop(op: BinOp, l: ConcreteVal, r: ConcreteVal) -> Option<Conc
         (BinOp::Mul, ConcreteVal::Int(a), ConcreteVal::Int(b)) => {
             Some(ConcreteVal::Int(a.checked_mul(b)?))
         }
-        (BinOp::Div, ConcreteVal::Int(a), ConcreteVal::Int(b)) if b != 0 => {
+        (BinOp::Div, ConcreteVal::Int(a), ConcreteVal::Int(b)) if !b.is_zero() => {
             Some(ConcreteVal::Int(a.checked_div(b)?))
         }
-        (BinOp::Rem, ConcreteVal::Int(a), ConcreteVal::Int(b)) if b != 0 => {
+        (BinOp::Rem, ConcreteVal::Int(a), ConcreteVal::Int(b)) if !b.is_zero() => {
             Some(ConcreteVal::Int(a.checked_rem(b)?))
         }
-        (BinOp::BitAnd, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Int(a & b)),
-        (BinOp::BitOr, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Int(a | b)),
-        (BinOp::BitXor, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Int(a ^ b)),
-        (BinOp::Shl, ConcreteVal::Int(a), ConcreteVal::Int(b)) if (0..64).contains(&b) => {
-            Some(ConcreteVal::Int(a.wrapping_shl(b as u32)))
+        (BinOp::BitAnd, ConcreteVal::Int(a), ConcreteVal::Int(b)) => {
+            if let (Ok(la), Ok(lb)) = (i128::try_from(a), i128::try_from(b)) {
+                Some(ConcreteVal::Int(I256::from_i128(la & lb)))
+            } else if let (Ok(la), Ok(lb)) = (u128::try_from(a), u128::try_from(b)) {
+                Some(ConcreteVal::Int(I256::from_u128(la & lb)))
+            } else {
+                None
+            }
         }
-        (BinOp::Shr, ConcreteVal::Int(a), ConcreteVal::Int(b)) if (0..64).contains(&b) => {
-            Some(ConcreteVal::Int(a.wrapping_shr(b as u32)))
+        (BinOp::BitOr, ConcreteVal::Int(a), ConcreteVal::Int(b)) => {
+            if let (Ok(la), Ok(lb)) = (i128::try_from(a), i128::try_from(b)) {
+                Some(ConcreteVal::Int(I256::from_i128(la | lb)))
+            } else if let (Ok(la), Ok(lb)) = (u128::try_from(a), u128::try_from(b)) {
+                Some(ConcreteVal::Int(I256::from_u128(la | lb)))
+            } else {
+                None
+            }
+        }
+        (BinOp::BitXor, ConcreteVal::Int(a), ConcreteVal::Int(b)) => {
+            if let (Ok(la), Ok(lb)) = (i128::try_from(a), i128::try_from(b)) {
+                Some(ConcreteVal::Int(I256::from_i128(la ^ lb)))
+            } else if let (Ok(la), Ok(lb)) = (u128::try_from(a), u128::try_from(b)) {
+                Some(ConcreteVal::Int(I256::from_u128(la ^ lb)))
+            } else {
+                None
+            }
+        }
+        (BinOp::Shl, ConcreteVal::Int(a), ConcreteVal::Int(b))
+            if let Ok(sh) = u64::try_from(b)
+                && sh < 128 =>
+        {
+            if let Ok(la) = i128::try_from(a) {
+                Some(ConcreteVal::Int(I256::from_i128(
+                    la.wrapping_shl(sh as u32),
+                )))
+            } else if let Ok(la) = u128::try_from(a) {
+                Some(ConcreteVal::Int(I256::from_u128(
+                    la.wrapping_shl(sh as u32),
+                )))
+            } else {
+                None
+            }
+        }
+        (BinOp::Shr, ConcreteVal::Int(a), ConcreteVal::Int(b))
+            if let Ok(sh) = u64::try_from(b)
+                && sh < 128 =>
+        {
+            if let Ok(la) = i128::try_from(a) {
+                Some(ConcreteVal::Int(I256::from_i128(
+                    la.wrapping_shr(sh as u32),
+                )))
+            } else if let Ok(la) = u128::try_from(a) {
+                Some(ConcreteVal::Int(I256::from_u128(
+                    la.wrapping_shr(sh as u32),
+                )))
+            } else {
+                None
+            }
         }
         (BinOp::Eq, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Bool(a == b)),
         (BinOp::Ne, ConcreteVal::Int(a), ConcreteVal::Int(b)) => Some(ConcreteVal::Bool(a != b)),
@@ -2420,14 +2520,14 @@ fn eval_block_concrete(
                     };
                     let cur = match env.get(&key).copied() {
                         Some(ConcreteVal::Int(c)) => c,
-                        None => 0,
+                        None => I256::ZERO,
                         Some(ConcreteVal::Bool(_) | ConcreteVal::CheckedCallback) => return None,
                     };
                     ConcreteVal::Int(match op {
                         AssignOp::PlusEq => cur.checked_add(r)?,
                         AssignOp::MinusEq => cur.checked_sub(r)?,
                         AssignOp::StarEq => cur.checked_mul(r)?,
-                        AssignOp::SlashEq if r != 0 => cur.checked_div(r)?,
+                        AssignOp::SlashEq if !r.is_zero() => cur.checked_div(r)?,
                         AssignOp::SlashEq | AssignOp::Eq => return None,
                     })
                 };
@@ -2451,7 +2551,7 @@ fn eval_block_concrete(
     if let Some(tail) = &block.tail {
         eval_expr_concrete(tail, env, callees, depth, call_check)
     } else {
-        Some((ConcreteVal::Int(0), false))
+        Some((ConcreteVal::Int(I256::ZERO), false))
     }
 }
 
@@ -2498,19 +2598,23 @@ fn eval_expr_concrete(
                 return None;
             }
             let outer: BTreeSet<_> = env.keys().cloned().collect();
-            for (step, i) in (lo..hi).enumerate() {
+            let mut cur = lo;
+            let mut step = 0usize;
+            while cur < hi {
                 if step == MAX_PATHS {
                     return None;
                 }
-                env.insert(var.clone(), ConcreteVal::Int(i));
+                env.insert(var.clone(), ConcreteVal::Int(cur));
                 let (v, returned) =
                     eval_block_concrete(body, env, callees, depth, call_check.as_deref_mut())?;
                 env.retain(|name, _| outer.contains(name));
                 if returned {
                     return Some((v, true));
                 }
+                cur = cur.checked_add(I256::ONE)?;
+                step += 1;
             }
-            Some((ConcreteVal::Int(0), false))
+            Some((ConcreteVal::Int(I256::ZERO), false))
         }
         ExprKind::Match { scrutinee, arms } => {
             let (value, early) =
@@ -2520,9 +2624,7 @@ fn eval_expr_concrete(
             }
             for arm in arms {
                 let hit = match (&arm.pattern, value) {
-                    (Pattern::IntLit(n, _), ConcreteVal::Int(v)) => {
-                        n.replace('_', "").parse::<i128>().ok()? == v
-                    }
+                    (Pattern::IntLit(n, _), ConcreteVal::Int(v)) => I256::parse_trout_int(n)? == v,
                     (Pattern::BoolLit(b, _), ConcreteVal::Bool(v)) => *b == v,
                     (Pattern::Wildcard(_), _) => true,
                     _ => return None,
@@ -2551,7 +2653,7 @@ fn eval_expr_concrete(
             } else if let Some(eb) = else_branch {
                 eval_expr_concrete(eb, env, callees, depth, call_check)
             } else {
-                Some((ConcreteVal::Int(0), false))
+                Some((ConcreteVal::Int(I256::ZERO), false))
             }
         }
         ExprKind::Unary { op, expr: inner } => {
@@ -2596,7 +2698,7 @@ fn eval_expr_concrete(
                 return Some((rv, true));
             }
             if matches!(op, BinOp::Div | BinOp::Rem)
-                && rv == ConcreteVal::Int(0)
+                && rv == ConcreteVal::Int(I256::ZERO)
                 && let Some(ConcreteCheck::ZeroDivisor { span, reached }) =
                     call_check.as_deref_mut()
                 && *span == expr.span
@@ -3463,5 +3565,63 @@ pub fn transitive_bound(a: i64, b: i64, c: i64) -> i64
             }
         }
         assert!(total_vcs >= 6, "expected >= 6 live AST-extracted SMT VCs");
+    }
+
+    #[test]
+    fn verifies_and_refutes_128bit_integer_overflow() {
+        let src = r#"
+pub fn safe_u128_inc(x: u128) -> u128
+  req x < u128::MAX
+  ens ret == x + 1
+{
+    x + 1
+}
+
+pub fn unsafe_u128_inc(x: u128) -> u128
+  ens ret == x + 1
+{
+    x + 1
+}
+
+pub fn safe_i128_neg(x: i128) -> i128
+  req x > i128::MIN
+  ens ret == -x
+{
+    -x
+}
+
+pub fn unsafe_i128_neg(x: i128) -> i128
+  ens ret == -x
+{
+    -x
+}
+"#;
+        let file = parse_source(src).unwrap();
+        let reports = crate::verify_workspace(&[file], &[], &VerifierPolicy::default());
+        let statuses = |name: &str| -> Vec<&ProofStatus> {
+            reports
+                .iter()
+                .filter(|r| r.symbol == name)
+                .flat_map(|r| r.obligations.iter().map(|o| &o.status))
+                .collect()
+        };
+        assert!(!statuses("safe_u128_inc").is_empty());
+        assert!(statuses("safe_u128_inc").iter().all(|s| s.is_proven()));
+        assert!(
+            statuses("unsafe_u128_inc")
+                .iter()
+                .any(|s| matches!(s, ProofStatus::Refuted { .. })),
+            "expected refuted overflow for unsafe_u128_inc: {:?}",
+            statuses("unsafe_u128_inc")
+        );
+        assert!(!statuses("safe_i128_neg").is_empty());
+        assert!(statuses("safe_i128_neg").iter().all(|s| s.is_proven()));
+        assert!(
+            statuses("unsafe_i128_neg")
+                .iter()
+                .any(|s| matches!(s, ProofStatus::Refuted { .. })),
+            "expected refuted overflow for unsafe_i128_neg: {:?}",
+            statuses("unsafe_i128_neg")
+        );
     }
 }

@@ -129,6 +129,36 @@ fn append_digits(mut b: Bytes, off: i64, n: u64, radix: u64, negative: bool, upp
     len
 }
 
+fn append_digits_u128(mut b: Bytes, off: i64, n: u128, negative: bool) -> i64 {
+    let ten: u128 = 10
+    let mut digits = 1
+    let mut rest = n
+    while rest >= ten {
+        rest = rest / ten
+        digits += 1
+    }
+    let len = if negative {
+        digits + 1
+    } else {
+        digits
+    }
+    if len > free_capacity(b.len, off) {
+        return 0
+    }
+    let mut pos = off + len
+    rest = n
+    for i in 0..digits {
+        pos -= 1
+        let d = (rest % ten) as u64
+        b[pos] = (48 + d) as u8
+        rest = rest / ten
+    }
+    if negative {
+        b[off] = 45
+    }
+    len
+}
+
 fn append_text[T](mut b: Bytes, off: i64, s: T) {
     for i in 0..s.len {
         b[off + i] = core::octet(s, i) as u8
@@ -292,6 +322,40 @@ impl Writer {
         true
     }
 
+    pub fn write_f32(mut self, n: f32) -> bool {
+        let mut tail = match core::view(self.buffer, self.used, self.buffer.len) {
+            Some(v) => v,
+            None => return false,
+        }
+        let len = core::write_decimal_f32(mut tail, core::bits_f32(n) as i64)
+        if len < 0 {
+            return false
+        }
+        self.used += len
+        true
+    }
+
+    pub fn write_i128(mut self, n: i128) -> bool {
+        let bits = n as u128
+        let neg = n < (0 as i128)
+        let mag = if neg {
+            (0 as u128) -% bits
+        } else {
+            bits
+        }
+        let mut b = self.buffer
+        let len = append_digits_u128(mut b, self.used, mag, neg)
+        self.used += len
+        len > 0
+    }
+
+    pub fn write_u128(mut self, n: u128) -> bool {
+        let mut b = self.buffer
+        let len = append_digits_u128(mut b, self.used, n, false)
+        self.used += len
+        len > 0
+    }
+
     pub fn write_bool(mut self, b: bool) -> bool {
         self.write_str(format_bool(b))
     }
@@ -354,12 +418,24 @@ pub fn write_u64(mut w: Writer, n: u64) -> bool {
     w.write_u64(n)
 }
 
+pub fn write_i128(mut w: Writer, n: i128) -> bool {
+    w.write_i128(n)
+}
+
+pub fn write_u128(mut w: Writer, n: u128) -> bool {
+    w.write_u128(n)
+}
+
 pub fn write_hex(mut w: Writer, n: u64) -> bool {
     w.write_hex(n)
 }
 
 pub fn write_f64(mut w: Writer, n: f64) -> bool {
     w.write_f64(n)
+}
+
+pub fn write_f32(mut w: Writer, n: f32) -> bool {
+    w.write_f32(n)
 }
 
 pub fn write_bool(mut w: Writer, b: bool) -> bool {
@@ -777,6 +853,134 @@ pub fn format_f64(mut p: @stack, n: f64) -> Result[Str, PoolFull] ! Alloc(p) {
     }
 }
 
+pub fn parse_f32(s: Str) -> Option[f32] {
+    let bits = core::parse_decimal_f32(s, 0)
+    if bits < 0 {
+        return None
+    }
+    Some(core::from_bits_f32(bits as u32))
+}
+
+pub fn format_f32(mut p: @stack, n: f32) -> Result[Str, PoolFull] ! Alloc(p) {
+    pool scratch = StackPool::fixed(48)
+    let mut b = Bytes::try_alloc(mut scratch, 32, 0)?
+    let len = core::write_decimal_f32(mut b, core::bits_f32(n) as i64)
+    if len < 0 {
+        return Err(PoolFull)
+    }
+    let text = match core::view(b, 0, len) {
+        Some(v) => v,
+        None => return Err(PoolFull),
+    }
+    match Str::from_bytes(mut p, text) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+pub fn parse_u128(s: Str) -> Option[u128] {
+    if s.len == 0 {
+        return None
+    }
+    let at = if core::octet(s, 0) == 43 {
+        1
+    } else {
+        0
+    }
+    if at >= s.len {
+        return None
+    }
+    let max = u128::MAX
+    let ten: u128 = 10
+    let mut n: u128 = 0
+    for i in at..s.len {
+        let d = decimal_digit(core::octet(s, i))
+        if d < 0 {
+            return None
+        }
+        let du = d as u128
+        if n > (max -% du) / ten {
+            return None
+        }
+        n = n *% ten +% du
+    }
+    Some(n)
+}
+
+pub fn parse_i128(s: Str) -> Option[i128] {
+    if s.len == 0 {
+        return None
+    }
+    let first = core::octet(s, 0)
+    let neg = first == 45
+    let at = if neg || first == 43 {
+        1
+    } else {
+        0
+    }
+    if at >= s.len {
+        return None
+    }
+    let limit: u128 = if neg {
+        170141183460469231731687303715884105728
+    } else {
+        170141183460469231731687303715884105727
+    }
+    let ten: u128 = 10
+    let mut mag: u128 = 0
+    for i in at..s.len {
+        let d = decimal_digit(core::octet(s, i))
+        if d < 0 {
+            return None
+        }
+        let du = d as u128
+        if mag > (limit -% du) / ten {
+            return None
+        }
+        mag = mag *% ten +% du
+    }
+    if neg {
+        Some(((0 as u128) -% mag) as i128)
+    } else {
+        Some(mag as i128)
+    }
+}
+
+pub fn format_u128(mut p: @stack, n: u128) -> Result[Str, PoolFull] ! Alloc(p) {
+    pool scratch = StackPool::fixed(64)
+    let mut b = Bytes::try_alloc(mut scratch, 40, 0)?
+    let len = append_digits_u128(mut b, 0, n, false)
+    let digits = match core::view(b, 0, len) {
+        Some(x) => x,
+        None => return Err(PoolFull),
+    }
+    match Str::from_bytes(mut p, digits) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+pub fn format_i128(mut p: @stack, n: i128) -> Result[Str, PoolFull] ! Alloc(p) {
+    pool scratch = StackPool::fixed(64)
+    let mut b = Bytes::try_alloc(mut scratch, 40, 0)?
+    let bits = n as u128
+    let neg = n < (0 as i128)
+    let mag = if neg {
+        (0 as u128) -% bits
+    } else {
+        bits
+    }
+    let len = append_digits_u128(mut b, 0, mag, neg)
+    let digits = match core::view(b, 0, len) {
+        Some(x) => x,
+        None => return Err(PoolFull),
+    }
+    match Str::from_bytes(mut p, digits) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
 @test
 fn integer_edges() {
     assert_eq(match parse_i64("+42") {
@@ -1078,6 +1282,72 @@ fn fixed_format_long_fraction_and_short_writer() {
     assert(w.write_f64_fixed(core::from_bits(9221120237041090560), i64::MAX))
     assert(match w.finish(mut p) {
         Ok(s) => s.eq("inf NaN"),
+        Err(_) => false,
+    })
+}
+
+@test
+fn extended_numeric_fmt() {
+    pool p = StackPool::fixed(512)
+    assert(match format_i128(mut p, i128::MIN) {
+        Ok(s) => s.eq("-170141183460469231731687303715884105728"),
+        Err(_) => false,
+    })
+    assert(match format_i128(mut p, i128::MAX) {
+        Ok(s) => s.eq("170141183460469231731687303715884105727"),
+        Err(_) => false,
+    })
+    assert(match format_u128(mut p, u128::MAX) {
+        Ok(s) => s.eq("340282366920938463463374607431768211455"),
+        Err(_) => false,
+    })
+    assert_eq(match parse_i128("-170141183460469231731687303715884105728") {
+        Some(v) => v,
+        None => 0 as i128,
+    }, i128::MIN)
+    assert(match parse_i128("-170141183460469231731687303715884105729") {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match parse_i128("170141183460469231731687303715884105728") {
+        None => true,
+        Some(_) => false,
+    })
+    assert_eq(match parse_u128("340282366920938463463374607431768211455") {
+        Some(v) => v,
+        None => 0 as u128,
+    }, u128::MAX)
+    assert(match parse_u128("340282366920938463463374607431768211456") {
+        None => true,
+        Some(_) => false,
+    })
+    let fv: f32 = -1.5
+    assert(match format_f32(mut p, fv) {
+        Ok(s) => s.eq("-1.5"),
+        Err(_) => false,
+    })
+    assert_eq(match parse_f32("-1.5") {
+        Some(v) => v,
+        None => 0.0 as f32,
+    }, fv)
+    assert(match parse_f32("not-a-float") {
+        None => true,
+        Some(_) => false,
+    })
+    let mut w = match writer(mut p, 128) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_i128(-42 as i128))
+    assert(w.write_byte(32))
+    assert(w.write_u128(99 as u128))
+    assert(w.write_byte(32))
+    assert(w.write_f32(2.25 as f32))
+    assert(match w.finish(mut p) {
+        Ok(s) => s.eq("-42 99 2.25"),
         Err(_) => false,
     })
 }

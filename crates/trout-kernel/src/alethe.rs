@@ -63,72 +63,501 @@ pub struct CheckedCertificate {
     pub assumptions: Vec<SExpr>,
 }
 
-/// Exact reduced rational number (`den > 0`) using overflow-checked `i128` arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct U256 {
+    hi: u128,
+    lo: u128,
+}
+
+impl U256 {
+    const ZERO: Self = Self { hi: 0, lo: 0 };
+    const ONE: Self = Self { hi: 0, lo: 1 };
+
+    const fn from_u128(lo: u128) -> Self {
+        Self { hi: 0, lo }
+    }
+
+    const fn is_zero(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    fn leading_zeros(self) -> u32 {
+        if self.hi != 0 {
+            self.hi.leading_zeros()
+        } else {
+            128 + self.lo.leading_zeros()
+        }
+    }
+
+    fn bit(self, idx: u32) -> bool {
+        if idx >= 128 {
+            ((self.hi >> (idx - 128)) & 1) != 0
+        } else {
+            ((self.lo >> idx) & 1) != 0
+        }
+    }
+
+    fn set_bit(&mut self, idx: u32) {
+        if idx >= 128 {
+            self.hi |= 1u128 << (idx - 128);
+        } else {
+            self.lo |= 1u128 << idx;
+        }
+    }
+
+    fn shl1(self) -> (Self, bool) {
+        let carry_out = (self.hi >> 127) != 0;
+        let carry_mid = self.lo >> 127;
+        (
+            Self {
+                hi: (self.hi << 1) | carry_mid,
+                lo: self.lo << 1,
+            },
+            carry_out,
+        )
+    }
+
+    fn checked_add(self, rhs: Self) -> Option<Self> {
+        let (lo, carry) = self.lo.overflowing_add(rhs.lo);
+        let hi = self
+            .hi
+            .checked_add(rhs.hi)?
+            .checked_add(u128::from(carry))?;
+        Some(Self { hi, lo })
+    }
+
+    fn wrapping_sub(self, rhs: Self) -> Self {
+        let (lo, borrow) = self.lo.overflowing_sub(rhs.lo);
+        let hi = self
+            .hi
+            .wrapping_sub(rhs.hi)
+            .wrapping_sub(u128::from(borrow));
+        Self { hi, lo }
+    }
+
+    fn mul_u128_wide(a: u128, b: u128) -> Self {
+        let mask = u128::from(u64::MAX);
+        let (al, ah) = (a & mask, a >> 64);
+        let (bl, bh) = (b & mask, b >> 64);
+        let (p0, p1, p2, p3) = (al * bl, al * bh, ah * bl, ah * bh);
+        let mid = (p0 >> 64) + (p1 & mask) + (p2 & mask);
+        let lo = (p0 & mask) | (mid << 64);
+        let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+        Self { hi, lo }
+    }
+
+    fn checked_mul(self, rhs: Self) -> Option<Self> {
+        if self.hi != 0 && rhs.hi != 0 {
+            return None;
+        }
+        let low = Self::mul_u128_wide(self.lo, rhs.lo);
+        let c1 = self.hi.checked_mul(rhs.lo)?;
+        let c2 = self.lo.checked_mul(rhs.hi)?;
+        let hi = low.hi.checked_add(c1)?.checked_add(c2)?;
+        Some(Self { hi, lo: low.lo })
+    }
+
+    fn div_rem(self, rhs: Self) -> (Self, Self) {
+        if self.hi == 0 && rhs.hi == 0 {
+            return (
+                Self::from_u128(self.lo / rhs.lo),
+                Self::from_u128(self.lo % rhs.lo),
+            );
+        }
+        if self < rhs {
+            return (Self::ZERO, self);
+        }
+        let mut q = Self::ZERO;
+        let mut r = Self::ZERO;
+        let bits = 256 - self.leading_zeros();
+        for i in (0..bits).rev() {
+            let (mut next_r, carry) = r.shl1();
+            if self.bit(i) {
+                next_r.lo |= 1;
+            }
+            if carry || next_r >= rhs {
+                r = next_r.wrapping_sub(rhs);
+                q.set_bit(i);
+            } else {
+                r = next_r;
+            }
+        }
+        (q, r)
+    }
+
+    fn gcd(mut a: Self, mut b: Self) -> Self {
+        while !b.is_zero() {
+            let (_, r) = a.div_rem(b);
+            a = b;
+            b = r;
+        }
+        if a.is_zero() { Self::ONE } else { a }
+    }
+
+    fn parse_radix(s: &str, radix: u32) -> Option<Self> {
+        if s.is_empty() {
+            return None;
+        }
+        let base = Self::from_u128(u128::from(radix));
+        let mut acc = Self::ZERO;
+        for ch in s.chars() {
+            let d = ch.to_digit(radix)?;
+            acc = acc
+                .checked_mul(base)?
+                .checked_add(Self::from_u128(u128::from(d)))?;
+        }
+        Some(acc)
+    }
+}
+
+impl std::fmt::Display for U256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.hi == 0 {
+            return write!(f, "{}", self.lo);
+        }
+        let ten = Self::from_u128(10);
+        let mut cur = *self;
+        let mut buf = [0u8; 80];
+        let mut pos = buf.len();
+        while !cur.is_zero() {
+            let (q, r) = cur.div_rem(ten);
+            pos -= 1;
+            buf[pos] = b'0' + (r.lo as u8);
+            cur = q;
+        }
+        let s = std::str::from_utf8(&buf[pos..]).unwrap_or("0");
+        f.write_str(s)
+    }
+}
+
+/// Exact signed 256-bit magnitude integer (`[-2^256 + 1, 2^256 - 1]`), zero dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct I256 {
+    neg: bool,
+    mag: U256,
+}
+
+impl I256 {
+    pub const ZERO: Self = Self {
+        neg: false,
+        mag: U256::ZERO,
+    };
+    pub const ONE: Self = Self {
+        neg: false,
+        mag: U256::ONE,
+    };
+
+    const fn from_parts(neg: bool, mag: U256) -> Self {
+        Self {
+            neg: neg && !mag.is_zero(),
+            mag,
+        }
+    }
+
+    pub const fn from_i128(n: i128) -> Self {
+        Self::from_parts(n < 0, U256::from_u128(n.unsigned_abs()))
+    }
+
+    pub const fn from_u128(n: u128) -> Self {
+        Self::from_parts(false, U256::from_u128(n))
+    }
+
+    pub const fn is_zero(self) -> bool {
+        self.mag.is_zero()
+    }
+
+    pub const fn is_neg(self) -> bool {
+        self.neg
+    }
+
+    pub const fn is_pos(self) -> bool {
+        !self.neg && !self.mag.is_zero()
+    }
+
+    pub const fn neg(self) -> Self {
+        Self::from_parts(!self.neg, self.mag)
+    }
+
+    pub const fn abs(self) -> Self {
+        Self::from_parts(false, self.mag)
+    }
+
+    pub fn abs_string(self) -> String {
+        self.mag.to_string()
+    }
+
+    pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        if self.neg == rhs.neg {
+            Some(Self::from_parts(self.neg, self.mag.checked_add(rhs.mag)?))
+        } else if self.mag >= rhs.mag {
+            Some(Self::from_parts(self.neg, self.mag.wrapping_sub(rhs.mag)))
+        } else {
+            Some(Self::from_parts(rhs.neg, rhs.mag.wrapping_sub(self.mag)))
+        }
+    }
+
+    pub fn checked_sub(self, rhs: Self) -> Option<Self> {
+        self.checked_add(rhs.neg())
+    }
+
+    pub fn checked_mul(self, rhs: Self) -> Option<Self> {
+        Some(Self::from_parts(
+            self.neg ^ rhs.neg,
+            self.mag.checked_mul(rhs.mag)?,
+        ))
+    }
+
+    pub fn div_rem(self, rhs: Self) -> Option<(Self, Self)> {
+        if rhs.is_zero() {
+            return None;
+        }
+        let (q, r) = self.mag.div_rem(rhs.mag);
+        Some((
+            Self::from_parts(self.neg ^ rhs.neg, q),
+            Self::from_parts(self.neg, r),
+        ))
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Option<Self> {
+        self.div_rem(rhs).map(|(q, _)| q)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Option<Self> {
+        self.div_rem(rhs).map(|(_, r)| r)
+    }
+
+    pub fn gcd(self, rhs: Self) -> Self {
+        Self::from_parts(false, U256::gcd(self.mag, rhs.mag))
+    }
+
+    pub fn pow10(exp: u32) -> Option<Self> {
+        let ten = U256::from_u128(10);
+        let mut acc = U256::ONE;
+        for _ in 0..exp {
+            acc = acc.checked_mul(ten)?;
+        }
+        Some(Self::from_parts(false, acc))
+    }
+
+    pub fn parse_dec(s: &str) -> Option<Self> {
+        let (neg, digits) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        Some(Self::from_parts(neg, U256::parse_radix(digits, 10)?))
+    }
+
+    pub fn parse_trout_int(raw: &str) -> Option<Self> {
+        let cleaned = raw.replace('_', "");
+        let (neg, body) = match cleaned.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, cleaned.as_str()),
+        };
+        let mag = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            U256::parse_radix(h, 16)?
+        } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+            U256::parse_radix(b, 2)?
+        } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+            U256::parse_radix(o, 8)?
+        } else {
+            U256::parse_radix(body, 10)?
+        };
+        Some(Self::from_parts(neg, mag))
+    }
+}
+
+impl Ord for I256 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.neg, other.neg) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => self.mag.cmp(&other.mag),
+            (true, true) => other.mag.cmp(&self.mag),
+        }
+    }
+}
+
+impl PartialOrd for I256 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq<i128> for I256 {
+    fn eq(&self, other: &i128) -> bool {
+        *self == Self::from_i128(*other)
+    }
+}
+
+impl PartialOrd<i128> for I256 {
+    fn partial_cmp(&self, other: &i128) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(&Self::from_i128(*other)))
+    }
+}
+
+impl PartialEq<I256> for i128 {
+    fn eq(&self, other: &I256) -> bool {
+        I256::from_i128(*self) == *other
+    }
+}
+
+impl PartialOrd<I256> for i128 {
+    fn partial_cmp(&self, other: &I256) -> Option<std::cmp::Ordering> {
+        Some(I256::from_i128(*self).cmp(other))
+    }
+}
+
+impl TryFrom<I256> for u64 {
+    type Error = ();
+    fn try_from(v: I256) -> Result<Self, ()> {
+        if v.neg || v.mag.hi != 0 {
+            return Err(());
+        }
+        Self::try_from(v.mag.lo).map_err(|_| ())
+    }
+}
+
+impl TryFrom<I256> for i64 {
+    type Error = ();
+    fn try_from(v: I256) -> Result<Self, ()> {
+        i128::try_from(v).and_then(|n| Self::try_from(n).map_err(|_| ()))
+    }
+}
+
+impl TryFrom<I256> for u128 {
+    type Error = ();
+    fn try_from(v: I256) -> Result<Self, ()> {
+        if v.neg || v.mag.hi != 0 {
+            Err(())
+        } else {
+            Ok(v.mag.lo)
+        }
+    }
+}
+
+impl TryFrom<I256> for i128 {
+    type Error = ();
+    fn try_from(v: I256) -> Result<Self, ()> {
+        if v.mag.hi != 0 {
+            return Err(());
+        }
+        if v.neg {
+            if v.mag.lo == (1u128 << 127) {
+                Ok(Self::MIN)
+            } else if v.mag.lo < (1u128 << 127) {
+                Ok(-(v.mag.lo as Self))
+            } else {
+                Err(())
+            }
+        } else {
+            Self::try_from(v.mag.lo).map_err(|_| ())
+        }
+    }
+}
+
+impl TryFrom<I256> for usize {
+    type Error = ();
+    fn try_from(v: I256) -> Result<Self, ()> {
+        u64::try_from(v).and_then(|n| Self::try_from(n).map_err(|_| ()))
+    }
+}
+
+impl std::fmt::Display for I256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.neg {
+            f.write_str("-")?;
+        }
+        std::fmt::Display::fmt(&self.mag, f)
+    }
+}
+
+/// Exact reduced rational number (`den > 0`) using overflow-checked `I256` arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rat {
-    num: i128,
-    den: i128,
+    num: I256,
+    den: I256,
 }
 
 impl Rat {
-    const ZERO: Self = Self { num: 0, den: 1 };
+    const ZERO: Self = Self {
+        num: I256::ZERO,
+        den: I256::ONE,
+    };
 
-    fn from_int(n: i128) -> Self {
-        Self { num: n, den: 1 }
+    const fn from_int(n: i128) -> Self {
+        Self {
+            num: I256::from_i128(n),
+            den: I256::ONE,
+        }
     }
 
-    fn new(mut num: i128, mut den: i128) -> Result<Self, KernelError> {
-        if den == 0 {
+    const fn from_i256(n: I256) -> Self {
+        Self {
+            num: n,
+            den: I256::ONE,
+        }
+    }
+
+    fn new(mut num: I256, mut den: I256) -> Result<Self, KernelError> {
+        if den.is_zero() {
             return Err(invalid("rational division by zero"));
         }
-        if den < 0 {
-            num = num
-                .checked_neg()
-                .ok_or_else(|| invalid("rat neg overflow"))?;
-            den = den
-                .checked_neg()
-                .ok_or_else(|| invalid("rat neg overflow"))?;
+        if den.is_neg() {
+            num = num.neg();
+            den = den.neg();
         }
-        if num == 0 {
+        if num.is_zero() {
             return Ok(Self::ZERO);
         }
-        let g = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
+        let g = num.gcd(den);
         Ok(Self {
-            num: num / g,
-            den: den / g,
+            num: num
+                .checked_div(g)
+                .ok_or_else(|| invalid("rat gcd div failed"))?,
+            den: den
+                .checked_div(g)
+                .ok_or_else(|| invalid("rat gcd div failed"))?,
         })
     }
 
     fn neg(self) -> Result<Self, KernelError> {
         Ok(Self {
-            num: self
-                .num
-                .checked_neg()
-                .ok_or_else(|| invalid("rat neg overflow"))?,
+            num: self.num.neg(),
             den: self.den,
         })
     }
 
     fn abs(self) -> Result<Self, KernelError> {
-        if self.num < 0 { self.neg() } else { Ok(self) }
+        Ok(Self {
+            num: self.num.abs(),
+            den: self.den,
+        })
     }
 
     fn add(self, rhs: Self) -> Result<Self, KernelError> {
-        let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
+        let g = self.den.gcd(rhs.den);
+        let rhs_den_g = rhs
+            .den
+            .checked_div(g)
+            .ok_or_else(|| invalid("rat add gcd failed"))?;
+        let self_den_g = self
+            .den
+            .checked_div(g)
+            .ok_or_else(|| invalid("rat add gcd failed"))?;
         let a = self
             .num
-            .checked_mul(rhs.den / g)
+            .checked_mul(rhs_den_g)
             .ok_or_else(|| invalid("rat add overflow"))?;
         let b = rhs
             .num
-            .checked_mul(self.den / g)
+            .checked_mul(self_den_g)
             .ok_or_else(|| invalid("rat add overflow"))?;
         let num = a
             .checked_add(b)
             .ok_or_else(|| invalid("rat add overflow"))?;
         let den = self
             .den
-            .checked_mul(rhs.den / g)
+            .checked_mul(rhs_den_g)
             .ok_or_else(|| invalid("rat add den overflow"))?;
         Self::new(num, den)
     }
@@ -138,16 +567,20 @@ impl Rat {
     }
 
     fn mul(self, rhs: Self) -> Result<Self, KernelError> {
-        if self.num == 0 || rhs.num == 0 {
+        if self.num.is_zero() || rhs.num.is_zero() {
             return Ok(Self::ZERO);
         }
-        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
-        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs()) as i128;
-        let num = (self.num / g1)
-            .checked_mul(rhs.num / g2)
+        let g1 = self.num.gcd(rhs.den);
+        let g2 = rhs.num.gcd(self.den);
+        let num = self
+            .num
+            .checked_div(g1)
+            .and_then(|a| rhs.num.checked_div(g2).and_then(|b| a.checked_mul(b)))
             .ok_or_else(|| invalid("rat mul overflow"))?;
-        let den = (self.den / g2)
-            .checked_mul(rhs.den / g1)
+        let den = self
+            .den
+            .checked_div(g2)
+            .and_then(|a| rhs.den.checked_div(g1).and_then(|b| a.checked_mul(b)))
             .ok_or_else(|| invalid("rat mul den overflow"))?;
         Self::new(num, den)
     }
@@ -161,25 +594,16 @@ impl Rat {
     }
 
     fn is_zero(self) -> bool {
-        self.num == 0
+        self.num.is_zero()
     }
 
     fn is_pos(self) -> bool {
-        self.num > 0
+        self.num.is_pos()
     }
 
     fn is_neg(self) -> bool {
-        self.num < 0
+        self.num.is_neg()
     }
-}
-
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a.max(1)
 }
 
 /// One open `anchor`. Every id defined while it is open is visible only until its
@@ -1505,33 +1929,29 @@ fn parse_linear_term(
 }
 
 /// Reads a numeral, decimal or rational literal. Only atoms [`literal_sort`] classifies are
-/// numbers: `i128::from_str` alone would also read a declarable symbol such as `+5`.
+/// numbers: integer parsing alone would also read a declarable symbol such as `+5`.
 fn parse_rat_atom(s: &str) -> Result<Rat, KernelError> {
     if literal_sort(s).is_none() {
         return Err(invalid(&format!("not a rational atom: `{s}`")));
     }
-    if let Ok(n) = s.parse::<i128>() {
-        return Ok(Rat::from_int(n));
+    if let Some(n) = I256::parse_dec(s) {
+        return Ok(Rat::from_i256(n));
     }
     if let Some((num_s, den_s)) = s.split_once('/') {
-        let num = num_s
-            .parse::<i128>()
-            .map_err(|_| invalid(&format!("invalid rational numerator `{s}`")))?;
-        let den = den_s
-            .parse::<i128>()
-            .map_err(|_| invalid(&format!("invalid rational denominator `{s}`")))?;
+        let num = I256::parse_dec(num_s)
+            .ok_or_else(|| invalid(&format!("invalid rational numerator `{s}`")))?;
+        let den = I256::parse_dec(den_s)
+            .ok_or_else(|| invalid(&format!("invalid rational denominator `{s}`")))?;
         return Rat::new(num, den);
     }
     if let Some((int_part, frac_part)) = s.split_once('.') {
         let neg = int_part.starts_with('-');
         let digits = format!("{}{}", int_part.trim_start_matches('-'), frac_part);
-        let num = digits
-            .parse::<i128>()
-            .map_err(|_| invalid(&format!("invalid decimal `{s}`")))?;
-        let den = 10i128
-            .checked_pow(frac_part.len() as u32)
+        let num =
+            I256::parse_dec(&digits).ok_or_else(|| invalid(&format!("invalid decimal `{s}`")))?;
+        let den = I256::pow10(frac_part.len() as u32)
             .ok_or_else(|| invalid("decimal denominator overflow"))?;
-        let signed_num = if neg { -num } else { num };
+        let signed_num = if neg { num.neg() } else { num };
         return Rat::new(signed_num, den);
     }
     Err(invalid(&format!("not a rational atom: `{s}`")))
@@ -1569,10 +1989,10 @@ fn verify_bounds_elim(
             "`bounds_elim` requires 1 negated-range premise and 4 integer args `[lo hi min max]`",
         ));
     }
-    let lo = parse_i128(&args[0])?;
-    let hi = parse_i128(&args[1])?;
-    let min_v = parse_i128(&args[2])?;
-    let max_v = parse_i128(&args[3])?;
+    let lo = parse_i256(&args[0])?;
+    let hi = parse_i256(&args[1])?;
+    let min_v = parse_i256(&args[2])?;
+    let max_v = parse_i256(&args[3])?;
     if lo > hi || lo < min_v || hi > max_v {
         return Err(invalid(&format!(
             "`bounds_elim` interval [{lo}, {hi}] is NOT contained in [{min_v}, {max_v}]"
@@ -2406,6 +2826,20 @@ fn parse_i128(sexpr: &SExpr) -> Result<i128, KernelError> {
     }
 }
 
+/// Reads an integer numeral into exact 256-bit signed precision.
+fn parse_i256(sexpr: &SExpr) -> Result<I256, KernelError> {
+    match sexpr {
+        SExpr::Atom(s) if literal_sort(s) == Some(Sort::Int) => {
+            I256::parse_dec(s).ok_or_else(|| invalid(&format!("integer atom out of range: `{s}`")))
+        }
+        SExpr::Atom(s) => Err(invalid(&format!("expected integer atom, found `{s}`"))),
+        SExpr::List(xs) if xs.len() == 2 && xs[0].as_atom() == Some("-") => {
+            Ok(parse_i256(&xs[1])?.neg())
+        }
+        _ => Err(invalid("expected integer S-expression")),
+    }
+}
+
 fn invalid(msg: &str) -> KernelError {
     KernelError {
         reason: UnknownReason::CertificateInvalid,
@@ -2551,9 +2985,59 @@ mod tests {
             assert!(parse_linear_term(&term(&format!("(/ {plus} 1)")), &sig).is_err());
             assert!(parse_poly(&term(&format!("(/ {plus} 1)")), &sig).is_err());
         }
-        let huge = "1000000000000000000000000000000000000000000";
+        let huge =
+            "1000000000000000000000000000000000000000000000000000000000000000000000000000000";
         assert!(parse_linear_term(&term(huge), &sig).is_err());
         assert!(parse_poly(&term(huge), &sig).is_err());
+    }
+
+    #[test]
+    fn i256_and_128bit_rat_boundaries() {
+        let min_i128 = I256::from_i128(i128::MIN);
+        let max_u128 = I256::from_u128(u128::MAX);
+        assert_eq!(i128::try_from(min_i128), Ok(i128::MIN));
+        assert_eq!(u128::try_from(max_u128), Ok(u128::MAX));
+        assert!(u128::try_from(min_i128).is_err());
+        assert!(i128::try_from(max_u128).is_err());
+        assert_eq!(
+            min_i128.neg().to_string(),
+            "170141183460469231731687303715884105728"
+        );
+        assert_eq!(
+            max_u128.to_string(),
+            "340282366920938463463374607431768211455"
+        );
+        let sq = max_u128.checked_mul(max_u128).unwrap();
+        let (q, r) = sq.div_rem(max_u128).unwrap();
+        assert_eq!(q, max_u128);
+        assert_eq!(r, I256::ZERO);
+        assert!(sq.to_string().len() > 70);
+        assert_eq!(
+            I256::parse_trout_int("0xff_ff"),
+            Some(I256::from_i128(0xffff))
+        );
+        assert_eq!(I256::parse_trout_int("0b1010"), Some(I256::from_i128(10)));
+        assert_eq!(I256::parse_trout_int("0o77"), Some(I256::from_i128(63)));
+        assert_eq!(I256::parse_trout_int("-42"), Some(I256::from_i128(-42)));
+        assert_eq!(I256::pow10(3), Some(I256::from_i128(1000)));
+        assert_eq!(
+            min_i128.checked_sub(max_u128).unwrap().abs_string(),
+            "510423550381407695195061911147652317183"
+        );
+        assert!(min_i128 < 0i128);
+        assert!(0i128 < max_u128);
+        assert_eq!(u64::try_from(I256::from_i128(42)), Ok(42));
+        assert_eq!(i64::try_from(I256::from_i128(-42)), Ok(-42));
+        assert_eq!(usize::try_from(I256::from_i128(7)), Ok(7));
+        let r_min = parse_rat(&term("(- 170141183460469231731687303715884105728)")).unwrap();
+        let r_max = parse_rat(&term("340282366920938463463374607431768211455")).unwrap();
+        assert!(r_min.neg().unwrap().is_pos());
+        assert!(r_max.add(r_min).unwrap().is_pos());
+        assert!(r_max.div(Rat::from_int(3)).is_ok());
+        assert_eq!(
+            parse_i256(&term("340282366920938463463374607431768211455")).unwrap(),
+            max_u128
+        );
     }
 
     #[test]

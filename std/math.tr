@@ -2,6 +2,30 @@ const INFINITY_BITS: i64 = 9218868437227405312
 
 const NAN_BITS: i64 = 9221120237041090560
 
+pub const PI: f64 = 3.141592653589793
+
+pub const TAU: f64 = 6.283185307179586
+
+pub const FRAC_PI_2: f64 = 1.5707963267948966
+
+pub const FRAC_PI_4: f64 = 0.7853981633974483
+
+pub const E: f64 = 2.718281828459045
+
+pub const LN_2: f64 = 0.6931471805599453
+
+pub const LN_10: f64 = 2.302585092994046
+
+pub const SQRT_2: f64 = 1.4142135623730951
+
+pub const INFINITY: f64 = core::from_bits(INFINITY_BITS)
+
+pub const NEG_INFINITY: f64 = core::from_bits(-4503599627370496)
+
+pub const NAN: f64 = core::from_bits(NAN_BITS)
+
+pub const EPSILON: f64 = 2.220446049250313e-16
+
 fn magnitude(bits: i64) -> i64 {
     if bits < 0 {
         bits -% i64::MIN
@@ -18,6 +42,20 @@ pub fn is_finite(x: f64) -> bool {
     magnitude(core::bits(x)) < INFINITY_BITS
 }
 
+pub fn is_infinite(x: f64) -> bool {
+    magnitude(core::bits(x)) == INFINITY_BITS
+}
+
+pub fn is_normal(x: f64) -> bool {
+    let exp = ((magnitude(core::bits(x)) as u64) >> 52) as i64
+    exp > 0 && exp < 2047
+}
+
+pub fn is_subnormal(x: f64) -> bool {
+    let mag = magnitude(core::bits(x))
+    mag > 0 && ((mag as u64) >> 52) == 0
+}
+
 pub fn canonical(x: f64) -> f64 {
     if is_nan(x) {
         core::from_bits(NAN_BITS)
@@ -28,6 +66,13 @@ pub fn canonical(x: f64) -> f64 {
 
 pub fn abs(x: f64) -> f64 {
     canonical(core::from_bits(magnitude(core::bits(x))))
+}
+
+pub fn copysign(x: f64, y: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    with_sign(magnitude(core::bits(x)) as u64, core::bits(y) < 0)
 }
 
 pub fn min(x: f64, y: f64) -> f64 {
@@ -296,6 +341,1597 @@ pub fn gcd(a: i64, b: i64) -> i64 {
     x as i64
 }
 
+const LN2_HI: f64 = 0.6931471803691238
+
+const LN2_LO: f64 = 1.9082149292705877e-10
+
+const INV_LN2: f64 = 1.4426950408889634
+
+const IVLN2_H: f64 = 1.4426946640014648
+
+const IVLN2_L: f64 = 3.768874985636099e-07
+
+const IVLN10_H: f64 = 0.4342944622039795
+
+const IVLN10_L: f64 = 1.9699272335463627e-08
+
+const LOG10_2HI: f64 = 0.30102999566361177
+
+const LOG10_2LO: f64 = 3.694239077158931e-13
+
+const EXP_P1: f64 = 0.16666666666666602
+
+const EXP_P2: f64 = -0.0027777777777015593
+
+const EXP_P3: f64 = 6.613756321437934e-05
+
+const EXP_P4: f64 = -1.6533902205465252e-06
+
+const EXP_P5: f64 = 4.1381367970572385e-08
+
+const EXPM1_Q1: f64 = -0.03333333333333313
+
+const EXPM1_Q2: f64 = 0.0015873015872548146
+
+const EXPM1_Q3: f64 = -7.93650757867488e-05
+
+const EXPM1_Q4: f64 = 4.008217827329362e-06
+
+const EXPM1_Q5: f64 = -2.0109921818362437e-07
+
+const LG1: f64 = 0.6666666666666735
+
+const LG2: f64 = 0.3999999999940942
+
+const LG3: f64 = 0.2857142874366239
+
+const LG4: f64 = 0.22222198432149784
+
+const LG5: f64 = 0.1818357216161805
+
+const LG6: f64 = 0.15313837699209373
+
+const LG7: f64 = 0.14798198605116586
+
+const PIO2_1: f64 = 1.5707963267341256
+
+const PIO2_1T: f64 = 6.077100506506192e-11
+
+const PIO2_2: f64 = 6.077100506303966e-11
+
+const PIO2_2T: f64 = 2.0222662487959506e-21
+
+const PIO2_3: f64 = 2.0222662487111665e-21
+
+const PIO2_3T: f64 = 8.4784276603689e-32
+
+const INVPIO2: f64 = 0.6366197723675814
+
+const PIO2_HI: f64 = 1.5707963267948966
+
+const PIO2_LO: f64 = 6.123233995736766e-17
+
+const PI_HI: f64 = 3.141592653589793
+
+const PI_LO: f64 = 1.2246467991473532e-16
+
+const PIO4_HI: f64 = 0.7853981633974483
+
+const PIO4_LO: f64 = 3.061616997868383e-17
+
+const SIN_S1: f64 = -0.16666666666666632
+
+const SIN_S2: f64 = 0.00833333333332249
+
+const SIN_S3: f64 = -0.0001984126982985795
+
+const SIN_S4: f64 = 2.7557313707070068e-06
+
+const SIN_S5: f64 = -2.5050760253406863e-08
+
+const SIN_S6: f64 = 1.58969099521155e-10
+
+const COS_C1: f64 = 0.0416666666666666
+
+const COS_C2: f64 = -0.001388888888887411
+
+const COS_C3: f64 = 2.480158728947673e-05
+
+const COS_C4: f64 = -2.7557314351390663e-07
+
+const COS_C5: f64 = 2.087572321298175e-09
+
+const COS_C6: f64 = -1.1359647557788195e-11
+
+const TAN_T0: f64 = 0.3333333333333341
+
+const TAN_T1: f64 = 0.13333333333320124
+
+const TAN_T2: f64 = 0.05396825397622605
+
+const TAN_T3: f64 = 0.021869488294859542
+
+const TAN_T4: f64 = 0.0088632398235993
+
+const TAN_T5: f64 = 0.0035920791075913124
+
+const TAN_T6: f64 = 0.0014562094543252903
+
+const TAN_T7: f64 = 0.0005880412408202641
+
+const TAN_T8: f64 = 0.0002464631348184699
+
+const TAN_T9: f64 = 7.817944429395571e-05
+
+const TAN_T10: f64 = 7.140724913826082e-05
+
+const TAN_T11: f64 = -1.8558637485527546e-05
+
+const TAN_T12: f64 = 2.590730518636337e-05
+
+const ASIN_PS0: f64 = 0.16666666666666666
+
+const ASIN_PS1: f64 = -0.3255658186224009
+
+const ASIN_PS2: f64 = 0.20121253213486293
+
+const ASIN_PS3: f64 = -0.04005553450067941
+
+const ASIN_PS4: f64 = 0.0007915349942898145
+
+const ASIN_PS5: f64 = 3.479331075960212e-05
+
+const ASIN_QS1: f64 = -2.403394911734414
+
+const ASIN_QS2: f64 = 2.0209457602335057
+
+const ASIN_QS3: f64 = -0.6882839716054533
+
+const ASIN_QS4: f64 = 0.07703815055590194
+
+const ATAN_T0: f64 = 0.3333333333333293
+
+const ATAN_T1: f64 = -0.19999999999876483
+
+const ATAN_T2: f64 = 0.14285714272503466
+
+const ATAN_T3: f64 = -0.11111110405462356
+
+const ATAN_T4: f64 = 0.09090887133436507
+
+const ATAN_T5: f64 = -0.0769187620504483
+
+const ATAN_T6: f64 = 0.06661073137387531
+
+const ATAN_T7: f64 = -0.058335701337905735
+
+const ATAN_T8: f64 = 0.049768779946159324
+
+const ATAN_T9: f64 = -0.036531572744216916
+
+const ATAN_T10: f64 = 0.016285820115365782
+
+const ATAN_HI0: f64 = 0.4636476090008061
+
+const ATAN_LO0: f64 = 2.2698777452961687e-17
+
+const ATAN_HI1: f64 = 0.7853981633974483
+
+const ATAN_LO1: f64 = 3.061616997868383e-17
+
+const ATAN_HI2: f64 = 0.982793723247329
+
+const ATAN_LO2: f64 = 1.3903311031230998e-17
+
+const ATAN_HI3: f64 = 1.5707963267948966
+
+const ATAN_LO3: f64 = 6.123233995736766e-17
+
+const TWO54: f64 = 18014398509481984.0
+
+const TWO53: f64 = 9007199254740992.0
+
+const TWO52: f64 = 4503599627370496.0
+
+const TWO_1023: f64 = core::from_bits(9214364837600034816)
+
+const TWO_M1022: f64 = core::from_bits(4503599627370496)
+
+fn trunc_lo32(x: f64) -> f64 {
+    let u = ((core::bits(x) as u64) >> 32) << 32
+    core::from_bits(u as i64)
+}
+
+fn trunc_lo27(x: f64) -> f64 {
+    let u = ((core::bits(x) as u64) >> 27) << 27
+    core::from_bits(u as i64)
+}
+
+fn ldexp_pow2(x: f64, exp_in: i64) -> f64 {
+    if x == 0.0 || !is_finite(x) || exp_in == 0 {
+        return x
+    }
+    let mut v = x
+    let mut n = exp_in
+    if n > 1023 {
+        v = v * TWO_1023
+        n = n -% 1023
+        if n > 1023 {
+            v = v * TWO_1023
+            n = n -% 1023
+            if n > 1023 {
+                n = 1023
+            }
+        }
+    } else if n < -1022 {
+        v = v * TWO_M1022
+        n = n +% 1022
+        if n < -1022 {
+            v = v * TWO_M1022
+            n = n +% 1022
+            if n < -1022 {
+                n = -1022
+            }
+        }
+    }
+    let scale = core::from_bits((((n +% 1023) as u64) << 52) as i64)
+    v * scale
+}
+
+pub fn cbrt(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 || is_infinite(x) {
+        return x
+    }
+    let neg = core::bits(x) < 0
+    let ax = abs(x)
+    let u = core::bits(ax) as u64
+    let hx = u >> 32
+    let mut t: f64 = 0.0
+    if hx < 1048576 {
+        let scaled = TWO54 * ax
+        let sh = (core::bits(scaled) as u64) >> 32
+        let th = (sh / 3) +% 696219795
+        t = core::from_bits((th << 32) as i64)
+    } else {
+        let th = (hx / 3) +% 715094163
+        t = core::from_bits((th << 32) as i64)
+    }
+    let c = 0.5428571428571428
+    let d = -0.7053061224489796
+    let e = 1.4142857142857144
+    let f = 1.6071428571428572
+    let g = 0.35714285714285715
+    let r0 = (t * t) * (t / ax)
+    let s0 = c + r0
+    t = t * (g + f / (s0 + e + d / s0))
+    let t_u = (((core::bits(t) as u64) +% 2147483649) >> 30) << 30
+    t = core::from_bits(t_u as i64)
+    let s1 = t * t
+    let r1 = ax / s1
+    let w1 = t + t
+    let r2 = (r1 - t) / (w1 + r1)
+    t = t + t * r2
+    if neg {
+        -t
+    } else {
+        t
+    }
+}
+
+pub fn hypot(x: f64, y: f64) -> f64 {
+    if is_infinite(x) || is_infinite(y) {
+        return INFINITY
+    }
+    if is_nan(x) || is_nan(y) {
+        return core::from_bits(NAN_BITS)
+    }
+    let mut a = abs(x)
+    let mut b = abs(y)
+    if a < b {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    if b == 0.0 {
+        return a
+    }
+    if a == b {
+        return a * SQRT_2
+    }
+    let mut scale_exp: i64 = 0
+    if a > core::from_bits(6858982232485265408) {
+        a = ldexp_pow2(a, -600)
+        b = ldexp_pow2(b, -600)
+        scale_exp = 600
+    } else if a < core::from_bits(2355382605114769408) {
+        a = ldexp_pow2(a, 600)
+        b = ldexp_pow2(b, 600)
+        scale_exp = -600
+    }
+    if b < a * core::from_bits(4336966441157787648) {
+        return ldexp_pow2(a, scale_exp)
+    }
+    let t1 = trunc_lo32(a)
+    let t2 = a - t1
+    let y1 = trunc_lo32(b)
+    let y2 = b - y1
+    let w = core::sqrt(t1 * t1 + y1 * y1 + (t2 * (a + t1) + y2 * (b + y1)))
+    canonical(ldexp_pow2(w, scale_exp))
+}
+
+pub fn exp(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x > 709.782712893383973096 {
+        return INFINITY
+    }
+    if x < -745.133219101941108420 {
+        return 0.0
+    }
+    if abs(x) < 3.725290298461914e-09 {
+        return 1.0 + x
+    }
+    let half = if x >= 0.0 {
+        0.5
+    } else {
+        -0.5
+    }
+    let k = (INV_LN2 * x + half) as i64
+    let dk = k as f64
+    let hi = x - dk * LN2_HI
+    let lo = dk * LN2_LO
+    let r = hi - lo
+    let t = r * r
+    let c = r - t * (EXP_P1 + t * (EXP_P2 + t * (EXP_P3 + t * (EXP_P4 + t * EXP_P5))))
+    let y = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+    canonical(ldexp_pow2(y, k))
+}
+
+pub fn exp2(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x >= 1024.0 {
+        return INFINITY
+    }
+    if x <= -1075.0 {
+        return 0.0
+    }
+    if x == 0.0 {
+        return 1.0
+    }
+    let k = floor(x + 0.5) as i64
+    let r = x - (k as f64)
+    if r == 0.0 {
+        return ldexp_pow2(1.0, k)
+    }
+    let rh = trunc_lo27(r)
+    let rl = r - rh
+    let hi = rh * LN2_HI
+    let lo = -(rl * LN2_HI + r * LN2_LO)
+    let t = hi - lo
+    let t2 = t * t
+    let c = t - t2 * (EXP_P1 + t2 * (EXP_P2 + t2 * (EXP_P3 + t2 * (EXP_P4 + t2 * EXP_P5))))
+    let y = 1.0 - ((lo - (t * c) / (2.0 - c)) - hi)
+    canonical(ldexp_pow2(y, k))
+}
+
+pub fn expm1(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 {
+        return x
+    }
+    if x > 709.782712893383973096 {
+        return INFINITY
+    }
+    if x < -56.0 * LN2_HI {
+        return -1.0
+    }
+    let ax = abs(x)
+    if ax < 5.551115123125783e-17 {
+        return x
+    }
+    let mut k: i64 = 0
+    let mut r = x
+    let mut c = 0.0
+    if ax > 0.5 * LN2_HI {
+        let mut hi = 0.0
+        let mut lo = 0.0
+        if ax < 1.5 * LN2_HI {
+            if x > 0.0 {
+                hi = x - LN2_HI
+                lo = LN2_LO
+                k = 1
+            } else {
+                hi = x + LN2_HI
+                lo = -LN2_LO
+                k = -1
+            }
+        } else {
+            let half = if x >= 0.0 {
+                0.5
+            } else {
+                -0.5
+            }
+            k = (INV_LN2 * x + half) as i64
+            let dk = k as f64
+            hi = x - dk * LN2_HI
+            lo = dk * LN2_LO
+        }
+        r = hi - lo
+        c = (hi - r) - lo
+    }
+    let hfx = 0.5 * r
+    let hxs = r * hfx
+    let r1 = 1.0 + hxs * (EXPM1_Q1 + hxs * (EXPM1_Q2 + hxs * (EXPM1_Q3 + hxs * (EXPM1_Q4 + hxs * EXPM1_Q5))))
+    let t = 3.0 - r1 * hfx
+    let mut e = hxs * ((r1 - t) / (6.0 - r * t))
+    if k == 0 {
+        return r - (r * e - hxs)
+    }
+    e = (r * (e - c) - c) - hxs
+    if k == -1 {
+        return 0.5 * (r - e) - 0.5
+    }
+    if k == 1 {
+        if r < -0.25 {
+            return -2.0 * (e - (r + 0.5))
+        }
+        return 1.0 + 2.0 * (r - e)
+    }
+    if k <= -2 || k > 56 {
+        let y = 1.0 - (e - r)
+        return canonical(ldexp_pow2(y, k) - 1.0)
+    }
+    if k >= 2 && k < 20 {
+        let sh = (k as u64) & 31
+        let t_bits = ((1072693248 as u64) -% ((2097152 as u64) >> sh)) << 32
+        let t_val = core::from_bits(t_bits as i64)
+        let y = t_val - (e - r)
+        return canonical(ldexp_pow2(y, k))
+    }
+    let t_val = core::from_bits((((1023 -% k) as u64) << 52) as i64)
+    let y = (r - (e + t_val)) + 1.0
+    canonical(ldexp_pow2(y, k))
+}
+
+pub fn ln(x: f64) -> f64 {
+    if is_nan(x) || x < 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 {
+        return NEG_INFINITY
+    }
+    if is_infinite(x) {
+        return INFINITY
+    }
+    let mut xv = x
+    let mut u = core::bits(xv) as u64
+    let mut hx = u >> 32
+    let mut lx = u & 4294967295
+    let mut k: i64 = 0
+    if hx < 1048576 {
+        k = k -% 54
+        xv = xv * TWO54
+        u = core::bits(xv) as u64
+        hx = u >> 32
+        lx = u & 4294967295
+    }
+    k = k +% (((hx >> 20) as i64) -% 1023)
+    hx = hx & 1048575
+    let i = (hx +% 614244) & 1048576
+    let hx_adj = hx | (i ^ 1072693248)
+    xv = core::from_bits(((hx_adj << 32) | lx) as i64)
+    k = k +% ((i >> 20) as i64)
+    let f = xv - 1.0
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let t1 = w * (LG2 + w * (LG4 + w * LG6))
+    let t2 = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7)))
+    let r = t2 + t1
+    let hfsq = 0.5 * f * f
+    if k == 0 {
+        return f - (hfsq - s * (hfsq + r))
+    }
+    let dk = k as f64
+    dk * LN2_HI - ((hfsq - (s * (hfsq + r) + dk * LN2_LO)) - f)
+}
+
+pub fn log2(x: f64) -> f64 {
+    if is_nan(x) || x < 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 {
+        return NEG_INFINITY
+    }
+    if is_infinite(x) {
+        return INFINITY
+    }
+    let mut xv = x
+    let mut u = core::bits(xv) as u64
+    let mut hx = u >> 32
+    let mut lx = u & 4294967295
+    let mut k: i64 = 0
+    if hx < 1048576 {
+        k = k -% 54
+        xv = xv * TWO54
+        u = core::bits(xv) as u64
+        hx = u >> 32
+        lx = u & 4294967295
+    }
+    k = k +% (((hx >> 20) as i64) -% 1023)
+    hx = hx & 1048575
+    let i = (hx +% 614244) & 1048576
+    let hx_adj = hx | (i ^ 1072693248)
+    xv = core::from_bits(((hx_adj << 32) | lx) as i64)
+    k = k +% ((i >> 20) as i64)
+    let f = xv - 1.0
+    if f == 0.0 {
+        return k as f64
+    }
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let r = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7))) + w * (LG2 + w * (LG4 + w * LG6))
+    let hfsq = 0.5 * f * f
+    let val_hi = trunc_lo32(f - hfsq)
+    let val_lo = (f - val_hi) - hfsq + s * (hfsq + r)
+    (k as f64) + (val_hi * IVLN2_H + (val_lo * IVLN2_H + (val_hi + val_lo) * IVLN2_L))
+}
+
+pub fn log10(x: f64) -> f64 {
+    if is_nan(x) || x < 0.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 {
+        return NEG_INFINITY
+    }
+    if is_infinite(x) {
+        return INFINITY
+    }
+    let mut xv = x
+    let mut u = core::bits(xv) as u64
+    let mut hx = u >> 32
+    let mut lx = u & 4294967295
+    let mut k: i64 = 0
+    if hx < 1048576 {
+        k = k -% 54
+        xv = xv * TWO54
+        u = core::bits(xv) as u64
+        hx = u >> 32
+        lx = u & 4294967295
+    }
+    k = k +% (((hx >> 20) as i64) -% 1023)
+    hx = hx & 1048575
+    let i = (hx +% 614244) & 1048576
+    let hx_adj = hx | (i ^ 1072693248)
+    xv = core::from_bits(((hx_adj << 32) | lx) as i64)
+    k = k +% ((i >> 20) as i64)
+    let f = xv - 1.0
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let r = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7))) + w * (LG2 + w * (LG4 + w * LG6))
+    let hfsq = 0.5 * f * f
+    let val_hi = trunc_lo32(f - hfsq)
+    let val_lo = (f - val_hi) - hfsq + s * (hfsq + r)
+    let y = k as f64
+    let hi = val_hi * IVLN10_H
+    let lo = y * LOG10_2LO + (val_lo + val_hi) * IVLN10_L + val_lo * IVLN10_H
+    (y * LOG10_2HI + hi) + lo
+}
+
+pub fn ln_1p(x: f64) -> f64 {
+    if is_nan(x) || x < -1.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == -1.0 {
+        return NEG_INFINITY
+    }
+    if x == 0.0 || is_infinite(x) {
+        return x
+    }
+    let ax = abs(x)
+    if ax < 5.551115123125783e-17 {
+        return x
+    }
+    let mut k: i64 = 0
+    let mut f = x
+    let mut c = 0.0
+    if ax >= 0.2928932188134524 {
+        let mut u_val = x
+        if ax < TWO54 {
+            u_val = 1.0 + x
+            if ax >= 1.0 {
+                c = 1.0 - (u_val - x)
+            } else {
+                c = x - (u_val - 1.0)
+            }
+        }
+        let bits = core::bits(u_val) as u64
+        let mut hu = bits >> 32
+        let lu = bits & 4294967295
+        k = ((hu >> 20) as i64) -% 1023
+        hu = hu & 1048575
+        let mut u_norm = 0.0
+        if hu < 434334 {
+            u_norm = core::from_bits((((hu | 1072693248) << 32) | lu) as i64)
+        } else {
+            k = k +% 1
+            u_norm = core::from_bits((((hu | 1071644672) << 32) | lu) as i64)
+        }
+        f = u_norm - 1.0
+        if c != 0.0 {
+            c = c / u_val
+        }
+    }
+    let hfsq = 0.5 * f * f
+    let s = f / (2.0 + f)
+    let z = s * s
+    let w = z * z
+    let r = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7))) + w * (LG2 + w * (LG4 + w * LG6))
+    if k == 0 {
+        return f - (hfsq - s * (hfsq + r))
+    }
+    let dk = k as f64
+    dk * LN2_HI - ((hfsq - (s * (hfsq + r) + (dk * LN2_LO + c))) - f)
+}
+
+fn two_over_pi_word(idx: i64) -> u64 {
+    match idx {
+        0 => 2734261102,
+        1 => 1313084713,
+        2 => 4230436817,
+        3 => 4113882560,
+        4 => 3680671129,
+        5 => 1011060801,
+        6 => 4266746795,
+        7 => 3736847713,
+        8 => 3072618042,
+        9 => 1112396512,
+        10 => 105459434,
+        11 => 164729372,
+        12 => 4263373596,
+        13 => 2972297022,
+        14 => 3900847605,
+        15 => 784024708,
+        16 => 3919343654,
+        17 => 3026157121,
+        18 => 965858873,
+        19 => 2203269620,
+        20 => 2625920907,
+        21 => 3187222587,
+        22 => 536385535,
+        23 => 3724908559,
+        24 => 4012839307,
+        25 => 1510632735,
+        26 => 1832287951,
+        27 => 667617719,
+        28 => 1330003814,
+        29 => 2657085997,
+        30 => 1965537991,
+        31 => 3957715323,
+        32 => 1023883767,
+        33 => 2320667370,
+        34 => 1811636145,
+        35 => 529358088,
+        36 => 1443049542,
+        37 => 4235946923,
+        38 => 4040145952,
+        39 => 2599695901,
+        40 => 2850263393,
+        41 => 1592138504,
+        42 => 1704559967,
+        43 => 346056768,
+        _ => 0,
+    }
+}
+
+struct RemAcc {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    w4: u64,
+    w5: u64,
+    w6: u64,
+    w7: u64,
+    w8: u64,
+    w9: u64,
+}
+
+fn acc_get(a: RemAcc, idx: i64) -> u64 {
+    match idx {
+        0 => a.w0,
+        1 => a.w1,
+        2 => a.w2,
+        3 => a.w3,
+        4 => a.w4,
+        5 => a.w5,
+        6 => a.w6,
+        7 => a.w7,
+        8 => a.w8,
+        9 => a.w9,
+        _ => 0,
+    }
+}
+
+fn acc_set(a: RemAcc, idx: i64, v: u64) -> RemAcc {
+    let mut out = a
+    if idx == 0 {
+        out.w0 = v
+    } else if idx == 1 {
+        out.w1 = v
+    } else if idx == 2 {
+        out.w2 = v
+    } else if idx == 3 {
+        out.w3 = v
+    } else if idx == 4 {
+        out.w4 = v
+    } else if idx == 5 {
+        out.w5 = v
+    } else if idx == 6 {
+        out.w6 = v
+    } else if idx == 7 {
+        out.w7 = v
+    } else if idx == 8 {
+        out.w8 = v
+    } else if idx == 9 {
+        out.w9 = v
+    }
+    out
+}
+
+fn acc_bits32(a: RemAcc, bit_pos: i64) -> u64 {
+    if bit_pos < 0 {
+        return 0
+    }
+    let w_idx = bit_pos / 32
+    let sh = (bit_pos % 32) as u64
+    let lo_w = acc_get(a, w_idx)
+    let hi_w = acc_get(a, w_idx +% 1)
+    if sh == 0 {
+        return lo_w
+    }
+    let sh_l = (32 -% sh) & 31
+    let sh_r = sh & 31
+    ((lo_w >> sh_r) | ((hi_w << sh_l) & 4294967295)) & 4294967295
+}
+
+struct RemPio2 {
+    q: i64,
+    y0: f64,
+    y1: f64,
+}
+
+fn payne_hanek(ax: f64) -> RemPio2 {
+    let u = core::bits(ax) as u64
+    let e = (((u >> 52) & 2047) as i64) -% 1023
+    let mant = (u & 4503599627370495) | 4503599627370496
+    let m_hi = mant >> 32
+    let m_lo = mant & 4294967295
+    let k0 = if e > 86 {
+        (e -% 86) / 32
+    } else {
+        0
+    }
+    let mut acc = RemAcc { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0, w8: 0, w9: 0 }
+    let mut j: i64 = 0
+    while j < 7 {
+        let w = two_over_pi_word(k0 +% j)
+        let p_lo = m_lo *% w
+        let p_hi = m_hi *% w
+        let off = 6 -% j
+        let s0 = acc_get(acc, off) +% (p_lo & 4294967295)
+        acc = acc_set(acc, off, s0 & 4294967295)
+        let c1 = s0 >> 32
+        let s1 = acc_get(acc, off +% 1) +% (p_lo >> 32) +% (p_hi & 4294967295) +% c1
+        acc = acc_set(acc, off +% 1, s1 & 4294967295)
+        let c2 = s1 >> 32
+        let s2 = acc_get(acc, off +% 2) +% (p_hi >> 32) +% c2
+        acc = acc_set(acc, off +% 2, s2 & 4294967295)
+        let mut c = s2 >> 32
+        let mut idx = off +% 3
+        while c != 0 && idx < 10 {
+            let s = acc_get(acc, idx) +% c
+            acc = acc_set(acc, idx, s & 4294967295)
+            c = s >> 32
+            idx = idx +% 1
+        }
+        j = j +% 1
+    }
+    let bp = (32 *% (k0 +% 6)) +% 84 -% e
+    let mut q = (acc_bits32(acc, bp) & 3) as i64
+    let f3 = acc_bits32(acc, bp -% 32)
+    let f2 = acc_bits32(acc, bp -% 64)
+    let f1 = acc_bits32(acc, bp -% 96)
+    let f0 = acc_bits32(acc, bp -% 128)
+    let mut f_hi64 = (f3 << 32) | f2
+    let mut f_lo64 = (f1 << 32) | f0
+    let mut neg = false
+    if f_hi64 >= (i64::MIN as u64) {
+        q = (q +% 1) & 3
+        neg = true
+        let borrow: u64 = if f_lo64 != 0 {
+            1
+        } else {
+            0
+        }
+        f_lo64 = 0 -% f_lo64
+        f_hi64 = (~f_hi64) +% (1 -% borrow)
+    }
+    let mut shift: i64 = 0
+    if f_hi64 == 0 {
+        if f_lo64 == 0 {
+            return RemPio2 { q: q, y0: 0.0, y1: 0.0 }
+        }
+        f_hi64 = f_lo64
+        f_lo64 = 0
+        shift = 64
+    }
+    let lz = f_hi64.leading_zeros() as u64
+    if lz > 0 && lz < 64 {
+        let inv_lz = (64 -% lz) & 63
+        let sh_lz = lz & 63
+        f_hi64 = (f_hi64 << sh_lz) | (f_lo64 >> inv_lz)
+        f_lo64 = f_lo64 << sh_lz
+        shift = shift +% (lz as i64)
+    }
+    let top53 = f_hi64 >> 11
+    let rem11 = f_hi64 & 2047
+    let next53 = (rem11 << 42) | (f_lo64 >> 22)
+    let mut r_hi = ldexp_pow2(top53 as f64, 0 -% (53 +% shift))
+    let mut r_lo = ldexp_pow2(next53 as f64, 0 -% (106 +% shift))
+    if neg {
+        r_hi = -r_hi
+        r_lo = -r_lo
+    }
+    let rh_h = trunc_lo27(r_hi)
+    let rh_l = r_hi - rh_h
+    let p_hi = rh_h * PIO2_1
+    let p_lo = rh_l * PIO2_1 + r_hi * PIO2_1T + r_lo * PIO2_1
+    let y0 = p_hi + p_lo
+    let y1 = (p_hi - y0) + p_lo
+    RemPio2 { q: q, y0: y0, y1: y1 }
+}
+
+fn rem_pio2(x: f64) -> RemPio2 {
+    let ax = abs(x)
+    if ax <= PIO4_HI {
+        return RemPio2 { q: 0, y0: x, y1: 0.0 }
+    }
+    if ax < 823549.6645826428 {
+        let fn_val = floor(ax * INVPIO2 + 0.5)
+        let n = fn_val as i64
+        let mut r = ax - fn_val * PIO2_1
+        let t1 = r
+        let w2 = fn_val * PIO2_2
+        r = t1 - w2
+        let c2 = (t1 - r) - w2
+        let t2 = r
+        let w3 = fn_val * PIO2_3
+        r = t2 - w3
+        let c3 = (t2 - r) - w3
+        let rem_w = fn_val * PIO2_3T - (c2 + c3)
+        let y0 = r - rem_w
+        let y1 = (r - y0) - rem_w
+        if x < 0.0 {
+            return RemPio2 { q: (0 -% n) & 3, y0: -y0, y1: -y1 }
+        }
+        return RemPio2 { q: n & 3, y0: y0, y1: y1 }
+    }
+    let res = payne_hanek(ax)
+    if x < 0.0 {
+        return RemPio2 { q: (0 -% res.q) & 3, y0: -res.y0, y1: -res.y1 }
+    }
+    res
+}
+
+fn kernel_sin(x: f64, y: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = SIN_S2 + z * (SIN_S3 + z * SIN_S4) + z * w * (SIN_S5 + z * SIN_S6)
+    let v = z * x
+    x - ((z * (0.5 * y - v * r) - y) - v * SIN_S1)
+}
+
+fn kernel_cos(x: f64, y: f64) -> f64 {
+    let z = x * x
+    let w = z * z
+    let r = z * (COS_C1 + z * (COS_C2 + z * COS_C3)) + w * w * (COS_C4 + z * (COS_C5 + z * COS_C6))
+    let hz = 0.5 * z
+    let w2 = 1.0 - hz
+    w2 + (((1.0 - w2) - hz) + (z * r - x * y))
+}
+
+fn kernel_tan(x_in: f64, y_in: f64, iy: i64) -> f64 {
+    let mut x = x_in
+    let mut y = y_in
+    let mut neg = false
+    let mut large = false
+    if abs(x) >= 0.67434 {
+        if x < 0.0 {
+            x = -x
+            y = -y
+            neg = true
+        }
+        let z0 = PIO4_HI - x
+        let w0 = PIO4_LO - y
+        x = z0 + w0
+        y = 0.0
+        large = true
+    }
+    let z = x * x
+    let w = z * z
+    let r0 = TAN_T1 + w * (TAN_T3 + w * (TAN_T5 + w * (TAN_T7 + w * (TAN_T9 + w * TAN_T11))))
+    let v0 = z * (TAN_T2 + w * (TAN_T4 + w * (TAN_T6 + w * (TAN_T8 + w * (TAN_T10 + w * TAN_T12)))))
+    let s = z * x
+    let r = y + z * (s * (r0 + v0) + y) + TAN_T0 * s
+    let w1 = x + r
+    if large {
+        let v = iy as f64
+        let res = v - 2.0 * (x - (w1 * w1 / (w1 + v) - r))
+        if neg {
+            return -res
+        }
+        return res
+    }
+    if iy == 1 {
+        return w1
+    }
+    let a = -1.0 / w1
+    let t = trunc_lo32(a)
+    let z1 = trunc_lo32(w1)
+    let s1 = r - (z1 - x)
+    t + a * (1.0 + t * z1 + t * s1)
+}
+
+pub fn sin(x: f64) -> f64 {
+    if !is_finite(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if abs(x) < 7.450580596923828e-09 {
+        return x
+    }
+    let rem = rem_pio2(x)
+    if rem.q == 0 {
+        return kernel_sin(rem.y0, rem.y1)
+    }
+    if rem.q == 1 {
+        return kernel_cos(rem.y0, rem.y1)
+    }
+    if rem.q == 2 {
+        return -kernel_sin(rem.y0, rem.y1)
+    }
+    return -kernel_cos(rem.y0, rem.y1)
+}
+
+pub fn cos(x: f64) -> f64 {
+    if !is_finite(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if abs(x) < 7.450580596923828e-09 {
+        return 1.0
+    }
+    let rem = rem_pio2(x)
+    if rem.q == 0 {
+        return kernel_cos(rem.y0, rem.y1)
+    }
+    if rem.q == 1 {
+        return -kernel_sin(rem.y0, rem.y1)
+    }
+    if rem.q == 2 {
+        return -kernel_cos(rem.y0, rem.y1)
+    }
+    kernel_sin(rem.y0, rem.y1)
+}
+
+pub fn tan(x: f64) -> f64 {
+    if !is_finite(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if abs(x) < 7.450580596923828e-09 {
+        return x
+    }
+    let rem = rem_pio2(x)
+    let iy = 1 -% ((rem.q & 1) << 1)
+    kernel_tan(rem.y0, rem.y1, iy)
+}
+
+fn asin_r(z: f64) -> f64 {
+    let p = z * (ASIN_PS0 + z * (ASIN_PS1 + z * (ASIN_PS2 + z * (ASIN_PS3 + z * (ASIN_PS4 + z * ASIN_PS5)))))
+    let q = 1.0 + z * (ASIN_QS1 + z * (ASIN_QS2 + z * (ASIN_QS3 + z * ASIN_QS4)))
+    p / q
+}
+
+pub fn asin(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    let ax = abs(x)
+    if ax > 1.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if ax == 1.0 {
+        return if x > 0.0 {
+            PIO2_HI
+        } else {
+            -PIO2_HI
+        }
+    }
+    if ax < 0.5 {
+        if ax < 7.450580596923828e-09 {
+            return x
+        }
+        return x + x * asin_r(x * x)
+    }
+    let w = 1.0 - ax
+    let t = 0.5 * w
+    let p = asin_r(t)
+    let s = core::sqrt(t)
+    let t_res = if ax >= 0.975 {
+        PIO2_HI - (2.0 * (s + s * p) - PIO2_LO)
+    } else {
+        let w_hi = trunc_lo32(s)
+        let c = (t - w_hi * w_hi) / (s + w_hi)
+        let p_t = 2.0 * s * p - (PIO2_LO - 2.0 * c)
+        let q_t = (PIO2_HI * 0.5) - 2.0 * w_hi
+        (PIO2_HI * 0.5) - (p_t - q_t)
+    }
+    if x > 0.0 {
+        t_res
+    } else {
+        -t_res
+    }
+}
+
+pub fn acos(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    let ax = abs(x)
+    if ax > 1.0 {
+        return core::from_bits(NAN_BITS)
+    }
+    if ax == 1.0 {
+        return if x > 0.0 {
+            0.0
+        } else {
+            PI_HI
+        }
+    }
+    if ax < 0.5 {
+        if ax < 6.938893903907228e-18 {
+            return PIO2_HI
+        }
+        return PIO2_HI - (x - (PIO2_LO - x * asin_r(x * x)))
+    }
+    if x < 0.0 {
+        let z = 0.5 * (1.0 + x)
+        let s = core::sqrt(z)
+        let w = asin_r(z) * s - PIO2_LO
+        return PI_HI - 2.0 * (s + w)
+    }
+    let z = 0.5 * (1.0 - x)
+    let s = core::sqrt(z)
+    let df = trunc_lo32(s)
+    let c = (z - df * df) / (s + df)
+    let w = asin_r(z) * s + c
+    2.0 * (df + w)
+}
+
+pub fn atan(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    let ax = abs(x)
+    if ax >= 7.378697629483821e19 {
+        return if x > 0.0 {
+            PIO2_HI
+        } else {
+            -PIO2_HI
+        }
+    }
+    if ax < 1.862645149230957e-09 {
+        return x
+    }
+    let mut id: i64 = -1
+    let mut t = ax
+    if ax < 0.4375 {
+        id = -1
+        t = ax
+    } else if ax < 1.1875 {
+        if ax < 0.6875 {
+            id = 0
+            t = (2.0 * ax - 1.0) / (2.0 + ax)
+        } else {
+            id = 1
+            t = (ax - 1.0) / (ax + 1.0)
+        }
+    } else if ax < 2.4375 {
+        id = 2
+        t = (ax - 1.5) / (1.0 + 1.5 * ax)
+    } else {
+        id = 3
+        t = -1.0 / ax
+    }
+    let z = t * t
+    let w = z * z
+    let s1 = z * (ATAN_T0 + w * (ATAN_T2 + w * (ATAN_T4 + w * (ATAN_T6 + w * (ATAN_T8 + w * ATAN_T10)))))
+    let s2 = w * (ATAN_T1 + w * (ATAN_T3 + w * (ATAN_T5 + w * (ATAN_T7 + w * ATAN_T9))))
+    let res = if id < 0 {
+        t - t * (s1 + s2)
+    } else {
+        let ahi = match id {
+            0 => ATAN_HI0,
+            1 => ATAN_HI1,
+            2 => ATAN_HI2,
+            _ => ATAN_HI3,
+        }
+        let alo = match id {
+            0 => ATAN_LO0,
+            1 => ATAN_LO1,
+            2 => ATAN_LO2,
+            _ => ATAN_LO3,
+        }
+        ahi - ((t * (s1 + s2) - alo) - t)
+    }
+    if x < 0.0 {
+        -res
+    } else {
+        res
+    }
+}
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if is_nan(y) || is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 1.0 {
+        return atan(y)
+    }
+    let sy = core::bits(y) < 0
+    let sx = core::bits(x) < 0
+    if y == 0.0 {
+        if sx {
+            return if sy {
+                -PI_HI
+            } else {
+                PI_HI
+            }
+        }
+        return y
+    }
+    if x == 0.0 {
+        return if sy {
+            -PIO2_HI
+        } else {
+            PIO2_HI
+        }
+    }
+    if is_infinite(x) {
+        if is_infinite(y) {
+            if sx {
+                return if sy {
+                    -3.0 * PIO4_HI
+                } else {
+                    3.0 * PIO4_HI
+                }
+            }
+            return if sy {
+                -PIO4_HI
+            } else {
+                PIO4_HI
+            }
+        }
+        if sx {
+            return if sy {
+                -PI_HI
+            } else {
+                PI_HI
+            }
+        }
+        return if sy {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    if is_infinite(y) {
+        return if sy {
+            -PIO2_HI
+        } else {
+            PIO2_HI
+        }
+    }
+    let ay = abs(y)
+    let ax = abs(x)
+    let ey = (((core::bits(ay) as u64) >> 52) & 2047) as i64
+    let ex = (((core::bits(ax) as u64) >> 52) & 2047) as i64
+    let z = if (ey -% ex) > 60 {
+        PIO2_HI + 0.5 * PIO2_LO
+    } else if sx && (ey -% ex) < -60 {
+        0.0
+    } else {
+        atan(ay / ax)
+    }
+    if !sx {
+        return if sy {
+            -z
+        } else {
+            z
+        }
+    }
+    let res = PI_HI - (z - PI_LO)
+    if sy {
+        -res
+    } else {
+        res
+    }
+}
+
+pub fn sinh(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if is_infinite(x) || x == 0.0 {
+        return x
+    }
+    let ax = abs(x)
+    let h = if x < 0.0 {
+        -0.5
+    } else {
+        0.5
+    }
+    if ax < 22.0 {
+        if ax < 3.725290298461914e-09 {
+            return x
+        }
+        let t = expm1(ax)
+        if ax < 1.0 {
+            return h * (2.0 * t - t * t / (t + 1.0))
+        }
+        return h * (t + t / (t + 1.0))
+    }
+    if ax < 709.782712893383973096 {
+        return h * exp(ax)
+    }
+    if ax <= 710.475860073943863426 {
+        let w = exp(0.5 * ax)
+        let t = h * w
+        return t * w
+    }
+    if x < 0.0 {
+        NEG_INFINITY
+    } else {
+        INFINITY
+    }
+}
+
+pub fn cosh(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    let ax = abs(x)
+    if is_infinite(ax) {
+        return INFINITY
+    }
+    if ax < 0.34657359027997264 {
+        if ax < 2.7755575615628914e-17 {
+            return 1.0
+        }
+        let t = expm1(ax)
+        let w = 1.0 + t
+        return 1.0 + (t * t) / (w + w)
+    }
+    if ax < 22.0 {
+        let t = exp(ax)
+        return 0.5 * t + 0.5 / t
+    }
+    if ax < 709.782712893383973096 {
+        return 0.5 * exp(ax)
+    }
+    if ax <= 710.475860073943863426 {
+        let w = exp(0.5 * ax)
+        let t = 0.5 * w
+        return t * w
+    }
+    INFINITY
+}
+
+pub fn tanh(x: f64) -> f64 {
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    if x == 0.0 {
+        return x
+    }
+    let ax = abs(x)
+    let z = if ax < 22.0 {
+        if ax < 2.7755575615628914e-17 {
+            return x
+        }
+        if ax >= 1.0 {
+            let t = expm1(2.0 * ax)
+            1.0 - 2.0 / (t + 2.0)
+        } else {
+            let t = expm1(-2.0 * ax)
+            (0.0 - t) / (t + 2.0)
+        }
+    } else {
+        1.0
+    }
+    if x < 0.0 {
+        -z
+    } else {
+        z
+    }
+}
+
+fn int_parity(y: f64) -> i64 {
+    let ay = abs(y)
+    if ay >= TWO53 {
+        return 2
+    }
+    if ay >= TWO52 {
+        return if ((core::bits(ay) as u64) & 1) == 1 {
+            1
+        } else {
+            2
+        }
+    }
+    let iy = trunc(ay)
+    if iy != ay {
+        return 0
+    }
+    if ((iy as i64) & 1) == 1 {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn powf(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return 1.0
+    }
+    if x == 1.0 {
+        return 1.0
+    }
+    if is_nan(x) || is_nan(y) {
+        return core::from_bits(NAN_BITS)
+    }
+    if y == 1.0 {
+        return x
+    }
+    if y == -1.0 {
+        return 1.0 / x
+    }
+    if y == 2.0 {
+        return x * x
+    }
+    if y == 0.5 && x >= 0.0 {
+        return if x == 0.0 {
+            0.0
+        } else {
+            sqrt(x)
+        }
+    }
+    if is_infinite(y) {
+        let ax = abs(x)
+        if ax == 1.0 {
+            return 1.0
+        }
+        if y > 0.0 {
+            return if ax > 1.0 {
+                INFINITY
+            } else {
+                0.0
+            }
+        }
+        return if ax > 1.0 {
+            0.0
+        } else {
+            INFINITY
+        }
+    }
+    let y_int = int_parity(y)
+    if x == 0.0 {
+        let neg_x = core::bits(x) < 0
+        if y < 0.0 {
+            return if neg_x && y_int == 1 {
+                NEG_INFINITY
+            } else {
+                INFINITY
+            }
+        }
+        return if neg_x && y_int == 1 {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    if is_infinite(x) {
+        if x > 0.0 {
+            return if y > 0.0 {
+                INFINITY
+            } else {
+                0.0
+            }
+        }
+        if y > 0.0 {
+            return if y_int == 1 {
+                NEG_INFINITY
+            } else {
+                INFINITY
+            }
+        }
+        return if y_int == 1 {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    if x == -1.0 && y_int != 0 {
+        return if y_int == 1 {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+    let mut neg_res = false
+    let mut ax = x
+    if x < 0.0 {
+        if y_int == 0 {
+            return core::from_bits(NAN_BITS)
+        }
+        neg_res = y_int == 1
+        ax = -x
+    }
+    let mut u = core::bits(ax) as u64
+    let mut hx = u >> 32
+    let mut lx = u & 4294967295
+    let mut n: i64 = 0
+    if hx < 1048576 {
+        n = n -% 53
+        ax = ax * TWO53
+        u = core::bits(ax) as u64
+        hx = u >> 32
+        lx = u & 4294967295
+    }
+    n = n +% (((hx >> 20) as i64) -% 1023)
+    let j = hx & 1048575
+    let hx_n = if j > 434334 {
+        n = n +% 1
+        j | 1071644672
+    } else {
+        j | 1072693248
+    }
+    ax = core::from_bits(((hx_n << 32) | lx) as i64)
+    if ax == 1.0 {
+        let t1 = (n as f64) * y
+        if t1 > 1024.0 {
+            return if neg_res {
+                NEG_INFINITY
+            } else {
+                INFINITY
+            }
+        }
+        if t1 < -1075.0 {
+            return if neg_res {
+                core::from_bits(i64::MIN)
+            } else {
+                0.0
+            }
+        }
+        let k_int = floor(t1 + 0.5) as i64
+        if t1 == (k_int as f64) {
+            let r = ldexp_pow2(1.0, k_int)
+            return if neg_res {
+                -r
+            } else {
+                r
+            }
+        }
+    }
+    let u_num = ax - 1.0
+    let v_den = ax + 1.0
+    let s = u_num / v_den
+    let s2 = s * s
+    let s_h = trunc_lo32(s)
+    let v_h = trunc_lo32(v_den)
+    let v_l = v_den - v_h
+    let s_l = (u_num - s_h * v_h - s_h * v_l) / v_den
+    let r = s2 * (LG1 + s2 * (LG2 + s2 * (LG3 + s2 * (LG4 + s2 * (LG5 + s2 * (LG6 + s2 * LG7))))))
+    let a_h = 2.0 * s_h
+    let a_l = 2.0 * s_l + s * r
+    let p_h = a_h * IVLN2_H
+    let p_l = a_l * IVLN2_H + (a_h + a_l) * IVLN2_L
+    let fn_val = n as f64
+    let t1 = fn_val + p_h
+    let t2 = if abs(fn_val) >= abs(p_h) {
+        ((fn_val - t1) + p_h) + p_l
+    } else {
+        ((p_h - t1) + fn_val) + p_l
+    }
+    let t_hi = trunc_lo32(t1)
+    let t_lo = (t1 - t_hi) + t2
+    let y_hi = trunc_lo32(y)
+    let y_lo = y - y_hi
+    let z_hi = t_hi * y_hi
+    let z_lo = t_lo * y_hi + (t_hi + t_lo) * y_lo
+    let z = z_hi + z_lo
+    if z >= 1024.0 {
+        return if neg_res {
+            NEG_INFINITY
+        } else {
+            INFINITY
+        }
+    }
+    if z <= -1075.0 {
+        return if neg_res {
+            core::from_bits(i64::MIN)
+        } else {
+            0.0
+        }
+    }
+    let k = floor(z + 0.5) as i64
+    let f_hi = z_hi - (k as f64)
+    let f_sum = f_hi + z_lo
+    let f_err = if abs(f_hi) >= abs(z_lo) {
+        (f_hi - f_sum) + z_lo
+    } else {
+        (z_lo - f_sum) + f_hi
+    }
+    let fh = trunc_lo27(f_sum)
+    let fl = (f_sum - fh) + f_err
+    let ehi = fh * LN2_HI
+    let elo = -(fl * LN2_HI + (f_sum + f_err) * LN2_LO)
+    let et = ehi - elo
+    let et2 = et * et
+    let ec = et - et2 * (EXP_P1 + et2 * (EXP_P2 + et2 * (EXP_P3 + et2 * (EXP_P4 + et2 * EXP_P5))))
+    let ey = 1.0 - ((elo - (et * ec) / (2.0 - ec)) - ehi)
+    let res = canonical(ldexp_pow2(ey, k))
+    if neg_res {
+        -res
+    } else {
+        res
+    }
+}
+
+pub fn powi(x: f64, n: i64) -> f64 {
+    if n == 0 {
+        return 1.0
+    }
+    if is_nan(x) {
+        return core::from_bits(NAN_BITS)
+    }
+    let mut e = abs_u64(n)
+    let mut base = if n < 0 {
+        1.0 / x
+    } else {
+        x
+    }
+    let mut acc = 1.0
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc = acc * base
+        }
+        e = e >> 1
+        if e > 0 {
+            base = base * base
+        }
+    }
+    canonical(acc)
+}
+
 @test
 fn math_edges() {
     assert(is_nan(sqrt(-1.0)))
@@ -361,4 +1997,78 @@ fn integer_helpers() {
     assert_eq(gcd(-48, 18), 6)
     assert_eq(gcd(0, 7), 7)
     assert_eq(gcd(0, 0), 0)
+}
+
+@test
+fn constants_and_ieee_helpers() {
+    let sub = core::from_bits(1)
+    assert(abs(TAU - 2.0 * PI) < EPSILON)
+    assert(abs(FRAC_PI_2 - PI * 0.5) < EPSILON)
+    assert(abs(FRAC_PI_4 - PI * 0.25) < EPSILON)
+    assert(abs(SQRT_2 * SQRT_2 - 2.0) <= 2.0 * EPSILON)
+    assert(is_infinite(INFINITY))
+    assert(is_infinite(NEG_INFINITY))
+    assert(!is_infinite(1.0))
+    assert(!is_infinite(NAN))
+    assert(is_normal(1.0))
+    assert(!is_normal(0.0))
+    assert(!is_normal(sub))
+    assert(!is_normal(INFINITY))
+    assert(!is_normal(NAN))
+    assert(is_subnormal(sub))
+    assert(is_subnormal(-sub))
+    assert(!is_subnormal(0.0))
+    assert(!is_subnormal(1.0))
+    assert_eq(copysign(3.5, -1.0), -3.5)
+    assert_eq(copysign(-3.5, 1.0), 3.5)
+    assert_eq(core::bits(copysign(0.0, -1.0)), i64::MIN)
+    assert_eq(core::bits(copysign(NAN, -1.0)), NAN_BITS)
+    assert(abs(cbrt(27.0) - 3.0) <= 2.0 * EPSILON)
+    assert(abs(cbrt(-8.0) + 2.0) <= 2.0 * EPSILON)
+    assert_eq(core::bits(cbrt(core::from_bits(i64::MIN))), i64::MIN)
+    assert_eq(hypot(3.0, 4.0), 5.0)
+    assert_eq(hypot(INFINITY, NAN), INFINITY)
+    assert_eq(hypot(NAN, NEG_INFINITY), INFINITY)
+    assert(is_finite(hypot(1e300, 1e300)))
+    assert(hypot(1e-300, 1e-300) > 0.0)
+}
+
+@test
+fn transcendentals_reference() {
+    assert_eq(sin(0.0), 0.0)
+    assert_eq(cos(0.0), 1.0)
+    assert_eq(tan(0.0), 0.0)
+    assert(abs(sin(FRAC_PI_2) - 1.0) <= EPSILON)
+    assert(abs(cos(PI) + 1.0) <= EPSILON)
+    assert(abs(tan(FRAC_PI_4) - 1.0) <= 2.0 * EPSILON)
+    assert(abs(sin(1e20) + 0.6452512852657808) < 1e-14)
+    assert(abs(asin(0.5) - PI / 6.0) <= 2.0 * EPSILON)
+    assert(abs(acos(0.5) - PI / 3.0) <= 2.0 * EPSILON)
+    assert(abs(atan(1.0) - FRAC_PI_4) <= 2.0 * EPSILON)
+    assert(abs(atan2(1.0, 1.0) - FRAC_PI_4) <= 2.0 * EPSILON)
+    assert(abs(atan2(-1.0, -1.0) + 3.0 * FRAC_PI_4) <= 4.0 * EPSILON)
+    assert_eq(exp(0.0), 1.0)
+    assert(abs(exp(1.0) - E) <= 2.0 * EPSILON)
+    assert_eq(exp2(10.0), 1024.0)
+    assert(abs(expm1(1e-10) - 1.00000000005e-10) < 1e-24)
+    assert_eq(ln(1.0), 0.0)
+    assert(abs(ln(E) - 1.0) <= 2.0 * EPSILON)
+    assert_eq(log2(1024.0), 10.0)
+    assert(abs(log10(1000.0) - 3.0) <= 2.0 * EPSILON)
+    assert(abs(ln_1p(1e-10) - 9.9999999995e-11) < 1e-24)
+    assert(abs(sinh(1.0) - 1.1752011936438014) <= 4.0 * EPSILON)
+    assert(abs(cosh(1.0) - 1.5430806348152437) <= 4.0 * EPSILON)
+    assert(abs(tanh(1.0) - 0.7615941559557649) <= 4.0 * EPSILON)
+    assert_eq(powf(2.0, 10.0), 1024.0)
+    assert_eq(powf(-2.0, 3.0), -8.0)
+    assert_eq(powf(NAN, 0.0), 1.0)
+    assert_eq(powf(1.0, NAN), 1.0)
+    assert_eq(core::bits(powf(-2.0, 0.5)), NAN_BITS)
+    assert_eq(powi(2.0, 10), 1024.0)
+    assert_eq(powi(2.0, -3), 0.125)
+    assert_eq(powi(NAN, 0), 1.0)
+    assert_eq(powi(2.0, i64::MIN), 0.0)
+    assert_eq(core::bits(sin(INFINITY)), NAN_BITS)
+    assert_eq(core::bits(ln(-1.0)), NAN_BITS)
+    assert_eq(core::bits(asin(2.0)), NAN_BITS)
 }

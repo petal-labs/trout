@@ -26,6 +26,7 @@ use trout_syntax::ast::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirType {
     I64,
+    F32,
     F64,
     Bool,
     PtrI64,
@@ -92,12 +93,18 @@ pub enum MirBitUnOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirOperand {
     ConstI64(i64),
+    /// IEEE-754 binary32 stored by exact bit pattern (`f32::to_bits`) for deterministic Eq/hashing.
+    ConstF32(u32),
     /// IEEE-754 binary64 stored by exact bit pattern (`f64::to_bits`) for deterministic Eq/hashing.
     ConstF64(u64),
     Local(String),
 }
 
 impl MirOperand {
+    pub fn f32_const(v: f32) -> Self {
+        Self::ConstF32(v.to_bits())
+    }
+
     pub fn f64_const(v: f64) -> Self {
         Self::ConstF64(v.to_bits())
     }
@@ -130,6 +137,13 @@ pub enum MirStmt {
         op: MirBitUnOp,
         val: MirOperand,
     },
+    /// Strict deterministic IEEE-754 binary32 arithmetic (never `-ffast-math`).
+    F32BinOp {
+        dst: String,
+        op: MirBinOp,
+        lhs: MirOperand,
+        rhs: MirOperand,
+    },
     /// Strict deterministic IEEE-754 binary64 arithmetic (never `-ffast-math`).
     FBinOp {
         dst: String,
@@ -137,13 +151,63 @@ pub enum MirStmt {
         lhs: MirOperand,
         rhs: MirOperand,
     },
+    /// Convert signed `i64` to IEEE-754 `f32`.
+    IntToF32 {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Convert unsigned `u64` (stored in `i64`) to IEEE-754 `f32`.
+    UIntToF32 {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Truncate IEEE-754 `f32` toward zero to signed `i64`.
+    F32ToInt {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Truncate IEEE-754 `f32` toward zero to unsigned `u64` (stored in `i64`).
+    F32ToUInt {
+        dst: String,
+        val: MirOperand,
+    },
     /// Convert signed `i64` to IEEE-754 `f64`.
     IntToF64 {
         dst: String,
         val: MirOperand,
     },
+    /// Convert unsigned `u64` (stored in `i64`) to IEEE-754 `f64`.
+    UIntToF64 {
+        dst: String,
+        val: MirOperand,
+    },
     /// Truncate IEEE-754 `f64` toward zero to signed `i64`.
     F64ToInt {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Truncate IEEE-754 `f64` toward zero to unsigned `u64` (stored in `i64`).
+    F64ToUInt {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Exact widening conversion `f32 -> f64`.
+    F32ToF64 {
+        dst: String,
+        val: MirOperand,
+    },
+    /// IEEE-754 round-to-nearest-even narrowing conversion `f64 -> f32`.
+    F64ToF32 {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Lossless 32-bit bitwise reinterpretation `f32 -> zero-extended i64`.
+    BitcastF32ToI64 {
+        dst: String,
+        val: MirOperand,
+    },
+    /// Lossless 32-bit bitwise reinterpretation `low-32 i64 -> f32`.
+    BitcastI64ToF32 {
         dst: String,
         val: MirOperand,
     },
@@ -159,6 +223,13 @@ pub enum MirStmt {
     },
     /// Signed 64-bit comparison producing `0` or `1` in `dst` (`MirType::I64`).
     Cmp {
+        dst: String,
+        lhs: MirOperand,
+        cmp: MirCmp,
+        rhs: MirOperand,
+    },
+    /// Strict IEEE-754 binary32 comparison producing `0` or `1` in `dst` (`MirType::I64`).
+    F32Cmp {
         dst: String,
         lhs: MirOperand,
         cmp: MirCmp,

@@ -14,6 +14,12 @@ pub fn linear_handle(name: &str) -> bool {
     matches!(
         name,
         "std__crypto__Sha256"
+            | "std__crypto__Sha512"
+            | "std__crypto__Ed25519SigningKey"
+            | "std__crypto__X25519SecretKey"
+            | "std__crypto__MlDsa65SigningKey"
+            | "std__crypto__MlDsa87SigningKey"
+            | "std__crypto__SecretBytes"
             | "std__fs__File"
             | "std__fs__Mmap"
             | "std__fs__TempFile"
@@ -257,12 +263,23 @@ impl Check<'_> {
                         "socket handles must be accessed through std::net or std::tls",
                     );
                 }
-                if matches!(&base.kind, ExprKind::Path(p) if p.display_str().starts_with("core::sha256_"))
-                    && !self.crypto_library
+                if matches!(
+                    &base.kind,
+                    ExprKind::Path(p) if {
+                        let name = p.display_str();
+                        name.starts_with("core::sha256_")
+                            || name.starts_with("core::sha512_")
+                            || name.starts_with("core::ed25519_")
+                            || name.starts_with("core::x25519_")
+                            || name.starts_with("core::ml_dsa65_")
+                            || name.starts_with("core::ml_dsa87_")
+                            || name.starts_with("core::secret_")
+                    }
+                ) && !self.crypto_library
                 {
                     self.fail(
                         e.span,
-                        "SHA-256 streams must be accessed through std::crypto",
+                        "cryptographic handles must be accessed through std::crypto",
                     );
                 }
                 self.process_primitive(base);
@@ -392,7 +409,7 @@ impl Check<'_> {
                 if linear_handle(path.last_ident()) {
                     let authorized = if path.last_ident() == "std__fs__Mmap" {
                         self.mapping_library
-                    } else if path.last_ident() == "std__crypto__Sha256" {
+                    } else if path.last_ident().starts_with("std__crypto__") {
                         self.crypto_library
                     } else if path.last_ident().starts_with("std__process__") {
                         self.process_library
@@ -423,7 +440,9 @@ impl Check<'_> {
                         &mut arm,
                     );
                     yes |= self.expr(&a.body, &mut arm, take);
-                    join(&mut end, &arm);
+                    if !expr_diverges(&a.body) {
+                        join(&mut end, &arm);
+                    }
                 }
                 *env = end;
                 return yes;
@@ -441,10 +460,21 @@ impl Check<'_> {
                 self.expr(cond, env, false);
                 let mut a = env.clone();
                 let yes = self.block(then_branch, &mut a, take);
+                let mut b = env.clone();
                 let no = else_branch
                     .as_ref()
-                    .is_some_and(|x| self.expr(x, env, take));
-                join(env, &a);
+                    .is_some_and(|x| self.expr(x, &mut b, take));
+                let then_div = block_diverges(then_branch);
+                let else_div = else_branch.as_ref().is_some_and(|x| expr_diverges(x));
+                match (then_div, else_div) {
+                    (false, false) => {
+                        *env = b;
+                        join(env, &a);
+                    }
+                    (true, false) => *env = b,
+                    (false, true) => *env = a,
+                    (true, true) => {}
+                }
                 return yes || no;
             }
             ExprKind::For { iter, body, .. }
@@ -493,5 +523,29 @@ impl Check<'_> {
             _ => {}
         }
         false
+    }
+}
+
+fn block_diverges(b: &Block) -> bool {
+    b.stmts.iter().any(|s| match &s.kind {
+        StmtKind::Expr(e) => expr_diverges(e),
+        _ => false,
+    }) || b.tail.as_ref().is_some_and(|e| expr_diverges(e))
+}
+
+fn expr_diverges(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Return(_) => true,
+        ExprKind::Block(b) => block_diverges(b),
+        ExprKind::Grouped(x) => expr_diverges(x),
+        ExprKind::If {
+            then_branch,
+            else_branch: Some(else_e),
+            ..
+        } => block_diverges(then_branch) && expr_diverges(else_e),
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| expr_diverges(&a.body))
+        }
+        _ => false,
     }
 }

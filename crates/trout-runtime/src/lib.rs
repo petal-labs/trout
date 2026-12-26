@@ -3,6 +3,7 @@
 pub mod async_sim;
 pub mod compiled_abi;
 mod crypto;
+pub mod decimal_f32;
 mod environment;
 pub mod ffi;
 mod network;

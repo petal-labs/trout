@@ -1,0 +1,190 @@
+use std::crypto
+
+use std::encoding
+
+fn check_rfc8032(seed_hex: Str, pk_hex: Str, msg_hex: Str, sig_hex: Str) -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(1024)
+    let seed = encoding::hex_decode(mut p, seed_hex)?
+    let expected_pk = encoding::hex_decode(mut p, pk_hex)?
+    let msg = encoding::hex_decode(mut p, msg_hex)?
+    let expected_sig = encoding::hex_decode(mut p, sig_hex)?
+    let key = match crypto::ed25519_from_seed(mut p, seed) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let pk = match crypto::ed25519_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ed25519_close(move key)
+            return Ok(false)
+        },
+    }
+    let sig = match crypto::ed25519_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ed25519_close(move key)
+            return Ok(false)
+        },
+    }
+    crypto::ed25519_close(move key)
+    Ok(pk.eq(expected_pk) && sig.eq(expected_sig) && crypto::ed25519_verify(pk, msg, sig))
+}
+
+@test
+fn rfc8032_section_7_1_vectors() {
+    // Test 1: empty message
+    assert(match check_rfc8032("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    // Test 2: 1-byte message 0x72
+    assert(match check_rfc8032("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72", "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match check_rfc8032("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82", "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn check_tampering() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let seed = Bytes::try_alloc(mut p, 32, 9)?
+    let mut msg = Bytes::from_str(mut p, "authentic message")?
+    let key = match crypto::ed25519_from_seed(mut p, seed) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let mut pk = match crypto::ed25519_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ed25519_close(move key)
+            return Ok(false)
+        },
+    }
+    let mut sig = match crypto::ed25519_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ed25519_close(move key)
+            return Ok(false)
+        },
+    }
+    crypto::ed25519_close(move key)
+    assert(crypto::ed25519_verify(pk, msg, sig))
+    // Flip signature byte
+    let s0 = core::octet(sig, 0)
+    let _ = core::set(mut sig, 0, ((s0 + 128) % 256) as u8)
+    assert(!crypto::ed25519_verify(pk, msg, sig))
+    let _ = core::set(mut sig, 0, s0 as u8)
+    // Flip message byte
+    let m0 = core::octet(msg, 0)
+    let _ = core::set(mut msg, 0, ((m0 + 1) % 256) as u8)
+    assert(!crypto::ed25519_verify(pk, msg, sig))
+    let _ = core::set(mut msg, 0, m0 as u8)
+    // Flip public key byte
+    let k0 = core::octet(pk, 0)
+    let _ = core::set(mut pk, 0, ((k0 + 1) % 256) as u8)
+    assert(!crypto::ed25519_verify(pk, msg, sig))
+    let _ = core::set(mut pk, 0, k0 as u8)
+    // Reject wrong lengths and low-order identity key
+    assert(!crypto::ed25519_verify(Bytes::try_alloc(mut p, 31, 0)?, msg, sig))
+    assert(!crypto::ed25519_verify(pk, msg, Bytes::try_alloc(mut p, 63, 0)?))
+    assert(!crypto::ed25519_verify(Bytes::try_alloc(mut p, 32, 0)?, msg, Bytes::try_alloc(mut p, 64, 0)?))
+    assert(crypto::ed25519_verify(pk, msg, sig))
+    Ok(true)
+}
+
+@test
+fn rejects_tampered_signatures_messages_and_weak_keys() {
+    assert(match check_tampering() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+@test
+fn live_generate_sign_verify_and_boundaries() ! Rand {
+    pool p = StackPool::fixed(512)
+    let bad_seed = match Bytes::try_alloc(mut p, 31, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match crypto::ed25519_from_seed(mut p, bad_seed) {
+        Err(crypto::InvalidSeedLength) => true,
+        _ => false,
+    })
+    let key = match crypto::ed25519_generate(mut p) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msg = match Bytes::from_str(mut p, "live ed25519") {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ed25519_close(move key)
+            assert(false)
+            return
+        },
+    }
+    let pk = match crypto::ed25519_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ed25519_close(move key)
+            assert(false)
+            return
+        },
+    }
+    let sig = match crypto::ed25519_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ed25519_close(move key)
+            assert(false)
+            return
+        },
+    }
+    pool tiny = StackPool::fixed(16)
+    assert(match crypto::ed25519_sign(mut tiny, key, msg) {
+        Err(crypto::KeyPoolFull) => true,
+        _ => false,
+    })
+    crypto::ed25519_close(move key)
+    assert(pk.len == 32 && sig.len == 64 && crypto::ed25519_verify(pk, msg, sig))
+}
+
+@sim_test
+fn sim_rejects_live_generate_and_cleans_up_deterministic_key() ! Rand {
+    pool p = StackPool::fixed(256)
+    assert(match crypto::ed25519_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    let seed = match Bytes::try_alloc(mut p, 32, 5) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Leave key unclosed so pool exit must release and zeroize it.
+    let key = match crypto::ed25519_from_seed(mut p, seed) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk = match crypto::ed25519_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(pk.len, 32)
+}

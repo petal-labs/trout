@@ -1171,8 +1171,23 @@ impl ValueType {
     fn is_integer(&self) -> bool {
         matches!(
             self.name.as_str(),
-            "i8" | "i16" | "i32" | "i64" | "int" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+            "i8" | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "int"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
         )
+    }
+
+    fn is_float(&self) -> bool {
+        matches!(self.name.as_str(), "f32" | "f64")
     }
 }
 
@@ -1199,6 +1214,7 @@ pub(crate) struct ResolvedMethod {
 struct CallIndex<'a> {
     functions: BTreeMap<String, CallDecl<'a>>,
     statics: BTreeMap<String, CallDecl<'a>>,
+    consts: BTreeMap<String, ValueType>,
     structs: BTreeMap<String, &'a StructDecl>,
     enums: BTreeMap<String, &'a EnumDecl>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
@@ -1211,6 +1227,11 @@ impl<'a> CallIndex<'a> {
         let mut index = Self::default();
         for item in files.iter().flat_map(|f| &f.items) {
             match &item.kind {
+                TopItemKind::Const(c) => {
+                    if let Some(ty) = ValueType::from_ast(&c.ty, &BTreeMap::new()) {
+                        index.consts.insert(c.name.clone(), ty);
+                    }
+                }
                 TopItemKind::Struct(s) => {
                     index.structs.insert(s.name.clone(), s);
                 }
@@ -1352,7 +1373,23 @@ impl CallChecker<'_> {
     fn value_type(&self, e: &Expr) -> Option<ValueType> {
         let known = |x: &Expr| self.types.get(&x.span).cloned();
         match &e.kind {
-            ExprKind::Ident(n) => self.locals.get(n)?.clone(),
+            ExprKind::Ident(n) => {
+                if let Some(local) = self.locals.get(n) {
+                    local.clone()
+                } else {
+                    self.index.consts.get(n).cloned()
+                }
+            }
+            ExprKind::Path(p) => {
+                if p.segments.len() == 2
+                    && matches!(p.segments[1].name.as_str(), "MIN" | "MAX")
+                    && (is_integer_type_name(&p.segments[0].name)
+                        || matches!(p.segments[0].name.as_str(), "f32" | "f64"))
+                {
+                    return Some(ValueType::named(&p.segments[0].name));
+                }
+                self.index.consts.get(p.last_ident()).cloned()
+            }
             ExprKind::SelfRef => self.locals.get("self")?.clone(),
             ExprKind::IntLit(_) => Some(ValueType::named("i64")),
             ExprKind::FloatLit(_) => Some(ValueType::named("f64")),
@@ -1369,12 +1406,32 @@ impl CallChecker<'_> {
                 | BinOp::Ge
                 | BinOp::And
                 | BinOp::Or => Some(ValueType::named("bool")),
-                BinOp::AddChk | BinOp::SubChk | BinOp::MulChk => Some(ValueType {
-                    name: "Option".into(),
-                    args: vec![known(lhs)?],
-                }),
-                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                    if matches!(lhs.kind, ExprKind::IntLit(_)) {
+                BinOp::AddChk | BinOp::SubChk | BinOp::MulChk => {
+                    let inner = if matches!(lhs.kind, ExprKind::IntLit(_)) {
+                        known(rhs).or_else(|| known(lhs))?
+                    } else {
+                        known(lhs)?
+                    };
+                    Some(ValueType {
+                        name: "Option".into(),
+                        args: vec![inner],
+                    })
+                }
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::AddWrap
+                | BinOp::SubWrap
+                | BinOp::MulWrap
+                | BinOp::AddSat
+                | BinOp::SubSat
+                | BinOp::MulSat
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor => {
+                    if matches!(lhs.kind, ExprKind::IntLit(_) | ExprKind::FloatLit(_)) {
                         known(rhs).or_else(|| known(lhs))
                     } else {
                         known(lhs)
@@ -1643,13 +1700,17 @@ impl CallChecker<'_> {
                     args.len()
                 ));
             }
-            // Integer literals take their context from the receiver and typed arguments.
+            // Integer and float literals take their context from the receiver and typed arguments.
             let pairs = params.iter().zip(&*args);
             let mut unknown = Vec::new();
             for (p, a) in pairs
                 .clone()
-                .filter(|(_, a)| !matches!(a.expr.kind, ExprKind::IntLit(_)))
-                .chain(pairs.filter(|(_, a)| matches!(a.expr.kind, ExprKind::IntLit(_))))
+                .filter(|(_, a)| {
+                    !matches!(a.expr.kind, ExprKind::IntLit(_) | ExprKind::FloatLit(_))
+                })
+                .chain(pairs.filter(|(_, a)| {
+                    matches!(a.expr.kind, ExprKind::IntLit(_) | ExprKind::FloatLit(_))
+                }))
             {
                 let Param::Named {
                     mode,
@@ -1672,7 +1733,10 @@ impl CallChecker<'_> {
                     let expected = ValueType::from_ast(formal, &bindings);
                     let actual = expected
                         .as_ref()
-                        .filter(|ty| ty.is_integer() && matches!(a.expr.kind, ExprKind::IntLit(_)))
+                        .filter(|ty| {
+                            (ty.is_integer() && matches!(a.expr.kind, ExprKind::IntLit(_)))
+                                || (ty.is_float() && matches!(a.expr.kind, ExprKind::FloatLit(_)))
+                        })
                         .unwrap_or(actual);
                     infer_type_arguments(
                         formal,
@@ -1816,7 +1880,17 @@ impl CallChecker<'_> {
 fn is_integer_type_name(name: &str) -> bool {
     matches!(
         name,
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
     )
 }
 

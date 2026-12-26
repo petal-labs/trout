@@ -11,6 +11,9 @@ use trout_syntax::ast::*;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
     Int(i64),
+    I128(i128),
+    U128(u128),
+    F32(f32),
     Float(f64),
     Bool(bool),
     Str(String),
@@ -26,6 +29,9 @@ impl Val {
     pub fn display_compact(&self) -> String {
         match self {
             Self::Int(n) => n.to_string(),
+            Self::I128(n) => n.to_string(),
+            Self::U128(n) => n.to_string(),
+            Self::F32(f) => format!("{f}"),
             Self::Float(f) => format!("{f}"),
             Self::Bool(b) => b.to_string(),
             Self::Str(s) => format!("\"{s}\""),
@@ -243,11 +249,20 @@ impl<'a> ExecContext<'a> {
         for st in &blk.stmts {
             self.tick()?;
             match &st.kind {
-                StmtKind::Let { pattern, value, .. } => {
-                    let v = match self.eval_expr(value, env, pool_name, pool)? {
+                StmtKind::Let {
+                    pattern, ty, value, ..
+                } => {
+                    let mut v = match self.eval_expr(value, env, pool_name, pool)? {
                         Flow::Val(v) => v,
                         other => return Ok(other),
                     };
+                    if let Some(TypeExpr {
+                        kind: TypeKind::Named { path, .. },
+                        ..
+                    }) = ty
+                    {
+                        v = coerce_val_to_type(v, path.last_ident());
+                    }
                     bind_pattern(pattern, v, env)?;
                 }
                 StmtKind::Pool { .. } => {
@@ -330,16 +345,28 @@ impl<'a> ExecContext<'a> {
         match &expr.kind {
             ExprKind::IntLit(s) => {
                 let clean = s.replace('_', "");
-                let v = if let Some(hex) = clean
+                if let Some(hex) = clean
                     .strip_prefix("0x")
                     .or_else(|| clean.strip_prefix("0X"))
                 {
-                    i64::from_str_radix(hex, 16)
-                } else {
-                    clean.parse::<i64>()
+                    if let Ok(v) = i64::from_str_radix(hex, 16) {
+                        return Ok(Flow::Val(Val::Int(v)));
+                    }
+                    if let Ok(v) = u128::from_str_radix(hex, 16) {
+                        return Ok(Flow::Val(Val::U128(v)));
+                    }
+                    return Err(RuntimeTrap::IntegerOverflow(format!("int literal `{s}`")));
                 }
-                .map_err(|_| RuntimeTrap::IntegerOverflow(format!("int literal `{s}`")))?;
-                Ok(Flow::Val(Val::Int(v)))
+                if let Ok(v) = clean.parse::<i64>() {
+                    return Ok(Flow::Val(Val::Int(v)));
+                }
+                if let Ok(v) = clean.parse::<i128>() {
+                    return Ok(Flow::Val(Val::I128(v)));
+                }
+                if let Ok(v) = clean.parse::<u128>() {
+                    return Ok(Flow::Val(Val::U128(v)));
+                }
+                Err(RuntimeTrap::IntegerOverflow(format!("int literal `{s}`")))
             }
             ExprKind::FloatLit(s) => {
                 let clean = s.replace('_', "");
@@ -359,6 +386,19 @@ impl<'a> ExecContext<'a> {
                     .map(Flow::Val)
                     .ok_or_else(|| RuntimeTrap::UnknownSymbol(name.clone()))
             }
+            ExprKind::Path(path) => match path.display_str().as_str() {
+                "i64::MIN" => Ok(Flow::Val(Val::Int(i64::MIN))),
+                "i64::MAX" => Ok(Flow::Val(Val::Int(i64::MAX))),
+                "i128::MIN" => Ok(Flow::Val(Val::I128(i128::MIN))),
+                "i128::MAX" => Ok(Flow::Val(Val::I128(i128::MAX))),
+                "u128::MIN" => Ok(Flow::Val(Val::U128(u128::MIN))),
+                "u128::MAX" => Ok(Flow::Val(Val::U128(u128::MAX))),
+                "f32::MIN" => Ok(Flow::Val(Val::F32(f32::MIN))),
+                "f32::MAX" => Ok(Flow::Val(Val::F32(f32::MAX))),
+                "f64::MIN" => Ok(Flow::Val(Val::Float(f64::MIN))),
+                "f64::MAX" => Ok(Flow::Val(Val::Float(f64::MAX))),
+                other => Err(RuntimeTrap::Unsupported(format!("path `{other}`"))),
+            },
             ExprKind::Grouped(inner) => self.eval_expr(inner, env, pool_name, pool),
             ExprKind::Return(opt) => {
                 let v = match opt {
@@ -394,9 +434,16 @@ impl<'a> ExecContext<'a> {
                         .checked_neg()
                         .map(|x| Flow::Val(Val::Int(x)))
                         .ok_or_else(|| RuntimeTrap::IntegerOverflow("negation".into())),
+                    (UnaryOp::Neg, Val::I128(n)) => n
+                        .checked_neg()
+                        .map(|x| Flow::Val(Val::I128(x)))
+                        .ok_or_else(|| RuntimeTrap::IntegerOverflow("negation".into())),
+                    (UnaryOp::Neg, Val::F32(f)) => Ok(Flow::Val(Val::F32(-f))),
                     (UnaryOp::Neg, Val::Float(f)) => Ok(Flow::Val(Val::Float(-f))),
                     (UnaryOp::Not, Val::Bool(b)) => Ok(Flow::Val(Val::Bool(!b))),
                     (UnaryOp::BitNot, Val::Int(n)) => Ok(Flow::Val(Val::Int(!n))),
+                    (UnaryOp::BitNot, Val::I128(n)) => Ok(Flow::Val(Val::I128(!n))),
+                    (UnaryOp::BitNot, Val::U128(n)) => Ok(Flow::Val(Val::U128(!n))),
                     _ => Err(RuntimeTrap::TypeError("invalid unary operand".into())),
                 }
             }
@@ -448,12 +495,7 @@ impl<'a> ExecContext<'a> {
                     TypeKind::Named { path, .. } => path.last_ident(),
                     _ => "",
                 };
-                match (v, target_name) {
-                    (Val::Int(n), "f64" | "f32" | "real") => Ok(Flow::Val(Val::Float(n as f64))),
-                    (Val::Int(n), "i64" | "usize" | "u64" | "int") => Ok(Flow::Val(Val::Int(n))),
-                    (Val::Float(f), "f64" | "real") => Ok(Flow::Val(Val::Float(f))),
-                    (other, _) => Ok(Flow::Val(other)),
-                }
+                Ok(Flow::Val(coerce_val_to_type(v, target_name)))
             }
             ExprKind::If {
                 cond,
@@ -639,6 +681,10 @@ impl<'a> ExecContext<'a> {
                     };
                     match (recv, name.as_str()) {
                         (v @ Val::Slice(_), "freeze") => return Ok(Flow::Val(v)),
+                        (Val::F32(f), "is_finite") => {
+                            return Ok(Flow::Val(Val::Bool(f.is_finite())));
+                        }
+                        (Val::F32(f), "abs") => return Ok(Flow::Val(Val::F32(f.abs()))),
                         (Val::Float(f), "is_finite") => {
                             return Ok(Flow::Val(Val::Bool(f.is_finite())));
                         }
@@ -875,10 +921,12 @@ fn match_pattern(pat: &Pattern, val: &Val, env: &mut BTreeMap<String, Val>) -> b
     match pat {
         Pattern::Wildcard(_) => true,
         Pattern::IntLit(s, _) => {
-            if let (Ok(n), Val::Int(v)) = (s.replace('_', "").parse::<i64>(), val) {
-                n == *v
-            } else {
-                false
+            let clean = s.replace('_', "");
+            match val {
+                Val::Int(v) => clean.parse::<i64>().is_ok_and(|n| n == *v),
+                Val::I128(v) => clean.parse::<i128>().is_ok_and(|n| n == *v),
+                Val::U128(v) => clean.parse::<u128>().is_ok_and(|n| n == *v),
+                _ => false,
             }
         }
         Pattern::BoolLit(b, _) => matches!(val, Val::Bool(v) if v == b),
@@ -922,7 +970,67 @@ fn apply_assign_op(op: AssignOp, lhs: Val, rhs: Val) -> Result<Val, RuntimeTrap>
     eval_bin_op(bin, lhs, rhs)
 }
 
+fn coerce_val_to_type(v: Val, target_name: &str) -> Val {
+    match (v, target_name) {
+        (Val::Int(n), "f32") => Val::F32(n as f32),
+        (Val::Int(n), "f64" | "real") => Val::Float(n as f64),
+        (Val::Int(n), "i128") => Val::I128(i128::from(n)),
+        (Val::Int(n), "u128") => Val::U128(n as u64 as u128),
+        (Val::Int(n), "i8") => Val::Int(i64::from(n as i8)),
+        (Val::Int(n), "i16") => Val::Int(i64::from(n as i16)),
+        (Val::Int(n), "i32") => Val::Int(i64::from(n as i32)),
+        (Val::Int(n), "u8") => Val::Int(i64::from(n as u8)),
+        (Val::Int(n), "u16") => Val::Int(i64::from(n as u16)),
+        (Val::Int(n), "u32") => Val::Int(i64::from(n as u32)),
+        (Val::Int(n), "i64" | "isize" | "usize" | "u64" | "int") => Val::Int(n),
+        (Val::I128(n), "i128") => Val::I128(n),
+        (Val::I128(n), "u128") => Val::U128(n as u128),
+        (Val::I128(n), "f32") => Val::F32(n as f32),
+        (Val::I128(n), "f64" | "real") => Val::Float(n as f64),
+        (Val::I128(n), "i8") => Val::Int(i64::from(n as i8)),
+        (Val::I128(n), "i16") => Val::Int(i64::from(n as i16)),
+        (Val::I128(n), "i32") => Val::Int(i64::from(n as i32)),
+        (Val::I128(n), "u8") => Val::Int(i64::from(n as u8)),
+        (Val::I128(n), "u16") => Val::Int(i64::from(n as u16)),
+        (Val::I128(n), "u32") => Val::Int(i64::from(n as u32)),
+        (Val::I128(n), "i64" | "isize" | "u64" | "usize" | "int") => Val::Int(n as i64),
+        (Val::U128(n), "u128") => Val::U128(n),
+        (Val::U128(n), "i128") => Val::I128(n as i128),
+        (Val::U128(n), "f32") => Val::F32(n as f32),
+        (Val::U128(n), "f64" | "real") => Val::Float(n as f64),
+        (Val::U128(n), "i8") => Val::Int(i64::from(n as i8)),
+        (Val::U128(n), "i16") => Val::Int(i64::from(n as i16)),
+        (Val::U128(n), "i32") => Val::Int(i64::from(n as i32)),
+        (Val::U128(n), "u8") => Val::Int(i64::from(n as u8)),
+        (Val::U128(n), "u16") => Val::Int(i64::from(n as u16)),
+        (Val::U128(n), "u32") => Val::Int(i64::from(n as u32)),
+        (Val::U128(n), "i64" | "isize" | "u64" | "usize" | "int") => Val::Int(n as i64),
+        (Val::F32(f), "f32") => Val::F32(f),
+        (Val::F32(f), "f64" | "real") => Val::Float(f64::from(f)),
+        (Val::F32(f), "i128") => Val::I128(f as i128),
+        (Val::F32(f), "u128") => Val::U128(f as u128),
+        (Val::F32(f), "i8" | "i16" | "i32" | "i64" | "isize" | "int") => Val::Int(f as i64),
+        (Val::F32(f), "u8" | "u16" | "u32" | "u64" | "usize") => Val::Int((f as u64) as i64),
+        (Val::Float(f), "f32") => Val::F32(f as f32),
+        (Val::Float(f), "f64" | "real") => Val::Float(f),
+        (Val::Float(f), "i128") => Val::I128(f as i128),
+        (Val::Float(f), "u128") => Val::U128(f as u128),
+        (Val::Float(f), "i8" | "i16" | "i32" | "i64" | "isize" | "int") => Val::Int(f as i64),
+        (Val::Float(f), "u8" | "u16" | "u32" | "u64" | "usize") => Val::Int((f as u64) as i64),
+        (other, _) => other,
+    }
+}
+
 fn eval_bin_op(op: BinOp, lhs: Val, rhs: Val) -> Result<Val, RuntimeTrap> {
+    let (lhs, rhs) = match (lhs, rhs) {
+        (Val::I128(a), Val::Int(b)) => (Val::I128(a), Val::I128(i128::from(b))),
+        (Val::Int(a), Val::I128(b)) => (Val::I128(i128::from(a)), Val::I128(b)),
+        (Val::U128(a), Val::Int(b)) => (Val::U128(a), Val::U128(b as u64 as u128)),
+        (Val::Int(a), Val::U128(b)) => (Val::U128(a as u64 as u128), Val::U128(b)),
+        (Val::F32(a), Val::Float(b)) => (Val::F32(a), Val::F32(b as f32)),
+        (Val::Float(a), Val::F32(b)) => (Val::F32(a as f32), Val::F32(b)),
+        pair => pair,
+    };
     match (lhs, rhs) {
         (Val::Int(a), Val::Int(b)) => Ok(match op {
             BinOp::Add => Val::Int(
@@ -958,6 +1066,9 @@ fn eval_bin_op(op: BinOp, lhs: Val, rhs: Val) -> Result<Val, RuntimeTrap> {
             BinOp::AddSat => Val::Int(a.saturating_add(b)),
             BinOp::SubSat => Val::Int(a.saturating_sub(b)),
             BinOp::MulSat => Val::Int(a.saturating_mul(b)),
+            BinOp::AddChk => Val::Option(a.checked_add(b).map(|x| Box::new(Val::Int(x)))),
+            BinOp::SubChk => Val::Option(a.checked_sub(b).map(|x| Box::new(Val::Int(x)))),
+            BinOp::MulChk => Val::Option(a.checked_mul(b).map(|x| Box::new(Val::Int(x)))),
             BinOp::BitAnd => Val::Int(a & b),
             BinOp::BitOr => Val::Int(a | b),
             BinOp::BitXor => Val::Int(a ^ b),
@@ -970,6 +1081,116 @@ fn eval_bin_op(op: BinOp, lhs: Val, rhs: Val) -> Result<Val, RuntimeTrap> {
             BinOp::Gt => Val::Bool(a > b),
             BinOp::Ge => Val::Bool(a >= b),
             _ => return Err(RuntimeTrap::Unsupported(format!("int binop {op:?}"))),
+        }),
+        (Val::I128(a), Val::I128(b)) => Ok(match op {
+            BinOp::Add => Val::I128(
+                a.checked_add(b)
+                    .ok_or_else(|| RuntimeTrap::IntegerOverflow(format!("{a} + {b}")))?,
+            ),
+            BinOp::Sub => Val::I128(
+                a.checked_sub(b)
+                    .ok_or_else(|| RuntimeTrap::IntegerOverflow(format!("{a} - {b}")))?,
+            ),
+            BinOp::Mul => Val::I128(
+                a.checked_mul(b)
+                    .ok_or_else(|| RuntimeTrap::IntegerOverflow(format!("{a} * {b}")))?,
+            ),
+            BinOp::Div => {
+                if b == 0 {
+                    return Err(RuntimeTrap::DivisionByZero);
+                }
+                Val::I128(
+                    a.checked_div(b)
+                        .ok_or_else(|| RuntimeTrap::IntegerOverflow(format!("{a} / {b}")))?,
+                )
+            }
+            BinOp::Rem => {
+                if b == 0 {
+                    return Err(RuntimeTrap::DivisionByZero);
+                }
+                Val::I128(a.wrapping_rem(b))
+            }
+            BinOp::AddWrap => Val::I128(a.wrapping_add(b)),
+            BinOp::SubWrap => Val::I128(a.wrapping_sub(b)),
+            BinOp::MulWrap => Val::I128(a.wrapping_mul(b)),
+            BinOp::AddSat => Val::I128(a.saturating_add(b)),
+            BinOp::SubSat => Val::I128(a.saturating_sub(b)),
+            BinOp::MulSat => Val::I128(a.saturating_mul(b)),
+            BinOp::AddChk => Val::Option(a.checked_add(b).map(|x| Box::new(Val::I128(x)))),
+            BinOp::SubChk => Val::Option(a.checked_sub(b).map(|x| Box::new(Val::I128(x)))),
+            BinOp::MulChk => Val::Option(a.checked_mul(b).map(|x| Box::new(Val::I128(x)))),
+            BinOp::BitAnd => Val::I128(a & b),
+            BinOp::BitOr => Val::I128(a | b),
+            BinOp::BitXor => Val::I128(a ^ b),
+            BinOp::Shl => Val::I128(a.wrapping_shl(b as u32)),
+            BinOp::Shr => Val::I128(a.wrapping_shr(b as u32)),
+            BinOp::Eq => Val::Bool(a == b),
+            BinOp::Ne => Val::Bool(a != b),
+            BinOp::Lt => Val::Bool(a < b),
+            BinOp::Le => Val::Bool(a <= b),
+            BinOp::Gt => Val::Bool(a > b),
+            BinOp::Ge => Val::Bool(a >= b),
+            _ => return Err(RuntimeTrap::Unsupported(format!("i128 binop {op:?}"))),
+        }),
+        (Val::U128(a), Val::U128(b)) => Ok(match op {
+            BinOp::Add => Val::U128(
+                a.checked_add(b)
+                    .ok_or_else(|| RuntimeTrap::IntegerOverflow(format!("{a} + {b}")))?,
+            ),
+            BinOp::Sub => Val::U128(
+                a.checked_sub(b)
+                    .ok_or_else(|| RuntimeTrap::IntegerOverflow(format!("{a} - {b}")))?,
+            ),
+            BinOp::Mul => Val::U128(
+                a.checked_mul(b)
+                    .ok_or_else(|| RuntimeTrap::IntegerOverflow(format!("{a} * {b}")))?,
+            ),
+            BinOp::Div => {
+                if b == 0 {
+                    return Err(RuntimeTrap::DivisionByZero);
+                }
+                Val::U128(a / b)
+            }
+            BinOp::Rem => {
+                if b == 0 {
+                    return Err(RuntimeTrap::DivisionByZero);
+                }
+                Val::U128(a % b)
+            }
+            BinOp::AddWrap => Val::U128(a.wrapping_add(b)),
+            BinOp::SubWrap => Val::U128(a.wrapping_sub(b)),
+            BinOp::MulWrap => Val::U128(a.wrapping_mul(b)),
+            BinOp::AddSat => Val::U128(a.saturating_add(b)),
+            BinOp::SubSat => Val::U128(a.saturating_sub(b)),
+            BinOp::MulSat => Val::U128(a.saturating_mul(b)),
+            BinOp::AddChk => Val::Option(a.checked_add(b).map(|x| Box::new(Val::U128(x)))),
+            BinOp::SubChk => Val::Option(a.checked_sub(b).map(|x| Box::new(Val::U128(x)))),
+            BinOp::MulChk => Val::Option(a.checked_mul(b).map(|x| Box::new(Val::U128(x)))),
+            BinOp::BitAnd => Val::U128(a & b),
+            BinOp::BitOr => Val::U128(a | b),
+            BinOp::BitXor => Val::U128(a ^ b),
+            BinOp::Shl => Val::U128(a.wrapping_shl(b as u32)),
+            BinOp::Shr => Val::U128(a.wrapping_shr(b as u32)),
+            BinOp::Eq => Val::Bool(a == b),
+            BinOp::Ne => Val::Bool(a != b),
+            BinOp::Lt => Val::Bool(a < b),
+            BinOp::Le => Val::Bool(a <= b),
+            BinOp::Gt => Val::Bool(a > b),
+            BinOp::Ge => Val::Bool(a >= b),
+            _ => return Err(RuntimeTrap::Unsupported(format!("u128 binop {op:?}"))),
+        }),
+        (Val::F32(a), Val::F32(b)) => Ok(match op {
+            BinOp::Add => Val::F32(a + b),
+            BinOp::Sub => Val::F32(a - b),
+            BinOp::Mul => Val::F32(a * b),
+            BinOp::Div => Val::F32(a / b),
+            BinOp::Eq => Val::Bool(a == b),
+            BinOp::Ne => Val::Bool(a != b),
+            BinOp::Lt => Val::Bool(a < b),
+            BinOp::Le => Val::Bool(a <= b),
+            BinOp::Gt => Val::Bool(a > b),
+            BinOp::Ge => Val::Bool(a >= b),
+            _ => return Err(RuntimeTrap::Unsupported(format!("f32 binop {op:?}"))),
         }),
         (Val::Float(a), Val::Float(b)) => Ok(match op {
             BinOp::Add => Val::Float(a + b),

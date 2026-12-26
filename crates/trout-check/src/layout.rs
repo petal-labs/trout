@@ -38,6 +38,7 @@ pub fn primitive_layout(name: &str) -> Option<TypeLayout> {
         "i16" | "u16" => TypeLayout { size: 2, align: 2 },
         "i32" | "u32" | "f32" | "char" => TypeLayout { size: 4, align: 4 },
         "usize" | "i64" | "u64" | "f64" => TypeLayout { size: 8, align: 8 },
+        "i128" | "u128" => TypeLayout { size: 16, align: 8 },
         "unit" => TypeLayout { size: 0, align: 1 },
         // Standard fat views / pool handles
         "Str" | "Bytes" | "Slice" | "MutSlice" => TypeLayout { size: 16, align: 8 },

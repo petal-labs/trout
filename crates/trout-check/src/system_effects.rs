@@ -58,6 +58,11 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         | "core::net_unix_connect"
         | "core::net_peek"
         | "core::net_resolve" => &["Async", "Net"],
+        "core::ed25519_generate"
+        | "core::x25519_generate"
+        | "core::ml_dsa65_generate"
+        | "core::ml_dsa87_generate"
+        | "core::secret_generate" => &["Rand"],
         "core::channel_wait_send" | "core::channel_wait_recv" => &["Async"],
         "core::clock_sleep" | "core::clock_sleep_ns" => &["Clock", "Async"],
         n if n.starts_with("core::process_") => &["Process"],

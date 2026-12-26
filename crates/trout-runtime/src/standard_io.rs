@@ -598,6 +598,7 @@ pub struct FileTable {
     mappings: BTreeMap<i64, (usize, mappings::Mapping)>,
     subprocesses: processes::Subprocesses,
     digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
+    crypto_handles: BTreeMap<i64, (usize, crate::crypto::CryptoHandle)>,
     events: Vec<(i64, i64)>,
     virtual_fs: Option<VirtualFs>,
     // The lowering stages a path or offset immediately before a two-argument op, without suspension.
@@ -629,6 +630,7 @@ impl FileTable {
             + self.mappings.len()
             + self.subprocesses.len()
             + self.digests.len()
+            + self.crypto_handles.len()
             + self.services.net.active()
             + usize::from(self.services.scope.is_some())
     }
@@ -769,6 +771,7 @@ impl FileTable {
             .max(last_owned(&self.mappings, start, extent))
             .max(self.subprocesses.last_owned(start, extent))
             .max(last_owned(&self.digests, start, extent))
+            .max(last_owned(&self.crypto_handles, start, extent))
             .max(self.services.net.last_owned(start, extent))
         {
             self.release_handle(id);
@@ -784,9 +787,31 @@ impl FileTable {
             }
             return;
         }
+        if self.take_crypto_handle(id).is_some() {
+            return;
+        }
         if self.take_digest(id).is_none() && !self.close(id) && !self.close_dir(id) {
             self.services.close(id);
         }
+    }
+    fn new_crypto_handle(
+        &mut self,
+        owner: usize,
+        handle: crate::crypto::CryptoHandle,
+    ) -> Option<i64> {
+        let id = self.services.new_id()?;
+        self.crypto_handles.insert(id, (owner, handle));
+        if let Some(scope) = &mut self.services.scope {
+            scope.acquired(id);
+        }
+        Some(id)
+    }
+    fn take_crypto_handle(&mut self, id: i64) -> Option<crate::crypto::CryptoHandle> {
+        let (_, handle) = self.crypto_handles.remove(&id)?;
+        if let Some(scope) = &mut self.services.scope {
+            scope.released(id);
+        }
+        Some(handle)
     }
     fn new_digest(&mut self, owner: usize) -> Option<i64> {
         let id = self.services.new_id()?;
@@ -1421,6 +1446,70 @@ pub enum Op {
     MmapLength,
     MmapClose,
     MmapAddress,
+    Sha512Init = 1000,
+    Sha512Update,
+    Sha512Finalize,
+    Sha512Discard,
+    Hmac512Key = 1010,
+    Hmac512Message,
+    Hmac512Tag,
+    Hmac512Verify,
+    Hkdf512Ikm,
+    Hkdf512Prk,
+    Hkdf512Info,
+    Hkdf512Output,
+    AesGcmKey,
+    AesGcmNonce,
+    AesGcmPlaintext,
+    AesGcmCiphertext,
+    AesGcmAad,
+    AesGcmOutput,
+    Argon2Password,
+    Argon2Salt,
+    Argon2Params,
+    Argon2Output,
+    Ed25519Generate = 1030,
+    Ed25519FromSeed,
+    Ed25519PublicKey,
+    Ed25519SignMsg,
+    Ed25519SignOut,
+    Ed25519Close,
+    Ed25519VerifyKey,
+    Ed25519VerifyMsg,
+    Ed25519VerifySig,
+    X25519Generate = 1040,
+    X25519FromBytes,
+    X25519PublicKey,
+    X25519DhPeer,
+    X25519DhOut,
+    X25519Close,
+    MlDsa65Generate = 1050,
+    MlDsa65FromSeed,
+    MlDsa65PublicKey,
+    MlDsa65SignMsg,
+    MlDsa65SignOut,
+    MlDsa65Close,
+    MlDsa65VerifyKey,
+    MlDsa65VerifyMsg,
+    MlDsa65VerifySig,
+    MlDsa87Generate = 1060,
+    MlDsa87FromSeed,
+    MlDsa87PublicKey,
+    MlDsa87SignMsg,
+    MlDsa87SignOut,
+    MlDsa87Close,
+    MlDsa87VerifyKey,
+    MlDsa87VerifyMsg,
+    MlDsa87VerifySig,
+    SecretFromBytes = 1070,
+    SecretGenerate,
+    SecretExpose,
+    SecretEq,
+    SecretClose,
+    CryptoClearPending,
+    ParseDecimalF32 = 1100,
+    WriteDecimalF32,
+    WriteDecimalFixedF32,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -1627,6 +1716,9 @@ impl Op {
             "core::parse_decimal" => Self::ParseDecimal,
             "core::write_decimal" => Self::WriteDecimal,
             "core::write_decimal_fixed" => Self::WriteDecimalFixed,
+            "core::parse_decimal_f32" => Self::ParseDecimalF32,
+            "core::write_decimal_f32" => Self::WriteDecimalF32,
+            "core::write_decimal_fixed_f32" => Self::WriteDecimalFixedF32,
             "core::bytes_zeroize" => Self::Zeroize,
             "core::ct_eq_word" => Self::CtEqWord,
             "core::io_stdout" => Self::Stdout,
@@ -1690,6 +1782,31 @@ impl Op {
             "core::sha256_update" => Self::Sha256Update,
             "core::sha256_finalize" => Self::Sha256Finalize,
             "core::sha256_discard" => Self::Sha256Discard,
+            "core::sha512_init" => Self::Sha512Init,
+            "core::sha512_update" => Self::Sha512Update,
+            "core::sha512_finalize" => Self::Sha512Finalize,
+            "core::sha512_discard" => Self::Sha512Discard,
+            "core::ed25519_generate" => Self::Ed25519Generate,
+            "core::ed25519_from_seed" => Self::Ed25519FromSeed,
+            "core::ed25519_public_key" => Self::Ed25519PublicKey,
+            "core::ed25519_close" => Self::Ed25519Close,
+            "core::x25519_generate" => Self::X25519Generate,
+            "core::x25519_from_bytes" => Self::X25519FromBytes,
+            "core::x25519_public_key" => Self::X25519PublicKey,
+            "core::x25519_close" => Self::X25519Close,
+            "core::ml_dsa65_generate" => Self::MlDsa65Generate,
+            "core::ml_dsa65_from_seed" => Self::MlDsa65FromSeed,
+            "core::ml_dsa65_public_key" => Self::MlDsa65PublicKey,
+            "core::ml_dsa65_close" => Self::MlDsa65Close,
+            "core::ml_dsa87_generate" => Self::MlDsa87Generate,
+            "core::ml_dsa87_from_seed" => Self::MlDsa87FromSeed,
+            "core::ml_dsa87_public_key" => Self::MlDsa87PublicKey,
+            "core::ml_dsa87_close" => Self::MlDsa87Close,
+            "core::secret_from_bytes" => Self::SecretFromBytes,
+            "core::secret_generate" => Self::SecretGenerate,
+            "core::secret_expose" => Self::SecretExpose,
+            "core::secret_eq" => Self::SecretEq,
+            "core::secret_close" => Self::SecretClose,
             _ => return None,
         })
     }
@@ -1729,6 +1846,8 @@ impl Op {
                 | Self::ProcessCapture
                 | Self::WriteDecimal
                 | Self::WriteDecimalFixed
+                | Self::WriteDecimalF32
+                | Self::WriteDecimalFixedF32
                 | Self::Zeroize
                 | Self::ClockRealtime
                 | Self::ClockInstant
@@ -1736,6 +1855,20 @@ impl Op {
                 | Self::HkdfOutput
                 | Self::AeadOutput
                 | Self::Sha256Finalize
+                | Self::Sha512Finalize
+                | Self::Hmac512Tag
+                | Self::Hkdf512Output
+                | Self::AesGcmOutput
+                | Self::Argon2Output
+                | Self::Ed25519PublicKey
+                | Self::Ed25519SignOut
+                | Self::X25519PublicKey
+                | Self::X25519DhOut
+                | Self::MlDsa65PublicKey
+                | Self::MlDsa65SignOut
+                | Self::MlDsa87PublicKey
+                | Self::MlDsa87SignOut
+                | Self::SecretExpose
                 | Self::RandFill
                 | Self::RandSecureFill
                 | Self::TlsRecv
@@ -2050,6 +2183,335 @@ impl FileTable {
         Ok(bytes)
     }
 
+    fn close_crypto_handle(
+        &mut self,
+        id: i64,
+        expected: impl FnOnce(&crate::crypto::CryptoHandle) -> bool,
+    ) -> bool {
+        if self
+            .crypto_handles
+            .get(&id)
+            .is_some_and(|(_, h)| expected(h))
+        {
+            self.take_crypto_handle(id).is_some()
+        } else {
+            false
+        }
+    }
+
+    fn crypto_handle_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> Option<i64> {
+        use crate::crypto::{self, CryptoHandle, Sha512Stream};
+        use ml_dsa::{MlDsa65, MlDsa87};
+        use subtle::ConstantTimeEq;
+        use zeroize::Zeroizing;
+
+        Some(match op {
+            x if x == Op::Sha512Init as i64 => self
+                .new_crypto_handle(owner, CryptoHandle::Sha512(Sha512Stream::default()))
+                .unwrap_or(-1),
+            x if x == Op::Sha512Update as i64 => {
+                let Some((_, CryptoHandle::Sha512(state))) = self.crypto_handles.get_mut(&arg)
+                else {
+                    return Some(-1);
+                };
+                if state.update(buf) { 0 } else { -2 }
+            }
+            x if x == Op::Sha512Discard as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Sha512(_))) {
+                    0
+                } else {
+                    -1
+                }
+            }
+            x if x == Op::Ed25519Generate as i64 => {
+                let mut seed = Zeroizing::new([0u8; crypto::ED25519_KEY_LEN]);
+                if self.services.secure_random(seed.as_mut()) != crypto::ED25519_KEY_LEN as i64 {
+                    return Some(-2);
+                }
+                let sk = crypto::ed25519_from_seed(&seed);
+                self.new_crypto_handle(owner, CryptoHandle::Ed25519(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::Ed25519FromSeed as i64 => {
+                let Ok(seed) = <[u8; crypto::ED25519_KEY_LEN]>::try_from(buf) else {
+                    return Some(-3);
+                };
+                let seed = Zeroizing::new(seed);
+                let sk = crypto::ed25519_from_seed(&seed);
+                self.new_crypto_handle(owner, CryptoHandle::Ed25519(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::Ed25519SignMsg as i64 => {
+                self.crypto.clear();
+                let Some((_, CryptoHandle::Ed25519(sk))) = self.crypto_handles.get(&arg) else {
+                    self.crypto.set_key_error(-6);
+                    return Some(-6);
+                };
+                let sig = crypto::ed25519_sign(sk, buf);
+                self.crypto.set_output(sig.to_vec());
+                0
+            }
+            x if x == Op::Ed25519Close as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Ed25519(_))) {
+                    0
+                } else {
+                    -6
+                }
+            }
+            x if x == Op::X25519Generate as i64 => {
+                let mut secret = Zeroizing::new([0u8; crypto::X25519_KEY_LEN]);
+                if self.services.secure_random(secret.as_mut()) != crypto::X25519_KEY_LEN as i64 {
+                    return Some(-2);
+                }
+                self.new_crypto_handle(owner, CryptoHandle::X25519(secret))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::X25519FromBytes as i64 => {
+                let Ok(secret) = <[u8; crypto::X25519_KEY_LEN]>::try_from(buf) else {
+                    return Some(-3);
+                };
+                self.new_crypto_handle(owner, CryptoHandle::X25519(Zeroizing::new(secret)))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::X25519DhPeer as i64 => {
+                self.crypto.clear();
+                let Some((_, CryptoHandle::X25519(secret))) = self.crypto_handles.get(&arg) else {
+                    self.crypto.set_key_error(-6);
+                    return Some(-6);
+                };
+                let Ok(peer) = <[u8; crypto::X25519_KEY_LEN]>::try_from(buf) else {
+                    self.crypto.set_key_error(-3);
+                    return Some(-3);
+                };
+                match crypto::x25519_dh(secret, &peer) {
+                    Some(shared) => {
+                        self.crypto.set_output(shared.to_vec());
+                        0
+                    }
+                    None => {
+                        self.crypto.set_key_error(-4);
+                        -4
+                    }
+                }
+            }
+            x if x == Op::X25519Close as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::X25519(_))) {
+                    0
+                } else {
+                    -6
+                }
+            }
+            x if x == Op::MlDsa65Generate as i64 => {
+                let mut seed = Zeroizing::new([0u8; crypto::ML_DSA_SEED_LEN]);
+                if self.services.secure_random(seed.as_mut()) != crypto::ML_DSA_SEED_LEN as i64 {
+                    return Some(-2);
+                }
+                let sk = crypto::ml_dsa_from_seed::<MlDsa65>(&seed);
+                self.new_crypto_handle(owner, CryptoHandle::MlDsa65(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::MlDsa65FromSeed as i64 => {
+                let Ok(seed) = <[u8; crypto::ML_DSA_SEED_LEN]>::try_from(buf) else {
+                    return Some(-3);
+                };
+                let seed = Zeroizing::new(seed);
+                let sk = crypto::ml_dsa_from_seed::<MlDsa65>(&seed);
+                self.new_crypto_handle(owner, CryptoHandle::MlDsa65(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::MlDsa65SignMsg as i64 => {
+                self.crypto.clear();
+                let Some((_, CryptoHandle::MlDsa65(sk))) = self.crypto_handles.get(&arg) else {
+                    self.crypto.set_key_error(-6);
+                    return Some(-6);
+                };
+                let Some(sig) = crypto::ml_dsa_sign(sk, buf) else {
+                    return Some(-1);
+                };
+                self.crypto.set_output(sig);
+                0
+            }
+            x if x == Op::MlDsa65Close as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::MlDsa65(_))) {
+                    0
+                } else {
+                    -6
+                }
+            }
+            x if x == Op::MlDsa87Generate as i64 => {
+                let mut seed = Zeroizing::new([0u8; crypto::ML_DSA_SEED_LEN]);
+                if self.services.secure_random(seed.as_mut()) != crypto::ML_DSA_SEED_LEN as i64 {
+                    return Some(-2);
+                }
+                let sk = crypto::ml_dsa_from_seed::<MlDsa87>(&seed);
+                self.new_crypto_handle(owner, CryptoHandle::MlDsa87(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::MlDsa87FromSeed as i64 => {
+                let Ok(seed) = <[u8; crypto::ML_DSA_SEED_LEN]>::try_from(buf) else {
+                    return Some(-3);
+                };
+                let seed = Zeroizing::new(seed);
+                let sk = crypto::ml_dsa_from_seed::<MlDsa87>(&seed);
+                self.new_crypto_handle(owner, CryptoHandle::MlDsa87(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::MlDsa87SignMsg as i64 => {
+                self.crypto.clear();
+                let Some((_, CryptoHandle::MlDsa87(sk))) = self.crypto_handles.get(&arg) else {
+                    self.crypto.set_key_error(-6);
+                    return Some(-6);
+                };
+                let Some(sig) = crypto::ml_dsa_sign(sk, buf) else {
+                    return Some(-1);
+                };
+                self.crypto.set_output(sig);
+                0
+            }
+            x if x == Op::MlDsa87Close as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::MlDsa87(_))) {
+                    0
+                } else {
+                    -6
+                }
+            }
+            x if x == Op::SecretFromBytes as i64 => {
+                if buf.len() > crypto::SECRET_MAX_LEN {
+                    return Some(-3);
+                }
+                let mut data = Zeroizing::new(Vec::new());
+                if data.try_reserve_exact(buf.len()).is_err() {
+                    return Some(-1);
+                }
+                data.extend_from_slice(buf);
+                self.new_crypto_handle(owner, CryptoHandle::Secret(data))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::SecretGenerate as i64 => {
+                let Ok(len) = usize::try_from(arg) else {
+                    return Some(-3);
+                };
+                if len > crypto::SECRET_MAX_LEN {
+                    return Some(-3);
+                }
+                let mut data = Zeroizing::new(Vec::new());
+                if data.try_reserve_exact(len).is_err() {
+                    return Some(-1);
+                }
+                data.resize(len, 0);
+                if self.services.secure_random(data.as_mut_slice()) != len as i64 {
+                    return Some(-2);
+                }
+                self.new_crypto_handle(owner, CryptoHandle::Secret(data))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::SecretEq as i64 => {
+                let Ok(other_bytes) = <[u8; 8]>::try_from(buf) else {
+                    return Some(-1);
+                };
+                let other = i64::from_le_bytes(other_bytes);
+                let Some((_, CryptoHandle::Secret(a))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                let Some((_, CryptoHandle::Secret(b))) = self.crypto_handles.get(&other) else {
+                    return Some(-6);
+                };
+                i64::from(a.len() == b.len() && bool::from(a.as_slice().ct_eq(b.as_slice())))
+            }
+            x if x == Op::SecretClose as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Secret(_))) {
+                    0
+                } else {
+                    -6
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    fn crypto_handle_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> Option<i64> {
+        use crate::crypto::{self, CryptoHandle};
+
+        Some(match op {
+            x if x == Op::Sha512Finalize as i64 => {
+                if buf.len() != 64 {
+                    return Some(-1);
+                }
+                if !self
+                    .crypto_handles
+                    .get(&arg)
+                    .is_some_and(|(_, h)| matches!(h, CryptoHandle::Sha512(_)))
+                {
+                    return Some(-1);
+                }
+                let Some(CryptoHandle::Sha512(stream)) = self.take_crypto_handle(arg) else {
+                    return Some(-1);
+                };
+                buf.copy_from_slice(&stream.finalize());
+                64
+            }
+            x if x == Op::Ed25519PublicKey as i64 => {
+                if buf.len() != crypto::ED25519_KEY_LEN {
+                    return Some(-1);
+                }
+                let Some((_, CryptoHandle::Ed25519(sk))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                buf.copy_from_slice(&sk.verifying_key().to_bytes());
+                crypto::ED25519_KEY_LEN as i64
+            }
+            x if x == Op::X25519PublicKey as i64 => {
+                if buf.len() != crypto::X25519_KEY_LEN {
+                    return Some(-1);
+                }
+                let Some((_, CryptoHandle::X25519(secret))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                buf.copy_from_slice(&crypto::x25519_public_key(secret));
+                crypto::X25519_KEY_LEN as i64
+            }
+            x if x == Op::MlDsa65PublicKey as i64 => {
+                if buf.len() != crypto::ML_DSA_65_PK_LEN {
+                    return Some(-1);
+                }
+                let Some((_, CryptoHandle::MlDsa65(sk))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                let pk = crypto::ml_dsa_public_key(sk);
+                if pk.len() != buf.len() {
+                    return Some(-1);
+                }
+                buf.copy_from_slice(&pk);
+                crypto::ML_DSA_65_PK_LEN as i64
+            }
+            x if x == Op::MlDsa87PublicKey as i64 => {
+                if buf.len() != crypto::ML_DSA_87_PK_LEN {
+                    return Some(-1);
+                }
+                let Some((_, CryptoHandle::MlDsa87(sk))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                let pk = crypto::ml_dsa_public_key(sk);
+                if pk.len() != buf.len() {
+                    return Some(-1);
+                }
+                buf.copy_from_slice(&pk);
+                crypto::ML_DSA_87_PK_LEN as i64
+            }
+            x if x == Op::SecretExpose as i64 => {
+                let Some((_, CryptoHandle::Secret(data))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                if buf.len() != data.len() {
+                    return Some(-1);
+                }
+                buf.copy_from_slice(data);
+                i64::try_from(buf.len()).unwrap_or(-1)
+            }
+            _ => return None,
+        })
+    }
+
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if (Op::MmapOpen as i64..=Op::MmapAddress as i64).contains(&op) {
             return self.mapping_op(op, buf, arg, owner);
@@ -2093,6 +2555,9 @@ impl FileTable {
         }
         if let Some(op) = crate::crypto::operation(op) {
             return self.crypto.input(op, buf, arg);
+        }
+        if let Some(result) = self.crypto_handle_input(op, buf, arg, owner) {
+            return result;
         }
         if let Some(op) = processes::operation(op) {
             return self
@@ -2223,6 +2688,9 @@ impl FileTable {
         }
         if op == Op::ParseDecimal as i64 {
             return decimal(buf).unwrap_or(0x7ff8000000000001);
+        }
+        if op == Op::ParseDecimalF32 as i64 {
+            return crate::decimal_f32::parse_decimal_f32(buf);
         }
         if op == Op::FileOffset as i64 {
             self.fs_offset = Some(arg);
@@ -2452,6 +2920,9 @@ impl FileTable {
             buf.copy_from_slice(&digest.finalize());
             return 32;
         }
+        if let Some(result) = self.crypto_handle_output(op, buf, arg) {
+            return result;
+        }
         if let Some(op) = crate::crypto::operation(op) {
             return self.crypto.output(op, buf);
         }
@@ -2476,6 +2947,16 @@ impl FileTable {
         }
         if op == Op::RandSecureFill as i64 {
             return self.services.secure_random(buf);
+        }
+        if op == Op::WriteDecimalF32 as i64 {
+            return crate::decimal_f32::write_decimal_f32(buf, arg);
+        }
+        if op == Op::WriteDecimalFixedF32 as i64 {
+            return self.decimal_precision.take().map_or(-1, |precision| {
+                usize::try_from(precision).map_or(-1, |p| {
+                    crate::decimal_f32::write_decimal_fixed_f32(buf, arg, p)
+                })
+            });
         }
         let n = match op {
             x if x == Op::WriteDecimal as i64 => decimal_text(buf, arg),
@@ -2704,6 +3185,58 @@ mod tests {
         );
         assert_eq!(destination, [0xa5; 32]);
         assert_eq!(table.active(), 0);
+    }
+
+    #[test]
+    fn crypto_handles_are_released_by_close_pool_exit_cancellation_and_stay_out_of_traces() {
+        let mut table = FileTable::simulated();
+        // Live entropy generators must fail in simulation and emit nothing to traces.
+        assert_eq!(table.input(Op::Ed25519Generate as i64, &[], 0, 100), -2);
+        assert_eq!(table.input(Op::X25519Generate as i64, &[], 0, 100), -2);
+        assert_eq!(table.input(Op::MlDsa65Generate as i64, &[], 0, 100), -2);
+        assert_eq!(table.input(Op::MlDsa87Generate as i64, &[], 0, 100), -2);
+        assert_eq!(table.input(Op::SecretGenerate as i64, &[], 32, 100), -2);
+        assert_eq!(table.active(), 0);
+
+        let seed = [0x42u8; 32];
+        let ed = table.input(Op::Ed25519FromSeed as i64, &seed, 0, 100);
+        let x25519 = table.input(Op::X25519FromBytes as i64, &seed, 0, 100);
+        let dsa65 = table.input(Op::MlDsa65FromSeed as i64, &seed, 0, 120);
+        let dsa87 = table.input(Op::MlDsa87FromSeed as i64, &seed, 0, 120);
+        let sha512 = table.input(Op::Sha512Init as i64, &[], 0, 120);
+        let sec = table.input(Op::SecretFromBytes as i64, b"top-secret", 0, 120);
+        assert!(ed > 0 && x25519 > 0 && dsa65 > 0 && dsa87 > 0 && sha512 > 0 && sec > 0);
+        assert_eq!(table.active(), 6);
+
+        // Pool exit releases nested owner 120 handles.
+        table.release(120, 8);
+        assert_eq!(table.active(), 2);
+        assert_eq!(table.input(Op::MlDsa65Close as i64, &[], dsa65, 0), -6);
+        assert_eq!(table.input(Op::MlDsa87Close as i64, &[], dsa87, 0), -6);
+        assert_eq!(table.input(Op::Sha512Update as i64, b"x", sha512, 0), -1);
+        assert_eq!(table.input(Op::SecretClose as i64, &[], sec, 0), -6);
+
+        // Scope cancellation releases child handles even when backed by parent pool 100.
+        assert_eq!(table.input(Op::ScopeBegin as i64, &[], 2, 0), 0);
+        let child_sec = table.input(Op::SecretFromBytes as i64, b"ephemeral", 0, 100);
+        assert!(child_sec > 0);
+        assert_eq!(table.input(Op::ScopeCancel as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
+        assert_eq!(table.input(Op::SecretClose as i64, &[], child_sec, 0), -6);
+        assert_eq!(table.active(), 2);
+
+        // Explicit close releases remaining handles.
+        assert_eq!(table.input(Op::Ed25519Close as i64, &[], ed, 0), 0);
+        assert_eq!(table.input(Op::X25519Close as i64, &[], x25519, 0), 0);
+        assert_eq!(table.active(), 0);
+        // Zero key/secret material or crypto events in simulator traces.
+        assert!(
+            !table
+                .services
+                .trace
+                .iter()
+                .any(|e| e.contains("secret") || e.contains("4242") || e.contains("crypto"))
+        );
     }
 
     #[test]

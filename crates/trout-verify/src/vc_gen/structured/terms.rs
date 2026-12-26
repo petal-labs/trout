@@ -108,7 +108,8 @@ impl Engine<'_> {
     pub(super) fn linear(&mut self, s: &mut State, e: &Expr) -> Option<LinExpr> {
         match &e.kind {
             ExprKind::BoolLit(b) => Some(LinExpr::from_const(i128::from(*b))),
-            ExprKind::IntLit(n) => Some(LinExpr::from_const(n.replace('_', "").parse().ok()?)),
+            ExprKind::IntLit(n) => Some(LinExpr::from_i256(I256::parse_trout_int(n)?)),
+            ExprKind::Path(p) => Some(LinExpr::from_i256(int_const_path(p)?)),
             ExprKind::Ident(_) | ExprKind::SelfRef | ExprKind::Field { .. } => {
                 let key = expr_place_key(e)?;
                 Some(s.env.entry(key).or_insert_with(|| self.fresh()).clone())
@@ -145,31 +146,34 @@ impl Engine<'_> {
                 let v = self.linear(s, expr)?;
                 let ty = self.operand_type(s, expr);
                 let mask = match ty.as_deref() {
-                    Some("u8") => Some(0xFF_i128),
-                    Some("u16") => Some(0xFFFF_i128),
-                    Some("u32") => Some(0xFFFF_FFFF_i128),
-                    Some("u64" | "usize") => Some(u64::MAX as i128),
+                    Some("u8") => Some(I256::from_i128(0xFF)),
+                    Some("u16") => Some(I256::from_i128(0xFFFF)),
+                    Some("u32") => Some(I256::from_i128(0xFFFF_FFFF)),
+                    Some("u64" | "usize") => Some(I256::from_u128(u64::MAX.into())),
+                    Some("u128") => Some(I256::from_u128(u128::MAX)),
                     _ => None,
                 };
                 if let Some(m) = mask {
                     if let Some(c) = v.as_const()
                         && c.den == 1
-                        && c.num >= 0
+                        && !c.num.is_neg()
                         && c.num <= m
                     {
-                        return Some(LinExpr::from_const(m - c.num));
+                        return Some(LinExpr::from_i256(m.checked_sub(c.num)?));
                     }
                     let res = self.fresh();
                     assume(s, &le(&LinExpr::from_const(0), &res)?)?;
-                    assume(s, &le(&res, &LinExpr::from_const(m))?)?;
+                    assume(s, &le(&res, &LinExpr::from_i256(m))?)?;
                     return Some(res);
                 }
-                if matches!(ty.as_deref(), Some("i8" | "i16" | "i32" | "i64" | "isize"))
-                    && let Some(c) = v.as_const()
+                if matches!(
+                    ty.as_deref(),
+                    Some("i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+                ) && let Some(c) = v.as_const()
                     && c.den == 1
-                    && let Ok(n) = i64::try_from(c.num)
+                    && let Ok(n) = i128::try_from(c.num)
                 {
-                    return Some(LinExpr::from_const((!n) as i128));
+                    return Some(LinExpr::from_const(!n));
                 }
                 Some(self.fresh())
             }
@@ -196,15 +200,25 @@ impl Engine<'_> {
                         if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const())
                             && ca.den == 1
                             && cb.den == 1
-                            && let (Ok(la), Ok(lb)) = (i64::try_from(ca.num), i64::try_from(cb.num))
                         {
-                            Some(LinExpr::from_const((la & lb) as i128))
+                            if let (Ok(la), Ok(lb)) =
+                                (i128::try_from(ca.num), i128::try_from(cb.num))
+                            {
+                                Some(LinExpr::from_const(la & lb))
+                            } else if let (Ok(la), Ok(lb)) =
+                                (u128::try_from(ca.num), u128::try_from(cb.num))
+                            {
+                                Some(LinExpr::from_i256(I256::from_u128(la & lb)))
+                            } else {
+                                Some(self.fresh())
+                            }
                         } else {
                             let res = self.fresh();
+                            let max_u128 = I256::from_u128(u128::MAX);
                             for c in [a.as_const(), b.as_const()].into_iter().flatten() {
-                                if c.den == 1 && c.num >= 0 && c.num <= i64::MAX as i128 {
+                                if c.den == 1 && !c.num.is_neg() && c.num <= max_u128 {
                                     assume(s, &le(&LinExpr::from_const(0), &res)?)?;
-                                    assume(s, &le(&res, &LinExpr::from_const(c.num))?)?;
+                                    assume(s, &le(&res, &LinExpr::from_i256(c.num))?)?;
                                 }
                             }
                             Some(res)
@@ -214,18 +228,33 @@ impl Engine<'_> {
                         if let (Some(ca), Some(cb)) = (a.as_const(), b.as_const())
                             && ca.den == 1
                             && cb.den == 1
-                            && let (Ok(la), Ok(lb)) = (i64::try_from(ca.num), i64::try_from(cb.num))
                         {
-                            let v = if *op == BinOp::BitOr {
-                                la | lb
+                            if let (Ok(la), Ok(lb)) =
+                                (i128::try_from(ca.num), i128::try_from(cb.num))
+                            {
+                                let v = if *op == BinOp::BitOr {
+                                    la | lb
+                                } else {
+                                    la ^ lb
+                                };
+                                Some(LinExpr::from_const(v))
+                            } else if let (Ok(la), Ok(lb)) =
+                                (u128::try_from(ca.num), u128::try_from(cb.num))
+                            {
+                                let v = if *op == BinOp::BitOr {
+                                    la | lb
+                                } else {
+                                    la ^ lb
+                                };
+                                Some(LinExpr::from_i256(I256::from_u128(v)))
                             } else {
-                                la ^ lb
-                            };
-                            Some(LinExpr::from_const(v as i128))
+                                Some(self.fresh())
+                            }
                         } else {
                             Some(self.fresh())
                         }
                     }
+                    BinOp::Shl | BinOp::Shr => Some(self.fresh()),
                     BinOp::SubSat
                     | BinOp::AddSat
                     | BinOp::MulSat
@@ -268,7 +297,7 @@ impl Engine<'_> {
                         && index.den == 1
                         && size.den == 1
                         && size.num >= 0
-                        && !(0..size.num).contains(&index.num)
+                        && !(I256::ZERO..size.num).contains(&index.num)
                     {
                         let ob = self.obligations.last_mut()?;
                         ob.code = "V0101";
@@ -333,7 +362,7 @@ impl Engine<'_> {
 
     /// Integer division truncates toward zero. For a positive divisor d,
     /// x = d*q + r and the remainder has the sign of x, with |r| < d.
-    fn divide(&mut self, s: &mut State, x: &LinExpr, divisor: i128, op: BinOp) -> Option<LinExpr> {
+    fn divide(&mut self, s: &mut State, x: &LinExpr, divisor: I256, op: BinOp) -> Option<LinExpr> {
         if let Some(v) = x.as_const() {
             if v.den != 1 {
                 return None;
@@ -343,19 +372,19 @@ impl Engine<'_> {
             } else {
                 v.num.checked_rem(divisor)?
             };
-            return Some(LinExpr::from_const(value));
+            return Some(LinExpr::from_i256(value));
         }
-        let d = divisor.checked_abs()?;
+        let d = divisor.abs();
         let q = self.fresh();
-        let r = x.sub(&q.scale(Rat::from_int(d))?)?;
+        let r = x.sub(&q.scale(Rat::from_i256(d))?)?;
         let zero = LinExpr::from_const(0);
-        let bound = LinExpr::from_const(d);
+        let bound = LinExpr::from_i256(d);
         let positive = dnf_and(&le(&zero, x)?, &range(&zero, &r, &bound)?)?;
         let negative = dnf_and(&lt(x, &zero)?, &range(&zero, &r.neg()?, &bound)?)?;
         assume(s, &either(positive, negative)?)?;
         if op == BinOp::Rem {
             Some(r)
-        } else if divisor < 0 {
+        } else if divisor.is_neg() {
             q.neg()
         } else {
             Some(q)
@@ -728,7 +757,7 @@ fn validate_call(s: &State, f: Callee<'_>) -> Option<(Span, ValidatedCounterexam
         // declared upper bound, but only if it satisfies a complete path.
         let limit = crate::extract_req_facts(&f.sig.contracts).max_len?;
         let (name, len) = s.slice_witness(limit)?;
-        args.insert(name, len);
+        args.insert(name, I256::from_i128(len));
     }
     let failed = f
         .requirements()

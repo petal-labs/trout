@@ -40,6 +40,7 @@ impl std::error::Error for InterpError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MVal {
     I64(i64),
+    F32(u32),
     F64(u64),
     Ptr(usize), // index into stack memory arena
     Unit,
@@ -50,6 +51,13 @@ impl MVal {
         match self {
             Self::I64(v) => Ok(v),
             other => Err(ierr(format!("expected i64, found {other:?}"))),
+        }
+    }
+
+    fn as_f32(self) -> Result<f32, InterpError> {
+        match self {
+            Self::F32(bits) => Ok(f32::from_bits(bits)),
+            other => Err(ierr(format!("expected f32, found {other:?}"))),
         }
     }
 
@@ -154,6 +162,7 @@ pub fn run_mir_fn_with_files(
     let ret = ret?;
     let (ret_i64, ret_f64_bits) = match ret {
         MVal::I64(v) => (v, 0),
+        MVal::F32(b) => (0, u64::from(b)),
         MVal::F64(b) => (0, b),
         MVal::Unit | MVal::Ptr(_) => (0, 0),
     };
@@ -291,6 +300,7 @@ impl<'a> Machine<'a> {
         }
         for (lname, lty) in &mfn.locals {
             let init = match lty {
+                MirType::F32 => MVal::F32(0),
                 MirType::F64 => MVal::F64(0),
                 MirType::I64 | MirType::Bool => MVal::I64(0),
                 MirType::Unit => MVal::Unit,
@@ -368,6 +378,18 @@ impl<'a> Machine<'a> {
                         };
                         env.insert(dst.clone(), MVal::I64(res));
                     }
+                    MirStmt::F32BinOp { dst, op, lhs, rhs } => {
+                        let l = eval_op(lhs, &env)?.as_f32()?;
+                        let r = eval_op(rhs, &env)?.as_f32()?;
+                        let res = match op {
+                            MirBinOp::Add => l + r,
+                            MirBinOp::Sub => l - r,
+                            MirBinOp::Mul => l * r,
+                            MirBinOp::Div => l / r,
+                            _ => return Err(ierr(format!("unsupported f32 op `{op:?}`"))),
+                        };
+                        env.insert(dst.clone(), MVal::F32(res.to_bits()));
+                    }
                     MirStmt::FBinOp { dst, op, lhs, rhs } => {
                         let l = eval_op(lhs, &env)?.as_f64()?;
                         let r = eval_op(rhs, &env)?.as_f64()?;
@@ -380,13 +402,53 @@ impl<'a> Machine<'a> {
                         };
                         env.insert(dst.clone(), MVal::F64(res.to_bits()));
                     }
+                    MirStmt::IntToF32 { dst, val } => {
+                        let i = eval_op(val, &env)?.as_i64()?;
+                        env.insert(dst.clone(), MVal::F32((i as f32).to_bits()));
+                    }
+                    MirStmt::UIntToF32 { dst, val } => {
+                        let i = eval_op(val, &env)?.as_i64()? as u64;
+                        env.insert(dst.clone(), MVal::F32((i as f32).to_bits()));
+                    }
+                    MirStmt::F32ToInt { dst, val } => {
+                        let f = eval_op(val, &env)?.as_f32()?;
+                        env.insert(dst.clone(), MVal::I64(f as i64));
+                    }
+                    MirStmt::F32ToUInt { dst, val } => {
+                        let f = eval_op(val, &env)?.as_f32()?;
+                        env.insert(dst.clone(), MVal::I64((f as u64) as i64));
+                    }
                     MirStmt::IntToF64 { dst, val } => {
                         let i = eval_op(val, &env)?.as_i64()?;
+                        env.insert(dst.clone(), MVal::F64((i as f64).to_bits()));
+                    }
+                    MirStmt::UIntToF64 { dst, val } => {
+                        let i = eval_op(val, &env)?.as_i64()? as u64;
                         env.insert(dst.clone(), MVal::F64((i as f64).to_bits()));
                     }
                     MirStmt::F64ToInt { dst, val } => {
                         let f = eval_op(val, &env)?.as_f64()?;
                         env.insert(dst.clone(), MVal::I64(f as i64));
+                    }
+                    MirStmt::F64ToUInt { dst, val } => {
+                        let f = eval_op(val, &env)?.as_f64()?;
+                        env.insert(dst.clone(), MVal::I64((f as u64) as i64));
+                    }
+                    MirStmt::F32ToF64 { dst, val } => {
+                        let f = eval_op(val, &env)?.as_f32()?;
+                        env.insert(dst.clone(), MVal::F64(f64::from(f).to_bits()));
+                    }
+                    MirStmt::F64ToF32 { dst, val } => {
+                        let f = eval_op(val, &env)?.as_f64()?;
+                        env.insert(dst.clone(), MVal::F32((f as f32).to_bits()));
+                    }
+                    MirStmt::BitcastF32ToI64 { dst, val } => {
+                        let f = eval_op(val, &env)?.as_f32()?;
+                        env.insert(dst.clone(), MVal::I64(i64::from(f.to_bits())));
+                    }
+                    MirStmt::BitcastI64ToF32 { dst, val } => {
+                        let i = eval_op(val, &env)?.as_i64()?;
+                        env.insert(dst.clone(), MVal::F32(i as u32));
                     }
                     MirStmt::BitcastF64ToI64 { dst, val } => {
                         let f = eval_op(val, &env)?.as_f64()?;
@@ -400,6 +462,19 @@ impl<'a> Machine<'a> {
                         let l = eval_op(lhs, &env)?.as_i64()?;
                         let r = eval_op(rhs, &env)?.as_i64()?;
                         let b = eval_icomp(*cmp, l, r);
+                        env.insert(dst.clone(), MVal::I64(if b { 1 } else { 0 }));
+                    }
+                    MirStmt::F32Cmp { dst, lhs, cmp, rhs } => {
+                        let l = eval_op(lhs, &env)?.as_f32()?;
+                        let r = eval_op(rhs, &env)?.as_f32()?;
+                        let b = match cmp {
+                            MirCmp::Eq => l == r,
+                            MirCmp::Ne => l != r,
+                            MirCmp::Lt => l < r,
+                            MirCmp::Le => l <= r,
+                            MirCmp::Gt => l > r,
+                            MirCmp::Ge => l >= r,
+                        };
                         env.insert(dst.clone(), MVal::I64(if b { 1 } else { 0 }));
                     }
                     MirStmt::FCmp { dst, lhs, cmp, rhs } => {
@@ -639,6 +714,7 @@ impl<'a> Machine<'a> {
 fn eval_op(op: &MirOperand, env: &BTreeMap<String, MVal>) -> Result<MVal, InterpError> {
     match op {
         MirOperand::ConstI64(n) => Ok(MVal::I64(*n)),
+        MirOperand::ConstF32(b) => Ok(MVal::F32(*b)),
         MirOperand::ConstF64(b) => Ok(MVal::F64(*b)),
         MirOperand::Local(name) => env
             .get(name)
