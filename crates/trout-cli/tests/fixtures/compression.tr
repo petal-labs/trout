@@ -1,0 +1,253 @@
+use std::bytes
+
+use std::compress
+
+use std::encoding
+
+use std::hash
+
+use std::io
+
+fn reference(kind: compress::Format, wire: Str) -> bool {
+    pool p = StackPool::fixed(1024)
+    let plain = match Bytes::from_str(mut p, "Trout compression interop. Trout compression interop.") {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let packed = match encoding::hex_decode(mut p, wire) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let before = p.remaining()
+    if !match compress::decompress(mut p, kind, packed, plain.len - 1) {
+        Err(compress::OutputLimitExceeded) => true,
+        _ => false,
+    } {
+        return false
+    }
+    if p.remaining() != before {
+        return false
+    }
+    pool short = StackPool::fixed(68)
+    if !match compress::decompress(mut short, kind, packed, plain.len) {
+        Err(compress::CompressPoolFull) => true,
+        _ => false,
+    } {
+        return false
+    }
+    if short.remaining() != 68 {
+        return false
+    }
+    pool exact = StackPool::fixed(69)
+    match compress::decompress(mut exact, kind, packed, plain.len) {
+        Ok(v) => v.eq(plain) && exact.remaining() == 0,
+        _ => false,
+    }
+}
+
+fn vectors() -> bool {
+    pool p = StackPool::fixed(64)
+    let data = match Bytes::from_str(mut p, "0123456789abcdefghijklmnopqrstuvwxyzABCDEF") {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if hash::xxhash32(data, 12345) != 236577158 || hash::xxhash64(data, 12345) != 1553595315122408912 {
+        return false
+    }
+    reference(compress::Lz4Block, "ff0c54726f757420636f6d7072657373696f6e20696e7465726f702e201b00025065726f702e") && reference(compress::Lz4Frame, "04224d1860408226000000ff0c54726f757420636f6d7072657373696f6e20696e7465726f702e201b00025065726f702e00000000") && reference(compress::Zstd, "28b52ffd20350d0100d854726f757420636f6d7072657373696f6e20696e7465726f702e200100bb3dc7") && reference(compress::Brotli, "17340000047470a403ba51605150ab1719c5147274859d28aa839076f58dc7657cfa0103")
+}
+
+fn chunked(kind: compress::Format) -> bool {
+    pool p = StackPool::fixed(150000)
+    let data = match Bytes::from_str(mut p, "Trout!Trout!Trout!") {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut e = match compress::encoder(mut p, kind, data.len) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let prefix = match core::view(data, 0, 7) {
+        Some(v) => v,
+        None => return false,
+    }
+    let rest = match core::view(data, 7, data.len) {
+        Some(v) => v,
+        None => return false,
+    }
+    if !match e.write(prefix) {
+        Ok(n) => n == 7,
+        _ => false,
+    } {
+        return false
+    }
+    if !match e.update(rest) {
+        Ok(n) => n == rest.len,
+        _ => false,
+    } {
+        return false
+    }
+    let packed = match e.finish(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut d = match compress::decoder(mut p, kind, packed.len, data.len) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    for i in 0..packed.len {
+        let chunk = match core::view(packed, i, i + 1) {
+            Some(v) => v,
+            None => return false,
+        }
+        if !match d.update(chunk) {
+            Ok(n) => n == 1,
+            _ => false,
+        } {
+            return false
+        }
+    }
+    let mut reader = match d.into_reader(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut out = match Bytes::try_alloc(mut p, data.len, 0) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    match reader.read(mut out) {
+        Ok(n) => n == data.len && out.eq(data),
+        _ => false,
+    }
+}
+
+fn drain_before_finish() -> bool {
+    pool p = StackPool::fixed(50000)
+    let input = match Bytes::from_str(mut p, "stream") {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut e = match compress::encoder_buffered(mut p, compress::Gzip, 12, 32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if !match e.update(input) {
+        Ok(n) => n == 6,
+        _ => false,
+    } {
+        return false
+    }
+    let mut buffer = match Bytes::try_alloc(mut p, 96, 0) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let first = match e.read(mut buffer) {
+        Ok(n) => n,
+        Err(_) => return false,
+    }
+    if first <= 10 {
+        return false
+    }
+    if !match e.update(input) {
+        Ok(n) => n == 6,
+        _ => false,
+    } {
+        return false
+    }
+    let last = match e.finish(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if !bytes::copy_into(mut buffer, first, last) {
+        return false
+    }
+    let packed = match core::view(buffer, 0, first + last.len) {
+        Some(v) => v,
+        None => return false,
+    }
+    let want = match Bytes::from_str(mut p, "streamstream") {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    match compress::decompress(mut p, compress::Gzip, packed, 12) {
+        Ok(v) => v.eq(want),
+        _ => false,
+    }
+}
+
+fn flush_provider(kind: compress::Format) -> bool {
+    pool p = StackPool::fixed(4096)
+    let src = match Bytes::from_str(mut p, "stream a partial frame") {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut enc = match compress::encoder(mut p, kind, src.len) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if !match enc.write(src) {
+        Ok(n) => n == src.len,
+        _ => false,
+    } {
+        return false
+    }
+    if !match enc.flush() {
+        Ok(v) => v,
+        _ => false,
+    } {
+        return false
+    }
+    let mut packet = match Bytes::try_alloc(mut p, 128, 0) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let n = match enc.read(mut packet) {
+        Ok(n) => n,
+        _ => return false,
+    }
+    if n <= 0 {
+        return false
+    }
+    let tail = match enc.finish(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if !bytes::copy_into(mut packet, n, tail) {
+        return false
+    }
+    let data = match core::view(packet, 0, n + tail.len) {
+        Some(v) => v,
+        None => return false,
+    }
+    match compress::decompress(mut p, kind, data, src.len) {
+        Ok(v) => v.eq(src),
+        _ => false,
+    }
+}
+
+@sim_test
+fn compression_reference_frames() {
+    assert(vectors())
+}
+
+@test
+fn compression_stream_contract() {
+    assert(chunked(compress::Lz4Block))
+    assert(chunked(compress::Lz4Frame))
+    assert(chunked(compress::Deflate))
+    assert(chunked(compress::Zlib))
+    assert(chunked(compress::Gzip))
+    assert(chunked(compress::Zstd))
+    assert(chunked(compress::Brotli))
+    assert(drain_before_finish())
+    assert(flush_provider(compress::Zstd))
+    assert(flush_provider(compress::Brotli))
+}
+
+fn main() -> i64 {
+    if vectors() {
+        0
+    } else {
+        1
+    }
+}

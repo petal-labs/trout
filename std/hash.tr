@@ -1,5 +1,7 @@
 use std::bytes
 
+use std::hash::xx
+
 fn fnv[T](data: T) -> u64 {
     let mut value = ((3421674724 as u64) << 32) | 2216829733
     for i in 0..data.len {
@@ -36,6 +38,42 @@ pub fn crc32(data: Bytes) -> u32 {
         state = (state >> 4) ^ term
     }
     ~state
+}
+
+/// RFC 1950 Adler-32.
+pub fn adler32(data: Bytes) -> u32 {
+    let mut a: u32 = 1
+    let mut b: u32 = 0
+    for i in 0..data.len {
+        a = (a + (core::octet(data, i) as u32)) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+/// Castagnoli CRC (reflected polynomial 0x82F63B78).
+pub fn crc32c(data: Bytes) -> u32 {
+    let mut state: u32 = 4294967295
+    for i in 0..data.len {
+        state = state ^ (core::octet(data, i) as u32)
+        for bit in 0..8 {
+            let term: u32 = if (state & 1) == 1 {
+                2197175160
+            } else {
+                0
+            }
+            state = (state >> 1) ^ term
+        }
+    }
+    ~state
+}
+
+pub fn xxhash32(data: Bytes, seed: u32) -> u32 {
+    xx::hash32(data, seed)
+}
+
+pub fn xxhash64(data: Bytes, seed: u64) -> u64 {
+    xx::hash64(data, seed)
 }
 
 // Schedule and state sizes are fixed by sha256. Keep indexed reads fallible
@@ -178,4 +216,29 @@ fn published_digests() {
         Err(PoolFull) => true,
         _ => false,
     })
+}
+
+@test
+fn compression_checksums() {
+    pool p = StackPool::fixed(128)
+    let digits = match Bytes::from_str(mut p, "123456789") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(adler32(digits), 152961502)
+    assert_eq(crc32c(digits), 3808858755)
+    assert_eq(xxhash32(digits, 0), 2474356071)
+    assert_eq(xxhash64(digits, 0), 10139926970967174787)
+    let stripe = match Bytes::from_str(mut p, "0123456789abcdefghijklmnopqrstuvwxyzABCDEF") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(xxhash32(stripe, 12345), 236577158)
+    assert_eq(xxhash64(stripe, 12345), 1553595315122408912)
 }
