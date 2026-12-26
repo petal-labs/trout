@@ -820,7 +820,7 @@ fn select_workspace(
             code: "L0201",
             message: format!("failed reading `{}`: {e}", lockfile_path.display()),
         })?;
-        Some(Lockfile::parse_toml(&text)?)
+        Some(Lockfile::parse_toml_at(&text, &lockfile_path)?)
     } else if opts.locked {
         return Err(ManifestError {
             code: "L0202",

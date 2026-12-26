@@ -61,7 +61,9 @@ pub(crate) fn accept_resolution(
     crate::registry_backend::with_registry(&mut opts, manifest_path);
     let ws = resolve_workspace(manifest_path, &opts).map_err(AcceptError::Coded)?;
     let prev_lock = match fs::read_to_string(&ws.lockfile_path) {
-        Ok(text) => Some(Lockfile::parse_toml(&text).map_err(AcceptError::Coded)?),
+        Ok(text) => {
+            Some(Lockfile::parse_toml_at(&text, &ws.lockfile_path).map_err(AcceptError::Coded)?)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => {
             return Err(AcceptError::Other(format!(

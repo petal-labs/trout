@@ -96,6 +96,17 @@ fn package_archive(
     deps: &[(&str, &str)],
     src: &str,
 ) -> (Vec<u8>, String) {
+    package_archive_with(name, version, deps, src, vec![])
+}
+
+/// [`package_archive`] with `extra` archive entries.
+fn package_archive_with(
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    src: &str,
+    extra: Vec<ArchiveEntry>,
+) -> (Vec<u8>, String) {
     let mut toml = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n");
     if !deps.is_empty() {
         toml.push_str("\n[dependencies]\n");
@@ -104,7 +115,7 @@ fn package_archive(
         }
     }
     let root = format!("{name}-{version}");
-    let entries = vec![
+    let mut entries = vec![
         ArchiveEntry {
             path: "trout.toml".into(),
             contents: toml.into_bytes(),
@@ -114,6 +125,7 @@ fn package_archive(
             contents: src.as_bytes().to_vec(),
         },
     ];
+    entries.extend(extra);
     let archive = write_tar(&root, &entries).unwrap();
     let dir = fresh_dir("tree");
     extract_tar(&archive, &root, &ArchiveLimits::DEFAULT, &dir).unwrap();
@@ -156,7 +168,21 @@ fn publish_record(
     effects: &[&str],
     edit: impl FnOnce(&mut ReleaseRecord),
 ) -> (String, String) {
-    let (archive, tree) = package_archive(name, version, deps, src);
+    let built = package_archive(name, version, deps, src);
+    publish_archive(f, name, version, deps, built, effects, edit)
+}
+
+/// Publishes the archive `built` (`(archive, source tree hash)`) as a release.
+fn publish_archive(
+    f: &mut Fixture,
+    name: &str,
+    version: &str,
+    deps: &[(&str, &str)],
+    built: (Vec<u8>, String),
+    effects: &[&str],
+    edit: impl FnOnce(&mut ReleaseRecord),
+) -> (String, String) {
+    let (archive, tree) = built;
     let mut record = f.record(name, version, deps, &archive);
     record.source_tree_hash = tree;
     record.effects = effects.iter().map(|e| e.to_string()).collect();
@@ -1109,6 +1135,44 @@ fn verify_locked_verifies_registry_obligations_locally() {
     assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
 }
 
+/// Publishes `trout-http` 0.3.0 with a refuted `f` and a `proofs/` directory in its archive:
+/// a dependency's shipped `proofs/` is never read, so it cannot make `f` pass.
+fn publish_refuted_shipping_proofs(f: &mut Fixture) {
+    let proofs = vec![ArchiveEntry {
+        path: "proofs/x.alethe".into(),
+        contents: b"not a certificate\n".to_vec(),
+    }];
+    let built = package_archive_with("trout-http", "0.3.0", &[], REFUTED_SRC, proofs);
+    publish_archive(f, "trout-http", "0.3.0", &[], built, &[], |_| {});
+}
+
+#[test]
+fn add_refuses_a_refuted_registry_package_that_ships_proofs() {
+    if skip_in_release("add_refuses_a_refuted_registry_package_that_ships_proofs") {
+        return;
+    }
+    let base = fresh_dir("add-proofs");
+    let mut f = fixture();
+    publish_refuted_shipping_proofs(&mut f);
+    let reg = write_registry(&f, &base);
+    let manifest = write_plain_app(&base);
+    let m = manifest.to_str().unwrap();
+    let toml = snapshot(&manifest);
+    let out = trout(
+        &add_args(m),
+        &reg.feed.display().to_string(),
+        Some(&reg.anchor),
+        &base.join("cache"),
+    );
+    assert!(
+        !out.status.success(),
+        "a refuted registry package shipping proofs/ was added"
+    );
+    assert_names_refuted_obligation(&stderr(&out));
+    assert_eq!(snapshot(&manifest), toml, "trout.toml changed");
+    assert!(!lock_path(&manifest).exists(), "trout.lock written");
+}
+
 /// `verify --locked` or `build --locked` of a lock pinning a refuted registry package.
 fn locked_run_over_refuted(base: &Path, reg: &Registry, manifest: &Path, cmd: &str) -> Output {
     let m = manifest.to_str().unwrap();
@@ -1128,7 +1192,7 @@ fn verify_and_build_locked_refuse_a_refuted_registry_package() {
     let symbol = qualified_pkg_symbol("trout-http", "f");
     let base = fresh_dir("locked-refuted");
     let mut f = fixture();
-    publish(&mut f, "trout-http", "0.3.0", REFUTED_SRC, &[]);
+    publish_refuted_shipping_proofs(&mut f);
     let reg = write_registry(&f, &base);
     let manifest = write_app(&base, "^0.3.0");
     seed_lock(&f, &reg, &manifest, &base.join("seed-cache"));

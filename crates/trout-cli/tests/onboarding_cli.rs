@@ -395,7 +395,6 @@ fn trout_verify_never_prints_a_cvc5_hint_on_unknown() {
             .current_dir(&base)
             .env("HOME", &isolated_home)
             .env_remove("USERPROFILE")
-            .env_remove("TROUT_CVC5")
             .env("PATH", "")
             .args(&args)
             .output()

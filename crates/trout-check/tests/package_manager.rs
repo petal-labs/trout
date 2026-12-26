@@ -1107,6 +1107,66 @@ fn lockfile_with_proof_bundle_hash_is_rejected() {
     assert!(err.message.contains("trout fetch"), "{}", err.message);
 }
 
+/// Resolving from a workspace member names the workspace root's lockfile, the one to delete.
+#[test]
+fn proof_bundle_hash_rejection_from_a_member_names_the_workspace_lockfile() {
+    let ws = fresh_temp_dir("pbh_member");
+    fs::write(ws.join("trout.toml"), "[workspace]\nmembers = [\"app\"]\n").unwrap();
+    write_pkg(
+        &ws.join("app"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.tr\"\n",
+        "main.tr",
+        "pub fn main() -> i64 { 0 }\n",
+    );
+    let text = Lockfile::from_packages(vec![registry_locked_package()])
+        .to_toml()
+        .replace(
+            "allow_effects = []\n",
+            "proof_bundle_hash = \"sha256:eeee\"\nallow_effects = []\n",
+        );
+    let lock_path = ws.join("trout.lock");
+    fs::write(&lock_path, text).unwrap();
+    let opts = ResolveOptions {
+        cache_dir: Some(ws.join("cache")),
+        ..ResolveOptions::default()
+    };
+    let err = resolve_workspace(&ws.join("app"), &opts).unwrap_err();
+    // The workspace root is reported in canonical form (e.g. `/private/var` on macOS).
+    let lock_path = lock_path.canonicalize().unwrap();
+    fs::remove_dir_all(&ws).unwrap();
+    assert_eq!(err.code, "L0201", "{}", err.message);
+    assert!(
+        err.message.contains("`proof_bundle_hash`"),
+        "{}",
+        err.message
+    );
+    let delete = format!("delete `{}`", lock_path.display());
+    assert!(err.message.contains(&delete), "{}", err.message);
+}
+
+#[test]
+fn parse_toml_at_names_the_given_path() {
+    let text = Lockfile::from_packages(vec![registry_locked_package()])
+        .to_toml()
+        .replace(
+            "allow_effects = []\n",
+            "proof_bundle_hash = \"sha256:eeee\"\nallow_effects = []\n",
+        );
+    let path = Path::new("/ws/root/trout.lock");
+    let err = Lockfile::parse_toml_at(&text, path).unwrap_err();
+    assert_eq!(err.code, "L0201", "{}", err.message);
+    assert!(
+        err.message.starts_with("/ws/root/trout.lock:"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("delete `/ws/root/trout.lock`"),
+        "{}",
+        err.message
+    );
+}
+
 #[test]
 fn lock_version_3_refused() {
     let text = Lockfile::from_packages(vec![registry_locked_package()])
