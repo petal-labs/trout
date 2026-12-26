@@ -4,7 +4,8 @@ use trout_kernel::{FunSort, Signature, Sort, UnknownReason, check_alethe_proof};
 
 /// 21 steps, no assumptions: Int numerals used as Boolean literals let `equiv_neg1`,
 /// `equiv_neg2` and `resolution` derive `(= 0 1) ∨ (= 1 2) ∨ (= 0 2)`, which `la_generic`
-/// then refutes, so the certificate "proves" false outright.
+/// then refutes, so the certificate "proves" false outright. The kernel no longer accepts the
+/// `equiv_neg*` rules, but the sort check must still reject the forgery before any rule runs.
 const FORGERY: &str = include_str!("fixtures/numeral_bool_forgery.alethe");
 
 fn sig(consts: &[(&str, Sort)]) -> Signature {
@@ -111,10 +112,8 @@ fn mismatched_equality_sorts_rejected() {
 fn bool_equality_is_allowed() {
     let cert = r#"
         (assume h1 (= p q))
-        (assume h2 p)
-        (assume h3 (not q))
-        (step t1 (cl (not p) q) :rule equiv1 :premises (h1))
-        (step t2 (cl) :rule resolution :premises (t1 h2 h3))
+        (assume h2 (not (= p q)))
+        (step t1 (cl) :rule resolution :premises (h1 h2))
     "#;
     let bools = sig(&[("p", Sort::Bool), ("q", Sort::Bool)]);
     assert!(check_alethe_proof(cert, &bools).is_ok());
@@ -136,12 +135,14 @@ fn ite_requires_bool_condition_and_matching_branches() {
 }
 
 #[test]
-fn named_alias_takes_the_sort_of_its_term() {
+fn named_sharing_is_not_expanded() {
+    // The kernel does not read `(! term :named @p)`: `!` is a reserved head, so the whole
+    // annotation is ill-sorted wherever it appears.
     let cert = r#"
         (assume h1 (! (+ x 1) :named @p_1))
         (step t1 (cl) :rule resolution :premises (h1 h1))
     "#;
-    assert_invalid(cert, &sig(&[("x", Sort::Int)]), "(+ x 1)");
+    assert_invalid(cert, &sig(&[("x", Sort::Int)]), "(! (+ x 1) :named @p_1)");
 }
 
 #[test]

@@ -173,7 +173,7 @@ pub(crate) fn require_numeric(term: &SExpr, sig: &Signature) -> Result<(), Kerne
 }
 
 /// The sort of a well-sorted term; an error naming the first ill-sorted subterm otherwise.
-pub(crate) fn sort_of(term: &SExpr, sig: &Signature) -> Result<Sort, KernelError> {
+fn sort_of(term: &SExpr, sig: &Signature) -> Result<Sort, KernelError> {
     match term {
         SExpr::Atom(s) => match s.as_str() {
             "true" | "false" => Ok(Sort::Bool),

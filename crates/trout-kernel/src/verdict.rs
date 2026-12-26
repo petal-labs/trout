@@ -9,14 +9,12 @@ pub const KERNEL_VERSION: &str = "trout-kernel-0.1.0";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProofTier {
     Tier0Builtin,
-    Tier1AletheKernel,
 }
 
 impl ProofTier {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tier0Builtin => "tier0_builtin",
-            Self::Tier1AletheKernel => "tier1_alethe_kernel",
         }
     }
 }

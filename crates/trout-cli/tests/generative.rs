@@ -18,16 +18,15 @@ fn signature() -> Signature {
     sig
 }
 
-// Try resolving an implication with two unit assumptions. Enumerating the
-// four Boolean valuations gives an independent satisfiability check.
+// Try resolving the implication clause `(not p) ∨ q` with two unit assumptions.
+// Enumerating the four Boolean valuations gives an independent satisfiability check.
 fn propositional_case(rng: &mut SimRng) {
     let positive_p = rng.range_u64(0, 2) == 1;
     let positive_q = rng.range_u64(0, 2) == 1;
     let p = if positive_p { "p" } else { "(not p)" };
     let q = if positive_q { "q" } else { "(not q)" };
     let cert = format!(
-        "(assume imp (=> p q)) (assume a {p}) (assume b {q})
-        (step c (cl (not p) q) :rule implies :premises (imp))
+        "(assume c (cl (not p) q)) (assume a {p}) (assume b {q})
         (step done (cl) :rule resolution :premises (c a b))"
     );
     let satisfiable = [false, true].iter().any(|&p| {
