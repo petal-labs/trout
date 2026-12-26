@@ -320,3 +320,53 @@ fn bit_mix(a: u32, b: u32) -> u32 {
             (expression_statement
               (unary_expression
                 operand: (identifier)))))))))
+
+==================
+Same-line Bracket Indexing vs Next-line Array Literal
+==================
+
+fn bracket_vs_array(xs: Slice[i64]) -> Slice[i64] {
+    let first = xs[0]
+    assert(first == 0)
+    []
+}
+
+---
+
+(source_file
+  (function_declaration
+    (function_signature
+      name: (identifier)
+      parameters: (parameter_list
+        (parameter
+          (named_parameter
+            name: (identifier)
+            type: (named_type
+              path: (type_identifier)
+              arguments: (type_arguments
+                (type_argument
+                  (named_type
+                    path: (type_identifier))))))))
+      return_type: (named_type
+        path: (type_identifier)
+        arguments: (type_arguments
+          (type_argument
+            (named_type
+              path: (type_identifier))))))
+    body: (block
+      (let_statement
+        pattern: (identifier_pattern
+          (identifier))
+        value: (bracket_expression
+          target: (identifier)
+          (bracket_item
+            (integer_literal))))
+      (expression_statement
+        (call_expression
+          callee: (identifier)
+          (call_argument
+            value: (binary_expression
+              left: (identifier)
+              right: (integer_literal)))))
+      (expression_statement
+        (array_literal)))))

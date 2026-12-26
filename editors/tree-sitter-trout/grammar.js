@@ -48,6 +48,7 @@ module.exports = grammar({
 
   externals: $ => [
     $._same_line_at,
+    $._same_line_lbracket,
   ],
 
   word: $ => $.identifier,
@@ -737,9 +738,12 @@ module.exports = grammar({
       field('value', $._expression),
     ),
 
+    // Same-line `[` for postfix indexing / generic arguments so a `[...]` array
+    // literal on the next line after an expression statement is not consumed as
+    // a postfix bracket expression (matching trout-syntax's newline rule).
     bracket_expression: $ => prec.left(PREC.POSTFIX, seq(
       field('target', $._non_struct_expression),
-      '[',
+      alias($._same_line_lbracket, '['),
       commaSep1($.bracket_item),
       ']',
     )),
