@@ -186,10 +186,17 @@ pub fn check_workspace_with_policy(
                                 if crate::callable_keys::has_receiver(sig) {
                                     fn_sigs.methods.insert(sig.name.clone(), sig.clone());
                                 } else {
-                                    fn_sigs.callables.insert(
-                                        format!("{}::{}", prefix.replace('.', "::"), sig.name),
-                                        sig.clone(),
-                                    );
+                                    // The spec is the contract (params and contracts), but a
+                                    // call of its path runs the one impl member that defines
+                                    // it (E0319 refuses a second), so it is charged that
+                                    // member's effects too, whichever was declared first.
+                                    let key =
+                                        format!("{}::{}", prefix.replace('.', "::"), sig.name);
+                                    let mut decl = sig.clone();
+                                    if let Some(member) = fn_sigs.callables.get(&key) {
+                                        merge_effects(&mut decl, member);
+                                    }
+                                    fn_sigs.callables.insert(key, decl);
                                 }
                                 surface.push(build_surface_fn(&prefix, sig, true, false));
                                 if is_dep && let Some(dp) = dep_pol {
@@ -274,10 +281,18 @@ pub fn check_workspace_with_policy(
                                             approved_unverified_fns.insert(key.clone());
                                         }
                                     }
-                                    fn_sigs
-                                        .callables
-                                        .entry(key)
-                                        .or_insert_with(|| f.sig.clone());
+                                    match fn_sigs.callables.get_mut(&key) {
+                                        // A spec declaration (or an earlier member) keeps
+                                        // the call path; a call of it runs this body, so it
+                                        // is charged this member's effects too.
+                                        Some(entry) if !has_receiver => {
+                                            merge_effects(entry, &f.sig)
+                                        }
+                                        Some(_) => {}
+                                        None => {
+                                            fn_sigs.callables.insert(key, f.sig.clone());
+                                        }
+                                    }
                                 }
                             }
                             _ => {}
@@ -741,6 +756,24 @@ pub(crate) struct CallableSigs {
     /// method's, with the effects of every generic method of that name added. Such a call
     /// may be any of them, so it answers for all.
     unknown_receiver: BTreeMap<String, FnSig>,
+}
+
+/// Adds to `into` each effect of `from` that `into` does not already name. An effect
+/// variable of `from` bounded by `Async` means `Async` outside its function (as in
+/// `index_unknown_receivers`).
+fn merge_effects(into: &mut FnSig, from: &FnSig) {
+    for e in &from.effects {
+        let is_async = from.generics.iter().any(|v| {
+            v.is_effect && v.name == e.name && v.bounds.iter().any(|b| b.last_ident() == "Async")
+        });
+        let name = if is_async { "Async" } else { e.name.as_str() };
+        if !into.effects.iter().any(|m| m.name == name) {
+            into.effects.push(EffectSpec {
+                name: name.to_owned(),
+                ..e.clone()
+            });
+        }
+    }
 }
 
 /// The key of a generic method call the checker rewrote (`s.m(x)` to `S::m(s, x)`): the
