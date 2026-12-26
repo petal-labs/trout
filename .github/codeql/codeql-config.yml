@@ -1,0 +1,15 @@
+# Shared by every language analyzed in .github/workflows/codeql.yml.
+name: CodeQL config
+
+paths-ignore:
+  # Tests hold fixture keys and published reference vectors by design.
+  - '**/tests/**'
+
+query-filters:
+  # `FileTable::input` funnels file, network, and crypto operations through one
+  # entry point, so any literal passed to it, even a path, is reported as a
+  # hard-coded key. Every alert from this rule so far has been a test fixture or
+  # dummy bytes, including in the inline `#[cfg(test)]` modules that the path
+  # exclusion above cannot separate from `src/` files.
+  - exclude:
+      id: rust/hard-coded-cryptographic-value
