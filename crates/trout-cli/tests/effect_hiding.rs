@@ -108,3 +108,135 @@ fn spec_path_async_effect_variable_is_charged_as_async() {
     assert!(out.contains("Async"), "{out}");
     clean_up(&file);
 }
+
+#[test]
+fn spec_path_charge_applies_to_the_type_spelling_too() {
+    let src = format!(
+        "{SPEC_P}{STRUCT_S}{IMPL_P_FOR_S}pub fn pure_caller() -> i64 {{\n    S::g()\n}}\n\n{MAIN}"
+    );
+    let file = write_program("type_spelling", &src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "check passed:\n{out}");
+    assert!(out.contains("E0316"), "{out}");
+    clean_up(&file);
+}
+
+// #92: a `.m()` call whose receiver type the checker does not know (a closure parameter)
+// may be any method named `m`, so it answers for all of them.
+
+const STRUCTS_SU: &str = "struct S {\n    v: i64,\n}\n\nstruct U {\n    v: i64,\n}\n\n";
+
+const IMPL_S_PURE: &str = "impl S {\n    pub fn m(self) -> i64 {\n        1\n    }\n}\n\n";
+
+const IMPL_U_IO: &str =
+    "impl U {\n    pub fn m(self) -> i64 ! IO {\n        println(4242)\n        2\n    }\n}\n\n";
+
+const MAKE_APPLY: &str = "fn make() -> U {\n    U { v: 0 }\n}\n\n\
+     fn apply(f: fn(U) -> i64, u: U) -> i64 {\n    f(u)\n}\n\n";
+
+fn receiver_program(impls: &str, body: &str) -> String {
+    format!(
+        "{STRUCTS_SU}{impls}{MAKE_APPLY}pub fn pure_caller() -> i64 {{\n    {body}\n}}\n\n{MAIN}"
+    )
+}
+
+/// `check` refuses the pure caller with E0316 for `! IO`, and `run` never prints 4242.
+fn assert_unresolved_io_refused(label: &str, src: &str) {
+    let file = write_program(label, src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "{label}: check passed:\n{out}");
+    assert!(out.contains("E0316"), "{label}: {out}");
+    assert!(out.contains("requires ! IO"), "{label}: {out}");
+    let run = trout(&["run"], &file);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(!stdout.contains("4242"), "{label}: {stdout}");
+    clean_up(&file);
+}
+
+#[test]
+fn unresolved_receiver_call_is_charged_every_same_named_method() {
+    let src = receiver_program(
+        &format!("{IMPL_S_PURE}{IMPL_U_IO}"),
+        "apply(|u| u.m(), make())",
+    );
+    assert_unresolved_io_refused("unresolved_s_first", &src);
+}
+
+#[test]
+fn unresolved_receiver_charge_does_not_depend_on_declaration_order() {
+    let src = receiver_program(
+        &format!("{IMPL_U_IO}{IMPL_S_PURE}"),
+        "apply(|u| u.m(), make())",
+    );
+    assert_unresolved_io_refused("unresolved_u_first", &src);
+}
+
+#[test]
+fn typed_receiver_keeps_its_own_method_effects() {
+    let src = receiver_program(
+        &format!("{IMPL_S_PURE}{IMPL_U_IO}"),
+        "let s = S { v: 0 }\n    s.m()",
+    );
+    let file = write_program("typed_receiver", &src);
+    let check = trout(&["check"], &file);
+    assert!(check.status.success(), "check failed:\n{}", text(&check));
+    clean_up(&file);
+}
+
+#[test]
+fn unresolved_receiver_reaches_impl_effects_behind_a_spec_method() {
+    let src = format!(
+        "spec Q {{\n    fn q(self) -> i64\n}}\n\n{STRUCTS_SU}\
+         impl Q for U {{\n    pub fn q(self) -> i64 ! IO {{\n        println(4242)\n        2\n    }}\n}}\n\n\
+         {MAKE_APPLY}pub fn pure_caller() -> i64 {{\n    apply(|u| u.q(), make())\n}}\n\n{MAIN}"
+    );
+    let file = write_program("spec_method", &src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "check passed:\n{out}");
+    assert!(out.contains("E0316"), "{out}");
+    clean_up(&file);
+}
+
+#[test]
+fn unresolved_receiver_call_to_an_unverified_method_is_refused_under_strict() {
+    let src = receiver_program(
+        &format!(
+            "{IMPL_S_PURE}impl U {{\n    @unverified\n    pub fn m(self) -> i64 {{\n        2\n    }}\n}}\n\n"
+        ),
+        "apply(|u| u.m(), make())",
+    );
+    let file = write_program("unverified_strict", &src);
+    let strict = trout(&["check", "--strict"], &file);
+    let out = text(&strict);
+    assert!(!strict.status.success(), "strict check passed:\n{out}");
+    assert!(out.contains("V0301"), "{out}");
+    // `check` is strict by default; the taint is only an audit entry without it.
+    let lenient = trout(&["check", "--no-strict"], &file);
+    assert!(
+        lenient.status.success(),
+        "check failed:\n{}",
+        text(&lenient)
+    );
+    clean_up(&file);
+}
+
+#[test]
+fn typed_receiver_is_not_tainted_by_another_types_unverified_method() {
+    let src = receiver_program(
+        &format!(
+            "{IMPL_S_PURE}impl U {{\n    @unverified\n    pub fn m(self) -> i64 {{\n        2\n    }}\n}}\n\n"
+        ),
+        "let s = S { v: 0 }\n    s.m()",
+    );
+    let file = write_program("typed_untainted", &src);
+    let strict = trout(&["check", "--strict"], &file);
+    assert!(
+        strict.status.success(),
+        "strict check failed:\n{}",
+        text(&strict)
+    );
+    clean_up(&file);
+}
