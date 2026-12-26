@@ -24,7 +24,6 @@ You can write rules for your functions and check them before the program runs.
 
 ## 1. Check Your Environment
   trout doctor             # verify Clang, libtrout_rt.a, std/, lld, and cvc5
-  trout setup cvc5         # optional solver for harder proofs (see trout guide contracts)
 
 ## 2. Scaffold a Project
   trout new hello_trout                        # default: req/ens + @test + @sim_test + main
@@ -110,7 +109,7 @@ Split the pool first:
     GuideTopic {
         name: "contracts",
         title: "Contracts, specs, and Alethe proofs",
-        summary: "Write a spec, verify an implementation, read results, and share Alethe proofs.",
+        summary: "Write a spec, verify an implementation, read results, and see how Alethe proofs are checked.",
         content: "\
 # Contracts, specs, and Alethe proofs
 

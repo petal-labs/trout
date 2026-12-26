@@ -212,7 +212,7 @@ fn list_all_tools() -> Vec<JsonVal> {
     );
     let verify = make_tool(
         "trout_verify",
-        "Run deterministic Tier 0 verification (including general AST-to-SMT proofs checked as Alethe certificates by trout-kernel) and return 3-valued proven/refuted/unknown verdicts.",
+        "Run the built-in Tier 0 verifier, which proves linear-arithmetic obligations and writes Alethe certificates that trout-kernel checks, and return 3-valued proven/refuted/unknown verdicts.",
         verify_props,
         &[],
     );

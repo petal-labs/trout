@@ -12,7 +12,7 @@ All frozen requirements of [docs/spec-v0.1.md](spec-v0.1.md) audited in [docs/co
 | Memory-Safe Compiler & Runtime | `#![forbid(unsafe_code)]` on all 12 compiler & runtime crates | Enforced by workspace lints + `ci/quality.py` on every PR |
 | Audited C ABI Staticlib | Single isolated `trout-rt-abi` (`libtrout_rt.a`) capped at `<= 350` lines | Enforced by `ci/quality.py` (`349/350` lines, `deny(unsafe_op_in_unsafe_fn)` + `undocumented_unsafe_blocks`) |
 | Minimal Proof Kernel TCB | Zero external dependencies, `< 5,000` LOC, zero holes/trust/oracles | Enforced by `ci/quality.py` (`~3.3k` LOC, 0 declared & locked deps) |
-| Core Crate Line Coverage | `>= 85%` line coverage separately on kernel, check, verify, MIR | Enforced by `cargo-llvm-cov` + `ci/quality.py --coverage` with live `cvc5 1.3.2` |
+| Core Crate Line Coverage | `>= 85%` line coverage separately on kernel, check, verify, MIR | Enforced by `cargo-llvm-cov` + `ci/quality.py --coverage` |
 | Supply-Chain Security | Zero dependency vulnerabilities, banned/unlicensed crates | Enforced by `cargo deny --locked check advisories bans licenses` |
 
 ## Phase-by-Phase Traceability Matrix (Phases 9–16)

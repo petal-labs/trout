@@ -41,7 +41,7 @@ Do not violate any of the following constraints—CI (`ci/quality.py` and `cargo
 | `crates/trout-syntax` | Lexer, parser, AST, and canonical formatter (`trout fmt`) |
 | `crates/trout-kernel` | Zero-dependency Alethe proof checker, SHA-256, and 3-valued verdicts |
 | `crates/trout-check` | Type, mutation, pool, effect, capability, manifest, MVS, and lockfile checker |
-| `crates/trout-verify` | Contract VC generation, built-in prover, counterexample validation, and `cvc5` bridge |
+| `crates/trout-verify` | Contract VC generation, built-in prover, and counterexample validation |
 | `crates/trout-db` | Incremental proof-vs-layout dependency graph and disk cache |
 | `crates/trout-mir` | Shared MIR lowering, async frame lowering, and reference interpreter |
 | `crates/trout-lir` | Low-level IR interpreter for independent counterexample validation |

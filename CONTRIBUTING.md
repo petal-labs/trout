@@ -63,8 +63,8 @@ The coverage check enforces an 85% line minimum separately for the kernel, check
 | --- | --- |
 | [trout-syntax](crates/trout-syntax/) | Lex, parse and format Trout source. |
 | [trout-check](crates/trout-check/) | Check mutation, pools, effects and permissions. Resolve projects and compute spec locks. |
-| [trout-verify](crates/trout-verify/) | Turn contracts into proof obligations, find proofs, validate counterexamples and run cvc5 when needed. |
-| [trout-kernel](crates/trout-kernel/) | Check the supported Alethe proof steps without external dependencies or unsafe code. |
+| [trout-verify](crates/trout-verify/) | Turn contracts into proof obligations, find proofs and validate counterexamples. |
+| [trout-kernel](crates/trout-kernel/) | Check the Alethe proof steps the built-in prover emits, without external dependencies or unsafe code. |
 | [trout-db](crates/trout-db/) | Track proof and layout dependencies separately and cache proofs and object files. |
 | [trout-mir](crates/trout-mir/) | Lower source to a shared intermediate representation, build async frames and run the reference interpreter. |
 | [trout-lir](crates/trout-lir/) | Execute low-level instructions to validate counterexamples independently. |
