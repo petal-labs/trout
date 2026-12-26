@@ -215,8 +215,8 @@ version or changing its `record_sha256` is rejected. Owners may change only as Â
 | `unverified` | Sorted names of the package's own `@unverified` functions: top-level functions by bare name, methods as `Type::method`, and members of an impl of a spec for a type as `Type::Spec::method`. Dependencies are not included. |
 | `proof_counts` | `{obligations, proved, trusted_exemptions}`. `trusted_exemptions` counts `@unverified` functions and `trusted extern` functions, whose contracts are assumed; each is also counted in `obligations` and never as proved, so `proved + trusted_exemptions â‰¤ obligations`. |
 
-Publisher proof counts are statements, not proof: consumers check bundled certificates
-locally and run `trout-verify` for anything uncovered (see #30).
+Publisher proof counts are statements, not proof: consumers never use
+shipped certificates and run the full `trout-verify` verification (see #30).
 
 ### Proof bundles (removed)
 
@@ -732,8 +732,8 @@ symbol and obligation. `E0177` also refuses a registry package that makes an
 `@test`/`@sim_test` item `pub`. Obligations that need cvc5 when none is installed are
 refused with `E0178`, which is never a warning. Shipped proofs (a declared bundle, or
 `proofs/*.alethe` in the archive) of a registry package are only integrity-checked. They
-never discharge an obligation (bundles are used only for path, git and workspace
-packages, and only for their own obligations), and nothing is promoted from `unknown`, `refuted`, FFI or `@unverified` to
+never discharge an obligation (a dependency's `proofs/` is ignored for every package
+source), and nothing is promoted from `unknown`, `refuted`, FFI or `@unverified` to
 proven.
 
 | Command | Registry access | Writes | What runs for registry packages |
