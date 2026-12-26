@@ -1,6 +1,6 @@
 # Trout Language Specification — v0.3 Additive Draft
 
-This document specifies the additive language and toolchain extensions introduced in the **v0.3** series on top of the frozen [Spec v0.1](spec-v0.1.md) and additive [Spec v0.2](spec-v0.2.md) baselines. All v0.1/v0.2 programs, `trout-kernel` proof certificates (`KERNEL_VERSION = "trout-kernel-0.1.0"`), and transitive spec-lock contracts remain 100% compatible.
+This document specifies the additive language and toolchain extensions introduced in the **v0.3** series on top of the frozen [Spec v0.1](spec-v0.1.md) and additive [Spec v0.2](spec-v0.2.md) baselines. All v0.1/v0.2 programs and transitive spec-lock contracts remain 100% compatible. Tier 1 (cvc5) is removed in v0.3: the verifier is Tier 0 only, and `trout-kernel` (`KERNEL_VERSION = "trout-kernel-0.1.0"`) accepts only the Alethe rules Tier 0 emits (`assume` and `step` with `la_generic`, `resolution`, `refl`, `bounds_elim`). Packages' `proofs/` folders are ignored.
 
 ---
 

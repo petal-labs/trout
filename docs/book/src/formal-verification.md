@@ -93,30 +93,13 @@ For `spend`, a negative result would mean `left - 1 < 0`, so `left` would be les
 
 **Alethe** is a format for recording those steps so a program can check them. Trout creates this record, called a **proof certificate**, for you. Its proof checker, `trout-kernel`, checks the steps locally and rejects incomplete or invalid proofs.
 
-Trout's built-in verifier handles the examples above. For harder problems, Trout can also ask an optional solver called `cvc5` to find a proof. `trout-kernel` checks the solver's work too. If Trout suggests installing it, run these commands and retry verification.
+Trout proves the examples above with its built-in verifier. It handles linear arithmetic over integers. For each proof it writes a certificate in Alethe, and `trout-kernel` checks that certificate before Trout reports `proven`. If the kernel rejects a certificate, the obligation is not proven.
 
-```sh
-trout setup cvc5
-trout doctor --require-cvc5
-```
+Trout does not use an external solver. If it cannot prove an obligation and cannot confirm a counterexample, it reports `unknown`.
 
-### Share a proof with a package
+A package's `proofs/` folder is ignored. Trout verifies every dependency's functions itself.
 
-Finding a proof can take longer than checking it. If you include proof files with a library, other people can check your work without repeating that search. To export them, run this from a project with a manifest.
-
-```sh
-trout verify --manifest credits/trout.toml --emit-proofs credits/proofs
-```
-
-`--emit-proofs` runs the verification from scratch and writes one file per obligation that `cvc5` proved and Trout checked locally, for the root package only. Each file is named `<vc_key>.alethe`, where the key is a SHA-256 hash of the obligation and the verifier settings. The header names the package and function for readers, but Trout trusts only the hash. If there is nothing to export, Trout prints `note: no Tier 1 certificates to export` and writes no files. Passing a single `.tr` file skips the export.
-
-Today this usually means no files. Trout's `cvc5` escalation rarely or never proves real Trout functions, because the obligation it sends is a real-arithmetic relaxation of the function. The built-in verifier proves most functions without help.
-
-When you verify a project that uses a [dependency](./packages-and-workspaces.md) with `proofs/*.alethe` files, Trout looks up each obligation's hash and checks the matching certificate itself. A certificate counts only for the obligation whose hash it carries, and a dependency's proofs count only for that dependency's own obligations. Trout still runs the full verification, so a bundle never makes it skip a function. Without a matching proof, Trout verifies the function locally.
-
-Trout rejects a certificate that is malformed, uses a symbol the obligation doesn't declare, mixes sorts, or uses none of the obligation's assumptions. A rejected or unreadable file gives `error[V0106]` and that obligation is verified locally. Files in the old `trout-proof-bundle-v1` format give `warning[V0105]` and are ignored.
-
-With `--json`, `bundle_diagnostics` lists these problems, and `package_counts` shows for each package how many obligations were proven by the built-in solver, by local `cvc5`, or by a bundled proof.
+With `--json`, `package_counts` shows for each package how many obligations were proven, refuted, unknown or trust-exempt.
 
 ## Catch changes to a spec
 

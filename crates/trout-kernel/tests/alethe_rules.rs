@@ -1,4 +1,4 @@
-//! Conformance vectors for the kernel's propositional, equality and order rules.
+//! Conformance vectors for the kernel's Tier 0 rule subset and certificate syntax.
 use trout_kernel::{FunSort, Signature, Sort, alethe::parse_sexprs, check_alethe_proof};
 
 /// A signature with the given constants and functions.
@@ -73,156 +73,14 @@ fn check_steps(sig: &Signature, cases: &[(&str, &str, &str)]) {
 }
 
 #[test]
-fn propositional_axioms() {
-    check_steps(
-        &bools(),
-        &[
-            ("", "true", "(cl true)"),
-            ("", "false", "(cl (not false))"),
-            ("", "not_not", "(cl (not (not (not a))) a)"),
-            ("", "and_pos :args (1)", "(cl (not (and a b)) b)"),
-            ("", "and_pos", "(cl (not (and a b)) a)"),
-            ("", "and_neg", "(cl (and a b) (not a) (not b))"),
-            ("", "or_pos", "(cl (not (or a b)) a b)"),
-            ("", "or_neg", "(cl (or a b) (not b))"),
-            ("", "implies_pos", "(cl (not (=> a b)) (not a) b)"),
-            ("", "implies_neg1", "(cl (=> a b) a)"),
-            ("", "implies_neg2", "(cl (=> a b) (not b))"),
-            ("", "equiv_pos1", "(cl (not (= a b)) a (not b))"),
-            ("", "equiv_pos2", "(cl (not (= a b)) (not a) b)"),
-            ("", "equiv_neg1", "(cl (= a b) (not a) (not b))"),
-            ("", "equiv_neg2", "(cl (= a b) a b)"),
-            ("", "tautology", "(cl a (not a))"),
-        ],
-    );
-}
-
-#[test]
-fn elimination_and_equality() {
+fn refl_axiom() {
     let mut sig = bools();
     sig.consts.insert("x".into(), Sort::Int);
-    let fun = |args: &[Sort], ret| FunSort {
-        args: args.to_vec(),
-        ret,
-    };
-    sig.funs
-        .insert("f".into(), fun(&[Sort::Bool, Sort::Int], Sort::Int));
-    sig.funs.insert("p".into(), fun(&[Sort::Bool], Sort::Bool));
     check_steps(
         &sig,
-        &[
-            ("(not (not a))", "not_not :premises (h)", "(cl a)"),
-            ("(and a b)", "and :premises (h) :args (0)", "(cl a)"),
-            ("(and a b)", "and_elim :premises (h)", "(cl b)"),
-            ("(or a b)", "or :premises (h)", "(cl a b)"),
-            ("(not (or a b))", "not_or :premises (h)", "(cl (not b))"),
-            (
-                "(not (or a b))",
-                "not_or :premises (h) :args (0)",
-                "(cl (not a))",
-            ),
-            ("(=> a b)", "implies :premises (h)", "(cl (not a) b)"),
-            ("(not (=> a b))", "not_implies1 :premises (h)", "(cl a)"),
-            (
-                "(not (=> a b))",
-                "not_implies2 :premises (h)",
-                "(cl (not b))",
-            ),
-            ("(= a b)", "equiv1 :premises (h)", "(cl (not a) b)"),
-            ("(= a b)", "equiv2 :premises (h)", "(cl a (not b))"),
-            ("(not (= a b))", "not_equiv1 :premises (h)", "(cl a b)"),
-            (
-                "(not (= a b))",
-                "not_equiv2 :premises (h)",
-                "(cl (not a) (not b))",
-            ),
-            ("(cl a a)", "contraction :premises (h)", "(cl a)"),
-            ("(cl a b)", "reordering :premises (h)", "(cl b a)"),
-            ("", "refl", "(cl (= a a))"),
-            ("", "eq_reflexive", "(cl (= a a))"),
-            ("(= a b)", "symm :premises (h)", "(cl (= b a))"),
-            (
-                "",
-                "eq_transitive",
-                "(cl (not (= a b)) (not (= c b)) (= a c))",
-            ),
-            ("", "eq_congruent", "(cl (not (= b a)) (= (f a x) (f b x)))"),
-            (
-                "",
-                "eq_congruent_pred",
-                "(cl (not (= a b)) (not (p a)) (p b))",
-            ),
-        ],
+        &[("", "refl", "(cl (= a a))"), ("", "refl", "(cl (= x x))")],
     );
-    // The order axioms relate numeric `a` and `b`.
-    let ints = signature(
-        &[
-            ("a", Sort::Int),
-            ("b", Sort::Int),
-            ("unrelated", Sort::Bool),
-        ],
-        &[],
-    );
-    check_steps(
-        &ints,
-        &[
-            ("", "la_totality", "(cl (<= a b) (<= b a))"),
-            (
-                "",
-                "la_disequality",
-                "(cl (= a b) (not (<= a b)) (not (<= b a)))",
-            ),
-        ],
-    );
-}
-
-#[test]
-fn rewrites_preserve_equalities_and_order_under_their_premises() {
-    let mut sig = bools();
-    for x in ["x", "y", "z"] {
-        sig.consts.insert(x.into(), Sort::Int);
-    }
-    let f = FunSort {
-        args: vec![Sort::Int],
-        ret: Sort::Int,
-    };
-    sig.funs.insert("f".into(), f);
-    check_steps(
-        &sig,
-        &[
-            (
-                "(= x y)",
-                "rare_rewrite :premises (h)",
-                "(cl (= (f x) (f y)))",
-            ),
-            (
-                "(= y x)",
-                "rare_rewrite :premises (h)",
-                "(cl (= (f x) (f y)))",
-            ),
-            ("", "eq_simplify", "(cl (= (= x x) true))"),
-            ("", "eq_simplify", "(cl (= (= 3/2 1.25) false))"),
-            ("", "eq_simplify", "(cl (= (= x y) (= y x)))"),
-            ("", "bool_simplify", "(cl (= (ite false a b) b))"),
-            (
-                "",
-                "bool_simplify",
-                "(cl (= (=> (and a b) c) (or (not a) (not b) c)))",
-            ),
-            ("", "poly_norm", "(cl (= (- x y z) (+ x (- y) (- z))))"),
-            ("", "comp_simplify", "(cl (= (= x y) (not (not (= y x)))))"),
-            (
-                "",
-                "la_mult_pos",
-                "(cl (=> (and (> 2 0) (< x y)) (< (* 2 x) (* 2 y))))",
-            ),
-            (
-                "",
-                "la_mult_neg",
-                "(cl (=> (and (< -2 0) (< x y)) (> (* -2 x) (* -2 y))))",
-            ),
-        ],
-    );
+    assert!(!proves(&sig, "", "refl", "(cl (= a b))"));
 }
 
 #[test]
@@ -296,4 +154,44 @@ fn rational_weights_are_exact_and_malformed_weights_fail_closed() {
             "{weights}"
         );
     }
+}
+
+#[test]
+fn only_the_tier0_rule_set_is_accepted() {
+    let sig = signature(&[("x", Sort::Int)], &[]);
+    for rule in [
+        "equiv_pos",
+        "rare_rewrite",
+        "trans",
+        "symm",
+        "cong",
+        "and_pos",
+        "eq_resolve",
+        "la_totality",
+        "arith_poly_norm_rel",
+        "th_resolution",
+        "pool_capacity",
+        "subproof",
+        "contraction",
+    ] {
+        let cert = format!("(assume a (= x x)) (step t1 (cl) :rule {rule} :premises (a))");
+        let err = check_alethe_proof(&cert, &sig).unwrap_err();
+        assert_eq!(
+            err.reason,
+            trout_kernel::UnknownReason::CertificateInvalid,
+            "{rule}"
+        );
+        assert!(
+            err.message
+                .contains(&format!("undocumented Alethe rule `{rule}`")),
+            "{rule}: {}",
+            err.message
+        );
+    }
+    let la_generic = "(assume a (<= x 2)) (assume b (>= x 3))
+        (step s (cl) :rule la_generic :premises (a b) :args (1 1))";
+    check_alethe_proof(la_generic, &sig).expect("la_generic certificate");
+    let refl = "(assume h (not (= x x))) (step r (= x x) :rule refl)
+        (step done (cl) :rule resolution :premises (h r))";
+    check_alethe_proof(refl, &sig).expect("refl + resolution certificate");
 }

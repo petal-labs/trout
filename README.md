@@ -64,9 +64,9 @@ Change `left - 1` to `left - 2` and run `trout verify budget.tr` again. Ten cred
 
 ### Where Alethe fits in
 
-You write the rules in Trout. **Alethe** is the format Trout uses to record how it proved them. Trout generates and checks the proof steps automatically. When a library includes a `.alethe` file, `trout verify` can check those steps on your machine without having to find the proof again.
+You write the rules in Trout. **Alethe** is the format Trout uses to record how it proved them. Trout generates and checks the proof steps automatically, using a small checker with no dependencies, `trout-kernel`.
 
-The built-in verifier handles this example. Learn how to [share proofs](docs/book/src/formal-verification.md#share-a-proof-with-a-package), [lock a spec](docs/book/src/formal-verification.md#catch-changes-to-a-spec), or [use the optional `cvc5` solver](docs/book/src/formal-verification.md#what-alethe-does).
+The built-in verifier handles this example. Learn how to [lock a spec](docs/book/src/formal-verification.md#catch-changes-to-a-spec) or read about [what Alethe does](docs/book/src/formal-verification.md#what-alethe-does).
 
 ## Start a project
 

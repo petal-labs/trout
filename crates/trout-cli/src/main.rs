@@ -38,11 +38,9 @@ use trout_syntax::{
     ast::{ImplMemberKind, TopItemKind},
     format_file, parse_source,
 };
-use trout_verify::bundle::capture_certs;
 use trout_verify::{
-    BundleDiagnostic, PackageProofCounts, VerificationReport, VerificationSummary,
-    export_bundle_from_certs, package_proof_counts, trust_exempt_symbols, verify_workspace,
-    verify_workspace_with_bundles,
+    PackageProofCounts, VerificationReport, VerificationSummary, package_proof_counts,
+    trust_exempt_symbols, verify_workspace,
 };
 
 fn main() -> ExitCode {
@@ -121,7 +119,7 @@ fn print_usage() {
          \x20 trout registry yanks --file PATH   (validates a .trout/yanks.toml, prints canonical JSON)\n\
          \x20 trout fmt [--check] [--manifest trout.toml | <files...>]\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
-         \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--emit-proofs DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
+         \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout test [--trace] [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
@@ -465,9 +463,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
     }
 }
 
-/// Caches the verdict of every report whose obligations are all proven, none of them by a
-/// bundled certificate, together with those obligations (`trout_verify::cache`). A key
-/// shared by a report that may not be cached is never answered from the cache.
+/// Caches the verdict of every report whose obligations are all proven, together with those
+/// obligations (`trout_verify::cache`). A key shared by a report that may not be cached is
+/// never answered from the cache.
 fn store_proven_reports(db: &mut TroutDb, reports: &[VerificationReport], ws_fp: &str) {
     let encoded: Vec<Option<String>> = reports
         .iter()
@@ -497,41 +495,6 @@ fn store_proven_reports(db: &mut TroutDb, reports: &[VerificationReport], ws_fp:
             );
         }
     }
-}
-
-/// The proof cache's workspace fingerprint, and the diagnostics of reading every bundle.
-///
-/// The fingerprint covers the sources and policy plus every bundle the verifier would read
-/// (certificates and file diagnostics), so a changed bundle is a miss.
-fn proof_cache_fingerprint(db: &TroutDb) -> (String, Vec<BundleDiagnostic>) {
-    let mut h = trout_kernel::Sha256::new();
-    h.update(b"trout-proof-cache-fp-v1\0");
-    h.update(db.workspace_fingerprint().as_bytes());
-    let mut read_diagnostics = Vec::new();
-    for (package, root) in &db.package_roots {
-        let (certs, diags) = trout_verify::read_package_evidence(root);
-        h.update(b"\0package\0");
-        h.update(package.as_bytes());
-        for (key, cert) in &certs {
-            h.update(b"\0cert\0");
-            h.update(key.as_bytes());
-            h.update(b"\0");
-            h.update(cert.as_bytes());
-        }
-        for d in diags {
-            h.update(b"\0diag\0");
-            h.update(d.code.as_bytes());
-            h.update(b"\0");
-            h.update(d.path.to_string_lossy().as_bytes());
-            h.update(b"\0");
-            h.update(d.message.as_bytes());
-            read_diagnostics.push(BundleDiagnostic {
-                package: package.clone(),
-                ..d
-            });
-        }
-    }
-    (format!("sha256:{}", h.finalize_hex()), read_diagnostics)
 }
 
 /// Answers every symbol from the proof cache, or `None` if any symbol misses.
@@ -608,107 +571,24 @@ fn cached_reports(
     Some(reports)
 }
 
-/// Verifies the workspace, answering from the proof disk cache when every symbol hits.
-///
-/// On a miss the whole workspace is verified, with each package's bundled certificates as
-/// evidence for its own obligations. A symbol with a bundle-proven obligation is never
-/// stored, so its certificate is checked on every run, and nothing is stored from a run in
-/// which a bundled certificate was rejected, so the rejection is reported on every run. A
-/// hit reports the diagnostics of reading the bundles, as the cold run did. `read_cache:
-/// false` forces a cold run.
-pub(crate) fn verify_with_cache_and_diagnostics(
-    db: &mut TroutDb,
-    read_cache: bool,
-) -> (Vec<VerificationReport>, Vec<BundleDiagnostic>) {
+/// Verifies the workspace, answering from the proof disk cache when every symbol hits. On a
+/// miss the whole workspace is verified and every cacheable report is stored.
+pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
     let files = db.files();
-    let cache = db
+    let fp = db
         .disk_cache_dir()
         .is_some()
-        .then(|| proof_cache_fingerprint(db));
-    if read_cache
-        && let Some((fp, read_diagnostics)) = &cache
+        .then(|| db.workspace_fingerprint());
+    if let Some(fp) = &fp
         && let Some(reports) = cached_reports(db, &files, fp)
     {
-        return (reports, read_diagnostics.clone());
+        return reports;
     }
-    let (reports, _stats, diagnostics) =
-        verify_workspace_with_bundles(&files, &db.trust_modules, &db.policy, &db.package_roots);
-    if let Some((fp, read_diagnostics)) = &cache
-        && diagnostics.len() == read_diagnostics.len()
-    {
+    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
+    if let Some(fp) = &fp {
         store_proven_reports(db, &reports, fp);
     }
-    (reports, diagnostics)
-}
-
-/// [`verify_with_cache_and_diagnostics`], printing the bundle diagnostics to stderr.
-pub(crate) fn verify_with_cache(db: &mut TroutDb) -> Vec<VerificationReport> {
-    let (reports, diagnostics) = verify_with_cache_and_diagnostics(db, true);
-    for d in &diagnostics {
-        eprintln!("{}", format_bundle_diagnostic(d));
-    }
     reports
-}
-
-/// `error[V0106] <path>: <summary>` or `warning[V0105] <path>: <summary>`.
-///
-/// The detailed message can quote dependency-controlled text (certificate formulas), so the
-/// terminal gets a fixed summary per code instead; `--json` keeps the full message. The
-/// path's control characters are escaped.
-fn format_bundle_diagnostic(d: &BundleDiagnostic) -> String {
-    let summary = match d.code {
-        "V0105" => "legacy v1 proof bundle ignored; re-export with this toolchain",
-        "V0106" => {
-            "bundled certificate rejected or unreadable; the obligation is verified without it"
-        }
-        _ => "proof bundle diagnostic",
-    };
-    format!(
-        "{}[{}] {}: {summary} (details in `trout verify --json`)",
-        d.severity,
-        d.code,
-        escape_controls(&d.path.display().to_string())
-    )
-}
-
-/// Escapes control characters as `\u{..}`.
-fn escape_controls(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        if c.is_control() {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn bundle_diagnostic_to_json(d: &BundleDiagnostic) -> JsonVal {
-    let mut o = BTreeMap::new();
-    o.insert("severity".into(), JsonVal::Str(d.severity.to_string()));
-    o.insert("code".into(), JsonVal::Str(d.code.into()));
-    o.insert("package".into(), JsonVal::Str(d.package.clone()));
-    o.insert(
-        "path".into(),
-        JsonVal::Str(d.path.to_string_lossy().into_owned()),
-    );
-    o.insert("message".into(), JsonVal::Str(d.message.clone()));
-    JsonVal::Object(o)
-}
-
-/// The captured certificates of the root package's own VCs, as `vc_key` → `(symbol,
-/// certificate)`. A root file has no package id outside a manifest project and the root
-/// package's name inside one; a dependency's certificate is never included.
-fn root_certificates(
-    certs: BTreeMap<String, trout_verify::bundle::CapturedCert>,
-    root_name: Option<&str>,
-) -> BTreeMap<String, (String, String)> {
-    certs
-        .into_iter()
-        .filter(|(_, (package, _, _))| package.is_empty() || Some(package.as_str()) == root_name)
-        .map(|(vc_key, (_, symbol, cert))| (vc_key, (symbol, cert)))
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1248,7 +1128,6 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let mut rlimit_override: Option<u64> = None;
     let mut lock_baseline: Option<String> = None;
     let mut cache_dir: Option<PathBuf> = None;
-    let mut emit_proofs_dir: Option<PathBuf> = None;
     let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
 
@@ -1269,15 +1148,6 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                     resolve_opts.target_package = Some(p.clone());
                 } else {
                     eprintln!("error: `--package` requires a workspace member name");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--emit-proofs" => {
-                i += 1;
-                if let Some(d) = args.get(i) {
-                    emit_proofs_dir = Some(PathBuf::from(d));
-                } else {
-                    eprintln!("error: `--emit-proofs` requires a directory path");
                     return ExitCode::FAILURE;
                 }
             }
@@ -1315,6 +1185,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 };
                 lock_baseline = Some(path.clone());
+            }
+            other if other.starts_with("--") => {
+                eprintln!("error: unknown flag `{other}` for `trout verify`");
+                return ExitCode::FAILURE;
             }
             other => paths.push(other.to_string()),
         }
@@ -1357,40 +1231,17 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         strict_verify: strict,
     });
 
-    // 3. Formal verification (zero-trust bundled Alethe kernel checking + disk proof cache fallback)
+    // 3. Formal verification (Tier 0 Alethe kernel checking + disk proof cache fallback)
     // An unresolved call has no valid callee contract to send to the solver.
-    let ((reports, bundle_diagnostics), certs) =
-        if checked.diagnostics.iter().any(|d| d.code == "E0216") {
-            ((Vec::new(), Vec::new()), BTreeMap::new())
-        } else if emit_proofs_dir.is_some() {
-            // A cold run: a cached verdict would record no certificate.
-            capture_certs(|| verify_with_cache_and_diagnostics(&mut db, false))
-        } else {
-            (
-                verify_with_cache_and_diagnostics(&mut db, true),
-                BTreeMap::new(),
-            )
-        };
+    let reports = if checked.diagnostics.iter().any(|d| d.code == "E0216") {
+        Vec::new()
+    } else {
+        verify_with_cache(&mut db)
+    };
 
     let all_ok = lock_violations.is_empty()
         && checked.diagnostics.is_empty()
         && reports.iter().all(|r| r.overall.is_proven());
-
-    if all_ok && let Some(out_dir) = &emit_proofs_dir {
-        let root_name = input_manifest(&paths)
-            .and_then(|manifest| fs::read_to_string(manifest).ok())
-            .and_then(|s| trout_check::TroutManifest::parse_toml(&s).ok())
-            .map(|m| m.package_name);
-        let own = root_certificates(certs, root_name.as_deref());
-        if own.is_empty() {
-            eprintln!("note: no Tier 1 certificates to export");
-        } else if let Err(e) =
-            export_bundle_from_certs(out_dir, root_name.as_deref().unwrap_or("trout_pkg"), &own)
-        {
-            eprintln!("error exporting bundled Alethe proofs: {e}");
-            return ExitCode::FAILURE;
-        }
-    }
 
     let summary = VerificationSummary::from_reports(&reports);
     // `@unverified` functions and trusted FFI have no report: they count as exempt, under
@@ -1455,15 +1306,6 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             JsonVal::Array(reports.iter().map(report_to_json).collect()),
         );
         root.insert(
-            "bundle_diagnostics".into(),
-            JsonVal::Array(
-                bundle_diagnostics
-                    .iter()
-                    .map(bundle_diagnostic_to_json)
-                    .collect(),
-            ),
-        );
-        root.insert(
             "package_counts".into(),
             JsonVal::Array(package_counts.iter().map(package_counts_to_json).collect()),
         );
@@ -1471,9 +1313,6 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     } else {
         for v in &lock_violations {
             eprintln!("error [{}]: {}", v.code, v.message);
-        }
-        for d in &bundle_diagnostics {
-            eprintln!("{}", format_bundle_diagnostic(d));
         }
         for d in &checked.diagnostics {
             eprintln!("{} [{}] {}: {}", d.severity, d.code, d.symbol, d.message);
@@ -1494,16 +1333,6 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         println!("{}", format_verify_summary(&summary));
         for line in format_package_counts(&package_counts) {
             println!("{line}");
-        }
-        if reports
-            .iter()
-            .any(|r| matches!(r.overall, ProofStatus::Unknown { .. }))
-            && trout_verify::smt::discover_cvc5().is_none()
-        {
-            eprintln!(
-                "hint: some obligations returned `unknown` without the Tier 1 SMT solver; \
-                 run `trout setup cvc5` to install pinned cvc5 1.3.2"
-            );
         }
     }
 
@@ -3076,27 +2905,20 @@ fn package_counts_to_json(c: &PackageProofCounts) -> JsonVal {
     o.insert("package".into(), JsonVal::Str(c.package.clone()));
     for (key, n) in [
         ("obligations", c.obligations),
-        ("proven_tier0", c.proven_tier0),
-        ("proven_local_tier1", c.proven_local_tier1),
-        ("proven_bundled", c.proven_bundled),
+        ("proven", c.proven),
         ("refuted", c.refuted),
         ("unknown", c.unknown),
         ("trust_exempt", c.trust_exempt),
-        ("tier1_vcs_bundled", c.tier1_vcs_bundled),
-        ("tier1_vcs_local", c.tier1_vcs_local),
     ] {
         o.insert(key.into(), JsonVal::Int(n as i128));
     }
     JsonVal::Object(o)
 }
 
-/// One line per package, or none when there is a single package and every proof is Tier 0
-/// with nothing trust-exempt, which keeps the output of a plain project unchanged.
+/// One line per package, or none when there is a single package with nothing trust-exempt,
+/// which keeps the output of a plain project unchanged.
 fn format_package_counts(counts: &[PackageProofCounts]) -> Vec<String> {
-    let only_tier0 = counts
-        .iter()
-        .all(|c| c.proven_local_tier1 + c.proven_bundled + c.trust_exempt == 0);
-    if counts.len() <= 1 && only_tier0 {
+    if counts.len() <= 1 && counts.iter().all(|c| c.trust_exempt == 0) {
         return Vec::new();
     }
     counts
@@ -3108,13 +2930,8 @@ fn format_package_counts(counts: &[PackageProofCounts]) -> Vec<String> {
                 &c.package
             };
             format!(
-                "{name}: {}/{} proven (tier0 {}, cvc5 {}, bundled {}), {} trust-exempt",
-                c.proven(),
-                c.obligations,
-                c.proven_tier0,
-                c.proven_local_tier1,
-                c.proven_bundled,
-                c.trust_exempt
+                "{name}: {}/{} proven, {} trust-exempt",
+                c.proven, c.obligations, c.trust_exempt
             )
         })
         .collect()
@@ -3228,43 +3045,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundle_diagnostics_print_no_dependency_text() {
-        let d = BundleDiagnostic {
-            package: "dep".into(),
-            path: PathBuf::from("dep/proofs/\u{1b}[2Jevil.alethe"),
-            severity: trout_verify::bundle::Severity::Error,
-            code: "V0106",
-            message: "certificate assumes `\u{1b}]0;title\u{7}` secret-formula".into(),
+    fn package_counts_print_only_for_several_packages_or_exemptions() {
+        let counts = |package: &str, trust_exempt: usize| PackageProofCounts {
+            package: package.into(),
+            obligations: 3,
+            proven: 2,
+            unknown: 1,
+            trust_exempt,
+            ..PackageProofCounts::default()
         };
-        let line = format_bundle_diagnostic(&d);
-        assert!(!line.chars().any(char::is_control), "{line:?}");
-        assert!(line.starts_with("error[V0106] dep/proofs/\\u{1b}[2Jevil.alethe: "));
-        assert!(line.contains("bundled certificate rejected or unreadable"));
-        assert!(
-            !line.contains("secret-formula"),
-            "message text must not be printed"
+        assert!(format_package_counts(&[counts("", 0)]).is_empty());
+        assert_eq!(
+            format_package_counts(&[counts("", 1)]),
+            ["(root): 2/3 proven, 1 trust-exempt"]
         );
-    }
-
-    #[test]
-    fn root_certificates_exclude_every_dependency() {
-        let cert = |package: &str, symbol: &str| {
-            (
-                package.to_string(),
-                symbol.to_string(),
-                format!("cert of {symbol}"),
-            )
-        };
-        let certs = BTreeMap::from([
-            ("k1".to_string(), cert("", "loose")),
-            ("k2".to_string(), cert("app", "main")),
-            ("k3".to_string(), cert("dep", "pkg__dep__f")),
-            ("k4".to_string(), cert("app_extra", "pkg__app_extra__g")),
-        ]);
-        let own = root_certificates(certs.clone(), Some("app"));
-        assert_eq!(own.keys().collect::<Vec<_>>(), ["k1", "k2"]);
-        assert_eq!(own["k2"], ("main".to_string(), "cert of main".to_string()));
-        let loose = root_certificates(certs, None);
-        assert_eq!(loose.keys().collect::<Vec<_>>(), ["k1"]);
+        assert_eq!(
+            format_package_counts(&[counts("app", 0), counts("dep", 0)]),
+            [
+                "app: 2/3 proven, 0 trust-exempt",
+                "dep: 2/3 proven, 0 trust-exempt"
+            ]
+        );
     }
 }

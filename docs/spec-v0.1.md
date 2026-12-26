@@ -4,7 +4,7 @@
 > **Status:** **Frozen v0.1** — incorporates all 6 foundational architectural pillars, all 6 secondary decisions, and every soundness, anti-cheating, memory-safety, concurrency, grammar, and benchmark revision from the v0.1 Design Review.
 > **Target Workloads:** Backend services, CLIs, and AI/agent infrastructure (general systems).
 > **Compiler Implementation:** Rust (`troutc`, `trout-db`, `trout-kernel`, `trout-lsp`, `trout-query`).
-> **First Compiler Milestone:** `prefix_sums` (parsing, type/effect/pool checking, Tier 0/1 proof verification, pool exhaustion, and paired broken-mutant diagnostics).
+> **First Compiler Milestone:** `prefix_sums` (parsing, type/effect/pool checking, Tier 0 proof verification (Tier 1 was removed in v0.3), pool exhaustion, and paired broken-mutant diagnostics).
 
 ---
 
@@ -18,7 +18,7 @@ Trout is an **agentic-first, zero-GC systems programming language** built around
 | :--- | :--- |
 | **Target Workloads** | Backend services, CLIs, and AI/agent infrastructure (general systems). |
 | **Memory Model** | Zero GC. **Mutable Value Semantics (MVS)** (`in` / `mut` / `move` with local call-site disjointness, zero stored raw refs, zero `'a` lifetimes) + explicit `mut p: @stack` bump pools (Goose-inspired O(1) rollback) + `ArenaPool` / `SlotPool` / `SlicePool` with per-instance pool identity. |
-| **Verification Engine** | **Tiered Deterministic Pipeline:** Tier 0 built-in deterministic Rust solver + Tier 1 `rlimit`-bounded SMT (cvc5) emitting a documented **hole-free Alethe subset** verified by `trout-kernel` (<5k LOC). Three-valued verdicts (`proven` / `refuted` / `unknown(reason)`), transitive CI-baselined spec locks, and zero silent escape hatches. |
+| **Verification Engine** | **Tiered Deterministic Pipeline:** Tier 0 built-in deterministic Rust solver emitting a documented **hole-free Alethe subset** verified by `trout-kernel` (<5k LOC). *Removed in v0.3: the Tier 1 `rlimit`-bounded SMT (cvc5) escalation described in the original v0.1 text.* Three-valued verdicts (`proven` / `refuted` / `unknown(reason)`), transitive CI-baselined spec locks, and zero silent escape hatches. |
 | **Async Concurrency** | **Structured stackless coroutines** compiled to fixed-size `FutureFrame` structs inside explicit per-scope `TaskPool`s, tracked by `! Async`, with disjoint child subpools, explicit cancellation (`try_join`), completion-before-reclaim I/O, and 100% **Deterministic Simulation Testing (DST)**. |
 | **Surface Syntax** | Brace-delimited, newline-terminated, canonical (`trout fmt` with zero config knobs), 40 single-BPE reserved keywords, `[T]` generics, local type inference, mandatory explicit `pub`/`spec` signatures. |
 | **Compiler & Tooling** | Rust bootstrap workspace built on a unified Salsa incremental DB (`trout-db`) with separate proof vs. layout/codegen invalidation graphs, powering Cranelift (dev), LLVM O3 + ThinLTO (release), LSP, and `trout query` / `trout mcp` JSON introspection. |
@@ -236,27 +236,25 @@ flowchart LR
     LockGate --> Static["Anti-Escape, Anti-Vacuity & Totality Checks"]
     Static --> Tier0["Tier 0: Built-in Deterministic Rust Solver"]
     Tier0 -- "Proven" --> Proven["PROVEN (Cached VC Key)"]
-    Tier0 -- "Remaining VCs" --> Tier1["Tier 1: rlimit-Bounded cvc5 -> Hole-Free Alethe"]
-    Tier1 -- "Certificate" --> Kernel["trout-kernel (<5k LOC, Zero hole/trust)"]
+    Tier0 -- "Certificate" --> Kernel["trout-kernel (<5k LOC, Zero hole/trust)"]
     Kernel -- "Accepted" --> Proven
     Kernel -- "Hole / Invalid" --> Unknown["UNKNOWN (reason) — Fails Verified Build"]
-    Tier1 -- "rlimit / Unsupported" --> Unknown
+    Tier0 -- "Unsupported" --> Unknown
     Tier0 -- "Model" --> Validate["Independent Counterexample Validator"]
-    Tier1 -- "Model" --> Validate
     Validate -- "Validated" --> Refuted["REFUTED (Verified Counterexample + Span)"]
     Validate -- "Spurious" --> Unknown
 ```
 
 1. **Three-Valued Outcomes Everywhere (CLI, LSP, JSON, CI):**
-   - `proven` — Discharged by Tier 0 or by `trout-kernel` checking a complete, hole-free certificate.
+   - `proven` — Discharged by Tier 0, with `trout-kernel` checking a complete, hole-free certificate.
    - `refuted` — A concrete model was found **and independently validated** by evaluating the contract clauses on that witness. Only `refuted` emits a counterexample!
    - `unknown(reason)` — Solver exhausted `rlimit` (`rlimit_exceeded`), encountered an unsupported theory (`unsupported_theory`), emitted an Alethe `hole` (`certificate_hole_rejected`), or failed kernel replay (`certificate_invalid`). **Never fabricates a counterexample or fake patch; always fails a verified build.**
 2. **Documented Hole-Free Alethe Kernel Subset (`trout-kernel`):**
-   - `trout-kernel` (<5k LOC zero-dependency Rust) accepts only an explicit, versioned subset of Alethe rules (propositional resolution, congruence/EUF, linear arithmetic Farkas certificates, bitvector bit-blasting lemmas, array read-over-write, quantifier instantiation).
+   - `trout-kernel` (<5k LOC zero-dependency Rust) accepts only an explicit, versioned subset of Alethe rules. *In v0.3 the subset is exactly what Tier 0 emits: `assume` and `step` with `la_generic`, `resolution`, `refl` and `bounds_elim`. The wider subset originally listed here (congruence/EUF, bitvector, array, quantifier rules) was for Tier 1 and was removed.*
    - Any `hole`, `trust`, or unimplemented solver step causes immediate `unknown(certificate_hole_rejected)`.
    - **Reproducibility separation:**
      - *Certificate checking (`trout-kernel`)* is **strictly 100% deterministic** across OSes, CPUs, and runs (hard CI invariant).
-     - *Proof search (cvc5 with fixed seed + `rlimit`)* is pinned and regression-tested separately, while cached certificates insulate builds from solver heuristics.
+     - *Proof search (Tier 0)* is deterministic, and cached certificates insulate builds from changes to it. *(The original text pinned cvc5 here; Tier 1 was removed in v0.3.)*
 3. **Proof Cache Key:**
    `SHA-256(regenerated_vc_canonical_sexpr, target_arith_profile, transitive_def_hashes, verifier_policy, trout_kernel_version)`
 
@@ -739,6 +737,6 @@ With Spec v0.1 frozen, Phase 1 scaffolds the Rust workspace targeting **Mileston
 1. `crates/trout-syntax` — Lexer (40 reserved keywords), lossless CST/AST parser covering Section 2.3 EBNF, and canonical `trout fmt` round-tripper.
 2. `crates/trout-db` — Salsa incremental database with **two separate invalidation graphs** (proof graph vs. layout/codegen graph).
 3. `crates/trout-check` — Type, MVS disjointness, `@stack` lexical dominance, path-dependent pool identity, sync-only effect checker, and transitive spec-lock Merkle hasher (`trout.lock.spec`).
-4. `crates/trout-verify` + `crates/trout-kernel` — Tier 0 deterministic solver, Tier 1 `rlimit`-bounded cvc5 bridge, <5k LOC hole-free Alethe proof checker, independent counterexample validator, and 3-valued (`proven` / `refuted` / `unknown`) diagnostic engine.
+4. `crates/trout-verify` + `crates/trout-kernel` — Tier 0 deterministic solver (the Tier 1 cvc5 bridge was removed in v0.3), <5k LOC hole-free Alethe proof checker, independent counterexample validator, and 3-valued (`proven` / `refuted` / `unknown`) diagnostic engine.
 5. `crates/trout-lir`, `crates/trout-cranelift`, `crates/trout-llvm` — Shared LIR, Cranelift dev backend, LLVM O3 release backend (`llvm.assume` + justified `noalias`), and differential conformance test harness.
 6. `crates/trout-lsp` & `crates/trout-cli` — `trout check`, `trout verify --lock-baseline`, `trout test`, `trout build --release`, `trout query --json`, `trout mcp`, and `trout lsp`.

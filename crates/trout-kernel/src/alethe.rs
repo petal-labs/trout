@@ -9,7 +9,7 @@
 use crate::sha256::sha256_prefixed;
 use crate::sorts::{
     Signature, Sort, check_arg_sorts, check_clause_sorts, check_signature, literal_sort,
-    require_numeric, sort_of,
+    require_numeric,
 };
 use crate::verdict::UnknownReason;
 use std::collections::BTreeMap;
@@ -57,9 +57,7 @@ pub struct CheckedCertificate {
     pub cert_hash: String,
     pub step_count: usize,
     pub assumption_count: usize,
-    /// Every top-level `assume` formula (made outside any `anchor`) in certificate order,
-    /// after `:named` expansion. An anchor's own `assume`s are discharged by its closing
-    /// `subproof` step, so they are not listed.
+    /// Every `assume` formula, in certificate order.
     pub assumptions: Vec<SExpr>,
 }
 
@@ -585,14 +583,6 @@ impl Rat {
         Self::new(num, den)
     }
 
-    fn div(self, rhs: Self) -> Result<Self, KernelError> {
-        if rhs.is_zero() {
-            return Err(invalid("rational division by zero"));
-        }
-        let inv = Self::new(rhs.den, rhs.num)?;
-        self.mul(inv)
-    }
-
     fn is_zero(self) -> bool {
         self.num.is_zero()
     }
@@ -606,61 +596,25 @@ impl Rat {
     }
 }
 
-/// One open `anchor`. Every id defined while it is open is visible only until its
-/// matching `subproof` step closes it.
-#[derive(Debug, Clone)]
-struct AnchorScope {
-    step_id: String,
-    assumption_ids: Vec<String>,
-    assumptions: Vec<SExpr>,
-    defined_ids: Vec<String>,
-    last_clause: Option<SExpr>,
-}
-
 /// Parses and deterministically verifies a hole-free Alethe proof certificate against the
 /// obligation's signature `sig`.
 ///
 /// Every `assume` formula, `step` clause and `:args` term is first checked to be
 /// well-sorted under `sig` (see [`crate::sorts`]); only then does any rule checker run.
 ///
-/// Documented accepted rules (v0.1.4 kernel subset):
-/// - Commands: `assume`, `step`, `anchor`, and term-sharing `(! term :named @p_k)`.
-/// - Propositional: `true`, `false`, `not_not`, `and`, `and_elim`, `and_pos`, `and_neg`,
-///   `not_and`, `or`, `or_pos`, `or_neg`, `not_or`, `implies`, `implies_pos`, `implies_neg1`,
-///   `implies_neg2`, `not_implies1`, `not_implies2`, `equiv1`, `equiv2`, `equiv_pos1`,
-///   `equiv_pos2`, `equiv_neg1`, `equiv_neg2`, `not_equiv1`, `not_equiv2`, `contraction`,
-///   `reordering`, `subproof`.
-/// - Resolution: `resolution`, `th_resolution` (multi-premise, with or without `:args` pivots).
-/// - Equality / Congruence: `refl`, `symm`, `trans` (n-ary chains), `cong`, `eq_equiv`.
-/// - Linear Arithmetic: `la_generic` (exact rational Farkas combination in BOTH premise form
-///   and Alethe clause tautology form), `la_totality`, `la_disequality`.
-/// - Tier 0 Trout rules: `bounds_elim`, `pool_capacity`.
+/// The kernel accepts exactly what the built-in Tier 0 prover emits:
+/// - Commands: `assume` and `step`.
+/// - Rules: `refl`, `resolution` (with or without `:args` pivots), `la_generic` (exact rational
+///   Farkas combination, in premise form and in Alethe clause tautology form) and `bounds_elim`.
 ///
-/// Any `hole`, `trust`, `trust_f`, `oracle`, `sorry`, `admit`, or unknown rule is
+/// Any `hole`, `trust`, `trust_f`, `oracle`, `sorry`, `admit`, or other rule is
 /// strictly rejected.
 pub fn check_alethe_proof(
     cert_src: &str,
     sig: &Signature,
 ) -> Result<CheckedCertificate, KernelError> {
     check_signature(sig)?;
-    let raw_exprs = parse_sexprs(cert_src)?;
-    if raw_exprs.is_empty() {
-        return Err(KernelError {
-            reason: UnknownReason::CertificateInvalid,
-            message: "empty proof certificate".to_string(),
-        });
-    }
-
-    // Unwrap cvc5's top-level `( (assume ...) (step ...) )` list wrapper when present.
-    let exprs: &[SExpr] = if raw_exprs.len() == 1
-        && let SExpr::List(inner) = &raw_exprs[0]
-        && inner.first().and_then(SExpr::as_list).is_some()
-    {
-        inner.as_slice()
-    } else {
-        raw_exprs.as_slice()
-    };
-
+    let exprs = parse_sexprs(cert_src)?;
     if exprs.is_empty() {
         return Err(KernelError {
             reason: UnknownReason::CertificateInvalid,
@@ -669,14 +623,12 @@ pub fn check_alethe_proof(
     }
 
     let mut env: BTreeMap<String, SExpr> = BTreeMap::new();
-    let mut named_terms: BTreeMap<String, SExpr> = BTreeMap::new();
-    let mut anchors: Vec<AnchorScope> = Vec::new();
     let mut assumption_count = 0usize;
     let mut assumptions: Vec<SExpr> = Vec::new();
     let mut step_count = 0usize;
     let mut derived_false = false;
 
-    for form in exprs {
+    for form in &exprs {
         let items = form.as_list().ok_or_else(|| KernelError {
             reason: UnknownReason::CertificateInvalid,
             message: "top-level certificate form must be an S-expression list".to_string(),
@@ -698,38 +650,11 @@ pub fn check_alethe_proof(
                     .as_atom()
                     .ok_or_else(|| invalid("`assume` id must be an atom"))?
                     .to_string();
-                let expanded = expand_named(&items[2], &mut named_terms)?;
-                check_clause_sorts(&expanded, sig)?;
-                reject_scoped_redefinition(&id, &anchors, &env)?;
-                if let Some(scope) = anchors.last_mut() {
-                    scope.assumption_ids.push(id.clone());
-                    scope.assumptions.push(expanded.clone());
-                    scope.defined_ids.push(id.clone());
-                } else {
-                    assumptions.push(expanded.clone());
-                }
-                env.insert(id, expanded);
+                let formula = items[2].clone();
+                check_clause_sorts(&formula, sig)?;
+                assumptions.push(formula.clone());
+                env.insert(id, formula);
                 assumption_count += 1;
-            }
-            "anchor" => {
-                // `(anchor :step <id> [:args (...)])`
-                let mut target_step: Option<String> = None;
-                let mut i = 1;
-                while i + 1 < items.len() {
-                    if items[i].as_atom() == Some(":step") {
-                        target_step = items[i + 1].as_atom().map(ToString::to_string);
-                    }
-                    i += 2;
-                }
-                let step_id =
-                    target_step.ok_or_else(|| invalid("`anchor` missing `:step <id>`"))?;
-                anchors.push(AnchorScope {
-                    step_id,
-                    assumption_ids: Vec::new(),
-                    assumptions: Vec::new(),
-                    defined_ids: Vec::new(),
-                    last_clause: None,
-                });
             }
             "step" => {
                 if items.len() < 5 {
@@ -741,10 +666,9 @@ pub fn check_alethe_proof(
                     .as_atom()
                     .ok_or_else(|| invalid("`step` id must be an atom"))?
                     .to_string();
-                let clause = expand_named(&items[2], &mut named_terms)?;
+                let clause = items[2].clone();
                 let mut rule: Option<&str> = None;
                 let mut premise_ids: Vec<&str> = Vec::new();
-                let mut discharge_ids: Option<Vec<&str>> = None;
                 let mut args: Vec<SExpr> = Vec::new();
 
                 let mut idx = 3;
@@ -770,25 +694,11 @@ pub fn check_alethe_proof(
                                 premise_ids.push(pid);
                             }
                         }
-                        ":discharge" => {
-                            let dlist = items[idx + 1]
-                                .as_list()
-                                .ok_or_else(|| invalid("`:discharge` must be a list of IDs"))?;
-                            let ids = discharge_ids.get_or_insert_with(Vec::new);
-                            for d in dlist {
-                                let did = d
-                                    .as_atom()
-                                    .ok_or_else(|| invalid("discharge ID must be an atom"))?;
-                                ids.push(did);
-                            }
-                        }
                         ":args" => {
                             let alist = items[idx + 1]
                                 .as_list()
                                 .ok_or_else(|| invalid("`:args` must be a list"))?;
-                            for a in alist {
-                                args.push(expand_named(a, &mut named_terms)?);
-                            }
+                            args.extend(alist.iter().cloned());
                         }
                         other => {
                             return Err(invalid(&format!("unsupported step attribute `{other}`")));
@@ -819,42 +729,16 @@ pub fn check_alethe_proof(
                     check_arg_sorts(arg, sig)?;
                 }
 
-                if rule_name == "subproof" {
-                    let scope = anchors
-                        .pop()
-                        .ok_or_else(|| invalid("`subproof` without matching `anchor`"))?;
-                    if scope.step_id != id {
-                        return Err(invalid(&format!(
-                            "`subproof` id `{id}` does not match anchor `{}`",
-                            scope.step_id
-                        )));
-                    }
-                    verify_subproof(&clause, &scope, discharge_ids.as_deref())?;
-                    // Close the scope: nothing defined inside it stays citable.
-                    for inner in &scope.defined_ids {
-                        env.remove(inner);
-                    }
-                    reject_scoped_redefinition(&id, &anchors, &env)?;
-                    if let Some(parent) = anchors.last_mut() {
-                        parent.defined_ids.push(id.clone());
-                    }
-                } else {
-                    reject_scoped_redefinition(&id, &anchors, &env)?;
-                    let mut premises = Vec::with_capacity(premise_ids.len());
-                    for pid in &premise_ids {
-                        let p = env.get(*pid).ok_or_else(|| {
-                            invalid(&format!("step `{id}` references unknown premise `{pid}`"))
-                        })?;
-                        premises.push(p);
-                    }
-                    verify_rule(rule_name, &clause, &premises, &args, sig)?;
-                    if let Some(scope) = anchors.last_mut() {
-                        scope.last_clause = Some(clause.clone());
-                        scope.defined_ids.push(id.clone());
-                    }
+                let mut premises = Vec::with_capacity(premise_ids.len());
+                for pid in &premise_ids {
+                    let p = env.get(*pid).ok_or_else(|| {
+                        invalid(&format!("step `{id}` references unknown premise `{pid}`"))
+                    })?;
+                    premises.push(p);
                 }
+                verify_rule(rule_name, &clause, &premises, &args, sig)?;
 
-                if anchors.is_empty() && is_false_clause(&clause) {
+                if is_false_clause(&clause) {
                     derived_false = true;
                 }
                 env.insert(id, clause);
@@ -864,10 +748,6 @@ pub fn check_alethe_proof(
                 return Err(invalid(&format!("unsupported Alethe command `{other}`")));
             }
         }
-    }
-
-    if !anchors.is_empty() {
-        return Err(invalid("unclosed `anchor` subproof in certificate"));
     }
 
     if !derived_false {
@@ -887,44 +767,6 @@ pub fn check_alethe_proof(
         assumption_count,
         assumptions,
     })
-}
-
-/// Inside an open `anchor`, an id may not be defined again while an earlier definition
-/// is still in scope (an anchor assumption, a step, or an enclosing id).
-fn reject_scoped_redefinition(
-    id: &str,
-    anchors: &[AnchorScope],
-    env: &BTreeMap<String, SExpr>,
-) -> Result<(), KernelError> {
-    if !anchors.is_empty() && env.contains_key(id) {
-        return Err(invalid(&format!(
-            "id `{id}` is redefined inside an open `anchor` scope"
-        )));
-    }
-    Ok(())
-}
-
-/// Expands Alethe DAG sharing macros `(! <term> :named @p_k)` into structural S-expressions.
-fn expand_named(expr: &SExpr, named: &mut BTreeMap<String, SExpr>) -> Result<SExpr, KernelError> {
-    match expr {
-        SExpr::Atom(s) => Ok(named.get(s).cloned().unwrap_or_else(|| expr.clone())),
-        SExpr::List(xs) => {
-            if xs.len() >= 4
-                && xs[0].as_atom() == Some("!")
-                && xs[2].as_atom() == Some(":named")
-                && let Some(sym) = xs[3].as_atom()
-            {
-                let inner = expand_named(&xs[1], named)?;
-                named.insert(sym.to_string(), inner.clone());
-                return Ok(inner);
-            }
-            let mut out = Vec::with_capacity(xs.len());
-            for item in xs {
-                out.push(expand_named(item, named)?);
-            }
-            Ok(SExpr::List(out))
-        }
-    }
 }
 
 fn is_false_clause(clause: &SExpr) -> bool {
@@ -977,63 +819,6 @@ fn is_complementary(a: &SExpr, b: &SExpr) -> bool {
     is_negation_of(a, b) || is_negation_of(b, a)
 }
 
-/// Checks a `subproof` step closing `scope`. When `:discharge` is given it must name
-/// exactly the anchor's own assumption ids, each once; when absent, all of them are used.
-fn verify_subproof(
-    clause: &SExpr,
-    scope: &AnchorScope,
-    discharge_ids: Option<&[&str]>,
-) -> Result<(), KernelError> {
-    let derived = scope
-        .last_clause
-        .as_ref()
-        .ok_or_else(|| invalid("`subproof` had no derived step inside anchor"))?;
-    if let Some(ids) = discharge_ids {
-        for (i, did) in ids.iter().enumerate() {
-            if !scope.assumption_ids.iter().any(|a| a == did) {
-                return Err(invalid(&format!(
-                    "`subproof` `{}` discharges `{did}`, which is not an assumption of its anchor",
-                    scope.step_id
-                )));
-            }
-            if ids[..i].contains(did) {
-                return Err(invalid(&format!(
-                    "`subproof` `{}` discharges `{did}` more than once",
-                    scope.step_id
-                )));
-            }
-        }
-        if let Some(missing) = scope
-            .assumption_ids
-            .iter()
-            .find(|a| !ids.contains(&a.as_str()))
-        {
-            return Err(invalid(&format!(
-                "`subproof` `{}` does not discharge anchor assumption `{missing}`",
-                scope.step_id
-            )));
-        }
-    }
-    let out_lits = clause_literals(clause);
-    let mut expected: Vec<SExpr> = scope
-        .assumptions
-        .iter()
-        .map(|a| make_not(unwrap_cl(a)))
-        .collect();
-    for lit in clause_literals(derived) {
-        if lit.as_atom() != Some("false") {
-            expected.push(lit);
-        }
-    }
-    if expected.iter().all(|e| out_lits.contains(e)) {
-        Ok(())
-    } else {
-        Err(invalid(
-            "`subproof` conclusion missing discharged assumption or subproof conclusion",
-        ))
-    }
-}
-
 fn verify_rule(
     rule: &str,
     clause: &SExpr,
@@ -1041,23 +826,9 @@ fn verify_rule(
     args: &[SExpr],
     sig: &Signature,
 ) -> Result<(), KernelError> {
-    let target = unwrap_cl(clause);
-    let lits = clause_literals(clause);
     match rule {
-        "true" => {
-            if lits.len() == 1 && lits[0].as_atom() == Some("true") {
-                return Ok(());
-            }
-            Err(invalid("`true` rule must derive `(cl true)`"))
-        }
-        "false" => {
-            if lits.len() == 1 && is_negation_of(&lits[0], &SExpr::Atom("false".into())) {
-                return Ok(());
-            }
-            Err(invalid("`false` rule must derive `(cl (not false))`"))
-        }
         "refl" => {
-            if let SExpr::List(xs) = target
+            if let SExpr::List(xs) = unwrap_cl(clause)
                 && xs.len() == 3
                 && xs[0].as_atom() == Some("=")
                 && xs[1] == xs[2]
@@ -1066,421 +837,9 @@ fn verify_rule(
             }
             Err(invalid("`refl` requires `(= x x)`"))
         }
-        "symm" => {
-            if premises.len() != 1 {
-                return Err(invalid("`symm` requires exactly 1 premise"));
-            }
-            if let (SExpr::List(p), SExpr::List(t)) = (unwrap_cl(premises[0]), target)
-                && p.len() == 3
-                && t.len() == 3
-                && p[0].as_atom() == Some("=")
-                && t[0].as_atom() == Some("=")
-                && p[1] == t[2]
-                && p[2] == t[1]
-            {
-                return Ok(());
-            }
-            Err(invalid(
-                "`symm` conclusion does not match reversed equality",
-            ))
-        }
-        "trans" => verify_trans(target, premises),
-        "cong" => verify_cong(target, premises),
-        "not_not" => {
-            if premises.is_empty() {
-                // Tautology form: `(cl (not (not (not p))) p)`
-                if lits.len() == 2
-                    && let SExpr::List(n1) = &lits[0]
-                    && n1.len() == 2
-                    && n1[0].as_atom() == Some("not")
-                    && let SExpr::List(n2) = &n1[1]
-                    && n2.len() == 2
-                    && n2[0].as_atom() == Some("not")
-                    && let SExpr::List(n3) = &n2[1]
-                    && n3.len() == 2
-                    && n3[0].as_atom() == Some("not")
-                    && n3[1] == lits[1]
-                {
-                    return Ok(());
-                }
-                return Err(invalid(
-                    "`not_not` tautology must be `(cl (not (not (not p))) p)`",
-                ));
-            }
-            if premises.len() != 1 {
-                return Err(invalid("`not_not` requires 0 or 1 premise"));
-            }
-            if let SExpr::List(outer) = unwrap_cl(premises[0])
-                && outer.len() == 2
-                && outer[0].as_atom() == Some("not")
-                && let SExpr::List(inner) = &outer[1]
-                && inner.len() == 2
-                && inner[0].as_atom() == Some("not")
-                && &inner[1] == target
-            {
-                return Ok(());
-            }
-            Err(invalid("`not_not` premise must be `(not (not target))`"))
-        }
-        "and" | "and_elim" => {
-            if premises.len() != 1 {
-                return Err(invalid("`and`/`and_elim` requires 1 premise"));
-            }
-            if let SExpr::List(xs) = unwrap_cl(premises[0])
-                && xs.first().and_then(SExpr::as_atom) == Some("and")
-            {
-                if let Some(idx_arg) = args.first() {
-                    let i = parse_i128(idx_arg)? as usize;
-                    if xs.get(1 + i) == Some(target) {
-                        return Ok(());
-                    }
-                    return Err(invalid("`and` indexed conjunct mismatch"));
-                }
-                if xs[1..].iter().any(|c| c == target) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`and`/`and_elim` target not found in conjunction"))
-        }
-        "and_pos" => {
-            // `(cl (not (and a0 ... an)) ai)` with `:args (i)`
-            if lits.len() == 2
-                && let SExpr::List(n) = &lits[0]
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(conj) = &n[1]
-                && conj.first().and_then(SExpr::as_atom) == Some("and")
-            {
-                if let Some(idx_arg) = args.first() {
-                    let i = parse_i128(idx_arg)? as usize;
-                    if conj.get(1 + i) == Some(&lits[1]) {
-                        return Ok(());
-                    }
-                } else if conj[1..].contains(&lits[1]) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`and_pos` clause invalid"))
-        }
-        "and_neg" => {
-            // `(cl (and a0 ... an) (not a0) ... (not an))`
-            if let Some(SExpr::List(conj)) = lits.first()
-                && conj.first().and_then(SExpr::as_atom) == Some("and")
-                && lits.len() == conj.len()
-                && conj[1..]
-                    .iter()
-                    .zip(lits[1..].iter())
-                    .all(|(a, na)| is_negation_of(na, a))
-            {
-                return Ok(());
-            }
-            Err(invalid("`and_neg` clause invalid"))
-        }
-        "not_and" => {
-            if premises.len() != 1 {
-                return Err(invalid("`not_and` requires 1 premise"));
-            }
-            if let SExpr::List(n) = unwrap_cl(premises[0])
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(conj) = &n[1]
-                && conj.first().and_then(SExpr::as_atom) == Some("and")
-                && conj[1..].len() == lits.len()
-                && conj[1..]
-                    .iter()
-                    .zip(lits.iter())
-                    .all(|(a, na)| is_negation_of(na, a))
-            {
-                return Ok(());
-            }
-            Err(invalid("`not_and` premise/conclusion mismatch"))
-        }
-        "or" => {
-            if premises.len() != 1 {
-                return Err(invalid("`or` requires 1 premise"));
-            }
-            if let SExpr::List(disj) = unwrap_cl(premises[0])
-                && disj.first().and_then(SExpr::as_atom) == Some("or")
-                && disj[1..] == lits[..]
-            {
-                return Ok(());
-            }
-            Err(invalid("`or` elimination mismatch"))
-        }
-        "or_pos" => {
-            if let Some(SExpr::List(n)) = lits.first()
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(disj) = &n[1]
-                && disj.first().and_then(SExpr::as_atom) == Some("or")
-                && disj[1..] == lits[1..]
-            {
-                return Ok(());
-            }
-            Err(invalid("`or_pos` clause invalid"))
-        }
-        "or_neg" => {
-            if lits.len() == 2
-                && let SExpr::List(disj) = &lits[0]
-                && disj.first().and_then(SExpr::as_atom) == Some("or")
-                && disj[1..].iter().any(|d| is_negation_of(&lits[1], d))
-            {
-                return Ok(());
-            }
-            Err(invalid("`or_neg` clause invalid"))
-        }
-        "not_or" => {
-            if premises.len() != 1 {
-                return Err(invalid("`not_or` requires 1 premise"));
-            }
-            if let SExpr::List(n) = unwrap_cl(premises[0])
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(disj) = &n[1]
-                && disj.first().and_then(SExpr::as_atom) == Some("or")
-            {
-                if let Some(idx_arg) = args.first() {
-                    let i = parse_i128(idx_arg)? as usize;
-                    if let Some(d) = disj.get(1 + i)
-                        && is_negation_of(target, d)
-                    {
-                        return Ok(());
-                    }
-                } else if disj[1..].iter().any(|d| is_negation_of(target, d)) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`not_or` elimination mismatch"))
-        }
-        "implies" => {
-            if premises.len() == 1
-                && let SExpr::List(imp) = unwrap_cl(premises[0])
-                && imp.len() == 3
-                && imp[0].as_atom() == Some("=>")
-                && lits.len() == 2
-                && is_negation_of(&lits[0], &imp[1])
-                && lits[1] == imp[2]
-            {
-                return Ok(());
-            }
-            Err(invalid("`implies` elimination mismatch"))
-        }
-        "implies_pos" => {
-            if lits.len() == 3
-                && let SExpr::List(n) = &lits[0]
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(imp) = &n[1]
-                && imp.len() == 3
-                && imp[0].as_atom() == Some("=>")
-                && is_negation_of(&lits[1], &imp[1])
-                && lits[2] == imp[2]
-            {
-                return Ok(());
-            }
-            Err(invalid("`implies_pos` clause invalid"))
-        }
-        "implies_neg1" => {
-            if lits.len() == 2
-                && let SExpr::List(imp) = &lits[0]
-                && imp.len() == 3
-                && imp[0].as_atom() == Some("=>")
-                && lits[1] == imp[1]
-            {
-                return Ok(());
-            }
-            Err(invalid("`implies_neg1` clause invalid"))
-        }
-        "implies_neg2" => {
-            if lits.len() == 2
-                && let SExpr::List(imp) = &lits[0]
-                && imp.len() == 3
-                && imp[0].as_atom() == Some("=>")
-                && is_negation_of(&lits[1], &imp[2])
-            {
-                return Ok(());
-            }
-            Err(invalid("`implies_neg2` clause invalid"))
-        }
-        "not_implies1" => {
-            if premises.len() == 1
-                && let SExpr::List(n) = unwrap_cl(premises[0])
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(imp) = &n[1]
-                && imp.len() == 3
-                && imp[0].as_atom() == Some("=>")
-                && target == &imp[1]
-            {
-                return Ok(());
-            }
-            Err(invalid("`not_implies1` mismatch"))
-        }
-        "not_implies2" => {
-            if premises.len() == 1
-                && let SExpr::List(n) = unwrap_cl(premises[0])
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(imp) = &n[1]
-                && imp.len() == 3
-                && imp[0].as_atom() == Some("=>")
-                && is_negation_of(target, &imp[2])
-            {
-                return Ok(());
-            }
-            Err(invalid("`not_implies2` mismatch"))
-        }
-        "equiv1" | "equiv2" => {
-            if premises.len() == 1
-                && let SExpr::List(eq) = unwrap_cl(premises[0])
-                && eq.len() == 3
-                && eq[0].as_atom() == Some("=")
-                && lits.len() == 2
-            {
-                let ok1 = is_negation_of(&lits[0], &eq[1]) && lits[1] == eq[2];
-                let ok2 = lits[0] == eq[1] && is_negation_of(&lits[1], &eq[2]);
-                if (rule == "equiv1" && ok1) || (rule == "equiv2" && ok2) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`equiv1`/`equiv2` mismatch"))
-        }
-        "equiv_pos1" | "equiv_pos2" => {
-            if lits.len() == 3
-                && let SExpr::List(n) = &lits[0]
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(eq) = &n[1]
-                && eq.len() == 3
-                && eq[0].as_atom() == Some("=")
-            {
-                let ok1 = lits[1] == eq[1] && is_negation_of(&lits[2], &eq[2]);
-                let ok2 = is_negation_of(&lits[1], &eq[1]) && lits[2] == eq[2];
-                if (rule == "equiv_pos1" && ok1) || (rule == "equiv_pos2" && ok2) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`equiv_pos1`/`equiv_pos2` mismatch"))
-        }
-        "equiv_neg1" | "equiv_neg2" => {
-            if lits.len() == 3
-                && let SExpr::List(eq) = &lits[0]
-                && eq.len() == 3
-                && eq[0].as_atom() == Some("=")
-            {
-                let ok1 = is_negation_of(&lits[1], &eq[1]) && is_negation_of(&lits[2], &eq[2]);
-                let ok2 = lits[1] == eq[1] && lits[2] == eq[2];
-                if (rule == "equiv_neg1" && ok1) || (rule == "equiv_neg2" && ok2) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`equiv_neg1`/`equiv_neg2` mismatch"))
-        }
-        "not_equiv1" | "not_equiv2" => {
-            if premises.len() == 1
-                && let SExpr::List(n) = unwrap_cl(premises[0])
-                && n.len() == 2
-                && n[0].as_atom() == Some("not")
-                && let SExpr::List(eq) = &n[1]
-                && eq.len() == 3
-                && eq[0].as_atom() == Some("=")
-                && lits.len() == 2
-            {
-                let ok1 = lits[0] == eq[1] && lits[1] == eq[2];
-                let ok2 = is_negation_of(&lits[0], &eq[1]) && is_negation_of(&lits[1], &eq[2]);
-                if (rule == "not_equiv1" && ok1) || (rule == "not_equiv2" && ok2) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`not_equiv1`/`not_equiv2` mismatch"))
-        }
-        "contraction" | "reordering" | "duplicate_literals" => {
-            if premises.len() != 1 {
-                return Err(invalid(
-                    "`contraction`/`reordering`/`duplicate_literals` requires 1 premise",
-                ));
-            }
-            let plits = clause_literals(premises[0]);
-            if plits.iter().all(|l| lits.contains(l)) {
-                return Ok(());
-            }
-            Err(invalid(
-                "`contraction`/`reordering` dropped a non-duplicate literal",
-            ))
-        }
-        "tautology" => {
-            for (i, a) in lits.iter().enumerate() {
-                if lits[i + 1..].iter().any(|b| is_complementary(a, b)) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`tautology` clause lacks complementary literals"))
-        }
-        "poly_norm"
-        | "arith_poly_norm"
-        | "sum_simplify"
-        | "prod_simplify"
-        | "minus_simplify"
-        | "unary_minus_simplify" => verify_poly_eq(target, sig),
-        "comp_simplify" => verify_comp_simplify(target, sig),
-        "la_rw_eq" => verify_la_rw_eq(target, sig),
-        "bool_simplify" | "not_simplify" | "and_simplify" | "or_simplify" | "implies_simplify"
-        | "equiv_simplify" | "eq_simplify" | "nary_elim" => verify_bool_or_eq_simplify(target, sig),
-        "ac_simp"
-        | "all_simplify"
-        | "rare_rewrite"
-        | "dsl_rewrite"
-        | "evaluate"
-        | "arith_poly_norm_rel" => verify_semantic_rewrite(target, premises, sig),
-        "eq_resolve" => verify_eq_resolve(target, premises),
-        "eq_reflexive" => {
-            if lits.len() == 1
-                && let SExpr::List(xs) = &lits[0]
-                && xs.len() == 3
-                && xs[0].as_atom() == Some("=")
-                && xs[1] == xs[2]
-            {
-                return Ok(());
-            }
-            Err(invalid("`eq_reflexive` requires `(cl (= x x))`"))
-        }
-        "eq_transitive" => verify_eq_transitive(&lits),
-        "eq_congruent" => verify_eq_congruent(&lits),
-        "eq_congruent_pred" => verify_eq_congruent_pred(&lits),
-        "resolution" | "th_resolution" => verify_resolution(clause, premises, args),
+        "resolution" => verify_resolution(clause, premises, args),
         "la_generic" => verify_la_generic(clause, premises, args, sig),
-        "la_mult_pos" => verify_la_mult(target, true, sig),
-        "la_mult_neg" => verify_la_mult(target, false, sig),
-        "la_totality" => {
-            if lits.len() == 2
-                && let (SExpr::List(a), SExpr::List(b)) = (&lits[0], &lits[1])
-                && a.len() == 3
-                && b.len() == 3
-                && a[0].as_atom() == Some("<=")
-                && b[0].as_atom() == Some("<=")
-                && a[1] == b[2]
-                && a[2] == b[1]
-            {
-                return Ok(());
-            }
-            Err(invalid("`la_totality` requires `(cl (<= a b) (<= b a))`"))
-        }
-        "la_disequality" => {
-            if lits.len() == 3
-                && let SExpr::List(eq) = &lits[0]
-                && eq.len() == 3
-                && eq[0].as_atom() == Some("=")
-            {
-                let le1 = SExpr::List(vec![SExpr::Atom("<=".into()), eq[1].clone(), eq[2].clone()]);
-                let le2 = SExpr::List(vec![SExpr::Atom("<=".into()), eq[2].clone(), eq[1].clone()]);
-                if is_negation_of(&lits[1], &le1) && is_negation_of(&lits[2], &le2) {
-                    return Ok(());
-                }
-            }
-            Err(invalid("`la_disequality` clause invalid"))
-        }
         "bounds_elim" => verify_bounds_elim(clause, premises, args),
-        "pool_capacity" => verify_pool_capacity(clause, premises),
         other => Err(KernelError {
             reason: UnknownReason::CertificateInvalid,
             message: format!("undocumented Alethe rule `{other}` rejected by trout-kernel"),
@@ -1488,78 +847,7 @@ fn verify_rule(
     }
 }
 
-fn verify_trans(target: &SExpr, premises: &[&SExpr]) -> Result<(), KernelError> {
-    if premises.len() < 2 {
-        return Err(invalid("`trans` requires at least 2 equality premises"));
-    }
-    let SExpr::List(t) = target else {
-        return Err(invalid("`trans` target must be an equality"));
-    };
-    if t.len() != 3 || t[0].as_atom() != Some("=") {
-        return Err(invalid("`trans` target must be `(= a b)`"));
-    }
-    let mut cur: Option<&SExpr> = None;
-    let mut first_lhs: Option<&SExpr> = None;
-    for p in premises {
-        let SExpr::List(eq) = unwrap_cl(p) else {
-            return Err(invalid("`trans` premise must be an equality"));
-        };
-        if eq.len() != 3 || eq[0].as_atom() != Some("=") {
-            return Err(invalid("`trans` premise must be `(= x y)`"));
-        }
-        if let Some(prev_rhs) = cur {
-            if &eq[1] != prev_rhs {
-                return Err(invalid("`trans` equality chain mismatch"));
-            }
-            cur = Some(&eq[2]);
-        } else {
-            first_lhs = Some(&eq[1]);
-            cur = Some(&eq[2]);
-        }
-    }
-    if first_lhs == Some(&t[1]) && cur == Some(&t[2]) {
-        Ok(())
-    } else {
-        Err(invalid("`trans` endpoints do not match conclusion"))
-    }
-}
-
-fn verify_cong(target: &SExpr, premises: &[&SExpr]) -> Result<(), KernelError> {
-    let SExpr::List(t) = target else {
-        return Err(invalid("`cong` conclusion must be `(= (f ...) (f ...))`"));
-    };
-    if t.len() != 3 || t[0].as_atom() != Some("=") {
-        return Err(invalid("`cong` conclusion must be an equality"));
-    }
-    let (SExpr::List(lhs), SExpr::List(rhs)) = (&t[1], &t[2]) else {
-        return Err(invalid("`cong` sides must be function applications"));
-    };
-    if lhs.is_empty() || lhs.len() != rhs.len() || lhs[0] != rhs[0] {
-        return Err(invalid("`cong` function head or arity mismatch"));
-    }
-    let mut eq_pairs: Vec<(&SExpr, &SExpr)> = Vec::new();
-    for p in premises {
-        if let SExpr::List(eq) = unwrap_cl(p)
-            && eq.len() == 3
-            && eq[0].as_atom() == Some("=")
-        {
-            eq_pairs.push((&eq[1], &eq[2]));
-        }
-    }
-    for (a, b) in lhs[1..].iter().zip(rhs[1..].iter()) {
-        if a == b {
-            continue;
-        }
-        if !eq_pairs.iter().any(|(x, y)| *x == a && *y == b) {
-            return Err(invalid(
-                "`cong` missing equality premise for differing argument",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Multi-premise propositional / theory resolution (`resolution` / `th_resolution`).
+/// Multi-premise propositional resolution (`resolution`).
 /// Supports both explicit Alethe `:args (pivot polarity ...)` and implicit binary/chain pivoting.
 fn verify_resolution(
     clause: &SExpr,
@@ -1683,7 +971,7 @@ fn verify_la_generic(
         return Err(invalid("`la_generic` requires at least one inequality"));
     }
 
-    // If `:args` is omitted (possible in some cvc5 configurations), default weights to 1;
+    // If `:args` is omitted, default weights to 1;
     // otherwise length must match exactly.
     let weights: Vec<Rat> = if args.is_empty() {
         vec![Rat::from_int(1); target_ineqs.len()]
@@ -2017,815 +1305,6 @@ fn verify_bounds_elim(
     }
 }
 
-/// Verifies pool capacity discharge:
-/// Premise 0: `(pool_rem_ge rem needed)` (established precondition)
-/// Premise 1: `(not (pool_rem_ge rem needed))` (negated allocation obligation)
-fn verify_pool_capacity(clause: &SExpr, premises: &[&SExpr]) -> Result<(), KernelError> {
-    if !is_false_clause(clause) || premises.len() != 2 {
-        return Err(invalid(
-            "`pool_capacity` requires 2 complementary capacity premises",
-        ));
-    }
-    let p0 = unwrap_cl(premises[0]);
-    let p1 = unwrap_cl(premises[1]);
-    if is_negation_of(p1, p0) || is_negation_of(p0, p1) {
-        Ok(())
-    } else {
-        Err(invalid(
-            "`pool_capacity` premises do not complement each other",
-        ))
-    }
-}
-
-/// Exact multivariate rational polynomial `sum(coeff * prod(vars))` for sound `poly_norm` /
-/// `sum_simplify` / `prod_simplify` / `minus_simplify` / `ac_simp` verification.
-type Poly = BTreeMap<Vec<String>, Rat>;
-
-fn poly_add(a: &Poly, b: &Poly) -> Result<Poly, KernelError> {
-    let mut out = a.clone();
-    for (m, c) in b {
-        let cur = out.get(m).copied().unwrap_or(Rat::ZERO);
-        let sum = cur.add(*c)?;
-        if sum.is_zero() {
-            out.remove(m);
-        } else {
-            out.insert(m.clone(), sum);
-        }
-    }
-    Ok(out)
-}
-
-fn poly_neg(a: &Poly) -> Result<Poly, KernelError> {
-    let mut out = BTreeMap::new();
-    for (m, c) in a {
-        out.insert(m.clone(), c.neg()?);
-    }
-    Ok(out)
-}
-
-fn poly_sub(a: &Poly, b: &Poly) -> Result<Poly, KernelError> {
-    poly_add(a, &poly_neg(b)?)
-}
-
-fn poly_mul(a: &Poly, b: &Poly) -> Result<Poly, KernelError> {
-    let mut out: Poly = BTreeMap::new();
-    for (ma, ca) in a {
-        for (mb, cb) in b {
-            let mut m = Vec::with_capacity(ma.len() + mb.len());
-            m.extend(ma.iter().cloned());
-            m.extend(mb.iter().cloned());
-            m.sort();
-            let prod = ca.mul(*cb)?;
-            let cur = out.get(&m).copied().unwrap_or(Rat::ZERO);
-            let sum = cur.add(prod)?;
-            if sum.is_zero() {
-                out.remove(&m);
-            } else {
-                out.insert(m, sum);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Parses an `Int`/`Real` polynomial. Only numeric literals are constants, and only
-/// numeric-sorted symbols and applications are variables: `true`, `false` and any other
-/// non-numeric term are rejected.
-fn parse_poly(expr: &SExpr, sig: &Signature) -> Result<Poly, KernelError> {
-    match expr {
-        SExpr::Atom(s) => {
-            if literal_sort(s).is_some() {
-                let r = parse_rat_atom(s)?;
-                let mut p = BTreeMap::new();
-                if !r.is_zero() {
-                    p.insert(Vec::new(), r);
-                }
-                Ok(p)
-            } else {
-                require_numeric(expr, sig)?;
-                let mut p = BTreeMap::new();
-                p.insert(vec![s.clone()], Rat::from_int(1));
-                Ok(p)
-            }
-        }
-        SExpr::List(xs) if !xs.is_empty() => {
-            let op = xs[0].as_atom().unwrap_or("");
-            match op {
-                "+" => {
-                    let mut acc = BTreeMap::new();
-                    for sub in &xs[1..] {
-                        let sp = parse_poly(sub, sig)?;
-                        acc = poly_add(&acc, &sp)?;
-                    }
-                    Ok(acc)
-                }
-                "-" if xs.len() == 2 => poly_neg(&parse_poly(&xs[1], sig)?),
-                "-" if xs.len() >= 3 => {
-                    let mut acc = parse_poly(&xs[1], sig)?;
-                    for sub in &xs[2..] {
-                        let sp = parse_poly(sub, sig)?;
-                        acc = poly_sub(&acc, &sp)?;
-                    }
-                    Ok(acc)
-                }
-                "*" if xs.len() >= 2 => {
-                    let mut acc = parse_poly(&xs[1], sig)?;
-                    for sub in &xs[2..] {
-                        let sp = parse_poly(sub, sig)?;
-                        acc = poly_mul(&acc, &sp)?;
-                    }
-                    Ok(acc)
-                }
-                "/" if xs.len() == 3 => {
-                    let r = parse_rat(expr)?;
-                    let mut p = BTreeMap::new();
-                    if !r.is_zero() {
-                        p.insert(Vec::new(), r);
-                    }
-                    Ok(p)
-                }
-                "to_real" if xs.len() == 2 => parse_poly(&xs[1], sig),
-                _ => {
-                    require_numeric(expr, sig)?;
-                    let mut p = BTreeMap::new();
-                    p.insert(vec![expr.canonical()], Rat::from_int(1));
-                    Ok(p)
-                }
-            }
-        }
-        _ => Err(invalid("empty expression in polynomial parser")),
-    }
-}
-
-/// Sound polynomial identity verification: accepts `(= lhs rhs)` iff `poly(lhs) == poly(rhs)`.
-fn verify_poly_eq(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
-    let SExpr::List(xs) = target else {
-        return Err(invalid("polynomial rewrite must be `(= lhs rhs)`"));
-    };
-    if xs.len() != 3 || xs[0].as_atom() != Some("=") {
-        return Err(invalid("polynomial rewrite must be `(= lhs rhs)`"));
-    }
-    let lhs = parse_poly(&xs[1], sig)?;
-    let rhs = parse_poly(&xs[2], sig)?;
-    if lhs == rhs {
-        Ok(())
-    } else {
-        Err(invalid("polynomial sides are NOT algebraically equal"))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum NormComp {
-    Const(bool),
-    /// `poly <= 0`
-    LeZero(Poly),
-    /// `poly < 0`
-    LtZero(Poly),
-    /// `poly == 0`
-    EqZero(Poly),
-    /// `poly != 0`
-    NeZero(Poly),
-}
-
-fn normalize_comp(expr: &SExpr, sig: &Signature) -> Result<NormComp, KernelError> {
-    match expr {
-        SExpr::Atom(s) if s == "true" => Ok(NormComp::Const(true)),
-        SExpr::Atom(s) if s == "false" => Ok(NormComp::Const(false)),
-        SExpr::List(xs) if xs.len() == 2 && xs[0].as_atom() == Some("not") => {
-            match normalize_comp(&xs[1], sig)? {
-                NormComp::Const(b) => Ok(NormComp::Const(!b)),
-                NormComp::LeZero(p) => Ok(NormComp::LtZero(poly_neg(&p)?)),
-                NormComp::LtZero(p) => Ok(NormComp::LeZero(poly_neg(&p)?)),
-                NormComp::EqZero(p) => Ok(NormComp::NeZero(p)),
-                NormComp::NeZero(p) => Ok(NormComp::EqZero(p)),
-            }
-        }
-        SExpr::List(xs) if xs.len() == 3 => {
-            let op = xs[0].as_atom().unwrap_or("");
-            let diff = poly_sub(&parse_poly(&xs[1], sig)?, &parse_poly(&xs[2], sig)?)?;
-            let is_const = diff.keys().all(Vec::is_empty);
-            let cval = diff.get(&Vec::new()).copied().unwrap_or(Rat::ZERO);
-            match op {
-                "<=" => {
-                    if is_const {
-                        Ok(NormComp::Const(!cval.is_pos()))
-                    } else {
-                        Ok(NormComp::LeZero(diff))
-                    }
-                }
-                "<" => {
-                    if is_const {
-                        Ok(NormComp::Const(cval.is_neg()))
-                    } else {
-                        Ok(NormComp::LtZero(diff))
-                    }
-                }
-                ">=" => {
-                    if is_const {
-                        Ok(NormComp::Const(!cval.is_neg()))
-                    } else {
-                        Ok(NormComp::LeZero(poly_neg(&diff)?))
-                    }
-                }
-                ">" => {
-                    if is_const {
-                        Ok(NormComp::Const(cval.is_pos()))
-                    } else {
-                        Ok(NormComp::LtZero(poly_neg(&diff)?))
-                    }
-                }
-                "=" => {
-                    if is_const {
-                        Ok(NormComp::Const(cval.is_zero()))
-                    } else {
-                        Ok(NormComp::EqZero(diff))
-                    }
-                }
-                _ => Err(invalid(&format!("unsupported comparison operator `{op}`"))),
-            }
-        }
-        _ => Err(invalid("expected comparison expression in `comp_simplify`")),
-    }
-}
-
-fn poly_ratio(a: &Poly, b: &Poly) -> Result<Option<Rat>, KernelError> {
-    if a.is_empty() || b.is_empty() || a.len() != b.len() {
-        return Ok(None);
-    }
-    let Some((m0, ca0)) = a.iter().next() else {
-        return Ok(None);
-    };
-    let Some(cb0) = b.get(m0) else {
-        return Ok(None);
-    };
-    let k = ca0.div(*cb0)?;
-    for (m, ca) in a {
-        let Some(cb) = b.get(m) else {
-            return Ok(None);
-        };
-        if cb.mul(k)? != *ca {
-            return Ok(None);
-        }
-    }
-    Ok(Some(k))
-}
-
-fn comps_equivalent(l: &NormComp, r: &NormComp) -> Result<bool, KernelError> {
-    match (l, r) {
-        (NormComp::Const(a), NormComp::Const(b)) => Ok(a == b),
-        (NormComp::LeZero(a), NormComp::LeZero(b)) | (NormComp::LtZero(a), NormComp::LtZero(b)) => {
-            Ok(a == b || poly_ratio(a, b)?.is_some_and(Rat::is_pos))
-        }
-        (NormComp::EqZero(a), NormComp::EqZero(b)) | (NormComp::NeZero(a), NormComp::NeZero(b)) => {
-            Ok(a == b || poly_ratio(a, b)?.is_some_and(|k| !k.is_zero()))
-        }
-        _ => Ok(false),
-    }
-}
-
-/// Sound comparison equivalence verification: accepts `(= lhs rhs)` iff both sides normalize
-/// to the exact same canonical comparison relation (up to positive rational scalar factor for
-/// `<=`/`<`, or nonzero scalar factor for `=`/`!=`).
-fn verify_comp_simplify(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
-    let SExpr::List(xs) = target else {
-        return Err(invalid("`comp_simplify` requires `(= lhs rhs)`"));
-    };
-    if xs.len() != 3 || xs[0].as_atom() != Some("=") {
-        return Err(invalid("`comp_simplify` requires `(= lhs rhs)`"));
-    }
-    let l = normalize_comp(&xs[1], sig)?;
-    let r = normalize_comp(&xs[2], sig)?;
-    if comps_equivalent(&l, &r)? {
-        Ok(())
-    } else {
-        Err(invalid("`comp_simplify` sides are NOT equivalent"))
-    }
-}
-
-/// Sound `la_mult_pos` / `la_mult_neg`:
-/// Verifies `(=> (and (< c 0) (op1 a b)) (op2 (* c a) (* c b)))` (and `> c 0` for pos).
-fn verify_la_mult(target: &SExpr, is_pos: bool, sig: &Signature) -> Result<(), KernelError> {
-    let SExpr::List(imp) = target else {
-        return Err(invalid("`la_mult` requires `(=> (and cond rel1) rel2)`"));
-    };
-    if imp.len() != 3 || imp[0].as_atom() != Some("=>") {
-        return Err(invalid("`la_mult` requires implication `(=> ...)`"));
-    }
-    let SExpr::List(conj) = &imp[1] else {
-        return Err(invalid("`la_mult` antecedent must be `(and cond rel1)`"));
-    };
-    if conj.len() != 3 || conj[0].as_atom() != Some("and") {
-        return Err(invalid("`la_mult` antecedent must be `(and cond rel1)`"));
-    }
-    let SExpr::List(cond) = &conj[1] else {
-        return Err(invalid("`la_mult` sign condition must be a comparison"));
-    };
-    if cond.len() != 3 {
-        return Err(invalid("`la_mult` sign condition invalid"));
-    }
-    let c = match (is_pos, cond[0].as_atom()) {
-        (true, Some(">")) if parse_rat(&cond[2]).ok() == Some(Rat::ZERO) => parse_rat(&cond[1])?,
-        (true, Some("<")) if parse_rat(&cond[1]).ok() == Some(Rat::ZERO) => parse_rat(&cond[2])?,
-        (false, Some("<")) if parse_rat(&cond[2]).ok() == Some(Rat::ZERO) => parse_rat(&cond[1])?,
-        (false, Some(">")) if parse_rat(&cond[1]).ok() == Some(Rat::ZERO) => parse_rat(&cond[2])?,
-        _ => return Err(invalid("`la_mult` sign condition does not match rule sign")),
-    };
-    if (is_pos && !c.is_pos()) || (!is_pos && !c.is_neg()) {
-        return Err(invalid("`la_mult` constant sign check failed"));
-    }
-    let (SExpr::List(r1), SExpr::List(r2)) = (&conj[2], &imp[2]) else {
-        return Err(invalid("`la_mult` relations must be comparisons"));
-    };
-    if r1.len() != 3 || r2.len() != 3 {
-        return Err(invalid("`la_mult` relations must be binary"));
-    }
-    let op1 = r1[0].as_atom().unwrap_or("");
-    let op2 = r2[0].as_atom().unwrap_or("");
-    let op_ok = if is_pos {
-        matches!(op1, "<" | "<=" | ">" | ">=" | "=") && op1 == op2
-    } else {
-        matches!(
-            (op1, op2),
-            ("<", ">") | ("<=", ">=") | (">", "<") | (">=", "<=") | ("=", "=")
-        )
-    };
-    if !op_ok {
-        return Err(invalid("`la_mult` comparison direction mismatch"));
-    }
-    let p1 = poly_sub(&parse_poly(&r1[1], sig)?, &parse_poly(&r1[2], sig)?)?;
-    let p2 = poly_sub(&parse_poly(&r2[1], sig)?, &parse_poly(&r2[2], sig)?)?;
-    let mut scaled = BTreeMap::new();
-    for (m, coeff) in &p1 {
-        let v = coeff.mul(c)?;
-        if !v.is_zero() {
-            scaled.insert(m.clone(), v);
-        }
-    }
-    if p2 == scaled {
-        Ok(())
-    } else {
-        Err(invalid("`la_mult` scaled polynomials do not match"))
-    }
-}
-
-/// Sound `la_rw_eq`: verifies `(= (= a b) (and (<= a b) (<= b a)))` (and flipped `>=`/order forms).
-fn verify_la_rw_eq(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
-    let SExpr::List(xs) = target else {
-        return Err(invalid("`la_rw_eq` requires `(= lhs rhs)`"));
-    };
-    if xs.len() != 3 || xs[0].as_atom() != Some("=") {
-        return Err(invalid("`la_rw_eq` requires `(= lhs rhs)`"));
-    }
-    let check_pair = |eq_side: &SExpr, and_side: &SExpr| -> Result<bool, KernelError> {
-        let (SExpr::List(eq), SExpr::List(conj)) = (eq_side, and_side) else {
-            return Ok(false);
-        };
-        if eq.len() != 3
-            || eq[0].as_atom() != Some("=")
-            || conj.len() != 3
-            || conj[0].as_atom() != Some("and")
-        {
-            return Ok(false);
-        }
-        let le_ab = normalize_comp(
-            &SExpr::List(vec![SExpr::Atom("<=".into()), eq[1].clone(), eq[2].clone()]),
-            sig,
-        )?;
-        let le_ba = normalize_comp(
-            &SExpr::List(vec![SExpr::Atom("<=".into()), eq[2].clone(), eq[1].clone()]),
-            sig,
-        )?;
-        let c1 = normalize_comp(&conj[1], sig)?;
-        let c2 = normalize_comp(&conj[2], sig)?;
-        let direct = comps_equivalent(&c1, &le_ab)? && comps_equivalent(&c2, &le_ba)?;
-        let swapped = comps_equivalent(&c1, &le_ba)? && comps_equivalent(&c2, &le_ab)?;
-        Ok(direct || swapped)
-    };
-    if check_pair(&xs[1], &xs[2]).unwrap_or(false) || check_pair(&xs[2], &xs[1]).unwrap_or(false) {
-        Ok(())
-    } else {
-        Err(invalid("`la_rw_eq` equivalence mismatch"))
-    }
-}
-
-/// Sound semantic rewrite verifier for `rare_rewrite`, `dsl_rewrite`, `evaluate`, `ac_simp`,
-/// `all_simplify`, and `arith_poly_norm_rel`. Never trusts the rewrite rule name — independently
-/// proves algebraic, comparison, or propositional equivalence (optionally using equality premises).
-fn verify_semantic_rewrite(
-    target: &SExpr,
-    premises: &[&SExpr],
-    sig: &Signature,
-) -> Result<(), KernelError> {
-    let check_uncond = |eq_expr: &SExpr| -> Result<(), KernelError> {
-        if let SExpr::List(xs) = eq_expr
-            && xs.len() == 3
-            && xs[0].as_atom() == Some("=")
-            && xs[1] == xs[2]
-        {
-            return Ok(());
-        }
-        verify_poly_eq(eq_expr, sig)
-            .or_else(|_| verify_comp_simplify(eq_expr, sig))
-            .or_else(|_| verify_la_rw_eq(eq_expr, sig))
-            .or_else(|_| verify_bool_or_eq_simplify(eq_expr, sig))
-    };
-
-    if check_uncond(target).is_ok() {
-        return Ok(());
-    }
-
-    if !premises.is_empty()
-        && let SExpr::List(xs) = target
-        && xs.len() == 3
-        && xs[0].as_atom() == Some("=")
-    {
-        let mut eqs: Vec<(&SExpr, &SExpr)> = Vec::new();
-        for p in premises {
-            if let SExpr::List(peq) = unwrap_cl(p)
-                && peq.len() == 3
-                && peq[0].as_atom() == Some("=")
-            {
-                eqs.push((&peq[1], &peq[2]));
-            }
-        }
-        if !eqs.is_empty() {
-            let mut fwd = xs[1].clone();
-            let mut bwd = xs[1].clone();
-            for (u, v) in &eqs {
-                fwd = subst_sexpr(&fwd, u, v);
-                bwd = subst_sexpr(&bwd, v, u);
-            }
-            let cand_fwd = SExpr::List(vec![SExpr::Atom("=".into()), fwd, xs[2].clone()]);
-            let cand_bwd = SExpr::List(vec![SExpr::Atom("=".into()), bwd, xs[2].clone()]);
-            if check_uncond(&cand_fwd).is_ok() || check_uncond(&cand_bwd).is_ok() {
-                return Ok(());
-            }
-        }
-    }
-
-    Err(invalid(
-        "semantic rewrite could not be independently verified by trout-kernel",
-    ))
-}
-
-fn subst_sexpr(expr: &SExpr, from: &SExpr, to: &SExpr) -> SExpr {
-    if expr == from {
-        return to.clone();
-    }
-    match expr {
-        SExpr::Atom(_) => expr.clone(),
-        SExpr::List(xs) => SExpr::List(xs.iter().map(|x| subst_sexpr(x, from, to)).collect()),
-    }
-}
-
-fn verify_eq_resolve(target: &SExpr, premises: &[&SExpr]) -> Result<(), KernelError> {
-    if premises.len() != 2 {
-        return Err(invalid("`eq_resolve` requires exactly 2 premises"));
-    }
-    let p0 = unwrap_cl(premises[0]);
-    let p1 = unwrap_cl(premises[1]);
-    let check = |a: &SExpr, eq: &SExpr| -> bool {
-        if let SExpr::List(xs) = eq
-            && xs.len() == 3
-            && xs[0].as_atom() == Some("=")
-            && &xs[1] == a
-            && &xs[2] == target
-        {
-            return true;
-        }
-        false
-    };
-    if check(p0, p1) || check(p1, p0) {
-        Ok(())
-    } else {
-        Err(invalid("`eq_resolve` premises do not derive conclusion"))
-    }
-}
-
-fn verify_eq_transitive(lits: &[SExpr]) -> Result<(), KernelError> {
-    let Some(last) = lits.last() else {
-        return Err(invalid("`eq_transitive` empty clause"));
-    };
-    let SExpr::List(goal) = last else {
-        return Err(invalid("`eq_transitive` goal must be `(= a b)`"));
-    };
-    if goal.len() != 3 || goal[0].as_atom() != Some("=") {
-        return Err(invalid("`eq_transitive` goal must be `(= a b)`"));
-    }
-    let mut edges: Vec<(&SExpr, &SExpr)> = Vec::new();
-    for lit in &lits[..lits.len() - 1] {
-        if let SExpr::List(n) = lit
-            && n.len() == 2
-            && n[0].as_atom() == Some("not")
-            && let SExpr::List(eq) = &n[1]
-            && eq.len() == 3
-            && eq[0].as_atom() == Some("=")
-        {
-            edges.push((&eq[1], &eq[2]));
-        }
-    }
-    let mut visited: Vec<&SExpr> = vec![&goal[1]];
-    let mut frontier: Vec<&SExpr> = vec![&goal[1]];
-    while let Some(cur) = frontier.pop() {
-        if cur == &goal[2] {
-            return Ok(());
-        }
-        for &(a, b) in &edges {
-            if a == cur && !visited.contains(&b) {
-                visited.push(b);
-                frontier.push(b);
-            } else if b == cur && !visited.contains(&a) {
-                visited.push(a);
-                frontier.push(a);
-            }
-        }
-    }
-    Err(invalid("`eq_transitive` endpoints are not connected"))
-}
-
-fn verify_eq_congruent(lits: &[SExpr]) -> Result<(), KernelError> {
-    let Some(last) = lits.last() else {
-        return Err(invalid("`eq_congruent` empty clause"));
-    };
-    let SExpr::List(goal) = last else {
-        return Err(invalid("`eq_congruent` goal must be `(= (f ...) (f ...))`"));
-    };
-    if goal.len() != 3 || goal[0].as_atom() != Some("=") {
-        return Err(invalid("`eq_congruent` goal must be equality"));
-    }
-    let (SExpr::List(lhs), SExpr::List(rhs)) = (&goal[1], &goal[2]) else {
-        return Err(invalid("`eq_congruent` sides must be applications"));
-    };
-    if lhs.is_empty() || lhs.len() != rhs.len() || lhs[0] != rhs[0] {
-        return Err(invalid("`eq_congruent` head/arity mismatch"));
-    }
-    let mut eqs: Vec<(&SExpr, &SExpr)> = Vec::new();
-    for lit in &lits[..lits.len() - 1] {
-        if let SExpr::List(n) = lit
-            && n.len() == 2
-            && n[0].as_atom() == Some("not")
-            && let SExpr::List(eq) = &n[1]
-            && eq.len() == 3
-            && eq[0].as_atom() == Some("=")
-        {
-            eqs.push((&eq[1], &eq[2]));
-        }
-    }
-    for (a, b) in lhs[1..].iter().zip(rhs[1..].iter()) {
-        if a == b {
-            continue;
-        }
-        if !eqs
-            .iter()
-            .any(|(x, y)| (*x == a && *y == b) || (*x == b && *y == a))
-        {
-            return Err(invalid("`eq_congruent` missing argument equality literal"));
-        }
-    }
-    Ok(())
-}
-
-fn verify_eq_congruent_pred(lits: &[SExpr]) -> Result<(), KernelError> {
-    if lits.len() < 3 {
-        return Err(invalid("`eq_congruent_pred` requires >= 3 literals"));
-    }
-    let p_a = &lits[lits.len() - 2];
-    let p_b = &lits[lits.len() - 1];
-    let (app1, app2) = if let SExpr::List(na) = p_a
-        && na.len() == 2
-        && na[0].as_atom() == Some("not")
-    {
-        (&na[1], p_b)
-    } else if let SExpr::List(nb) = p_b
-        && nb.len() == 2
-        && nb[0].as_atom() == Some("not")
-    {
-        (p_a, &nb[1])
-    } else {
-        return Err(invalid(
-            "`eq_congruent_pred` requires opposite-polarity predicate applications",
-        ));
-    };
-    let (SExpr::List(lhs), SExpr::List(rhs)) = (app1, app2) else {
-        return Err(invalid("`eq_congruent_pred` predicate must be application"));
-    };
-    if lhs.is_empty() || lhs.len() != rhs.len() || lhs[0] != rhs[0] {
-        return Err(invalid("`eq_congruent_pred` predicate head/arity mismatch"));
-    }
-    let mut eqs: Vec<(&SExpr, &SExpr)> = Vec::new();
-    for lit in &lits[..lits.len() - 2] {
-        if let SExpr::List(n) = lit
-            && n.len() == 2
-            && n[0].as_atom() == Some("not")
-            && let SExpr::List(eq) = &n[1]
-            && eq.len() == 3
-            && eq[0].as_atom() == Some("=")
-        {
-            eqs.push((&eq[1], &eq[2]));
-        }
-    }
-    for (a, b) in lhs[1..].iter().zip(rhs[1..].iter()) {
-        if a == b {
-            continue;
-        }
-        if !eqs
-            .iter()
-            .any(|(x, y)| (*x == a && *y == b) || (*x == b && *y == a))
-        {
-            return Err(invalid(
-                "`eq_congruent_pred` missing argument equality literal",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Exact truth-table equivalence checker for propositional/equality rewrites (`<= 6` atoms).
-fn verify_bool_or_eq_simplify(target: &SExpr, sig: &Signature) -> Result<(), KernelError> {
-    let SExpr::List(xs) = target else {
-        return Err(invalid("boolean/eq simplify requires `(= lhs rhs)`"));
-    };
-    if xs.len() != 3 || xs[0].as_atom() != Some("=") {
-        return Err(invalid("boolean/eq simplify requires `(= lhs rhs)`"));
-    }
-    // Reflexive equality simplification: `(= (= x x) true)`
-    if let SExpr::List(eq) = &xs[1]
-        && eq.len() == 3
-        && eq[0].as_atom() == Some("=")
-        && eq[1] == eq[2]
-        && xs[2].as_atom() == Some("true")
-    {
-        return Ok(());
-    }
-    // Distinct constant equality simplification: `(= (= 1 2) false)`
-    if let SExpr::List(eq) = &xs[1]
-        && eq.len() == 3
-        && eq[0].as_atom() == Some("=")
-        && let (Ok(r1), Ok(r2)) = (parse_rat(&eq[1]), parse_rat(&eq[2]))
-        && xs[2].as_atom() == Some(if r1 == r2 { "true" } else { "false" })
-    {
-        return Ok(());
-    }
-    // Symmetric equality: `(= (= a b) (= b a))`
-    if let (SExpr::List(e1), SExpr::List(e2)) = (&xs[1], &xs[2])
-        && e1.len() == 3
-        && e2.len() == 3
-        && e1[0].as_atom() == Some("=")
-        && e2[0].as_atom() == Some("=")
-        && e1[1] == e2[2]
-        && e1[2] == e2[1]
-    {
-        return Ok(());
-    }
-    // Trivial `ite` simplification: `(= (ite true t e) t)`, `(= (ite false t e) e)`, `(= (ite c t t) t)`
-    if let SExpr::List(ite) = &xs[1]
-        && ite.len() == 4
-        && ite[0].as_atom() == Some("ite")
-        && ((ite[1].as_atom() == Some("true") && ite[2] == xs[2])
-            || (ite[1].as_atom() == Some("false") && ite[3] == xs[2])
-            || (ite[2] == ite[3] && ite[2] == xs[2]))
-    {
-        return Ok(());
-    }
-    // General truth-table equivalence over atomic subformulas (max 6 atoms => 64 rows)
-    let mut atoms: Vec<SExpr> = Vec::new();
-    collect_bool_atoms(&xs[1], &mut atoms, sig)?;
-    collect_bool_atoms(&xs[2], &mut atoms, sig)?;
-    if atoms.len() > 6 {
-        return Err(invalid(
-            "boolean simplify exceeds kernel 6-atom truth-table bound",
-        ));
-    }
-    let rows = 1usize << atoms.len();
-    for mask in 0..rows {
-        let lv = eval_bool_formula(&xs[1], &atoms, mask)?;
-        let rv = eval_bool_formula(&xs[2], &atoms, mask)?;
-        if lv != rv {
-            return Err(invalid(
-                "boolean simplify sides are NOT tautologically equal",
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Collects the atoms of a Boolean formula for the truth table. Every atom must be a
-/// `Bool`-sorted term.
-fn collect_bool_atoms(
-    expr: &SExpr,
-    atoms: &mut Vec<SExpr>,
-    sig: &Signature,
-) -> Result<(), KernelError> {
-    match expr {
-        SExpr::Atom(s) if s == "true" || s == "false" => {}
-        SExpr::List(xs) if !xs.is_empty() => match xs[0].as_atom() {
-            Some("not" | "and" | "or" | "=>" | "xor") => {
-                for sub in &xs[1..] {
-                    collect_bool_atoms(sub, atoms, sig)?;
-                }
-            }
-            Some("=") if xs.len() == 3 => {
-                // Only recurse into `=` if at least one side is boolean connective/const
-                let is_bool_side = |e: &SExpr| match e {
-                    SExpr::Atom(s) => s == "true" || s == "false",
-                    SExpr::List(l) => matches!(
-                        l.first().and_then(SExpr::as_atom),
-                        Some("not" | "and" | "or" | "=>" | "xor")
-                    ),
-                };
-                if is_bool_side(&xs[1]) || is_bool_side(&xs[2]) {
-                    collect_bool_atoms(&xs[1], atoms, sig)?;
-                    collect_bool_atoms(&xs[2], atoms, sig)?;
-                } else {
-                    push_bool_atom(expr, atoms, sig)?;
-                }
-            }
-            _ => push_bool_atom(expr, atoms, sig)?,
-        },
-        _ => push_bool_atom(expr, atoms, sig)?,
-    }
-    Ok(())
-}
-
-fn push_bool_atom(
-    expr: &SExpr,
-    atoms: &mut Vec<SExpr>,
-    sig: &Signature,
-) -> Result<(), KernelError> {
-    if sort_of(expr, sig)? != Sort::Bool {
-        return Err(invalid(&format!(
-            "truth-table atom `{}` is not Bool",
-            expr.canonical()
-        )));
-    }
-    if !atoms.contains(expr) {
-        atoms.push(expr.clone());
-    }
-    Ok(())
-}
-
-fn eval_bool_formula(expr: &SExpr, atoms: &[SExpr], mask: usize) -> Result<bool, KernelError> {
-    if let Some(pos) = atoms.iter().position(|a| a == expr) {
-        return Ok(((mask >> pos) & 1) != 0);
-    }
-    match expr {
-        SExpr::Atom(s) if s == "true" => Ok(true),
-        SExpr::Atom(s) if s == "false" => Ok(false),
-        SExpr::List(xs) if !xs.is_empty() => match xs[0].as_atom() {
-            Some("not") if xs.len() == 2 => Ok(!eval_bool_formula(&xs[1], atoms, mask)?),
-            Some("and") => {
-                for sub in &xs[1..] {
-                    if !eval_bool_formula(sub, atoms, mask)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            Some("or") => {
-                for sub in &xs[1..] {
-                    if eval_bool_formula(sub, atoms, mask)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            Some("=>") if xs.len() == 3 => {
-                let a = eval_bool_formula(&xs[1], atoms, mask)?;
-                let b = eval_bool_formula(&xs[2], atoms, mask)?;
-                Ok(!a || b)
-            }
-            Some("xor") if xs.len() == 3 => {
-                let a = eval_bool_formula(&xs[1], atoms, mask)?;
-                let b = eval_bool_formula(&xs[2], atoms, mask)?;
-                Ok(a ^ b)
-            }
-            Some("=") if xs.len() == 3 => {
-                let a = eval_bool_formula(&xs[1], atoms, mask)?;
-                let b = eval_bool_formula(&xs[2], atoms, mask)?;
-                Ok(a == b)
-            }
-            _ => Err(invalid("non-boolean formula in bool_simplify")),
-        },
-        _ => Err(invalid("unexpected atom in bool_simplify")),
-    }
-}
-
-/// Reads an integer numeral; only atoms [`literal_sort`] classifies as `Int` are numerals.
-fn parse_i128(sexpr: &SExpr) -> Result<i128, KernelError> {
-    match sexpr {
-        SExpr::Atom(s) if literal_sort(s) == Some(Sort::Int) => s
-            .parse::<i128>()
-            .map_err(|_| invalid(&format!("integer atom out of range: `{s}`"))),
-        SExpr::Atom(s) => Err(invalid(&format!("expected integer atom, found `{s}`"))),
-        SExpr::List(xs) if xs.len() == 2 && xs[0].as_atom() == Some("-") => {
-            let n = parse_i128(&xs[1])?;
-            n.checked_neg()
-                .ok_or_else(|| invalid("integer negation overflow"))
-        }
-        _ => Err(invalid("expected integer S-expression")),
-    }
-}
-
 /// Reads an integer numeral into exact 256-bit signed precision.
 fn parse_i256(sexpr: &SExpr) -> Result<I256, KernelError> {
     match sexpr {
@@ -2961,7 +1440,6 @@ mod tests {
         let sig = sig();
         for ok in ["x", "(+ x 1)", "(* 2 x)", "-3", "3/2", "(ite p x 0)"] {
             assert!(parse_linear_term(&term(ok), &sig).is_ok(), "{ok}");
-            assert!(parse_poly(&term(ok), &sig).is_ok(), "{ok}");
         }
         for bad in [
             "p",
@@ -2973,22 +1451,18 @@ mod tests {
             "(ite p p p)",
         ] {
             assert!(parse_linear_term(&term(bad), &sig).is_err(), "{bad}");
-            assert!(parse_poly(&term(bad), &sig).is_err(), "{bad}");
         }
         assert!(parse_linear_rel(&term("(= p true)"), &sig).is_err());
-        assert!(normalize_comp(&term("(= p true)"), &sig).is_err());
         // A numeral too large for the kernel is an error, never a variable.
         // A declarable symbol that `i128::from_str` would read is never a number.
         for plus in ["+5", "+1.5", "1/+2", ".5", "-.5"] {
             assert!(parse_rat(&term(plus)).is_err(), "{plus}");
-            assert!(parse_i128(&term(plus)).is_err(), "{plus}");
+            assert!(parse_i256(&term(plus)).is_err(), "{plus}");
             assert!(parse_linear_term(&term(&format!("(/ {plus} 1)")), &sig).is_err());
-            assert!(parse_poly(&term(&format!("(/ {plus} 1)")), &sig).is_err());
         }
         let huge =
             "1000000000000000000000000000000000000000000000000000000000000000000000000000000";
         assert!(parse_linear_term(&term(huge), &sig).is_err());
-        assert!(parse_poly(&term(huge), &sig).is_err());
     }
 
     #[test]
@@ -3033,20 +1507,9 @@ mod tests {
         let r_max = parse_rat(&term("340282366920938463463374607431768211455")).unwrap();
         assert!(r_min.neg().unwrap().is_pos());
         assert!(r_max.add(r_min).unwrap().is_pos());
-        assert!(r_max.div(Rat::from_int(3)).is_ok());
         assert_eq!(
             parse_i256(&term("340282366920938463463374607431768211455")).unwrap(),
             max_u128
         );
-    }
-
-    #[test]
-    fn truth_table_atoms_must_be_bool() {
-        let sig = sig();
-        let mut atoms = Vec::new();
-        assert!(collect_bool_atoms(&term("(and p (<= x 0))"), &mut atoms, &sig).is_ok());
-        assert_eq!(atoms, vec![term("p"), term("(<= x 0)")]);
-        assert!(collect_bool_atoms(&term("(and p 0)"), &mut Vec::new(), &sig).is_err());
-        assert!(collect_bool_atoms(&term("(or x p)"), &mut Vec::new(), &sig).is_err());
     }
 }

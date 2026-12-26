@@ -30,21 +30,6 @@ pub struct DbMetrics {
     pub layout_cache_hits: usize,
 }
 
-/// The package directories whose shipped `proofs/*.alethe` the bundle checker may read.
-///
-/// Registry packages are never included: their local verification is authoritative and
-/// their shipped proofs (and anything planted in their source-cache directory) are never
-/// used to discharge an obligation.
-pub fn bundle_package_roots(
-    packages: &BTreeMap<String, trout_check::pkg::ResolvedPackage>,
-) -> BTreeMap<String, PathBuf> {
-    packages
-        .iter()
-        .filter(|(_, pkg)| pkg.registry.is_none())
-        .map(|(name, pkg)| (name.clone(), pkg.root_dir.clone()))
-        .collect()
-}
-
 #[derive(Debug, Default)]
 pub struct TroutDb {
     sources: BTreeMap<String, String>,
@@ -56,7 +41,6 @@ pub struct TroutDb {
     pub policy: VerifierPolicy,
     pub trust_modules: Vec<String>,
     pub package_policy: PackagePolicy,
-    pub package_roots: BTreeMap<String, PathBuf>,
     pub metrics: DbMetrics,
 }
 
@@ -141,7 +125,6 @@ impl TroutDb {
         self.policy = proj.manifest.verifier_policy();
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
-        self.package_roots = bundle_package_roots(&proj.packages);
         self.parsed.clear();
         self.sources.clear();
         self.source_roots.clear();
@@ -412,7 +395,9 @@ impl TroutDb {
         // verdict may have lent a callee contract that no longer applies. v8: an entry keeps
         // its obligations with their evidence, and a symbol with a bundle-proven obligation
         // is never stored; a v7 entry has no obligations and may hold a bundled verdict.
-        h.update(b"trout-sym-proof-v8\0");
+        // v9: Tier 1 is gone, so an entry's obligations carry no evidence column and only
+        // Tier 0 verdicts are stored.
+        h.update(b"trout-sym-proof-v9\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());
@@ -486,7 +471,6 @@ impl TroutDb {
         let obligations = String::from_utf8(decode_hex(&obligations_hex)?).ok()?;
         let tier = match tier_s.as_str() {
             "tier0_builtin" => ProofTier::Tier0Builtin,
-            "tier1_alethe_kernel" => ProofTier::Tier1AletheKernel,
             _ => return None,
         };
         Some((
@@ -638,12 +622,12 @@ mod tests {
     use super::*;
     use trout_kernel::ProofTier;
 
-    /// The proof cache key is versioned `trout-sym-proof-v8`: verdicts under older keys
+    /// The proof cache key is versioned `trout-sym-proof-v9`: verdicts under older keys
     /// (see `symbol_disk_key`) are never reused.
     #[test]
-    fn symbol_disk_key_is_versioned_v8() {
+    fn symbol_disk_key_is_versioned_v9() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v8\0");
+        h.update(b"trout-sym-proof-v9\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0sym\0spec\0ws");
         assert_eq!(
@@ -899,7 +883,7 @@ mod tests {
             db1.set_file("clamp.tr", src).unwrap();
             let p = db1.query_proof("clamp", src, &[], || ProofStatus::Proven {
                 cert_hash: "sha256:abc123".into(),
-                tier: ProofTier::Tier1AletheKernel,
+                tier: ProofTier::Tier0Builtin,
                 cache_key: "sha256:ck1".into(),
             });
             assert_eq!(db1.metrics.proof_cache_misses, 1);
@@ -960,7 +944,7 @@ mod tests {
                 recomputed_proof = true;
                 ProofStatus::Proven {
                     cert_hash: "sha256:fresh".into(),
-                    tier: ProofTier::Tier1AletheKernel,
+                    tier: ProofTier::Tier0Builtin,
                     cache_key: "sha256:ck2".into(),
                 }
             });

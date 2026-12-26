@@ -6,7 +6,7 @@
 //! application must match the sorts of its operator. Rule checkers may then rely on it: a
 //! Boolean rule only sees Boolean formulas, and arithmetic only sees `Int`/`Real` terms.
 //!
-//! Sort rules (SMT-LIB core and arithmetic, as cvc5 prints them):
+//! Sort rules (SMT-LIB core and arithmetic):
 //! - `true`, `false`: `Bool`. Numerals `n` / `-n`: `Int`. Decimals `n.m` and rationals `n/d`
 //!   (optionally `-`-prefixed): `Real`. Any other atom must be a declared constant.
 //! - `not`: one `Bool`. `and`, `or`, `xor`, `=>`: two or more `Bool`s. All give `Bool`.
@@ -147,7 +147,7 @@ pub(crate) fn check_clause_sorts(clause: &SExpr, sig: &Signature) -> Result<(), 
 }
 
 /// Requires a step's `:args` entry to be a well-sorted term of any sort, or a string
-/// literal (cvc5 names rewrite rules with one; no rule checker reads it).
+/// literal (no rule checker reads it).
 pub(crate) fn check_arg_sorts(arg: &SExpr, sig: &Signature) -> Result<(), KernelError> {
     if let SExpr::Atom(s) = arg
         && s.len() >= 2
@@ -173,7 +173,7 @@ pub(crate) fn require_numeric(term: &SExpr, sig: &Signature) -> Result<(), Kerne
 }
 
 /// The sort of a well-sorted term; an error naming the first ill-sorted subterm otherwise.
-pub(crate) fn sort_of(term: &SExpr, sig: &Signature) -> Result<Sort, KernelError> {
+fn sort_of(term: &SExpr, sig: &Signature) -> Result<Sort, KernelError> {
     match term {
         SExpr::Atom(s) => match s.as_str() {
             "true" | "false" => Ok(Sort::Bool),

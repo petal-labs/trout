@@ -342,7 +342,6 @@ Strict verification covers all 40 shipped modules. The regression test in `crate
 | Symbols with proven obligations | 34 | 76 |
 | Symbols with zero obligations | 461 | 1588 |
 | Proven obligations | 71 | 229 |
-| Tier 0 / Tier 1 obligations | 71 / 0 | 229 / 0 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |
 
 For example, `slice::find` proves that a successful index is in bounds and contains the key. `bytes::compare` proves its result is in `[-1, 1]` and a zero result implies equal lengths. `clock::difference` proves the nonnegative millisecond count stored by `saturating_sub`. The JSON container length accessors similarly wrap the proven scalar from `count_entries` in `Some`.
