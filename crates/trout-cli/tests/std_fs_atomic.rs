@@ -124,6 +124,90 @@ fn temporary_files_cannot_be_forged_or_reused_after_consumption() {
 }
 
 #[test]
+#[cfg(unix)]
+fn file_lock_contention_scatter_gather_and_scoped_mapping() {
+    let dir = project(include_str!("fixtures/mapped_file.tr"));
+    let resolved = trout_check::resolve_project(&dir).unwrap();
+    let files: Vec<_> = resolved.files.into_iter().map(|(_, _, f)| f).collect();
+    let mir = lower_to_mir("mapped_file", &files, &Default::default()).unwrap();
+    let mut sim = SimRuntime::seeded(117);
+    let result =
+        run_mir_fn_with_files(&mir, "trout_main", &[], 2_000_000, sim.files_mut()).unwrap();
+    assert_eq!(result.ret_i64, 0);
+    assert_eq!(sim.files_mut().active(), 0);
+    let cli = env!("CARGO_BIN_EXE_trout");
+    let mut traces = Vec::new();
+    for backend in ["cranelift", "llvm"] {
+        let native = NativeScratch::create().unwrap();
+        for action in ["build", "test"] {
+            let mut cmd = Command::new(cli);
+            cmd.current_dir(&*dir).args([action, "--backend", backend]);
+            if backend == "llvm" {
+                cmd.arg("--release");
+            }
+            if action == "build" {
+                cmd.args(["--bin", "-o"]).arg(native.join("client"));
+            } else {
+                cmd.args(["--trace", "--seed", "117"]);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{action} {backend}: {out:?}");
+            if action == "build" {
+                let out = Command::new(native.join("client"))
+                    .current_dir(&*native)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+            } else {
+                let lines: Vec<_> = String::from_utf8(out.stdout)
+                    .unwrap()
+                    .lines()
+                    .filter(|s| s.trim_start().starts_with("0 "))
+                    .map(str::to_owned)
+                    .collect();
+                for event in [
+                    "fs.lock",
+                    "fs.writev",
+                    "fs.readv",
+                    "fs.mmap.open",
+                    "fs.mmap.close",
+                ] {
+                    assert!(lines.iter().any(|s| s.contains(event)), "missing {event}");
+                }
+                traces.push(lines);
+            }
+        }
+    }
+    assert_eq!(traces[0], traces[1]);
+}
+
+#[test]
+fn wasi_file_reports_unsupported_mapping_locks_and_vectors() {
+    let target = TargetProfile::WASM32_WASIP1;
+    if !wasm_support::available(target) || !wasm_support::runtime_available(target) {
+        return;
+    }
+    let dir = project(
+        r#"use std::fs
+use std::io
+pub fn main() -> i64 ! FS, Mem {
+    pool p = StackPool::fixed(64)
+    let mut f = match fs::open(mut p, "main.tr") { Ok(v) => v, _ => return 1 }
+    match f.try_lock(fs::Shared) { Err(fs::Unsupported) => {}, _ => return 2 }
+    match fs::mmap_readonly(mut p, f) { Err(fs::Unsupported) => {}, _ => return 3 }
+    let buf = match Bytes::try_alloc(mut p, 1, 0) { Ok(v) => v, _ => return 4 }
+    match f.write_vectored2(buf, buf) { Err(e) => if e.kind() == io::Unsupported { 0 } else { 5 }, _ => 6 }
+}"#,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .current_dir(&*dir)
+        .args(["run", "--target", target.triple])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[test]
 fn wasm_temporary_files_and_wasi_simulation() {
     let cli = env!("CARGO_BIN_EXE_trout");
     let source = r#"use std::fs

@@ -264,6 +264,13 @@ pub enum MirStmt {
         idx: MirOperand,
         val: MirOperand,
     },
+    /// Run two monomorphized workers with disjoint, caller-owned argument/result frames.
+    ThreadPair {
+        dst: String,
+        workers: [String; 2],
+        frames: [String; 2],
+        words: [usize; 2],
+    },
     /// General direct function call supporting scalars, aggregates (via `PtrI64`), and recursion.
     Call {
         dst: Option<String>,

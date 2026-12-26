@@ -1,0 +1,412 @@
+use std::net
+
+use std::fs
+
+use std::io
+
+pub struct LoopbackDelivery {
+    pub v4: bool,
+    pub v6: bool,
+    pub v6_loop_disabled: bool,
+}
+
+struct FixtureError {
+    operation: Str,
+    cause: net::NetError,
+}
+
+fn checked[T](operation: Str, result: Result[T, net::NetError]) -> Result[T, FixtureError] {
+    match result {
+        Ok(value) => Ok(value),
+        Err(e) => Err(FixtureError { operation: operation, cause: e }),
+    }
+}
+
+fn error_name(e: net::NetError) -> Str {
+    match e {
+        net::TimedOut => "TimedOut",
+        net::ConnectionRefused => "ConnectionRefused",
+        net::ConnectionReset => "ConnectionReset",
+        net::BrokenPipe => "BrokenPipe",
+        net::AddrInUse => "AddrInUse",
+        net::AddrNotAvailable => "AddrNotAvailable",
+        net::PermissionDenied => "PermissionDenied",
+        net::InvalidInput => "InvalidInput",
+        net::Unsupported => "Unsupported",
+        net::NetPoolFull => "NetPoolFull",
+        net::Failed => "Failed",
+    }
+}
+
+fn abandon() -> Result[bool, FixtureError] ! Net {
+    pool p = StackPool::fixed(16)
+    let l = checked("Unix listen", net::unix_listen(mut p, "channel.sock"))?
+    Ok(true)
+}
+
+fn echo(vectors: bool) -> Result[i64, FixtureError] ! Net, Async {
+    pool p = StackPool::fixed(512)
+    let _ = abandon()?
+    let mut l = checked("Unix listen", net::unix_listen(mut p, "channel.sock"))?
+    match net::unix_listen(mut p, "./channel.sock") {
+        Err(net::AddrInUse) => {
+        },
+        _ => return Ok(1),
+    }
+    let mut a = checked("Unix connect", net::unix_connect(mut p, "./channel.sock", 1000).await)?
+    let mut b = checked("Unix accept", l.accept(mut p, 1000).await)?
+    if !l.close() {
+        return Ok(9)
+    }
+    let msg = match Bytes::from_str(mut p, "trout") {
+        Ok(x) => x,
+        Err(_) => return Ok(2),
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(x) => x,
+        Err(_) => return Ok(3),
+    }
+    let mut left = match Bytes::try_alloc(mut p, 3, 0) {
+        Ok(x) => x,
+        Err(_) => return Ok(12),
+    }
+    let mut right = match Bytes::try_alloc(mut p, 7, 0) {
+        Ok(x) => x,
+        Err(_) => return Ok(12),
+    }
+    if vectors {
+        match a.write_vectored2(msg, msg).await {
+            Ok(10) => {
+            },
+            _ => return Ok(13),
+        }
+        match b.read_vectored2(mut left, mut right).await {
+            Ok(10) => {
+            },
+            _ => return Ok(14),
+        }
+        if core::octet(left, 2) != 111 || core::octet(right, 0) != 117 || core::octet(right, 1) != 116 || core::octet(right, 2) != 116 || core::octet(right, 6) != 116 {
+            return Ok(15)
+        }
+    } else {
+        match a.write_vectored2(msg, msg).await {
+            Err(e) => {
+                if e.kind() != io::Unsupported {
+                    return Ok(16)
+                }
+            },
+            _ => return Ok(16),
+        }
+        match b.read_vectored2(mut left, mut right).await {
+            Err(e) => {
+                if e.kind() != io::Unsupported {
+                    return Ok(17)
+                }
+            },
+            _ => return Ok(17),
+        }
+    }
+    if checked("Unix send_all", a.send_all(msg, 1000).await)? != 5 {
+        return Ok(4)
+    }
+    let _ = checked("Unix shutdown write", a.shutdown(net::Write))?
+    match b.read(mut buf).await {
+        Ok(5) => {
+        },
+        _ => return Ok(5),
+    }
+    if core::octet(buf, 1) != 114 || checked("Unix receive EOF", b.receive(mut buf, 1000).await)? != 0 {
+        return Ok(6)
+    }
+    match b.write(msg).await {
+        Ok(5) => {
+        },
+        _ => return Ok(7),
+    }
+    if checked("Unix receive reply", a.receive(mut buf, 1000).await)? != 5 || core::octet(buf, 4) != 116 {
+        return Ok(8)
+    }
+    match net::unix_connect(mut p, "channel.sock", 10).await {
+        Err(net::ConnectionRefused) => {
+        },
+        _ => return Ok(10),
+    }
+    if !a.close() || !b.close() {
+        return Ok(11)
+    }
+    Ok(0)
+}
+
+fn tcp_vectors(supported: bool) -> Result[i64, FixtureError] ! Net, Async {
+    pool p = StackPool::fixed(512)
+    let mut l = checked("TCP listen", net::listen(mut p, "127.0.0.1:0"))?
+    let addr = checked("TCP listener address", l.local_socket_addr())?
+    let mut sender = checked("TCP connect", net::connect_addr(mut p, addr, 1000).await)?
+    let mut recv = checked("TCP accept", l.accept(mut p, 1000).await)?
+    let _ = checked("TCP nodelay", sender.set_nodelay(true))?
+    let a = match Bytes::from_str(mut p, "12") {
+        Ok(b) => b,
+        Err(_) => return Ok(50),
+    }
+    let b = match Bytes::from_str(mut p, "34") {
+        Ok(b) => b,
+        Err(_) => return Ok(50),
+    }
+    let mut left = match Bytes::try_alloc(mut p, 1, 0) {
+        Ok(x) => x,
+        Err(_) => return Ok(50),
+    }
+    let mut right = match Bytes::try_alloc(mut p, 3, 0) {
+        Ok(x) => x,
+        Err(_) => return Ok(50),
+    }
+    if !supported {
+        match sender.write_vectored2(a, b).await {
+            Err(e) => {
+                if e.kind() != io::Unsupported {
+                    return Ok(51)
+                }
+            },
+            _ => return Ok(51),
+        }
+        match recv.read_vectored2(mut left, mut right).await {
+            Err(e) => {
+                if e.kind() != io::Unsupported {
+                    return Ok(52)
+                }
+            },
+            _ => return Ok(52),
+        }
+        return Ok(0)
+    }
+    match sender.write_vectored2(a, b).await {
+        Ok(4) => {
+        },
+        _ => return Ok(53),
+    }
+    // TCP can segment a write. Wait for the first byte before the immediate
+    // vectored operation, then complete any short read into the remaining range.
+    let _ = checked("TCP peek", recv.peek(mut left, 1000).await)?
+    let n = match recv.read_vectored2(mut left, mut right).await {
+        Ok(k) => k,
+        _ => return Ok(54),
+    }
+    if n <= 0 || n > 4 {
+        return Ok(55)
+    }
+    if n < 4 {
+        let mut tail = match core::view(right, n - 1, right.len) {
+            Some(x) => x,
+            None => return Ok(56),
+        }
+        let _ = checked("TCP complete short read", recv.receive_exact(mut tail, 1000).await)?
+    }
+    if core::octet(left, 0) != 49 || core::octet(right, 0) != 50 || core::octet(right, 1) != 51 || core::octet(right, 2) != 52 {
+        return Ok(57)
+    }
+    Ok(0)
+}
+
+fn multicast4(deliver: bool) -> Result[i64, FixtureError] ! Net, Async {
+    pool p = StackPool::fixed(512)
+    let mut s = checked("IPv4 bind", net::udp_bind(mut p, "0.0.0.0:0"))?
+    let local = checked("IPv4 local address", s.local_socket_addr())?
+    let port = match local {
+        net::SocketV4(_, n) => n,
+        _ => return Ok(20),
+    }
+    let group = net::ipv4(239 as u8, 255 as u8, 1 as u8, 5 as u8)
+    let iface = net::ipv4_localhost()
+    let _ = checked("IPv4 join", s.join_multicast_v4(group, iface))?
+    let _ = checked("IPv4 outgoing interface", s.set_multicast_if_v4(iface))?
+    let _ = checked("IPv4 enable multicast loop", s.set_multicast_loop_v4(true))?
+    let _ = checked("IPv4 multicast TTL", s.set_ttl(1 as u32))?
+    if deliver {
+        let data = match Bytes::from_str(mut p, "m4") {
+            Ok(d) => d,
+            Err(_) => return Ok(21),
+        }
+        let mut buf = match Bytes::try_alloc(mut p, 4, 0) {
+            Ok(b) => b,
+            Err(_) => return Ok(22),
+        }
+        let dest = net::socket_addr_v4(group, port)
+        let _ = checked("IPv4 multicast send", s.send_to_addr(dest, data, 1000).await)?
+        if checked("IPv4 multicast receive", s.recv_from(mut buf, 1000).await)? != 2 || core::octet(buf, 1) != 52 {
+            return Ok(23)
+        }
+    }
+    let _ = checked("IPv4 leave", s.leave_multicast_v4(group, iface))?
+    match s.join_multicast_v4(iface, iface) {
+        Err(net::InvalidInput) => {
+        },
+        _ => return Ok(24),
+    }
+    match s.set_ttl(256 as u32) {
+        Err(net::InvalidInput) => {
+        },
+        _ => return Ok(25),
+    }
+    Ok(0)
+}
+
+fn multicast6(index: u32, delivery: LoopbackDelivery) -> Result[i64, FixtureError] ! Net, Async {
+    pool p = StackPool::fixed(512)
+    let mut s = checked("IPv6 bind", net::udp_bind(mut p, "[::]:0"))?
+    let local = checked("IPv6 local address", s.local_socket_addr())?
+    let port = match local {
+        net::SocketV6(_, n, _) => n,
+        _ => return Ok(30),
+    }
+    let group = net::ipv6_from_bits(((65282 as u64) << 48), 276 as u64)
+    let _ = checked("IPv6 join", s.join_multicast_v6(group, index))?
+    let _ = checked("IPv6 outgoing interface", s.set_multicast_if_v6(index))?
+    let _ = checked("IPv6 multicast hop limit", s.set_hop_limit(1 as u32))?
+    let _ = checked("IPv6 enable multicast loop", s.set_multicast_loop_v6(true))?
+    if delivery.v6 {
+        let data = match Bytes::from_str(mut p, "m6") {
+            Ok(d) => d,
+            Err(_) => return Ok(31),
+        }
+        let mut buf = match Bytes::try_alloc(mut p, 4, 0) {
+            Ok(b) => b,
+            Err(_) => return Ok(32),
+        }
+        let dest = net::socket_addr_v6(group, port, index)
+        let _ = checked("IPv6 multicast send", s.send_to_addr(dest, data, 1000).await)?
+        if checked("IPv6 multicast receive", s.recv_from(mut buf, 1000).await)? != 2 || core::octet(buf, 1) != 54 {
+            return Ok(33)
+        }
+        let _ = checked("IPv6 disable multicast loop", s.set_multicast_loop_v6(false))?
+        let _ = checked("IPv6 send with loop disabled", s.send_to_addr(dest, data, 1000).await)?
+        match s.recv_from(mut buf, 250).await {
+            Ok(2) => {
+                if !delivery.v6_loop_disabled || core::octet(buf, 1) != 54 {
+                    return Ok(34)
+                }
+            },
+            Err(net::TimedOut) => {
+                if delivery.v6_loop_disabled {
+                    return Ok(34)
+                }
+            },
+            _ => return Ok(34),
+        }
+    } else {
+        let _ = checked("IPv6 disable multicast loop", s.set_multicast_loop_v6(false))?
+    }
+    let _ = checked("IPv6 leave", s.leave_multicast_v6(group, index))?
+    Ok(0)
+}
+
+fn run(delivery: LoopbackDelivery, vectors: bool) -> Result[i64, FixtureError] ! Net, Async {
+    let status = echo(vectors).await?
+    if status != 0 {
+        return Ok(status)
+    }
+    let tcp = tcp_vectors(vectors).await?
+    if tcp != 0 {
+        return Ok(tcp)
+    }
+    pool tiny = StackPool::fixed(1)
+    match net::interfaces(mut tiny) {
+        Err(net::NetPoolFull) => {
+        },
+        _ => return Ok(40),
+    }
+    pool p = StackPool::fixed(16384)
+    let rows = checked("enumerate interfaces", net::interfaces(mut p))?
+    let mut index = 0 as u32
+    let mut v4 = false
+    for i in 0..rows.len {
+        let row = match core::get(rows, i) {
+            Some(r) => r,
+            None => return Ok(41),
+        }
+        let name = row.name
+        if row.index == (0 as u32) || name.len == 0 {
+            return Ok(42)
+        }
+        let ips = row.addresses
+        for j in 0..ips.len {
+            let ip = match core::get(ips, j) {
+                Some(r) => r,
+                None => return Ok(43),
+            }
+            match ip {
+                net::IpV4(addr) => {
+                    if addr.is_loopback() {
+                        v4 = true
+                    }
+                },
+                net::IpV6(addr) => {
+                    if addr.is_loopback() {
+                        index = row.index
+                    }
+                },
+            }
+        }
+    }
+    if !v4 || index == (0 as u32) {
+        return Ok(44)
+    }
+    let status4 = multicast4(delivery.v4).await?
+    if status4 != 0 {
+        return Ok(status4)
+    }
+    multicast6(index, delivery).await
+}
+
+pub fn check_endpoints(delivery: LoopbackDelivery, vectors: bool) -> i64 ! Net, Async {
+    match run(delivery, vectors).await {
+        Ok(n) => n,
+        Err(_) => 99,
+    }
+}
+
+// A live listener must only unlink the pathname node it created. Moving that
+// node and binding a new listener at its old name exercises identity checking.
+pub fn check_native_endpoints(delivery: LoopbackDelivery, vectors: bool) -> i64 ! Async, Net, FS, IO {
+    pool p = StackPool::fixed(64)
+    let first = match net::unix_listen(mut p, "rebind.sock") {
+        Ok(l) => l,
+        Err(_) => return 60,
+    }
+    match fs::rename("rebind.sock", "detached.sock") {
+        Ok(_) => {
+        },
+        Err(_) => return 61,
+    }
+    let mut second = match net::unix_listen(mut p, "rebind.sock") {
+        Ok(l) => l,
+        Err(_) => return 62,
+    }
+    let _ = first.close()
+    let client = match net::unix_connect(mut p, "rebind.sock", 1000).await {
+        Ok(c) => c,
+        Err(_) => return 63,
+    }
+    let server = match second.accept(mut p, 1000).await {
+        Ok(c) => c,
+        Err(_) => return 64,
+    }
+    let _ = client.close()
+    let _ = server.close()
+    let _ = second.close()
+    if fs::path_exists("rebind.sock") {
+        return 65
+    }
+    match fs::remove_file("detached.sock") {
+        Ok(_) => {
+        },
+        Err(_) => return 66,
+    }
+    match run(delivery, vectors).await {
+        Ok(status) => status,
+        Err(failure) => {
+            println(failure.operation)
+            println(error_name(failure.cause))
+            99
+        },
+    }
+}

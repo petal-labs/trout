@@ -21,6 +21,7 @@ pub fn linear_handle(name: &str) -> bool {
             | "std__crypto__MlDsa87SigningKey"
             | "std__crypto__SecretBytes"
             | "std__fs__File"
+            | "std__fs__Mmap"
             | "std__fs__TempFile"
             | "std__fs__Dir"
             | "std__process__Child"
@@ -29,6 +30,8 @@ pub fn linear_handle(name: &str) -> bool {
             | "std__process__ChildStderr"
             | "std__net__TcpListener"
             | "std__net__TcpStream"
+            | "std__net__UnixListener"
+            | "std__net__UnixStream"
             | "std__net__UdpSocket"
             | "std__tls__TlsStream"
             | "std__tls__TlsListener"
@@ -63,9 +66,11 @@ struct Check<'a> {
     sigs: &'a CallableSigs,
     symbol: &'a str,
     io_library: bool,
+    mapping_library: bool,
     crypto_library: bool,
     process_library: bool,
     signal_library: bool,
+    thread_library: bool,
     scope: Option<String>,
     out: &'a mut Vec<CheckDiagnostic>,
 }
@@ -101,8 +106,10 @@ pub(super) fn check(
         symbol: &d.sig.name,
         scope: None,
         io_library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
+        mapping_library: file.bundled_std && module == Some("std::fs"),
         crypto_library: module == Some("std::crypto"),
         process_library: file.bundled_std && module == Some("std::process"),
+        thread_library: file.bundled_std && module == Some("std::thread"),
         signal_library: file.bundled_std && module == Some("std::signal"),
         out,
     }
@@ -137,6 +144,14 @@ impl Check<'_> {
         match &e.kind {
             ExprKind::Grouped(inner) | ExprKind::Bracket { target: inner, .. } => {
                 self.process_primitive(inner)
+            }
+            ExprKind::Path(p)
+                if p.display_str().starts_with("core::thread_") && !self.thread_library =>
+            {
+                self.fail(
+                    e.span,
+                    "thread intrinsics must be accessed through std::thread",
+                )
             }
             ExprKind::Path(p)
                 if p.display_str().starts_with("core::process_") && !self.process_library =>
@@ -218,7 +233,7 @@ impl Check<'_> {
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Field { target, name } = &callee.kind
                     && matches!(&target.kind,ExprKind::Ident(s) if Some(s)==self.scope.as_ref())
-                    && matches!(name.as_str(), "spawn" | "try_join")
+                    && matches!(name.as_str(), "spawn" | "try_join" | "race")
                 {
                     let mut linear = false;
                     for a in args {
@@ -392,7 +407,9 @@ impl Check<'_> {
                     r |= self.expr(&f.value, env, true);
                 }
                 if linear_handle(path.last_ident()) {
-                    let authorized = if path.last_ident().starts_with("std__crypto__") {
+                    let authorized = if path.last_ident() == "std__fs__Mmap" {
+                        self.mapping_library
+                    } else if path.last_ident().starts_with("std__crypto__") {
                         self.crypto_library
                     } else if path.last_ident().starts_with("std__process__") {
                         self.process_library

@@ -146,3 +146,153 @@ fn subpool_sockets_close_in_reverse_acquisition_order() {
     let (_, after) = after.split_once("net.close 2 true").unwrap();
     assert!(after.contains("net.close 1 true"));
 }
+
+#[test]
+fn channels_and_races_replay_with_acknowledged_cleanup() {
+    for seed in ["17", "291"] {
+        let events = trace("cranelift", seed, "channels.tr");
+        assert_eq!(events, trace("llvm", seed, "channels.tr"));
+        assert!(events.contains("ChannelWaitSend") && events.contains("ChannelWaitRecv"));
+        assert!(events.contains("channel.wake") && events.contains("channel.close"));
+        let (before, after) = events.split_once("net.close 1 true").unwrap();
+        assert!(
+            before
+                .rsplit_once("async.cancel 0")
+                .unwrap()
+                .1
+                .contains("async.ack 0")
+        );
+        assert!(after.contains("async.reclaim"));
+    }
+}
+
+#[test]
+fn native_channels_and_races_run_on_both_backends() {
+    for backend in ["cranelift", "llvm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .args(["run", "--backend", backend])
+            .arg(fixture("channels.tr"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[test]
+fn channel_payloads_reject_escaping_views_and_linear_handles() {
+    let dir = trout_llvm::NativeScratch::create().unwrap();
+    let path = dir.join("messages.tr");
+    let run = |source: &str| {
+        std::fs::write(&path, source).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_trout"))
+            .arg("run")
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    for (message, value) in [("Bytes", "value"), ("Packet", "Packet { bytes: value }")] {
+        let source = format!(
+            r#"
+use std::channel
+struct Packet {{ bytes: Bytes }}
+fn main() {{
+    pool outer = StackPool::fixed(1024)
+    let mut tx = match channel::bounded[{message}](mut outer, 1) {{ Ok(v) => v, Err(_) => return }}
+    {{
+        pool shorter = StackPool::fixed(256)
+        let value = match Bytes::from_str(mut shorter, "short") {{ Ok(v) => v, Err(_) => return }}
+        let _ = tx.try_send({value})
+    }}
+    let _ = tx.try_recv()
+}}"#
+        );
+        let out = run(&source);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("channel message"),
+            "{out:?}"
+        );
+    }
+    for ty in ["fs::File", "Option[net::TcpStream]", "Packet"] {
+        let source = format!(
+            r#"
+use std::channel
+use std::fs
+use std::net
+struct Packet {{ file: fs::File }}
+fn main() {{
+    pool p = StackPool::fixed(1024)
+    let _ = channel::oneshot[{ty}](mut p)
+}}"#
+        );
+        let out = run(&source);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr)
+                    .contains("channel messages cannot contain linear handles"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn racing_callbacks_preserve_mutable_pool_exclusivity() {
+    let dir = trout_llvm::NativeScratch::create().unwrap();
+    let path = dir.join("callbacks.tr");
+    let client = |command: &str, body: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+use std::clock
+fn number(mut p: @stack) -> i64 ! Alloc(p) {{
+    match p.try_alloc_slice[i64](1, 1) {{ Ok(_) => 1, Err(_) => 0 }}
+}}
+fn forward[T, !E](a: fn() -> T ! E, b: fn() -> T ! E) -> T ! Async, E {{
+    clock::race[T](a, b).await
+}}
+fn main() ! Async {{
+    pool p = StackPool::fixed(1024)
+    pool q = StackPool::fixed(1024)
+    {body}
+}}"#
+            ),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_trout"))
+            .arg(command)
+            .arg(&path)
+            .output()
+            .unwrap()
+    };
+    for (command, body) in [
+        (
+            "check",
+            "let _ = clock::race[i64](|| number(mut p), || number(mut p)).await",
+        ),
+        (
+            "check",
+            "let a = || number(mut p)\nlet b = || number(mut p)\nlet _ = clock::select[i64, i64](a, b).await",
+        ),
+        (
+            "run",
+            "let _ = forward[i64](|| number(mut p), || number(mut p)).await",
+        ),
+    ] {
+        let out = client(command, body);
+        let diagnostics = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success() && diagnostics.contains("E0305"),
+            "{out:?}"
+        );
+    }
+    let out = client(
+        "run",
+        "let _ = forward[i64](|| { let _ = number(mut p)\nnumber(mut p) }, || number(mut q)).await",
+    );
+    assert!(out.status.success(), "{out:?}");
+}

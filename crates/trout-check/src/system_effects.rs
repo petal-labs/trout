@@ -14,7 +14,7 @@ fn name(e: &Expr) -> Option<String> {
 pub(super) fn is_system_effect(n: &str) -> bool {
     matches!(
         n,
-        "FS" | "IO" | "Env" | "FFI" | "Clock" | "Rand" | "Net" | "Async" | "Process"
+        "FS" | "IO" | "Env" | "FFI" | "Clock" | "Rand" | "Net" | "Async" | "Process" | "Thread"
     )
 }
 fn system(n: &str) -> bool {
@@ -38,7 +38,11 @@ fn simulated_probe(n: &str) -> Option<&'static str> {
 }
 pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
     match n {
+        n if n.starts_with("core::thread_") => &["Thread"],
         "core::env_set_dir" => &["Env", "FS"],
+        "core::net_readv" | "core::net_writev" => &["Async", "Net"],
+        "core::fs_mmap_open" => &["FS", "Mem"],
+        "core::fs_mmap_view" | "core::fs_mmap_length" | "core::fs_mmap_close" => &["Mem"],
         "core::signal_listen" => &["Process"],
         "core::signal_wait" => &["Process", "Async"],
         "core::net_tls_system" => &["Net", "FS", "Env"],
@@ -51,6 +55,7 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         "core::net_tls_send"
         | "core::net_tls_recv"
         | "core::net_tls_close"
+        | "core::net_unix_connect"
         | "core::net_peek"
         | "core::net_resolve" => &["Async", "Net"],
         "core::ed25519_generate"
@@ -58,6 +63,7 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         | "core::ml_dsa65_generate"
         | "core::ml_dsa87_generate"
         | "core::secret_generate" => &["Rand"],
+        "core::channel_wait_send" | "core::channel_wait_recv" => &["Async"],
         "core::clock_sleep" | "core::clock_sleep_ns" => &["Clock", "Async"],
         n if n.starts_with("core::process_") => &["Process"],
         "println" => &["IO"],
@@ -212,16 +218,20 @@ pub(super) fn check(
                 ExprKind::Call { callee, .. } => sigs.callee(callee),
                 _ => sigs.value(e),
             };
-            let intrinsic = matches!(&e.kind, ExprKind::Path(p) if host_effects(&p.display_str()).contains(&"Process"));
-            if intrinsic || call.is_some_and(|s| s.effects.iter().any(|eff| eff.name == "Process"))
-            {
-                out.push(CheckDiagnostic {
-                    code: "E0316",
-                    severity: "error",
-                    symbol: owner.into(),
-                    message: "Process operations are unavailable in constants and contracts".into(),
-                    span: e.span,
-                });
+            for effect in ["Process", "Thread"] {
+                let intrinsic = matches!(&e.kind, ExprKind::Path(p) if host_effects(&p.display_str()).contains(&effect));
+                if intrinsic || call.is_some_and(|s| s.effects.iter().any(|eff| eff.name == effect))
+                {
+                    out.push(CheckDiagnostic {
+                        code: "E0316",
+                        severity: "error",
+                        symbol: owner.into(),
+                        message: format!(
+                            "{effect} operations are unavailable in constants and contracts"
+                        ),
+                        span: e.span,
+                    });
+                }
             }
         });
         let simulations: BTreeSet<_> = file
@@ -306,7 +316,10 @@ pub(super) fn check(
                 if let Some(res) = resolved {
                     required.extend(res.effects.iter().map(String::as_str));
                 }
-                if let Some(sig) = sigs.callee(callee) {
+                let signature = resolved
+                    .and_then(|r| r.method.as_ref().map(|m| &m.signature))
+                    .or_else(|| sigs.callee(callee));
+                if let Some(sig) = signature {
                     if !resolved.is_some_and(|r| r.method.is_some()) {
                         if sig_has_async(sig) {
                             required.insert("Async");

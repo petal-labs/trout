@@ -27,8 +27,11 @@ pub(crate) struct Services {
     pub net: Network,
     pub next_id: i64,
     pub scope: Option<Scope>,
+    pub(super) scope_parents: Vec<Scope>,
+    pub(super) wait_ticket: u64,
     timeout: i64,
     resolve_target: Option<(String, u16)>,
+    interface_snapshot: Option<Vec<u8>>,
 }
 impl Default for Services {
     fn default() -> Self {
@@ -53,8 +56,11 @@ impl Services {
             net: Network::default(),
             next_id: 0,
             scope: None,
+            scope_parents: Vec::new(),
+            wait_ticket: 0,
             timeout: 0,
             resolve_target: None,
+            interface_snapshot: None,
         }
     }
     fn set_resolve_target(&mut self, host: String, port: u16) {
@@ -289,6 +295,8 @@ impl Services {
                 op,
                 Op::NetListen
                     | Op::NetListenOpts
+                    | Op::NetUnixListen
+                    | Op::NetUnixConnect
                     | Op::NetUdpBind
                     | Op::NetUdpBindOpts
                     | Op::NetConnect
@@ -361,12 +369,31 @@ impl Services {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
                 self.net.bind(op, buf, arg, sim, owner, id)
             }
-            Op::NetConnect => {
+            Op::NetUnixListen => {
+                let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
+                self.net.unix_listen(buf, sim, owner, id)
+            }
+            Op::NetInterfacesSize => {
+                self.interface_snapshot = None;
+                let snapshot = Network::interfaces(sim)?;
+                let size = snapshot.len() as i64;
+                self.interface_snapshot = Some(snapshot);
+                Ok(size)
+            }
+            op if (Op::NetJoinV4 as i64..=Op::NetMulticastIfV6 as i64).contains(&(op as i64)) => {
+                self.net.multicast(op, arg, buf, sim)
+            }
+            Op::NetConnect | Op::NetUnixConnect => {
                 let id = match w.pending_socket {
                     Some(id) => id,
                     None => self.new_id().ok_or(io::ErrorKind::OutOfMemory)?,
                 };
-                self.net.connect(buf, sim, owner, id, &mut w.pending_socket)
+                if op == Op::NetUnixConnect {
+                    self.net
+                        .unix_connect(buf, sim, owner, id, &mut w.pending_socket)
+                } else {
+                    self.net.connect(buf, sim, owner, id, &mut w.pending_socket)
+                }
             }
             Op::NetAccept => {
                 let id = self
@@ -416,6 +443,17 @@ impl Services {
                 Op::TlsPeerIdentity => s.net.tls_peer_identity(arg, buf),
                 Op::NetRecv | Op::NetPeek | Op::NetRecvFrom => s.net.recv(op, arg, buf),
                 Op::NetLocal | Op::NetPeer => s.net.endpoint(arg, op == Op::NetPeer, buf),
+                Op::NetInterfaces => {
+                    let snapshot = s
+                        .interface_snapshot
+                        .take()
+                        .ok_or(io::ErrorKind::InvalidInput)?;
+                    let out = buf
+                        .get_mut(..snapshot.len())
+                        .ok_or(io::ErrorKind::OutOfMemory)?;
+                    out.copy_from_slice(&snapshot);
+                    Ok(out.len())
+                }
                 Op::NetResolve => {
                     let (host, port) = s
                         .current_resolve_target()
@@ -461,6 +499,24 @@ impl Services {
         start
             .checked_add(wait.deadline)
             .ok_or(io::ErrorKind::InvalidInput.into())
+    }
+
+    pub(crate) fn read_vectors(&mut self, id: i64, views: &mut [io::IoSliceMut<'_>]) -> i64 {
+        self.drive(
+            Op::NetReadv,
+            id,
+            self.operation_timeout(Op::NetRecv),
+            |s, _| s.net.read_vectors(id, views).map(|n| n as i64),
+        )
+    }
+
+    pub(crate) fn write_vectors(&mut self, id: i64, views: &[io::IoSlice<'_>]) -> i64 {
+        self.drive(
+            Op::NetWritev,
+            id,
+            self.operation_timeout(Op::NetSend),
+            |s, _| s.net.write_vectors(id, views).map(|n| n as i64),
+        )
     }
 
     fn drive(

@@ -5,6 +5,8 @@
 //! general MIR modules (structs, enums, `match`, `?`, loops, recursion, `f64`, and generics).
 
 mod memory;
+mod threads;
+mod vectored;
 use memory::VirtualMemory;
 
 use crate::{
@@ -80,6 +82,7 @@ struct Machine<'a> {
     fns: BTreeMap<String, &'a MirFn>,
     mem: Vec<Vec<MVal>>,
     bytes: BTreeMap<usize, Vec<u8>>,
+    mapped_files: BTreeMap<usize, i64>,
     virtuals: BTreeMap<usize, VirtualMemory>,
     views: BTreeMap<usize, (usize, usize)>,
     pool_slice_overhead: u64,
@@ -88,6 +91,31 @@ struct Machine<'a> {
     stderr_bytes: Vec<u8>,
     steps: usize,
     max_steps: usize,
+}
+
+impl<'a> Machine<'a> {
+    fn new(
+        files: trout_runtime::standard_io::FileTable,
+        fns: BTreeMap<String, &'a MirFn>,
+        pool_slice_overhead: u64,
+        max_steps: usize,
+    ) -> Self {
+        Self {
+            files,
+            fns,
+            mem: Vec::new(),
+            bytes: BTreeMap::new(),
+            mapped_files: BTreeMap::new(),
+            virtuals: BTreeMap::new(),
+            views: BTreeMap::new(),
+            pool_slice_overhead,
+            stdout: Vec::new(),
+            stdout_bytes: Vec::new(),
+            stderr_bytes: Vec::new(),
+            steps: 0,
+            max_steps,
+        }
+    }
 }
 
 /// Executes `trout_main` in `mir` and returns its exit value and captured stdout lines.
@@ -122,20 +150,12 @@ pub fn run_mir_fn_with_files(
     for f in &mir.functions {
         fns.insert(f.export_name.clone(), f);
     }
-    let mut m = Machine {
-        files: std::mem::take(files),
+    let mut m = Machine::new(
+        std::mem::take(files),
         fns,
-        mem: Vec::new(),
-        bytes: BTreeMap::new(),
-        virtuals: BTreeMap::new(),
-        views: BTreeMap::new(),
-        pool_slice_overhead: mir.pool_slice_overhead,
-        stdout: Vec::new(),
-        stdout_bytes: Vec::new(),
-        stderr_bytes: Vec::new(),
-        steps: 0,
+        mir.pool_slice_overhead,
         max_steps,
-    };
+    );
     let margs: Vec<MVal> = args.iter().copied().map(MVal::I64).collect();
     let ret = m.exec_fn(export_name, &margs);
     *files = m.files;
@@ -177,6 +197,7 @@ pub fn run_mir_frame_init(
         fns,
         mem: vec![frame.iter().copied().map(MVal::I64).collect()],
         bytes: BTreeMap::new(),
+        mapped_files: BTreeMap::new(),
         virtuals: BTreeMap::new(),
         views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
@@ -219,6 +240,7 @@ pub fn run_mir_frame_poll(
             out_poll.iter().copied().map(MVal::I64).collect(),
         ],
         bytes: BTreeMap::new(),
+        mapped_files: BTreeMap::new(),
         virtuals: BTreeMap::new(),
         views: BTreeMap::new(),
         pool_slice_overhead: mir.pool_slice_overhead,
@@ -607,6 +629,16 @@ impl<'a> Machine<'a> {
                             self.word_address(env[base].as_ptr()?, eval_op(idx, &env)?.as_i64()?)?;
                         self.write_word(root, word, eval_op(val, &env)?)?;
                     }
+                    MirStmt::ThreadPair {
+                        dst,
+                        workers,
+                        frames,
+                        words,
+                    } => {
+                        let ids = [env[&frames[0]].as_ptr()?, env[&frames[1]].as_ptr()?];
+                        let status = self.thread_pair(workers, ids, *words)?;
+                        env.insert(dst.clone(), MVal::I64(status));
+                    }
                     MirStmt::Call { dst, callee, args } => {
                         let mut cargs = Vec::with_capacity(args.len());
                         for (a, _) in args {
@@ -718,6 +750,7 @@ mod memory_tests {
             fns: BTreeMap::new(),
             mem: vec![vec![MVal::I64(0)]],
             bytes: BTreeMap::new(),
+            mapped_files: BTreeMap::new(),
             virtuals: BTreeMap::new(),
             views: BTreeMap::new(),
             pool_slice_overhead: 16,

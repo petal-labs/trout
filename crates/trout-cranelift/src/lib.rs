@@ -539,6 +539,24 @@ fn lower_fn_to_clif(
                     let addr = builder.ins().iadd(bptr, off);
                     builder.ins().store(trusted_mem, v, addr, 0);
                 }
+                MirStmt::ThreadPair {
+                    dst,
+                    workers,
+                    frames,
+                    ..
+                } => {
+                    let rt =
+                        module.declare_func_in_func(func_ids["trout_rt_thread_pair"], builder.func);
+                    let mut args = Vec::new();
+                    for (fn_name, frame) in workers.iter().zip(frames) {
+                        let f = module.declare_func_in_func(func_ids[fn_name], builder.func);
+                        args.push(builder.ins().func_addr(ptr_ty, f));
+                        args.push(builder.use_var(vars[frame]));
+                    }
+                    let call = builder.ins().call(rt, &args);
+                    let code = builder.inst_results(call)[0];
+                    builder.def_var(vars[dst], code);
+                }
                 MirStmt::Call { dst, callee, args } => {
                     let callee_id = *func_ids
                         .get(callee)

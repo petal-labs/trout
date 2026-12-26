@@ -29,12 +29,17 @@ x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
 [target.'cfg(any(not(target_family = "wasm"), target_os = "wasi"))'.dependencies]
 getrandom = "0.4.4"
 
-[target.'cfg(target_os = "wasi")'.dependencies]
+[target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
 # Stable std does not expose WASI device/inode metadata.
 rustix = { version = "1.1.7", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]
+memmap2 = "0.9"
+if-addrs = { version = "0.16", features = ["link-local"] }
 signal-hook = { version = "0.4.6", default-features = false }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -1,7 +1,5 @@
 type Poll = unsafe extern "C" fn(*mut i64, i64, i64, i64, *mut i64);
-
 use trout_runtime::compiled_abi::{self, Child, ScopeResult};
-
 // SAFETY contract of both exported drivers: frame is the exclusively borrowed, initialized
 // frame of poll, which writes at most five output words and retains neither pointer.
 unsafe fn step(
@@ -13,15 +11,9 @@ unsafe fn step(
         let mut out = [0; 5];
         // SAFETY: the synchronous callback obeys the caller's frame contract above.
         unsafe { poll(frame, event, child, value, out.as_mut_ptr()) }
-        // PollCancelChild indexes the two runtime slots.
-        if out[0] == 4 && !matches!(out[1], 0 | 1) {
-            [2, -103, 0, 0, 0]
-        } else {
-            out
-        }
+        compiled_abi::poll_result(out)
     })
 }
-
 /// # Safety
 /// A supplied poll/frame pair must obey the callback contract in trout_rt.h.
 #[unsafe(no_mangle)]
@@ -34,13 +26,10 @@ pub unsafe extern "C" fn trout_rt_drive_sim(
     second: Child,
 ) -> ScopeResult {
     // SAFETY: the caller supplies the matching frame; the runtime calls poll synchronously.
-    let step = unsafe { step(poll, frame) };
-    let (Some(step), Some(a), Some(b)) = (step, first.spec(), second.spec()) else {
-        return ScopeResult::INVALID;
-    };
-    compiled_abi::sim(pool_bytes, seed, a, b, step)
+    compiled_abi::sim_driver(pool_bytes, seed, first, second, unsafe {
+        step(poll, frame)
+    })
 }
-
 /// # Safety
 /// A supplied poll/frame pair must obey the callback contract in trout_rt.h.
 #[unsafe(no_mangle)]
@@ -56,4 +45,13 @@ pub unsafe extern "C" fn trout_rt_drive_os(
     unsafe { step(poll, frame) }.map_or(ScopeResult::INVALID, |step| {
         compiled_abi::os(pool_bytes, ipv4, port, deadline_ms, step)
     })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn trout_rt_thread_pair(
+    a: Option<extern "C" fn(*mut i64)>,
+    x: *mut i64,
+    b: Option<extern "C" fn(*mut i64)>,
+    y: *mut i64,
+) -> i64 {
+    trout_runtime::threads::pair(a, x.expose_provenance(), b, y.expose_provenance())
 }

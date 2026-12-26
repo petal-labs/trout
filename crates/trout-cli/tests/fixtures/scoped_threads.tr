@@ -1,0 +1,202 @@
+use std::thread
+
+struct Counts {
+    hits: i64,
+    sum: i64,
+}
+
+struct Shared {
+    start: thread::Barrier,
+    permits: thread::Semaphore,
+    count: thread::AtomicI64,
+    wide: thread::AtomicU64,
+    flag: thread::AtomicBool,
+    protected: thread::Mutex[Counts],
+    snapshot: thread::RwLock[Counts],
+}
+
+fn increment(c: Counts) -> Counts {
+    Counts { hits: c.hits + 1, sum: c.sum + 2 }
+}
+
+fn score(c: Counts) -> i64 {
+    c.hits + c.sum
+}
+
+fn add_each(s: Shared) -> i64 ! Thread {
+    for i in 0..40 {
+        if match s.count.fetch_add(1) {
+            Err(_) => true,
+            Ok(_) => false,
+        } {
+            return -1
+        }
+        if match s.protected.update(increment) {
+            Err(_) => true,
+            Ok(_) => false,
+        } {
+            return -2
+        }
+        if match s.snapshot.update(increment) {
+            Err(_) => true,
+            Ok(_) => false,
+        } {
+            return -3
+        }
+    }
+    40
+}
+
+fn producer(s: Shared) -> i64 ! Thread {
+    let lead = match s.start.wait() {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    if match s.permits.release() {
+        Err(_) => true,
+        Ok(_) => false,
+    } {
+        return -2
+    }
+    let n = add_each(s)
+    if lead {
+        n + 1
+    } else {
+        n
+    }
+}
+
+fn consumer(s: Shared) -> i64 ! Thread {
+    let lead = match s.start.wait() {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    if match s.permits.acquire() {
+        Err(_) => true,
+        Ok(_) => false,
+    } {
+        return -2
+    }
+    let n = add_each(s)
+    if lead {
+        n + 1
+    } else {
+        n
+    }
+}
+
+fn identity(n: i64) -> i64 {
+    n
+}
+
+fn nested(n: i64) -> i64 ! Thread {
+    match thread::scope(identity, n, identity, n) {
+        Err(thread::Deadlock) => n,
+        _ => -1,
+    }
+}
+
+fn wait_for_third(b: thread::Barrier) -> i64 ! Thread {
+    match b.wait() {
+        Err(thread::Deadlock) => 1,
+        _ => 0,
+    }
+}
+
+@sim_test
+fn impossible_barrier_stops_both_workers() -> i64 ! Thread {
+    pool p = StackPool::fixed(64)
+    let b = match thread::barrier(mut p, 3) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    match thread::scope(wait_for_third, b, wait_for_third, b) {
+        Ok((a, c)) => if a + c == 2 {
+            0
+        } else {
+            2
+        },
+        Err(_) => 3,
+    }
+}
+
+fn exercise() -> Result[i64, thread::ThreadError] ! Thread {
+    pool p = StackPool::fixed(1024)
+    let pair = Counts { hits: 0, sum: 0 }
+    let s = Shared { start: thread::barrier(mut p, 2)?, permits: thread::semaphore(mut p, 0)?, count: thread::atomic_i64(mut p, 0)?, wide: thread::atomic_u64(mut p, (-1 as u64))?, flag: thread::atomic_bool(mut p, false)?, protected: thread::mutex(mut p, pair)?, snapshot: thread::rwlock(mut p, pair)? }
+    assert(match s.permits.try_acquire() {
+        Err(thread::WouldBlock) => true,
+        _ => false,
+    })
+    assert(match s.permits.acquire() {
+        Err(thread::Deadlock) => true,
+        _ => false,
+    })
+    assert(match s.start.wait() {
+        Err(thread::Deadlock) => true,
+        _ => false,
+    })
+    let (n, m) = thread::scope(nested, 9, identity, 1)?
+    assert_eq(n + m, 10)
+    let (a, b) = thread::scope(producer, s, consumer, s)?
+    assert_eq(a + b, 81)
+    assert_eq(s.count.load()?, 80)
+    assert_eq(s.wide.fetch_add(1)?, (-1 as u64))
+    assert_eq(s.wide.load()?, 0)
+    assert(s.flag.compare_exchange(false, true)?)
+    assert(!s.flag.compare_exchange(false, true)?)
+    assert(s.flag.swap(false)?)
+    assert(!s.flag.load()?)
+    assert_eq(s.protected.with_read[i64](score)?, 240)
+    assert_eq(s.snapshot.read()?.hits, 80)
+    let fresh = Counts { hits: 3, sum: 4 }
+    assert(s.snapshot.write(fresh)?)
+    assert_eq(s.snapshot.with_read[i64](score)?, 7)
+    assert(match thread::barrier(mut p, 0) {
+        Err(thread::Invalid) => true,
+        _ => false,
+    })
+    let mut first = Counts { hits: 0, sum: 0 }
+    let mut second: i64 = 0
+    assert(thread::scope_into(increment, pair, mut first, score, fresh, mut second)?)
+    assert_eq(first.sum, 2)
+    assert_eq(second, 7)
+    let mut alias = 9
+    assert(thread::scope_into(|n| n + 3, 2, mut alias, |n| n + 4, 3, mut second)?)
+    assert_eq(alias, 5)
+    assert_eq(second, 7)
+    pool lock_short = StackPool::fixed(31)
+    assert(match thread::mutex(mut lock_short, pair) {
+        Err(thread::ThreadPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(lock_short.remaining(), 31)
+    pool lock_exact = StackPool::fixed(32)
+    assert(match thread::rwlock(mut lock_exact, pair) {
+        Ok(_) => true,
+        _ => false,
+    })
+    assert_eq(lock_exact.remaining(), 0)
+    pool short = StackPool::fixed(23)
+    assert(match thread::atomic_i64(mut short, 0) {
+        Err(thread::ThreadPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(short.remaining(), 23)
+    Ok(0)
+}
+
+@sim_test
+fn deterministic_threads() -> i64 ! Thread {
+    match exercise() {
+        Ok(n) => n,
+        Err(_) => 3,
+    }
+}
+
+fn main() -> i64 ! Thread {
+    match exercise() {
+        Ok(n) => n,
+        Err(_) => 4,
+    }
+}

@@ -277,14 +277,44 @@ Outside simulation, native binaries use host files and sockets. WASI Preview 1 c
 
 The audit tracks the client, server, and remaining application cryptography work. [TLS and cryptography audit](tls-crypto-audit.md)
 
+## Channels, timers, and workers
+
+`channel::bounded[T](mut p, capacity)` reserves a fixed-size FIFO in the pool. Copies of the handle share the queue. An asynchronous `send` waits for a slot and `recv` waits for a message. For immediate attempts, `try_send` returns `Ok(false)` when full and `try_recv` returns `Err(Empty)` when empty. Closing wakes waiters. Receivers drain queued values before seeing `Ok(None)`, and senders receive `Err(Closed)`. Use `channel::oneshot[T](mut p)` for a single response. Message types can contain scalars and self-contained records, tuples, or variants. A text view must be a static literal. The checker rejects borrowed payloads and linear handles.
+
+`clock::race` returns the first completed result. Use `clock::select` to distinguish `First` and `Second` results of different types. Both take deferred zero-argument callbacks. `clock::timeout(duration, work)` races work against a deadline. Inside an async scope, `s.race(a, b, ...)` accepts two or more spawned handles. Losing tasks acknowledge cancellation and release their resources before the caller resumes. `clock::interval(period)` preserves its schedule across late ticks.
+
+`thread::scope(left, a, right, b)` joins two native workers and returns their results in argument order. Use `scope_into` for fixed-size record results. Pass worker inputs explicitly. Share state using `AtomicI64`, `AtomicU64`, `AtomicBool`, `Mutex[T]`, `RwLock[T]`, `Semaphore`, or `Barrier` allocated in an enclosing pool. Thread operations require `! Thread`. Simulated workers have deterministic turns at synchronization points. WASI and freestanding WebAssembly return `Unsupported`.
+
+## Local sockets, scatter/gather, and mapped files
+
+`net::unix_listen(mut p, path)` and `net::unix_connect(mut p, path, timeout_ms)` create pool-owned Unix-domain endpoints. A stream supports `send`, `send_all`, `receive`, `shutdown`, and the standard stream specs. A write-side shutdown leaves the read half open. Simulated endpoints communicate through in-memory queues.
+
+`io::WriteVectored` and `io::ReadVectored` apply to files, TCP streams, and Unix streams. `write_vectored2(header, body)` and `write_vectored(buffers)` submit one vector to the host. `read_vectored2(mut first, mut second)` fills the buffers in order. Each result gives the total transferred and may be short. Read destinations must be disjoint. Empty payloads are valid and a vector may contain up to 1024 entries.
+
+`File::lock`, `try_lock`, and `unlock` use `fs::Shared` or `fs::Exclusive` advisory locks. `try_lock` returns `Ok(false)` on contention. Closing a handle releases its lock. A contended synchronous `lock` in a single-threaded simulation reports `WouldBlock`.
+
+`fs::mmap_readonly(mut p, file)` creates a stable, read-only snapshot without changing the file cursor. The sum of live mappings and their one-word handles must fit the pool's remaining budget. Native systems use a file-backed clone on filesystems that support it and otherwise populate a private read-only mapping. The callback borrows the mapped bytes directly, including after the source is closed or truncated.
+
+```trout
+use std::fs
+
+fn first_byte(m: fs::Mmap) -> i64 ! Mem {
+    fs::with_mapped_bytes(m, |b| core::octet(b, 0))
+}
+```
+
+For individual offsets, `m.get(i)` returns `Option[u8]`. The reader callback is an immediate, capture-free closure. It can use `b.len`, `core::get(b, i)`, `core::octet(b, i)`, and local scalar computations. `m.close()` releases the mapping immediately. Pool exit releases any remaining mappings. OS mappings, locks, and vectored I/O return typed `Unsupported` on WebAssembly.
+
+`net::interfaces(mut p)` returns each interface's name, numeric index, and typed IP addresses. The index can serve as the scope ID for link-local IPv6. UDP sockets support IPv4 and IPv6 group membership, multicast loopback, outgoing interface selection, IPv4 TTL, and IPv6 hop limit. The virtual network supplies a loopback interface and delivers multicast to matching members.
+
 ## Verification
 
-Strict verification covers all 30 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
+Strict verification covers all 32 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
 
 | Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
 | Symbols with proven obligations | 34 | 71 |
-| Symbols with zero obligations | 461 | 1113 |
+| Symbols with zero obligations | 461 | 1231 |
 | Proven obligations | 71 | 218 |
 | Tier 0 / Tier 1 obligations | 71 / 0 | 218 / 0 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |

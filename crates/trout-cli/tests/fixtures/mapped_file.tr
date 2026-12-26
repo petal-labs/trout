@@ -1,0 +1,134 @@
+use std::fs
+
+use std::io
+
+fn leave_mapping(f: fs::File) -> Result[i64, fs::FsError] ! FS, Mem {
+    pool owner = StackPool::fixed(64)
+    let m = fs::mmap_readonly(mut owner, f)?
+    Ok(fs::with_mapped_bytes(m, |b| b.len + core::octet(b, 3)))
+}
+
+fn exercise() -> Result[i64, fs::FsError] ! FS, Mem {
+    pool p = StackPool::fixed(1024)
+    let mut opts = fs::open_options()
+    opts.read = true
+    opts.write = true
+    opts.create = true
+    opts.truncate = true
+    let mut a = fs::open_with(mut p, "mapped.bin", opts)?
+    let mut b = fs::open(mut p, "mapped.bin")?
+    if !a.lock(fs::Shared)? || !b.try_lock(fs::Shared)? || a.try_lock(fs::Exclusive)? {
+        return Ok(1)
+    }
+    let _ = b.unlock()?
+    if !a.try_lock(fs::Exclusive)? || b.try_lock(fs::Shared)? {
+        return Ok(2)
+    }
+    let _ = a.unlock()?
+    let _ = fs::hard_link("mapped.bin", "alias.bin")?
+    let mut peer = fs::open(mut p, "alias.bin")?
+    let _ = peer.lock(fs::Exclusive)?
+    let _ = fs::remove_file("alias.bin")?
+    if a.try_lock(fs::Shared)? {
+        return Ok(16)
+    }
+    let _ = peer.close()
+    if !a.try_lock(fs::Shared)? {
+        return Ok(17)
+    }
+    let _ = a.unlock()?
+    let first = match Bytes::from_str(mut p, "pe") {
+        Ok(v) => v,
+        Err(_) => return Ok(3),
+    }
+    let second = match Bytes::from_str(mut p, "tal") {
+        Ok(v) => v,
+        Err(_) => return Ok(3),
+    }
+    let buffers: Slice[Bytes] = [first, second, first]
+    match a.write_vectored(buffers) {
+        Ok(7) => {
+        },
+        _ => return Ok(4),
+    }
+    let mut target = match Bytes::try_alloc(mut p, 2, 0) {
+        Ok(v) => v,
+        Err(_) => return Ok(5),
+    }
+    let mut tail = match Bytes::try_alloc(mut p, 8, 255) {
+        Ok(v) => v,
+        Err(_) => return Ok(5),
+    }
+    match b.read_vectored2(mut target, mut tail) {
+        Ok(7) => {
+        },
+        _ => return Ok(6),
+    }
+    if core::octet(target, 0) != 112 || core::octet(tail, 0) != 116 || core::octet(tail, 4) != 101 || core::octet(tail, 5) != 255 {
+        return Ok(7)
+    }
+    let mut overlapping: Slice[Bytes] = [target, target]
+    match b.read_vectored(mut overlapping) {
+        Err(e) => {
+            if e.kind() != io::InvalidInput {
+                return Ok(8)
+            }
+        },
+        _ => return Ok(8),
+    }
+    if leave_mapping(a)? != 104 {
+        return Ok(9)
+    }
+    {
+        pool tiny = StackPool::fixed(2)
+        match fs::mmap_readonly(mut tiny, a) {
+            Err(fs::FsPoolFull) => {
+            },
+            _ => return Ok(10),
+        }
+    }
+    let m = fs::mmap_readonly(mut p, b)?
+    if b.tell()? != 7 || m.len() != 7 {
+        return Ok(11)
+    }
+    let _ = b.close()
+    let _ = a.set_len(0)?
+    match m.get(4) {
+        Some(byte) => if byte != 108 as u8 {
+            return Ok(14)
+        },
+        None => return Ok(14),
+    }
+    match m.get(7) {
+        None => {
+        },
+        _ => return Ok(15),
+    }
+    if fs::with_mapped_bytes(m, |data| core::octet(data, 6)) != 101 || !m.close() {
+        return Ok(12)
+    }
+    let empty = fs::mmap_readonly(mut p, a)?
+    if fs::with_mapped_bytes(empty, |data| data.len) != 0 || !empty.close() {
+        return Ok(13)
+    }
+    let _ = a.close()
+    let write_only = fs::create(mut p, "write-only.bin")?
+    match fs::mmap_readonly(mut p, write_only) {
+        Err(fs::PermissionDenied) => {
+        },
+        _ => return Ok(18),
+    }
+    Ok(0)
+}
+
+pub fn main() -> i64 ! FS, Mem {
+    match exercise() {
+        Ok(code) => code,
+        Err(_) => 90,
+    }
+}
+
+@sim_test
+fn virtual_lock_vectors_and_map() ! FS, Mem {
+    assert_eq(main(), 0)
+}

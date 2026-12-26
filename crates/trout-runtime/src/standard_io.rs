@@ -1,6 +1,9 @@
 //! Scalar and byte-buffer operations shared by both native backends and MIR.
+mod file_locks;
+mod mappings;
 mod processes;
 mod temp_files;
+pub mod vectored;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -584,12 +587,15 @@ impl VirtualFs {
 
 #[derive(Debug, Default)]
 pub struct FileTable {
+    pub(crate) threads: crate::threads::Resources,
     pub(crate) services: crate::services::Services,
     environment: crate::environment::Environment,
     decimal_precision: Option<i64>,
     files: Handles,
     dirs: DirHandles,
     temporary: BTreeMap<i64, PathBuf>,
+    virtual_locks: BTreeMap<i64, bool>,
+    mappings: BTreeMap<i64, (usize, mappings::Mapping)>,
     subprocesses: processes::Subprocesses,
     digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
     crypto_handles: BTreeMap<i64, (usize, crate::crypto::CryptoHandle)>,
@@ -618,8 +624,10 @@ impl FileTable {
         self.virtual_fs.as_ref().map(|fs| &fs.files)
     }
     pub fn active(&self) -> usize {
-        self.files.len()
+        self.threads.active()
+            + self.files.len()
             + self.dirs.len()
+            + self.mappings.len()
             + self.subprocesses.len()
             + self.digests.len()
             + self.crypto_handles.len()
@@ -757,8 +765,10 @@ impl FileTable {
         Ok(id)
     }
     pub fn release(&mut self, start: usize, extent: usize) {
+        self.threads.release(start, extent);
         while let Some(id) = last_owned(&self.files, start, extent)
             .max(last_owned(&self.dirs, start, extent))
+            .max(last_owned(&self.mappings, start, extent))
             .max(self.subprocesses.last_owned(start, extent))
             .max(last_owned(&self.digests, start, extent))
             .max(last_owned(&self.crypto_handles, start, extent))
@@ -768,6 +778,9 @@ impl FileTable {
         }
     }
     fn release_handle(&mut self, id: i64) {
+        if self.close_mapping(id) {
+            return;
+        }
         if self.subprocesses.close(id) {
             if let Some(scope) = &mut self.services.scope {
                 scope.released(id);
@@ -816,6 +829,7 @@ impl FileTable {
         Some(digest)
     }
     pub fn close(&mut self, id: i64) -> bool {
+        self.virtual_locks.remove(&id);
         if let Some(path) = self.temporary.remove(&id) {
             let _ = self.unlink_temp(id, &path);
         }
@@ -1373,15 +1387,70 @@ pub enum Op {
     CtEqWord,
     DecimalPrecision,
     WriteDecimalFixed,
+    ChannelNew = 800,
+    ChannelWaitSend,
+    ChannelWaitRecv,
+    ChannelSent,
+    ChannelReceived,
+    ChannelClosed,
+    ScopeBeginMany,
+    ScopePark,
+    ScopeResume,
+    ThreadSupported = 840,
+    ThreadAtomicNew,
+    ThreadAtomicLoad,
+    ThreadAtomicStore,
+    ThreadAtomicSwap,
+    ThreadAtomicAdd,
+    ThreadAtomicCas,
+    ThreadMutexNew,
+    ThreadRwNew,
+    ThreadLockRead,
+    ThreadLockWrite,
+    ThreadUnlock,
+    ThreadValueGet,
+    ThreadValueSet,
+    ThreadSemaphoreNew,
+    ThreadAcquire,
+    ThreadTryAcquire,
+    ThreadRelease,
+    ThreadBarrierNew,
+    ThreadWait,
+    ThreadYield,
     TempCreate = 780,
     TempPersist,
     DirIdentity,
     DirOpenBounded,
-    Sha512Init = 800,
+    NetUnixListen = 900,
+    NetUnixConnect,
+    NetJoinV4,
+    NetLeaveV4,
+    NetJoinV6,
+    NetLeaveV6,
+    NetMulticastLoopV4,
+    NetMulticastLoopV6,
+    NetMulticastTtl,
+    NetMulticastHops,
+    NetMulticastIfV4,
+    NetMulticastIfV6,
+    NetInterfacesSize,
+    NetInterfaces,
+    FileLock = 950,
+    FileTryLock,
+    FileUnlock,
+    FileReadv,
+    FileWritev,
+    NetReadv,
+    NetWritev,
+    MmapOpen,
+    MmapLength,
+    MmapClose,
+    MmapAddress,
+    Sha512Init = 1000,
     Sha512Update,
     Sha512Finalize,
     Sha512Discard,
-    Hmac512Key = 810,
+    Hmac512Key = 1010,
     Hmac512Message,
     Hmac512Tag,
     Hmac512Verify,
@@ -1399,7 +1468,7 @@ pub enum Op {
     Argon2Salt,
     Argon2Params,
     Argon2Output,
-    Ed25519Generate = 830,
+    Ed25519Generate = 1030,
     Ed25519FromSeed,
     Ed25519PublicKey,
     Ed25519SignMsg,
@@ -1408,13 +1477,13 @@ pub enum Op {
     Ed25519VerifyKey,
     Ed25519VerifyMsg,
     Ed25519VerifySig,
-    X25519Generate = 840,
+    X25519Generate = 1040,
     X25519FromBytes,
     X25519PublicKey,
     X25519DhPeer,
     X25519DhOut,
     X25519Close,
-    MlDsa65Generate = 850,
+    MlDsa65Generate = 1050,
     MlDsa65FromSeed,
     MlDsa65PublicKey,
     MlDsa65SignMsg,
@@ -1423,7 +1492,7 @@ pub enum Op {
     MlDsa65VerifyKey,
     MlDsa65VerifyMsg,
     MlDsa65VerifySig,
-    MlDsa87Generate = 860,
+    MlDsa87Generate = 1060,
     MlDsa87FromSeed,
     MlDsa87PublicKey,
     MlDsa87SignMsg,
@@ -1432,13 +1501,13 @@ pub enum Op {
     MlDsa87VerifyKey,
     MlDsa87VerifyMsg,
     MlDsa87VerifySig,
-    SecretFromBytes = 870,
+    SecretFromBytes = 1070,
     SecretGenerate,
     SecretExpose,
     SecretEq,
     SecretClose,
     CryptoClearPending,
-    ParseDecimalF32 = 900,
+    ParseDecimalF32 = 1100,
     WriteDecimalF32,
     WriteDecimalFixedF32,
 }
@@ -1525,7 +1594,29 @@ impl Op {
         Self::NetScopeId,
     ];
 
+    const LOCAL_NET_OPS: &[(Self, &'static str)] = &[
+        (Self::NetUnixListen, "core::net_unix_listen"),
+        (Self::NetUnixConnect, "core::net_unix_connect"),
+        (Self::NetJoinV4, "core::net_join_v4"),
+        (Self::NetLeaveV4, "core::net_leave_v4"),
+        (Self::NetJoinV6, "core::net_join_v6"),
+        (Self::NetLeaveV6, "core::net_leave_v6"),
+        (Self::NetMulticastLoopV4, "core::net_multicast_loop_v4"),
+        (Self::NetMulticastLoopV6, "core::net_multicast_loop_v6"),
+        (Self::NetMulticastTtl, "core::net_multicast_ttl"),
+        (Self::NetMulticastHops, "core::net_multicast_hops"),
+        (Self::NetMulticastIfV4, "core::net_multicast_if_v4"),
+        (Self::NetMulticastIfV6, "core::net_multicast_if_v6"),
+        (Self::NetInterfacesSize, "core::net_interfaces_size"),
+        (Self::NetInterfaces, "core::net_interfaces"),
+    ];
+
     fn service(op: i64) -> Option<Self> {
+        if (Self::NetUnixListen as i64..=Self::NetInterfaces as i64).contains(&op) {
+            return Self::LOCAL_NET_OPS
+                .get((op - Self::NetUnixListen as i64) as usize)
+                .map(|x| x.0);
+        }
         if op >= Self::NetListenOpts as i64 {
             let index = usize::try_from(op - Self::NetListenOpts as i64).ok()?;
             return Self::NET_EXT_OPS.get(index).copied();
@@ -1559,6 +1650,24 @@ impl Op {
         .copied()
     }
     pub fn named(s: &str) -> Option<Self> {
+        if let Some((op, _)) = Self::LOCAL_NET_OPS.iter().find(|(_, name)| *name == s) {
+            return Some(*op);
+        }
+
+        if let Some(op) = crate::threads::named(s) {
+            return Some(op);
+        }
+        if let Some(op) = match s {
+            "core::channel_new" => Some(Self::ChannelNew),
+            "core::channel_wait_send" => Some(Self::ChannelWaitSend),
+            "core::channel_wait_recv" => Some(Self::ChannelWaitRecv),
+            "core::channel_sent" => Some(Self::ChannelSent),
+            "core::channel_received" => Some(Self::ChannelReceived),
+            "core::channel_closed" => Some(Self::ChannelClosed),
+            _ => None,
+        } {
+            return Some(op);
+        }
         if let Some(found) = processes::named(s) {
             return Some(found);
         }
@@ -1630,6 +1739,16 @@ impl Op {
             "core::signal_listen" => Self::SignalListen,
             "core::signal_wait" => Self::SignalWait,
             "core::fs_temp_create" => Self::TempCreate,
+            "core::fs_lock" => Self::FileLock,
+            "core::fs_try_lock" => Self::FileTryLock,
+            "core::fs_unlock" => Self::FileUnlock,
+            "core::fs_readv" => Self::FileReadv,
+            "core::fs_writev" => Self::FileWritev,
+            "core::net_readv" => Self::NetReadv,
+            "core::net_writev" => Self::NetWritev,
+            "core::fs_mmap_open" => Self::MmapOpen,
+            "core::fs_mmap_length" => Self::MmapLength,
+            "core::fs_mmap_close" => Self::MmapClose,
             "core::fs_temp_persist" => Self::TempPersist,
             "core::fs_dir_identity" => Self::DirIdentity,
             "core::fs_open_dir_bounded" => Self::DirOpenBounded,
@@ -1694,16 +1813,21 @@ impl Op {
     pub fn can_suspend(self) -> bool {
         matches!(
             self,
-            Self::ClockSleep
+            Self::ChannelWaitSend
+                | Self::ChannelWaitRecv
+                | Self::ClockSleep
                 | Self::ClockSleepNs
                 | Self::SignalWait
                 | Self::NetAccept
+                | Self::NetUnixConnect
                 | Self::NetConnect
                 | Self::NetSend
                 | Self::NetRecv
                 | Self::NetPeek
                 | Self::NetSendTo
                 | Self::NetRecvFrom
+                | Self::NetReadv
+                | Self::NetWritev
                 | Self::NetResolve
                 | Self::TlsConnect
                 | Self::TlsSend
@@ -1713,6 +1837,9 @@ impl Op {
         )
     }
     pub fn writes(self) -> bool {
+        if crate::threads::output_op(self) {
+            return true;
+        }
         matches!(
             self,
             Self::ProcessPipeRead
@@ -1752,6 +1879,7 @@ impl Op {
                 | Self::NetLocal
                 | Self::NetPeer
                 | Self::NetResolve
+                | Self::NetInterfaces
                 | Self::Stdin
                 | Self::Arg
                 | Self::CurrentDir
@@ -2385,6 +2513,20 @@ impl FileTable {
     }
 
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if (Op::MmapOpen as i64..=Op::MmapAddress as i64).contains(&op) {
+            return self.mapping_op(op, buf, arg, owner);
+        }
+        if let Some(op) = crate::threads::operation(op) {
+            return self.threads.input(op, buf, arg, owner);
+        }
+        if (Op::FileLock as i64..=Op::FileUnlock as i64).contains(&op) {
+            let result = self
+                .file_lock(op, arg, buf == b"x")
+                .map_or_else(|e| io_error_code(e.kind()), i64::from);
+            self.services
+                .record(|| format!("fs.lock {op} {arg} {result}"));
+            return result;
+        }
         if op == Op::DecimalPrecision as i64 {
             self.decimal_precision = Some(arg);
             return 0;
@@ -2506,6 +2648,9 @@ impl FileTable {
             self.services
                 .record(|| format!("fs.{name} {result} {}", trout_kernel::sha256_prefixed(buf)));
             return result;
+        }
+        if (Op::ChannelNew as i64..=Op::ScopeResume as i64).contains(&op) {
+            return self.services.channel_operation(op, arg);
         }
         if let Some(op) = Op::service(op) {
             if (Op::ScopeBegin as i64..=Op::ScopeEnd as i64).contains(&(op as i64)) {
@@ -2717,6 +2862,9 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if let Some(op) = crate::threads::operation(op) {
+            return self.threads.output(op, buf, arg);
+        }
         if op == Op::Zeroize as i64 {
             use zeroize::Zeroize;
             buf.zeroize();

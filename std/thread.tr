@@ -1,0 +1,410 @@
+/// Synchronous OS workers exchange explicit by-value arguments and join before the caller resumes.
+pub enum ThreadError {
+    Unsupported,
+    Invalid,
+    WouldBlock,
+    Deadlock,
+    ThreadPoolFull,
+    SpawnFailed,
+}
+
+fn error(code: i64) -> ThreadError {
+    match code {
+        -4 => Unsupported,
+        -5 => WouldBlock,
+        -6 => Deadlock,
+        -7 => SpawnFailed,
+        _ => Invalid,
+    }
+}
+
+fn status(code: i64) -> Result[bool, ThreadError] {
+    if code < 0 {
+        Err(error(code))
+    } else {
+        Ok(true)
+    }
+}
+
+pub fn supported() -> bool ! Thread {
+    core::thread_supported() > 0
+}
+
+pub fn yield_now() -> Result[bool, ThreadError] ! Thread {
+    status(core::thread_yield())
+}
+
+struct Job[T, R] {
+    input: T,
+    result: R,
+}
+
+fn run_job[T, R, !E: Sync](mut job: Job[T, R], work: fn(T) -> R ! E) ! E {
+    job.result = work(job.input)
+}
+
+/// Run synchronous workers concurrently, then copy their results into distinct destinations.
+pub fn scope_into[A, B, L, R, !E: Sync](left: fn(A) -> L ! E, a: A, mut left_out: L, right: fn(B) -> R ! E, b: B, mut right_out: R) -> Result[bool, ThreadError] ! Thread, E {
+    let mut x: Job[A, L] = Job { input: a, result: left_out }
+    let mut y: Job[B, R] = Job { input: b, result: right_out }
+    let _ = status(core::thread_pair(mut x, left, mut y, right))?
+    left_out = x.result
+    right_out = y.result
+    Ok(true)
+}
+
+pub fn scope[A, B, !E: Sync](left: fn(A) -> i64 ! E, a: A, right: fn(B) -> i64 ! E, b: B) -> Result[(i64, i64), ThreadError] ! Thread, E {
+    let mut x: i64 = 0
+    let mut y: i64 = 0
+    let _ = scope_into[A, B, i64, i64](left, a, mut x, right, b, mut y)?
+    Ok((x, y))
+}
+
+struct Slot[T] {
+    value: T,
+}
+
+struct Exchange {
+    previous: i64,
+    new: i64,
+}
+
+fn reserve(mut p: @stack, payload_bytes: i64) -> Result[bool, ThreadError] ! Thread, Alloc(p) {
+    if !supported() {
+        return Err(Unsupported)
+    }
+    match Bytes::try_alloc(mut p, payload_bytes, 0) {
+        Ok(_) => Ok(true),
+        Err(_) => Err(ThreadPoolFull),
+    }
+}
+
+pub struct AtomicI64 @p {
+    handle: i64,
+}
+
+pub fn atomic_i64(mut p: @stack, v: i64) -> Result[AtomicI64, ThreadError] @p ! Thread, Alloc(p) {
+    let _ = reserve(mut p, 8)?
+    let slot: Slot[i64] = Slot { value: v }
+    let id = core::thread_atomic_new(mut p, slot)
+    if id < 0 {
+        Err(error(id))
+    } else {
+        Ok(AtomicI64 { handle: id })
+    }
+}
+
+impl AtomicI64 {
+    pub fn load(self) -> Result[i64, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: 0 }
+        let _ = status(core::thread_atomic_load(self.handle, mut slot))?
+        Ok(slot.value)
+    }
+
+    pub fn store(self, v: i64) -> Result[bool, ThreadError] ! Thread {
+        let slot: Slot[i64] = Slot { value: v }
+        status(core::thread_atomic_store(self.handle, slot))
+    }
+
+    pub fn swap(self, v: i64) -> Result[i64, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: v }
+        let _ = status(core::thread_atomic_swap(self.handle, mut slot))?
+        Ok(slot.value)
+    }
+
+    pub fn fetch_add(self, v: i64) -> Result[i64, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: v }
+        let _ = status(core::thread_atomic_add(self.handle, mut slot))?
+        Ok(slot.value)
+    }
+
+    pub fn compare_exchange(self, expected: i64, v: i64) -> Result[bool, ThreadError] ! Thread {
+        let before = expected
+        let mut slot = Exchange { previous: before, new: v }
+        let _ = status(core::thread_atomic_cas(self.handle, mut slot))?
+        Ok(slot.previous == before)
+    }
+}
+
+pub struct AtomicU64 @p {
+    handle: i64,
+}
+
+pub fn atomic_u64(mut p: @stack, v: u64) -> Result[AtomicU64, ThreadError] @p ! Thread, Alloc(p) {
+    let _ = reserve(mut p, 8)?
+    let slot: Slot[i64] = Slot { value: v as i64 }
+    let id = core::thread_atomic_new(mut p, slot)
+    if id < 0 {
+        Err(error(id))
+    } else {
+        Ok(AtomicU64 { handle: id })
+    }
+}
+
+impl AtomicU64 {
+    pub fn load(self) -> Result[u64, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: 0 }
+        let _ = status(core::thread_atomic_load(self.handle, mut slot))?
+        Ok(slot.value as u64)
+    }
+
+    pub fn store(self, v: u64) -> Result[bool, ThreadError] ! Thread {
+        let slot: Slot[i64] = Slot { value: v as i64 }
+        status(core::thread_atomic_store(self.handle, slot))
+    }
+
+    pub fn swap(self, v: u64) -> Result[u64, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: v as i64 }
+        let _ = status(core::thread_atomic_swap(self.handle, mut slot))?
+        Ok(slot.value as u64)
+    }
+
+    pub fn fetch_add(self, v: u64) -> Result[u64, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: v as i64 }
+        let _ = status(core::thread_atomic_add(self.handle, mut slot))?
+        Ok(slot.value as u64)
+    }
+
+    pub fn compare_exchange(self, expected: u64, v: u64) -> Result[bool, ThreadError] ! Thread {
+        let before = expected as i64
+        let mut slot = Exchange { previous: before, new: v as i64 }
+        let _ = status(core::thread_atomic_cas(self.handle, mut slot))?
+        Ok(slot.previous == before)
+    }
+}
+
+pub struct AtomicBool @p {
+    handle: i64,
+}
+
+pub fn atomic_bool(mut p: @stack, v: bool) -> Result[AtomicBool, ThreadError] @p ! Thread, Alloc(p) {
+    let _ = reserve(mut p, 8)?
+    let slot: Slot[i64] = Slot { value: if v {
+        1
+    } else {
+        0
+    } }
+    let id = core::thread_atomic_new(mut p, slot)
+    if id < 0 {
+        Err(error(id))
+    } else {
+        Ok(AtomicBool { handle: id })
+    }
+}
+
+impl AtomicBool {
+    pub fn load(self) -> Result[bool, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: 0 }
+        let _ = status(core::thread_atomic_load(self.handle, mut slot))?
+        Ok(slot.value != 0)
+    }
+
+    pub fn store(self, v: bool) -> Result[bool, ThreadError] ! Thread {
+        let slot: Slot[i64] = Slot { value: if v {
+            1
+        } else {
+            0
+        } }
+        status(core::thread_atomic_store(self.handle, slot))
+    }
+
+    pub fn swap(self, v: bool) -> Result[bool, ThreadError] ! Thread {
+        let mut slot: Slot[i64] = Slot { value: if v {
+            1
+        } else {
+            0
+        } }
+        let _ = status(core::thread_atomic_swap(self.handle, mut slot))?
+        Ok(slot.value != 0)
+    }
+
+    pub fn compare_exchange(self, expected: bool, v: bool) -> Result[bool, ThreadError] ! Thread {
+        let before = if expected {
+            1
+        } else {
+            0
+        }
+        let mut slot = Exchange { previous: before, new: if v {
+            1
+        } else {
+            0
+        } }
+        let _ = status(core::thread_atomic_cas(self.handle, mut slot))?
+        Ok(slot.previous == before)
+    }
+}
+
+fn apply_value[T, U](f: fn(T) -> U, v: T) -> U {
+    f(v)
+}
+
+pub struct Mutex[T] @p {
+    handle: i64,
+    initial: T,
+}
+
+pub fn mutex[T](mut p: @stack, v: T) -> Result[Mutex[T], ThreadError] @p ! Thread, Alloc(p) {
+    let slot: Slot[T] = Slot { value: v }
+    let _ = reserve(mut p, core::thread_payload_bytes(slot))?
+    let id = core::thread_mutex_new(mut p, slot)
+    if id < 0 {
+        Err(error(id))
+    } else {
+        Ok(Mutex { handle: id, initial: v })
+    }
+}
+
+fn write_locked[T](handle: i64, v: T) -> Result[bool, ThreadError] ! Thread {
+    let slot: Slot[T] = Slot { value: v }
+    let _ = status(core::thread_lock_write(handle))?
+    let code = core::thread_value_set(handle, slot)
+    let _ = status(core::thread_unlock(handle))?
+    status(code)
+}
+
+fn read_locked[T, U](handle: i64, initial: T, f: fn(T) -> U) -> Result[U, ThreadError] ! Thread {
+    let mut slot: Slot[T] = Slot { value: initial }
+    let _ = status(core::thread_lock_read(handle))?
+    let code = core::thread_value_get(handle, mut slot)
+    if code < 0 {
+        let _ = core::thread_unlock(handle)
+        return Err(error(code))
+    }
+    let value = apply_value[T, U](f, slot.value)
+    let _ = status(core::thread_unlock(handle))?
+    Ok(value)
+}
+
+fn update_locked[T](handle: i64, initial: T, f: fn(T) -> T) -> Result[T, ThreadError] ! Thread {
+    let mut slot: Slot[T] = Slot { value: initial }
+    let _ = status(core::thread_lock_write(handle))?
+    let code = core::thread_value_get(handle, mut slot)
+    if code < 0 {
+        let _ = core::thread_unlock(handle)
+        return Err(error(code))
+    }
+    slot.value = apply_value[T, T](f, slot.value)
+    let written = core::thread_value_set(handle, slot)
+    let _ = status(core::thread_unlock(handle))?
+    let _ = status(written)?
+    Ok(slot.value)
+}
+
+impl[T] Mutex[T] {
+    pub fn read(self) -> Result[T, ThreadError] ! Thread {
+        read_locked[T, T](self.handle, self.initial, |v| v)
+    }
+
+    pub fn write(self, v: T) -> Result[bool, ThreadError] ! Thread {
+        write_locked(self.handle, v)
+    }
+
+    pub fn with_read[U](self, f: fn(T) -> U) -> Result[U, ThreadError] ! Thread {
+        read_locked[T, U](self.handle, self.initial, f)
+    }
+
+    pub fn update(self, f: fn(T) -> T) -> Result[T, ThreadError] ! Thread {
+        update_locked[T](self.handle, self.initial, f)
+    }
+}
+
+pub struct RwLock[T] @p {
+    handle: i64,
+    initial: T,
+}
+
+pub fn rwlock[T](mut p: @stack, v: T) -> Result[RwLock[T], ThreadError] @p ! Thread, Alloc(p) {
+    let slot: Slot[T] = Slot { value: v }
+    let _ = reserve(mut p, core::thread_payload_bytes(slot))?
+    let id = core::thread_rw_new(mut p, slot)
+    if id < 0 {
+        Err(error(id))
+    } else {
+        Ok(RwLock { handle: id, initial: v })
+    }
+}
+
+impl[T] RwLock[T] {
+    pub fn read(self) -> Result[T, ThreadError] ! Thread {
+        read_locked[T, T](self.handle, self.initial, |v| v)
+    }
+
+    pub fn write(self, v: T) -> Result[bool, ThreadError] ! Thread {
+        write_locked(self.handle, v)
+    }
+
+    pub fn with_read[U](self, f: fn(T) -> U) -> Result[U, ThreadError] ! Thread {
+        read_locked[T, U](self.handle, self.initial, f)
+    }
+
+    pub fn update(self, f: fn(T) -> T) -> Result[T, ThreadError] ! Thread {
+        update_locked[T](self.handle, self.initial, f)
+    }
+}
+
+pub struct Semaphore @p {
+    handle: i64,
+}
+
+pub fn semaphore(mut p: @stack, v: i64) -> Result[Semaphore, ThreadError] @p ! Thread, Alloc(p) {
+    if !supported() {
+        return Err(Unsupported)
+    }
+    if v < 0 {
+        return Err(Invalid)
+    }
+    let _ = reserve(mut p, 8)?
+    let slot: Slot[i64] = Slot { value: v }
+    let id = core::thread_semaphore_new(mut p, slot)
+    if id < 0 {
+        Err(error(id))
+    } else {
+        Ok(Semaphore { handle: id })
+    }
+}
+
+impl Semaphore {
+    pub fn acquire(self) -> Result[bool, ThreadError] ! Thread {
+        status(core::thread_acquire(self.handle))
+    }
+
+    pub fn try_acquire(self) -> Result[bool, ThreadError] ! Thread {
+        status(core::thread_try_acquire(self.handle))
+    }
+
+    pub fn release(self) -> Result[bool, ThreadError] ! Thread {
+        status(core::thread_release(self.handle))
+    }
+}
+
+pub struct Barrier @p {
+    handle: i64,
+}
+
+pub fn barrier(mut p: @stack, v: i64) -> Result[Barrier, ThreadError] @p ! Thread, Alloc(p) {
+    if !supported() {
+        return Err(Unsupported)
+    }
+    if v < 1 {
+        return Err(Invalid)
+    }
+    let _ = reserve(mut p, 8)?
+    let slot: Slot[i64] = Slot { value: v }
+    let id = core::thread_barrier_new(mut p, slot)
+    if id < 0 {
+        Err(error(id))
+    } else {
+        Ok(Barrier { handle: id })
+    }
+}
+
+impl Barrier {
+    pub fn wait(self) -> Result[bool, ThreadError] ! Thread {
+        let code = core::thread_wait(self.handle)
+        if code < 0 {
+            Err(error(code))
+        } else {
+            Ok(code == 1)
+        }
+    }
+}
