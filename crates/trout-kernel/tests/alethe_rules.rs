@@ -169,6 +169,10 @@ fn only_the_tier0_rule_set_is_accepted() {
         "eq_resolve",
         "la_totality",
         "arith_poly_norm_rel",
+        "th_resolution",
+        "pool_capacity",
+        "subproof",
+        "contraction",
     ] {
         let cert = format!("(assume a (= x x)) (step t1 (cl) :rule {rule} :premises (a))");
         let err = check_alethe_proof(&cert, &sig).unwrap_err();
