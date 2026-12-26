@@ -1,3 +1,5 @@
+use std::bytes::codec
+
 pub enum ErrorKind {
     NotFound,
     PermissionDenied,
@@ -212,6 +214,188 @@ impl BytesCursor {
         }
     }
 
+    pub fn set_position(mut self, pos: i64) -> bool {
+        if pos < 0 || pos > self.data.len {
+            return false
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Borrow exactly n initialized bytes. Failure preserves the position.
+    pub fn read_slice(mut self, n: i64) -> Option[Bytes] {
+        if n < 0 || self.pos < 0 || self.pos > self.end || n > self.end - self.pos {
+            return None
+        }
+        let out = core::view(self.data, self.pos, self.pos + n)?
+        self.pos += n
+        Some(out)
+    }
+
+    /// Write the complete input or leave the buffer and position intact.
+    pub fn write_slice(mut self, src: Bytes) -> bool {
+        if self.pos < 0 || self.pos > self.data.len || src.len > self.data.len - self.pos {
+            return false
+        }
+        let mut data = self.data
+        for i in 0..src.len {
+            let _ = core::set(mut data, self.pos + i, core::octet(src, i) as u8)
+        }
+        self.advance_write(src.len)
+        true
+    }
+
+    fn advance_write(mut self, n: i64) {
+        self.pos += n
+        if self.pos > self.end {
+            self.end = self.pos
+        }
+    }
+
+    fn read_integer(mut self, width: i64, little: bool) -> Option[u64] {
+        if self.pos < 0 || self.pos > self.end || width > self.end - self.pos {
+            return None
+        }
+        let bits = codec::read_word(self.data, self.pos, width, little)?
+        self.pos += width
+        Some(bits)
+    }
+
+    fn write_integer(mut self, width: i64, bits: u64, little: bool) -> bool {
+        let mut data = self.data
+        if !codec::write_word(mut data, self.pos, width, bits, little) {
+            return false
+        }
+        self.advance_write(width)
+        true
+    }
+
+    pub fn read_u16_le(mut self) -> Option[u16] {
+        let bits = self.read_integer(2, true)?
+        Some(bits as u16)
+    }
+
+    pub fn write_u16_le(mut self, value: u16) -> bool {
+        self.write_integer(2, value as u64, true)
+    }
+
+    pub fn read_u16_be(mut self) -> Option[u16] {
+        let bits = self.read_integer(2, false)?
+        Some(bits as u16)
+    }
+
+    pub fn write_u16_be(mut self, value: u16) -> bool {
+        self.write_integer(2, value as u64, false)
+    }
+
+    pub fn read_u32_le(mut self) -> Option[u32] {
+        let bits = self.read_integer(4, true)?
+        Some(bits as u32)
+    }
+
+    pub fn write_u32_le(mut self, value: u32) -> bool {
+        self.write_integer(4, value as u64, true)
+    }
+
+    pub fn read_u32_be(mut self) -> Option[u32] {
+        let bits = self.read_integer(4, false)?
+        Some(bits as u32)
+    }
+
+    pub fn write_u32_be(mut self, value: u32) -> bool {
+        self.write_integer(4, value as u64, false)
+    }
+
+    pub fn read_u64_le(mut self) -> Option[u64] {
+        let bits = self.read_integer(8, true)?
+        Some(bits as u64)
+    }
+
+    pub fn write_u64_le(mut self, value: u64) -> bool {
+        self.write_integer(8, value as u64, true)
+    }
+
+    pub fn read_u64_be(mut self) -> Option[u64] {
+        let bits = self.read_integer(8, false)?
+        Some(bits as u64)
+    }
+
+    pub fn write_u64_be(mut self, value: u64) -> bool {
+        self.write_integer(8, value as u64, false)
+    }
+
+    pub fn read_i16_le(mut self) -> Option[i16] {
+        let bits = self.read_integer(2, true)?
+        Some(codec::signed16(bits as u16))
+    }
+
+    pub fn write_i16_le(mut self, value: i16) -> bool {
+        self.write_integer(2, value as u64, true)
+    }
+
+    pub fn read_i16_be(mut self) -> Option[i16] {
+        let bits = self.read_integer(2, false)?
+        Some(codec::signed16(bits as u16))
+    }
+
+    pub fn write_i16_be(mut self, value: i16) -> bool {
+        self.write_integer(2, value as u64, false)
+    }
+
+    pub fn read_i32_le(mut self) -> Option[i32] {
+        let bits = self.read_integer(4, true)?
+        Some(codec::signed32(bits as u32))
+    }
+
+    pub fn write_i32_le(mut self, value: i32) -> bool {
+        self.write_integer(4, value as u64, true)
+    }
+
+    pub fn read_i32_be(mut self) -> Option[i32] {
+        let bits = self.read_integer(4, false)?
+        Some(codec::signed32(bits as u32))
+    }
+
+    pub fn write_i32_be(mut self, value: i32) -> bool {
+        self.write_integer(4, value as u64, false)
+    }
+
+    pub fn read_i64_le(mut self) -> Option[i64] {
+        let bits = self.read_integer(8, true)?
+        Some(bits as i64)
+    }
+
+    pub fn write_i64_le(mut self, value: i64) -> bool {
+        self.write_integer(8, value as u64, true)
+    }
+
+    pub fn read_i64_be(mut self) -> Option[i64] {
+        let bits = self.read_integer(8, false)?
+        Some(bits as i64)
+    }
+
+    pub fn write_i64_be(mut self, value: i64) -> bool {
+        self.write_integer(8, value as u64, false)
+    }
+
+    pub fn read_f64_le(mut self) -> Option[f64] {
+        let bits = self.read_integer(8, true)?
+        Some(core::from_bits(bits as i64))
+    }
+
+    pub fn write_f64_le(mut self, value: f64) -> bool {
+        self.write_integer(8, core::bits(value) as u64, true)
+    }
+
+    pub fn read_f64_be(mut self) -> Option[f64] {
+        let bits = self.read_integer(8, false)?
+        Some(core::from_bits(bits as i64))
+    }
+
+    pub fn write_f64_be(mut self, value: f64) -> bool {
+        self.write_integer(8, core::bits(value) as u64, false)
+    }
+
     pub fn written(self) -> Bytes {
         match core::view(self.data, 0, self.end) {
             Some(v) => v,
@@ -269,17 +453,25 @@ impl Write for BytesCursor {
     }
 }
 
+// The possible offset interval fits in i64 because both base and capacity
+// are nonnegative and base is in bounds. Validate before adding the offset.
+fn relative_position(base: i64, offset: i64, capacity: i64) -> i64 {
+    if base < 0 || base > capacity || offset < -base || offset > capacity - base {
+        return -1
+    }
+    base + offset
+}
+
 impl Seek for BytesCursor {
     pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoError] {
         let target = match pos {
             Start(off) => off,
-            Current(off) => self.pos + off,
-            End(off) => self.end + off,
+            Current(off) => relative_position(self.pos, off, self.data.len),
+            End(off) => relative_position(self.end, off, self.data.len),
         }
-        if target < 0 || target > self.data.len {
+        if !self.set_position(target) {
             return Err(Kind(InvalidInput))
         }
-        self.pos = target
         Ok(target)
     }
 }

@@ -1,3 +1,5 @@
+use std::slice
+
 pub spec Hash {
     fn hash(self) -> u64
 }
@@ -364,7 +366,7 @@ impl[T] RingBuf[T] {
         if self.len >= slots.len || slots.len <= 0 {
             return false
         }
-        let i = (self.head + self.len) % slots.len
+        let i = ring_slot(self.head, self.len, slots.len)
         if !core::set(mut slots, i, Some(value)) {
             return false
         }
@@ -395,6 +397,56 @@ impl[T] RingBuf[T] {
             Some(x) => x,
             None => None,
         }
+    }
+
+    pub fn push_back(mut self, value: T) -> bool {
+        self.enqueue(value)
+    }
+
+    pub fn pop_front(mut self) -> Option[T] {
+        self.dequeue()
+    }
+
+    pub fn push_front(mut self, value: T) -> bool {
+        if self.is_full() {
+            return false
+        }
+        let head = if self.head == 0 {
+            self.slots.len - 1
+        } else {
+            self.head - 1
+        }
+        let mut slots = self.slots
+        if !core::set(mut slots, head, Some(value)) {
+            return false
+        }
+        self.head = head
+        self.len += 1
+        true
+    }
+
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.len {
+            return None
+        }
+        let i = ring_slot(self.head, index, self.slots.len)
+        core::get(self.slots, i)?
+    }
+
+    pub fn peek_back(self) -> Option[T] {
+        self.get(self.len - 1)
+    }
+
+    pub fn pop_back(mut self) -> Option[T] {
+        if self.len == 0 {
+            return None
+        }
+        let i = ring_slot(self.head, self.len - 1, self.slots.len)
+        let mut slots = self.slots
+        let removed = core::get(slots, i)?
+        let _ = core::set(mut slots, i, None)
+        self.len -= 1
+        removed
     }
 
     pub fn clear(mut self) {
@@ -591,6 +643,16 @@ fn truncate_target(len: i64, new_len: i64) -> i64
     }
 }
 
+// Both head and offset are in 0..capacity; avoid overflowing their sum.
+fn ring_slot(head: i64, offset: i64, capacity: i64) -> i64 {
+    let remaining = capacity - head
+    if offset >= remaining {
+        offset - remaining
+    } else {
+        head + offset
+    }
+}
+
 fn next_slot(i: i64, capacity: i64) -> i64
   ens ret >= 0 && (capacity <= 0 || ret < capacity)
   ens (ret == 0) == (capacity <= 0 || i < 0 || i >= capacity - 1)
@@ -676,6 +738,737 @@ pub fn contains[T: Hash + Eq](s: HashSet[T], key: T) -> bool {
 
 pub fn discard[T: Hash + Eq](mut s: HashSet[T], key: T) -> bool {
     s.discard(key)
+}
+
+/// A max-heap. The _by operations take a signed comparator like slice::sort_by.
+/// Use the same ordering until the heap is empty or cleared.
+pub struct BinaryHeap[T] @p {
+    data: Vec[T],
+}
+
+pub fn binary_heap[T](mut p: @stack, capacity: i64) -> Result[BinaryHeap[T], PoolFull] @p ! Alloc(p) {
+    if capacity == 0 {
+        let slots: Slice[Option[T]] = []
+        return Ok(BinaryHeap { data: Vec { slots: slots, len: 0 } })
+    }
+    let data = vector[T](mut p, capacity)?
+    Ok(BinaryHeap { data: data })
+}
+
+impl[T] BinaryHeap[T] {
+    pub fn len(self) -> i64 {
+        self.data.len
+    }
+
+    pub fn capacity(self) -> i64 {
+        self.data.slots.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn is_full(self) -> bool {
+        self.data.is_full()
+    }
+
+    pub fn peek(self) -> Option[T] {
+        self.data.get(0)
+    }
+
+    pub fn clear(mut self) {
+        self.data.clear()
+    }
+
+    pub fn push_by[!E: Sync](mut self, value: T, cmp: fn(T, T) -> i64 ! E) -> bool ! E {
+        let mut hole = self.data.len
+        if !self.data.push(value) {
+            return false
+        }
+        while hole > 0 {
+            let parent = (hole - 1) / 2
+            let top = match self.data.get(parent) {
+                Some(v) => v,
+                None => return false,
+            }
+            if cmp(top, value) >= 0 {
+                break
+            }
+            let _ = self.data.set(hole, top)
+            hole = parent
+        }
+        self.data.set(hole, value)
+    }
+
+    pub fn pop_by[!E: Sync](mut self, cmp: fn(T, T) -> i64 ! E) -> Option[T] ! E {
+        let result = self.data.get(0)?
+        let last = self.data.pop()?
+        let n = self.data.len
+        if n > 0 {
+            let mut hole = 0
+            while hole < n / 2 {
+                let mut child = hole * 2 + 1
+                let mut value = self.data.get(child)?
+                if child + 1 < n {
+                    let other = self.data.get(child + 1)?
+                    if cmp(value, other) < 0 {
+                        child += 1
+                        value = other
+                    }
+                }
+                if cmp(last, value) >= 0 {
+                    break
+                }
+                let _ = self.data.set(hole, value)
+                hole = child
+            }
+            let _ = self.data.set(hole, last)
+        }
+        Some(result)
+    }
+}
+
+impl[T: slice::Ord] BinaryHeap[T] {
+    pub fn push(mut self, value: T) -> bool {
+        self.push_by(value, |a, b| a.cmp(b).to_i64())
+    }
+
+    pub fn pop(mut self) -> Option[T] {
+        self.pop_by(|a, b| a.cmp(b).to_i64())
+    }
+}
+
+pub struct BitSet @p {
+    words: Slice[u64],
+    bits: i64,
+}
+
+pub fn bit_set(mut p: @stack, bits: i64) -> Result[BitSet, PoolFull] @p ! Alloc(p) {
+    if bits < 0 {
+        return Err(PoolFull)
+    }
+    let count = if bits == 0 {
+        0
+    } else {
+        1 + (bits - 1) / 64
+    }
+    let mut words: Slice[u64] = []
+    if count > 0 {
+        words = p.try_alloc_slice[u64](count, 0 as u64)?
+    }
+    Ok(BitSet { words: words, bits: bits })
+}
+
+impl BitSet {
+    pub fn capacity(self) -> i64 {
+        self.bits
+    }
+
+    pub fn test(self, bit: i64) -> bool {
+        if bit < 0 || bit >= self.bits {
+            return false
+        }
+        let word = match core::get(self.words, bit / 64) {
+            Some(w) => w,
+            None => return false,
+        }
+        (word & ((1 as u64) << ((bit % 64) as u64))) != (0 as u64)
+    }
+
+    fn update(mut self, bit: i64, mode: i64) -> bool {
+        if bit < 0 || bit >= self.bits {
+            return false
+        }
+        let index = bit / 64
+        let mask = (1 as u64) << ((bit % 64) as u64)
+        let mut words = self.words
+        let word = match core::get(words, index) {
+            Some(w) => w,
+            None => return false,
+        }
+        let new_word = if mode == 0 {
+            word & ~mask
+        } else if mode == 1 {
+            word | mask
+        } else {
+            word ^ mask
+        }
+        core::set(mut words, index, new_word)
+    }
+
+    pub fn set(mut self, bit: i64) -> bool {
+        self.update(bit, 1)
+    }
+
+    pub fn clear_bit(mut self, bit: i64) -> bool {
+        self.update(bit, 0)
+    }
+
+    pub fn toggle(mut self, bit: i64) -> bool {
+        self.update(bit, 2)
+    }
+
+    pub fn count_ones(self) -> i64 {
+        let mut total = 0
+        for i in 0..self.words.len {
+            let word = match core::get(self.words, i) {
+                Some(w) => w,
+                None => return total,
+            }
+            total += core::count_ones(word)
+        }
+        total
+    }
+
+    pub fn first_set(self) -> Option[i64] {
+        for i in 0..self.words.len {
+            let word = core::get(self.words, i)?
+            if word != (0 as u64) {
+                return Some(i * 64 + core::trailing_zeros(word))
+            }
+        }
+        None
+    }
+
+    // The receiver is the destination. Incompatible domains leave it untouched.
+    fn combine(mut self, other: BitSet, union: bool) -> bool {
+        if self.bits != other.bits {
+            return false
+        }
+        let mut words = self.words
+        for i in 0..words.len {
+            let a = match core::get(words, i) {
+                Some(w) => w,
+                None => return false,
+            }
+            let b = match core::get(other.words, i) {
+                Some(w) => w,
+                None => return false,
+            }
+            let _ = core::set(mut words, i, if union {
+                a | b
+            } else {
+                a & b
+            })
+        }
+        true
+    }
+
+    pub fn union_into(mut self, other: BitSet) -> bool {
+        self.combine(other, true)
+    }
+
+    pub fn intersect_into(mut self, other: BitSet) -> bool {
+        self.combine(other, false)
+    }
+}
+
+// Leaf-oriented 2–3 B+ tree. Every branch has two or three children, and all leaves
+// are at one depth. Each child caches its first leaf as a separator. prev/next thread
+// the leaves so a bounded traversal only descends the tree when it starts.
+struct TreeNode[K, V] {
+    pair: Option[(K, V)],
+    parent: i64,
+    first: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+    prev: i64,
+    next: i64,
+}
+
+fn vacant_node[K, V]() -> TreeNode[K, V] {
+    let empty: Option[(K, V)] = None
+    TreeNode { pair: empty, parent: -1, first: -1, a: -1, b: -1, c: -1, prev: -1, next: -1 }
+}
+
+pub struct BTreeMap[K, V] @p {
+    slots: Slice[TreeNode[K, V]],
+    root: i64,
+    free: i64,
+    used: i64,
+    len: i64,
+    capacity: i64,
+}
+
+pub struct BTreeEntries[K, V] @p {
+    slots: Slice[TreeNode[K, V]],
+    current: i64,
+    end: i64,
+}
+
+pub fn btree_map[K, V](mut p: @stack, capacity: i64) -> Result[BTreeMap[K, V], PoolFull] @p ! Alloc(p) {
+    if capacity < 0 || capacity > 4611686018427387904 {
+        return Err(PoolFull)
+    }
+    // At least two children per branch implies at most n-1 branches for n leaves.
+    let count = if capacity == 0 {
+        0
+    } else {
+        capacity + (capacity - 1)
+    }
+    let mut slots: Slice[TreeNode[K, V]] = []
+    if count > 0 {
+        slots = p.try_alloc_slice(count, vacant_node[K, V]())?
+    }
+    Ok(BTreeMap { slots: slots, root: -1, free: -1, used: 0, len: 0, capacity: capacity })
+}
+
+impl[K, V] BTreeEntries[K, V] {
+    pub fn next(mut self) -> Option[(K, V)] {
+        if self.current < 0 || self.current == self.end {
+            return None
+        }
+        let n = core::get(self.slots, self.current)?
+        self.current = n.next
+        n.pair
+    }
+}
+
+impl[K, V] BTreeMap[K, V] {
+    pub fn len(self) -> i64 {
+        self.len
+    }
+
+    pub fn capacity(self) -> i64 {
+        self.capacity
+    }
+
+    pub fn is_full(self) -> bool {
+        self.len == self.capacity
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    fn node(self, id: i64) -> TreeNode[K, V] {
+        match core::get(self.slots, id) {
+            Some(n) => n,
+            None => vacant_node[K, V](),
+        }
+    }
+
+    fn save(mut self, id: i64, n: TreeNode[K, V]) {
+        let mut slots = self.slots
+        let _ = core::set(mut slots, id, n)
+    }
+
+    fn take_slot(mut self) -> i64 {
+        if self.free >= 0 {
+            let id = self.free
+            self.free = self.node(id).next
+            return id
+        }
+        let id = self.used
+        self.used += 1
+        id
+    }
+
+    fn release_slot(mut self, id: i64) {
+        let mut n = vacant_node[K, V]()
+        n.next = self.free
+        self.save(id, n)
+        self.free = id
+    }
+
+    fn set_parent(mut self, child: i64, parent: i64) {
+        let mut n = self.node(child)
+        n.parent = parent
+        self.save(child, n)
+    }
+
+    fn set_prev(mut self, id: i64, prev: i64) {
+        if id >= 0 {
+            let mut n = self.node(id)
+            n.prev = prev
+            self.save(id, n)
+        }
+    }
+
+    fn set_next(mut self, id: i64, next: i64) {
+        if id >= 0 {
+            let mut n = self.node(id)
+            n.next = next
+            self.save(id, n)
+        }
+    }
+
+    fn branch(mut self, id: i64, parent: i64, a: i64, b: i64, c: i64) {
+        let mut n = vacant_node[K, V]()
+        n.parent = parent
+        n.first = self.node(a).first
+        n.a = a
+        n.b = b
+        n.c = c
+        self.save(id, n)
+        self.set_parent(a, id)
+        self.set_parent(b, id)
+        if c >= 0 {
+            self.set_parent(c, id)
+        }
+    }
+
+    fn refresh_first(mut self, start: i64) {
+        let mut id = start
+        while id >= 0 {
+            let mut n = self.node(id)
+            let first = self.node(n.a).first
+            if n.first == first {
+                break
+            }
+            n.first = first
+            self.save(id, n)
+            id = n.parent
+        }
+    }
+
+    // Replace one child by two. A full branch splits into two 2-nodes and
+    // propagates a single split to its parent.
+    fn insert_children(mut self, original: i64, left: i64, right: i64) {
+        let mut replaced = original
+        let mut x = left
+        let mut y = right
+        let mut parent = self.node(original).parent
+        while parent >= 0 {
+            let n = self.node(parent)
+            let mut a = n.a
+            let mut b = n.b
+            let mut c = n.c
+            let mut d = -1
+            if replaced == n.a {
+                a = x
+                b = y
+                c = n.b
+                d = n.c
+            } else if replaced == n.b {
+                b = x
+                c = y
+                d = n.c
+            } else {
+                c = x
+                d = y
+            }
+            if d < 0 {
+                self.branch(parent, n.parent, a, b, c)
+                self.refresh_first(n.parent)
+                return
+            }
+            let sibling = self.take_slot()
+            self.branch(parent, n.parent, a, b, -1)
+            self.branch(sibling, n.parent, c, d, -1)
+            replaced = parent
+            x = parent
+            y = sibling
+            parent = n.parent
+        }
+        let root = self.take_slot()
+        self.branch(root, -1, x, y, -1)
+        self.root = root
+    }
+
+    // A deficient branch has one child. Borrow from a neighboring 3-node, or
+    // merge with a 2-node and remove the redundant branch one level up.
+    fn remove_child(mut self, start: i64, child: i64) {
+        let mut id = start
+        let mut removed = child
+        while id >= 0 {
+            let n = self.node(id)
+            let mut a = n.a
+            let mut b = n.b
+            if removed == n.a {
+                a = n.b
+                b = n.c
+            } else if removed == n.b {
+                b = n.c
+            }
+            if b >= 0 {
+                self.branch(id, n.parent, a, b, -1)
+                self.refresh_first(n.parent)
+                return
+            }
+            if n.parent < 0 {
+                self.root = a
+                self.set_parent(a, -1)
+                self.release_slot(id)
+                return
+            }
+            let up = self.node(n.parent)
+            let right = id == up.a
+            let neighbor = if right {
+                up.b
+            } else if id == up.b {
+                up.a
+            } else {
+                up.b
+            }
+            let sib = self.node(neighbor)
+            if sib.c >= 0 {
+                if right {
+                    self.branch(id, n.parent, a, sib.a, -1)
+                    self.branch(neighbor, n.parent, sib.b, sib.c, -1)
+                } else {
+                    self.branch(neighbor, n.parent, sib.a, sib.b, -1)
+                    self.branch(id, n.parent, sib.c, a, -1)
+                }
+                self.refresh_first(n.parent)
+                return
+            }
+            if right {
+                self.branch(neighbor, n.parent, a, sib.a, sib.b)
+            } else {
+                self.branch(neighbor, n.parent, sib.a, sib.b, a)
+            }
+            self.release_slot(id)
+            removed = id
+            id = n.parent
+        }
+    }
+
+    pub fn entries(self) -> BTreeEntries[K, V] {
+        BTreeEntries { slots: self.slots, current: self.node(self.root).first, end: -1 }
+    }
+
+    pub fn iter(self) -> BTreeEntries[K, V] {
+        self.entries()
+    }
+
+    pub fn clear(mut self) {
+        self.root = -1
+        self.free = -1
+        self.used = 0
+        self.len = 0
+    }
+}
+
+impl[K: slice::Ord, V] BTreeMap[K, V] {
+    fn compare_leaf(self, id: i64, key: K) -> i64 {
+        match self.node(id).pair {
+            Some(pair) => {
+                let (stored, value) = pair
+                stored.cmp(key).to_i64()
+            },
+            None => 0,
+        }
+    }
+
+    fn find_leaf(self, key: K) -> i64 {
+        let mut id = self.root
+        while id >= 0 {
+            let n = self.node(id)
+            if n.a < 0 {
+                break
+            }
+            if self.compare_leaf(self.node(n.b).first, key) > 0 {
+                id = n.a
+            } else if n.c < 0 || self.compare_leaf(self.node(n.c).first, key) > 0 {
+                id = n.b
+            } else {
+                id = n.c
+            }
+        }
+        id
+    }
+
+    fn bound_slot(self, key: K, strict: bool) -> i64 {
+        let id = self.find_leaf(key)
+        if id < 0 {
+            return -1
+        }
+        let order = self.compare_leaf(id, key)
+        if order < 0 || (strict && order == 0) {
+            self.node(id).next
+        } else {
+            id
+        }
+    }
+
+    pub fn lower_bound(self, key: K) -> Option[(K, V)] {
+        self.node(self.bound_slot(key, false)).pair
+    }
+
+    pub fn upper_bound(self, key: K) -> Option[(K, V)] {
+        self.node(self.bound_slot(key, true)).pair
+    }
+
+    /// Walk [lo, hi) in key order. As with entries(), finish the traversal before
+    /// inserting, clearing or removing entries from this map.
+    pub fn range(self, lo: K, hi: K) -> BTreeEntries[K, V] {
+        let stop = self.bound_slot(hi, false)
+        let start = if lo.cmp(hi).is_less() {
+            self.bound_slot(lo, false)
+        } else {
+            stop
+        }
+        BTreeEntries { slots: self.slots, current: start, end: stop }
+    }
+
+    pub fn lookup(self, key: K) -> Option[V] {
+        let id = self.find_leaf(key)
+        if id < 0 || self.compare_leaf(id, key) != 0 {
+            return None
+        }
+        let (k, v) = self.node(id).pair?
+        Some(v)
+    }
+
+    pub fn get(self, key: K) -> Option[V] {
+        self.lookup(key)
+    }
+
+    pub fn contains_key(self, key: K) -> bool {
+        match self.lookup(key) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn insert(mut self, key: K, value: V) -> bool {
+        let leaf = self.find_leaf(key)
+        let order = self.compare_leaf(leaf, key)
+        if leaf >= 0 && order == 0 {
+            let mut n = self.node(leaf)
+            n.pair = Some((key, value))
+            self.save(leaf, n)
+            return true
+        }
+        if self.is_full() {
+            return false
+        }
+        let id = self.take_slot()
+        let mut n = vacant_node[K, V]()
+        n.first = id
+        n.pair = Some((key, value))
+        if leaf < 0 {
+            self.save(id, n)
+            self.root = id
+        } else {
+            let current = self.node(leaf)
+            if order > 0 {
+                n.prev = current.prev
+                n.next = leaf
+            } else {
+                n.prev = leaf
+                n.next = current.next
+            }
+            self.set_next(n.prev, id)
+            self.set_prev(n.next, id)
+            self.save(id, n)
+            if order > 0 {
+                self.insert_children(leaf, id, leaf)
+            } else {
+                self.insert_children(leaf, leaf, id)
+            }
+        }
+        self.len += 1
+        true
+    }
+
+    pub fn remove(mut self, key: K) -> Option[V] {
+        let id = self.find_leaf(key)
+        if id < 0 || self.compare_leaf(id, key) != 0 {
+            return None
+        }
+        let n = self.node(id)
+        let (k, v) = n.pair?
+        self.set_next(n.prev, n.next)
+        self.set_prev(n.next, n.prev)
+        if n.parent < 0 {
+            self.root = -1
+        } else {
+            self.remove_child(n.parent, id)
+        }
+        self.release_slot(id)
+        self.len -= 1
+        Some(v)
+    }
+}
+
+pub struct BTreeSet[T] @p {
+    map: BTreeMap[T, bool],
+}
+
+pub struct BTreeKeys[T] @p {
+    entries: BTreeEntries[T, bool],
+}
+
+pub fn btree_set[T](mut p: @stack, capacity: i64) -> Result[BTreeSet[T], PoolFull] @p ! Alloc(p) {
+    let map = btree_map[T, bool](mut p, capacity)?
+    Ok(BTreeSet { map: map })
+}
+
+impl[T] BTreeKeys[T] {
+    pub fn next(mut self) -> Option[T] {
+        let (key, present) = self.entries.next()?
+        Some(key)
+    }
+}
+
+impl[T: slice::Ord] BTreeSet[T] {
+    pub fn len(self) -> i64 {
+        self.map.len
+    }
+
+    pub fn capacity(self) -> i64 {
+        self.map.capacity
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn is_full(self) -> bool {
+        self.map.is_full()
+    }
+
+    pub fn add(mut self, key: T) -> bool {
+        self.map.insert(key, true)
+    }
+
+    pub fn insert(mut self, key: T) -> bool {
+        self.add(key)
+    }
+
+    pub fn contains(self, key: T) -> bool {
+        self.map.contains_key(key)
+    }
+
+    pub fn discard(mut self, key: T) -> bool {
+        match self.map.remove(key) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    pub fn remove(mut self, key: T) -> bool {
+        self.discard(key)
+    }
+
+    pub fn clear(mut self) {
+        self.map.clear()
+    }
+
+    pub fn entries(self) -> BTreeKeys[T] {
+        BTreeKeys { entries: self.map.entries() }
+    }
+
+    pub fn iter(self) -> BTreeKeys[T] {
+        self.entries()
+    }
+
+    pub fn range(self, lo: T, hi: T) -> BTreeKeys[T] {
+        BTreeKeys { entries: self.map.range(lo, hi) }
+    }
+
+    pub fn lower_bound(self, key: T) -> Option[T] {
+        let (value, present) = self.map.lower_bound(key)?
+        Some(value)
+    }
+
+    pub fn upper_bound(self, key: T) -> Option[T] {
+        let (value, present) = self.map.upper_bound(key)?
+        Some(value)
+    }
 }
 
 @test
@@ -937,4 +1730,201 @@ fn custom_struct_and_enum_hash_keys() {
     assert(!cs.contains(Green))
     assert(cs.discard(Blue))
     assert(!cs.contains(Blue))
+}
+
+@test
+fn collection_pool_boundaries() {
+    // Four Option[i64] heap slots; seven ten-word tree nodes for four key/value
+    // leaves; two u64 words for 65 bits. A failing reservation is atomic.
+    pool heap_short = StackPool::fixed(86)
+    assert(match binary_heap[i64](mut heap_short, 4) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(heap_short.remaining(), 86)
+    pool heap_exact = StackPool::fixed(87)
+    let mut heap = match binary_heap[i64](mut heap_exact, 4) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(heap_exact.remaining(), 0)
+    for i in 0..4 {
+        assert(heap.push(i))
+    }
+    assert(heap.is_full())
+    assert(!heap.push(12))
+    assert_eq(match heap.pop() {
+        Some(v) => v,
+        None => -1,
+    }, 3)
+    heap.clear()
+    assert(heap.is_empty())
+    pool tree_short = StackPool::fixed(582)
+    assert(match btree_map[i64, i64](mut tree_short, 4) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(tree_short.remaining(), 582)
+    pool tree_exact = StackPool::fixed(583)
+    let mut tree = match btree_map[i64, i64](mut tree_exact, 4) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(tree_exact.remaining(), 0)
+    for i in 0..4 {
+        assert(tree.insert(i, i))
+    }
+    assert(!tree.insert(10, 10))
+    assert(tree.insert(2, 9))
+    assert_eq(match tree.get(2) {
+        Some(v) => v,
+        None => -1,
+    }, 9)
+    assert_eq(tree.len(), 4)
+    pool bits_short = StackPool::fixed(38)
+    assert(match bit_set(mut bits_short, 65) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(bits_short.remaining(), 38)
+    pool bits_exact = StackPool::fixed(39)
+    let mut bits = match bit_set(mut bits_exact, 65) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(bits_exact.remaining(), 0)
+    assert(bits.set(64))
+    assert(!bits.set(65))
+    assert_eq(match bits.first_set() {
+        Some(v) => v,
+        None => -1,
+    }, 64)
+    assert_eq(bits.count_ones(), 1)
+    pool empty = StackPool::fixed(0)
+    let mut empty_heap = match binary_heap[i64](mut empty, 0) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut empty_tree = match btree_set[i64](mut empty, 0) {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut no_bits = match bit_set(mut empty, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!empty_heap.push(42))
+    assert(!empty_tree.add(42))
+    assert(!no_bits.toggle(0))
+    assert_eq(no_bits.count_ones(), 0)
+    assert_eq(empty.remaining(), 0)
+}
+
+@test
+fn deque_and_bitset_operations() {
+    pool p = StackPool::fixed(512)
+    let mut q = match ring_buf[i64](mut p, 3) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(q.push_front(2))
+    assert(q.push_back(3))
+    assert(q.push_front(1))
+    assert(!q.push_back(4))
+    assert_eq(match q.get(1) {
+        Some(v) => v,
+        None => -1,
+    }, 2)
+    assert_eq(match q.pop_back() {
+        Some(v) => v,
+        None => -1,
+    }, 3)
+    assert_eq(match q.pop_front() {
+        Some(v) => v,
+        None => -1,
+    }, 1)
+    assert(q.enqueue(4))
+    assert_eq(match q.peek_back() {
+        Some(v) => v,
+        None => -1,
+    }, 4)
+    assert_eq(match q.dequeue() {
+        Some(v) => v,
+        None => -1,
+    }, 2)
+    assert_eq(match q.pop_front() {
+        Some(v) => v,
+        None => -1,
+    }, 4)
+    assert(match q.pop_back() {
+        None => true,
+        _ => false,
+    })
+    assert(match q.get(-1) {
+        None => true,
+        _ => false,
+    })
+    let mut a = match bit_set(mut p, 130) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut b = match bit_set(mut p, 130) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let c = match bit_set(mut p, 129) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(a.set(63))
+    assert(a.set(64))
+    assert(b.set(129))
+    assert(b.toggle(64))
+    assert(a.union_into(b))
+    assert(!a.intersect_into(c))
+    assert_eq(a.count_ones(), 3)
+    assert(a.intersect_into(b))
+    assert_eq(a.count_ones(), 2)
+    assert(a.clear_bit(64))
+    assert_eq(match a.first_set() {
+        Some(v) => v,
+        None => -1,
+    }, 129)
+    assert(a.toggle(129))
+    assert(match a.first_set() {
+        None => true,
+        _ => false,
+    })
+    assert(!a.test(130))
+    assert(!a.set(-1))
 }

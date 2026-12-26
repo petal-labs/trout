@@ -1,0 +1,103 @@
+use std::unicode
+
+use std::text
+
+fn record(data: Str, at: i64) -> i64 {
+    let mut n = 0
+    for i in at..at + 4 {
+        n = n * 64 + core::octet(data, i) - 48
+    }
+    n
+}
+
+fn cluster_is(s: Str, start: i64, end: i64) -> bool {
+    let expected = match core::view(s, start, end) {
+        Some(g) => g,
+        None => return false,
+    }
+    let (forward, next) = match unicode::next_grapheme(s, start) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    let (backward, previous) = match unicode::prev_grapheme(s, end) {
+        Some(pair) => pair,
+        None => return false,
+    }
+    next == end && previous == start && forward.eq(expected) && backward.eq(expected)
+}
+
+fn check_vector(data: Str, begin: i64, end: i64) -> bool {
+    pool p = StackPool::fixed(256)
+    let mut bytes = match Bytes::try_alloc(mut p, end - begin, 0) {
+        Ok(b) => b,
+        Err(_) => return false,
+    }
+    let mut i = begin
+    let mut used = 0
+    while i < end {
+        let cp = record(data, i) & 2097151
+        let c = match text::char_from_u32(cp as u32) {
+            Some(c) => c,
+            None => return false,
+        }
+        used += match text::encode_utf8(c, mut bytes, used) {
+            Some(n) => n,
+            None => return false,
+        }
+        i += 4
+    }
+    let s = match Bytes::into_str_prefix(move bytes, used) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut start = 0
+    let mut offset = 0
+    let mut expected = 0
+    i = begin
+    while i < end {
+        let n = record(data, i)
+        if (n & 2097152) != 0 {
+            expected += 1
+            if offset > 0 && !cluster_is(s, start, offset) {
+                return false
+            }
+            start = offset
+        } else {
+            if match unicode::next_grapheme(s, offset) {
+                Some(_) => true,
+                None => false,
+            } {
+                return false
+            }
+            if match unicode::prev_grapheme(s, offset) {
+                Some(_) => true,
+                None => false,
+            } {
+                return false
+            }
+        }
+        offset += text::utf8_len_scalar((n & 2097151) as u32)
+        i += 4
+    }
+    unicode::grapheme_count(s) == expected && cluster_is(s, start, offset)
+}
+
+fn main() -> i64 ! IO {
+    let data = vectors()
+    let mut begin = 0
+    let mut i = 0
+    let mut row = 1
+    while i < data.len {
+        if record(data, i) == 16777215 {
+            if !check_vector(data, begin, i) {
+                println(row)
+                return 1
+            }
+            row += 1
+            begin = i + 4
+        }
+        i += 4
+    }
+    println(row - 1)
+    0
+}

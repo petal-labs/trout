@@ -1,0 +1,327 @@
+use std::text
+
+pub enum Utf16Error {
+    UnpairedSurrogate,
+    InvalidWtf8,
+    Utf16PoolFull,
+}
+
+pub fn is_high_surrogate(u: u16) -> bool
+  ens ret == (u >= 55296 && u <= 56319)
+{
+    u >= 55296 && u <= 56319
+}
+
+pub fn is_low_surrogate(u: u16) -> bool
+  ens ret == (u >= 56320 && u <= 57343)
+{
+    u >= 56320 && u <= 57343
+}
+
+pub fn surrogate_scalar(high: u16, low: u16) -> Option[text::Char] {
+    if !is_high_surrogate(high) || !is_low_surrogate(low) {
+        return None
+    }
+    text::char_from_u32(65536 + (((high as u32) - 55296) << 10) + ((low as u32) - 56320))
+}
+
+// WTF-8 additionally admits a three-byte encoding of an isolated surrogate.
+fn decode[T](src: T, at: i64, wtf: bool) -> i64 {
+    if wtf && src.len - at >= 3 && core::octet(src, at) == 237 {
+        let b = core::octet(src, at + 1)
+        let c = core::octet(src, at + 2)
+        if b >= 160 && b <= 191 && c >= 128 && c <= 191 {
+            return 55296 + (b - 160) * 64 + c - 128
+        }
+    }
+    text::decode[T](src, at)
+}
+
+fn count_units[T](src: T, wtf: bool) -> i64 {
+    let mut at = 0
+    let mut count = 0
+    let mut previous_high = false
+    while at < src.len {
+        let v = decode[T](src, at, wtf)
+        if v < 0 || (previous_high && v >= 56320 && v <= 57343) {
+            return -1
+        }
+        previous_high = v >= 55296 && v <= 56319
+        count += if v > 65535 {
+            2
+        } else {
+            1
+        }
+        at += text::lead_width(core::octet(src, at))
+    }
+    count
+}
+
+fn write_units[T](src: T, wtf: bool, mut dst: Slice[u16]) {
+    let mut at = 0
+    let mut used = 0
+    while at < src.len {
+        let v = decode[T](src, at, wtf)
+        if v <= 65535 {
+            let _ = core::set(mut dst, used, v as u16)
+            used += 1
+        } else {
+            let n = v - 65536
+            let _ = core::set(mut dst, used, (55296 + (n >> 10)) as u16)
+            let _ = core::set(mut dst, used + 1, (56320 + (n & 1023)) as u16)
+            used += 2
+        }
+        at += text::lead_width(core::octet(src, at))
+    }
+}
+
+pub fn utf8_to_utf16_into(s: Str, mut dst: Slice[u16]) -> Option[i64] {
+    let n = count_units[Str](s, false)
+    if n < 0 || n > dst.len {
+        return None
+    }
+    write_units[Str](s, false, mut dst)
+    Some(n)
+}
+
+pub fn utf8_to_utf16(mut p: @stack, s: Str) -> Result[Slice[u16], PoolFull] @p ! Alloc(p) {
+    let n = count_units[Str](s, false)
+    if n == 0 {
+        let empty: Slice[u16] = []
+        return Ok(empty)
+    }
+    let mut out = p.try_alloc_slice[u16](n, 0 as u16)?
+    write_units[Str](s, false, mut out)
+    Ok(out)
+}
+
+pub fn wtf8_to_utf16(mut p: @stack, src: Bytes) -> Result[Slice[u16], Utf16Error] @p ! Alloc(p) {
+    let n = count_units[Bytes](src, true)
+    if n < 0 {
+        return Err(InvalidWtf8)
+    }
+    if n == 0 {
+        let empty: Slice[u16] = []
+        return Ok(empty)
+    }
+    let mut out = match p.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return Err(Utf16PoolFull),
+    }
+    write_units[Bytes](src, true, mut out)
+    Ok(out)
+}
+
+// Return a scalar or an isolated surrogate and the next UTF-16 index.
+fn next(units: Slice[u16], at: i64) -> (u32, i64) {
+    let u = match core::get(units, at) {
+        Some(v) => v,
+        None => return (0 as u32, at),
+    }
+    if is_high_surrogate(u) && at + 1 < units.len {
+        match core::get(units, at + 1) {
+            Some(v) => match surrogate_scalar(u, v) {
+                Some(c) => return (c.as_u32(), at + 2),
+                None => {
+                },
+            },
+            None => {
+            },
+        }
+    }
+    (u as u32, at + 1)
+}
+
+fn encoded_length(units: Slice[u16], strict: bool) -> Result[i64, Utf16Error] {
+    let mut at = 0
+    let mut size = 0
+    while at < units.len {
+        let (v, end) = next(units, at)
+        if strict && v >= 55296 && v <= 57343 {
+            return Err(UnpairedSurrogate)
+        }
+        let n = text::utf8_len_scalar(v)
+        if n > i64::MAX - size {
+            return Err(Utf16PoolFull)
+        }
+        size += n
+        at = end
+    }
+    Ok(size)
+}
+
+fn encode_units(units: Slice[u16], wtf: bool, mut dst: Bytes) {
+    let mut at = 0
+    let mut off = 0
+    while at < units.len {
+        let (v, end) = next(units, at)
+        if wtf && v >= 55296 && v <= 57343 {
+            let _ = core::set(mut dst, off, 237 as u8)
+            let _ = core::set(mut dst, off + 1, (128 | ((v >> 6) & 63)) as u8)
+            let _ = core::set(mut dst, off + 2, (128 | (v & 63)) as u8)
+        } else {
+            let c = match text::char_from_u32(v) {
+                Some(scalar) => scalar,
+                None => text::replacement_char(),
+            }
+            let _ = text::encode_utf8(c, mut dst, off)
+        }
+        off += text::utf8_len_scalar(v)
+        at = end
+    }
+}
+
+fn as_text(mut p: @stack, units: Slice[u16], strict: bool) -> Result[Str, Utf16Error] @p ! Alloc(p) {
+    let n = encoded_length(units, strict)?
+    if n == 0 {
+        return Ok("")
+    }
+    let mut b = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(Utf16PoolFull),
+    }
+    encode_units(units, false, mut b)
+    match Bytes::into_str(move b) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(UnpairedSurrogate),
+    }
+}
+
+pub fn utf16_to_utf8_strict(mut p: @stack, units: Slice[u16]) -> Result[Str, Utf16Error] @p ! Alloc(p) {
+    as_text(mut p, units, true)
+}
+
+pub fn utf16_to_utf8_lossy(mut p: @stack, units: Slice[u16]) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    match as_text(mut p, units, false) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+pub fn utf16_to_wtf8(mut p: @stack, units: Slice[u16]) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let n = match encoded_length(units, false) {
+        Ok(v) => v,
+        Err(_) => return Err(PoolFull),
+    }
+    let mut out = Bytes::try_alloc(mut p, n, 0)?
+    encode_units(units, true, mut out)
+    Ok(out)
+}
+
+@test
+fn round_trip_and_unpaired_surrogates() {
+    pool p = StackPool::fixed(1024)
+    let u = match utf8_to_utf16(mut p, "Aé🐟") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(u.len, 4)
+    assert_eq(u[2], 55357)
+    assert_eq(u[3], 56351)
+    assert(match utf16_to_utf8_strict(mut p, u) {
+        Ok(s) => s.eq("Aé🐟"),
+        Err(_) => false,
+    })
+    let bad: Slice[u16] = [55296 as u16, 65 as u16, 57343 as u16]
+    assert(match utf16_to_utf8_strict(mut p, bad) {
+        Err(UnpairedSurrogate) => true,
+        _ => false,
+    })
+    assert(match utf16_to_utf8_lossy(mut p, bad) {
+        Ok(s) => s.eq("�A�"),
+        Err(_) => false,
+    })
+    let w = match utf16_to_wtf8(mut p, bad) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(w.len, 7)
+    let back = match wtf8_to_utf16(mut p, w) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(back.len, 3)
+    assert_eq(back[0], 55296)
+    assert_eq(back[2], 57343)
+    let mut small = match p.try_alloc_slice[u16](1, 42 as u16) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match utf8_to_utf16_into("🐟", mut small) {
+        None => true,
+        _ => false,
+    })
+    assert_eq(small[0], 42)
+}
+
+@test
+fn wtf8_validation_precedes_allocation() {
+    pool p = StackPool::fixed(128)
+    pool tiny = StackPool::fixed(1)
+    let mut bad = match Bytes::try_alloc(mut p, 6, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Adjacent encoded high and low surrogates have a four-byte canonical spelling.
+    bad[0] = 237
+    bad[1] = 160
+    bad[2] = 128
+    bad[3] = 237
+    bad[4] = 176
+    bad[5] = 128
+    assert(match wtf8_to_utf16(mut tiny, bad) {
+        Err(InvalidWtf8) => true,
+        _ => false,
+    })
+    bad[3] = 65
+    let short = match core::view(bad, 0, 4) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match wtf8_to_utf16(mut tiny, short) {
+        Err(Utf16PoolFull) => true,
+        _ => false,
+    })
+    bad[0] = 192
+    assert(match wtf8_to_utf16(mut p, bad) {
+        Err(InvalidWtf8) => true,
+        _ => false,
+    })
+    let boundary: Slice[u16] = [56319 as u16, 57343 as u16]
+    let data = match utf16_to_wtf8(mut p, boundary) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(data.len, 4)
+    assert_eq(core::octet(data, 0), 244)
+    let roundtrip = match wtf8_to_utf16(mut p, data) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(roundtrip[0], 56319)
+    assert_eq(roundtrip[1], 57343)
+}

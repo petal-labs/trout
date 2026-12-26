@@ -136,6 +136,25 @@ impl FnLowerer<'_> {
     }
 
     pub(super) fn buffer_op(&mut self, op: Op, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
+        if op == Op::WriteDecimalFixed {
+            let [dst, bits, decimals] = args else {
+                return Err(err(
+                    "fixed formatting expects a destination, float bits and precision",
+                ));
+            };
+            let (ty, ptr, len, _) = self.view_parts(&dst.expr)?;
+            if ty != ResolvedTy::Bytes || dst.mode != ParamMode::Mut {
+                return Err(err("fixed formatting requires a mutable Bytes destination"));
+            }
+            let bits = self.int_expr(&bits.expr)?;
+            let decimals = self.int_expr(&decimals.expr)?;
+            // Stage only after evaluating all user expressions. Neither call suspends.
+            self.call_buffer(Op::DecimalPrecision, ptr.clone(), C(0), decimals, C(0));
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(op, ptr, len, bits, C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
         if op == Op::FileSeek {
             let [handle, offset, whence] = args else {
                 return Err(err("core::fs_seek expects (handle, offset, whence)"));
@@ -218,6 +237,7 @@ impl FnLowerer<'_> {
                 Op::EnvSet
                 | Op::FileRename
                 | Op::FileReadDir
+                | Op::DirIdentity
                 | Op::FileMetadata
                 | Op::FileSymlinkMetadata
                 | Op::FileSymlink
@@ -239,6 +259,18 @@ impl FnLowerer<'_> {
                 staged = Some((first_op, ptr, len));
                 (second, C(0), C(0))
             }
+            (Op::DirOpenBounded, [pool, path, count, entry_buf]) => {
+                let (ty, ptr, len, _) = self.view_parts(&path.expr)?;
+                if ty != ResolvedTy::Str {
+                    return Err(err("directory path requires Str"));
+                }
+                staged = Some((Op::FileTarget, ptr, len));
+                (
+                    entry_buf,
+                    self.int_expr(&count.expr)?,
+                    self.resource_owner(pool)?,
+                )
+            }
             (
                 Op::FileExists
                 | Op::FileIsFile
@@ -254,6 +286,7 @@ impl FnLowerer<'_> {
             (
                 Op::FileOpen
                 | Op::FileCreate
+                | Op::TempCreate
                 | Op::FileAppend
                 | Op::DirOpen
                 | Op::NetListen

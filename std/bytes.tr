@@ -1,4 +1,19 @@
+use std::bytes::codec
+
+use std::io
+
 use std::text as shared
+
+/// Byte cursors share the Read/Write/Seek implementation used by std::io.
+pub type BytesCursor = io::BytesCursor
+
+pub fn cursor(data: Bytes) -> BytesCursor {
+    io::cursor(data)
+}
+
+pub fn write_cursor(data: Bytes) -> BytesCursor {
+    io::write_cursor(data)
+}
 
 pub fn slice(s: Bytes, lo: i64, hi: i64) -> Option[Bytes] {
     core::view(s, lo, hi)
@@ -136,107 +151,164 @@ pub fn copy_into(mut dst: Bytes, dst_off: i64, src: Bytes) -> bool {
     true
 }
 
-fn available(len: i64, off: i64) -> i64
-  ens ret >= 0 && (ret == 0 || (off >= 0 && ret == len - off))
-{
-    if off < 0 || off >= len {
-        0
-    } else {
-        len - off
-    }
-}
-
-fn read_word(b: Bytes, off: i64, width: i64, little: bool) -> Option[u64] {
-    if available(b.len, off) < width {
-        return None
-    }
-    let mut value: u64 = 0
-    for i in 0..width {
-        let at = if little {
-            width - 1 - i
-        } else {
-            i
-        }
-        value = value *% 256 +% (core::octet(b, off + at) as u64)
-    }
-    Some(value)
-}
-
-fn write_word(mut b: Bytes, off: i64, width: i64, word: u64, little: bool) -> bool {
-    if available(b.len, off) < width {
-        return false
-    }
-    let mut value = word
-    for i in 0..width {
-        let at = if little {
-            i
-        } else {
-            width - 1 - i
-        }
-        b[off + at] = (value % 256) as u8
-        value = value >> 8
-    }
-    true
-}
-
 pub fn read_u16_le(b: Bytes, off: i64) -> Option[u16] {
-    match read_word(b, off, 2, true) {
+    match codec::read_word(b, off, 2, true) {
         Some(v) => Some(v as u16),
         None => None,
     }
 }
 
 pub fn write_u16_le(mut b: Bytes, off: i64, value: u16) -> bool {
-    write_word(mut b, off, 2, value as u64, true)
+    codec::write_word(mut b, off, 2, value as u64, true)
 }
 
 pub fn read_u16_be(b: Bytes, off: i64) -> Option[u16] {
-    match read_word(b, off, 2, false) {
+    match codec::read_word(b, off, 2, false) {
         Some(v) => Some(v as u16),
         None => None,
     }
 }
 
 pub fn write_u16_be(mut b: Bytes, off: i64, value: u16) -> bool {
-    write_word(mut b, off, 2, value as u64, false)
+    codec::write_word(mut b, off, 2, value as u64, false)
 }
 
 pub fn read_u32_le(b: Bytes, off: i64) -> Option[u32] {
-    match read_word(b, off, 4, true) {
+    match codec::read_word(b, off, 4, true) {
         Some(v) => Some(v as u32),
         None => None,
     }
 }
 
 pub fn write_u32_le(mut b: Bytes, off: i64, value: u32) -> bool {
-    write_word(mut b, off, 4, value as u64, true)
+    codec::write_word(mut b, off, 4, value as u64, true)
 }
 
 pub fn read_u32_be(b: Bytes, off: i64) -> Option[u32] {
-    match read_word(b, off, 4, false) {
+    match codec::read_word(b, off, 4, false) {
         Some(v) => Some(v as u32),
         None => None,
     }
 }
 
 pub fn write_u32_be(mut b: Bytes, off: i64, value: u32) -> bool {
-    write_word(mut b, off, 4, value as u64, false)
+    codec::write_word(mut b, off, 4, value as u64, false)
 }
 
 pub fn read_u64_le(b: Bytes, off: i64) -> Option[u64] {
-    read_word(b, off, 8, true)
+    codec::read_word(b, off, 8, true)
 }
 
 pub fn write_u64_le(mut b: Bytes, off: i64, value: u64) -> bool {
-    write_word(mut b, off, 8, value, true)
+    codec::write_word(mut b, off, 8, value, true)
 }
 
 pub fn read_u64_be(b: Bytes, off: i64) -> Option[u64] {
-    read_word(b, off, 8, false)
+    codec::read_word(b, off, 8, false)
 }
 
 pub fn write_u64_be(mut b: Bytes, off: i64, value: u64) -> bool {
-    write_word(mut b, off, 8, value, false)
+    codec::write_word(mut b, off, 8, value, false)
+}
+
+/// Wipe every byte with a store that survives release optimization.
+pub fn zeroize(mut dst: Bytes) {
+    let _ = core::bytes_zeroize(mut dst, 0)
+}
+
+/// Copy within one buffer. Validate both ranges before modifying the buffer.
+pub fn copy_within(mut buf: Bytes, src_lo: i64, src_hi: i64, dst_off: i64) -> bool {
+    if src_lo < 0 || src_hi < src_lo || src_hi > buf.len || dst_off < 0 || dst_off > buf.len {
+        return false
+    }
+    let n = src_hi - src_lo
+    if n > buf.len - dst_off {
+        return false
+    }
+    if dst_off > src_lo && dst_off < src_hi {
+        let mut i = n
+        while i > 0 {
+            i -= 1
+            buf[dst_off + i] = core::octet(buf, src_lo + i) as u8
+        }
+    } else if dst_off != src_lo {
+        for i in 0..n {
+            buf[dst_off + i] = core::octet(buf, src_lo + i) as u8
+        }
+    }
+    true
+}
+
+pub fn read_i16_le(b: Bytes, off: i64) -> Option[i16] {
+    let v = read_u16_le(b, off)?
+    Some(codec::signed16(v))
+}
+
+pub fn write_i16_le(mut b: Bytes, off: i64, value: i16) -> bool {
+    write_u16_le(mut b, off, value as u16)
+}
+
+pub fn read_i16_be(b: Bytes, off: i64) -> Option[i16] {
+    let v = read_u16_be(b, off)?
+    Some(codec::signed16(v))
+}
+
+pub fn write_i16_be(mut b: Bytes, off: i64, value: i16) -> bool {
+    write_u16_be(mut b, off, value as u16)
+}
+
+pub fn read_i32_le(b: Bytes, off: i64) -> Option[i32] {
+    let v = read_u32_le(b, off)?
+    Some(codec::signed32(v))
+}
+
+pub fn write_i32_le(mut b: Bytes, off: i64, value: i32) -> bool {
+    write_u32_le(mut b, off, value as u32)
+}
+
+pub fn read_i32_be(b: Bytes, off: i64) -> Option[i32] {
+    let v = read_u32_be(b, off)?
+    Some(codec::signed32(v))
+}
+
+pub fn write_i32_be(mut b: Bytes, off: i64, value: i32) -> bool {
+    write_u32_be(mut b, off, value as u32)
+}
+
+pub fn read_i64_le(b: Bytes, off: i64) -> Option[i64] {
+    let v = read_u64_le(b, off)?
+    Some(v as i64)
+}
+
+pub fn write_i64_le(mut b: Bytes, off: i64, value: i64) -> bool {
+    write_u64_le(mut b, off, value as u64)
+}
+
+pub fn read_i64_be(b: Bytes, off: i64) -> Option[i64] {
+    let v = read_u64_be(b, off)?
+    Some(v as i64)
+}
+
+pub fn write_i64_be(mut b: Bytes, off: i64, value: i64) -> bool {
+    write_u64_be(mut b, off, value as u64)
+}
+
+pub fn read_f64_le(b: Bytes, off: i64) -> Option[f64] {
+    let v = read_u64_le(b, off)?
+    Some(core::from_bits(v as i64))
+}
+
+pub fn write_f64_le(mut b: Bytes, off: i64, value: f64) -> bool {
+    write_u64_le(mut b, off, core::bits(value) as u64)
+}
+
+pub fn read_f64_be(b: Bytes, off: i64) -> Option[f64] {
+    let v = read_u64_be(b, off)?
+    Some(core::from_bits(v as i64))
+}
+
+pub fn write_f64_be(mut b: Bytes, off: i64, value: f64) -> bool {
+    write_u64_be(mut b, off, core::bits(value) as u64)
 }
 
 @test

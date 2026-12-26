@@ -24,6 +24,7 @@ test -x "${PREFIX}/bin/trout"
 test -s "${PREFIX}/lib/libtrout_rt.a"
 test -s "${PREFIX}/include/trout_rt.h"
 test -s "${PREFIX}/share/trout/std/str.tr"
+test -s "${PREFIX}/share/trout/std/unicode/LICENSE.txt"
 test -s "${PREFIX}/share/trout/skills/trout/SKILL.md"
 test -s "${PREFIX}/LICENSE-APACHE"
 test -s "${PREFIX}/LICENSE-MIT"
@@ -57,6 +58,16 @@ assert d["stdlib"]["source"] == "prefix/share/trout/std", d["stdlib"]
 assert d["runtime_archive"]["external_path"].endswith("lib/libtrout_rt.a"), d["runtime_archive"]
 print("doctor ok:", d["version"], d["host_target"], d["thin_lto"])
 '
+
+cat > unicode_smoke.tr <<'EOF'
+use std::unicode
+
+fn main() -> i64 ! IO {
+    println(unicode::str_width("猫é"))
+    0
+}
+EOF
+test "$(trout run unicode_smoke.tr)" = "3"
 
 trout new smoke_app
 trout fmt --check smoke_app/src/main.tr

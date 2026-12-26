@@ -87,7 +87,7 @@ pub fn check_workspace_with_policy(
     opts: CheckOptions,
 ) -> CheckOutput {
     let mut diagnostics = Vec::new();
-    let (checked_files, resolved_call_effects) = resolve_calls(files, &mut diagnostics);
+    let (checked_files, resolved_calls) = resolve_calls(files, &mut diagnostics);
     let files = &checked_files[..];
     let mut surface = Vec::new();
     let mut struct_layouts = BTreeMap::new();
@@ -375,7 +375,7 @@ pub fn check_workspace_with_policy(
         files,
         pkg_policy,
         &fn_sigs,
-        &resolved_call_effects,
+        &resolved_calls,
         &mut diagnostics,
     );
     crate::test_refs::check(files, &mut diagnostics);
@@ -1134,6 +1134,11 @@ impl ValueType {
         self.name == name || self.args.iter().any(|a| a.contains(name))
     }
 
+    fn contains_buffer(&self) -> bool {
+        crate::bytes_freeze::is_buffer_name(&self.name)
+            || self.args.iter().any(Self::contains_buffer)
+    }
+
     fn is_integer(&self) -> bool {
         matches!(
             self.name.as_str(),
@@ -1149,9 +1154,15 @@ struct CallDecl<'a> {
 }
 
 #[derive(Debug, Default, Clone)]
-pub(crate) struct ResolvedCallEffects {
-    pub(crate) exact_method: bool,
+pub(crate) struct ResolvedCall {
+    pub(crate) method: Option<ResolvedMethod>,
     pub(crate) effects: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedMethod {
+    /// Whether the instantiated return type may carry a Bytes or Writer alias.
+    pub(crate) returns_buffer: bool,
 }
 
 #[derive(Default)]
@@ -1277,7 +1288,7 @@ struct CallChecker<'a> {
     // Even a local with an unknown type shadows a static namespace.
     locals: BTreeMap<String, Option<ValueType>>,
     types: HashMap<Span, ValueType>,
-    resolved_call_effects: &'a mut HashMap<(usize, Span), ResolvedCallEffects>,
+    resolved_calls: &'a mut ResolvedCalls,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
 }
 
@@ -1612,8 +1623,23 @@ impl CallChecker<'_> {
                 );
             }
         }
-        let mut resolved = ResolvedCallEffects {
-            exact_method: receiver.is_some(),
+        let result = decl
+            .sig
+            .ret_type
+            .as_ref()
+            .and_then(|t| ValueType::from_ast(t, &bindings));
+        let mut resolved = ResolvedCall {
+            method: receiver.map(|_| ResolvedMethod {
+                returns_buffer: result.as_ref().map_or_else(
+                    || {
+                        decl.sig
+                            .ret_type
+                            .as_ref()
+                            .is_some_and(crate::bytes_freeze::is_bytes_or_writer_type)
+                    },
+                    ValueType::contains_buffer,
+                ),
+            }),
             effects: Vec::new(),
         };
         let push_sig_effects = |sig: &FnSig, out: &mut Vec<String>| {
@@ -1633,7 +1659,7 @@ impl CallChecker<'_> {
                 out.push("Async".into());
             }
         };
-        if resolved.exact_method {
+        if resolved.method.is_some() {
             push_sig_effects(decl.sig, &mut resolved.effects);
         }
         for g in decl.sig.generics.iter().filter(|g| !g.is_effect) {
@@ -1657,15 +1683,10 @@ impl CallChecker<'_> {
                 }
             }
         }
-        if resolved.exact_method || !resolved.effects.is_empty() {
-            self.resolved_call_effects
+        if resolved.method.is_some() || !resolved.effects.is_empty() {
+            self.resolved_calls
                 .insert((self.file_idx, call_span), resolved);
         }
-        let result = decl
-            .sig
-            .ret_type
-            .as_ref()
-            .and_then(|t| ValueType::from_ast(t, &bindings));
         Ok(result.filter(|ty| {
             !decl
                 .sig
@@ -1868,17 +1889,17 @@ impl visit::VisitMut for CallChecker<'_> {
     }
 }
 
-type ResolvedCallEffectsMap = HashMap<(usize, Span), ResolvedCallEffects>;
+pub(crate) type ResolvedCalls = HashMap<(usize, Span), ResolvedCall>;
 
 fn resolve_calls<'a>(
     files: &'a [SourceFile],
     diagnostics: &mut Vec<CheckDiagnostic>,
-) -> (Cow<'a, [SourceFile]>, ResolvedCallEffectsMap) {
+) -> (Cow<'a, [SourceFile]>, ResolvedCalls) {
     use visit::VisitMut;
     let index = CallIndex::new(files);
-    let mut resolved_call_effects = HashMap::new();
+    let mut resolved_calls = HashMap::new();
     if index.functions.is_empty() && index.statics.is_empty() {
-        return (Cow::Borrowed(files), resolved_call_effects);
+        return (Cow::Borrowed(files), resolved_calls);
     }
     let mut checked = files.to_vec();
     let mut check = |file_idx: usize, f: &mut FnDecl, receiver: Option<&TypeExpr>| {
@@ -1905,7 +1926,7 @@ fn resolve_calls<'a>(
             symbol: &f.sig.name,
             locals,
             types: Default::default(),
-            resolved_call_effects: &mut resolved_call_effects,
+            resolved_calls: &mut resolved_calls,
             diagnostics,
         };
         for c in &mut f.sig.contracts {
@@ -1929,7 +1950,7 @@ fn resolve_calls<'a>(
             }
         }
     }
-    (Cow::Owned(checked), resolved_call_effects)
+    (Cow::Owned(checked), resolved_calls)
 }
 
 fn check_block(blk: &Block, ctx: &mut FnCheckCtx<'_>) {

@@ -1,5 +1,13 @@
 use std::io
 
+use std::crypto
+
+use std::rand
+
+use std::slice
+
+use std::str as text
+
 use std::path as paths
 
 pub struct File @p {
@@ -643,6 +651,365 @@ pub fn basename(path: Str) -> Str {
 
 pub fn parent(path: Str) -> Str {
     paths::parent(path)
+}
+
+/// Pool-owned named, exclusively created temporary file. Persisting transfers
+/// the name to the destination; discarding and pool exit remove the temporary name.
+pub struct TempFile @p {
+    handle: i64,
+    spelling: Str,
+}
+
+fn open_random_temp(mut p: @stack, mut name: Bytes, suffix: i64) -> Result[i64, FsError] ! FS, Rand, Alloc(p) {
+    let hex = "0123456789abcdef"
+    pool scratch = StackPool::fixed(32)
+    let mut entropy = match Bytes::try_alloc(mut scratch, 8, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    for attempt in 0..32 {
+        if !rand::fill(mut entropy) {
+            match crypto::secure_fill(mut entropy) {
+                Ok(_) => {
+                },
+                Err(_) => return Err(Unsupported),
+            }
+        }
+        for j in 0..16 {
+            let digit = (core::octet(entropy, j / 2) >> (((j % 2) * 4) as u64)) & 15
+            let _ = core::set(mut name, suffix + j, core::octet(hex, digit) as u8)
+        }
+        let id = core::fs_temp_create(mut p, name)
+        if id >= 0 {
+            return Ok(id)
+        }
+        if id != -12 {
+            return Err(error_from_code(id, OpenFailed))
+        }
+    }
+    Err(AlreadyExists)
+}
+
+pub fn temp_file(mut p: @stack, dir: Str, prefix: Str) -> Result[TempFile, FsError] @p ! FS, Rand, Alloc(p) {
+    for i in 0..prefix.len {
+        let b = core::octet(prefix, i)
+        if b == 0 || paths::is_separator(b) {
+            return Err(InvalidInput)
+        }
+    }
+    let sep = if dir.len > 0 && !paths::is_separator(core::octet(dir, dir.len - 1)) {
+        1
+    } else {
+        0
+    }
+    if dir.len > i64::MAX - 17 || prefix.len > i64::MAX - 17 - dir.len {
+        return Err(FsPoolFull)
+    }
+    let at = dir.len + sep
+    let suffix = at + prefix.len
+    let mut name = match Bytes::try_alloc(mut p, suffix + 16, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(FsPoolFull),
+    }
+    for i in 0..dir.len {
+        let _ = core::set(mut name, i, core::octet(dir, i) as u8)
+    }
+    if sep != 0 {
+        let _ = core::set(mut name, dir.len, 47 as u8)
+    }
+    for i in 0..prefix.len {
+        let _ = core::set(mut name, at + i, core::octet(prefix, i) as u8)
+    }
+    let id = open_random_temp(mut p, mut name, suffix)?
+    match Bytes::into_str(move name) {
+        Ok(path) => Ok(TempFile { handle: id, spelling: path }),
+        Err(_) => {
+            let _ = core::fs_close("", id)
+            Err(InvalidData)
+        },
+    }
+}
+
+impl TempFile {
+    pub fn path(self) -> Str {
+        self.spelling
+    }
+
+    pub fn persist(move self, target: Str) -> Result[bool, FsError] ! FS {
+        mutation(core::fs_temp_persist(target, self.handle))
+    }
+
+    pub fn discard(move self) -> bool ! FS {
+        core::fs_close("", self.handle) == 0
+    }
+}
+
+impl io::Read for TempFile {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, io::IoError] ! FS {
+        let n = core::fs_read(mut buf, self.handle)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
+}
+
+impl io::Write for TempFile {
+    pub fn write(mut self, data: Bytes) -> Result[i64, io::IoError] ! FS {
+        let n = core::fs_write(data, self.handle)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
+
+    pub fn flush(mut self) -> Result[bool, io::IoError] ! FS {
+        Ok(true)
+    }
+}
+
+impl io::Seek for TempFile {
+    pub fn seek(mut self, pos: io::SeekFrom) -> Result[i64, io::IoError] ! FS {
+        let n = seek_handle(self.handle, pos)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
+}
+
+pub fn write_atomic(mut p: @stack, path: Str, data: Bytes) -> Result[i64, FsError] ! FS, Rand, Alloc(p) {
+    let name = paths::basename(path)
+    if name.len == 0 || name.eq(".") || name.eq("..") || paths::is_separator(core::octet(path, path.len - 1)) {
+        return Err(InvalidInput)
+    }
+    let temp = temp_file(mut p, paths::parent(path), ".trout-")?
+    match write_temp_contents(temp, data) {
+        Ok(n) => {
+            let _ = temp.persist(path)?
+            Ok(n)
+        },
+        Err(e) => {
+            let _ = temp.discard()
+            Err(e)
+        },
+    }
+}
+
+fn write_temp_contents(temp: TempFile, data: Bytes) -> Result[i64, FsError] ! FS {
+    let mut sent = 0
+    while sent < data.len {
+        let remaining = match core::view(data, sent, data.len) {
+            Some(b) => b,
+            None => return Err(WriteFailed),
+        }
+        let n = core::fs_write(remaining, temp.handle)
+        if n <= 0 || n > data.len - sent {
+            return Err(error_from_code(n, WriteFailed))
+        }
+        sent += n
+    }
+    Ok(sent)
+}
+
+pub enum SymlinkPolicy {
+    NoFollow,
+    FollowDirectoryLinks,
+}
+
+pub struct WalkOptions {
+    pub max_depth: i64,
+    pub max_entries: i64,
+    pub max_path_bytes: i64,
+    pub symlinks: SymlinkPolicy,
+}
+
+pub struct WalkEntry @p {
+    pub path: Str,
+    pub file_type: FileType,
+    pub depth: i64,
+}
+
+struct DirectoryId {
+    dev: i64,
+    inode: i64,
+}
+
+fn walk_identity(path: Str, mut id_buf: Bytes) -> Result[Option[DirectoryId], FsError] ! FS {
+    let n = core::fs_dir_identity(path, mut id_buf)
+    if n < 0 {
+        return Err(error_from_code(n, ReadFailed))
+    }
+    if n == 0 {
+        return Ok(None)
+    }
+    if n != 16 {
+        return Err(ReadFailed)
+    }
+    Ok(Some(DirectoryId { dev: read_i64_le(id_buf, 0), inode: read_i64_le(id_buf, 8) }))
+}
+
+fn walk_path(mut p: @stack, dir: Str, buf: Bytes, n: i64, limit: i64) -> Result[Str, FsError] @p ! Alloc(p) {
+    let sep = if dir.len != 0 && !paths::is_separator(core::octet(dir, dir.len - 1)) {
+        1
+    } else {
+        0
+    }
+    if n <= 1 || dir.len > limit - sep || n - 1 > limit - sep - dir.len {
+        return Err(FsPoolFull)
+    }
+    let at = dir.len + sep
+    match core::build_text(mut p, at + (n - 1), |i| if i < dir.len {
+        core::octet(dir, i)
+    } else if i < at {
+        47
+    } else {
+        core::octet(buf, i - at + 1)
+    }) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(FsPoolFull),
+    }
+}
+
+fn compare_entries(a: WalkEntry, b: WalkEntry) -> i64 {
+    text::compare(a.path, b.path)
+}
+
+fn walk_children(mut p: @stack, path: Str, depth: i64, opts: WalkOptions, mut entries: Slice[WalkEntry], start: i64, mut buf: Bytes) -> Result[i64, FsError] ! Alloc(p), FS {
+    pool scratch = StackPool::fixed(1)
+    let handle = core::fs_open_dir_bounded(mut scratch, path, opts.max_entries - start, buf)
+    if handle < 0 {
+        return Err(error_from_code(handle, OpenFailed))
+    }
+    let mut count = start
+    while true {
+        let n = core::fs_dir_next(mut buf, handle)
+        if n == 0 {
+            break
+        }
+        if n == -5 {
+            return Err(FsPoolFull)
+        }
+        if n < 0 {
+            return Err(error_from_code(n, ReadFailed))
+        }
+        if count >= opts.max_entries {
+            return Err(FsPoolFull)
+        }
+        let child = walk_path(mut p, path, buf, n, opts.max_path_bytes)?
+        let ft = file_type_from_tag(core::octet(buf, 0))
+        let _ = core::set(mut entries, count, WalkEntry { path: child, file_type: ft, depth: depth })
+        count += 1
+    }
+    let _ = core::fs_close_dir("", handle)
+    let mut children = match core::view(entries, start, count) {
+        Some(s) => s,
+        None => return Err(ReadFailed),
+    }
+    slice::sort_by[WalkEntry](mut children, compare_entries)
+    Ok(count)
+}
+
+/// Excludes the root. Direct children have depth one; siblings are sorted by
+/// their UTF-8 paths. Following directory links visits each directory identity once.
+pub fn walk_dir(mut p: @stack, root: Str, opts: WalkOptions) -> Result[Slice[WalkEntry], FsError] @p ! FS, Alloc(p) {
+    if opts.max_depth < 0 || opts.max_entries < 0 || opts.max_entries == i64::MAX || opts.max_path_bytes < 0 || opts.max_path_bytes == i64::MAX {
+        return Err(InvalidInput)
+    }
+    if root.len > opts.max_path_bytes {
+        return Err(FsPoolFull)
+    }
+    let follow = match opts.symlinks {
+        NoFollow => false,
+        FollowDirectoryLinks => true,
+    }
+    let meta = symlink_metadata(root)?
+    let is_link = meta.file_type == Symlink
+    if !is_link && meta.file_type != Directory {
+        return Err(NotADirectory)
+    }
+    let empty = WalkEntry { path: "", file_type: Other, depth: 0 }
+    let capacity = if opts.max_depth == 0 || (is_link && !follow) {
+        0
+    } else {
+        opts.max_entries
+    }
+    let mut entries = match p.try_alloc_slice[WalkEntry](capacity, empty) {
+        Ok(s) => s,
+        Err(_) => return Err(FsPoolFull),
+    }
+    let mut count = 0
+    if opts.max_depth > 0 && (!is_link || follow) {
+        pool id_pool = StackPool::fixed(64)
+        let mut id_buf = match Bytes::try_alloc(mut id_pool, 16, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(FsPoolFull),
+        }
+        let empty_id = DirectoryId { dev: 0, inode: 0 }
+        let visits = if follow {
+            opts.max_entries + 1
+        } else {
+            0
+        }
+        let mut visited = match p.try_alloc_slice[DirectoryId](visits, empty_id) {
+            Ok(s) => s,
+            Err(_) => return Err(FsPoolFull),
+        }
+        let mut visited_len = 0
+        let mut buf = match Bytes::try_alloc(mut p, opts.max_path_bytes + 1, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(FsPoolFull),
+        }
+        let mut path = root
+        let mut depth = 0
+        let mut candidate = -1
+        while candidate < count {
+            let mut descend = candidate < 0
+            if candidate >= 0 {
+                let entry = match core::get(entries, candidate) {
+                    Some(x) => x,
+                    None => return Err(ReadFailed),
+                }
+                path = entry.path
+                depth = entry.depth
+                descend = depth < opts.max_depth && (entry.file_type == Directory || (follow && entry.file_type == Symlink))
+            }
+            if descend && follow {
+                match walk_identity(path, mut id_buf)? {
+                    Some(id) => {
+                        for j in 0..visited_len {
+                            let prev = match core::get(visited, j) {
+                                Some(v) => v,
+                                None => return Err(ReadFailed),
+                            }
+                            if prev.dev == id.dev && prev.inode == id.inode {
+                                descend = false
+                                break
+                            }
+                        }
+                        if descend {
+                            let _ = core::set(mut visited, visited_len, id)
+                            visited_len += 1
+                        }
+                    },
+                    None => {
+                        if candidate < 0 {
+                            return Err(NotADirectory)
+                        }
+                        descend = false
+                    },
+                }
+            }
+            if descend {
+                count = walk_children(mut p, path, depth + 1, opts, mut entries, count, mut buf)?
+            }
+            candidate += 1
+        }
+    }
+    match core::view(entries, 0, count) {
+        Some(s) => Ok(s),
+        None => Err(ReadFailed),
+    }
 }
 
 @sim_test

@@ -238,3 +238,33 @@ fn argument_arithmetic_is_checked_for_generics_and_negation() {
     }
     proven(&reports, "safe");
 }
+
+#[test]
+fn a_value_parameter_and_a_contracted_function_can_share_a_name() {
+    let reports = verify(
+        "struct Mark { n: i64 }
+        fn fill(n: i64) -> i64 req n > 0 { n - 1 }
+        spec Bound { pub fn fill(n: i64) -> i64 req n > 0 }
+        impl Bound { pub fn fill(n: i64) -> i64 { n - 1 } }
+        fn apply(f: fn(i64) -> i64) -> i64 { f(0) }
+        fn consume(m: Mark) -> i64 { m.n }
+        fn values(fill: Mark, n: i64) { for i in 0..n { let _ = consume(fill) } }
+        fn direct() -> i64 { fill(0) }
+        fn qualified(fill: i64) -> i64 { apply(Bound::fill) }
+        fn callback() -> i64 { apply(fill) }
+        fn alias() -> i64 { let g = fill\n apply(g) }
+        fn rebound(fill: Mark) -> i64 { if true { let fill = Bound::fill\n fill(0) } else { 0 } }",
+    );
+    assert!(report(&reports, "values").obligations.is_empty());
+    for bad in ["direct", "callback", "alias"] {
+        refuted(&reports, bad);
+    }
+    let qualified = report(&reports, "qualified");
+    assert!(
+        qualified
+            .obligations
+            .iter()
+            .any(|o| o.kind == "call_precondition" && !o.status.is_proven())
+    );
+    assert!(!report(&reports, "rebound").overall.is_proven());
+}

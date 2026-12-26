@@ -32,7 +32,7 @@ class Trout < Formula
     bin.install "bin/trout"
     lib.install "lib/libtrout_rt.a"
     include.install "include/trout_rt.h"
-    (share/"trout/std").install Dir["share/trout/std/*.tr"]
+    (share/"trout").install "share/trout/std"
     (share/"trout/skills/trout").install "share/trout/skills/trout/SKILL.md"
   end
 

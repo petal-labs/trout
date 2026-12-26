@@ -1,0 +1,233 @@
+use std::collections as c
+
+use std::slice
+
+struct Job {
+    priority: i64,
+    ticket: i64,
+}
+
+impl slice::Ord for Job {
+    pub fn cmp(self, other: Job) -> slice::Ordering {
+        if self.priority == other.priority {
+            self.ticket.cmp(other.ticket)
+        } else {
+            self.priority.cmp(other.priority)
+        }
+    }
+}
+
+fn reversed(a: Job, b: Job) -> i64 {
+    b.cmp(a).to_i64()
+}
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(24576)
+    let mut heap = match c::binary_heap[Job](mut p, 4) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    assert(heap.push_by(Job { priority: 5, ticket: 12 }, reversed))
+    assert(heap.push_by(Job { priority: 1, ticket: 44 }, reversed))
+    assert(heap.push_by(Job { priority: 1, ticket: 2 }, reversed))
+    assert(heap.push_by(Job { priority: 10, ticket: 7 }, reversed))
+    assert(!heap.push_by(Job { priority: 0, ticket: 0 }, reversed))
+    let front = match heap.peek() {
+        Some(v) => v,
+        None => return 2,
+    }
+    assert_eq(front.ticket, 2)
+    let order: Slice[i64] = [2, 44, 12, 7]
+    for i in 0..4 {
+        let value = match heap.pop_by(reversed) {
+            Some(v) => v,
+            None => return 3,
+        }
+        assert_eq(value.ticket, match core::get(order, i) {
+            Some(ticket) => ticket,
+            None => -1,
+        })
+    }
+    assert(heap.is_empty())
+    assert(heap.push(Job { priority: 5, ticket: 10 }))
+    assert(heap.push(Job { priority: 7, ticket: 11 }))
+    assert_eq(match heap.pop() {
+        Some(j) => j.ticket,
+        None => 0,
+    }, 11)
+    let mut tree = match c::btree_map[i64, i64](mut p, 31) {
+        Ok(m) => m,
+        Err(_) => return 4,
+    }
+    for round in 0..3 {
+        for i in 0..31 {
+            let k = if round == 0 {
+                i
+            } else if round == 1 {
+                30 - i
+            } else {
+                (i * 17) % 31
+            }
+            assert(tree.insert(k, k * 7))
+        }
+        assert(tree.is_full())
+        assert(!tree.insert(33, 9))
+        let mut all = tree.entries()
+        for i in 0..31 {
+            let (key, val) = match all.next() {
+                Some(pair) => pair,
+                None => return 5,
+            }
+            assert_eq(key, i)
+            assert_eq(val, i * 7)
+        }
+        assert(match all.next() {
+            None => true,
+            _ => false,
+        })
+        let mut mid = tree.range(6, 17)
+        for i in 6..17 {
+            let (key, val) = match mid.next() {
+                Some(pair) => pair,
+                None => return 6,
+            }
+            assert_eq(key, i)
+        }
+        assert(match mid.next() {
+            None => true,
+            _ => false,
+        })
+        let mut empty = tree.range(21, 3)
+        assert(match empty.next() {
+            None => true,
+            _ => false,
+        })
+        assert(match tree.lower_bound(5) {
+            Some(pair) => {
+                let (k, v) = pair
+                k == 5
+            },
+            _ => false,
+        })
+        assert(match tree.upper_bound(5) {
+            Some(pair) => {
+                let (k, v) = pair
+                k == 6
+            },
+            _ => false,
+        })
+        assert(match tree.upper_bound(30) {
+            None => true,
+            _ => false,
+        })
+        assert(match tree.remove(70) {
+            None => true,
+            _ => false,
+        })
+        for i in 0..31 {
+            let k = if round == 0 {
+                (i * 11) % 31
+            } else if round == 1 {
+                i
+            } else {
+                30 - i
+            }
+            assert_eq(match tree.remove(k) {
+                Some(v) => v,
+                None => -1,
+            }, k * 7)
+            assert(!tree.contains_key(k))
+            assert_eq(tree.len(), 30 - i)
+        }
+        assert(tree.is_empty())
+    }
+    // A non-integer key uses its user-defined Ord instance.
+    let mut set = match c::btree_set[Job](mut p, 3) {
+        Ok(s) => s,
+        Err(_) => return 7,
+    }
+    let high = Job { priority: 4, ticket: 92 }
+    let low = Job { priority: 0, ticket: 91 }
+    let mid = Job { priority: 2, ticket: 93 }
+    assert(set.add(high))
+    assert(set.add(low))
+    assert(set.add(mid))
+    assert(set.add(low))
+    assert_eq(set.len(), 3)
+    assert_eq(match set.lower_bound(mid) {
+        Some(j) => j.ticket,
+        None => 0,
+    }, 93)
+    assert_eq(match set.upper_bound(mid) {
+        Some(j) => j.ticket,
+        None => 0,
+    }, 92)
+    let mut keys = set.range(low, high)
+    assert_eq(match keys.next() {
+        Some(j) => j.ticket,
+        None => 0,
+    }, 91)
+    assert_eq(match keys.next() {
+        Some(j) => j.ticket,
+        None => 0,
+    }, 93)
+    assert(match keys.next() {
+        None => true,
+        _ => false,
+    })
+    assert(set.discard(mid))
+    assert(!set.discard(mid))
+    set.clear()
+    assert(set.is_empty())
+    let mut bits = match c::bit_set(mut p, 65) {
+        Ok(b) => b,
+        Err(_) => return 8,
+    }
+    assert(bits.set(63))
+    assert(bits.toggle(64))
+    assert(!bits.test(-1))
+    assert(bits.clear_bit(63))
+    assert_eq(bits.count_ones(), 1)
+    assert_eq(match bits.first_set() {
+        Some(v) => v,
+        None => -1,
+    }, 64)
+    pool heap_short = StackPool::fixed(54)
+    assert(match c::binary_heap[i64](mut heap_short, 2) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(heap_short.remaining(), 54)
+    pool heap_exact = StackPool::fixed(55)
+    assert(match c::binary_heap[i64](mut heap_exact, 2) {
+        Ok(_) => true,
+        _ => false,
+    })
+    assert_eq(heap_exact.remaining(), 0)
+    pool tree_short = StackPool::fixed(262)
+    assert(match c::btree_map[i64, i64](mut tree_short, 2) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(tree_short.remaining(), 262)
+    pool tree_exact = StackPool::fixed(263)
+    assert(match c::btree_map[i64, i64](mut tree_exact, 2) {
+        Ok(_) => true,
+        _ => false,
+    })
+    assert_eq(tree_exact.remaining(), 0)
+    pool bit_short = StackPool::fixed(30)
+    assert(match c::bit_set(mut bit_short, 64) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(bit_short.remaining(), 30)
+    pool bit_exact = StackPool::fixed(31)
+    assert(match c::bit_set(mut bit_exact, 64) {
+        Ok(_) => true,
+        _ => false,
+    })
+    assert_eq(bit_exact.remaining(), 0)
+    println("ordered collections")
+    0
+}

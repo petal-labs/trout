@@ -1,0 +1,61 @@
+fn available(len: i64, off: i64) -> i64
+  ens ret >= 0 && (ret == 0 || (off >= 0 && ret == len - off))
+{
+    if off < 0 || off >= len {
+        0
+    } else {
+        len - off
+    }
+}
+
+pub fn read_word(b: Bytes, off: i64, width: i64, little: bool) -> Option[u64] {
+    if width < 1 || width > 8 || available(b.len, off) < width {
+        return None
+    }
+    let mut value: u64 = 0
+    for i in 0..width {
+        let at = if little {
+            width - 1 - i
+        } else {
+            i
+        }
+        value = value *% 256 +% (core::octet(b, off + at) as u64)
+    }
+    Some(value)
+}
+
+pub fn write_word(mut b: Bytes, off: i64, width: i64, word: u64, little: bool) -> bool {
+    if width < 1 || width > 8 || available(b.len, off) < width {
+        return false
+    }
+    let mut value = word
+    for i in 0..width {
+        let at = if little {
+            i
+        } else {
+            width - 1 - i
+        }
+        b[off + at] = (value % 256) as u8
+        value = value >> 8
+    }
+    true
+}
+
+// Sign-extend the encoded word before returning its signed value.
+pub fn signed16(word: u16) -> i16 {
+    let n = word as i64
+    if n > 32767 {
+        (n - 65536) as i16
+    } else {
+        n as i16
+    }
+}
+
+pub fn signed32(word: u32) -> i32 {
+    let n = word as i64
+    if n > 2147483647 {
+        (n - 4294967296) as i32
+    } else {
+        n as i32
+    }
+}

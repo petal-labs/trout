@@ -12,6 +12,33 @@ pub fn secure_fill(mut dest: Bytes) -> Result[bool, CryptoError] ! Rand {
     }
 }
 
+/// Compare equal-length secret byte strings in constant time. Lengths are public.
+pub fn ct_eq(a: Bytes, b: Bytes) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let mut at = 0
+    let mut equal = 1
+    while at < a.len {
+        let n = if a.len - at < 8 {
+            a.len - at
+        } else {
+            8
+        }
+        let mut word: u64 = 0
+        for i in 0..n {
+            word = word | ((core::octet(b, at + i) as u64) << (i * 8))
+        }
+        let chunk = match core::view(a, at, at + n) {
+            Some(v) => v,
+            None => return false,
+        }
+        equal = equal & core::ct_eq_word(chunk, word as i64)
+        at += n
+    }
+    equal == 1
+}
+
 pub struct Sha256 @p {
     handle: i64,
     digest: Bytes,
@@ -189,4 +216,38 @@ fn live_entropy_is_unavailable_in_replay() ! Rand {
     for i in 0..dest.len {
         assert_eq(dest[i], 0)
     }
+}
+
+@test
+fn byte_comparison_covers_every_chunk() {
+    pool p = StackPool::fixed(128)
+    let a = match Bytes::from_str(mut p, "0123456789abcdefghi") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut b = match Bytes::from_str(mut p, "0123456789abcdefghi") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(ct_eq(a, b))
+    for i in 0..b.len {
+        let byte = core::octet(b, i)
+        b[i] = 255
+        assert(!ct_eq(a, b))
+        b[i] = byte as u8
+    }
+    let empty = match core::view(a, a.len, a.len) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(ct_eq(empty, empty) && !ct_eq(empty, a))
 }

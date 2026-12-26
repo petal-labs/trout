@@ -1,0 +1,626 @@
+use std::text
+
+use std::unicode::tables
+
+/// Version of the Unicode Character Database used by all operations in this module.
+pub fn version() -> Str {
+    tables::version()
+}
+
+// Generated tables use four printable six-bit digits per integer. Each
+// range record holds a start scalar followed by the value effective there.
+fn word(data: Str, at: i64) -> i64 {
+    let high = (core::octet(data, at) - 48) * 64 + core::octet(data, at + 1) - 48
+    let low = (core::octet(data, at + 2) - 48) * 64 + core::octet(data, at + 3) - 48
+    high * 4096 + low
+}
+
+fn lookup(data: Str, cp: i64) -> i64 {
+    let mut lo = 0
+    let mut hi = data.len / 8
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if word(data, mid * 8) <= cp {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    word(data, lo * 8 + 4)
+}
+
+fn properties(cp: i64) -> i64 {
+    lookup(tables::properties(), cp)
+}
+
+fn has(c: text::Char, mask: i64) -> bool {
+    (properties(c.as_i64()) & mask) != 0
+}
+
+pub fn is_alphabetic(c: text::Char) -> bool {
+    has(c, tables::ALPHABETIC)
+}
+
+pub fn is_alphanumeric(c: text::Char) -> bool {
+    has(c, tables::ALPHABETIC | tables::NUMERIC)
+}
+
+pub fn is_numeric(c: text::Char) -> bool {
+    has(c, tables::NUMERIC)
+}
+
+pub fn is_whitespace(c: text::Char) -> bool {
+    if c.is_ascii() {
+        text::space(c.as_i64())
+    } else {
+        has(c, tables::WHITE_SPACE)
+    }
+}
+
+pub fn is_control(c: text::Char) -> bool {
+    has(c, tables::CONTROL)
+}
+
+pub fn is_punctuation(c: text::Char) -> bool {
+    has(c, tables::PUNCTUATION)
+}
+
+/// Letters, marks, numbers, punctuation, symbols, and the ASCII space.
+pub fn is_printable(c: text::Char) -> bool {
+    has(c, tables::PRINTABLE)
+}
+
+pub fn is_uppercase(c: text::Char) -> bool {
+    has(c, tables::UPPERCASE)
+}
+
+pub fn is_lowercase(c: text::Char) -> bool {
+    has(c, tables::LOWERCASE)
+}
+
+/// A Unicode full case mapping contains one to three scalars.
+pub struct CaseMapping {
+    pub len: i64,
+    first: i64,
+    second: i64,
+    third: i64,
+}
+
+fn one(cp: i64) -> CaseMapping {
+    CaseMapping { len: 1, first: cp, second: 0, third: 0 }
+}
+
+fn item(m: CaseMapping, index: i64) -> i64 {
+    if index == 0 {
+        m.first
+    } else if index == 1 {
+        m.second
+    } else {
+        m.third
+    }
+}
+
+impl CaseMapping {
+    pub fn get(self, index: i64) -> Option[text::Char] {
+        if index < 0 || index >= self.len {
+            return None
+        }
+        text::char_from_u32(item(self, index) as u32)
+    }
+}
+
+fn mapping(data: Str, cp: i64) -> CaseMapping {
+    let tag = lookup(data, cp)
+    if tag % 2 == 0 {
+        let zigzag = tag / 2
+        let delta = if zigzag % 2 == 0 {
+            zigzag / 2
+        } else {
+            -(zigzag / 2) - 1
+        }
+        return one(cp + delta)
+    }
+    let at = (tag / 2) * 12
+    let expansion = tables::expansions()
+    let third = word(expansion, at + 8)
+    let count = if third == 0 {
+        2
+    } else {
+        3
+    }
+    CaseMapping { len: count, first: word(expansion, at), second: word(expansion, at + 4), third: third }
+}
+
+pub fn lower_char(c: text::Char) -> CaseMapping {
+    mapping(tables::lower(), c.as_i64())
+}
+
+pub fn upper_char(c: text::Char) -> CaseMapping {
+    mapping(tables::upper(), c.as_i64())
+}
+
+pub fn fold_char(c: text::Char) -> CaseMapping {
+    mapping(tables::fold(), c.as_i64())
+}
+
+fn after_scalar(s: Str, at: i64) -> i64 {
+    at + text::lead_width(core::octet(s, at))
+}
+
+fn before_scalar(s: Str, at: i64) -> i64 {
+    let mut pos = at - 1
+    while pos > 0 && core::octet(s, pos) >= 128 && core::octet(s, pos) < 192 {
+        pos -= 1
+    }
+    pos
+}
+
+// Final_Sigma in SpecialCasing.txt skips Case_Ignorable on either side of Σ.
+fn adjacent_cased(s: Str, at: i64, backwards: bool) -> bool {
+    let mut pos = at
+    while (backwards && pos > 0) || (!backwards && pos < s.len) {
+        if backwards {
+            pos = before_scalar(s, pos)
+        }
+        let flags = properties(text::decode[Str](s, pos))
+        if (flags & tables::CASE_IGNORABLE) == 0 {
+            return (flags & tables::CASED) != 0
+        }
+        if !backwards {
+            pos = after_scalar(s, pos)
+        }
+    }
+    false
+}
+
+fn string_mapping(s: Str, at: i64, lower: bool) -> CaseMapping {
+    let cp = text::decode[Str](s, at)
+    if lower {
+        if cp == 931 && adjacent_cased(s, at, true) && !adjacent_cased(s, after_scalar(s, at), false) {
+            return one(962)
+        }
+        mapping(tables::lower(), cp)
+    } else {
+        mapping(tables::upper(), cp)
+    }
+}
+
+fn map_string(mut p: @stack, s: Str, lower: bool) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut size = 0
+    let mut at = 0
+    while at < s.len {
+        let m = string_mapping(s, at, lower)
+        for i in 0..m.len {
+            let width = text::utf8_len_scalar(item(m, i) as u32)
+            if size > i64::MAX - width {
+                return Err(PoolFull)
+            }
+            size += width
+        }
+        at = after_scalar(s, at)
+    }
+    let mut out = Bytes::try_alloc(mut p, size, 0)?
+    let mut pos = 0
+    at = 0
+    while at < s.len {
+        let m = string_mapping(s, at, lower)
+        for i in 0..m.len {
+            let c = match m.get(i) {
+                Some(v) => v,
+                None => return Err(PoolFull),
+            }
+            let wrote = match text::encode_utf8(c, mut out, pos) {
+                Some(n) => n,
+                None => return Err(PoolFull),
+            }
+            pos += wrote
+        }
+        at = after_scalar(s, at)
+    }
+    match Bytes::into_str(move out) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+pub fn to_lowercase(mut p: @stack, s: Str) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    map_string(mut p, s, true)
+}
+
+pub fn to_uppercase(mut p: @stack, s: Str) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    map_string(mut p, s, false)
+}
+
+struct FoldCursor {
+    source: Str,
+    at: i64,
+    current: CaseMapping,
+    used: i64,
+}
+
+fn cursor(s: Str, at: i64) -> FoldCursor {
+    FoldCursor { source: s, at: at, current: one(0), used: 1 }
+}
+
+fn next_folded(mut c: FoldCursor) -> i64 {
+    if c.used == c.current.len {
+        if c.at >= c.source.len {
+            return -1
+        }
+        c.current = mapping(tables::fold(), text::decode[Str](c.source, c.at))
+        c.at = after_scalar(c.source, c.at)
+        c.used = 0
+    }
+    let scalar = item(c.current, c.used)
+    c.used += 1
+    scalar
+}
+
+pub fn eq_fold(a: Str, b: Str) -> bool {
+    let mut left = cursor(a, 0)
+    let mut right = cursor(b, 0)
+    while true {
+        let x = next_folded(mut left)
+        if x != next_folded(mut right) {
+            return false
+        }
+        if x < 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn fold_prefix(s: Str, start: i64, needle: Str) -> bool {
+    let mut source = cursor(s, start)
+    let mut pattern = cursor(needle, 0)
+    while true {
+        let next = next_folded(mut pattern)
+        if next < 0 {
+            return source.used == source.current.len
+        }
+        if next != next_folded(mut source) {
+            return false
+        }
+    }
+    false
+}
+
+/// Find a scalar-aligned span of the original string by its full default fold.
+pub fn find_fold(s: Str, needle: Str) -> i64 {
+    if needle.len == 0 {
+        return 0
+    }
+    let mut at = 0
+    while at < s.len {
+        if fold_prefix(s, at, needle) {
+            return at
+        }
+        at = after_scalar(s, at)
+    }
+    return -1
+}
+
+fn gcb(flags: i64) -> i64 {
+    (flags >> tables::GCB_SHIFT) & 15
+}
+
+fn incb(flags: i64) -> i64 {
+    (flags >> tables::INCB_SHIFT) & 3
+}
+
+fn flags_at(s: Str, pos: i64) -> i64 {
+    properties(text::decode[Str](s, pos))
+}
+
+// For GB9c, the left suffix must contain a consonant followed by at least
+// one linker among any intervening InCB Extend and Linker characters.
+fn indic_linked(s: Str, pos: i64, floor: i64) -> bool {
+    let mut at = pos
+    let mut linker = false
+    while true {
+        let kind = incb(flags_at(s, at))
+        if kind == tables::INCB_CONSONANT {
+            return linker
+        }
+        if kind == tables::INCB_LINKER {
+            linker = true
+        } else if kind != tables::INCB_EXTEND {
+            return false
+        }
+        if at == floor {
+            return false
+        }
+        at = before_scalar(s, at)
+    }
+    false
+}
+
+fn emoji_before_zwj(s: Str, zwj: i64, floor: i64) -> bool {
+    let mut at = zwj
+    while at > floor {
+        at = before_scalar(s, at)
+        let flags = flags_at(s, at)
+        if (flags & tables::EXTENDED_PICTOGRAPHIC) != 0 {
+            return true
+        }
+        if gcb(flags) != tables::GCB_EXTEND {
+            return false
+        }
+    }
+    false
+}
+
+fn regional_pair(s: Str, last: i64, floor: i64) -> bool {
+    let mut at = last
+    let mut odd = true
+    while at > floor {
+        at = before_scalar(s, at)
+        if gcb(flags_at(s, at)) != tables::GCB_REGIONAL_INDICATOR {
+            break
+        }
+        odd = !odd
+    }
+    odd
+}
+
+// UAX #29 extended grapheme boundaries, in rule order. A known boundary
+// limits lookbehind when consuming a string in order.
+fn breaks(s: Str, left_at: i64, left: i64, right: i64, floor: i64) -> bool {
+    let a = gcb(left)
+    let b = gcb(right)
+    if a == tables::GCB_CR && b == tables::GCB_LF {
+        return false
+    }
+    if (a >= tables::GCB_CR && a <= tables::GCB_CONTROL) || (b >= tables::GCB_CR && b <= tables::GCB_CONTROL) {
+        return true
+    }
+    if a == tables::GCB_L && (b == tables::GCB_L || b == tables::GCB_V || b == tables::GCB_LV || b == tables::GCB_LVT) {
+        return false
+    }
+    if (a == tables::GCB_LV || a == tables::GCB_V) && (b == tables::GCB_V || b == tables::GCB_T) {
+        return false
+    }
+    if (a == tables::GCB_LVT || a == tables::GCB_T) && b == tables::GCB_T {
+        return false
+    }
+    if b == tables::GCB_EXTEND || b == tables::GCB_ZWJ || b == tables::GCB_SPACINGMARK || a == tables::GCB_PREPEND {
+        return false
+    }
+    if incb(right) == tables::INCB_CONSONANT && indic_linked(s, left_at, floor) {
+        return false
+    }
+    if a == tables::GCB_ZWJ && (right & tables::EXTENDED_PICTOGRAPHIC) != 0 && emoji_before_zwj(s, left_at, floor) {
+        return false
+    }
+    if a == tables::GCB_REGIONAL_INDICATOR && b == tables::GCB_REGIONAL_INDICATOR {
+        return !regional_pair(s, left_at, floor)
+    }
+    true
+}
+
+fn boundary(s: Str, at: i64) -> bool {
+    if at < 0 || at > s.len {
+        return false
+    }
+    if at == 0 || at == s.len {
+        return true
+    }
+    let b = core::octet(s, at)
+    if b >= 128 && b < 192 {
+        return false
+    }
+    let prev = before_scalar(s, at)
+    breaks(s, prev, flags_at(s, prev), flags_at(s, at), 0)
+}
+
+fn end_of_cluster(s: Str, start: i64) -> i64 {
+    let mut prev = start
+    let mut left = flags_at(s, start)
+    let mut at = after_scalar(s, start)
+    while at < s.len {
+        let right = flags_at(s, at)
+        if breaks(s, prev, left, right, start) {
+            break
+        }
+        prev = at
+        left = right
+        at = after_scalar(s, at)
+    }
+    at
+}
+
+/// Start at byte zero, then reuse the returned cursor. Interior offsets fail.
+pub fn next_grapheme(s: Str, at: i64) -> Option[(Str, i64)] {
+    if at >= s.len || !boundary(s, at) {
+        return None
+    }
+    let end = end_of_cluster(s, at)
+    let view = core::view(s, at, end)?
+    Some((view, end))
+}
+
+/// Start at the byte length, then reuse the returned cursor to walk backwards.
+pub fn prev_grapheme(s: Str, at: i64) -> Option[(Str, i64)] {
+    if at <= 0 || !boundary(s, at) {
+        return None
+    }
+    let mut start = before_scalar(s, at)
+    while start > 0 && !boundary(s, start) {
+        start = before_scalar(s, start)
+    }
+    let view = core::view(s, start, at)?
+    Some((view, start))
+}
+
+pub fn grapheme_count(s: Str) -> i64 {
+    let mut at = 0
+    let mut count = 0
+    while at < s.len {
+        at = end_of_cluster(s, at)
+        count += 1
+    }
+    count
+}
+
+fn columns(flags: i64) -> i64 {
+    if (flags & tables::ZERO_WIDTH) != 0 || gcb(flags) == tables::GCB_EXTEND {
+        return 0
+    }
+    if (flags & (tables::WIDE | tables::EMOJI_PRESENTATION)) != 0 {
+        2
+    } else {
+        1
+    }
+}
+
+// Narrow and ambiguous scalars occupy one column. Controls, combining marks
+// and default-ignorable characters occupy zero. W/F and emoji occupy two.
+pub fn char_width(c: text::Char) -> i64 {
+    columns(properties(c.as_i64()))
+}
+
+fn cluster_columns(s: Str, start: i64, end: i64) -> i64 {
+    let mut at = start
+    let mut width = 0
+    let mut emoji = false
+    while at < end {
+        let cp = text::decode[Str](s, at)
+        let flags = properties(cp)
+        let current = columns(flags)
+        if current > width {
+            width = current
+        }
+        if emoji && (cp == 65039 || cp == 8419) {
+            width = 2
+        }
+        if (flags & tables::EMOJI) != 0 {
+            emoji = true
+        }
+        at = after_scalar(s, at)
+    }
+    width
+}
+
+/// Terminal columns for a single extended grapheme cluster.
+pub fn grapheme_width(g: Str) -> i64 {
+    cluster_columns(g, 0, g.len)
+}
+
+pub fn str_width(s: Str) -> i64 {
+    let mut width = 0
+    let mut at = 0
+    while at < s.len {
+        let end = end_of_cluster(s, at)
+        width += cluster_columns(s, at, end)
+        at = end
+    }
+    width
+}
+
+fn test_char(n: i64) -> text::Char {
+    match text::char_from_u32(n as u32) {
+        Some(c) => c,
+        None => text::replacement_char(),
+    }
+}
+
+@test
+fn character_properties_and_full_case_mappings() {
+    assert_eq(version(), "17.0.0")
+    assert(is_alphabetic(test_char(29483)) && is_alphanumeric(test_char(29483)))
+    assert(is_alphabetic(test_char(837)))
+    assert(is_numeric(test_char(189)) && is_alphanumeric(test_char(189)))
+    assert(is_whitespace(test_char(8239)) && !is_whitespace(test_char(8203)))
+    assert(is_control(test_char(31)) && !is_control(test_char(32)))
+    assert(is_punctuation(test_char(8212)))
+    assert(is_uppercase(test_char(201)) && is_lowercase(test_char(233)))
+    let upper = upper_char(test_char(223))
+    assert_eq(upper.len, 2)
+    assert(match upper.get(1) {
+        Some(c) => c.as_i64() == 83,
+        None => false,
+    })
+    assert(match upper.get(2) {
+        None => true,
+        Some(_) => false,
+    })
+    assert_eq(fold_char(test_char(64259)).len, 3)
+    assert_eq(lower_char(test_char(304)).len, 2)
+    pool p = StackPool::fixed(128)
+    assert(match to_lowercase(mut p, "Éİ ΟΣ ΑΣ́Α Σ") {
+        Ok(s) => s.eq("éi̇ ος ασ́α σ"),
+        Err(_) => false,
+    })
+    assert(match to_uppercase(mut p, "Straße ﬃ é") {
+        Ok(s) => s.eq("STRASSE FFI É"),
+        Err(_) => false,
+    })
+    assert(eq_fold("Straße", "STRASSE"))
+    assert(eq_fold("Ὀδυσσεύς", "ὀΔΥΣΣΕΎΣ"))
+    assert(eq_fold("İ", "i̇"))
+    assert(!eq_fold("I", "ı"))
+    assert_eq(find_fold("猫Straße", "SSE"), 7)
+    assert_eq(find_fold("ß", "s"), -1)
+    assert_eq(find_fold("", ""), 0)
+    pool exact = StackPool::fixed(18)
+    assert(match to_uppercase(mut exact, "ß") {
+        Ok(s) => s.eq("SS"),
+        Err(_) => false,
+    })
+    assert_eq(exact.remaining(), 0)
+    pool short = StackPool::fixed(17)
+    assert(match to_uppercase(mut short, "ß") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+}
+
+@test
+fn grapheme_cursors_and_terminal_columns() {
+    let sample = "é猫🇺🇸👨‍👩‍👧‍👦"
+    assert_eq(grapheme_count(sample), 4)
+    assert_eq(str_width(sample), 7)
+    assert_eq(char_width(test_char(29483)), 2)
+    assert_eq(char_width(test_char(769)), 0)
+    assert_eq(grapheme_width("👨‍👩‍👧‍👦"), 2)
+    assert_eq(grapheme_width("🇺🇸"), 2)
+    assert_eq(str_width("1️⃣☀️"), 4)
+    assert_eq(str_width("a\r\n"), 1)
+    assert_eq(str_width("각"), 2)
+    assert_eq(grapheme_count("क्ष"), 1)
+    assert_eq(grapheme_count("🇺🇸🇨"), 2)
+    assert(match next_grapheme(sample, 0) {
+        Some(pair) => {
+            let (g, end) = pair
+            g.eq("é") && end == 3
+        },
+        None => false,
+    })
+    assert(match prev_grapheme(sample, sample.len) {
+        Some(pair) => {
+            let (g, start) = pair
+            g.eq("👨‍👩‍👧‍👦") && start == 14
+        },
+        None => false,
+    })
+    assert(match next_grapheme(sample, 1) {
+        None => true,
+        _ => false,
+    })
+    assert(match prev_grapheme(sample, 2) {
+        None => true,
+        _ => false,
+    })
+    assert(match next_grapheme(sample, -1) {
+        None => true,
+        _ => false,
+    })
+    assert(match prev_grapheme(sample, sample.len + 1) {
+        None => true,
+        _ => false,
+    })
+}

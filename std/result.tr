@@ -1,0 +1,51 @@
+pub fn is_ok[T, ErrTy](v: Result[T, ErrTy]) -> bool {
+    match v {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn is_err[T, ErrTy](v: Result[T, ErrTy]) -> bool {
+    !is_ok[T, ErrTy](v)
+}
+
+pub fn unwrap_or[T, ErrTy](v: Result[T, ErrTy], fallback: T) -> T {
+    match v {
+        Ok(x) => x,
+        Err(_) => fallback,
+    }
+}
+
+pub fn map[T, U, ErrTy, !E](v: Result[T, ErrTy], f: fn(T) -> U ! E) -> Result[U, ErrTy] ! E {
+    match v {
+        Ok(x) => Ok(f(x)),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn and_then[T, U, ErrTy, !E](v: Result[T, ErrTy], f: fn(T) -> Result[U, ErrTy] ! E) -> Result[U, ErrTy] ! E {
+    match v {
+        Ok(x) => f(x),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn map_err[T, ErrTy, Other, !E](v: Result[T, ErrTy], f: fn(ErrTy) -> Other ! E) -> Result[T, Other] ! E {
+    match v {
+        Ok(x) => Ok(x),
+        Err(e) => Err(f(e)),
+    }
+}
+
+@test
+fn result_callbacks() {
+    let good: Result[i64, i64] = Ok(3)
+    let bad: Result[i64, i64] = Err(5)
+    assert(is_ok[i64, i64](good) && is_err[i64, i64](bad))
+    assert_eq(unwrap_or[i64, i64](map[i64, i64, i64](good, |x| x + 1), 0), 4)
+    assert_eq(unwrap_or[i64, i64](and_then[i64, i64, i64](bad, |x| Ok(x)), 7), 7)
+    assert(match map_err[i64, i64, i64](bad, |x| x * 2) {
+        Err(n) => n == 10,
+        Ok(_) => false,
+    })
+}

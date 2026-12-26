@@ -15,6 +15,7 @@ pub fn linear_handle(name: &str) -> bool {
         name,
         "std__crypto__Sha256"
             | "std__fs__File"
+            | "std__fs__TempFile"
             | "std__fs__Dir"
             | "std__process__Child"
             | "std__process__ChildStdin"
@@ -100,7 +101,6 @@ pub(super) fn check(
         out,
     }
     .block(&d.body, &mut locals, true);
-    crate::bytes_freeze::check(d, sigs, out);
 }
 fn bind(p: &Pattern, linear: bool, locals: &mut Locals) {
     match p {

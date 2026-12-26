@@ -27,9 +27,22 @@ The CLI contains a copy of the standard sources. A toolchain can also ship a `st
 | `std::bytes` | `slice`, `find`, `split`, `contains`, prefix/suffix checks, and ASCII `trim` work on arbitrary bytes. `is_utf8` validates a buffer. `Bytes::into_str(move b)` and `Bytes::into_str_prefix(move b, len)` validate UTF-8 in place and freeze an owned, unaliased buffer into an immutable `Str` with zero extra allocation (`E0320` enforces move-once anti-aliasing). `index_of_byte`, `equal`, and unsigned lexicographic `compare` inspect bytes. `fill` and `copy_into` write into an existing buffer. The `read_u16_le` / `write_u16_le` family covers 16-, 32-, and 64-bit words in both byte orders. Reads return `None` and writes return `false` when the word does not fit. |
 | `std::text` | Defines the validated Unicode scalar type `Char` (`is_valid_scalar`, `char_from_u32`, `replacement_char`, `Char::as_u32`, `Char::as_i64`, `Char::utf8_len`, `Char::is_ascii`, `Char::eq`), UTF-8 encoder `encode_utf8(c, mut dst, at)`, and WHATWG maximal-subpart decoder `decode_lossy_step`. Generic `matches_at[T]`, `find[T]`, `find_from[T]`, and UTF-8 `decode[T]` supply shared string and byte operations. `lead_width` returns 1–4 for a valid leading byte and 0 for a continuation or invalid lead. Both `str` and `bytes` expose `next_codepoint(s, at)`, returning `Some((scalar, next_offset))` for a valid next scalar. |
 | `std::fmt` | `writer(mut p, capacity)` creates a bounded `Writer`. Its methods write text, characters (`write_char`), bytes, lines, signed and unsigned decimal, hex, floats, or booleans. Check the returned boolean and inspect `written()` and `remaining()`. `finish_view()` shares the writable storage, `finish(mut p)` copies an immutable UTF-8 snapshot, `w.into_str()` / `fmt::into_str(move w)` consumes an unaliased writer to freeze its written UTF-8 prefix in place with zero extra allocation, and `clear()` resets the cursor. `join`, `format_*`, and checked `parse_*` are also available. The `i64::parse`, `u64::parse`, `f64::parse`, and `fmt::concat*` spellings resolve into this module. |
+| `std::unicode` | `version()` reports the pinned Unicode version (17.0.0). Scalar predicates cover alphabetic, alphanumeric, numeric, whitespace, control, punctuation, uppercase and lowercase properties. `lower_char`, `upper_char`, and `fold_char` return a `CaseMapping` of one to three scalars with `len` and `get(index)`. |
+| `std::utf16` | `utf8_to_utf16(mut p, s)` returns UTF-16 units. `utf8_to_utf16_into(s, mut dst)` returns the number written and leaves a short destination intact. `utf16_to_utf8_strict` reports an unpaired surrogate, and `utf16_to_utf8_lossy` replaces each one with U+FFFD. `utf16_to_wtf8` and `wtf8_to_utf16` round-trip arbitrary UTF-16 sequences through `Bytes`. The decoder rejects malformed or noncanonical WTF-8. |
+| `std::option`, `std::result` | Both modules export `unwrap_or`, `map` and `and_then`. Option adds `is_some` and `is_none`. Result adds `is_ok`, `is_err` and `map_err`. Callback effects propagate to the caller. An absent optional value or the opposite result variant skips the callback. |
 | `std::math` | Binary64 operations include `abs`, `min`, `max`, `sqrt`, single-rounding `mul_add`, `is_finite`, `is_nan`, `canonical`, `trunc`, `floor`, `ceil`, `round` (ties away from zero), `clamp`, and `signum`. `min` and `max` select the numeric operand when one is NaN and order signed zero. Canonical NaN has bits `0x7ff8000000000000`. Integer helpers include `min_i64`, `max_i64`, `clamp_i64` (requires ordered bounds), `abs_i64` (excludes `i64::MIN`), and `gcd`. |
 
 For strings, `split` / `split_once` separate the first match and `rsplit_once` separates the last match. Start `next_split` or `next_line` at byte zero and pass the returned cursor back until `None`. A nonempty split delimiter preserves empty fields. An empty delimiter yields individual scalars. `split_all`, `split_whitespace`, and `lines` collect views into a pool-backed slice. Case folding in `eq_ignore_ascii_case`, `to_ascii_lower`, and `to_ascii_upper` affects ASCII only. The case conversions, `repeat`, `replace`, and `from_utf8_lossy` take an output pool; `replace` and `from_utf8_lossy` freeze their result in place with a single 1× pool allocation via `Bytes::into_str`.
+
+### Unicode text and formatting
+
+Use `unicode::to_lowercase(mut p, s)` and `to_uppercase` for locale-independent full case conversion. `eq_fold` compares full case folds, and `find_fold` returns the original UTF-8 byte offset or `-1`. A scalar can expand during folding, as in `ß` and `ss`. `next_grapheme` and `prev_grapheme` return a borrowed extended grapheme cluster and an updated byte cursor. `grapheme_count` implements UAX #29. For terminal columns, use `char_width`, `grapheme_width`, or `str_width`. Combining marks contribute zero columns and wide CJK characters occupy two. The family emoji 👨‍👩‍👧‍👦 forms one cluster spanning two columns.
+
+`str::trim_matches`, `trim_start_matches` and `trim_end_matches` take a scalar predicate and return a view. `replace_n(mut p, s, from, to, limit)` replaces up to `limit` nonoverlapping occurrences. An empty pattern matches scalar boundaries. `escape_debug` escapes quotes, backslashes, controls and other nonprinting characters. `pad_left` and `pad_right` accept a destination pool, text, target column width, and fill character.
+
+`Writer::write_padded(s, width, fill, align)` supports `fmt::Left`, `Right`, and `Center`. A wide fill uses an ASCII space for a leftover column. A zero-width fill can only be used when no padding is needed. `write_hex_upper`, `write_hex_padded`, `write_bin`, `write_oct` and `write_radix` format unsigned integers. `parse_radix` accepts bases 2 through 36. The `parse_*` and `format_*` families also cover `i8`, `i16`, `i32`, `u8`, `u16`, `u32` and `usize`. Parsing outside a type's range returns `None`. `write_f64_fixed(x, decimals)` rounds to nearest, ties to even. A negative precision or insufficient capacity returns `false` and preserves the writer.
+
+`bytes::copy_within(mut b, lo, hi, dest)` accepts overlapping ranges. `bytes::zeroize(mut b)` wipes the specified view even after its last use. `crypto::ct_eq(a, b)` compares equal-length contents in constant time and treats lengths as public. Endian codecs cover signed and unsigned 16-, 32- and 64-bit integers and the exact bits of an `f64`. `bytes::cursor` and `bytes::write_cursor` construct the same `BytesCursor` used by `std::io`. Its typed reads and writes advance the position only on success. `read_slice(n)` borrows the next bytes, `write_slice(data)` writes the entire input, and `set_position(n)` seeks within the backing capacity.
 
 ## Slices and collections
 
@@ -39,16 +52,19 @@ For custom types and custom orders, `std::slice` exports `Ordering` (`Less`, `Eq
 
 `find` and `binary_search` return the first matching index or `-1`. Only `binary_search` needs sorted input. Use `contains` for a membership test. `map_slice` and `filter_slice` allocate their results in the supplied pool. `fold`, `any`, and `all` consume callbacks in source order, with `any` and `all` stopping when their result is decided.
 
-The constructors in `std::collections` take a pool and fixed capacity. Allocation failure returns `Err(PoolFull)`. All four collections expose `len()`, `capacity()`, `is_empty()`, and `clear()`. Type arguments on the constructor carry through to the receiver's methods. For example, a `hash_map[Str, i64]` accepts `map.get("count")` and returns an `Option[i64]`.
+The constructors in `std::collections` take a pool and fixed capacity. Allocation failure returns `Err(PoolFull)`. Sequence and map collections expose `len()`, `capacity()`, `is_empty()`, and `clear()`. Type arguments on the constructor carry through to the receiver's methods. For example, a `hash_map[Str, i64]` accepts `map.get("count")` and returns an `Option[i64]`.
 
 | Constructor | Methods |
 | --- | --- |
 | `vector[T]` | `push`, `pop`, `get`, `set`, `last`, `truncate`, `swap_remove`, `is_full`, and `extend_slice`. `as_slice(mut p)` copies active elements into contiguous storage. |
-| `ring_buf[T]` | FIFO `enqueue`, `dequeue`, `peek`, and `is_full`. |
+| `ring_buf[T]` | FIFO `enqueue`, `dequeue`, and `peek`, plus `push_front`, `push_back`, `pop_front`, `pop_back`, `peek_back`, and indexed `get`. |
 | `hash_map[K: Hash + Eq, V]` | `insert`, `get` / `lookup`, `contains_key`, `remove`, and `entry(slot)`. |
 | `hash_set[T: Hash + Eq]` | `add`, `contains`, and `discard`. |
+| `binary_heap[T]` | Max-heap with `push`, `peek`, `pop`, and `is_full`. Use `push_by` and `pop_by` with the same comparator for a custom priority order. |
+| `btree_map[K, V]`, `btree_set[T]` | Implement `slice::Ord` on the key. Lookup, insertion, removal, and range starts take O(log n). `lower_bound(k)` returns the first entry at or above `k`. `upper_bound(k)` returns the first entry above it. Traverse `entries()` or the half-open `range(lo, hi)` with `next()` before modifying the tree. |
+| `bit_set` | Stores 64 flags per word. `set`, `clear_bit`, `toggle` and `test` accept bit indices. `count_ones` and `first_set` inspect the set. `union_into` and `intersect_into` update the receiver and require equal capacities. |
 
-Map and set keys require `collections::Hash` and `collections::Eq`, which are implemented for `bool`, all signed/unsigned integers, and immutable `Str` (mutable `Bytes` does not implement `Hash`). User-defined structs and enums can implement `collections::Hash` and `collections::Eq` to serve directly as map or set keys. Built-in hashing uses a fixed seed, little-endian integer bytes, and UTF-8 string bytes. The table probes consecutive slots and repairs the probe sequence after removal. To iterate over a map, call `entry(slot)` for slots from zero up to capacity. Equal capacities and equal operation sequences produce equal iteration order on both architectures. A full map accepts an update to an existing key and rejects insertion of a new one.
+Hash map and hash set keys require `collections::Hash` and `collections::Eq`, which are implemented for `bool`, all signed/unsigned integers, and immutable `Str` (mutable `Bytes` does not implement `Hash`). User-defined structs and enums can implement `collections::Hash` and `collections::Eq` to serve directly as map or set keys. Built-in hashing uses a fixed seed, little-endian integer bytes, and UTF-8 string bytes. The table probes consecutive slots and repairs the probe sequence after removal. To iterate over a map, call `entry(slot)` for slots from zero up to capacity. Equal capacities and equal operation sequences produce equal iteration order on both architectures. A full map accepts an update to an existing key and rejects insertion of a new one.
 
 ## JSON, encodings, and hashes
 
@@ -221,6 +237,10 @@ A trusted client whose leaf has only unlisted URIs or no URI SAN receives the TL
 | `std::rand` | `fill`, `next_u64`, `next_bool`, `below`, `range_i64`, and in-place `shuffle` use `! Rand`. Outside simulation, Linux and macOS read OS entropy. An `@sim_test` produces repeatable bytes from its seed. The upper bound in `below` and `range_i64` is exclusive. |
 | `std::testing` | In an `@sim_test` with `! Rand`, `check_i64` and `check_pair_i64` run predicates over inclusive ranges. Results report cases run, original failing inputs, and shrunk counterexamples. `check_bytes` reuses a pool-backed buffer across cases and returns whether all cases passed. |
 
+Use `fs::temp_file(mut p, dir, prefix)` for an exclusively created, pool-owned temporary file. It implements `Read`, `Write` and `Seek`. `path()` borrows its name. `persist(target)` consumes the handle and atomically renames the file. `discard()` or pool exit removes a temporary name. `write_atomic(mut p, path, data)` creates a temporary in the target directory, writes and syncs the complete contents, closes the handle, and renames over the destination. These operations also work inside live WASI Preview 1 preopened directories. On native Unix, the containing directories are also synced. A directory-sync error can occur after the replacement becomes visible.
+
+`walk_dir(mut p, root, opts)` returns pool-owned entries in breadth-first order with siblings sorted by path. `WalkOptions` bounds depth, entry count, and path bytes. `NoFollow` lists symlinks as entries. `FollowDirectoryLinks` descends into each reached directory once, including through aliases. Each `WalkEntry` carries its path, file type and depth. `path::with_file_name` and `with_extension` write into a destination pool. `strip_prefix` compares whole components and `next_component` advances a byte cursor over a borrowed path.
+
 Native and WASI `@sim_test` cases use an isolated in-memory filesystem supporting `OpenOptions`, `seek`/`read_at`/`write_at`, `set_len`, `sync_all`/`sync_data`, `Metadata`, symlinks/hard links, `copy_file`, `remove_dir_all`, and streaming `Dir` iteration, alongside dual-stack virtual sockets and mockable DNS (`sim_dns_set`/`add`/`clear`/`timeout`). The runner repeats the body with a fresh simulator at the same seed and checks file contents, open/close order, and outstanding handles. Direct process-environment or stream access in a simulation requires a mock.
 
 Process operations and signal registration require the `Process` effect and an explicit grant from the root project. For a package named `runner`, add this to the root `trout.toml`.
@@ -242,14 +262,14 @@ The audit tracks the client, server, and remaining application cryptography work
 
 ## Verification
 
-Strict verification covers all 24 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
+Strict verification covers all 30 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
 
 | Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
-| Symbols with proven obligations | 34 | 69 |
-| Symbols with zero obligations | 461 | 835 |
-| Proven obligations | 71 | 216 |
-| Tier 0 / Tier 1 obligations | 71 / 0 | 216 / 0 |
+| Symbols with proven obligations | 34 | 71 |
+| Symbols with zero obligations | 461 | 1113 |
+| Proven obligations | 71 | 218 |
+| Tier 0 / Tier 1 obligations | 71 / 0 | 218 / 0 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |
 
 For example, `slice::find` proves that a successful index is in bounds and contains the key. `bytes::compare` proves its result is in `[-1, 1]` and a zero result implies equal lengths. `clock::difference` proves the nonnegative millisecond count stored by `saturating_sub`. The JSON container length accessors similarly wrap the proven scalar from `count_entries` in `Some`.

@@ -3,7 +3,7 @@
 //! Freezing a mutable `Bytes` buffer into an immutable UTF-8 `Str` is sound only when
 //! no other mutable alias to that buffer can exist and the moved binding is never used
 //! again after freezing.
-use crate::checker::{CallableSigs, CheckDiagnostic};
+use crate::checker::{CallableSigs, CheckDiagnostic, ResolvedCalls};
 use std::collections::{BTreeMap, BTreeSet};
 use trout_syntax::{ast::*, span::Span};
 
@@ -38,10 +38,14 @@ fn collect_pattern_names(pat: &Pattern, out: &mut BTreeSet<String>) {
     }
 }
 
-fn is_bytes_or_writer_type(t: &TypeExpr) -> bool {
+pub(crate) fn is_buffer_name(name: &str) -> bool {
+    matches!(name, "Bytes" | "Writer" | "std__fmt__Writer")
+}
+
+pub(crate) fn is_bytes_or_writer_type(t: &TypeExpr) -> bool {
     match &t.kind {
         TypeKind::Named { path, args, .. } => {
-            matches!(path.last_ident(), "Bytes" | "Writer" | "std__fmt__Writer")
+            is_buffer_name(path.last_ident())
                 || args
                     .iter()
                     .any(|a| matches!(a, TypeArg::Type(inner) if is_bytes_or_writer_type(inner)))
@@ -55,7 +59,7 @@ fn is_bytes_or_writer_direct(t: &TypeExpr) -> bool {
     matches!(
         &t.kind,
         TypeKind::Named { path, .. }
-            if matches!(path.last_ident(), "Bytes" | "Writer" | "std__fmt__Writer")
+            if is_buffer_name(path.last_ident())
     )
 }
 
@@ -95,11 +99,19 @@ fn bind_buf(pat: &Pattern, state: Option<BufState>, env: &mut BufStates) {
 
 struct FreezeCheck<'a> {
     sigs: &'a CallableSigs,
+    file_idx: usize,
+    resolved_calls: &'a ResolvedCalls,
     symbol: &'a str,
     out: &'a mut Vec<CheckDiagnostic>,
 }
 
-pub(crate) fn check(d: &FnDecl, sigs: &CallableSigs, out: &mut Vec<CheckDiagnostic>) {
+pub(crate) fn check(
+    d: &FnDecl,
+    sigs: &CallableSigs,
+    file_idx: usize,
+    resolved_calls: &ResolvedCalls,
+    out: &mut Vec<CheckDiagnostic>,
+) {
     let mut env = BufStates::new();
     for p in &d.sig.params {
         match p {
@@ -134,6 +146,8 @@ pub(crate) fn check(d: &FnDecl, sigs: &CallableSigs, out: &mut Vec<CheckDiagnost
     }
     FreezeCheck {
         sigs,
+        file_idx,
+        resolved_calls,
         symbol: &d.sig.name,
         out,
     }
@@ -424,11 +438,18 @@ impl FreezeCheck<'_> {
                     return None;
                 }
 
-                let sig = self.sigs.callee(base);
                 let returns_buf = is_aliasing_builtin(callee)
-                    || sig
-                        .and_then(|s| s.ret_type.as_ref())
-                        .is_some_and(is_bytes_or_writer_type);
+                    || self
+                        .resolved_calls
+                        .get(&(self.file_idx, e.span))
+                        .and_then(|r| r.method.as_ref())
+                        .map(|m| m.returns_buffer)
+                        .unwrap_or_else(|| {
+                            self.sigs
+                                .callee(base)
+                                .and_then(|s| s.ret_type.as_ref())
+                                .is_some_and(is_bytes_or_writer_type)
+                        });
 
                 if let ExprKind::Field { target, .. } = &base.kind {
                     if let Some(n) = expr_var_name(target) {
@@ -799,6 +820,50 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("callback cannot freeze")),
             "expected closure freeze error"
+        );
+    }
+
+    #[test]
+    fn method_aliases_follow_the_receiver_and_instantiated_return_type() {
+        let src = r#"
+            struct Cursor { data: Bytes }
+            struct Writer { buffer: Bytes, used: i64 }
+            impl Cursor {
+                fn written(self) -> Bytes { self.data }
+                fn view(self) -> i64 { self.data.len }
+            }
+            impl Writer {
+                fn written(self) -> i64 { self.used }
+                fn view(self) -> Bytes { self.buffer }
+                fn select[T](self, value: T) -> T { value }
+                fn into_str(move self) -> Result[Str, Utf8Error] {
+                    let b = self.buffer
+                    Bytes::into_str_prefix(move b, self.used)
+                }
+            }
+            fn after_count(move w: Writer) -> Result[Str, Utf8Error] {
+                let _n = w.written()
+                w.into_str()
+            }
+            fn after_view(move w: Writer) -> Result[Str, Utf8Error] {
+                let _view = w.view()
+                w.into_str()
+            }
+            fn after_generic_alias(w: Writer, move b: Bytes) -> Result[Str, Utf8Error] {
+                let _view = w.select(b)
+                Bytes::into_str(move b)
+            }
+        "#;
+        let file = parse_source(src).expect("parse");
+        let out = check_workspace(&[file], &[], CheckOptions::default());
+        let rejected: Vec<_> = out
+            .diagnostics
+            .iter()
+            .map(|d| (d.code, d.symbol.as_str()))
+            .collect();
+        assert_eq!(
+            rejected,
+            [("E0320", "after_view"), ("E0320", "after_generic_alias")]
         );
     }
 

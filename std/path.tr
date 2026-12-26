@@ -1,4 +1,10 @@
 // Lexical operations on slash-separated paths. They never access the filesystem.
+// All current targets use slash. Keep scanning rules in one place so drive
+// prefixes and Windows separators can be introduced with that target.
+pub fn is_separator(octet: i64) -> bool {
+    octet == 47
+}
+
 fn part(path: Str, start: i64, end: i64) -> Str {
     match core::view(path, start, end) {
         Some(s) => s,
@@ -8,7 +14,7 @@ fn part(path: Str, start: i64, end: i64) -> Str {
 
 fn without_trailing_slashes(path: Str) -> i64 {
     let mut end = path.len
-    while end > 1 && core::octet(path, end - 1) == 47 {
+    while end > 1 && is_separator(core::octet(path, end - 1)) {
         end -= 1
     }
     end
@@ -17,7 +23,7 @@ fn without_trailing_slashes(path: Str) -> i64 {
 pub fn basename(path: Str) -> Str {
     let end = without_trailing_slashes(path)
     let mut i = end
-    while i > 0 && core::octet(path, i - 1) != 47 {
+    while i > 0 && !is_separator(core::octet(path, i - 1)) {
         i -= 1
     }
     part(path, i, end)
@@ -25,10 +31,10 @@ pub fn basename(path: Str) -> Str {
 
 pub fn parent(path: Str) -> Str {
     let mut i = without_trailing_slashes(path)
-    while i > 0 && core::octet(path, i - 1) != 47 {
+    while i > 0 && !is_separator(core::octet(path, i - 1)) {
         i -= 1
     }
-    while i > 1 && core::octet(path, i - 1) == 47 {
+    while i > 1 && is_separator(core::octet(path, i - 1)) {
         i -= 1
     }
     part(path, 0, i)
@@ -67,7 +73,7 @@ pub fn stem(path: Str) -> Str {
 }
 
 pub fn is_abs(path: Str) -> bool {
-    core::octet(path, 0) == 47
+    is_separator(core::octet(path, 0))
 }
 
 // An absolute second path replaces the first. Interior components are preserved.
@@ -79,7 +85,7 @@ pub fn join(mut p: @stack, a: Str, b: Str) -> Result[Str, PoolFull] @p ! Alloc(p
         return Str::from_lit(mut p, a)
     }
     let mut end = a.len
-    while end > 0 && core::octet(a, end - 1) == 47 {
+    while end > 0 && is_separator(core::octet(a, end - 1)) {
         end -= 1
     }
     if end >= i64::MAX - b.len {
@@ -109,12 +115,12 @@ pub fn normalize(mut p: @stack, path: Str) -> Result[Str, PoolFull] @p ! Alloc(p
     }
     let mut i = 0
     while i < path.len {
-        if core::octet(path, i) == 47 {
+        if is_separator(core::octet(path, i)) {
             i += 1
             continue
         }
         let start = i
-        while i < path.len && core::octet(path, i) != 47 {
+        while i < path.len && !is_separator(core::octet(path, i)) {
             i += 1
         }
         let dot = core::octet(path, start) == 46
@@ -123,7 +129,7 @@ pub fn normalize(mut p: @stack, path: Str) -> Result[Str, PoolFull] @p ! Alloc(p
         }
         if i - start == 2 && dot && core::octet(path, start + 1) == 46 {
             let mut last = used
-            while last > 0 && core::octet(out, last - 1) != 47 {
+            while last > 0 && !is_separator(core::octet(out, last - 1)) {
                 last -= 1
             }
             if last < used && !(used - last == 2 && core::octet(out, last) == 46 && core::octet(out, last + 1) == 46) {
@@ -137,7 +143,7 @@ pub fn normalize(mut p: @stack, path: Str) -> Result[Str, PoolFull] @p ! Alloc(p
                 continue
             }
         }
-        if used > 0 && core::octet(out, used - 1) != 47 {
+        if used > 0 && !is_separator(core::octet(out, used - 1)) {
             let _ = core::set(mut out, used, 47 as u8)
             used += 1
         }
@@ -150,6 +156,182 @@ pub fn normalize(mut p: @stack, path: Str) -> Result[Str, PoolFull] @p ! Alloc(p
         return Ok(".")
     }
     core::build_text(mut p, used, |j| core::octet(out, j))
+}
+
+pub enum PathError {
+    InvalidComponent,
+    PathPoolFull,
+}
+
+fn valid_component(value: Str) -> bool {
+    for i in 0..value.len {
+        let byte = core::octet(value, i)
+        if byte == 0 || is_separator(byte) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn with_file_name(mut p: @stack, path: Str, name: Str) -> Result[Str, PathError] @p ! Alloc(p) {
+    if !valid_component(name) {
+        return Err(InvalidComponent)
+    }
+    match join(mut p, parent(path), name) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PathPoolFull),
+    }
+}
+
+pub fn with_extension(mut p: @stack, path: Str, extension: Str) -> Result[Str, PathError] @p ! Alloc(p) {
+    if !valid_component(extension) {
+        return Err(InvalidComponent)
+    }
+    let name = basename(path)
+    if name.len == 0 || name.eq(".") || name.eq("..") {
+        return match Str::from_lit(mut p, path) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(PathPoolFull),
+        }
+    }
+    let end = without_trailing_slashes(path)
+    let dot = extension_dot(name)
+    let keep = if dot < 0 {
+        end
+    } else {
+        end - name.len + dot
+    }
+    if extension.len == 0 {
+        return match Str::from_lit(mut p, part(path, 0, keep)) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(PathPoolFull),
+        }
+    }
+    if keep >= i64::MAX - extension.len {
+        return Err(PathPoolFull)
+    }
+    match core::build_text(mut p, keep + 1 + extension.len, |i| if i < keep {
+        core::octet(path, i)
+    } else if i == keep {
+        46
+    } else {
+        core::octet(extension, i - keep - 1)
+    }) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PathPoolFull),
+    }
+}
+
+// Start at zero, then pass the returned byte offset. A leading slash is the
+// root component. Interior separators are skipped; "." and ".." are literal.
+pub fn next_component(path: Str, offset: i64) -> Option[(Str, i64)] {
+    if offset < 0 || offset >= path.len {
+        return None
+    }
+    let mut i = offset
+    if offset == 0 && is_abs(path) {
+        while i < path.len && is_separator(core::octet(path, i)) {
+            i += 1
+        }
+        return Some(("/", i))
+    }
+    if i > 0 && !is_separator(core::octet(path, i - 1)) && !is_separator(core::octet(path, i)) {
+        return None
+    }
+    while i < path.len && is_separator(core::octet(path, i)) {
+        i += 1
+    }
+    let start = i
+    while i < path.len && !is_separator(core::octet(path, i)) {
+        i += 1
+    }
+    if start == i {
+        return None
+    }
+    let name = part(path, start, i)
+    while i < path.len && is_separator(core::octet(path, i)) {
+        i += 1
+    }
+    Some((name, i))
+}
+
+pub fn strip_prefix(path: Str, prefix: Str) -> Option[Str] {
+    let mut path_at = 0
+    let mut prefix_at = 0
+    while prefix_at < prefix.len {
+        let (expected, next_prefix) = match next_component(prefix, prefix_at) {
+            Some(pair) => pair,
+            None => return None,
+        }
+        let (actual, next_path) = match next_component(path, path_at) {
+            Some(pair) => pair,
+            None => return None,
+        }
+        if !actual.eq(expected) {
+            return None
+        }
+        path_at = next_path
+        prefix_at = next_prefix
+    }
+    Some(part(path, path_at, path.len))
+}
+
+@test
+fn replacing_components_and_stripping_prefixes() {
+    pool p = StackPool::fixed(256)
+    assert_eq(match with_extension(mut p, "/a/.data", "txt") {
+        Ok(v) => v,
+        _ => "",
+    }, "/a/.data.txt")
+    assert_eq(match with_extension(mut p, "/a/b.tar.gz", "") {
+        Ok(v) => v,
+        _ => "",
+    }, "/a/b.tar")
+    assert_eq(match with_file_name(mut p, "/a/🐟.txt///", "new") {
+        Ok(v) => v,
+        _ => "",
+    }, "/a/new")
+    assert(match with_file_name(mut p, "a", "b/c") {
+        Err(InvalidComponent) => true,
+        _ => false,
+    })
+    assert_eq(match strip_prefix("///a//🐟/tail", "/a/") {
+        Some(s) => s,
+        None => "",
+    }, "🐟/tail")
+    assert(match strip_prefix("ab/c", "a") {
+        None => true,
+        _ => false,
+    })
+    assert(match strip_prefix("/a", "a") {
+        None => true,
+        _ => false,
+    })
+    let (root, off) = match next_component("//./α///", 0) {
+        Some(x) => x,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(root, "/")
+    let (dot, next) = match next_component("//./α///", off) {
+        Some(x) => x,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(dot, ".")
+    let (last, end) = match next_component("//./α///", next) {
+        Some(x) => x,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(last, "α")
+    assert_eq(end, 9)
 }
 
 @test

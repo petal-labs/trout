@@ -1,5 +1,6 @@
 //! Scalar and byte-buffer operations shared by both native backends and MIR.
 mod processes;
+mod temp_files;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -585,8 +586,10 @@ impl VirtualFs {
 pub struct FileTable {
     pub(crate) services: crate::services::Services,
     environment: crate::environment::Environment,
+    decimal_precision: Option<i64>,
     files: Handles,
     dirs: DirHandles,
+    temporary: BTreeMap<i64, PathBuf>,
     subprocesses: processes::Subprocesses,
     digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
     events: Vec<(i64, i64)>,
@@ -726,7 +729,13 @@ impl FileTable {
                 },
             }
         } else {
-            let file = OpenOptions::new()
+            let mut options = OpenOptions::new();
+            #[cfg(unix)]
+            if flags & temp_files::PRIVATE_TEMP != 0 {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options
                 .read(read)
                 .write(write)
                 .append(append)
@@ -782,6 +791,9 @@ impl FileTable {
         Some(digest)
     }
     pub fn close(&mut self, id: i64) -> bool {
+        if let Some(path) = self.temporary.remove(&id) {
+            let _ = self.unlink_temp(id, &path);
+        }
         let Some((_, file)) = self.files.remove(&id) else {
             return false;
         };
@@ -1085,8 +1097,13 @@ impl FileTable {
         let s = resolved.to_str().ok_or(ErrorKind::InvalidData)?;
         copy_text(out, s).ok_or_else(|| ErrorKind::InvalidInput.into())
     }
-    fn open_dir_io(&mut self, bytes: &[u8], owner: usize) -> io::Result<i64> {
-        let path = Self::path(bytes).ok_or(ErrorKind::InvalidInput)?;
+    fn open_dir_io(
+        &mut self,
+        path: &Path,
+        owner: usize,
+        max_entries: usize,
+        entry_buffer_bytes: usize,
+    ) -> io::Result<i64> {
         let id = self.services.new_id().ok_or(ErrorKind::OutOfMemory)?;
         let dir = if let Some(fs) = &self.virtual_fs {
             let vpath = fs.resolve_path(path, true)?;
@@ -1098,13 +1115,18 @@ impl FileTable {
             }
             let mut entries = Vec::new();
             for child in fs.children(&vpath) {
+                if entries.len() == max_entries {
+                    return Err(ErrorKind::OutOfMemory.into());
+                }
                 let name = child
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .ok_or(ErrorKind::InvalidData)?
-                    .to_owned();
+                    .ok_or(ErrorKind::InvalidData)?;
+                if name.len() >= entry_buffer_bytes {
+                    return Err(ErrorKind::OutOfMemory.into());
+                }
                 let ft = fs.entry_file_type(child).unwrap_or(FT_OTHER) as u8;
-                entries.push((name, ft));
+                entries.push((name.to_owned(), ft));
             }
             entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             self.events.push((4, id));
@@ -1322,6 +1344,14 @@ pub enum Op {
     ProcessPipeClose,
     ProcessCapture,
     ProcessCaptureStderrLen,
+    Zeroize = 200,
+    CtEqWord,
+    DecimalPrecision,
+    WriteDecimalFixed,
+    TempCreate = 780,
+    TempPersist,
+    DirIdentity,
+    DirOpenBounded,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -1487,6 +1517,9 @@ impl Op {
             "core::rand_secure_fill" => Self::RandSecureFill,
             "core::parse_decimal" => Self::ParseDecimal,
             "core::write_decimal" => Self::WriteDecimal,
+            "core::write_decimal_fixed" => Self::WriteDecimalFixed,
+            "core::bytes_zeroize" => Self::Zeroize,
+            "core::ct_eq_word" => Self::CtEqWord,
             "core::io_stdout" => Self::Stdout,
             "core::io_stderr" => Self::Stderr,
             "core::io_stdin" => Self::Stdin,
@@ -1504,6 +1537,10 @@ impl Op {
             "core::io_is_tty" => Self::IsTty,
             "core::signal_listen" => Self::SignalListen,
             "core::signal_wait" => Self::SignalWait,
+            "core::fs_temp_create" => Self::TempCreate,
+            "core::fs_temp_persist" => Self::TempPersist,
+            "core::fs_dir_identity" => Self::DirIdentity,
+            "core::fs_open_dir_bounded" => Self::DirOpenBounded,
             "core::fs_open" => Self::FileOpen,
             "core::fs_create" => Self::FileCreate,
             "core::fs_open_with" => Self::FileOpenWith,
@@ -1564,6 +1601,8 @@ impl Op {
             Self::ProcessPipeRead
                 | Self::ProcessCapture
                 | Self::WriteDecimal
+                | Self::WriteDecimalFixed
+                | Self::Zeroize
                 | Self::ClockRealtime
                 | Self::ClockInstant
                 | Self::HmacTag
@@ -1590,6 +1629,7 @@ impl Op {
                 | Self::Var
                 | Self::FileRead
                 | Self::FileReadDir
+                | Self::DirIdentity
                 | Self::FileReadAt
                 | Self::FileMetadata
                 | Self::FileSymlinkMetadata
@@ -1617,6 +1657,26 @@ fn decimal_text(buf: &mut [u8], bits: i64) -> Option<usize> {
         write!(dest, "{v}").ok()?;
     }
     usize::try_from(dest.position()).ok()
+}
+// A finite binary64 has at most 309 integer and 1074 fractional digits.
+// Format into bounded storage so a short destination never sees a partial write.
+fn fixed_decimal_text(buf: &mut [u8], bits: i64, decimals: i64) -> Option<usize> {
+    let value = f64::from_bits(bits as u64);
+    let precision = usize::try_from(decimals.min(1074)).ok()?;
+    let mut scratch = [0u8; 1385];
+    let mut out = std::io::Cursor::new(&mut scratch[..]);
+    write!(out, "{value:.precision$}").ok()?;
+    let digits = out.position() as usize;
+    let extra = if value.is_finite() {
+        usize::try_from(decimals - precision as i64).ok()?
+    } else {
+        0
+    };
+    let total = digits.checked_add(extra)?;
+    let dest = buf.get_mut(..total)?;
+    dest[..digits].copy_from_slice(&scratch[..digits]);
+    dest[digits..].fill(b'0');
+    Some(total)
 }
 fn copy_text(buf: &mut [u8], text: &str) -> Option<usize> {
     let dest = buf.get_mut(..text.len())?;
@@ -1863,6 +1923,17 @@ impl FileTable {
     }
 
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if op == Op::DecimalPrecision as i64 {
+            self.decimal_precision = Some(arg);
+            return 0;
+        }
+        if op == Op::CtEqWord as i64 {
+            use subtle::ConstantTimeEq;
+            let word = arg.to_le_bytes();
+            return word
+                .get(..buf.len())
+                .is_some_and(|b| bool::from(buf.ct_eq(b))) as i64;
+        }
         #[cfg(unix)]
         if !self.services.is_sim()
             && [
@@ -1923,6 +1994,44 @@ impl FileTable {
                     .and_then(std::env::set_current_dir)
             };
             return result.map_or_else(|e| io_error_code(e.kind()), |()| 0);
+        }
+        if op == Op::TempCreate as i64 {
+            let result = self
+                .create_temp(buf, owner)
+                .unwrap_or_else(|e| io_error_code(e.kind()));
+            self.services.record(|| {
+                format!(
+                    "fs.temp_create {result} {}",
+                    trout_kernel::sha256_prefixed(buf)
+                )
+            });
+            return result;
+        }
+        if op == Op::TempPersist as i64 {
+            let result = self
+                .persist_temp(arg, buf)
+                .map_or_else(|e| io_error_code(e.kind()), |()| 0);
+            self.services.record(|| {
+                format!(
+                    "fs.temp_persist {arg} {result} {}",
+                    trout_kernel::sha256_prefixed(buf)
+                )
+            });
+            return result;
+        }
+        if op == Op::DirOpenBounded as i64 {
+            let Some(path) = self.fs_target.take() else {
+                return io_error_code(ErrorKind::InvalidInput);
+            };
+            let Ok(limit) = usize::try_from(arg) else {
+                return io_error_code(ErrorKind::InvalidInput);
+            };
+            let result = self
+                .open_dir_io(&path, owner, limit, buf.len())
+                .unwrap_or_else(|e| io_error_code(e.kind()));
+            self.services
+                .record(|| format!("fs.open_dir_bounded {arg} {} {result}", buf.len()));
+            return result;
         }
         if let Some((op, name)) = Op::path_op(op) {
             let result = match self.path_operation(op, buf, owner) {
@@ -2104,7 +2213,10 @@ impl FileTable {
             }
             x if x == Op::FileClose as i64 => return if self.close(arg) { 0 } else { -1 },
             x if x == Op::DirOpen as i64 => {
-                let result = match self.open_dir_io(buf, owner) {
+                let result = match Self::path(buf)
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))
+                    .and_then(|path| self.open_dir_io(path, owner, usize::MAX, usize::MAX))
+                {
                     Ok(id) => id,
                     Err(e) => io_error_code(e.kind()),
                 };
@@ -2137,6 +2249,18 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if op == Op::Zeroize as i64 {
+            use zeroize::Zeroize;
+            buf.zeroize();
+            return buf.len() as i64;
+        }
+        if op == Op::DirIdentity as i64 {
+            let result = self
+                .dir_identity(buf)
+                .unwrap_or_else(|e| io_error_code(e.kind()));
+            self.services.record(|| format!("fs.dir_identity {result}"));
+            return result;
+        }
         if op == Op::EnvVars as i64 {
             if self.services.is_sim() || cfg!(all(target_family = "wasm", not(target_os = "wasi")))
             {
@@ -2207,6 +2331,10 @@ impl FileTable {
         }
         let n = match op {
             x if x == Op::WriteDecimal as i64 => decimal_text(buf, arg),
+            x if x == Op::WriteDecimalFixed as i64 => self
+                .decimal_precision
+                .take()
+                .and_then(|precision| fixed_decimal_text(buf, arg, precision)),
             x if x == Op::FileRead as i64 => {
                 let res = self.read_io(arg, buf);
                 let ok_len = res.as_ref().ok().copied();
