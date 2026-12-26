@@ -112,6 +112,14 @@ impl Parser {
         }
     }
 
+    // The scoped worker API uses the contextual async-scope keyword as a function name.
+    fn function_name(&mut self) -> Result<(String, Span), ParseError> {
+        if self.at_kw(Keyword::Scope) {
+            return Ok(("scope".into(), self.bump().span));
+        }
+        self.expect_ident()
+    }
+
     fn take_comments(&mut self) -> Vec<String> {
         let idx = self.pos.min(self.tokens.len() - 1);
         std::mem::take(&mut self.tokens[idx].leading_comments)
@@ -171,7 +179,7 @@ impl Parser {
         loop {
             if self.at(&TokenKind::ColonColon) {
                 self.bump();
-                let (name, seg_span) = self.expect_ident()?;
+                let (name, seg_span) = self.function_name()?;
                 span = span.merge(seg_span);
                 segments.push(PathSegment {
                     name,
@@ -485,7 +493,7 @@ impl Parser {
 
     fn parse_fn_sig(&mut self) -> Result<FnSig, ParseError> {
         let start = self.expect_kw(Keyword::Fn)?.span;
-        let (name, _) = self.expect_ident()?;
+        let (name, _) = self.function_name()?;
         let generics = if self.at(&TokenKind::LBracket) {
             self.parse_generic_params()?
         } else {
@@ -598,9 +606,15 @@ impl Parser {
                 arg,
                 span: start.merge(end),
             });
-            if !self.eat(&TokenKind::Comma) {
+            // A function-typed parameter can be followed by another argument.
+            // Leave its comma to the parameter parser (including move/mut).
+            if !self.at(&TokenKind::Comma)
+                || !matches!(self.peek_nth(1).kind, TokenKind::Ident(_))
+                || self.peek_nth(2).kind == TokenKind::Colon
+            {
                 break;
             }
+            self.bump();
         }
         Ok(effects)
     }
@@ -1334,16 +1348,18 @@ impl Parser {
             TokenKind::Kw(Keyword::For) => self.parse_for_expr(),
             TokenKind::Kw(Keyword::While) => self.parse_while_expr(),
             TokenKind::Kw(Keyword::Async) => self.parse_async_scope_expr(),
-            TokenKind::Pipe => {
-                self.bump();
+            TokenKind::Pipe | TokenKind::OrOr => {
+                let empty = self.bump().kind == TokenKind::OrOr;
                 let mut params = Vec::new();
-                while !self.at(&TokenKind::Pipe) && !self.at(&TokenKind::Eof) {
-                    params.push(self.expect_ident()?.0);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
+                if !empty {
+                    while !self.at(&TokenKind::Pipe) && !self.at(&TokenKind::Eof) {
+                        params.push(self.expect_ident()?.0);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
+                    self.expect(&TokenKind::Pipe, "`|`")?;
                 }
-                self.expect(&TokenKind::Pipe, "`|`")?;
                 let body = self.parse_expr(true)?;
                 let span = start.merge(body.span);
                 Ok(Expr {
@@ -1418,7 +1434,7 @@ impl Parser {
                     }];
                     let mut span = start;
                     while self.eat(&TokenKind::ColonColon) {
-                        let (seg, seg_sp) = self.expect_ident()?;
+                        let (seg, seg_sp) = self.function_name()?;
                         span = span.merge(seg_sp);
                         segments.push(PathSegment {
                             name: seg,
@@ -1558,6 +1574,7 @@ impl Parser {
                     span,
                 };
             } else if self.at(&TokenKind::LBracket) {
+                let specialization = self.brackets_before_call();
                 self.bump();
                 let mut items = Vec::new();
                 while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
@@ -1568,7 +1585,14 @@ impl Parser {
                             arg: None,
                             span: esp,
                         }));
-                    } else if self.looks_like_strict_type_arg() {
+                    } else if self.looks_like_strict_type_arg()
+                        || (specialization
+                            && matches!(self.peek().kind, TokenKind::Ident(_))
+                            && matches!(
+                                self.peek_nth(1).kind,
+                                TokenKind::LBracket | TokenKind::ColonColon
+                            ))
+                    {
                         items.push(BracketItem::Type(self.parse_type()?));
                     } else {
                         items.push(BracketItem::Expr(self.parse_expr(true)?));
@@ -1591,6 +1615,25 @@ impl Parser {
             }
         }
         Ok(expr)
+    }
+
+    // A composite type argument in f[Result[T, E]](...) has the same token
+    // prefix as an indexed expression. Only a following call specializes it.
+    fn brackets_before_call(&self) -> bool {
+        let mut depth = 0;
+        for (i, token) in self.tokens[self.pos..].iter().enumerate() {
+            match token.kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.peek_nth(i + 1).kind == TokenKind::LParen;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn looks_like_strict_type_arg(&self) -> bool {

@@ -11,11 +11,13 @@
 //! - On-demand static monomorphization of generic functions (`fn f[T](...)`)
 
 mod bytes;
+mod channels;
 mod closures;
 mod memory;
 mod pools;
 mod regions;
 mod scope;
+mod threads;
 use closures::Closure;
 mod standard;
 mod standard_build;
@@ -259,6 +261,7 @@ struct FnTemplate {
     decl: FnDecl,
     proven: bool,
     receiver_type: Option<TypeExpr>,
+    channel_library: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +410,8 @@ impl WorkspaceIndex {
                                     decl: decl.clone(),
                                     proven,
                                     receiver_type: None,
+                                    channel_library: f.bundled_std
+                                        && f.std_module.as_deref() == Some("std::channel"),
                                 },
                             );
                         }
@@ -466,6 +471,8 @@ impl WorkspaceIndex {
                                         decl: decl.clone(),
                                         proven,
                                         receiver_type: recv.map(|_| receiver_type.clone()),
+                                        channel_library: f.bundled_std
+                                            && f.std_module.as_deref() == Some("std::channel"),
                                     };
                                     if has_recv {
                                         idx.fns.insert(fn_key, template);
@@ -981,6 +988,7 @@ pub fn lower_general_functions(
 ) -> Result<(Vec<MirFn>, Vec<MirExternFn>), LowerError> {
     let mut index = WorkspaceIndex::new(files, proven_symbols, specialized_exports, include_tests);
     let mut out = Vec::new();
+    let mut ambient = BTreeSet::new();
 
     while let Some(key) = index.mono_queue.pop_front() {
         let tmpl = index
@@ -1007,9 +1015,18 @@ pub fn lower_general_functions(
             &mut index,
         )
         .map_err(|e| err(format!("{}: {}", tmpl.qname, e.message)))?;
+        if tmpl.decl.sig.effects.iter().any(|e| {
+            trout_check::TroutManifest::is_ambient_effect(&e.name)
+                && !matches!(e.name.as_str(), "Thread" | "Mem")
+        }) {
+            ambient.insert(mfn.export_name.clone());
+        }
         out.push(mfn);
     }
 
+    if index.runtime_fns.contains_key("trout_rt_thread_pair") {
+        threads::check_worker_calls(&out, &ambient, &index)?;
+    }
     // Emit C ABI imports and compiler-synthesized executable `req`/`ens` FFI wrappers.
     let mut extern_fns = Vec::new();
     let extern_sigs: Vec<FnSig> = index.extern_fns.values().cloned().collect();
@@ -1050,6 +1067,8 @@ struct VarBinding {
 
 struct FnLowerer<'a> {
     index: &'a mut WorkspaceIndex,
+    channel_library: bool,
+    capture_context: String,
     subst: BTreeMap<String, ResolvedTy>,
     task: Option<scope::Child>,
     inline: Vec<scope::InlineReturn>,
@@ -2530,7 +2549,7 @@ impl<'a> FnLowerer<'a> {
                 pool_expr,
                 scope_var,
                 body,
-            } => self.lower_scope(pool_expr, scope_var, body),
+            } => self.lower_scope(pool_expr, scope_var, body, expected),
             ExprKind::Try(inner) => self.lower_try(inner),
             ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
             _ => Err(err(format!(
@@ -4469,6 +4488,12 @@ impl<'a> FnLowerer<'a> {
                 .map_err(err)?;
             }
         }
+        if tmpl.channel_library
+            && !self.channel_library
+            && let Some(message) = call_subst.get("T")
+        {
+            self.check_channel_call(&tmpl.decl.sig.name, args, message)?;
+        }
         let mut closure_bindings: BTreeMap<String, Closure> = BTreeMap::new();
         for (p, a) in params.iter().zip(args) {
             if let Param::Named {
@@ -4671,8 +4696,10 @@ impl<'a> FnLowerer<'a> {
                     span,
                 };
             }
+            let library = std::mem::replace(&mut self.channel_library, tmpl.channel_library);
             let result =
                 self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty)?;
+            self.channel_library = library;
             self.write_back(mut_scalar_writebacks)?;
             return Ok(result);
         }
@@ -5475,6 +5502,8 @@ fn synthesize_ffi_wrapper(
     let mut lowerer = FnLowerer {
         index,
         subst: empty_subst,
+        channel_library: false,
+        capture_context: sig.name.clone(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr: None,
         locals,
@@ -5742,6 +5771,8 @@ fn lower_single_fn(
     let mut lowerer = FnLowerer {
         index,
         subst: subst.clone(),
+        channel_library: tmpl.channel_library,
+        capture_context: export_name.to_owned(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr,
         locals,

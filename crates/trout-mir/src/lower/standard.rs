@@ -9,10 +9,21 @@ impl FnLowerer<'_> {
         path: &str,
         args: &[CallArg],
     ) -> Result<Option<LoweredVal>, LowerError> {
+        if path == "core::thread_payload_bytes"
+            && let [arg] = args
+        {
+            let ty = self.lower_expr(&arg.expr, None)?.ty();
+            self.index.thread_value(&ty)?;
+            return Ok(Some(integer(C((self.index.word_count(&ty)? * 8) as i64))));
+        }
+        if path == "core::thread_pair" {
+            return self.thread_pair(args).map(Some);
+        }
         if let Some(op) = trout_runtime::standard_io::Op::named(path) {
             return self.buffer_op(op, args).map(Some);
         }
         let v = match (path, args) {
+            ("core::fs_mmap_view", [handle]) => self.mapped_bytes(handle)?,
             ("core::hmac_sha256", _) => {
                 self.crypto_buffers(args, &[Op::HmacKey, Op::HmacMessage, Op::HmacTag])?
             }

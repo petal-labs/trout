@@ -2,6 +2,9 @@
 //! per-instance path-dependent pool identity, sync-only effect polymorphism,
 //! executable contract subset, and transitive `@unverified` trust auditing.
 
+mod threads;
+pub use threads::thread_handle;
+
 use crate::layout::{
     AsyncFrameLayout, StructLayoutInfo, compute_async_frame_layout,
     compute_poly_async_frame_layout, compute_struct_layout,
@@ -143,6 +146,7 @@ pub fn check_workspace_with_policy(
     let mut struct_decls: Vec<StructDecl> = Vec::new();
 
     for file in files {
+        crate::mapped_views::check(file, &mut diagnostics);
         let pkg_name = file.package_id.as_deref();
         let dep_pol = pkg_name.and_then(|p| pkg_policy.packages.get(p));
         let is_dep = file.std_module.is_none() && dep_pol.is_some_and(|d| d.is_dependency);
@@ -387,7 +391,7 @@ pub fn check_workspace_with_policy(
 
     // Pass 2: Check all function implementations and top-level functions
     let mut all_impl_fns: Vec<(String, bool, Option<&str>, &FnDecl)> = Vec::new();
-    for file in files {
+    for (file_idx, file) in files.iter().enumerate() {
         let pkg_name = file.package_id.as_deref();
         let dep_pol = pkg_name.and_then(|p| pkg_policy.packages.get(p));
         let is_dep = file.std_module.is_none() && dep_pol.is_some_and(|d| d.is_dependency);
@@ -432,7 +436,15 @@ pub fn check_workspace_with_policy(
                         }
                     }
                     if is_dep && let Some(dp) = dep_pol {
-                        check_dep_fn_capabilities(dp, &pretty, f, &fn_sigs, &mut diagnostics);
+                        check_dep_fn_capabilities(
+                            dp,
+                            &pretty,
+                            f,
+                            &fn_sigs,
+                            file_idx,
+                            &resolved_calls,
+                            &mut diagnostics,
+                        );
                     }
                     surface.push(build_surface_fn("", &f.sig, is_ver, false));
                     all_impl_fns.push((f.sig.name.clone(), is_ver, pkg_name, f));
@@ -486,6 +498,8 @@ pub fn check_workspace_with_policy(
                                     &pretty,
                                     f,
                                     &fn_sigs,
+                                    file_idx,
+                                    &resolved_calls,
                                     &mut diagnostics,
                                 );
                             }
@@ -593,6 +607,8 @@ fn check_dep_fn_capabilities(
     symbol: &str,
     f: &FnDecl,
     sigs: &CallableSigs,
+    file_idx: usize,
+    resolved_calls: &ResolvedCalls,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
     let mut reported: BTreeSet<String> = BTreeSet::new();
@@ -629,7 +645,18 @@ fn check_dep_fn_capabilities(
                     ExprKind::Path(p) => Some(p.display_str()),
                     _ => None,
                 };
-                let callee_sig = sigs.callee(constructor);
+                let resolved = resolved_calls.get(&(file_idx, e.span));
+                let callee_sig = resolved
+                    .and_then(|r| r.method.as_ref().map(|m| &m.signature))
+                    .or_else(|| sigs.callee(constructor));
+                if let Some(res) = resolved {
+                    needed.extend(
+                        res.effects
+                            .iter()
+                            .filter(|n| TroutManifest::is_ambient_effect(n))
+                            .map(|n| (n.as_str(), e.span)),
+                    );
+                }
                 if let Some(n) = cname {
                     needed.extend(
                         crate::system_effects::host_effects(&n)
@@ -971,6 +998,7 @@ fn check_fn_decl(
         local_pools: &mut local_pools,
         subpool_origins: &mut subpool_origins,
         idx_roots: &mut idx_roots,
+        callback_accesses: BTreeMap::new(),
         declared_allocs: &declared_allocs,
         has_mem_effect,
         has_async_effect,
@@ -993,6 +1021,7 @@ struct FnCheckCtx<'a> {
     local_pools: &'a mut BTreeSet<String>,
     subpool_origins: &'a mut BTreeMap<String, String>,
     idx_roots: &'a mut BTreeMap<String, String>,
+    callback_accesses: BTreeMap<String, BranchAccesses>,
     declared_allocs: &'a BTreeSet<String>,
     has_mem_effect: bool,
     has_async_effect: bool,
@@ -1161,6 +1190,7 @@ pub(crate) struct ResolvedCall {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedMethod {
+    pub(crate) signature: FnSig,
     /// Whether the instantiated return type may carry a Bytes or Writer alias.
     pub(crate) returns_buffer: bool,
 }
@@ -1282,6 +1312,8 @@ impl<'a> CallIndex<'a> {
 }
 
 struct CallChecker<'a> {
+    generics: &'a [GenericParam],
+    thread_library: bool,
     index: &'a CallIndex<'a>,
     file_idx: usize,
     symbol: &'a str,
@@ -1411,6 +1443,69 @@ impl CallChecker<'_> {
         }
     }
 
+    /// Calls through a type parameter resolve against its declared spec. A concrete
+    /// instantiation imports its implementation's effects at that call site.
+    fn bounded_method(
+        &self,
+        receiver: &ValueType,
+        name: &str,
+    ) -> Option<(ResolvedCall, Option<ValueType>)> {
+        let param = self
+            .generics
+            .iter()
+            .find(|g| !g.is_effect && g.name == receiver.name)?;
+        let mut methods = param
+            .bounds
+            .iter()
+            .filter_map(|p| self.index.specs.get(p.last_ident()))
+            .flat_map(|spec| &spec.members)
+            .filter_map(|m| match &m.kind {
+                SpecMemberKind::FnSig(sig)
+                    if sig.name == name && crate::callable_keys::has_receiver(sig) =>
+                {
+                    Some(sig)
+                }
+                _ => None,
+            });
+        let sig = methods.next()?;
+        let bindings = BTreeMap::from([("Self".into(), receiver.clone())]);
+        let result = sig
+            .ret_type
+            .as_ref()
+            .and_then(|ty| ValueType::from_ast(ty, &bindings));
+        let mut effects = BTreeSet::new();
+        for method in std::iter::once(sig).chain(methods) {
+            effects.extend(
+                method
+                    .effects
+                    .iter()
+                    .filter(|e| crate::system_effects::is_system_effect(&e.name))
+                    .map(|e| e.name.clone()),
+            );
+            if method.generics.iter().any(|g| {
+                g.is_effect
+                    && method.effects.iter().any(|e| e.name == g.name)
+                    && g.bounds.iter().any(|b| b.last_ident() == "Async")
+            }) {
+                effects.insert("Async".into());
+            }
+        }
+        let returns_buffer = result.as_ref().is_some_and(ValueType::contains_buffer)
+            || sig
+                .ret_type
+                .as_ref()
+                .is_some_and(crate::bytes_freeze::is_bytes_or_writer_type);
+        Some((
+            ResolvedCall {
+                method: Some(ResolvedMethod {
+                    signature: sig.clone(),
+                    returns_buffer,
+                }),
+                effects: effects.into_iter().collect(),
+            },
+            result,
+        ))
+    }
     fn call(
         &mut self,
         call_span: Span,
@@ -1454,6 +1549,25 @@ impl CallChecker<'_> {
             }
             ExprKind::Field { target, name } => match receiver {
                 Some(r) => {
+                    if let Some((resolved, result)) = self.bounded_method(r, name) {
+                        let sig = &resolved.method.as_ref().unwrap().signature;
+                        let params = &sig.params[1..];
+                        if params.len() != args.len() {
+                            return Err(format!("method {name} needs {} arguments", params.len()));
+                        }
+                        for (param, arg) in params.iter().zip(args.iter()) {
+                            if let Param::Named { mode, .. } = param
+                                && *mode != arg.mode
+                            {
+                                return Err(format!(
+                                    "method {name} requires its declared argument passing mode"
+                                ));
+                            }
+                        }
+                        self.resolved_calls
+                            .insert((self.file_idx, call_span), resolved);
+                        return Ok(result);
+                    }
                     if is_integer_type_name(&r.name)
                         && let Some(ret) =
                             check_bit_intrinsic_call(name, args, Some(r), &self.types)?
@@ -1492,6 +1606,7 @@ impl CallChecker<'_> {
         let Some(decl) = decl.or_else(|| self.index.functions.get(&name)) else {
             return Ok(None);
         };
+        self.check_thread_call(&name, args)?;
         let mut bindings = BTreeMap::new();
         if !decl.sig.generics.is_empty() || !explicit.is_empty() {
             let types = explicit
@@ -1630,6 +1745,7 @@ impl CallChecker<'_> {
             .and_then(|t| ValueType::from_ast(t, &bindings));
         let mut resolved = ResolvedCall {
             method: receiver.map(|_| ResolvedMethod {
+                signature: decl.sig.clone(),
                 returns_buffer: result.as_ref().map_or_else(
                     || {
                         decl.sig
@@ -1852,6 +1968,18 @@ impl visit::VisitMut for CallChecker<'_> {
         } else {
             self.value_type(e)
         };
+        if !self.thread_library
+            && (matches!(&e.kind,ExprKind::StructLit{path,..} if crate::thread_handle(path.last_ident()))
+                || matches!(&e.kind,ExprKind::Field{target,name} if matches!(name.as_str(),"handle"|"initial") && self.types.get(&target.span).is_some_and(|t|crate::thread_handle(&t.name))))
+        {
+            self.diagnostics.push(CheckDiagnostic {
+                code: "E0320",
+                severity: "error",
+                symbol: self.symbol.into(),
+                span: e.span,
+                message: "synchronization state is private to std::thread".into(),
+            });
+        }
         if let Some(ty) = ty {
             self.types.insert(e.span, ty);
         }
@@ -1921,6 +2049,9 @@ fn resolve_calls<'a>(
             }
         }
         let mut checker = CallChecker {
+            generics: &f.sig.generics,
+            thread_library: files[file_idx].bundled_std
+                && files[file_idx].std_module.as_deref() == Some("std::thread"),
             index: &index,
             file_idx,
             symbol: &f.sig.name,
@@ -1954,6 +2085,7 @@ fn resolve_calls<'a>(
 }
 
 fn check_block(blk: &Block, ctx: &mut FnCheckCtx<'_>) {
+    let outer_callbacks = ctx.callback_accesses.clone();
     for st in &blk.stmts {
         match &st.kind {
             StmtKind::Pool { name, value } => {
@@ -1978,10 +2110,16 @@ fn check_block(blk: &Block, ctx: &mut FnCheckCtx<'_>) {
                     ctx.idx_roots.insert(var.clone(), pool_path);
                 }
                 check_expr(value, ctx);
+                if let Pattern::Ident(name, _) | Pattern::MutIdent(name, _) = pattern {
+                    bind_callback(name, value, ctx);
+                }
             }
             StmtKind::Assign { target, value, .. } => {
                 check_expr(target, ctx);
                 check_expr(value, ctx);
+                if let ExprKind::Ident(name) = &target.kind {
+                    bind_callback(name, value, ctx);
+                }
             }
             StmtKind::Expr(e) => check_expr(e, ctx),
         }
@@ -1989,6 +2127,7 @@ fn check_block(blk: &Block, ctx: &mut FnCheckCtx<'_>) {
     if let Some(tail) = &blk.tail {
         check_expr(tail, ctx);
     }
+    ctx.callback_accesses = outer_callbacks;
 }
 
 fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
@@ -2026,6 +2165,17 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
             check_block(body, ctx);
         }
         ExprKind::Call { callee, args } => {
+            let target = match &callee.kind {
+                ExprKind::Bracket { target, .. } => target.as_ref(),
+                _ => callee,
+            };
+            if matches!(&target.kind, ExprKind::Ident(n) if matches!(n.as_str(), "std__clock__race" | "std__clock__select"))
+            {
+                let mut sibling_accesses = BTreeMap::new();
+                for arg in args {
+                    collect_mut_pool_args(&arg.expr, &mut sibling_accesses, ctx);
+                }
+            }
             // 1. Local MVS call-site disjointness check (`f(mut a, mut a)` or `f(mut a, a)`)
             let mut mut_roots: Vec<(String, Span)> = Vec::new();
             let mut all_roots: Vec<(String, ParamMode, Span)> = Vec::new();
@@ -2356,36 +2506,111 @@ fn scan_spawn_expr(
     }
 }
 
-fn collect_mut_pool_args(
+type BranchAccesses = BTreeMap<String, (ParamMode, Span)>;
+
+fn bind_callback(name: &str, value: &Expr, ctx: &mut FnCheckCtx<'_>) {
+    let accesses = match &value.kind {
+        ExprKind::Closure { .. } => Some(branch_accesses(value, ctx)),
+        ExprKind::Ident(alias) => ctx.callback_accesses.get(alias).cloned(),
+        _ => None,
+    };
+    if let Some(accesses) = accesses {
+        ctx.callback_accesses.insert(name.to_owned(), accesses);
+    } else {
+        ctx.callback_accesses.remove(name);
+    }
+}
+
+/// Enumerate explicit argument borrows and implicit pool-method receiver borrows.
+/// Specialization uses the same rules after resolving forwarded callback captures.
+pub fn visit_branch_accesses(
     expr: &Expr,
-    spawned_mut_pools: &mut BTreeMap<String, (ParamMode, Span)>,
-    ctx: &mut FnCheckCtx<'_>,
+    is_pool: impl Fn(&str) -> bool,
+    mut add: impl FnMut(String, ParamMode, Span),
 ) {
     visit::expr(expr, &mut |e| {
-        if let ExprKind::Call { args, .. } = &e.kind {
+        if let ExprKind::Call { callee, args } = &e.kind {
+            let target = match &callee.kind {
+                ExprKind::Bracket { target, .. } => target.as_ref(),
+                _ => callee,
+            };
+            if let ExprKind::Field { target: recv, name } = &target.kind
+                && let Some(root) = expr_path_root(recv)
+                && is_pool(&root)
+            {
+                let mode = if matches!(
+                    name.as_str(),
+                    "alloc"
+                        | "try_alloc"
+                        | "alloc_slice"
+                        | "try_alloc_slice"
+                        | "alloc_box"
+                        | "try_alloc_box"
+                        | "try_split"
+                ) {
+                    ParamMode::Mut
+                } else {
+                    ParamMode::In
+                };
+                add(root, mode, recv.span);
+            }
             for a in args {
                 if let Some(root) = expr_path_root(&a.expr) {
-                    if let Some((prior, (_, span))) =
-                        spawned_mut_pools.iter().find(|(path, (mode, _))| {
-                            paths_overlap(&root, path)
-                                && (*mode != ParamMode::In || a.mode != ParamMode::In)
-                        })
-                    {
-                        ctx.diagnostics.push(CheckDiagnostic {
-                            code: "E0305",
-                            severity: "error",
-                            symbol: ctx.qname.to_string(),
-                            message: format!(
-                                "concurrent sibling tasks require disjoint mutable arguments: `{prior}` overlaps `{root}`"
-                            ),
-                            span: span.merge(a.span),
-                        });
-                    }
-                    spawned_mut_pools.insert(root, (a.mode, a.span));
+                    add(root, a.mode, a.span);
                 }
             }
         }
     });
+}
+
+fn branch_accesses(expr: &Expr, ctx: &FnCheckCtx<'_>) -> BranchAccesses {
+    let mut branch = BranchAccesses::new();
+    let mut add = |root, mode, span| {
+        let entry = branch.entry(root).or_insert((mode, span));
+        if mode != ParamMode::In {
+            *entry = (mode, span);
+        }
+    };
+    visit_branch_accesses(
+        expr,
+        |root| {
+            ctx.stack_pools.contains_key(root)
+                || ctx.local_pools.contains(root)
+                || ctx.subpool_origins.contains_key(root)
+        },
+        &mut add,
+    );
+    visit::expr(expr, &mut |e| {
+        if let ExprKind::Ident(name) = &e.kind
+            && let Some(accesses) = ctx.callback_accesses.get(name)
+        {
+            for (root, (mode, span)) in accesses {
+                add(root.clone(), *mode, *span);
+            }
+        }
+    });
+    branch
+}
+
+fn collect_mut_pool_args(
+    expr: &Expr,
+    spawned_mut_pools: &mut BranchAccesses,
+    ctx: &mut FnCheckCtx<'_>,
+) {
+    // A branch may borrow the same input sequentially. Compare only with siblings.
+    let branch = branch_accesses(expr, ctx);
+    for (root, (mode, span)) in &branch {
+        if let Some((prior, (_, previous))) = spawned_mut_pools.iter().find(|(path, (m, _))| {
+            paths_overlap(root, path) && (*m != ParamMode::In || *mode != ParamMode::In)
+        }) {
+            ctx.diagnostics.push(CheckDiagnostic {
+                code: "E0305", severity: "error", symbol: ctx.qname.to_string(),
+                message: format!("concurrent sibling tasks require disjoint mutable arguments: `{prior}` overlaps `{root}`"),
+                span: previous.merge(*span),
+            });
+        }
+    }
+    spawned_mut_pools.extend(branch);
 }
 
 fn fn_has_direct_async(sig: &FnSig) -> bool {

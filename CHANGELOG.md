@@ -2,6 +2,9 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added bounded channels, one-shot handoffs, races, timeouts, and periodic timers with deterministic cancellation and replay. Scoped native workers share pool-owned atomics, locks, semaphores, and barriers under the `Thread` effect. (#116)
+- Added Unix-domain streams, vectored file and socket I/O, advisory file locks, bounded read-only mappings, UDP multicast controls, and typed interface enumeration. (#117)
+
 - Added Unicode 17.0 properties, full case mapping and folding, grapheme boundaries, terminal widths, and UTF-16/WTF-8 transcoding. String and formatting APIs now support predicate trimming, limited replacement, display padding, integer radices, and fixed-precision floats. `std::option` and `std::result` provide effect-polymorphic combinators. (#114)
 - Added pool-backed ordered maps and sets, binary heaps, double-ended ring buffers, and packed bit sets. Bytes and cursors support signed and float endian codecs, overlapping copies, non-elidable erasure, and constant-time comparison. Filesystem and path helpers support temporary files, atomic replacement, and bounded directory walks. (#115)
 

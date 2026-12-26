@@ -54,7 +54,11 @@ impl Machine<'_> {
         Err(ierr("word write out of bounds"))
     }
 
-    fn byte_address(&self, id: usize, idx: usize) -> Result<(usize, usize), InterpError> {
+    pub(super) fn byte_address(
+        &self,
+        id: usize,
+        idx: usize,
+    ) -> Result<(usize, usize), InterpError> {
         let (root, base) = self.views.get(&id).copied().unwrap_or((id, 0));
         let i = base
             .checked_add(idx)
@@ -65,6 +69,12 @@ impl Machine<'_> {
 
     pub(super) fn byte_at(&self, id: usize, idx: usize) -> Result<u8, InterpError> {
         let (root, i) = self.byte_address(id, idx)?;
+        if let Some(handle) = self.mapped_files.get(&root) {
+            return self
+                .files
+                .mapping_byte(*handle, i)
+                .ok_or_else(|| ierr("invalid mapping or byte offset"));
+        }
         if let Some(buf) = self.bytes.get(&root) {
             return buf
                 .get(i)
@@ -76,7 +86,7 @@ impl Machine<'_> {
 
     pub(super) fn store_byte(&mut self, id: usize, idx: usize, v: u8) -> Result<(), InterpError> {
         let (root, i) = self.byte_address(id, idx)?;
-        if self.bytes.contains_key(&root) {
+        if self.bytes.contains_key(&root) || self.mapped_files.contains_key(&root) {
             return Err(ierr("literal is immutable"));
         }
         let mut bytes = self.read_word(root, i / 8)?.as_i64()?.to_le_bytes();
@@ -129,10 +139,19 @@ impl Machine<'_> {
     ) -> Result<Option<MVal>, InterpError> {
         let v = match (name, args) {
             ("trout_rt_input", [op, ptr, len, arg, owner]) => {
+                if op.as_i64()? == trout_runtime::standard_io::Op::MmapAddress as i64 {
+                    let root = self.mem.len();
+                    self.mem.push(Vec::new());
+                    self.mapped_files.insert(root, arg.as_i64()?);
+                    return Ok(Some(MVal::Ptr(root)));
+                }
                 let (id, n) = (
                     ptr.as_ptr()?,
                     usize::try_from(len.as_i64()?).map_err(|_| ierr("invalid buffer length"))?,
                 );
+                if let Some(op) = trout_runtime::standard_io::vectored::operation(op.as_i64()?) {
+                    return Ok(Some(MVal::I64(self.vectored(op, id, n, arg.as_i64()?)?)));
+                }
                 // Runtime views can carry application keys. Scrub the interpreter's copy.
                 let buf = Zeroizing::new(
                     (0..n)
@@ -177,7 +196,11 @@ impl Machine<'_> {
                 };
                 let buf = Zeroizing::new(buf);
                 // Secure fill clears the entire destination on failure as well.
-                let written = if code == trout_runtime::standard_io::Op::RandSecureFill as i64 {
+                let written = if code == trout_runtime::standard_io::Op::RandSecureFill as i64
+                    || (count >= 0
+                        && trout_runtime::threads::operation(code)
+                            .is_some_and(trout_runtime::threads::output_op))
+                {
                     buf.len()
                 } else {
                     count.max(0) as usize

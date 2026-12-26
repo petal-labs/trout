@@ -277,12 +277,8 @@ impl FnLowerer<'_> {
         pool: &CallArg,
         scope: &str,
         body: &Block,
+        expected: Option<&ResolvedTy>,
     ) -> Result<LoweredVal, LowerError> {
-        if self.task.is_some() {
-            return Err(err(
-                "nested task scopes inside a spawned future are unsupported",
-            ));
-        }
         let LoweredVal::Scalar {
             op: capacity,
             ty: ResolvedTy::TaskPool,
@@ -293,15 +289,56 @@ impl FnLowerer<'_> {
         if pool.mode != ParamMode::Mut {
             return Err(err("async scope requires mut TaskPool"));
         }
-        let join = join_shape(body, scope)?;
+        let race = body.tail.as_deref().and_then(|tail| {
+            if let ExprKind::Await(call) = &tail.kind {
+                method(call, scope, "race")
+            } else {
+                None
+            }
+        });
+        let (prefix, race_children, join) = if let Some(args) = race {
+            if args.len() < 2 || args.len() > body.stmts.len() {
+                return Err(err(
+                    "scope.race requires at least two named spawned futures",
+                ));
+            }
+            let (prefix, spawned) = body.stmts.split_at(body.stmts.len() - args.len());
+            let mut children = Vec::new();
+            let mut names = BTreeSet::new();
+            for stmt in spawned {
+                let (name, expr) =
+                    spawn(stmt, scope).ok_or_else(|| err("race expects named spawns"))?;
+                if !names.insert(name) {
+                    return Err(err("duplicate race child"));
+                }
+                children.push(expr);
+            }
+            for arg in args {
+                if !matches!(&arg.expr.kind, ExprKind::Ident(n) if names.remove(n.as_str())) {
+                    return Err(err("race must select each spawned future exactly once"));
+                }
+            }
+            (prefix, children, None)
+        } else {
+            let join = join_shape(body, scope)?;
+            (join.prefix, Vec::new(), Some(join))
+        };
         let vars = self.vars.clone();
         let closures = self.closures.clone();
         self.regions.scopes.push(None);
         self.regions.file_owners.push(Vec::new());
-        for stmt in join.prefix {
+        for stmt in prefix {
             self.lower_stmt(stmt)?;
         }
-        let result = self.lower_pair(capacity, join.children, join.swapped)?;
+        let mut parent = self.task.take();
+        let result = if let Some(join) = join {
+            self.check_sibling_captures(&join.children)?;
+            self.lower_pair(capacity, join.children, join.swapped, parent.as_mut())?
+        } else {
+            self.check_sibling_captures(&race_children)?;
+            self.lower_race(capacity, &race_children, parent.as_mut(), expected)?
+        };
+        self.task = parent;
         self.vars = vars;
         self.closures = closures;
         let depth = self.regions.scopes.len() - 1;
@@ -311,11 +348,128 @@ impl FnLowerer<'_> {
         self.regions.file_owners.pop();
         Ok(result)
     }
+    // The first ready branch owns the result. Every pending sibling jumps
+    // through the cleanup corresponding to its *current* suspension site.
+    fn lower_race(
+        &mut self,
+        capacity: MirOperand,
+        branches: &[&Expr],
+        mut parent: Option<&mut Child>,
+        expected: Option<&ResolvedTy>,
+    ) -> Result<LoweredVal, LowerError> {
+        let count = branches.len() as i64;
+        let enough = self.compare(capacity, MirCmp::Ge, C(count));
+        self.emit_trap_if_zero(enough, 106);
+        self.schedule(Op::ScopeBeginMany, C(count));
+        let round = self.fresh_bb("race_round");
+        let cleanup = self.fresh_bb("race_cleanup");
+        let winner = self.fresh_local("race_winner", MirType::I64);
+        let dispatch: Vec<_> = branches
+            .iter()
+            .map(|_| self.fresh_bb("poll_candidate"))
+            .collect();
+        let mut children = Vec::new();
+        let mut values: Vec<LoweredVal> = Vec::new();
+        for (i, _) in branches.iter().enumerate() {
+            let c = Child {
+                pc: self.fresh_local("frame_pc", MirType::I64),
+                dispatch: dispatch[i].clone(),
+                start: self.fresh_bb("candidate"),
+                failed: String::new(),
+                next: dispatch.get(i + 1).unwrap_or(&round).clone(),
+                assembled: self.fresh_bb("candidate_dropped"),
+                depth: self.regions.scopes.len(),
+                sites: Vec::new(),
+            };
+            self.set_pc(&c.pc, 0);
+            children.push(c);
+        }
+        self.jump(&dispatch[0]);
+        for (i, (c, expr)) in children.iter_mut().zip(branches).enumerate() {
+            self.start_block(c.start.clone());
+            self.task = Some(c.clone());
+            let value = match self.lower_expr(expr, expected)? {
+                LoweredVal::StrConst(text) => self.materialize_str_const(&text)?,
+                other => other,
+            };
+            *c = self.task.take().unwrap();
+            if values.first().is_some_and(|v| v.ty() != value.ty()) {
+                return Err(err("race branches must return the same type"));
+            }
+            values.push(value);
+            self.set_pc(&winner, i as i64);
+            self.jump(&cleanup);
+            self.start_block(c.dispatch.clone());
+            self.schedule(Op::ScopeTask, C(i as i64));
+            self.dispatch(c, false);
+        }
+        self.start_block(round);
+        if let Some(p) = parent.as_deref_mut() {
+            let abort = self.fresh_bb("abort_nested_race");
+            self.park_scope(p, &abort);
+            self.jump(&dispatch[0]);
+            self.start_block(abort);
+            self.set_pc(&winner, -1);
+            self.jump(&cleanup);
+        } else {
+            self.schedule(Op::ScopeWait, C(0));
+            self.jump(&dispatch[0]);
+        }
+        self.start_block(cleanup);
+        let ty = values[0].ty();
+        let ptr = self.alloc_aggregate("race_result", &ty)?;
+        self.regions
+            .slots
+            .insert(ptr.clone(), self.regions.scopes.len());
+        for (i, (c, v)) in children.iter().zip(&values).enumerate() {
+            let keep = self.fresh_bb("keep_result");
+            let drop_child = self.fresh_bb("cancel_loser");
+            let selected = self.compare(Local(winner.clone()), MirCmp::Eq, C(i as i64));
+            self.branch(selected, &keep, &drop_child);
+            self.start_block(keep);
+            self.store_val_into_words(v, &ptr, 0)?;
+            self.jump(&c.assembled);
+            self.start_block(drop_child);
+            self.schedule(Op::ScopeCancel, C(i as i64));
+            self.dispatch(c, true);
+            self.start_block(c.assembled.clone());
+        }
+        self.schedule(Op::ScopeEnd, C(0));
+        if let Some(p) = parent {
+            let deliver = self.fresh_bb("deliver");
+            let aborted = self.fresh_bb("cancel_parent");
+            let won = self.compare(Local(winner), MirCmp::Ge, C(0));
+            self.branch(won, &deliver, &aborted);
+            self.start_block(aborted);
+            self.drop_scopes_from(p.depth);
+            self.jump(&p.assembled);
+            self.start_block(deliver);
+        }
+        self.load_val_from_words(&ptr, 0, &ty)
+    }
+
+    // Nested frames yield to their parent round, preserving child PCs. Restore
+    // the same parked scope before normal resumption or cancellation cleanup.
+    fn park_scope(&mut self, parent: &mut Child, cancel_nested: &str) {
+        let resume = self.fresh_bb("resume_scope");
+        let cancel = self.fresh_bb("cancel_scope");
+        self.schedule(Op::ScopePark, C(0));
+        parent.sites.push((resume.clone(), cancel.clone()));
+        self.set_pc(&parent.pc, parent.sites.len() as i64);
+        self.jump(&parent.next);
+        self.start_block(cancel);
+        self.schedule(Op::ScopeResume, C(0));
+        self.jump(cancel_nested);
+        self.start_block(resume);
+        self.schedule(Op::ScopeResume, C(0));
+    }
+
     fn lower_pair(
         &mut self,
         capacity: MirOperand,
         exprs: [&Expr; 2],
         swapped: bool,
+        mut parent: Option<&mut Child>,
     ) -> Result<LoweredVal, LowerError> {
         let assembled = self.fresh_bb("assemble");
         let round = self.fresh_bb("round");
@@ -330,14 +484,28 @@ impl FnLowerer<'_> {
                 round.clone()
             },
             failed: self.fresh_bb("child_error"),
-            assembled: assembled.clone(),
+            assembled: if parent.is_some() {
+                self.fresh_bb("nested_ack")
+            } else {
+                assembled.clone()
+            },
             depth: self.regions.scopes.len(),
             sites: Vec::new(),
         });
         for c in &children {
             self.set_pc(&c.pc, 0);
         }
-        self.schedule(Op::ScopeBegin, capacity);
+        let aborting = parent
+            .as_ref()
+            .map(|_| self.fresh_local("cancel_join", MirType::I64));
+        if let Some(aborting) = &aborting {
+            self.set_pc(aborting, 0);
+            let enough = self.compare(capacity, MirCmp::Ge, C(2));
+            self.emit_trap_if_zero(enough, 106);
+            self.schedule(Op::ScopeBeginMany, C(2));
+        } else {
+            self.schedule(Op::ScopeBegin, capacity);
+        }
         self.jump(&dispatch[0]);
         let first = self.lower_child(&mut children[0], exprs[0])?;
         let second = self.lower_child(&mut children[1], exprs[1])?;
@@ -352,8 +520,27 @@ impl FnLowerer<'_> {
         let wait = self.fresh_bb("wait_ready");
         self.branch(done, &assembled, &wait);
         self.start_block(wait);
-        self.schedule(Op::ScopeWait, C(0));
-        self.jump(&dispatch[0]);
+        if let (Some(p), Some(aborting)) = (parent.as_mut(), aborting) {
+            let abort = self.fresh_bb("abort_nested_join");
+            self.park_scope(p, &abort);
+            self.jump(&dispatch[0]);
+            self.start_block(abort);
+            self.set_pc(&aborting, 1);
+            for (i, c) in children.iter().enumerate() {
+                let next = self.fresh_bb("cancel_next");
+                self.schedule(Op::ScopeCancel, C(i as i64));
+                self.dispatch(c, true);
+                self.start_block(c.assembled.clone());
+                self.branch(Local(aborting.clone()), &next, &assembled);
+                self.start_block(next);
+            }
+            self.schedule(Op::ScopeEnd, C(0));
+            self.drop_scopes_from(p.depth);
+            self.jump(&p.assembled);
+        } else {
+            self.schedule(Op::ScopeWait, C(0));
+            self.jump(&dispatch[0]);
+        }
         self.start_block(assembled);
         self.schedule(Op::ScopeEnd, C(0));
         self.join_value(&children, [first, second], swapped)

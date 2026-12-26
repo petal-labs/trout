@@ -10,6 +10,8 @@ pub(super) struct Closure {
     pub(super) body: Expr,
     pub(super) captures: BTreeMap<String, VarBinding>,
     pub(super) captured_closures: BTreeMap<String, Closure>,
+    // Original pool identities survive capture-parameter renaming during specialization.
+    pool_accesses: BTreeMap<(String, String), bool>,
     pub(super) suspends: bool,
 }
 
@@ -132,6 +134,53 @@ impl FnLowerer<'_> {
             || closures.values().any(|c| c.suspends)
     }
 
+    fn pool_accesses(&self, body: &Expr, params: &[String]) -> BTreeMap<(String, String), bool> {
+        let mut uses = BTreeMap::new();
+        let pool = |n: &str| {
+            self.vars
+                .get(n)
+                .filter(|v| v.ty == ResolvedTy::StackPool && !params.iter().any(|p| p == n))
+        };
+        trout_check::checker::visit_branch_accesses(
+            body,
+            |n| pool(n).is_some(),
+            |root, mode, _| {
+                if let Some(binding) = pool(&root) {
+                    let key = (self.capture_context.clone(), binding.mir_name.clone());
+                    *uses.entry(key).or_default() |= mode != ParamMode::In;
+                }
+            },
+        );
+        trout_syntax::visit::expr(body, &mut |e| {
+            if let ExprKind::Ident(n) = &e.kind
+                && !params.contains(n)
+                && let Some(c) = self.closures.get(n)
+            {
+                for (pool, write) in &c.pool_accesses {
+                    *uses.entry(pool.clone()).or_default() |= write;
+                }
+            }
+        });
+        uses
+    }
+
+    pub(super) fn check_sibling_captures(&self, children: &[&Expr]) -> Result<(), LowerError> {
+        let mut siblings = BTreeMap::new();
+        for child in children {
+            for (pool, write) in self.pool_accesses(child, &[]) {
+                if siblings
+                    .insert(pool, write)
+                    .is_some_and(|prior| prior || write)
+                {
+                    return Err(err(
+                        "E0305: concurrent callbacks require disjoint mutable pool captures",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn capture(&self, params: &[String], body: &Expr) -> Closure {
         let mut captures = BTreeMap::new();
         let mut captured_closures = BTreeMap::new();
@@ -152,6 +201,7 @@ impl FnLowerer<'_> {
             body: body.clone(),
             captures,
             captured_closures,
+            pool_accesses: self.pool_accesses(body, params),
             suspends,
         }
     }
@@ -197,6 +247,7 @@ impl FnLowerer<'_> {
             body,
             captures: BTreeMap::new(),
             captured_closures: BTreeMap::new(),
+            pool_accesses: BTreeMap::new(),
             suspends: decl_has_direct_async(&tmpl.decl),
         })
     }

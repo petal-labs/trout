@@ -23,6 +23,7 @@ pub mod standard;
 pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;
 mod task_pool;
+pub mod threads;
 
 pub use async_sim::{
     CompiledScopeOutcome, ContextResult, FetchErr, SIM_SCHEDULER_VERSION, SimEndpointRule, SimRng,

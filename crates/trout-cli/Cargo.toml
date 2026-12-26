@@ -26,5 +26,9 @@ trout-verify = { path = "../trout-verify" }
 trout-registry = { path = "../trout-registry", features = ["testkit"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+if-addrs = "0.16"
+socket2 = "0.6.7"
+
 [lints]
 workspace = true

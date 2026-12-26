@@ -1195,6 +1195,58 @@ impl TcpListener {
     }
 }
 
+impl io::ReadVectored for TcpStream {
+    pub fn read_vectored(mut self, mut buffers: Slice[Bytes]) -> Result[i64, io::IoError] ! Async, Net {
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_readv(mut buffers, self.handle))
+    }
+
+    pub fn read_vectored2(mut self, mut first: Bytes, mut second: Bytes) -> Result[i64, io::IoError] ! Async, Net {
+        let mut buffers: Slice[Bytes] = [first, second]
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_readv(mut buffers, self.handle))
+    }
+}
+
+impl io::WriteVectored for TcpStream {
+    pub fn write_vectored(mut self, buffers: Slice[Bytes]) -> Result[i64, io::IoError] ! Async, Net {
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_writev(buffers, self.handle))
+    }
+
+    pub fn write_vectored2(mut self, first: Bytes, second: Bytes) -> Result[i64, io::IoError] ! Async, Net {
+        let buffers: Slice[Bytes] = [first, second]
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_writev(buffers, self.handle))
+    }
+}
+
+impl io::ReadVectored for UnixStream {
+    pub fn read_vectored(mut self, mut buffers: Slice[Bytes]) -> Result[i64, io::IoError] ! Async, Net {
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_readv(mut buffers, self.handle))
+    }
+
+    pub fn read_vectored2(mut self, mut first: Bytes, mut second: Bytes) -> Result[i64, io::IoError] ! Async, Net {
+        let mut buffers: Slice[Bytes] = [first, second]
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_readv(mut buffers, self.handle))
+    }
+}
+
+impl io::WriteVectored for UnixStream {
+    pub fn write_vectored(mut self, buffers: Slice[Bytes]) -> Result[i64, io::IoError] ! Async, Net {
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_writev(buffers, self.handle))
+    }
+
+    pub fn write_vectored2(mut self, first: Bytes, second: Bytes) -> Result[i64, io::IoError] ! Async, Net {
+        let buffers: Slice[Bytes] = [first, second]
+        let _ = core::net_timeout("", 0)
+        io::transfer_result(core::net_writev(buffers, self.handle))
+    }
+}
+
 impl TcpStream {
     pub fn send(mut self, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
         send_once(self.handle, data, timeout_ms).await
@@ -1402,6 +1454,266 @@ impl UdpSocket {
     pub fn close(move self) -> bool ! Net {
         core::net_close("", self.handle) == 0
     }
+}
+
+// Local IPC streams share networking deadlines, readiness and pool cleanup.
+pub struct UnixListener @p {
+    handle: i64,
+}
+
+pub struct UnixStream @p {
+    handle: i64,
+}
+
+pub fn unix_listen(mut p: @stack, path: Str) -> Result[UnixListener, NetError] @p ! Net, Alloc(p) {
+    let id = count(core::net_unix_listen(mut p, path))?
+    Ok(UnixListener { handle: id })
+}
+
+pub fn unix_connect(mut p: @stack, path: Str, timeout_ms: i64) -> Result[UnixStream, NetError] @p ! Async, Net, Alloc(p) {
+    if core::net_timeout("", timeout_ms) < 0 {
+        return Err(InvalidInput)
+    }
+    let id = count(core::net_unix_connect(mut p, path))?
+    Ok(UnixStream { handle: id })
+}
+
+impl UnixListener {
+    pub fn accept(mut self, mut p: @stack, timeout_ms: i64) -> Result[UnixStream, NetError] @p ! Async, Net, Alloc(p) {
+        if core::net_timeout("", timeout_ms) < 0 {
+            return Err(InvalidInput)
+        }
+        let id = count(core::net_accept(mut p, "", self.handle))?
+        Ok(UnixStream { handle: id })
+    }
+
+    pub fn close(move self) -> bool ! Net {
+        core::net_close("", self.handle) == 0
+    }
+}
+
+impl UnixStream {
+    pub fn send(mut self, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        send_once(self.handle, data, timeout_ms).await
+    }
+
+    pub fn send_all(mut self, data: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        send_bytes(self.handle, data, timeout_ms).await
+    }
+
+    pub fn receive(mut self, mut buf: Bytes, timeout_ms: i64) -> Result[i64, NetError] ! Async, Net {
+        if core::net_timeout("", timeout_ms) < 0 {
+            return Err(InvalidInput)
+        }
+        transferred(core::net_recv(mut buf, self.handle), buf.len)
+    }
+
+    pub fn shutdown(mut self, mode: ShutdownMode) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_shutdown(self.handle, shutdown_code(mode)))?
+        Ok(true)
+    }
+
+    pub fn close(move self) -> bool ! Net {
+        core::net_close("", self.handle) == 0
+    }
+}
+
+// Spec calls perform one immediate transfer. The explicit methods above accept
+// a deadline for readiness when the operation would block.
+impl io::Read for UnixStream {
+    pub fn read(mut self, mut buf: Bytes) -> Result[i64, io::IoError] ! Async, Net {
+        let _ = core::net_timeout("", 0)
+        let n = core::net_recv(mut buf, self.handle)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
+}
+
+impl io::Write for UnixStream {
+    pub fn write(mut self, data: Bytes) -> Result[i64, io::IoError] ! Async, Net {
+        let _ = core::net_timeout("", 0)
+        let n = core::net_send(data, self.handle)
+        if n < 0 {
+            return Err(io::error_from_code(n))
+        }
+        Ok(n)
+    }
+
+    pub fn flush(mut self) -> Result[bool, io::IoError] {
+        Ok(true)
+    }
+}
+
+fn udp_group_v4(handle: i64, multiaddr: Ipv4Addr, interface: Ipv4Addr, join: bool) -> Result[bool, NetError] ! Net {
+    pool scratch = StackPool::fixed(64)
+    let mut packet = match Bytes::try_alloc(mut scratch, 8, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let _ = bytes::write_u32_be(mut packet, 0, multiaddr.bits)
+    let _ = bytes::write_u32_be(mut packet, 4, interface.bits)
+    let status = if join {
+        core::net_join_v4(packet, handle)
+    } else {
+        core::net_leave_v4(packet, handle)
+    }
+    let _ = count(status)?
+    Ok(true)
+}
+
+fn udp_group_v6(handle: i64, multiaddr: Ipv6Addr, interface: u32, join: bool) -> Result[bool, NetError] ! Net {
+    pool scratch = StackPool::fixed(64)
+    let mut packet = match Bytes::try_alloc(mut scratch, 20, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let _ = bytes::write_u64_be(mut packet, 0, multiaddr.hi)
+    let _ = bytes::write_u64_be(mut packet, 8, multiaddr.lo)
+    let _ = bytes::write_u32_le(mut packet, 16, interface)
+    let status = if join {
+        core::net_join_v6(packet, handle)
+    } else {
+        core::net_leave_v6(packet, handle)
+    }
+    let _ = count(status)?
+    Ok(true)
+}
+
+impl UdpSocket {
+    pub fn join_multicast_v4(mut self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> Result[bool, NetError] ! Net {
+        udp_group_v4(self.handle, multiaddr, interface, true)
+    }
+
+    pub fn leave_multicast_v4(mut self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> Result[bool, NetError] ! Net {
+        udp_group_v4(self.handle, multiaddr, interface, false)
+    }
+
+    pub fn join_multicast_v6(mut self, multiaddr: Ipv6Addr, interface: u32) -> Result[bool, NetError] ! Net {
+        udp_group_v6(self.handle, multiaddr, interface, true)
+    }
+
+    pub fn leave_multicast_v6(mut self, multiaddr: Ipv6Addr, interface: u32) -> Result[bool, NetError] ! Net {
+        udp_group_v6(self.handle, multiaddr, interface, false)
+    }
+
+    pub fn set_multicast_loop_v4(mut self, on: bool) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_multicast_loop_v4(self.handle, if on {
+            1
+        } else {
+            0
+        }))?
+        Ok(true)
+    }
+
+    pub fn set_multicast_loop_v6(mut self, on: bool) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_multicast_loop_v6(self.handle, if on {
+            1
+        } else {
+            0
+        }))?
+        Ok(true)
+    }
+
+    pub fn set_ttl(mut self, ttl: u32) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_multicast_ttl(self.handle, ttl as i64))?
+        Ok(true)
+    }
+
+    pub fn set_hop_limit(mut self, hops: u32) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_multicast_hops(self.handle, hops as i64))?
+        Ok(true)
+    }
+
+    pub fn set_multicast_if_v4(mut self, interface: Ipv4Addr) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_multicast_if_v4(self.handle, interface.bits as i64))?
+        Ok(true)
+    }
+
+    pub fn set_multicast_if_v6(mut self, interface: u32) -> Result[bool, NetError] ! Net {
+        let _ = count(core::net_multicast_if_v6(self.handle, interface as i64))?
+        Ok(true)
+    }
+}
+
+pub struct NetInterface @p {
+    pub name: Str,
+    pub index: u32,
+    pub addresses: Slice[IpAddr],
+}
+
+fn interface_ip(mut cursor: io::BytesCursor) -> Option[IpAddr] {
+    let tag = cursor.read_slice(1)?
+    if core::octet(tag, 0) == 4 {
+        let bits = cursor.read_u32_be()?
+        return Some(IpV4(Ipv4Addr { bits: bits }))
+    }
+    if core::octet(tag, 0) == 6 {
+        let hi = cursor.read_u64_be()?
+        let lo = cursor.read_u64_be()?
+        return Some(IpV6(Ipv6Addr { hi: hi, lo: lo }))
+    }
+    None
+}
+
+fn interface_word(mut cursor: io::BytesCursor) -> Result[u32, NetError] {
+    match cursor.read_u32_le() {
+        Some(n) => Ok(n),
+        None => Err(Failed),
+    }
+}
+
+fn interface_record(mut p: @stack, mut cursor: io::BytesCursor) -> Result[NetInterface, NetError] @p ! Alloc(p) {
+    let index = interface_word(mut cursor)?
+    let n = interface_word(mut cursor)? as i64
+    let m = interface_word(mut cursor)? as i64
+    let text = match cursor.read_slice(n) {
+        Some(b) => b,
+        None => return Err(Failed),
+    }
+    let name = match Str::from_bytes(mut p, text) {
+        Ok(s) => s,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let mut addresses = match p.try_alloc_slice[IpAddr](m, IpV4(ipv4_unspecified())) {
+        Ok(a) => a,
+        Err(_) => return Err(NetPoolFull),
+    }
+    for i in 0..m {
+        let ip = match interface_ip(mut cursor) {
+            Some(v) => v,
+            None => return Err(Failed),
+        }
+        let _ = core::set(mut addresses, i, ip)
+    }
+    Ok(NetInterface { name: name, index: index, addresses: addresses })
+}
+
+pub fn interfaces(mut p: @stack) -> Result[Slice[NetInterface], NetError] @p ! Net, Alloc(p) {
+    let size = count(core::net_interfaces_size("", 0))?
+    let mut packet = match Bytes::try_alloc(mut p, size, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(NetPoolFull),
+    }
+    let used = count(core::net_interfaces(mut packet, 0))?
+    let data = match core::view(packet, 0, used) {
+        Some(b) => b,
+        None => return Err(Failed),
+    }
+    let mut cursor = bytes::cursor(data)
+    let n = interface_word(mut cursor)? as i64
+    let no_ips: Slice[IpAddr] = []
+    let empty = NetInterface { name: "", index: 0 as u32, addresses: no_ips }
+    let mut out = match p.try_alloc_slice[NetInterface](n, empty) {
+        Ok(a) => a,
+        Err(_) => return Err(NetPoolFull),
+    }
+    for i in 0..n {
+        let iface = interface_record(mut p, mut cursor)?
+        let _ = core::set(mut out, i, iface)
+    }
+    Ok(out)
 }
 
 @test

@@ -146,6 +146,26 @@ pub fn trap(code: i64) -> ! {
 
 use crate::{SimRuntime, StackPool, TaskPool};
 
+/// PollCancelChild indexes the two runtime slots.
+pub fn poll_result(out: [i64; 5]) -> [i64; 5] {
+    if out[0] == 4 && !matches!(out[1], 0 | 1) {
+        [2, -103, 0, 0, 0]
+    } else {
+        out
+    }
+}
+pub fn sim_driver(
+    pool_bytes: usize,
+    seed: u64,
+    first: Child,
+    second: Child,
+    step: Option<impl FnMut(i64, i64, i64) -> [i64; 5]>,
+) -> ScopeResult {
+    let (Some(step), Some(a), Some(b)) = (step, first.spec(), second.spec()) else {
+        return ScopeResult::INVALID;
+    };
+    sim(pool_bytes, seed, a, b, step)
+}
 pub fn sim(
     pool_bytes: usize,
     seed: u64,

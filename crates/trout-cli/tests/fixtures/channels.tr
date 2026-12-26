@@ -1,0 +1,368 @@
+use std::channel
+
+use std::clock
+
+use std::net
+
+fn produce(mut tx: channel::Channel[i64]) -> Result[i64, channel::ChannelError] ! Async {
+    let _ = tx.send(11).await?
+    let _ = tx.send(22).await?
+    let _ = tx.close()
+    Ok(33)
+}
+
+fn consume(mut rx: channel::Channel[i64]) -> Result[i64, channel::ChannelError] ! Async {
+    let a = match rx.recv().await? {
+        Some(n) => n,
+        None => return Err(channel::Closed),
+    }
+    let b = match rx.recv().await? {
+        Some(n) => n,
+        None => return Err(channel::Closed),
+    }
+    Ok(a + b)
+}
+
+fn slow() -> i64 ! Async, Clock {
+    let _ = clock::sleep_ns(1000000000).await
+    1
+}
+
+fn fast() -> i64 ! Async, Clock {
+    let _ = clock::sleep_ns(1000).await
+    2
+}
+
+fn run() ! Async, Clock {
+    pool p = StackPool::fixed(1024)
+    let mut tx = match channel::bounded[i64](mut p, 1) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut rx = tx
+    let mut tasks = TaskPool::fixed(2)
+    let got = async scope(mut tasks) |s| {
+        let a = s.spawn(produce(mut tx))
+        let b = s.spawn(consume(mut rx))
+        s.try_join(a, b).await
+    }
+    assert(match got {
+        Ok((a, b)) => a == 33 && b == 33,
+        Err(_) => false,
+    })
+    assert_eq(clock::race[i64](slow, fast).await, 2)
+}
+
+fn text_result() -> Str ! Async, Clock {
+    let _ = clock::sleep_ns(1000).await
+    "ready"
+}
+
+fn slow_socket() -> i64 ! Async, Clock, Net {
+    pool p = StackPool::fixed(128)
+    let sock = match net::udp_bind(mut p, "127.0.0.1:0") {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let _ = clock::sleep_ns(1000000000).await
+    let _ = net::close_udp(move sock)
+    1
+}
+
+fn long_nested() -> i64 ! Async, Clock, Net {
+    clock::race[i64](slow_socket, slow).await
+}
+
+fn composite() ! Async, Clock, Net {
+    let choice = clock::select[i64, Str](slow, text_result).await
+    assert(match choice {
+        clock::Second(v) => v.eq("ready"),
+        _ => false,
+    })
+    let dur = match clock::from_nanos(500000) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match clock::timeout[i64](dur, slow_socket).await {
+        Err(_) => true,
+        _ => false,
+    })
+    assert(match clock::timeout[i64](dur, fast).await {
+        Ok(v) => v == 2,
+        _ => false,
+    })
+    assert_eq(clock::race[i64](long_nested, fast).await, 2)
+    let mut tasks = TaskPool::fixed(3)
+    let winner = async scope(mut tasks) |s| {
+        let a = s.spawn(slow())
+        let b = s.spawn(fast())
+        let c = s.spawn(slow())
+        s.race(a, b, c).await
+    }
+    assert_eq(winner, 2)
+}
+
+struct Work {
+    id: i64,
+    range: (i64, i64),
+}
+
+fn channel_edges() ! Async {
+    pool tiny = StackPool::fixed(1)
+    assert(match channel::bounded[Str](mut tiny, 2) {
+        Err(_) => true,
+        _ => false,
+    })
+    pool p = StackPool::fixed(1024)
+    let mut work = match channel::oneshot[Option[Work]](mut p) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let job = Work { id: 7, range: (4, 8) }
+    assert(match work.try_send(Some(job)) {
+        Ok(v) => v,
+        _ => false,
+    })
+    let received = match work.try_recv() {
+        Ok(v) => v,
+        Err(_) => None,
+    }
+    let packet = match received {
+        Some(v) => v,
+        None => None,
+    }
+    assert(match packet {
+        Some(item) => item.id == 7,
+        None => false,
+    })
+    assert(match channel::bounded[i64](mut p, 0) {
+        Err(_) => true,
+        _ => false,
+    })
+    let mut tx = match channel::bounded[Str](mut p, 2) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut rx = tx
+    assert(match rx.try_recv() {
+        Err(_) => true,
+        _ => false,
+    })
+    assert(match tx.try_send("a") {
+        Ok(v) => v,
+        _ => false,
+    })
+    assert(match tx.try_send("b") {
+        Ok(v) => v,
+        _ => false,
+    })
+    assert(match tx.try_send("lost") {
+        Ok(v) => !v,
+        _ => false,
+    })
+    let a = match rx.try_recv() {
+        Ok(v) => v,
+        _ => None,
+    }
+    assert(match a {
+        Some(v) => v.eq("a"),
+        _ => false,
+    })
+    assert(match tx.try_send("c") {
+        Ok(v) => v,
+        _ => false,
+    })
+    assert(tx.close() && !tx.close())
+    assert(match tx.try_send("ignored") {
+        Err(_) => true,
+        _ => false,
+    })
+    for i in 0..2 {
+        let v = match rx.recv().await {
+            Ok(v) => v,
+            _ => None,
+        }
+        assert(match v {
+            Some(s) => if i == 0 {
+                s.eq("b")
+            } else {
+                s.eq("c")
+            },
+            _ => false,
+        })
+    }
+    assert(match rx.recv().await {
+        Ok(v) => match v {
+            None => true,
+            _ => false,
+        },
+        _ => false,
+    })
+    let mut sender = match channel::oneshot[i64](mut p) {
+        Ok(c) => c,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    let mut receiver = sender
+    assert(match sender.send(42).await {
+        Ok(v) => v,
+        _ => false,
+    })
+    assert(match sender.send(17).await {
+        Err(_) => true,
+        _ => false,
+    })
+    let reply = match receiver.recv().await {
+        Ok(v) => v,
+        _ => None,
+    }
+    assert(match reply {
+        Some(n) => n == 42,
+        _ => false,
+    })
+    assert(match receiver.recv().await {
+        Ok(v) => match v {
+            None => true,
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+fn after_pause(mut tx: channel::Channel[i64]) -> Result[i64, channel::ChannelError] ! Async, Clock {
+    let _ = clock::sleep_ns(5000).await
+    let _ = tx.send(73).await?
+    Ok(73)
+}
+
+fn with_deadline(mut rx: channel::Channel[i64]) -> Result[i64, channel::ChannelError] ! Async, Clock {
+    let dur = match clock::from_millis(1500) {
+        Some(v) => v,
+        None => return Err(channel::Unavailable),
+    }
+    let result = match clock::timeout[Result[Option[i64], channel::ChannelError]](dur, || rx.recv().await).await {
+        Ok(value) => value?,
+        Err(_) => return Err(channel::Unavailable),
+    }
+    match result {
+        Some(n) => Ok(n),
+        None => Err(channel::Closed),
+    }
+}
+
+fn blocked_send(mut tx: channel::Channel[i64]) -> Result[i64, channel::ChannelError] ! Async {
+    let _ = tx.send(1).await?
+    match tx.send(2).await {
+        Err(e) => match e {
+            channel::Closed => Ok(1),
+            _ => Err(e),
+        },
+        _ => Ok(0),
+    }
+}
+
+fn close_receiver(mut rx: channel::Channel[i64]) -> Result[i64, channel::ChannelError] {
+    if rx.close() {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+fn nested_channel() ! Async, Clock {
+    pool p = StackPool::fixed(2048)
+    let mut tx = match channel::bounded[i64](mut p, 1) {
+        Ok(v) => v,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    let mut rx = tx
+    let mut tasks = TaskPool::fixed(2)
+    let outcome = async scope(mut tasks) |s| {
+        let a = s.spawn(with_deadline(mut rx))
+        let b = s.spawn(after_pause(mut tx))
+        s.try_join(a, b).await
+    }
+    assert(match outcome {
+        Ok((a, b)) => a == 73 && b == 73,
+        _ => false,
+    })
+    let ended = async scope(mut tasks) |s| {
+        let a = s.spawn(blocked_send(mut tx))
+        let b = s.spawn(close_receiver(mut rx))
+        s.try_join(a, b).await
+    }
+    assert(match ended {
+        Ok((a, b)) => a == 1 && b == 1,
+        _ => false,
+    })
+}
+
+@sim_test
+fn captured_channel_deadline_and_close() ! Async, Clock {
+    nested_channel()
+}
+
+@sim_test
+fn pipeline() ! Async, Clock {
+    run()
+}
+
+@sim_test
+fn selections() ! Async, Clock, Net {
+    composite()
+}
+
+@sim_test
+fn queue_boundaries() ! Async {
+    channel_edges()
+}
+
+@sim_test
+fn regular_ticks() ! Async, Clock {
+    let start = clock::now_ns()
+    let period = match clock::from_nanos(750) {
+        Some(v) => v,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    let mut timer = match clock::interval(period) {
+        Some(t) => t,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    assert(timer.tick().await)
+    assert_eq(clock::now_ns() - start, 750)
+    assert(clock::sleep_ns(2000).await)
+    assert(timer.tick().await && timer.tick().await)
+    assert_eq(clock::now_ns() - start, 2750)
+    assert(timer.tick().await)
+    assert_eq(clock::now_ns() - start, 3000)
+}
+
+fn main() ! Async, Clock, Net {
+    nested_channel()
+    run()
+    composite()
+    channel_edges()
+}
