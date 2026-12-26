@@ -32,6 +32,18 @@ Spec v0.1 §6.1 restricted effect polymorphism (`[!E]`) to synchronous effects o
   - Async-instantiated combinators receive a deterministic `AsyncFrameLayout` keyed as `<fn>[!Async]` in `CheckOutput::async_frames` (and visible via `trout query layout --json`), incorporating locals live across polymorphic callback suspension points and embedded callee subframes.
   - Editing the body of an async callback callee or a polymorphic combinator behind unchanged `spec` contracts rebuilds the affected `FutureFrame` layouts in `trout-db::query_async_frame_layout` **without** invalidating cached caller proof certificates in `trout-db::query_proof`.
 
+### 1.4 Scoped races, channels and timers
+
+An async scope can end with `s.race(a, b, ...).await`. Each operand names a distinct child spawned in that scope. All spawned children participate and return the same type. The first child to complete supplies its value, including an `Err` value. When several children are ready, their spawn order determines which runs first. A waiting child retains its fixed-size future frame while its siblings run. Cancellation propagates into nested scopes. Each losing child acknowledges cancellation and releases its live resources before the enclosing scope reclaims its task slots.
+
+`std::clock::race(left, right)` takes two zero-argument callbacks. `select(left, right)` accepts different result types and wraps the winner in `First` or `Second`. Both operations require `Async` and the effects of their callbacks. Concurrent callbacks follow the disjoint mutable pool rule in §1.2. `timeout(duration, f)` also requires `Clock`. It measures its deadline from entry, returns `Ok(value)` when the callback wins, and reports `Elapsed` when the timer wins. `interval(period)` sets the first tick one positive period from creation. Each successful `tick().await` advances one period from the previous scheduled tick, including when the caller missed one or more ticks.
+
+`std::channel::bounded[T](mut p, capacity)` reserves the queue and its positive number of message slots in the caller's pool. `oneshot[T](mut p)` reserves one slot and closes after its first successful send. Copies of either handle share queue state and retain its pool lifetime. Messages are received in FIFO order. A full open channel returns `Ok(false)` from `try_send`. An empty open channel returns `Err(Empty)` from `try_recv`. Closing rejects subsequent sends with `Closed`, wakes blocked senders and receivers, and permits previously queued values to drain before receivers observe `Ok(None)`.
+
+A message can contain numbers, booleans, tuples, records and variants with copyable payloads. Static string literals can travel in a channel. When a payload contains a string or byte view, the sender must supply a literal whose backing storage is static. The compiler checks the concrete type on specialization and rejects linear handles, pools and slices inside messages. These rules apply to oneshots as well as bounded channels.
+
+`send` and `recv` require `Async`. A send to a full channel or a receive from an empty open channel parks the current child. Each successful transfer wakes the oldest eligible peer across the enclosing and nested scopes. A call that must park outside a scheduled child reports `Unavailable`. Cancellation removes the child's pending wait before its task slot can be reused. The simulated and host schedulers use the same wake order.
+
 ---
 
 ## 2. Cross-OS Standalone Binary Linking (`trout build --bin --target`)
@@ -125,3 +137,24 @@ All fixed-width integer types (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, 
   - `x.swap_bytes()` / `core::swap_bytes(x)` (preserves integer type; identity on 8-bit)
   - `x.rotate_left(n)` / `core::rotate_left(x, n)` and `x.rotate_right(n)` / `core::rotate_right(x, n)` (preserves integer type; rotates modulo `W`)
 
+## 5. Scoped threads and synchronization
+
+On native Linux and macOS, `std::thread::scope(left, a, right, b)` runs two synchronous workers concurrently and joins both before returning `Result[(i64, i64), ThreadError]`. The first result belongs to the left worker. `scope_into(left, a, mut left_out, right, b, mut right_out)` accepts distinct typed destinations for fixed-size results, including records. It publishes the results after both workers join. Both operations require the `Thread` effect. A nested worker scope returns `Deadlock`. A native thread creation failure returns `SpawnFailed` with both result destinations intact.
+
+A worker is a named function or a closure that takes its captures through its argument. Each worker owns a separate copy of its input and result slot. Supported inputs and results are integers, Boolean values, binary64 values, synchronization handles, tuples, and nonempty records composed of these types. A pool, byte or string view, slice, channel, dynamic interface, or linear file or socket handle cannot cross this boundary, including inside a record. Workers may create local pools. They may use `Thread` and worker-local memory effects. The checker rejects implicit outer captures, suspending workers, and ambient host effects. The runtime keeps a synchronization object's identity private and releases its state when its owning pool leaves scope.
+
+`atomic_i64`, `atomic_u64`, and `atomic_bool` create sequentially consistent atomic values. `load`, `store`, `swap`, and `compare_exchange` operate on one value. Integer `fetch_add` returns the previous value and wraps at the type's bit width. `mutex` and `rwlock` protect flat values of the same types that workers may receive. `read` returns a snapshot and `write` replaces the protected value. `with_read` runs its callback while holding a read lock. `update` runs its transformation under an exclusive lock and returns the new value. A mutex admits one holder. An `RwLock` additionally admits concurrent readers. No callback receives the address of the stored value.
+
+`semaphore(mut p, permits)` supports `acquire`, `try_acquire`, and `release`. A failed `try_acquire` returns `WouldBlock`. `barrier(mut p, parties)` is reusable. Exactly one arrival per generation receives `true` from `wait`. Negative permit counts and nonpositive party counts return `Invalid`. Creation charges a 16-byte header plus the stored value’s byte size to the owning stack pool. Atomics, semaphores, and barriers each consume 24 bytes. Creation returns `ThreadPoolFull` on exhaustion. All synchronization operations carry `Thread`.
+
+Compiled simulation and the MIR interpreter schedule two worker stacks in one process. The left worker runs first. Blocking and explicit `yield_now()` transfer execution, and the runtime wakes a blocked worker when its operation can proceed. A wait with no runnable peer returns `Deadlock`. Scope, handoff, and completion events appear in the replay trace. On WASI and freestanding Wasm, `supported()` is false and scope and synchronization operations return `Unsupported` before running a worker or reserving a pool token.
+
+## 6. Local I/O and mapped memory
+
+Unix-domain sockets use the same pool ownership and half-close rules as TCP streams. Virtual endpoints are keyed by socket path. Scatter/gather writes may refer to the same source bytes more than once. Reads require disjoint destination ranges and leave bytes beyond a short read untouched. Partial progress is measured across buffers in order. These operations use `FS` on files and `Async, Net` on streams.
+
+A file lock belongs to an open file description. Independently opened handles to the same inode contend, including through hard links. Shared locks coexist and an exclusive lock excludes every other holder. Explicit unlock, close, and pool reclamation release the lock.
+
+`mmap_readonly` requires `FS, Mem, Alloc(p)`. It creates a linear `Mmap @p` for a bounded, immutable snapshot. A callback passed directly to `with_mapped_bytes` borrows its `Bytes` for the duration of the call. Only length and checked byte reads can observe the borrowed buffer. The checker rejects captures, mutation, and escapes. Mapping reads require `Mem`. Close consumes the handle and pool exit releases outstanding mappings. External writes, truncation, and closing the original file cannot invalidate the borrowed memory.
+
+Interface enumeration returns typed addresses grouped by interface index. IPv6 membership and outgoing interface selection use this index. The simulator supplies deterministic multicast delivery and loopback addresses. Live Unix sockets, host interface enumeration, file locking, mapping, and vectored I/O report `Unsupported` on targets lacking the corresponding facilities.

@@ -1,15 +1,9 @@
 use trout_runtime::compiled_abi;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_print_i64(value: i64) {
-    compiled_abi::print_i64(value);
-}
+forward!(trout_rt_print_i64(value: i64) -> () = compiled_abi::print_i64);
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_print_f64(value: f64) {
-    compiled_abi::print_f64(value);
-}
+forward!(trout_rt_print_f64(value: f64) -> () = compiled_abi::print_f64);
 
 /// # Safety
 /// A non-null pointer must refer to a readable NUL-terminated string for this call.
@@ -52,7 +46,4 @@ pub(super) unsafe fn byte_slice<'a>(data: *const u8, len: i64) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(data, len as usize) }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_trap(code: i64) -> ! {
-    compiled_abi::trap(code)
-}
+forward!(trout_rt_trap(code: i64) -> ! = compiled_abi::trap);

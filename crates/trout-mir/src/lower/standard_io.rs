@@ -3,6 +3,19 @@ use MirOperand::{ConstI64 as C, Local};
 use trout_runtime::standard_io::Op;
 
 impl FnLowerer<'_> {
+    pub(super) fn mapped_bytes(&mut self, handle: &CallArg) -> Result<LoweredVal, LowerError> {
+        let id = self.int_expr(&handle.expr)?;
+        let view = self.alloc_aggregate("mapped_bytes", &ResolvedTy::Bytes)?;
+        let len = self.call_buffer(Op::MmapLength, view.clone(), C(0), id.clone(), C(0));
+        let address = self.call_buffer(Op::MmapAddress, view.clone(), C(0), id, C(0));
+        self.put_word(&view, 0, address);
+        self.put_word(&view, 1, len);
+        Ok(LoweredVal::AggregatePtr {
+            ptr_local: view,
+            ty: ResolvedTy::Bytes,
+        })
+    }
+
     pub(super) fn crypto_buffers(
         &mut self,
         args: &[CallArg],
@@ -130,12 +143,55 @@ impl FnLowerer<'_> {
         base
     }
 
-    fn resource_owner(&mut self, arg: &CallArg) -> Result<MirOperand, LowerError> {
+    pub(super) fn resource_owner(&mut self, arg: &CallArg) -> Result<MirOperand, LowerError> {
         let header = self.extract_pool_arg(arg, "resource owner")?;
         Ok(Local(self.resource_base(&header)))
     }
 
     pub(super) fn buffer_op(&mut self, op: Op, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
+        if op == Op::MmapOpen {
+            let [pool, file, bound] = args else {
+                return Err(err("mapping requires a pool, file and byte bound"));
+            };
+            let owner = self.resource_owner(pool)?;
+            let id = self.int_expr(&file.expr)?;
+            let limit = self.int_expr(&bound.expr)?;
+            let word = self.fresh_local("mapping_bound", MirType::PtrI64);
+            self.emit(MirStmt::StackAllocWords {
+                dst: word.clone(),
+                words: 1,
+            });
+            self.put_word(&word, 0, limit);
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(op, word, C(8), id, owner),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
+        if trout_runtime::standard_io::vectored::operation(op as i64).is_some() {
+            let [vectors, handle] = args else {
+                return Err(err("vectored I/O expects a slice of Bytes and a handle"));
+            };
+            let (ty, ptr, count, width) = self.view_parts(&vectors.expr)?;
+            let mode = if trout_runtime::standard_io::vectored::reading(op) {
+                ParamMode::Mut
+            } else {
+                ParamMode::In
+            };
+            if ty != ResolvedTy::Slice(Box::new(ResolvedTy::Bytes)) || vectors.mode != mode {
+                return Err(err(
+                    "vectored I/O requires Slice[Bytes] and a mutable destination for reads",
+                ));
+            }
+            let handle = self.int_expr(&handle.expr)?;
+            let size = self.math(MirBinOp::Mul, count, C(width));
+            return Ok(LoweredVal::Scalar {
+                op: self.call_buffer(op, ptr, size, handle, C(0)),
+                ty: ResolvedTy::Int(IntKind::I64),
+            });
+        }
+        if trout_runtime::threads::operation(op as i64).is_some() {
+            return self.thread_buffer(op, args);
+        }
         if op == Op::WriteDecimalFixed {
             let [dst, bits, decimals] = args else {
                 return Err(err(
@@ -186,7 +242,16 @@ impl FnLowerer<'_> {
         }
         if matches!(
             op,
-            Op::ClockSleepNs | Op::FileSetLen | Op::NetShutdown | Op::NetSetNodelay
+            Op::ClockSleepNs
+                | Op::FileSetLen
+                | Op::NetShutdown
+                | Op::NetSetNodelay
+                | Op::NetMulticastLoopV4
+                | Op::NetMulticastLoopV6
+                | Op::NetMulticastTtl
+                | Op::NetMulticastHops
+                | Op::NetMulticastIfV4
+                | Op::NetMulticastIfV6
         ) {
             let [handle, val] = args else {
                 return Err(err("runtime integer option op expects (handle, value)"));
@@ -289,6 +354,8 @@ impl FnLowerer<'_> {
                 | Op::TempCreate
                 | Op::FileAppend
                 | Op::DirOpen
+                | Op::NetUnixListen
+                | Op::NetUnixConnect
                 | Op::NetListen
                 | Op::NetUdpBind
                 | Op::Sha256Init
@@ -331,7 +398,7 @@ impl FnLowerer<'_> {
         })
     }
 
-    fn call_buffer(
+    pub(super) fn call_buffer(
         &mut self,
         op: Op,
         ptr: String,

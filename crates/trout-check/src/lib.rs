@@ -184,6 +184,8 @@ mod tests {
 }
 
 mod linear;
+mod mapped_views;
+pub use checker::thread_handle;
 pub use linear::linear_handle;
 mod duplicates;
 mod system_effects;

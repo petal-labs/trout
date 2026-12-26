@@ -109,6 +109,27 @@ pub spec Seek {
     fn seek(mut self, pos: SeekFrom) -> Result[i64, IoError]
 }
 
+/// A single scatter read or gather write may transfer a prefix of the buffers.
+pub spec ReadVectored {
+    fn read_vectored(mut self, mut buffers: Slice[Bytes]) -> Result[i64, IoError]
+
+    fn read_vectored2(mut self, mut first: Bytes, mut second: Bytes) -> Result[i64, IoError]
+}
+
+pub spec WriteVectored {
+    fn write_vectored(mut self, buffers: Slice[Bytes]) -> Result[i64, IoError]
+
+    fn write_vectored2(mut self, first: Bytes, second: Bytes) -> Result[i64, IoError]
+}
+
+pub fn transfer_result(status: i64) -> Result[i64, IoError] {
+    if status < 0 {
+        Err(error_from_code(status))
+    } else {
+        Ok(status)
+    }
+}
+
 pub struct Stdin {
     unit: i64,
 }

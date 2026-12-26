@@ -1,9 +1,16 @@
 //! Native C ABI. Pointer ownership and lengths are specified in include/trout_rt.h.
+// Export a safe runtime function with its stable C symbol and signature.
+macro_rules! forward {
+    ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $f:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name($($arg: $ty),*) -> $ret { $f($($arg),*) }
+    };
+}
 mod memory;
 mod scalar;
 mod scope;
 pub use scalar::*;
-use trout_runtime::standard_io::{ReplayResult, process};
+use trout_runtime::standard_io::{ReplayResult, process, vectored};
 
 // Darwin's stack-check libcall takes its byte count in x9. The tail branch
 // leaves SP and the caller's return address intact for the platform routine.
@@ -14,13 +21,11 @@ pub extern "C" fn trout_rt_probe_stack(_bytes: u64) {
     core::arch::naked_asm!("mov x9, x0", "b ___chkstk_darwin");
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_float(op: i64, a: f64, b: f64, c: f64) -> f64 {
-    trout_runtime::standard::float(op, a, b, c)
-}
+forward!(trout_rt_float(op: i64, a: f64, b: f64, c: f64) -> f64 = trout_runtime::standard::float);
 
 /// # Safety
-/// The buffer must contain len readable bytes. The owner is an opaque identity.
+/// The buffer must contain len readable bytes. Vectored ops additionally lend
+/// each described payload for this call, exclusively for reads into that payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_input(
     op: i64,
@@ -31,7 +36,20 @@ pub unsafe extern "C" fn trout_rt_input(
 ) -> i64 {
     // SAFETY: the validated view is borrowed only for this synchronous dispatch.
     let buf = unsafe { byte_slice(data, len) };
-    process(|p| p.input(op, buf, arg, owner as usize))
+    process(|p| match vectored::operation(op) {
+        // SAFETY: lowering supplies live Bytes headers. The runtime validates all
+        // lengths and disjoint mutable ranges before borrowing a nonempty payload.
+        Some(op) => unsafe {
+            p.vectored_headers(
+                op,
+                arg,
+                buf,
+                |a, n| std::slice::from_raw_parts(a as *const u8, n),
+                |a, n| std::slice::from_raw_parts_mut(a as *mut u8, n),
+            )
+        },
+        None => p.input(op, buf, arg, owner as usize),
+    })
 }
 /// # Safety
 /// The caller grants exclusive access to len initialized writable bytes.
@@ -52,12 +70,5 @@ pub extern "C" fn trout_rt_release_files(owner: *const u8, extent: i64) {
     process(|p| p.release(owner as usize, usize::try_from(extent).unwrap_or(0)));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_sim_run(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
-    trout_runtime::standard_io::replay(seed, test)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn trout_rt_print_sim_trace() {
-    trout_runtime::standard_io::print_trace()
-}
+forward!(trout_rt_sim_run(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult = trout_runtime::standard_io::replay);
+forward!(trout_rt_print_sim_trace() -> () = trout_runtime::standard_io::print_trace);

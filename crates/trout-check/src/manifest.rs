@@ -14,7 +14,7 @@ use trout_syntax::{SourceFile, parse_source};
 
 /// Ambient side-effect capabilities denied by default for all dependency packages.
 pub const AMBIENT_EFFECTS: &[&str] = &[
-    "Mem", "IO", "FS", "Net", "Env", "Clock", "Rand", "FFI", "Async", "Process",
+    "Mem", "IO", "FS", "Net", "Env", "Clock", "Rand", "FFI", "Async", "Process", "Thread",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

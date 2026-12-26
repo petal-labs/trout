@@ -51,7 +51,11 @@ impl WorkspaceIndex {
             | ResolvedTy::StackPool
             | ResolvedTy::Pool { .. }
             | ResolvedTy::DynSpec(_) => true,
-            ResolvedTy::Struct { name, .. } if trout_check::linear_handle(name) => true,
+            ResolvedTy::Struct { name, .. }
+                if trout_check::linear_handle(name) || trout_check::thread_handle(name) =>
+            {
+                true
+            }
             ResolvedTy::Struct { name, type_args } => self
                 .struct_fields(name, type_args)
                 .is_ok_and(|fields| fields.iter().any(|(_, t, _)| self.contains_view(t))),
@@ -221,7 +225,7 @@ impl FnLowerer<'_> {
         self.index
             .structs
             .keys()
-            .any(|name| trout_check::linear_handle(name))
+            .any(|name| trout_check::linear_handle(name) || trout_check::thread_handle(name))
     }
     pub(super) fn own_stack_resources(&mut self, header: &str, cap: MirOperand) {
         if self.records_resources() {

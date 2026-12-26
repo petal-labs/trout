@@ -1,0 +1,182 @@
+// Each handle views the same pool-owned ring. Slot zero holds the queue header,
+// so the header and all message slots are reserved by one fallible allocation.
+enum Slot[T] {
+    Vacant,
+    Header(i64, i64, bool),
+    Message(T),
+}
+
+pub enum ChannelError {
+    Closed,
+    Empty,
+    Unavailable,
+}
+
+pub struct Channel[T] @p {
+    slots: Slice[Slot[T]],
+    id: i64,
+    once: bool,
+}
+
+fn make[T](mut p: @stack, capacity: i64, once: bool) -> Result[Channel[T], PoolFull] @p ! Alloc(p) {
+    if capacity <= 0 || capacity == i64::MAX {
+        return Err(PoolFull)
+    }
+    let empty: Slot[T] = Vacant
+    let mut slots = p.try_alloc_slice(capacity + 1, empty)?
+    let _ = core::set(mut slots, 0, Header(0, 0, false))
+    let id = core::channel_new("", 0)
+    if id <= 0 {
+        return Err(PoolFull)
+    }
+    Ok(Channel { slots: slots, id: id, once: once })
+}
+
+pub fn bounded[T](mut p: @stack, capacity: i64) -> Result[Channel[T], PoolFull] @p ! Alloc(p) {
+    make[T](mut p, capacity, false)
+}
+
+fn header[T](slots: Slice[Slot[T]]) -> Result[(i64, i64, bool), ChannelError] {
+    let slot = match core::get(slots, 0) {
+        Some(v) => v,
+        None => return Err(Unavailable),
+    }
+    match slot {
+        Header(h, n, c) => Ok((h, n, c)),
+        _ => Err(Unavailable),
+    }
+}
+
+impl[T] Channel[T] {
+    pub fn try_send(mut self, value: T) -> Result[bool, ChannelError] {
+        let mut slots = self.slots
+        let (head, count, closed) = header[T](slots)?
+        if closed {
+            return Err(Closed)
+        }
+        let capacity = slots.len - 1
+        if count >= capacity {
+            return Ok(false)
+        }
+        let room = capacity - head
+        let at = if count >= room {
+            count - room
+        } else {
+            head + count
+        }
+        let _ = core::set(mut slots, at + 1, Message(value))
+        let _ = core::set(mut slots, 0, Header(head, count + 1, self.once))
+        let _ = core::channel_sent("", self.id)
+        if self.once {
+            let _ = core::channel_closed("", self.id)
+        }
+        Ok(true)
+    }
+
+    pub fn send(mut self, value: T) -> Result[bool, ChannelError] ! Async {
+        while true {
+            if self.try_send(value)? {
+                return Ok(true)
+            }
+            if core::channel_wait_send("", self.id) != 0 {
+                return Err(Unavailable)
+            }
+        }
+        Err(Unavailable)
+    }
+
+    pub fn try_recv(mut self) -> Result[Option[T], ChannelError] {
+        let mut slots = self.slots
+        let (head, count, closed) = header[T](slots)?
+        if count == 0 {
+            if closed {
+                return Ok(None)
+            }
+            return Err(Empty)
+        }
+        let slot = match core::get(slots, head + 1) {
+            Some(v) => v,
+            None => return Err(Unavailable),
+        }
+        let value = match slot {
+            Message(v) => v,
+            _ => return Err(Unavailable),
+        }
+        let next = if head + 1 == slots.len - 1 {
+            0
+        } else {
+            head + 1
+        }
+        let _ = core::set(mut slots, head + 1, Vacant)
+        let _ = core::set(mut slots, 0, Header(next, count - 1, closed))
+        let _ = core::channel_received("", self.id)
+        Ok(Some(value))
+    }
+
+    pub fn recv(mut self) -> Result[Option[T], ChannelError] ! Async {
+        while true {
+            match self.try_recv() {
+                Ok(v) => return Ok(v),
+                Err(e) => match e {
+                    Empty => {
+                        if core::channel_wait_recv("", self.id) != 0 {
+                            return Err(Unavailable)
+                        }
+                    },
+                    _ => return Err(e),
+                },
+            }
+        }
+        Err(Unavailable)
+    }
+
+    pub fn close(mut self) -> bool {
+        let mut slots = self.slots
+        let (head, count, closed) = match header[T](slots) {
+            Ok(h) => h,
+            Err(_) => return false,
+        }
+        if closed {
+            return false
+        }
+        let _ = core::set(mut slots, 0, Header(head, count, true))
+        let _ = core::channel_closed("", self.id)
+        true
+    }
+}
+
+pub struct Oneshot[T] @p {
+    channel: Channel[T],
+}
+
+pub fn oneshot[T](mut p: @stack) -> Result[Oneshot[T], PoolFull] @p ! Alloc(p) {
+    let c = make[T](mut p, 1, true)?
+    Ok(Oneshot { channel: c })
+}
+
+impl[T] Oneshot[T] {
+    pub fn try_send(mut self, value: T) -> Result[bool, ChannelError] {
+        let mut c = self.channel
+        c.try_send(value)
+    }
+
+    pub fn send(mut self, value: T) -> Result[bool, ChannelError] ! Async {
+        let mut c = self.channel
+        c.send(value).await
+    }
+
+    pub fn try_recv(mut self) -> Result[Option[T], ChannelError] {
+        let mut c = self.channel
+        c.try_recv()
+    }
+
+    pub fn recv(mut self) -> Result[Option[T], ChannelError] ! Async {
+        let mut c = self.channel
+        c.recv().await
+    }
+
+    pub fn close(mut self) -> bool {
+        let mut c = self.channel
+        c.close()
+    }
+}

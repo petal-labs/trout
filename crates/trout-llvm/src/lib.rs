@@ -577,7 +577,37 @@ fn emit_fn(
                     );
                     let _ = writeln!(out, "  store ptr {v}, ptr {gep}, align 8");
                 }
+                MirStmt::ThreadPair {
+                    dst,
+                    workers,
+                    frames,
+                    ..
+                } => {
+                    let x = load_ptr(out, &frames[0], &mfn.locals, &mut next_tmp);
+                    let y = load_ptr(out, &frames[1], &mfn.locals, &mut next_tmp);
+                    let code = next_tmp();
+                    if target.triple.starts_with("wasm32") {
+                        let _ = writeln!(out, "  store i64 -4, ptr %{dst}.slot, align 8");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  {code} = call i64 @trout_rt_thread_pair(ptr @{}, ptr {x}, ptr @{}, ptr {y})",
+                            workers[0], workers[1]
+                        );
+                        let _ = writeln!(out, "  store i64 {code}, ptr %{dst}.slot, align 8");
+                    }
+                }
                 MirStmt::Call { dst, callee, args } => {
+                    if target.triple.starts_with("wasm32")
+                        && matches!(callee.as_str(), "trout_rt_input" | "trout_rt_output")
+                        && let Some((MirOperand::ConstI64(op), _)) = args.first()
+                        && trout_runtime::threads::operation(*op).is_some()
+                    {
+                        if let Some(dst) = dst {
+                            let _ = writeln!(out, "  store i64 -4, ptr %{dst}.slot, align 8");
+                        }
+                        continue;
+                    }
                     if callee == "trout_rt_output"
                         && let [
                             (MirOperand::ConstI64(op), _),

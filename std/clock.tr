@@ -305,3 +305,107 @@ fn overflowing_deadline_preserves_virtual_time() ! Async, Clock {
     assert(!sleep(Duration { millis: i64::MAX, submillis: 1 }).await)
     assert_eq(now_ns(), 999999)
 }
+
+/// First completed callback, including an error returned by a callback.
+pub fn race[T, !E](left: fn() -> T ! E, right: fn() -> T ! E) -> T ! Async, E {
+    let mut tasks = TaskPool::fixed(2)
+    async scope(mut tasks) |s| {
+        let a = s.spawn(left())
+        let b = s.spawn(right())
+        s.race(a, b).await
+    }
+}
+
+pub enum Selection[A, B] {
+    First(A),
+    Second(B),
+}
+
+fn first_selection[A, B, !E](f: fn() -> A ! E) -> Selection[A, B] ! E {
+    First(f())
+}
+
+fn second_selection[A, B, !E](f: fn() -> B ! E) -> Selection[A, B] ! E {
+    Second(f())
+}
+
+pub fn select[A, B, !E](left: fn() -> A ! E, right: fn() -> B ! E) -> Selection[A, B] ! Async, E {
+    let mut tasks = TaskPool::fixed(2)
+    async scope(mut tasks) |s| {
+        let a = s.spawn(first_selection[A, B](left))
+        let b = s.spawn(second_selection[A, B](right))
+        s.race(a, b).await
+    }
+}
+
+pub enum TimeoutError {
+    Elapsed,
+    TimerUnavailable,
+}
+
+fn before_timeout[T, !E](f: fn() -> T ! E) -> Result[T, TimeoutError] ! E {
+    Ok(f())
+}
+
+fn deadline[T](start: Instant, dur: Duration) -> Result[T, TimeoutError] ! Clock, Async {
+    let end = now()
+    if end.millis < 0 {
+        return Err(TimerUnavailable)
+    }
+    let remaining = saturating_sub(dur, elapsed(start, end))
+    if sleep(remaining).await {
+        Err(Elapsed)
+    } else {
+        Err(TimerUnavailable)
+    }
+}
+
+pub fn timeout[T, !E](dur: Duration, f: fn() -> T ! E) -> Result[T, TimeoutError] ! Async, Clock, E {
+    let start = now()
+    if start.millis < 0 || dur.millis < 0 {
+        return Err(TimerUnavailable)
+    }
+    let mut tasks = TaskPool::fixed(2)
+    async scope(mut tasks) |s| {
+        let a = s.spawn(before_timeout[T](f))
+        let b = s.spawn(deadline[T](start, dur))
+        s.race(a, b).await
+    }
+}
+
+pub struct Interval {
+    next_ns: i64,
+    period_ns: i64,
+    exhausted: bool,
+}
+
+/// The first tick is one period from now. Missed ticks retain their original cadence.
+pub fn interval(period: Duration) -> Option[Interval] ! Clock {
+    let now = now_ns()
+    if now < 0 || period.millis < 0 || period.millis > (i64::MAX - period.submillis) / 1000000 {
+        return None
+    }
+    let ns = as_nanos(period)
+    if ns <= 0 || now > i64::MAX - ns {
+        return None
+    }
+    Some(Interval { next_ns: now + ns, period_ns: ns, exhausted: false })
+}
+
+impl Interval {
+    pub fn tick(mut self) -> bool ! Async, Clock {
+        let now = now_ns()
+        if self.exhausted || now < 0 {
+            return false
+        }
+        if now < self.next_ns && !sleep_ns(self.next_ns - now).await {
+            return false
+        }
+        if self.next_ns > i64::MAX - self.period_ns {
+            self.exhausted = true
+        } else {
+            self.next_ns += self.period_ns
+        }
+        true
+    }
+}

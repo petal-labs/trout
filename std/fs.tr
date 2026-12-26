@@ -14,6 +14,49 @@ pub struct File @p {
     handle: i64,
 }
 
+pub struct Mmap @p {
+    handle: i64,
+}
+
+pub fn mmap_readonly(mut p: @stack, f: File) -> Result[Mmap, FsError] @p ! FS, Mem, Alloc(p) {
+    let bound = p.remaining()
+    let id = core::fs_mmap_open(mut p, f.handle, bound)
+    if id < 0 {
+        return Err(error_from_code(id, ReadFailed))
+    }
+    Ok(Mmap { handle: id })
+}
+
+pub fn with_mapped_bytes(m: Mmap, read: fn(Bytes) -> i64) -> i64 ! Mem {
+    read(core::fs_mmap_view(m.handle))
+}
+
+impl Mmap {
+    pub fn get(self, offset: i64) -> Option[u8] ! Mem {
+        core::get(core::fs_mmap_view(self.handle), offset)
+    }
+
+    pub fn len(self) -> i64 ! Mem {
+        core::fs_mmap_length("", self.handle)
+    }
+
+    pub fn close(move self) -> bool ! Mem {
+        core::fs_mmap_close("", self.handle) == 0
+    }
+}
+
+pub enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+fn lock_mode(mode: LockMode) -> Str {
+    match mode {
+        Shared => "s",
+        Exclusive => "x",
+    }
+}
+
 pub struct OpenOptions {
     pub read: bool,
     pub write: bool,
@@ -65,6 +108,7 @@ pub enum FsError {
     InvalidInput,
     InvalidData,
     Unsupported,
+    WouldBlock,
 }
 
 impl FsError {
@@ -79,6 +123,7 @@ impl FsError {
             InvalidInput => io::InvalidInput,
             InvalidData => io::InvalidData,
             Unsupported => io::Unsupported,
+            WouldBlock => io::WouldBlock,
             FsPoolFull => io::PoolFull,
             OpenFailed => io::Other,
             ReadFailed => io::Other,
@@ -98,6 +143,7 @@ fn error_from_code(code: i64, fallback: FsError) -> FsError {
         io::InvalidInput => InvalidInput,
         io::InvalidData => InvalidData,
         io::Unsupported => Unsupported,
+        io::WouldBlock => WouldBlock,
         io::PoolFull => FsPoolFull,
         _ => fallback,
     }
@@ -201,7 +247,45 @@ impl io::Seek for File {
     }
 }
 
+impl io::ReadVectored for File {
+    pub fn read_vectored(mut self, mut buffers: Slice[Bytes]) -> Result[i64, io::IoError] ! FS {
+        io::transfer_result(core::fs_readv(mut buffers, self.handle))
+    }
+
+    pub fn read_vectored2(mut self, mut first: Bytes, mut second: Bytes) -> Result[i64, io::IoError] ! FS {
+        let mut buffers: Slice[Bytes] = [first, second]
+        io::transfer_result(core::fs_readv(mut buffers, self.handle))
+    }
+}
+
+impl io::WriteVectored for File {
+    pub fn write_vectored(mut self, buffers: Slice[Bytes]) -> Result[i64, io::IoError] ! FS {
+        io::transfer_result(core::fs_writev(buffers, self.handle))
+    }
+
+    pub fn write_vectored2(mut self, first: Bytes, second: Bytes) -> Result[i64, io::IoError] ! FS {
+        let buffers: Slice[Bytes] = [first, second]
+        io::transfer_result(core::fs_writev(buffers, self.handle))
+    }
+}
+
 impl File {
+    pub fn lock(mut self, mode: LockMode) -> Result[bool, FsError] ! FS {
+        mutation(core::fs_lock(lock_mode(mode), self.handle))
+    }
+
+    pub fn try_lock(mut self, mode: LockMode) -> Result[bool, FsError] ! FS {
+        let status = core::fs_try_lock(lock_mode(mode), self.handle)
+        if status < 0 {
+            return Err(error_from_code(status, OpenFailed))
+        }
+        Ok(status != 0)
+    }
+
+    pub fn unlock(mut self) -> Result[bool, FsError] ! FS {
+        mutation(core::fs_unlock("", self.handle))
+    }
+
     pub fn tell(mut self) -> Result[i64, FsError] ! FS {
         let n = core::fs_seek(self.handle, 0, 1)
         if n < 0 {

@@ -20,6 +20,8 @@ use std::{
     os::fd::AsRawFd,
     time::{Duration, Instant},
 };
+mod multicast;
+mod unix_socket;
 mod virtual_socket;
 use virtual_socket::Stream;
 #[cfg(not(target_family = "wasm"))]
@@ -66,6 +68,14 @@ enum Socket {
         std::sync::Arc<rustls::ServerConfig>,
         Option<std::sync::Arc<rustls::RootCertStore>>,
     ),
+    #[cfg(unix)]
+    UnixListener(unix_socket::Listener),
+    #[cfg(unix)]
+    UnixStream(mio::net::UnixStream),
+    VUnixListen {
+        path: std::path::PathBuf,
+        queue: VecDeque<Stream>,
+    },
     VListen {
         addr: SocketAddr,
         only_v6: bool,
@@ -73,6 +83,8 @@ enum Socket {
     },
     VStream(Stream),
     VUdp {
+        reuse: bool,
+        multicast: multicast::Options,
         addr: SocketAddr,
         only_v6: bool,
         queue: VecDeque<(SocketAddr, Vec<u8>)>,
@@ -479,7 +491,7 @@ impl Network {
             (true, false, true) => {
                 let v6_only = only_v6.unwrap_or(true);
                 Socket::VListen {
-                    addr: self.local(addr, v6_only, false)?,
+                    addr: self.local(addr, v6_only, false, false)?,
                     only_v6: v6_only,
                     queue: VecDeque::new(),
                 }
@@ -495,7 +507,9 @@ impl Network {
             (false, true, true) => {
                 let v6_only = only_v6.unwrap_or(true);
                 Socket::VUdp {
-                    addr: self.local(addr, v6_only, true)?,
+                    reuse: reuse_addr.unwrap_or(false),
+                    multicast: Default::default(),
+                    addr: self.local(addr, v6_only, true, reuse_addr.unwrap_or(false))?,
                     only_v6: v6_only,
                     queue: VecDeque::new(),
                 }
@@ -551,7 +565,9 @@ impl Network {
         let socket = match &mut self.entry(listener)?.socket {
             #[cfg(not(target_family = "wasm"))]
             Socket::Listener(l) => Socket::Stream(l.accept()?.0),
-            Socket::VListen { queue: q, .. } => {
+            #[cfg(unix)]
+            Socket::UnixListener(l) => Socket::UnixStream(l.socket.accept()?.0),
+            Socket::VListen { queue: q, .. } | Socket::VUnixListen { queue: q, .. } => {
                 Socket::VStream(q.pop_front().ok_or(ErrorKind::WouldBlock)?)
             }
             _ => return Err(ErrorKind::InvalidInput.into()),
@@ -568,6 +584,8 @@ impl Network {
         match &self.entry(id)?.socket {
             #[cfg(not(target_family = "wasm"))]
             Socket::Stream(s) => s.shutdown(how)?,
+            #[cfg(unix)]
+            Socket::UnixStream(s) => s.shutdown(how)?,
             Socket::VStream(s) => s.shutdown(how),
             _ => return Err(ErrorKind::InvalidInput.into()),
         }
@@ -606,15 +624,28 @@ impl Network {
         match (&mut e.socket, op) {
             #[cfg(not(target_family = "wasm"))]
             (Socket::Stream(s), Op::NetSend) => s.write(buf),
+            #[cfg(unix)]
+            (Socket::UnixStream(s), Op::NetSend) => s.write(buf),
             (Socket::VStream(s), Op::NetSend) => s.send(buf),
             #[cfg(not(target_family = "wasm"))]
             (Socket::Udp(s), Op::NetSendTo) => {
                 s.send_to(buf, e.target.ok_or(ErrorKind::AddrNotAvailable)?)
             }
-            (Socket::VUdp { addr: a, .. }, Op::NetSendTo) => {
+            (
+                Socket::VUdp {
+                    addr: a, multicast, ..
+                },
+                Op::NetSendTo,
+            ) => {
                 let (src, dst) = (*a, e.target.ok_or(ErrorKind::AddrNotAvailable)?);
+                let loopback = multicast.loopback(dst.ip());
+                let src = if dst.ip().is_multicast() {
+                    multicast.outbound(src, dst)?
+                } else {
+                    src
+                };
                 self.fault(dst)?;
-                self.datagram(src, dst, buf)
+                self.datagram(src, dst, loopback, buf)
             }
             _ => Err(ErrorKind::InvalidInput.into()),
         }
@@ -624,6 +655,8 @@ impl Network {
         match (&mut e.socket, op) {
             #[cfg(not(target_family = "wasm"))]
             (Socket::Stream(s), Op::NetRecv) => s.read(buf),
+            #[cfg(unix)]
+            (Socket::UnixStream(s), Op::NetRecv) => s.read(buf),
             (Socket::VStream(s), Op::NetRecv) => s.recv(buf),
             #[cfg(not(target_family = "wasm"))]
             (Socket::Stream(s), Op::NetPeek) => s.peek(buf),
@@ -652,7 +685,7 @@ impl Network {
                 Socket::Stream(s) => s.peer_addr()?,
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Tls(s) => s.socket()?.peer_addr()?,
-                Socket::VStream(s) => s.peer_addr(),
+                Socket::VStream(s) => s.peer_addr()?,
                 Socket::VUdp { .. } => e.peer.ok_or(ErrorKind::NotConnected)?,
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Udp(_) => e.peer.ok_or(ErrorKind::NotConnected)?,
@@ -669,7 +702,7 @@ impl Network {
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Udp(s) => s.local_addr()?,
                 Socket::VListen { addr: a, .. } | Socket::VUdp { addr: a, .. } => *a,
-                Socket::VStream(s) => s.local_addr(),
+                Socket::VStream(s) => s.local_addr()?,
                 _ => return Err(ErrorKind::InvalidInput.into()),
             }
         };
@@ -679,9 +712,45 @@ impl Network {
             .copy_from_slice(text.as_bytes());
         Ok(text.len())
     }
+    pub(super) fn read_vectors(
+        &mut self,
+        id: i64,
+        views: &mut [io::IoSliceMut<'_>],
+    ) -> io::Result<usize> {
+        match &mut self.entry(id)?.socket {
+            #[cfg(unix)]
+            Socket::Stream(s) => s.read_vectored(views),
+            #[cfg(unix)]
+            Socket::UnixStream(s) => s.read_vectored(views),
+            Socket::VStream(s) => crate::standard_io::vectored::transfer(
+                views.iter_mut().map(|b| (b.len(), s.recv(b))),
+            ),
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    pub(super) fn write_vectors(
+        &mut self,
+        id: i64,
+        views: &[io::IoSlice<'_>],
+    ) -> io::Result<usize> {
+        match &mut self.entry(id)?.socket {
+            #[cfg(unix)]
+            Socket::Stream(s) => s.write_vectored(views),
+            #[cfg(unix)]
+            Socket::UnixStream(s) => s.write_vectored(views),
+            Socket::VStream(s) => {
+                crate::standard_io::vectored::transfer(views.iter().map(|b| (b.len(), s.send(b))))
+            }
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+
     pub fn ready(&self, id: i64, write: bool) -> bool {
         self.entries.get(&id).is_none_or(|e| match &e.socket {
-            Socket::VListen { queue: q, .. } => !q.is_empty(),
+            Socket::VListen { queue: q, .. } | Socket::VUnixListen { queue: q, .. } => {
+                !q.is_empty()
+            }
             Socket::VStream(s) => s.ready(write),
             Socket::VUdp { queue: q, .. } => write || !q.is_empty(),
             #[cfg(not(target_family = "wasm"))]
@@ -693,6 +762,10 @@ impl Network {
         let fd = match &self.entries.get(&id).ok_or(ErrorKind::NotFound)?.socket {
             Socket::Listener(s) | Socket::TlsListener(s, ..) => s.as_raw_fd(),
             Socket::Stream(s) => s.as_raw_fd(),
+            #[cfg(unix)]
+            Socket::UnixStream(s) => s.as_raw_fd(),
+            #[cfg(unix)]
+            Socket::UnixListener(s) => s.socket.as_raw_fd(),
             Socket::Udp(s) => s.as_raw_fd(),
             Socket::Tls(s) => s.socket()?.as_raw_fd(),
             _ => return Err(ErrorKind::InvalidInput.into()),
