@@ -1,0 +1,3931 @@
+// Pure-Trout linear-time regular expression engine (Thompson NFA / PikeVM).
+// Guarantees O(m * n) worst-case matching time with bounded compilation budgets,
+// caller-owned pools, Unicode general categories via std::unicode, captures,
+// template replacement, splitting, and single-pass multi-pattern RegexSet.
+use std::text
+
+use std::str
+
+use std::unicode
+
+// Hard upper limits to ensure stack-allocated VM scratch and recursion remain bounded
+// across native and WebAssembly targets.
+const HARD_MAX_PROGRAM_SIZE: i64 = 8192
+
+const HARD_MAX_NESTING_DEPTH: i64 = 128
+
+const HARD_MAX_GROUPS: i64 = 256
+
+const HARD_MAX_CLASS_ITEMS: i64 = 16384
+
+// Inline flag bitmask.
+const FLAG_CASE_INSENSITIVE: i64 = 1
+
+const FLAG_MULTI_LINE: i64 = 2
+
+const FLAG_DOT_NEW_LINE: i64 = 4
+
+// Bytecode opcodes.
+const OP_CHAR: i64 = 1
+
+const OP_CHAR_FOLD: i64 = 2
+
+const OP_ANY: i64 = 3
+
+const OP_ANY_NL: i64 = 4
+
+const OP_CLASS: i64 = 5
+
+const OP_BUILTIN: i64 = 6
+
+const OP_UNICODE: i64 = 7
+
+const OP_ASSERT: i64 = 8
+
+const OP_SPLIT: i64 = 9
+
+const OP_JMP: i64 = 10
+
+const OP_SAVE: i64 = 11
+
+const OP_MATCH: i64 = 12
+
+// Built-in shorthand character class kinds.
+const BUILTIN_DIGIT: i64 = 1
+
+const BUILTIN_NOT_DIGIT: i64 = 2
+
+const BUILTIN_WORD: i64 = 3
+
+const BUILTIN_NOT_WORD: i64 = 4
+
+const BUILTIN_SPACE: i64 = 5
+
+const BUILTIN_NOT_SPACE: i64 = 6
+
+// Zero-width assertion kinds.
+const ASSERT_START_TEXT: i64 = 1
+
+const ASSERT_END_TEXT: i64 = 2
+
+const ASSERT_START_LINE: i64 = 3
+
+const ASSERT_END_LINE: i64 = 4
+
+const ASSERT_WORD_BOUNDARY: i64 = 5
+
+const ASSERT_NON_WORD_BOUNDARY: i64 = 6
+
+// Character class item kinds.
+const CI_RANGE: i64 = 0
+
+const CI_BUILTIN: i64 = 1
+
+const CI_UNICODE: i64 = 2
+
+// Character class flags stored in Inst.c.
+const CLASS_NEGATED: i64 = 1
+
+const CLASS_FOLD: i64 = 2
+
+// Unicode general category / property identifiers.
+const UCAT_L: i64 = 1
+
+const UCAT_LU: i64 = 2
+
+const UCAT_LL: i64 = 3
+
+const UCAT_LT: i64 = 4
+
+const UCAT_LC: i64 = 5
+
+const UCAT_N: i64 = 6
+
+const UCAT_ND: i64 = 7
+
+const UCAT_NL: i64 = 8
+
+const UCAT_NO: i64 = 9
+
+const UCAT_P: i64 = 10
+
+const UCAT_Z: i64 = 11
+
+const UCAT_ZS: i64 = 12
+
+const UCAT_ZL: i64 = 13
+
+const UCAT_ZP: i64 = 14
+
+const UCAT_C: i64 = 15
+
+const UCAT_CC: i64 = 16
+
+const UCAT_M: i64 = 17
+
+const UCAT_S: i64 = 18
+
+const UCAT_ALPHABETIC: i64 = 19
+
+const UCAT_ALPHANUMERIC: i64 = 20
+
+const UCAT_WHITE_SPACE: i64 = 21
+
+const UCAT_UPPERCASE: i64 = 22
+
+const UCAT_LOWERCASE: i64 = 23
+
+const UCAT_PRINTABLE: i64 = 24
+
+const UCAT_ASCII: i64 = 25
+
+const UCAT_ASCII_HEX: i64 = 26
+
+// Compiler error status codes (0 = ok).
+const ERR_NONE: i64 = 0
+
+const ERR_SYNTAX: i64 = 1
+
+const ERR_UNSUPPORTED: i64 = 2
+
+const ERR_PROGRAM_TOO_LARGE: i64 = 3
+
+const ERR_NESTING_TOO_DEEP: i64 = 4
+
+const ERR_POOL_FULL: i64 = 5
+
+pub enum RegexError {
+    SyntaxError,
+    UnsupportedFeature,
+    ProgramTooLarge,
+    NestingTooDeep,
+    RegexPoolFull,
+}
+
+pub struct Options {
+    pub case_insensitive: bool,
+    pub multi_line: bool,
+    pub dot_matches_new_line: bool,
+    pub max_program_size: i64,
+    pub max_nesting_depth: i64,
+}
+
+pub fn default_options() -> Options {
+    Options { case_insensitive: false, multi_line: false, dot_matches_new_line: false, max_program_size: 4096, max_nesting_depth: 64 }
+}
+
+pub struct Match {
+    pub start: i64,
+    pub end: i64,
+    pub text: Str,
+}
+
+impl Match {
+    pub fn len(self) -> i64
+      ens ret == self.end - self.start
+    {
+        self.end - self.start
+    }
+
+    pub fn is_empty(self) -> bool
+      ens ret == (self.start == self.end)
+    {
+        self.start == self.end
+    }
+
+    pub fn as_str(self) -> Str {
+        self.text
+    }
+}
+
+struct Inst {
+    op: i64,
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+struct ClassItem {
+    kind: i64,
+    lo: i64,
+    hi: i64,
+}
+
+pub struct Regex @p {
+    insts: Slice[Inst],
+    items: Slice[ClassItem],
+    group_count: i64,
+    anchored_start: bool,
+    first_byte: i64,
+    first_byte_alt: i64,
+}
+
+pub struct Captures @p {
+    groups: Slice[Option[Match]],
+}
+
+pub struct RegexSet @p {
+    insts: Slice[Inst],
+    items: Slice[ClassItem],
+    pattern_count: i64,
+}
+
+struct CompileState {
+    pattern: Str,
+    pos: i64,
+    flags: i64,
+    depth: i64,
+    max_program_size: i64,
+    max_nesting_depth: i64,
+    emit: bool,
+    record_saves: bool,
+    inst_len: i64,
+    peak_inst_len: i64,
+    item_len: i64,
+    peak_item_len: i64,
+    next_group: i64,
+    err: i64,
+}
+
+fn empty_inst() -> Inst {
+    Inst { op: 0, a: 0, b: 0, c: 0 }
+}
+
+fn empty_class_item() -> ClassItem {
+    ClassItem { kind: 0, lo: 0, hi: 0 }
+}
+
+fn code_to_error(code: i64) -> RegexError {
+    if code == ERR_UNSUPPORTED {
+        UnsupportedFeature
+    } else if code == ERR_PROGRAM_TOO_LARGE {
+        ProgramTooLarge
+    } else if code == ERR_NESTING_TOO_DEEP {
+        NestingTooDeep
+    } else if code == ERR_POOL_FULL {
+        RegexPoolFull
+    } else {
+        SyntaxError
+    }
+}
+
+fn fail(mut c: CompileState, code: i64) {
+    if c.err == ERR_NONE {
+        c.err = code
+    }
+}
+
+// Packed 4-char 6-bit words listing all 77 Unicode 17.0.0 10-digit Nd block starts.
+fn nd_starts_table() -> Str {
+    "000`00IP00K`00O000UV00WV00YV00[V00]V00_V00aV00cV00eV00gV00i@00k@00lP0110012@01OP01P@01U601W@01Z001Z@01]@01^`01a001a@0:HP0:S@0:T00:W@0:W`0:Y@0:_`0?l@0@BP0@d`0@e00A1V0A3`0A4f0A7@0A;`0AA@0AC@0AI@0AK00AK@0AKJ0AL`0ASP0AU@0A_`0Aa@0Ae@0AfP0Ag`0Am@0F4`0FYP0F[00F]@0Fe`0Lc`0MO>0MOH0MOR0MO\\0MOf0N500N;`0NC`0NGa0NU@0O_`"
+}
+
+fn decode_word4(data: Str, at: i64) -> i64 {
+    let high = (core::octet(data, at) - 48) * 64 + core::octet(data, at + 1) - 48
+    let low = (core::octet(data, at + 2) - 48) * 64 + core::octet(data, at + 3) - 48
+    high * 4096 + low
+}
+
+fn is_unicode_nd(c: text::Char) -> bool {
+    let cp = c.as_i64()
+    if cp >= 48 && cp <= 57 {
+        return true
+    }
+    if cp < 128 || !unicode::is_numeric(c) {
+        return false
+    }
+    let data = nd_starts_table()
+    let count = data.len / 4
+    let mut lo = 0
+    let mut hi = count
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if decode_word4(data, mid * 4) <= cp {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let start = decode_word4(data, lo * 4)
+    cp >= start && cp < start + 10
+}
+
+fn is_unicode_zs(c: text::Char) -> bool {
+    let cp = c.as_i64()
+    if cp == 32 {
+        return true
+    }
+    if cp < 128 {
+        return false
+    }
+    unicode::is_whitespace(c) && !unicode::is_control(c) && cp != 8232 && cp != 8233
+}
+
+fn is_unicode_z(c: text::Char) -> bool {
+    let cp = c.as_i64()
+    if cp == 32 {
+        return true
+    }
+    if cp < 128 {
+        return false
+    }
+    unicode::is_whitespace(c) && !unicode::is_control(c)
+}
+
+fn is_unicode_lt(c: text::Char) -> bool {
+    if c.is_ascii() || !unicode::is_alphabetic(c) || unicode::is_uppercase(c) || unicode::is_lowercase(c) {
+        return false
+    }
+    let cp = c.as_i64()
+    let lo = unicode::lower_char(c)
+    let up = unicode::upper_char(c)
+    let lo_diff = lo.len != 1 || match lo.get(0) {
+        Some(v) => v.as_i64() != cp,
+        None => false,
+    }
+    let up_diff = up.len != 1 || match up.get(0) {
+        Some(v) => v.as_i64() != cp,
+        None => false,
+    }
+    lo_diff && up_diff
+}
+
+fn is_unicode_mark(c: text::Char) -> bool {
+    if c.is_ascii() {
+        return false
+    }
+    unicode::is_printable(c) && !unicode::is_numeric(c) && !unicode::is_punctuation(c) && unicode::char_width(c) == 0 && !unicode::is_uppercase(c) && !unicode::is_lowercase(c)
+}
+
+fn match_unicode_class(kind: i64, cp: i64) -> bool {
+    let c = match text::char_from_u32(cp as u32) {
+        Some(v) => v,
+        None => return false,
+    }
+    if kind == UCAT_L {
+        unicode::is_alphabetic(c) && !unicode::is_numeric(c) && !is_unicode_mark(c)
+    } else if kind == UCAT_LU {
+        unicode::is_uppercase(c) && !unicode::is_numeric(c)
+    } else if kind == UCAT_LL {
+        unicode::is_lowercase(c) && !unicode::is_numeric(c)
+    } else if kind == UCAT_LT {
+        is_unicode_lt(c)
+    } else if kind == UCAT_LC {
+        (unicode::is_uppercase(c) || unicode::is_lowercase(c)) && !unicode::is_numeric(c) || is_unicode_lt(c)
+    } else if kind == UCAT_N {
+        unicode::is_numeric(c)
+    } else if kind == UCAT_ND {
+        is_unicode_nd(c)
+    } else if kind == UCAT_NL {
+        unicode::is_numeric(c) && unicode::is_alphabetic(c)
+    } else if kind == UCAT_NO {
+        unicode::is_numeric(c) && !is_unicode_nd(c) && !unicode::is_alphabetic(c)
+    } else if kind == UCAT_P {
+        unicode::is_punctuation(c)
+    } else if kind == UCAT_Z {
+        is_unicode_z(c)
+    } else if kind == UCAT_ZS {
+        is_unicode_zs(c)
+    } else if kind == UCAT_ZL {
+        cp == 8232
+    } else if kind == UCAT_ZP {
+        cp == 8233
+    } else if kind == UCAT_C {
+        !unicode::is_printable(c) && !is_unicode_z(c)
+    } else if kind == UCAT_CC {
+        unicode::is_control(c)
+    } else if kind == UCAT_M {
+        is_unicode_mark(c)
+    } else if kind == UCAT_S {
+        unicode::is_printable(c) && cp != 32 && !unicode::is_alphabetic(c) && !unicode::is_numeric(c) && !unicode::is_punctuation(c) && !is_unicode_mark(c)
+    } else if kind == UCAT_ALPHABETIC {
+        unicode::is_alphabetic(c)
+    } else if kind == UCAT_ALPHANUMERIC {
+        unicode::is_alphanumeric(c)
+    } else if kind == UCAT_WHITE_SPACE {
+        unicode::is_whitespace(c)
+    } else if kind == UCAT_UPPERCASE {
+        unicode::is_uppercase(c)
+    } else if kind == UCAT_LOWERCASE {
+        unicode::is_lowercase(c)
+    } else if kind == UCAT_PRINTABLE {
+        unicode::is_printable(c)
+    } else if kind == UCAT_ASCII {
+        cp >= 0 && cp < 128
+    } else if kind == UCAT_ASCII_HEX {
+        (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102)
+    } else {
+        false
+    }
+}
+
+fn lookup_unicode_class(name: Str) -> i64 {
+    if name.eq("L") || name.eq("Letter") {
+        UCAT_L
+    } else if name.eq("Lu") || name.eq("Uppercase_Letter") {
+        UCAT_LU
+    } else if name.eq("Ll") || name.eq("Lowercase_Letter") {
+        UCAT_LL
+    } else if name.eq("Lt") || name.eq("Titlecase_Letter") {
+        UCAT_LT
+    } else if name.eq("LC") || name.eq("Cased_Letter") {
+        UCAT_LC
+    } else if name.eq("N") || name.eq("Number") {
+        UCAT_N
+    } else if name.eq("Nd") || name.eq("Decimal_Number") || name.eq("digit") {
+        UCAT_ND
+    } else if name.eq("Nl") || name.eq("Letter_Number") {
+        UCAT_NL
+    } else if name.eq("No") || name.eq("Other_Number") {
+        UCAT_NO
+    } else if name.eq("P") || name.eq("Punctuation") {
+        UCAT_P
+    } else if name.eq("Z") || name.eq("Separator") {
+        UCAT_Z
+    } else if name.eq("Zs") || name.eq("Space_Separator") {
+        UCAT_ZS
+    } else if name.eq("Zl") || name.eq("Line_Separator") {
+        UCAT_ZL
+    } else if name.eq("Zp") || name.eq("Paragraph_Separator") {
+        UCAT_ZP
+    } else if name.eq("C") || name.eq("Other") {
+        UCAT_C
+    } else if name.eq("Cc") || name.eq("Control") || name.eq("cntrl") {
+        UCAT_CC
+    } else if name.eq("M") || name.eq("Mark") {
+        UCAT_M
+    } else if name.eq("S") || name.eq("Symbol") {
+        UCAT_S
+    } else if name.eq("Alphabetic") {
+        UCAT_ALPHABETIC
+    } else if name.eq("Alphanumeric") {
+        UCAT_ALPHANUMERIC
+    } else if name.eq("White_Space") || name.eq("Whitespace") {
+        UCAT_WHITE_SPACE
+    } else if name.eq("Uppercase") {
+        UCAT_UPPERCASE
+    } else if name.eq("Lowercase") {
+        UCAT_LOWERCASE
+    } else if name.eq("Printable") {
+        UCAT_PRINTABLE
+    } else if name.eq("ASCII") {
+        UCAT_ASCII
+    } else if name.eq("ASCII_Hex_Digit") {
+        UCAT_ASCII_HEX
+    } else {
+        0
+    }
+}
+
+fn is_ascii_digit(b: i64) -> bool
+  ens ret == (b >= 48 && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+fn is_ascii_word(b: i64) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn hex_val(b: i64) -> i64
+  ens ret >= -1 && ret <= 15
+{
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+fn is_ascii_punct(b: i64) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+fn simple_fold(cp: i64) -> i64 {
+    if cp < 128 {
+        if cp >= 65 && cp <= 90 {
+            return cp + 32
+        }
+        return cp
+    }
+    let ch = match text::char_from_u32(cp as u32) {
+        Some(v) => v,
+        None => return cp,
+    }
+    let m = unicode::fold_char(ch)
+    if m.len == 1 {
+        match m.get(0) {
+            Some(v) => v.as_i64(),
+            None => cp,
+        }
+    } else {
+        cp
+    }
+}
+
+fn simple_lower(cp: i64) -> i64 {
+    if cp < 128 {
+        if cp >= 65 && cp <= 90 {
+            return cp + 32
+        }
+        return cp
+    }
+    let ch = match text::char_from_u32(cp as u32) {
+        Some(v) => v,
+        None => return cp,
+    }
+    let m = unicode::lower_char(ch)
+    if m.len == 1 {
+        match m.get(0) {
+            Some(v) => v.as_i64(),
+            None => cp,
+        }
+    } else {
+        cp
+    }
+}
+
+fn simple_upper(cp: i64) -> i64 {
+    if cp < 128 {
+        if cp >= 97 && cp <= 122 {
+            return cp - 32
+        }
+        return cp
+    }
+    let ch = match text::char_from_u32(cp as u32) {
+        Some(v) => v,
+        None => return cp,
+    }
+    let m = unicode::upper_char(ch)
+    if m.len == 1 {
+        match m.get(0) {
+            Some(v) => v.as_i64(),
+            None => cp,
+        }
+    } else {
+        cp
+    }
+}
+
+fn match_builtin(kind: i64, cp: i64) -> bool {
+    if kind == BUILTIN_DIGIT {
+        is_ascii_digit(cp)
+    } else if kind == BUILTIN_NOT_DIGIT {
+        !is_ascii_digit(cp)
+    } else if kind == BUILTIN_WORD {
+        is_ascii_word(cp)
+    } else if kind == BUILTIN_NOT_WORD {
+        !is_ascii_word(cp)
+    } else if kind == BUILTIN_SPACE {
+        text::space(cp)
+    } else if kind == BUILTIN_NOT_SPACE {
+        !text::space(cp)
+    } else {
+        false
+    }
+}
+
+fn match_range_fold(cp: i64, lo: i64, hi: i64) -> bool {
+    if cp >= lo && cp <= hi {
+        return true
+    }
+    if cp < 128 && hi < 128 {
+        if cp >= 65 && cp <= 90 {
+            let l = cp + 32
+            return l >= lo && l <= hi
+        }
+        if cp >= 97 && cp <= 122 {
+            let u = cp - 32
+            return u >= lo && u <= hi
+        }
+        return false
+    }
+    let f = simple_fold(cp)
+    if lo == hi {
+        return f == simple_fold(lo)
+    }
+    if f >= lo && f <= hi {
+        return true
+    }
+    let l = simple_lower(cp)
+    if l >= lo && l <= hi {
+        return true
+    }
+    let u = simple_upper(cp)
+    if u >= lo && u <= hi {
+        return true
+    }
+    let uf = simple_upper(f)
+    uf >= lo && uf <= hi
+}
+
+fn match_class(items: Slice[ClassItem], start: i64, end: i64, flags: i64, cp: i64) -> bool {
+    let negated = (flags & CLASS_NEGATED) != 0
+    let fold = (flags & CLASS_FOLD) != 0
+    let mut hit = false
+    for i in start..end {
+        let item = match core::get(items, i) {
+            Some(v) => v,
+            None => break,
+        }
+        let matched = if item.kind == CI_RANGE {
+            if fold {
+                match_range_fold(cp, item.lo, item.hi)
+            } else {
+                cp >= item.lo && cp <= item.hi
+            }
+        } else if item.kind == CI_BUILTIN {
+            match_builtin(item.lo, cp)
+        } else {
+            let m = match_unicode_class(item.lo, cp)
+            if item.hi != 0 {
+                !m
+            } else {
+                m
+            }
+        }
+        if matched {
+            hit = true
+            break
+        }
+    }
+    if negated {
+        !hit
+    } else {
+        hit
+    }
+}
+
+fn match_consuming(inst: Inst, items: Slice[ClassItem], cp: i64) -> bool {
+    if inst.op == OP_CHAR {
+        cp == inst.a
+    } else if inst.op == OP_CHAR_FOLD {
+        simple_fold(cp) == inst.a
+    } else if inst.op == OP_ANY {
+        cp != 10
+    } else if inst.op == OP_ANY_NL {
+        true
+    } else if inst.op == OP_CLASS {
+        match_class(items, inst.a, inst.b, inst.c, cp)
+    } else if inst.op == OP_BUILTIN {
+        match_builtin(inst.a, cp)
+    } else if inst.op == OP_UNICODE {
+        let m = match_unicode_class(inst.a, cp)
+        if inst.b != 0 {
+            !m
+        } else {
+            m
+        }
+    } else {
+        false
+    }
+}
+
+fn eval_assert(kind: i64, text: Str, pos: i64) -> bool {
+    if kind == ASSERT_START_TEXT {
+        pos == 0
+    } else if kind == ASSERT_END_TEXT {
+        pos == text.len
+    } else if kind == ASSERT_START_LINE {
+        pos == 0 || core::octet(text, pos - 1) == 10
+    } else if kind == ASSERT_END_LINE {
+        pos == text.len || core::octet(text, pos) == 10
+    } else if kind == ASSERT_WORD_BOUNDARY {
+        let before = pos > 0 && is_ascii_word(core::octet(text, pos - 1))
+        let at = pos < text.len && is_ascii_word(core::octet(text, pos))
+        before != at
+    } else if kind == ASSERT_NON_WORD_BOUNDARY {
+        let before = pos > 0 && is_ascii_word(core::octet(text, pos - 1))
+        let at = pos < text.len && is_ascii_word(core::octet(text, pos))
+        before == at
+    } else {
+        false
+    }
+}
+
+// ---------- Compiler Helpers ----------
+fn push_inst(mut c: CompileState, mut insts: Slice[Inst], inst: Inst) -> i64 {
+    if c.err != ERR_NONE {
+        return c.inst_len
+    }
+    if c.inst_len >= c.max_program_size {
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return c.inst_len
+    }
+    let pc = c.inst_len
+    if c.emit {
+        if !core::set(mut insts, pc, inst) {
+            fail(mut c, ERR_PROGRAM_TOO_LARGE)
+            return pc
+        }
+    }
+    c.inst_len += 1
+    if c.inst_len > c.peak_inst_len {
+        c.peak_inst_len = c.inst_len
+    }
+    pc
+}
+
+fn push_class_item(mut c: CompileState, mut items: Slice[ClassItem], item: ClassItem) {
+    if c.err != ERR_NONE {
+        return
+    }
+    if c.item_len >= HARD_MAX_CLASS_ITEMS {
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return
+    }
+    if c.emit {
+        if !core::set(mut items, c.item_len, item) {
+            fail(mut c, ERR_PROGRAM_TOO_LARGE)
+            return
+        }
+    }
+    c.item_len += 1
+    if c.item_len > c.peak_item_len {
+        c.peak_item_len = c.item_len
+    }
+}
+
+fn shift_inst_targets(inst: Inst, delta: i64) -> Inst {
+    if inst.op == OP_SPLIT {
+        Inst { op: OP_SPLIT, a: inst.a + delta, b: inst.b + delta, c: inst.c }
+    } else if inst.op == OP_JMP {
+        Inst { op: OP_JMP, a: inst.a + delta, b: inst.b, c: inst.c }
+    } else {
+        inst
+    }
+}
+
+fn shift_range_right_one(mut c: CompileState, mut insts: Slice[Inst], start: i64, end: i64) {
+    if c.err != ERR_NONE {
+        return
+    }
+    if c.inst_len >= c.max_program_size {
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return
+    }
+    if c.emit {
+        let mut i = end - 1
+        while i >= start {
+            let inst = match core::get(insts, i) {
+                Some(v) => v,
+                None => {
+                    fail(mut c, ERR_PROGRAM_TOO_LARGE)
+                    return
+                },
+            }
+            let _ = core::set(mut insts, i + 1, shift_inst_targets(inst, 1))
+            i -= 1
+        }
+    }
+    c.inst_len += 1
+    if c.inst_len > c.peak_inst_len {
+        c.peak_inst_len = c.inst_len
+    }
+}
+
+fn clone_range(mut c: CompileState, mut insts: Slice[Inst], src_start: i64, src_len: i64) -> i64 {
+    let dst_start = c.inst_len
+    if c.err != ERR_NONE {
+        return dst_start
+    }
+    if src_len > c.max_program_size - c.inst_len {
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return dst_start
+    }
+    let delta = dst_start - src_start
+    if c.emit {
+        for i in 0..src_len {
+            let inst = match core::get(insts, src_start + i) {
+                Some(v) => v,
+                None => {
+                    fail(mut c, ERR_PROGRAM_TOO_LARGE)
+                    return dst_start
+                },
+            }
+            let _ = core::set(mut insts, dst_start + i, shift_inst_targets(inst, delta))
+        }
+    }
+    c.inst_len += src_len
+    if c.inst_len > c.peak_inst_len {
+        c.peak_inst_len = c.inst_len
+    }
+    dst_start
+}
+
+fn read_scalar(mut c: CompileState) -> i64 {
+    if c.pos >= c.pattern.len {
+        fail(mut c, ERR_SYNTAX)
+        return -1
+    }
+    let b = core::octet(c.pattern, c.pos)
+    if b < 128 {
+        c.pos += 1
+        return b
+    }
+    let cp = text::decode[Str](c.pattern, c.pos)
+    let w = text::lead_width(b)
+    if cp < 0 || w == 0 {
+        fail(mut c, ERR_SYNTAX)
+        return -1
+    }
+    c.pos += w
+    cp
+}
+
+fn parse_hex_fixed(mut c: CompileState, count: i64) -> i64 {
+    let mut val = 0
+    for _ in 0..count {
+        if c.pos >= c.pattern.len {
+            fail(mut c, ERR_SYNTAX)
+            return -1
+        }
+        let d = hex_val(core::octet(c.pattern, c.pos))
+        if d < 0 {
+            fail(mut c, ERR_SYNTAX)
+            return -1
+        }
+        val = val * 16 + d
+        c.pos += 1
+    }
+    val
+}
+
+fn parse_hex_braced(mut c: CompileState) -> i64 {
+    if core::octet(c.pattern, c.pos) != 123 {
+        fail(mut c, ERR_SYNTAX)
+        return -1
+    }
+    c.pos += 1
+    let mut val = 0
+    let mut digits = 0
+    while c.pos < c.pattern.len {
+        let b = core::octet(c.pattern, c.pos)
+        if b == 125 {
+            c.pos += 1
+            if digits == 0 || !text::is_valid_scalar(val as u32) {
+                fail(mut c, ERR_SYNTAX)
+                return -1
+            }
+            return val
+        }
+        let d = hex_val(b)
+        if d < 0 || digits >= 6 {
+            fail(mut c, ERR_SYNTAX)
+            return -1
+        }
+        val = val * 16 + d
+        digits += 1
+        c.pos += 1
+    }
+    fail(mut c, ERR_SYNTAX)
+    return -1
+}
+
+// Parse \p{...}, \P{...}, \pX, or \PX after the '\p' / '\P' has been consumed.
+fn parse_unicode_prop(mut c: CompileState) -> i64 {
+    if c.pos >= c.pattern.len {
+        fail(mut c, ERR_SYNTAX)
+        return 0
+    }
+    let b = core::octet(c.pattern, c.pos)
+    if b == 123 {
+        c.pos += 1
+        let start = c.pos
+        while c.pos < c.pattern.len && core::octet(c.pattern, c.pos) != 125 {
+            c.pos += 1
+        }
+        if c.pos >= c.pattern.len {
+            fail(mut c, ERR_SYNTAX)
+            return 0
+        }
+        let name = match core::view(c.pattern, start, c.pos) {
+            Some(v) => v,
+            None => {
+                fail(mut c, ERR_SYNTAX)
+                return 0
+            },
+        }
+        c.pos += 1
+        let kind = lookup_unicode_class(name)
+        if kind == 0 {
+            fail(mut c, ERR_SYNTAX)
+            return 0
+        }
+        return kind
+    }
+    let start = c.pos
+    let cp = read_scalar(mut c)
+    if c.err != ERR_NONE || cp >= 128 {
+        fail(mut c, ERR_SYNTAX)
+        return 0
+    }
+    let name = match core::view(c.pattern, start, c.pos) {
+        Some(v) => v,
+        None => {
+            fail(mut c, ERR_SYNTAX)
+            return 0
+        },
+    }
+    let kind = lookup_unicode_class(name)
+    if kind == 0 {
+        fail(mut c, ERR_SYNTAX)
+        return 0
+    }
+    kind
+}
+
+// Escape decode result for character classes and atoms:
+// kind == 0 -> single scalar in val
+// kind == 1 -> builtin class in val
+// kind == 2 -> unicode class in val (neg in extra)
+// kind == 3 -> assertion in val (invalid inside [...])
+struct EscResult {
+    kind: i64,
+    val: i64,
+    extra: i64,
+}
+
+fn parse_escape(mut c: CompileState, in_class: bool) -> EscResult {
+    let none = EscResult { kind: 0, val: -1, extra: 0 }
+    if c.pos >= c.pattern.len {
+        fail(mut c, ERR_SYNTAX)
+        return none
+    }
+    let b = core::octet(c.pattern, c.pos)
+    c.pos += 1
+    if b == 100 {
+        return EscResult { kind: 1, val: BUILTIN_DIGIT, extra: 0 }
+    }
+    if b == 68 {
+        return EscResult { kind: 1, val: BUILTIN_NOT_DIGIT, extra: 0 }
+    }
+    if b == 119 {
+        return EscResult { kind: 1, val: BUILTIN_WORD, extra: 0 }
+    }
+    if b == 87 {
+        return EscResult { kind: 1, val: BUILTIN_NOT_WORD, extra: 0 }
+    }
+    if b == 115 {
+        return EscResult { kind: 1, val: BUILTIN_SPACE, extra: 0 }
+    }
+    if b == 83 {
+        return EscResult { kind: 1, val: BUILTIN_NOT_SPACE, extra: 0 }
+    }
+    if b == 110 {
+        return EscResult { kind: 0, val: 10, extra: 0 }
+    }
+    if b == 114 {
+        return EscResult { kind: 0, val: 13, extra: 0 }
+    }
+    if b == 116 {
+        return EscResult { kind: 0, val: 9, extra: 0 }
+    }
+    if b == 102 {
+        return EscResult { kind: 0, val: 12, extra: 0 }
+    }
+    if b == 118 {
+        return EscResult { kind: 0, val: 11, extra: 0 }
+    }
+    if b == 97 {
+        return EscResult { kind: 0, val: 7, extra: 0 }
+    }
+    if b == 120 {
+        // \xHH or \x{...}
+        let cp = if core::octet(c.pattern, c.pos) == 123 {
+            parse_hex_braced(mut c)
+        } else {
+            parse_hex_fixed(mut c, 2)
+        }
+        return EscResult { kind: 0, val: cp, extra: 0 }
+    }
+    if b == 117 {
+        // \u{...} or \uHHHH
+        let cp = if core::octet(c.pattern, c.pos) == 123 {
+            parse_hex_braced(mut c)
+        } else {
+            let v = parse_hex_fixed(mut c, 4)
+            if c.err == ERR_NONE && !text::is_valid_scalar(v as u32) {
+                fail(mut c, ERR_SYNTAX)
+                return none
+            }
+            v
+        }
+        return EscResult { kind: 0, val: cp, extra: 0 }
+    }
+    if b == 112 || b == 80 {
+        // \p{...} or \P{...}
+        let neg = if b == 80 {
+            1
+        } else {
+            0
+        }
+        let uk = parse_unicode_prop(mut c)
+        return EscResult { kind: 2, val: uk, extra: neg }
+    }
+    if !in_class {
+        if b == 65 {
+            return EscResult { kind: 3, val: ASSERT_START_TEXT, extra: 0 }
+        }
+        if b == 122 {
+            return EscResult { kind: 3, val: ASSERT_END_TEXT, extra: 0 }
+        }
+        if b == 98 {
+            return EscResult { kind: 3, val: ASSERT_WORD_BOUNDARY, extra: 0 }
+        }
+        if b == 66 {
+            return EscResult { kind: 3, val: ASSERT_NON_WORD_BOUNDARY, extra: 0 }
+        }
+        if b >= 49 && b <= 57 {
+            // Backreference \1..\9
+            fail(mut c, ERR_UNSUPPORTED)
+            return none
+        }
+        if b == 107 {
+            // Named backreference \k<...>
+            fail(mut c, ERR_UNSUPPORTED)
+            return none
+        }
+    }
+    if is_ascii_punct(b) {
+        return EscResult { kind: 0, val: b, extra: 0 }
+    }
+    fail(mut c, ERR_SYNTAX)
+    none
+}
+
+fn parse_class(mut c: CompileState, mut insts: Slice[Inst], mut items: Slice[ClassItem]) {
+    // Opening '[' already consumed.
+    let mut class_flags = 0
+    if (c.flags & FLAG_CASE_INSENSITIVE) != 0 {
+        class_flags = class_flags | CLASS_FOLD
+    }
+    if c.pos < c.pattern.len && core::octet(c.pattern, c.pos) == 94 {
+        class_flags = class_flags | CLASS_NEGATED
+        c.pos += 1
+    }
+    let item_start = c.item_len
+    let mut first = true
+    while c.pos < c.pattern.len {
+        let b = core::octet(c.pattern, c.pos)
+        if b == 93 && !first {
+            c.pos += 1
+            let item_end = c.item_len
+            let _ = push_inst(mut c, mut insts, Inst { op: OP_CLASS, a: item_start, b: item_end, c: class_flags })
+            return
+        }
+        first = false
+        let lhs = if b == 92 {
+            c.pos += 1
+            parse_escape(mut c, true)
+        } else {
+            let cp = read_scalar(mut c)
+            EscResult { kind: 0, val: cp, extra: 0 }
+        }
+        if c.err != ERR_NONE {
+            return
+        }
+        if lhs.kind == 1 {
+            // Shorthand class inside [...]
+            if c.pos + 1 < c.pattern.len && core::octet(c.pattern, c.pos) == 45 && core::octet(c.pattern, c.pos + 1) != 93 {
+                fail(mut c, ERR_SYNTAX)
+                return
+            }
+            push_class_item(mut c, mut items, ClassItem { kind: CI_BUILTIN, lo: lhs.val, hi: 0 })
+        } else if lhs.kind == 2 {
+            if c.pos + 1 < c.pattern.len && core::octet(c.pattern, c.pos) == 45 && core::octet(c.pattern, c.pos + 1) != 93 {
+                fail(mut c, ERR_SYNTAX)
+                return
+            }
+            push_class_item(mut c, mut items, ClassItem { kind: CI_UNICODE, lo: lhs.val, hi: lhs.extra })
+        } else if lhs.kind == 0 {
+            if c.pos + 1 < c.pattern.len && core::octet(c.pattern, c.pos) == 45 && core::octet(c.pattern, c.pos + 1) != 93 {
+                c.pos += 1
+                let rb = core::octet(c.pattern, c.pos)
+                let rhs = if rb == 92 {
+                    c.pos += 1
+                    parse_escape(mut c, true)
+                } else {
+                    let cp = read_scalar(mut c)
+                    EscResult { kind: 0, val: cp, extra: 0 }
+                }
+                if c.err != ERR_NONE {
+                    return
+                }
+                if rhs.kind != 0 || rhs.val < lhs.val {
+                    fail(mut c, ERR_SYNTAX)
+                    return
+                }
+                push_class_item(mut c, mut items, ClassItem { kind: CI_RANGE, lo: lhs.val, hi: rhs.val })
+            } else {
+                push_class_item(mut c, mut items, ClassItem { kind: CI_RANGE, lo: lhs.val, hi: lhs.val })
+            }
+        } else {
+            fail(mut c, ERR_SYNTAX)
+            return
+        }
+        if c.err != ERR_NONE {
+            return
+        }
+    }
+    fail(mut c, ERR_SYNTAX)
+}
+
+fn parse_uint(mut c: CompileState, cap: i64) -> (i64, bool) {
+    if c.pos >= c.pattern.len || !is_ascii_digit(core::octet(c.pattern, c.pos)) {
+        return (-1, false)
+    }
+    let mut val = 0
+    let mut overflow = false
+    while c.pos < c.pattern.len {
+        let b = core::octet(c.pattern, c.pos)
+        if !is_ascii_digit(b) {
+            break
+        }
+        let d = b - 48
+        if val > cap {
+            overflow = true
+        } else {
+            val = val * 10 + d
+            if val > cap {
+                overflow = true
+            }
+        }
+        c.pos += 1
+    }
+    (val, overflow)
+}
+
+// Parse `{n}`, `{n,}`, `{n,m}` after '{' has been consumed.
+// Returns (min, max, ok) where max == -1 means unbounded.
+fn parse_brace_quant(mut c: CompileState) -> (i64, i64, bool) {
+    let cap = c.max_program_size
+    let (n, n_over) = parse_uint(mut c, cap)
+    if n < 0 {
+        fail(mut c, ERR_SYNTAX)
+        return (0, 0, false)
+    }
+    if c.pos >= c.pattern.len {
+        fail(mut c, ERR_SYNTAX)
+        return (0, 0, false)
+    }
+    let b = core::octet(c.pattern, c.pos)
+    if b == 125 {
+        c.pos += 1
+        if n_over {
+            fail(mut c, ERR_PROGRAM_TOO_LARGE)
+            return (0, 0, false)
+        }
+        return (n, n, true)
+    }
+    if b != 44 {
+        fail(mut c, ERR_SYNTAX)
+        return (0, 0, false)
+    }
+    c.pos += 1
+    if c.pos >= c.pattern.len {
+        fail(mut c, ERR_SYNTAX)
+        return (0, 0, false)
+    }
+    if core::octet(c.pattern, c.pos) == 125 {
+        c.pos += 1
+        if n_over {
+            fail(mut c, ERR_PROGRAM_TOO_LARGE)
+            return (0, 0, false)
+        }
+        return (n, -1, true)
+    }
+    let (m, m_over) = parse_uint(mut c, cap)
+    if m < 0 || c.pos >= c.pattern.len || core::octet(c.pattern, c.pos) != 125 {
+        fail(mut c, ERR_SYNTAX)
+        return (0, 0, false)
+    }
+    c.pos += 1
+    if n_over || m_over {
+        if !n_over && m_over {
+            fail(mut c, ERR_PROGRAM_TOO_LARGE)
+            return (0, 0, false)
+        }
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return (0, 0, false)
+    }
+    if m < n {
+        fail(mut c, ERR_SYNTAX)
+        return (0, 0, false)
+    }
+    (n, m, true)
+}
+
+fn check_no_extra_quant(mut c: CompileState) {
+    if c.pos >= c.pattern.len {
+        return
+    }
+    let b = core::octet(c.pattern, c.pos)
+    if b == 43 {
+        fail(mut c, ERR_UNSUPPORTED)
+    } else if b == 42 || b == 63 || b == 123 {
+        fail(mut c, ERR_SYNTAX)
+    }
+}
+
+fn apply_star(mut c: CompileState, mut insts: Slice[Inst], start_pc: i64, end_pc: i64, lazy: bool) {
+    // Check total budget: +2 instructions (leading SPLIT + trailing JMP).
+    if 2 > c.max_program_size - c.inst_len {
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return
+    }
+    shift_range_right_one(mut c, mut insts, start_pc, end_pc)
+    let body_pc = start_pc + 1
+    let exit_pc = end_pc + 2
+    let split = if lazy {
+        Inst { op: OP_SPLIT, a: exit_pc, b: body_pc, c: 0 }
+    } else {
+        Inst { op: OP_SPLIT, a: body_pc, b: exit_pc, c: 0 }
+    }
+    if c.emit {
+        let _ = core::set(mut insts, start_pc, split)
+    }
+    let _ = push_inst(mut c, mut insts, Inst { op: OP_JMP, a: start_pc, b: 0, c: 0 })
+}
+
+fn apply_plus(mut c: CompileState, mut insts: Slice[Inst], start_pc: i64, end_pc: i64, lazy: bool) {
+    let exit_pc = end_pc + 1
+    let split = if lazy {
+        Inst { op: OP_SPLIT, a: exit_pc, b: start_pc, c: 0 }
+    } else {
+        Inst { op: OP_SPLIT, a: start_pc, b: exit_pc, c: 0 }
+    }
+    let _ = push_inst(mut c, mut insts, split)
+}
+
+fn apply_opt(mut c: CompileState, mut insts: Slice[Inst], start_pc: i64, end_pc: i64, lazy: bool) {
+    shift_range_right_one(mut c, mut insts, start_pc, end_pc)
+    let body_pc = start_pc + 1
+    let exit_pc = end_pc + 1
+    let split = if lazy {
+        Inst { op: OP_SPLIT, a: exit_pc, b: body_pc, c: 0 }
+    } else {
+        Inst { op: OP_SPLIT, a: body_pc, b: exit_pc, c: 0 }
+    }
+    if c.emit {
+        let _ = core::set(mut insts, start_pc, split)
+    }
+}
+
+fn apply_bounded_repeat(mut c: CompileState, mut insts: Slice[Inst], start_pc: i64, end_pc: i64, start_items: i64, min_n: i64, max_m: i64, lazy: bool) {
+    let sub_len = end_pc - start_pc
+    if max_m == -1 {
+        // {n,}
+        if min_n == 0 {
+            apply_star(mut c, mut insts, start_pc, end_pc, lazy)
+            return
+        }
+        // Need (min_n - 1) additional copies + 1 trailing SPLIT.
+        let extra_copies = min_n - 1
+        if sub_len > 0 && extra_copies > (c.max_program_size - c.inst_len) / sub_len {
+            fail(mut c, ERR_PROGRAM_TOO_LARGE)
+            return
+        }
+        let mut last_start = start_pc
+        for _ in 0..extra_copies {
+            last_start = clone_range(mut c, mut insts, start_pc, sub_len)
+            if c.err != ERR_NONE {
+                return
+            }
+        }
+        let last_end = c.inst_len
+        apply_plus(mut c, mut insts, last_start, last_end, lazy)
+        return
+    }
+    // {n,m} with 0 <= min_n <= max_m
+    if max_m == 0 {
+        c.inst_len = start_pc
+        c.item_len = start_items
+        return
+    }
+    let opt_count = max_m - min_n
+    let extra_copies = max_m - 1
+    if sub_len > 0 && extra_copies > (c.max_program_size - c.inst_len) / sub_len {
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return
+    }
+    let needed = extra_copies * sub_len + opt_count
+    if needed > c.max_program_size - c.inst_len {
+        fail(mut c, ERR_PROGRAM_TOO_LARGE)
+        return
+    }
+    if min_n == 0 {
+        // First copy becomes optional via apply_opt; source template moves to start_pc + 1.
+        apply_opt(mut c, mut insts, start_pc, end_pc, lazy)
+        if c.err != ERR_NONE {
+            return
+        }
+        let tmpl_start = start_pc + 1
+        for _ in 1..max_m {
+            let split_pc = c.inst_len
+            let body_pc = split_pc + 1
+            let exit_pc = body_pc + sub_len
+            let split = if lazy {
+                Inst { op: OP_SPLIT, a: exit_pc, b: body_pc, c: 0 }
+            } else {
+                Inst { op: OP_SPLIT, a: body_pc, b: exit_pc, c: 0 }
+            }
+            let _ = push_inst(mut c, mut insts, split)
+            let _ = clone_range(mut c, mut insts, tmpl_start, sub_len)
+            if c.err != ERR_NONE {
+                return
+            }
+        }
+        return
+    }
+    // Emit remaining (min_n - 1) mandatory copies.
+    for _ in 1..min_n {
+        let _ = clone_range(mut c, mut insts, start_pc, sub_len)
+        if c.err != ERR_NONE {
+            return
+        }
+    }
+    for _ in 0..opt_count {
+        let split_pc = c.inst_len
+        let body_pc = split_pc + 1
+        let exit_pc = body_pc + sub_len
+        let split = if lazy {
+            Inst { op: OP_SPLIT, a: exit_pc, b: body_pc, c: 0 }
+        } else {
+            Inst { op: OP_SPLIT, a: body_pc, b: exit_pc, c: 0 }
+        }
+        let _ = push_inst(mut c, mut insts, split)
+        let _ = clone_range(mut c, mut insts, start_pc, sub_len)
+        if c.err != ERR_NONE {
+            return
+        }
+    }
+}
+
+fn has_top_level_alt(pattern: Str, start: i64) -> bool {
+    let mut i = start
+    let mut depth = 0
+    let mut in_class = false
+    let mut class_first = false
+    while i < pattern.len {
+        let b = core::octet(pattern, i)
+        if b == 92 {
+            i += 2
+            continue
+        }
+        if in_class {
+            if b == 93 && !class_first {
+                in_class = false
+            } else if b == 94 && class_first {
+                // Stay on first character after leading '^'.
+                i += 1
+                continue
+            } else {
+                class_first = false
+            }
+            i += 1
+            continue
+        }
+        if b == 91 {
+            in_class = true
+            class_first = true
+        } else if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+        } else if b == 124 && depth == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Parse inline flags after "(?" has been consumed.
+// Returns 0 for flag-only directive "(?flags)", 1 for scoped non-capturing "(?flags:...)".
+fn parse_inline_flags(mut c: CompileState) -> i64 {
+    let mut adding = true
+    let mut saw_flag = false
+    let mut new_flags = c.flags
+    while c.pos < c.pattern.len {
+        let b = core::octet(c.pattern, c.pos)
+        if b == 41 {
+            // ')'
+            if !saw_flag {
+                fail(mut c, ERR_SYNTAX)
+                return 0
+            }
+            c.pos += 1
+            c.flags = new_flags
+            return 0
+        }
+        if b == 58 {
+            // ':'
+            if !saw_flag {
+                fail(mut c, ERR_SYNTAX)
+                return 1
+            }
+            c.pos += 1
+            c.flags = new_flags
+            return 1
+        }
+        if b == 45 {
+            // '-'
+            if !adding {
+                fail(mut c, ERR_SYNTAX)
+                return 0
+            }
+            adding = false
+            c.pos += 1
+            continue
+        }
+        let bit = if b == 105 {
+            FLAG_CASE_INSENSITIVE
+        } else if b == 109 {
+            FLAG_MULTI_LINE
+        } else if b == 115 {
+            FLAG_DOT_NEW_LINE
+        } else {
+            0
+        }
+        if bit == 0 {
+            fail(mut c, ERR_SYNTAX)
+            return 0
+        }
+        saw_flag = true
+        if adding {
+            new_flags = new_flags | bit
+        } else {
+            new_flags = new_flags & (~bit)
+        }
+        c.pos += 1
+    }
+    fail(mut c, ERR_SYNTAX)
+    0
+}
+
+// Returns true if an atom was parsed and can be quantified, false for bare flag directives.
+fn parse_atom(mut c: CompileState, mut insts: Slice[Inst], mut items: Slice[ClassItem]) -> bool {
+    if c.pos >= c.pattern.len {
+        return false
+    }
+    let b = core::octet(c.pattern, c.pos)
+    if b == 40 {
+        // '('
+        if c.depth >= c.max_nesting_depth {
+            fail(mut c, ERR_NESTING_TOO_DEEP)
+            return false
+        }
+        c.pos += 1
+        let saved_flags = c.flags
+        if c.pos < c.pattern.len && core::octet(c.pattern, c.pos) == 63 {
+            // "(?..."
+            c.pos += 1
+            if c.pos >= c.pattern.len {
+                fail(mut c, ERR_SYNTAX)
+                return false
+            }
+            let nb = core::octet(c.pattern, c.pos)
+            if nb == 58 {
+                // "(?:...)" non-capturing group
+                c.pos += 1
+                c.depth += 1
+                parse_alt(mut c, mut insts, mut items)
+                c.depth -= 1
+                c.flags = saved_flags
+                if c.err != ERR_NONE {
+                    return false
+                }
+                if c.pos >= c.pattern.len || core::octet(c.pattern, c.pos) != 41 {
+                    fail(mut c, ERR_SYNTAX)
+                    return false
+                }
+                c.pos += 1
+                return true
+            }
+            if nb == 61 || nb == 33 || nb == 60 || nb == 62 || nb == 40 || nb == 82 || nb == 48 {
+                // Lookaround (?=...), (?!...), (?<=...), (?<!...), atomic (?>...), conditional, recursion
+                fail(mut c, ERR_UNSUPPORTED)
+                return false
+            }
+            let mode = parse_inline_flags(mut c)
+            if c.err != ERR_NONE {
+                return false
+            }
+            if mode == 0 {
+                return false
+            }
+            // Scoped flag group (?i:...)
+            c.depth += 1
+            parse_alt(mut c, mut insts, mut items)
+            c.depth -= 1
+            c.flags = saved_flags
+            if c.err != ERR_NONE {
+                return false
+            }
+            if c.pos >= c.pattern.len || core::octet(c.pattern, c.pos) != 41 {
+                fail(mut c, ERR_SYNTAX)
+                return false
+            }
+            c.pos += 1
+            return true
+        }
+        // Capturing group (...)
+        let group_idx = c.next_group
+        if group_idx >= HARD_MAX_GROUPS {
+            fail(mut c, ERR_PROGRAM_TOO_LARGE)
+            return false
+        }
+        c.next_group += 1
+        if c.record_saves {
+            let _ = push_inst(mut c, mut insts, Inst { op: OP_SAVE, a: group_idx * 2, b: 0, c: 0 })
+        }
+        c.depth += 1
+        parse_alt(mut c, mut insts, mut items)
+        c.depth -= 1
+        c.flags = saved_flags
+        if c.err != ERR_NONE {
+            return false
+        }
+        if c.pos >= c.pattern.len || core::octet(c.pattern, c.pos) != 41 {
+            fail(mut c, ERR_SYNTAX)
+            return false
+        }
+        c.pos += 1
+        if c.record_saves {
+            let _ = push_inst(mut c, mut insts, Inst { op: OP_SAVE, a: group_idx * 2 + 1, b: 0, c: 0 })
+        }
+        return true
+    }
+    if b == 91 {
+        // '['
+        c.pos += 1
+        parse_class(mut c, mut insts, mut items)
+        return true
+    }
+    if b == 46 {
+        // '.'
+        c.pos += 1
+        let op = if (c.flags & FLAG_DOT_NEW_LINE) != 0 {
+            OP_ANY_NL
+        } else {
+            OP_ANY
+        }
+        let _ = push_inst(mut c, mut insts, Inst { op: op, a: 0, b: 0, c: 0 })
+        return true
+    }
+    if b == 94 {
+        // '^'
+        c.pos += 1
+        let kind = if (c.flags & FLAG_MULTI_LINE) != 0 {
+            ASSERT_START_LINE
+        } else {
+            ASSERT_START_TEXT
+        }
+        let _ = push_inst(mut c, mut insts, Inst { op: OP_ASSERT, a: kind, b: 0, c: 0 })
+        return true
+    }
+    if b == 36 {
+        // '$'
+        c.pos += 1
+        let kind = if (c.flags & FLAG_MULTI_LINE) != 0 {
+            ASSERT_END_LINE
+        } else {
+            ASSERT_END_TEXT
+        }
+        let _ = push_inst(mut c, mut insts, Inst { op: OP_ASSERT, a: kind, b: 0, c: 0 })
+        return true
+    }
+    if b == 92 {
+        // '\'
+        c.pos += 1
+        let esc = parse_escape(mut c, false)
+        if c.err != ERR_NONE {
+            return false
+        }
+        if esc.kind == 0 {
+            if (c.flags & FLAG_CASE_INSENSITIVE) != 0 {
+                let _ = push_inst(mut c, mut insts, Inst { op: OP_CHAR_FOLD, a: simple_fold(esc.val), b: 0, c: 0 })
+            } else {
+                let _ = push_inst(mut c, mut insts, Inst { op: OP_CHAR, a: esc.val, b: 0, c: 0 })
+            }
+        } else if esc.kind == 1 {
+            let _ = push_inst(mut c, mut insts, Inst { op: OP_BUILTIN, a: esc.val, b: 0, c: 0 })
+        } else if esc.kind == 2 {
+            let _ = push_inst(mut c, mut insts, Inst { op: OP_UNICODE, a: esc.val, b: esc.extra, c: 0 })
+        } else {
+            let _ = push_inst(mut c, mut insts, Inst { op: OP_ASSERT, a: esc.val, b: 0, c: 0 })
+        }
+        return true
+    }
+    if b == 42 || b == 43 || b == 63 || b == 123 {
+        // Unattached quantifier *, +, ?, {
+        fail(mut c, ERR_SYNTAX)
+        return false
+    }
+    let cp = read_scalar(mut c)
+    if c.err != ERR_NONE {
+        return false
+    }
+    if (c.flags & FLAG_CASE_INSENSITIVE) != 0 {
+        let _ = push_inst(mut c, mut insts, Inst { op: OP_CHAR_FOLD, a: simple_fold(cp), b: 0, c: 0 })
+    } else {
+        let _ = push_inst(mut c, mut insts, Inst { op: OP_CHAR, a: cp, b: 0, c: 0 })
+    }
+    true
+}
+
+fn parse_quant(mut c: CompileState, mut insts: Slice[Inst], mut items: Slice[ClassItem]) {
+    let start_pc = c.inst_len
+    let start_items = c.item_len
+    let quantifiable = parse_atom(mut c, mut insts, mut items)
+    if c.err != ERR_NONE {
+        return
+    }
+    let end_pc = c.inst_len
+    if c.pos >= c.pattern.len {
+        return
+    }
+    let b = core::octet(c.pattern, c.pos)
+    if b != 42 && b != 43 && b != 63 && b != 123 {
+        return
+    }
+    if !quantifiable {
+        fail(mut c, ERR_SYNTAX)
+        return
+    }
+    if b == 42 {
+        // '*'
+        c.pos += 1
+        let mut lazy = false
+        if c.pos < c.pattern.len && core::octet(c.pattern, c.pos) == 63 {
+            lazy = true
+            c.pos += 1
+        }
+        check_no_extra_quant(mut c)
+        if c.err != ERR_NONE {
+            return
+        }
+        apply_star(mut c, mut insts, start_pc, end_pc, lazy)
+    } else if b == 43 {
+        // '+'
+        c.pos += 1
+        let mut lazy = false
+        if c.pos < c.pattern.len && core::octet(c.pattern, c.pos) == 63 {
+            lazy = true
+            c.pos += 1
+        }
+        check_no_extra_quant(mut c)
+        if c.err != ERR_NONE {
+            return
+        }
+        apply_plus(mut c, mut insts, start_pc, end_pc, lazy)
+    } else if b == 63 {
+        // '?'
+        c.pos += 1
+        let mut lazy = false
+        if c.pos < c.pattern.len && core::octet(c.pattern, c.pos) == 63 {
+            lazy = true
+            c.pos += 1
+        }
+        check_no_extra_quant(mut c)
+        if c.err != ERR_NONE {
+            return
+        }
+        apply_opt(mut c, mut insts, start_pc, end_pc, lazy)
+    } else {
+        // '{n}', '{n,}', '{n,m}'
+        c.pos += 1
+        let (min_n, max_m, ok) = parse_brace_quant(mut c)
+        if !ok || c.err != ERR_NONE {
+            return
+        }
+        let mut lazy = false
+        if c.pos < c.pattern.len && core::octet(c.pattern, c.pos) == 63 {
+            lazy = true
+            c.pos += 1
+        }
+        check_no_extra_quant(mut c)
+        if c.err != ERR_NONE {
+            return
+        }
+        apply_bounded_repeat(mut c, mut insts, start_pc, end_pc, start_items, min_n, max_m, lazy)
+    }
+}
+
+fn parse_concat(mut c: CompileState, mut insts: Slice[Inst], mut items: Slice[ClassItem]) {
+    while c.pos < c.pattern.len && c.err == ERR_NONE {
+        let b = core::octet(c.pattern, c.pos)
+        if b == 41 || b == 124 {
+            break
+        }
+        parse_quant(mut c, mut insts, mut items)
+    }
+}
+
+fn parse_alt(mut c: CompileState, mut insts: Slice[Inst], mut items: Slice[ClassItem]) {
+    if !has_top_level_alt(c.pattern, c.pos) {
+        parse_concat(mut c, mut insts, mut items)
+        return
+    }
+    let mut jmp_head = -1
+    while c.err == ERR_NONE {
+        let split_pc = push_inst(mut c, mut insts, Inst { op: OP_SPLIT, a: c.inst_len + 1, b: 0, c: 0 })
+        parse_concat(mut c, mut insts, mut items)
+        if c.err != ERR_NONE {
+            return
+        }
+        let jmp_pc = push_inst(mut c, mut insts, Inst { op: OP_JMP, a: jmp_head, b: 0, c: 0 })
+        jmp_head = jmp_pc
+        if c.emit {
+            let _ = core::set(mut insts, split_pc, Inst { op: OP_SPLIT, a: split_pc + 1, b: c.inst_len, c: 0 })
+        }
+        if c.pos >= c.pattern.len || core::octet(c.pattern, c.pos) != 124 {
+            fail(mut c, ERR_SYNTAX)
+            return
+        }
+        c.pos += 1
+        if !has_top_level_alt(c.pattern, c.pos) {
+            parse_concat(mut c, mut insts, mut items)
+            break
+        }
+    }
+    if c.err != ERR_NONE {
+        return
+    }
+    let end_pc = c.inst_len
+    if c.emit {
+        let mut cur = jmp_head
+        while cur >= 0 {
+            let prev = match core::get(insts, cur) {
+                Some(v) => v.a,
+                None => -1,
+            }
+            let _ = core::set(mut insts, cur, Inst { op: OP_JMP, a: end_pc, b: 0, c: 0 })
+            cur = prev
+        }
+    }
+}
+
+fn opts_to_flags(opts: Options) -> i64 {
+    let mut flags = 0
+    if opts.case_insensitive {
+        flags = flags | FLAG_CASE_INSENSITIVE
+    }
+    if opts.multi_line {
+        flags = flags | FLAG_MULTI_LINE
+    }
+    if opts.dot_matches_new_line {
+        flags = flags | FLAG_DOT_NEW_LINE
+    }
+    flags
+}
+
+fn clamp_program_size(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v > HARD_MAX_PROGRAM_SIZE {
+        HARD_MAX_PROGRAM_SIZE
+    } else {
+        v
+    }
+}
+
+fn clamp_nesting_depth(v: i64) -> i64 {
+    if v <= 0 {
+        0
+    } else if v > HARD_MAX_NESTING_DEPTH {
+        HARD_MAX_NESTING_DEPTH
+    } else {
+        v
+    }
+}
+
+fn utf8_lead_byte(cp: i64) -> i64 {
+    if cp < 128 {
+        cp
+    } else if cp < 2048 {
+        192 | (cp >> 6)
+    } else if cp < 65536 {
+        224 | (cp >> 12)
+    } else {
+        240 | (cp >> 18)
+    }
+}
+
+// Analyze compiled instructions for safe fast-path prefix acceleration.
+// Returns (anchored_start, first_byte, first_byte_alt).
+fn analyze_prefix(insts: Slice[Inst]) -> (bool, i64, i64) {
+    let mut anchored = false
+    let mut pc = 0
+    while pc < insts.len {
+        let inst = match core::get(insts, pc) {
+            Some(v) => v,
+            None => break,
+        }
+        if inst.op == OP_SAVE {
+            pc += 1
+            continue
+        }
+        if inst.op == OP_ASSERT {
+            if inst.a == ASSERT_START_TEXT {
+                anchored = true
+            }
+            pc += 1
+            continue
+        }
+        if inst.op == OP_CHAR {
+            return (anchored, utf8_lead_byte(inst.a), -1)
+        }
+        if inst.op == OP_CHAR_FOLD {
+            let cp = inst.a
+            // Exclude 'k' (107) and 's' (115) since U+212A and U+017F fold to them.
+            if cp >= 97 && cp <= 122 && cp != 107 && cp != 115 {
+                return (anchored, cp, cp - 32)
+            }
+            if cp >= 0 && cp < 128 && (cp < 97 || cp > 122) {
+                return (anchored, cp, -1)
+            }
+            return (anchored, -1, -1)
+        }
+        return (anchored, -1, -1)
+    }
+    (anchored, -1, -1)
+}
+
+pub fn compile_with(mut p: @stack, pattern: Str, opts: Options) -> Result[Regex, RegexError] @p ! Alloc(p) {
+    let max_prog = clamp_program_size(opts.max_program_size)
+    let max_depth = clamp_nesting_depth(opts.max_nesting_depth)
+    if max_prog == 0 {
+        return Err(ProgramTooLarge)
+    }
+    let init_flags = opts_to_flags(opts)
+    // Pass 1: validate syntax, reject unsupported features, and compute exact sizes.
+    let mut c1 = CompileState { pattern: pattern, pos: 0, flags: init_flags, depth: 0, max_program_size: max_prog, max_nesting_depth: max_depth, emit: false, record_saves: true, inst_len: 0, peak_inst_len: 0, item_len: 0, peak_item_len: 0, next_group: 1, err: ERR_NONE }
+    let mut no_insts: Slice[Inst] = []
+    let mut no_items: Slice[ClassItem] = []
+    parse_alt(mut c1, mut no_insts, mut no_items)
+    if c1.err == ERR_NONE && c1.pos != pattern.len {
+        fail(mut c1, ERR_SYNTAX)
+    }
+    if c1.err == ERR_NONE {
+        let _ = push_inst(mut c1, mut no_insts, Inst { op: OP_MATCH, a: 0, b: 0, c: 0 })
+    }
+    if c1.err != ERR_NONE {
+        return Err(code_to_error(c1.err))
+    }
+    let total_insts = c1.peak_inst_len
+    let total_items = c1.peak_item_len
+    let group_count = c1.next_group
+    // Pass 2: allocate exact-sized bytecode slices in caller's pool and emit.
+    let mut insts = match p.try_alloc_slice[Inst](total_insts, empty_inst()) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let mut items = if total_items == 0 {
+        let empty: Slice[ClassItem] = []
+        empty
+    } else {
+        match p.try_alloc_slice[ClassItem](total_items, empty_class_item()) {
+            Ok(v) => v,
+            Err(_) => return Err(RegexPoolFull),
+        }
+    }
+    let mut c2 = CompileState { pattern: pattern, pos: 0, flags: init_flags, depth: 0, max_program_size: total_insts, max_nesting_depth: max_depth, emit: true, record_saves: true, inst_len: 0, peak_inst_len: 0, item_len: 0, peak_item_len: 0, next_group: 1, err: ERR_NONE }
+    parse_alt(mut c2, mut insts, mut items)
+    if c2.err == ERR_NONE {
+        let _ = push_inst(mut c2, mut insts, Inst { op: OP_MATCH, a: 0, b: 0, c: 0 })
+    }
+    if c2.err != ERR_NONE {
+        return Err(code_to_error(c2.err))
+    }
+    let (anchored_start, first_byte, first_byte_alt) = analyze_prefix(insts)
+    Ok(Regex { insts: insts, items: items, group_count: group_count, anchored_start: anchored_start, first_byte: first_byte, first_byte_alt: first_byte_alt })
+}
+
+pub fn compile(mut p: @stack, pattern: Str) -> Result[Regex, RegexError] @p ! Alloc(p) {
+    compile_with(mut p, pattern, default_options())
+}
+
+// ---------- UTF-8 Scalar Cursor ----------
+fn decode_at(s: Str, pos: i64) -> (i64, i64) {
+    let b = core::octet(s, pos)
+    if b < 128 {
+        return (b, 1)
+    }
+    let w = text::lead_width(b)
+    let cp = text::decode[Str](s, pos)
+    if cp < 0 || w <= 0 {
+        (b, 1)
+    } else {
+        (cp, w)
+    }
+}
+
+fn next_char_pos(s: Str, pos: i64) -> i64 {
+    if pos >= s.len {
+        return s.len
+    }
+    let b = core::octet(s, pos)
+    if b < 128 {
+        return pos + 1
+    }
+    let w = text::lead_width(b)
+    if w <= 0 || pos + w > s.len {
+        pos + 1
+    } else {
+        pos + w
+    }
+}
+
+fn skip_to_first_byte(s: Str, start: i64, b0: i64, b1: i64) -> i64 {
+    let mut i = start
+    while i < s.len {
+        let b = core::octet(s, i)
+        if b == b0 || (b1 >= 0 && b == b1) {
+            return i
+        }
+        i += 1
+    }
+    s.len
+}
+
+// ---------- Engine 1: Match-Only Thompson NFA (is_match) ----------
+fn add_thread_bool(insts: Slice[Inst], text: Str, pos: i64, start_pc: i64, gen: i32, mut visited: Slice[i32], mut stack: Slice[u16], mut list: Slice[u16], list_len: i64) -> (i64, bool) {
+    let mut sp = 0
+    let _ = core::set(mut stack, 0, start_pc as u16)
+    sp = 1
+    let mut out_len = list_len
+    while sp > 0 {
+        sp -= 1
+        let pc = match core::get(stack, sp) {
+            Some(v) => v as i64,
+            None => continue,
+        }
+        let seen = match core::get(visited, pc) {
+            Some(v) => v == gen,
+            None => true,
+        }
+        if seen {
+            continue
+        }
+        let _ = core::set(mut visited, pc, gen)
+        let inst = match core::get(insts, pc) {
+            Some(v) => v,
+            None => continue,
+        }
+        if inst.op == OP_MATCH {
+            return (out_len, true)
+        }
+        if inst.op == OP_JMP {
+            let _ = core::set(mut stack, sp, inst.a as u16)
+            sp += 1
+        } else if inst.op == OP_SPLIT {
+            let _ = core::set(mut stack, sp, inst.b as u16)
+            sp += 1
+            let _ = core::set(mut stack, sp, inst.a as u16)
+            sp += 1
+        } else if inst.op == OP_SAVE {
+            let _ = core::set(mut stack, sp, (pc + 1) as u16)
+            sp += 1
+        } else if inst.op == OP_ASSERT {
+            if eval_assert(inst.a, text, pos) {
+                let _ = core::set(mut stack, sp, (pc + 1) as u16)
+                sp += 1
+            }
+        } else {
+            let _ = core::set(mut list, out_len, pc as u16)
+            out_len += 1
+        }
+    }
+    (out_len, false)
+}
+
+fn run_is_match_in(mut scratch: @stack, re: Regex, text: Str) -> bool ! Alloc(scratch) {
+    let n = re.insts.len
+    if n <= 0 {
+        return false
+    }
+    let mut curr = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut next = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut stack = match scratch.try_alloc_slice[u16](2 * n + 4, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut visited = match scratch.try_alloc_slice[i32](n, 0 as i32) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut curr_len = 0
+    let mut gen: i32 = 1
+    let mut pos = 0
+    if re.anchored_start {
+        let (cl, hit) = add_thread_bool(re.insts, text, 0, 0, gen, mut visited, mut stack, mut curr, 0)
+        if hit {
+            return true
+        }
+        curr_len = cl
+    }
+    while true {
+        if !re.anchored_start {
+            if curr_len == 0 && re.first_byte >= 0 {
+                pos = skip_to_first_byte(text, pos, re.first_byte, re.first_byte_alt)
+                if pos >= text.len {
+                    return false
+                }
+            }
+            let (cl, hit) = add_thread_bool(re.insts, text, pos, 0, gen, mut visited, mut stack, mut curr, curr_len)
+            if hit {
+                return true
+            }
+            curr_len = cl
+        }
+        if pos >= text.len {
+            return false
+        }
+        if curr_len == 0 && re.anchored_start {
+            return false
+        }
+        let (cp, width) = decode_at(text, pos)
+        let next_pos = pos + width
+        gen = if gen >= 2000000000 {
+            for i in 0..n {
+                let _ = core::set(mut visited, i, 0 as i32)
+            }
+            1 as i32
+        } else {
+            gen + (1 as i32)
+        }
+        let mut next_len = 0
+        for i in 0..curr_len {
+            let pc = match core::get(curr, i) {
+                Some(v) => v as i64,
+                None => continue,
+            }
+            let inst = match core::get(re.insts, pc) {
+                Some(v) => v,
+                None => continue,
+            }
+            if match_consuming(inst, re.items, cp) {
+                let (nl, hit) = add_thread_bool(re.insts, text, next_pos, pc + 1, gen, mut visited, mut stack, mut next, next_len)
+                if hit {
+                    return true
+                }
+                next_len = nl
+            }
+        }
+        let tmp = curr
+        curr = next
+        next = tmp
+        curr_len = next_len
+        pos = next_pos
+    }
+    false
+}
+
+fn is_match_small(re: Regex, text: Str) -> bool {
+    pool scratch = StackPool::fixed(12288)
+    run_is_match_in(mut scratch, re, text)
+}
+
+fn is_match_medium(re: Regex, text: Str) -> bool {
+    pool scratch = StackPool::fixed(45056)
+    run_is_match_in(mut scratch, re, text)
+}
+
+fn is_match_large(re: Regex, text: Str) -> bool {
+    pool scratch = StackPool::fixed(172032)
+    run_is_match_in(mut scratch, re, text)
+}
+
+fn is_match_xlarge(re: Regex, text: Str) -> bool {
+    pool scratch = StackPool::fixed(344064)
+    run_is_match_in(mut scratch, re, text)
+}
+
+pub fn is_match(re: Regex, text: Str) -> bool {
+    if re.insts.len <= 256 {
+        is_match_small(re, text)
+    } else if re.insts.len <= 1024 {
+        is_match_medium(re, text)
+    } else if re.insts.len <= 4096 {
+        is_match_large(re, text)
+    } else {
+        is_match_xlarge(re, text)
+    }
+}
+
+// ---------- Engine 2: Group-0 Leftmost-First NFA (find / find_from) ----------
+fn add_thread_find(insts: Slice[Inst], text: Str, pos: i64, start_pc: i64, start_pos: i64, gen: i32, mut visited: Slice[i32], mut stack: Slice[u16], mut pcs: Slice[u16], mut starts: Slice[i64], list_len: i64) -> i64 {
+    let mut sp = 0
+    let _ = core::set(mut stack, 0, start_pc as u16)
+    sp = 1
+    let mut out_len = list_len
+    while sp > 0 {
+        sp -= 1
+        let pc = match core::get(stack, sp) {
+            Some(v) => v as i64,
+            None => continue,
+        }
+        let seen = match core::get(visited, pc) {
+            Some(v) => v == gen,
+            None => true,
+        }
+        if seen {
+            continue
+        }
+        let _ = core::set(mut visited, pc, gen)
+        let inst = match core::get(insts, pc) {
+            Some(v) => v,
+            None => continue,
+        }
+        if inst.op == OP_JMP {
+            let _ = core::set(mut stack, sp, inst.a as u16)
+            sp += 1
+        } else if inst.op == OP_SPLIT {
+            let _ = core::set(mut stack, sp, inst.b as u16)
+            sp += 1
+            let _ = core::set(mut stack, sp, inst.a as u16)
+            sp += 1
+        } else if inst.op == OP_SAVE {
+            let _ = core::set(mut stack, sp, (pc + 1) as u16)
+            sp += 1
+        } else if inst.op == OP_ASSERT {
+            if eval_assert(inst.a, text, pos) {
+                let _ = core::set(mut stack, sp, (pc + 1) as u16)
+                sp += 1
+            }
+        } else {
+            // Consuming instruction OR OP_MATCH (kept in priority order).
+            let _ = core::set(mut pcs, out_len, pc as u16)
+            let _ = core::set(mut starts, out_len, start_pos)
+            out_len += 1
+        }
+    }
+    out_len
+}
+
+fn run_find_in(mut scratch: @stack, re: Regex, text: Str, at: i64) -> (i64, i64) ! Alloc(scratch) {
+    let n = re.insts.len
+    if n <= 0 || at < 0 || at > text.len || !str::is_char_boundary(text, at) {
+        return (-1, -1)
+    }
+    if re.anchored_start && at > 0 {
+        return (-1, -1)
+    }
+    let mut curr_pcs = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return (-1, -1),
+    }
+    let mut next_pcs = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return (-1, -1),
+    }
+    let mut curr_starts = match scratch.try_alloc_slice[i64](n, 0) {
+        Ok(v) => v,
+        Err(_) => return (-1, -1),
+    }
+    let mut next_starts = match scratch.try_alloc_slice[i64](n, 0) {
+        Ok(v) => v,
+        Err(_) => return (-1, -1),
+    }
+    let mut stack = match scratch.try_alloc_slice[u16](2 * n + 4, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return (-1, -1),
+    }
+    let mut visited = match scratch.try_alloc_slice[i32](n, 0 as i32) {
+        Ok(v) => v,
+        Err(_) => return (-1, -1),
+    }
+    let mut curr_len = 0
+    let mut gen: i32 = 1
+    let mut pos = at
+    let mut matched = false
+    let mut best_start = 0
+    let mut best_end = 0
+    if re.anchored_start {
+        curr_len = add_thread_find(re.insts, text, 0, 0, 0, gen, mut visited, mut stack, mut curr_pcs, mut curr_starts, 0)
+    }
+    while true {
+        if !re.anchored_start && !matched {
+            if curr_len == 0 && re.first_byte >= 0 {
+                pos = skip_to_first_byte(text, pos, re.first_byte, re.first_byte_alt)
+                if pos >= text.len {
+                    break
+                }
+            }
+            curr_len = add_thread_find(re.insts, text, pos, 0, pos, gen, mut visited, mut stack, mut curr_pcs, mut curr_starts, curr_len)
+        }
+        if curr_len == 0 {
+            if matched || re.anchored_start || pos >= text.len {
+                break
+            }
+        }
+        let at_end = pos >= text.len
+        let (cp, width) = if at_end {
+            (0, 0)
+        } else {
+            decode_at(text, pos)
+        }
+        let next_pos = pos + width
+        gen = if gen >= 2000000000 {
+            for i in 0..n {
+                let _ = core::set(mut visited, i, 0 as i32)
+            }
+            1 as i32
+        } else {
+            gen + (1 as i32)
+        }
+        let mut next_len = 0
+        for i in 0..curr_len {
+            let pc = match core::get(curr_pcs, i) {
+                Some(v) => v as i64,
+                None => continue,
+            }
+            let st = match core::get(curr_starts, i) {
+                Some(v) => v,
+                None => continue,
+            }
+            let inst = match core::get(re.insts, pc) {
+                Some(v) => v,
+                None => continue,
+            }
+            if inst.op == OP_MATCH {
+                matched = true
+                best_start = st
+                best_end = pos
+                break
+            }
+            if !at_end && match_consuming(inst, re.items, cp) {
+                next_len = add_thread_find(re.insts, text, next_pos, pc + 1, st, gen, mut visited, mut stack, mut next_pcs, mut next_starts, next_len)
+            }
+        }
+        let tmp_p = curr_pcs
+        curr_pcs = next_pcs
+        next_pcs = tmp_p
+        let tmp_s = curr_starts
+        curr_starts = next_starts
+        next_starts = tmp_s
+        curr_len = next_len
+        if at_end {
+            break
+        }
+        if matched && curr_len == 0 {
+            break
+        }
+        pos = next_pos
+    }
+    if !matched {
+        return (-1, -1)
+    }
+    (best_start, best_end)
+}
+
+fn find_small(re: Regex, text: Str, at: i64) -> (i64, i64) {
+    pool scratch = StackPool::fixed(16384)
+    run_find_in(mut scratch, re, text, at)
+}
+
+fn find_medium(re: Regex, text: Str, at: i64) -> (i64, i64) {
+    pool scratch = StackPool::fixed(65536)
+    run_find_in(mut scratch, re, text, at)
+}
+
+fn find_large(re: Regex, text: Str, at: i64) -> (i64, i64) {
+    pool scratch = StackPool::fixed(245760)
+    run_find_in(mut scratch, re, text, at)
+}
+
+fn find_xlarge(re: Regex, text: Str, at: i64) -> (i64, i64) {
+    pool scratch = StackPool::fixed(491520)
+    run_find_in(mut scratch, re, text, at)
+}
+
+pub fn find_from(re: Regex, text: Str, at: i64) -> Option[Match] {
+    let (s, e) = if re.insts.len <= 256 {
+        find_small(re, text, at)
+    } else if re.insts.len <= 1024 {
+        find_medium(re, text, at)
+    } else if re.insts.len <= 4096 {
+        find_large(re, text, at)
+    } else {
+        find_xlarge(re, text, at)
+    }
+    if s < 0 || e < s {
+        return None
+    }
+    let view = match core::view(text, s, e) {
+        Some(v) => v,
+        None => return None,
+    }
+    Some(Match { start: s, end: e, text: view })
+}
+
+pub fn find(re: Regex, text: Str) -> Option[Match] {
+    find_from(re, text, 0)
+}
+
+pub fn find_all(mut p: @stack, re: Regex, text: Str) -> Result[Slice[Match], RegexError] @p ! Alloc(p) {
+    let mut count = 0
+    let mut at = 0
+    while true {
+        let m = match find_from(re, text, at) {
+            Some(v) => v,
+            None => break,
+        }
+        count += 1
+        if m.end == m.start {
+            if m.end >= text.len {
+                break
+            }
+            at = next_char_pos(text, m.end)
+        } else {
+            at = m.end
+        }
+    }
+    if count == 0 {
+        let empty: Slice[Match] = []
+        return Ok(empty)
+    }
+    let init = Match { start: 0, end: 0, text: "" }
+    let mut out = match p.try_alloc_slice[Match](count, init) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    at = 0
+    for i in 0..count {
+        let m = match find_from(re, text, at) {
+            Some(v) => v,
+            None => break,
+        }
+        let _ = core::set(mut out, i, m)
+        if m.end == m.start {
+            if m.end >= text.len {
+                break
+            }
+            at = next_char_pos(text, m.end)
+        } else {
+            at = m.end
+        }
+    }
+    Ok(out)
+}
+
+// ---------- Engine 3: Full PikeVM with Submatch Captures ----------
+fn add_thread_caps(insts: Slice[Inst], text: Str, pos: i64, start_pc: i64, num_slots: i64, gen: i32, mut visited: Slice[i32], mut ep_tag: Slice[i32], mut ep_val: Slice[i64], mut work: Slice[i64], mut pcs: Slice[u16], mut slots_out: Slice[i64], list_len: i64) -> i64 {
+    let _ = core::set(mut ep_tag, 0, start_pc as i32)
+    let _ = core::set(mut ep_val, 0, 0)
+    let mut sp = 1
+    let mut out_len = list_len
+    while sp > 0 {
+        sp -= 1
+        let tag = match core::get(ep_tag, sp) {
+            Some(v) => v as i64,
+            None => continue,
+        }
+        if tag < 0 {
+            // Undo OP_SAVE mutation on backtrack to sibling branch.
+            let slot = -1 - tag
+            let prev_val = match core::get(ep_val, sp) {
+                Some(v) => v,
+                None => -1,
+            }
+            let _ = core::set(mut work, slot, prev_val)
+            continue
+        }
+        let pc = tag
+        let seen = match core::get(visited, pc) {
+            Some(v) => v == gen,
+            None => true,
+        }
+        if seen {
+            continue
+        }
+        let _ = core::set(mut visited, pc, gen)
+        let inst = match core::get(insts, pc) {
+            Some(v) => v,
+            None => continue,
+        }
+        if inst.op == OP_JMP {
+            let _ = core::set(mut ep_tag, sp, inst.a as i32)
+            sp += 1
+        } else if inst.op == OP_SPLIT {
+            let _ = core::set(mut ep_tag, sp, inst.b as i32)
+            sp += 1
+            let _ = core::set(mut ep_tag, sp, inst.a as i32)
+            sp += 1
+        } else if inst.op == OP_SAVE {
+            let slot = inst.a
+            if slot >= 0 && slot < num_slots {
+                let prev_val = match core::get(work, slot) {
+                    Some(v) => v,
+                    None => -1,
+                }
+                let _ = core::set(mut ep_tag, sp, (-1 - slot) as i32)
+                let _ = core::set(mut ep_val, sp, prev_val)
+                sp += 1
+                let _ = core::set(mut work, slot, pos)
+            }
+            let _ = core::set(mut ep_tag, sp, (pc + 1) as i32)
+            sp += 1
+        } else if inst.op == OP_ASSERT {
+            if eval_assert(inst.a, text, pos) {
+                let _ = core::set(mut ep_tag, sp, (pc + 1) as i32)
+                sp += 1
+            }
+        } else {
+            let _ = core::set(mut pcs, out_len, pc as u16)
+            let base = out_len * num_slots
+            for s in 0..num_slots {
+                let v = match core::get(work, s) {
+                    Some(x) => x,
+                    None => -1,
+                }
+                let _ = core::set(mut slots_out, base + s, v)
+            }
+            out_len += 1
+        }
+    }
+    out_len
+}
+
+fn run_captures_slots(mut scratch: @stack, re: Regex, text: Str, at: i64, mut best: Slice[i64]) -> i64 ! Alloc(scratch) {
+    let n = re.insts.len
+    if n <= 0 || at < 0 || at > text.len || !str::is_char_boundary(text, at) {
+        return 0
+    }
+    if re.anchored_start && at > 0 {
+        return 0
+    }
+    let num_groups = re.group_count
+    let num_slots = num_groups * 2
+    let mut curr_pcs = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut next_pcs = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut curr_slots = match scratch.try_alloc_slice[i64](n * num_slots, -1) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut next_slots = match scratch.try_alloc_slice[i64](n * num_slots, -1) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut work = match scratch.try_alloc_slice[i64](num_slots, -1) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut ep_tag = match scratch.try_alloc_slice[i32](2 * n + 4, 0 as i32) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut ep_val = match scratch.try_alloc_slice[i64](2 * n + 4, 0) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut visited = match scratch.try_alloc_slice[i32](n, 0 as i32) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut curr_len = 0
+    let mut gen: i32 = 1
+    let mut pos = at
+    let mut matched = false
+    if re.anchored_start {
+        for s in 0..num_slots {
+            let _ = core::set(mut work, s, -1)
+        }
+        let _ = core::set(mut work, 0, 0)
+        curr_len = add_thread_caps(re.insts, text, 0, 0, num_slots, gen, mut visited, mut ep_tag, mut ep_val, mut work, mut curr_pcs, mut curr_slots, 0)
+    }
+    while true {
+        if !re.anchored_start && !matched {
+            if curr_len == 0 && re.first_byte >= 0 {
+                pos = skip_to_first_byte(text, pos, re.first_byte, re.first_byte_alt)
+                if pos >= text.len {
+                    break
+                }
+            }
+            for s in 0..num_slots {
+                let _ = core::set(mut work, s, -1)
+            }
+            let _ = core::set(mut work, 0, pos)
+            curr_len = add_thread_caps(re.insts, text, pos, 0, num_slots, gen, mut visited, mut ep_tag, mut ep_val, mut work, mut curr_pcs, mut curr_slots, curr_len)
+        }
+        if curr_len == 0 {
+            if matched || re.anchored_start || pos >= text.len {
+                break
+            }
+        }
+        let at_end = pos >= text.len
+        let (cp, width) = if at_end {
+            (0, 0)
+        } else {
+            decode_at(text, pos)
+        }
+        let next_pos = pos + width
+        gen = if gen >= 2000000000 {
+            for i in 0..n {
+                let _ = core::set(mut visited, i, 0 as i32)
+            }
+            1 as i32
+        } else {
+            gen + (1 as i32)
+        }
+        let mut next_len = 0
+        for i in 0..curr_len {
+            let pc = match core::get(curr_pcs, i) {
+                Some(v) => v as i64,
+                None => continue,
+            }
+            let inst = match core::get(re.insts, pc) {
+                Some(v) => v,
+                None => continue,
+            }
+            let base = i * num_slots
+            if inst.op == OP_MATCH {
+                matched = true
+                for s in 0..num_slots {
+                    let v = match core::get(curr_slots, base + s) {
+                        Some(x) => x,
+                        None => -1,
+                    }
+                    let _ = core::set(mut best, s, v)
+                }
+                let _ = core::set(mut best, 1, pos)
+                break
+            }
+            if !at_end && match_consuming(inst, re.items, cp) {
+                for s in 0..num_slots {
+                    let v = match core::get(curr_slots, base + s) {
+                        Some(x) => x,
+                        None => -1,
+                    }
+                    let _ = core::set(mut work, s, v)
+                }
+                next_len = add_thread_caps(re.insts, text, next_pos, pc + 1, num_slots, gen, mut visited, mut ep_tag, mut ep_val, mut work, mut next_pcs, mut next_slots, next_len)
+            }
+        }
+        let tmp_p = curr_pcs
+        curr_pcs = next_pcs
+        next_pcs = tmp_p
+        let tmp_s = curr_slots
+        curr_slots = next_slots
+        next_slots = tmp_s
+        curr_len = next_len
+        if at_end {
+            break
+        }
+        if matched && curr_len == 0 {
+            break
+        }
+        pos = next_pos
+    }
+    if matched {
+        1
+    } else {
+        0
+    }
+}
+
+fn captures_small(mut p: @stack, re: Regex, text: Str, at: i64) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+    let num_groups = re.group_count
+    let num_slots = num_groups * 2
+    pool scratch = StackPool::fixed(36864)
+    let mut best = match scratch.try_alloc_slice[i64](num_slots, -1) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let status = run_captures_slots(mut scratch, re, text, at, mut best)
+    if status < 0 {
+        return Err(RegexPoolFull)
+    }
+    if status == 0 {
+        return Ok(None)
+    }
+    let none_m: Option[Match] = None
+    let mut groups = match p.try_alloc_slice[Option[Match]](num_groups, none_m) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    for g in 0..num_groups {
+        let s = match core::get(best, g * 2) {
+            Some(v) => v,
+            None => -1,
+        }
+        let e = match core::get(best, g * 2 + 1) {
+            Some(v) => v,
+            None => -1,
+        }
+        if s >= 0 && e >= s && e <= text.len {
+            match core::view(text, s, e) {
+                Some(view) => {
+                    let _ = core::set(mut groups, g, Some(Match { start: s, end: e, text: view }))
+                },
+                None => {
+                },
+            }
+        }
+    }
+    Ok(Some(Captures { groups: groups }))
+}
+
+fn captures_medium(mut p: @stack, re: Regex, text: Str, at: i64) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+    let num_groups = re.group_count
+    let num_slots = num_groups * 2
+    pool scratch = StackPool::fixed(200704)
+    let mut best = match scratch.try_alloc_slice[i64](num_slots, -1) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let status = run_captures_slots(mut scratch, re, text, at, mut best)
+    if status < 0 {
+        return Err(RegexPoolFull)
+    }
+    if status == 0 {
+        return Ok(None)
+    }
+    let none_m: Option[Match] = None
+    let mut groups = match p.try_alloc_slice[Option[Match]](num_groups, none_m) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    for g in 0..num_groups {
+        let s = match core::get(best, g * 2) {
+            Some(v) => v,
+            None => -1,
+        }
+        let e = match core::get(best, g * 2 + 1) {
+            Some(v) => v,
+            None => -1,
+        }
+        if s >= 0 && e >= s && e <= text.len {
+            match core::view(text, s, e) {
+                Some(view) => {
+                    let _ = core::set(mut groups, g, Some(Match { start: s, end: e, text: view }))
+                },
+                None => {
+                },
+            }
+        }
+    }
+    Ok(Some(Captures { groups: groups }))
+}
+
+fn captures_large(mut p: @stack, re: Regex, text: Str, at: i64) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+    let num_groups = re.group_count
+    let num_slots = num_groups * 2
+    pool scratch = StackPool::fixed(528384)
+    let mut best = match scratch.try_alloc_slice[i64](num_slots, -1) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let status = run_captures_slots(mut scratch, re, text, at, mut best)
+    if status < 0 {
+        return Err(RegexPoolFull)
+    }
+    if status == 0 {
+        return Ok(None)
+    }
+    let none_m: Option[Match] = None
+    let mut groups = match p.try_alloc_slice[Option[Match]](num_groups, none_m) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    for g in 0..num_groups {
+        let s = match core::get(best, g * 2) {
+            Some(v) => v,
+            None => -1,
+        }
+        let e = match core::get(best, g * 2 + 1) {
+            Some(v) => v,
+            None => -1,
+        }
+        if s >= 0 && e >= s && e <= text.len {
+            match core::view(text, s, e) {
+                Some(view) => {
+                    let _ = core::set(mut groups, g, Some(Match { start: s, end: e, text: view }))
+                },
+                None => {
+                },
+            }
+        }
+    }
+    Ok(Some(Captures { groups: groups }))
+}
+
+fn captures_in_caller_pool(mut p: @stack, re: Regex, text: Str, at: i64) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+    let num_groups = re.group_count
+    let num_slots = num_groups * 2
+    let mut best = match p.try_alloc_slice[i64](num_slots, -1) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let status = run_captures_slots(mut p, re, text, at, mut best)
+    if status < 0 {
+        return Err(RegexPoolFull)
+    }
+    if status == 0 {
+        return Ok(None)
+    }
+    let none_m: Option[Match] = None
+    let mut groups = match p.try_alloc_slice[Option[Match]](num_groups, none_m) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    for g in 0..num_groups {
+        let s = match core::get(best, g * 2) {
+            Some(v) => v,
+            None => -1,
+        }
+        let e = match core::get(best, g * 2 + 1) {
+            Some(v) => v,
+            None => -1,
+        }
+        if s >= 0 && e >= s && e <= text.len {
+            match core::view(text, s, e) {
+                Some(view) => {
+                    let _ = core::set(mut groups, g, Some(Match { start: s, end: e, text: view }))
+                },
+                None => {
+                },
+            }
+        }
+    }
+    Ok(Some(Captures { groups: groups }))
+}
+
+pub fn captures_from(mut p: @stack, re: Regex, text: Str, at: i64) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+    if re.group_count == 1 {
+        let m = match find_from(re, text, at) {
+            Some(v) => v,
+            None => return Ok(None),
+        }
+        let none_m: Option[Match] = None
+        let mut groups = match p.try_alloc_slice[Option[Match]](1, none_m) {
+            Ok(v) => v,
+            Err(_) => return Err(RegexPoolFull),
+        }
+        let _ = core::set(mut groups, 0, Some(m))
+        return Ok(Some(Captures { groups: groups }))
+    }
+    let n = re.insts.len
+    let num_slots = re.group_count * 2
+    let est_bytes = n * (56 + num_slots * 16) + num_slots * 16 + 1024
+    if est_bytes <= 32768 {
+        captures_small(mut p, re, text, at)
+    } else if est_bytes <= 188416 {
+        captures_medium(mut p, re, text, at)
+    } else if est_bytes <= 507904 {
+        captures_large(mut p, re, text, at)
+    } else {
+        captures_in_caller_pool(mut p, re, text, at)
+    }
+}
+
+pub fn captures(mut p: @stack, re: Regex, text: Str) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+    captures_from(mut p, re, text, 0)
+}
+
+pub fn group(caps: Captures, index: i64) -> Option[Match] {
+    match core::get(caps.groups, index) {
+        Some(v) => v,
+        None => None,
+    }
+}
+
+pub fn group_count(caps: Captures) -> i64 {
+    caps.groups.len
+}
+
+impl Captures {
+    pub fn group(self, index: i64) -> Option[Match] {
+        group(self, index)
+    }
+
+    pub fn group_count(self) -> i64 {
+        group_count(self)
+    }
+}
+
+// ---------- Replacement & Splitting ----------
+// Parse a $ reference starting after '$'. Returns (kind, group_idx, next_pos):
+// kind == 0 -> literal '$' (e.g. $$ or bare $)
+// kind == 1 -> capture group index
+fn parse_repl_dollar(repl: Str, after_dollar: i64) -> (i64, i64, i64) {
+    if after_dollar >= repl.len {
+        return (0, 0, after_dollar)
+    }
+    let b = core::octet(repl, after_dollar)
+    if b == 36 {
+        return (0, 0, after_dollar + 1)
+    }
+    if is_ascii_digit(b) {
+        return (1, b - 48, after_dollar + 1)
+    }
+    if b == 123 {
+        // '${n}'
+        let mut i = after_dollar + 1
+        let mut val = 0
+        let mut digits = 0
+        while i < repl.len {
+            let c = core::octet(repl, i)
+            if c == 125 {
+                if digits > 0 {
+                    return (1, val, i + 1)
+                }
+                break
+            }
+            if !is_ascii_digit(c) {
+                break
+            }
+            if val < 1000000 {
+                val = val * 10 + (c - 48)
+            }
+            digits += 1
+            i += 1
+        }
+    }
+    (0, 0, after_dollar)
+}
+
+fn expanded_repl_len(repl: Str, caps: Captures) -> i64 {
+    let mut total = 0
+    let mut i = 0
+    while i < repl.len {
+        let b = core::octet(repl, i)
+        if b == 36 {
+            let (kind, idx, next) = parse_repl_dollar(repl, i + 1)
+            if kind == 0 {
+                total += 1
+            } else {
+                match caps.group(idx) {
+                    Some(m) => {
+                        total += m.text.len
+                    },
+                    None => {
+                    },
+                }
+            }
+            i = next
+        } else {
+            total += 1
+            i += 1
+        }
+    }
+    total
+}
+
+fn copy_str_into(mut dst: Bytes, at: i64, s: Str) -> i64 {
+    for i in 0..s.len {
+        let _ = core::set(mut dst, at + i, core::octet(s, i) as u8)
+    }
+    at + s.len
+}
+
+fn replace_impl(mut p: @stack, re: Regex, text: Str, replacement: Str, all: bool) -> Result[Str, RegexError] @p ! Alloc(p) {
+    // Pass 1: measure total output length using a local scratch pool for Captures.
+    let mut total_len = 0
+    let mut last_end = 0
+    let mut search_at = 0
+    let mut any_match = false
+    while true {
+        pool cap_tmp = StackPool::fixed(12288)
+        let cap_opt = match captures_from(mut cap_tmp, re, text, search_at) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        }
+        let caps = match cap_opt {
+            Some(v) => v,
+            None => break,
+        }
+        let m = match caps.group(0) {
+            Some(v) => v,
+            None => break,
+        }
+        any_match = true
+        let prefix_len = m.start - last_end
+        let rlen = expanded_repl_len(replacement, caps)
+        if prefix_len > i64::MAX - total_len || rlen > i64::MAX - (total_len + prefix_len) {
+            return Err(RegexPoolFull)
+        }
+        total_len += prefix_len + rlen
+        last_end = m.end
+        if !all {
+            break
+        }
+        if m.end == m.start {
+            if m.end >= text.len {
+                break
+            }
+            search_at = next_char_pos(text, m.end)
+        } else {
+            search_at = m.end
+        }
+    }
+    let tail_len = text.len - last_end
+    if tail_len > i64::MAX - total_len {
+        return Err(RegexPoolFull)
+    }
+    total_len += tail_len
+    if !any_match {
+        // Copy text into caller's pool so returned Str is owned by p.
+        if text.len == 0 {
+            return Ok("")
+        }
+        let mut out = match Bytes::try_alloc(mut p, text.len, 0) {
+            Ok(v) => v,
+            Err(_) => return Err(RegexPoolFull),
+        }
+        let _ = copy_str_into(mut out, 0, text)
+        return match Bytes::into_str(move out) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(RegexPoolFull),
+        }
+    }
+    if total_len == 0 {
+        return Ok("")
+    }
+    let mut out = match Bytes::try_alloc(mut p, total_len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    // Pass 2: materialize output bytes into caller's pool.
+    let mut pos = 0
+    last_end = 0
+    search_at = 0
+    while true {
+        pool cap_tmp = StackPool::fixed(12288)
+        let cap_opt = match captures_from(mut cap_tmp, re, text, search_at) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        }
+        let caps = match cap_opt {
+            Some(v) => v,
+            None => break,
+        }
+        let m = match caps.group(0) {
+            Some(v) => v,
+            None => break,
+        }
+        for i in last_end..m.start {
+            let _ = core::set(mut out, pos, core::octet(text, i) as u8)
+            pos += 1
+        }
+        let mut ri = 0
+        while ri < replacement.len {
+            let rb = core::octet(replacement, ri)
+            if rb == 36 {
+                let (rkind, ridx, rnext) = parse_repl_dollar(replacement, ri + 1)
+                if rkind == 0 {
+                    let _ = core::set(mut out, pos, 36 as u8)
+                    pos += 1
+                } else {
+                    match caps.group(ridx) {
+                        Some(gm) => {
+                            for j in 0..gm.text.len {
+                                let _ = core::set(mut out, pos, core::octet(gm.text, j) as u8)
+                                pos += 1
+                            }
+                        },
+                        None => {
+                        },
+                    }
+                }
+                ri = rnext
+            } else {
+                let _ = core::set(mut out, pos, rb as u8)
+                pos += 1
+                ri += 1
+            }
+        }
+        last_end = m.end
+        if !all {
+            break
+        }
+        if m.end == m.start {
+            if m.end >= text.len {
+                break
+            }
+            search_at = next_char_pos(text, m.end)
+        } else {
+            search_at = m.end
+        }
+    }
+    for i in last_end..text.len {
+        let _ = core::set(mut out, pos, core::octet(text, i) as u8)
+        pos += 1
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(RegexPoolFull),
+    }
+}
+
+pub fn replace(mut p: @stack, re: Regex, text: Str, replacement: Str) -> Result[Str, RegexError] @p ! Alloc(p) {
+    replace_impl(mut p, re, text, replacement, false)
+}
+
+pub fn replace_all(mut p: @stack, re: Regex, text: Str, replacement: Str) -> Result[Str, RegexError] @p ! Alloc(p) {
+    replace_impl(mut p, re, text, replacement, true)
+}
+
+pub fn split(mut p: @stack, re: Regex, text: Str) -> Result[Slice[Str], RegexError] @p ! Alloc(p) {
+    // Pass 1: count output slices.
+    let mut count = 0
+    let mut search_at = 0
+    while true {
+        let m = match find_from(re, text, search_at) {
+            Some(v) => v,
+            None => {
+                count += 1
+                break
+            },
+        }
+        count += 1
+        if m.end == m.start {
+            if m.end >= text.len {
+                count += 1
+                break
+            }
+            search_at = next_char_pos(text, m.end)
+        } else {
+            search_at = m.end
+        }
+    }
+    let mut parts = match p.try_alloc_slice[Str](count, "") {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    // Pass 2: fill slice views borrowing `text`.
+    let mut idx = 0
+    let mut last_end = 0
+    search_at = 0
+    while true {
+        let m = match find_from(re, text, search_at) {
+            Some(v) => v,
+            None => {
+                let tail = match core::view(text, last_end, text.len) {
+                    Some(v) => v,
+                    None => "",
+                }
+                let _ = core::set(mut parts, idx, tail)
+                break
+            },
+        }
+        let piece = match core::view(text, last_end, m.start) {
+            Some(v) => v,
+            None => "",
+        }
+        let _ = core::set(mut parts, idx, piece)
+        idx += 1
+        last_end = m.end
+        if m.end == m.start {
+            if m.end >= text.len {
+                let tail = match core::view(text, last_end, text.len) {
+                    Some(v) => v,
+                    None => "",
+                }
+                let _ = core::set(mut parts, idx, tail)
+                break
+            }
+            search_at = next_char_pos(text, m.end)
+        } else {
+            search_at = m.end
+        }
+    }
+    Ok(parts)
+}
+
+impl Regex {
+    pub fn is_match(self, text: Str) -> bool {
+        is_match(self, text)
+    }
+
+    pub fn find(self, text: Str) -> Option[Match] {
+        find(self, text)
+    }
+
+    pub fn find_from(self, text: Str, at: i64) -> Option[Match] {
+        find_from(self, text, at)
+    }
+
+    pub fn find_all(self, mut p: @stack, text: Str) -> Result[Slice[Match], RegexError] @p ! Alloc(p) {
+        find_all(mut p, self, text)
+    }
+
+    pub fn captures(self, mut p: @stack, text: Str) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+        captures(mut p, self, text)
+    }
+
+    pub fn captures_from(self, mut p: @stack, text: Str, at: i64) -> Result[Option[Captures], RegexError] @p ! Alloc(p) {
+        captures_from(mut p, self, text, at)
+    }
+
+    pub fn replace(self, mut p: @stack, text: Str, replacement: Str) -> Result[Str, RegexError] @p ! Alloc(p) {
+        replace(mut p, self, text, replacement)
+    }
+
+    pub fn replace_all(self, mut p: @stack, text: Str, replacement: Str) -> Result[Str, RegexError] @p ! Alloc(p) {
+        replace_all(mut p, self, text, replacement)
+    }
+
+    pub fn split(self, mut p: @stack, text: Str) -> Result[Slice[Str], RegexError] @p ! Alloc(p) {
+        split(mut p, self, text)
+    }
+
+    pub fn capture_count(self) -> i64 {
+        self.group_count
+    }
+}
+
+// ---------- Engine 4: Single-Pass Multi-Pattern RegexSet ----------
+pub fn compile_set_with(mut p: @stack, patterns: Slice[Str], opts: Options) -> Result[RegexSet, RegexError] @p ! Alloc(p) {
+    let k = patterns.len
+    if k == 0 {
+        let empty_i: Slice[Inst] = []
+        let empty_c: Slice[ClassItem] = []
+        return Ok(RegexSet { insts: empty_i, items: empty_c, pattern_count: 0 })
+    }
+    let max_prog = clamp_program_size(opts.max_program_size)
+    let max_depth = clamp_nesting_depth(opts.max_nesting_depth)
+    if max_prog == 0 || k > max_prog {
+        return Err(ProgramTooLarge)
+    }
+    let init_flags = opts_to_flags(opts)
+    // Pass 1: measure all patterns in a single unified NFA program.
+    // Dispatch chain has (k - 1) OP_SPLIT instructions at indices 0..(k - 1).
+    let dispatch_len = k - 1
+    let mut total_insts = dispatch_len
+    let mut peak_insts = dispatch_len
+    let mut total_items = 0
+    let mut peak_items = 0
+    let mut no_insts: Slice[Inst] = []
+    let mut no_items: Slice[ClassItem] = []
+    for i in 0..k {
+        let pat = match core::get(patterns, i) {
+            Some(v) => v,
+            None => "",
+        }
+        let mut c1 = CompileState { pattern: pat, pos: 0, flags: init_flags, depth: 0, max_program_size: max_prog, max_nesting_depth: max_depth, emit: false, record_saves: false, inst_len: total_insts, peak_inst_len: peak_insts, item_len: total_items, peak_item_len: peak_items, next_group: 1, err: ERR_NONE }
+        parse_alt(mut c1, mut no_insts, mut no_items)
+        if c1.err == ERR_NONE && c1.pos != pat.len {
+            fail(mut c1, ERR_SYNTAX)
+        }
+        if c1.err == ERR_NONE {
+            let _ = push_inst(mut c1, mut no_insts, Inst { op: OP_MATCH, a: i, b: 0, c: 0 })
+        }
+        if c1.err != ERR_NONE {
+            return Err(code_to_error(c1.err))
+        }
+        total_insts = c1.inst_len
+        peak_insts = c1.peak_inst_len
+        total_items = c1.item_len
+        peak_items = c1.peak_item_len
+    }
+    // Pass 2: allocate unified program in caller's pool and emit.
+    let mut insts = match p.try_alloc_slice[Inst](peak_insts, empty_inst()) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let mut items = if peak_items == 0 {
+        let empty: Slice[ClassItem] = []
+        empty
+    } else {
+        match p.try_alloc_slice[ClassItem](peak_items, empty_class_item()) {
+            Ok(v) => v,
+            Err(_) => return Err(RegexPoolFull),
+        }
+    }
+    let mut cur_inst = dispatch_len
+    let mut cur_item = 0
+    for i in 0..k {
+        let pat = match core::get(patterns, i) {
+            Some(v) => v,
+            None => "",
+        }
+        let start_pc = cur_inst
+        if k > 1 {
+            if i < k - 2 {
+                let _ = core::set(mut insts, i, Inst { op: OP_SPLIT, a: start_pc, b: i + 1, c: 0 })
+            } else if i == k - 2 {
+                // Temporarily store start_pc in a; b will be patched on i == k - 1.
+                let _ = core::set(mut insts, i, Inst { op: OP_SPLIT, a: start_pc, b: 0, c: 0 })
+            } else {
+                let prev = match core::get(insts, k - 2) {
+                    Some(v) => v,
+                    None => empty_inst(),
+                }
+                let _ = core::set(mut insts, k - 2, Inst { op: OP_SPLIT, a: prev.a, b: start_pc, c: 0 })
+            }
+        }
+        let mut c2 = CompileState { pattern: pat, pos: 0, flags: init_flags, depth: 0, max_program_size: peak_insts, max_nesting_depth: max_depth, emit: true, record_saves: false, inst_len: cur_inst, peak_inst_len: peak_insts, item_len: cur_item, peak_item_len: peak_items, next_group: 1, err: ERR_NONE }
+        parse_alt(mut c2, mut insts, mut items)
+        if c2.err == ERR_NONE {
+            let _ = push_inst(mut c2, mut insts, Inst { op: OP_MATCH, a: i, b: 0, c: 0 })
+        }
+        if c2.err != ERR_NONE {
+            return Err(code_to_error(c2.err))
+        }
+        cur_inst = c2.inst_len
+        cur_item = c2.item_len
+    }
+    Ok(RegexSet { insts: insts, items: items, pattern_count: k })
+}
+
+pub fn compile_set(mut p: @stack, patterns: Slice[Str]) -> Result[RegexSet, RegexError] @p ! Alloc(p) {
+    compile_set_with(mut p, patterns, default_options())
+}
+
+fn add_thread_set(insts: Slice[Inst], text: Str, pos: i64, start_pc: i64, gen: i32, mut visited: Slice[i32], mut stack: Slice[u16], mut list: Slice[u16], list_len: i64, mut hits: Slice[bool], hit_count: i64) -> (i64, i64) {
+    let _ = core::set(mut stack, 0, start_pc as u16)
+    let mut sp = 1
+    let mut out_len = list_len
+    let mut hc = hit_count
+    while sp > 0 {
+        sp -= 1
+        let pc = match core::get(stack, sp) {
+            Some(v) => v as i64,
+            None => continue,
+        }
+        let seen = match core::get(visited, pc) {
+            Some(v) => v == gen,
+            None => true,
+        }
+        if seen {
+            continue
+        }
+        let _ = core::set(mut visited, pc, gen)
+        let inst = match core::get(insts, pc) {
+            Some(v) => v,
+            None => continue,
+        }
+        if inst.op == OP_MATCH {
+            let id = inst.a
+            let already = match core::get(hits, id) {
+                Some(v) => v,
+                None => true,
+            }
+            if !already {
+                let _ = core::set(mut hits, id, true)
+                hc += 1
+            }
+        } else if inst.op == OP_JMP {
+            let _ = core::set(mut stack, sp, inst.a as u16)
+            sp += 1
+        } else if inst.op == OP_SPLIT {
+            let _ = core::set(mut stack, sp, inst.b as u16)
+            sp += 1
+            let _ = core::set(mut stack, sp, inst.a as u16)
+            sp += 1
+        } else if inst.op == OP_SAVE {
+            let _ = core::set(mut stack, sp, (pc + 1) as u16)
+            sp += 1
+        } else if inst.op == OP_ASSERT {
+            if eval_assert(inst.a, text, pos) {
+                let _ = core::set(mut stack, sp, (pc + 1) as u16)
+                sp += 1
+            }
+        } else {
+            let _ = core::set(mut list, out_len, pc as u16)
+            out_len += 1
+        }
+    }
+    (out_len, hc)
+}
+
+fn run_set_in(mut scratch: @stack, set: RegexSet, text: Str, mut hits: Slice[bool]) -> i64 ! Alloc(scratch) {
+    let k = set.pattern_count
+    let n = set.insts.len
+    if k <= 0 || n <= 0 {
+        return 0
+    }
+    let mut curr = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut next = match scratch.try_alloc_slice[u16](n, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut stack = match scratch.try_alloc_slice[u16](2 * n + 4, 0 as u16) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut visited = match scratch.try_alloc_slice[i32](n, 0 as i32) {
+        Ok(v) => v,
+        Err(_) => return -1,
+    }
+    let mut curr_len = 0
+    let mut hit_count = 0
+    let mut gen: i32 = 1
+    let mut pos = 0
+    while true {
+        let (cl, hc) = add_thread_set(set.insts, text, pos, 0, gen, mut visited, mut stack, mut curr, curr_len, mut hits, hit_count)
+        curr_len = cl
+        hit_count = hc
+        if hit_count >= k || pos >= text.len {
+            break
+        }
+        let (cp, width) = decode_at(text, pos)
+        let next_pos = pos + width
+        gen = if gen >= 2000000000 {
+            for i in 0..n {
+                let _ = core::set(mut visited, i, 0 as i32)
+            }
+            1 as i32
+        } else {
+            gen + (1 as i32)
+        }
+        let mut next_len = 0
+        for i in 0..curr_len {
+            let pc = match core::get(curr, i) {
+                Some(v) => v as i64,
+                None => continue,
+            }
+            let inst = match core::get(set.insts, pc) {
+                Some(v) => v,
+                None => continue,
+            }
+            if match_consuming(inst, set.items, cp) {
+                let (nl, nhc) = add_thread_set(set.insts, text, next_pos, pc + 1, gen, mut visited, mut stack, mut next, next_len, mut hits, hit_count)
+                next_len = nl
+                hit_count = nhc
+                if hit_count >= k {
+                    break
+                }
+            }
+        }
+        if hit_count >= k {
+            break
+        }
+        let tmp = curr
+        curr = next
+        next = tmp
+        curr_len = next_len
+        pos = next_pos
+    }
+    hit_count
+}
+
+fn matches_small(mut p: @stack, set: RegexSet, text: Str) -> Result[Slice[i64], RegexError] @p ! Alloc(p) {
+    let k = set.pattern_count
+    pool scratch = StackPool::fixed(16384)
+    let mut hits = match scratch.try_alloc_slice[bool](k, false) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let hit_count = run_set_in(mut scratch, set, text, mut hits)
+    if hit_count < 0 {
+        return Err(RegexPoolFull)
+    }
+    if hit_count == 0 {
+        let empty: Slice[i64] = []
+        return Ok(empty)
+    }
+    let mut out = match p.try_alloc_slice[i64](hit_count, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let mut idx = 0
+    for i in 0..k {
+        let matched = match core::get(hits, i) {
+            Some(v) => v,
+            None => false,
+        }
+        if matched {
+            let _ = core::set(mut out, idx, i)
+            idx += 1
+        }
+    }
+    Ok(out)
+}
+
+fn matches_medium(mut p: @stack, set: RegexSet, text: Str) -> Result[Slice[i64], RegexError] @p ! Alloc(p) {
+    let k = set.pattern_count
+    pool scratch = StackPool::fixed(57344)
+    let mut hits = match scratch.try_alloc_slice[bool](k, false) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let hit_count = run_set_in(mut scratch, set, text, mut hits)
+    if hit_count < 0 {
+        return Err(RegexPoolFull)
+    }
+    if hit_count == 0 {
+        let empty: Slice[i64] = []
+        return Ok(empty)
+    }
+    let mut out = match p.try_alloc_slice[i64](hit_count, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let mut idx = 0
+    for i in 0..k {
+        let matched = match core::get(hits, i) {
+            Some(v) => v,
+            None => false,
+        }
+        if matched {
+            let _ = core::set(mut out, idx, i)
+            idx += 1
+        }
+    }
+    Ok(out)
+}
+
+fn matches_large(mut p: @stack, set: RegexSet, text: Str) -> Result[Slice[i64], RegexError] @p ! Alloc(p) {
+    let k = set.pattern_count
+    pool scratch = StackPool::fixed(212992)
+    let mut hits = match scratch.try_alloc_slice[bool](k, false) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let hit_count = run_set_in(mut scratch, set, text, mut hits)
+    if hit_count < 0 {
+        return Err(RegexPoolFull)
+    }
+    if hit_count == 0 {
+        let empty: Slice[i64] = []
+        return Ok(empty)
+    }
+    let mut out = match p.try_alloc_slice[i64](hit_count, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let mut idx = 0
+    for i in 0..k {
+        let matched = match core::get(hits, i) {
+            Some(v) => v,
+            None => false,
+        }
+        if matched {
+            let _ = core::set(mut out, idx, i)
+            idx += 1
+        }
+    }
+    Ok(out)
+}
+
+fn matches_xlarge(mut p: @stack, set: RegexSet, text: Str) -> Result[Slice[i64], RegexError] @p ! Alloc(p) {
+    let k = set.pattern_count
+    pool scratch = StackPool::fixed(425984)
+    let mut hits = match scratch.try_alloc_slice[bool](k, false) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let hit_count = run_set_in(mut scratch, set, text, mut hits)
+    if hit_count < 0 {
+        return Err(RegexPoolFull)
+    }
+    if hit_count == 0 {
+        let empty: Slice[i64] = []
+        return Ok(empty)
+    }
+    let mut out = match p.try_alloc_slice[i64](hit_count, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(RegexPoolFull),
+    }
+    let mut idx = 0
+    for i in 0..k {
+        let matched = match core::get(hits, i) {
+            Some(v) => v,
+            None => false,
+        }
+        if matched {
+            let _ = core::set(mut out, idx, i)
+            idx += 1
+        }
+    }
+    Ok(out)
+}
+
+pub fn matches(mut p: @stack, set: RegexSet, text: Str) -> Result[Slice[i64], RegexError] @p ! Alloc(p) {
+    let k = set.pattern_count
+    let n = set.insts.len
+    if k <= 0 || n <= 0 {
+        let empty: Slice[i64] = []
+        return Ok(empty)
+    }
+    if n <= 256 {
+        matches_small(mut p, set, text)
+    } else if n <= 1024 {
+        matches_medium(mut p, set, text)
+    } else if n <= 4096 {
+        matches_large(mut p, set, text)
+    } else {
+        matches_xlarge(mut p, set, text)
+    }
+}
+
+pub fn set_is_match(set: RegexSet, text: Str) -> bool {
+    if set.pattern_count == 0 || set.insts.len == 0 {
+        return false
+    }
+    let re = Regex { insts: set.insts, items: set.items, group_count: 1, anchored_start: false, first_byte: -1, first_byte_alt: -1 }
+    is_match(re, text)
+}
+
+impl RegexSet {
+    pub fn len(self) -> i64 {
+        self.pattern_count
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.pattern_count == 0
+    }
+
+    pub fn is_match(self, text: Str) -> bool {
+        set_is_match(self, text)
+    }
+
+    pub fn matches(self, mut p: @stack, text: Str) -> Result[Slice[i64], RegexError] @p ! Alloc(p) {
+        matches(mut p, self, text)
+    }
+}
+
+// ---------- Unit Tests ----------
+fn unwrap_re(mut p: @stack, pattern: Str) -> Regex @p ! Alloc(p) {
+    match compile(mut p, pattern) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            let ei: Slice[Inst] = []
+            let ec: Slice[ClassItem] = []
+            Regex { insts: ei, items: ec, group_count: 1, anchored_start: false, first_byte: -1, first_byte_alt: -1 }
+        },
+    }
+}
+
+@test
+fn literals_classes_and_escapes() {
+    pool p = StackPool::fixed(32768)
+    let r1 = unwrap_re(mut p, "hello")
+    assert(is_match(r1, "say hello world"))
+    assert(!is_match(r1, "say HELLO world"))
+    let m1 = match find(r1, "say hello world") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            Match { start: 0, end: 0, text: "" }
+        },
+    }
+    assert_eq(m1.start, 4)
+    assert_eq(m1.end, 9)
+    assert(m1.text.eq("hello"))
+    assert_eq(m1.len(), 5)
+    assert(!m1.is_empty())
+    // Character classes, negation, escapes
+    let r_cls = unwrap_re(mut p, "[a-z0-9_]+")
+    assert(match find(r_cls, "---abc_123---") {
+        Some(m) => m.start == 3 && m.end == 10 && m.text.eq("abc_123"),
+        None => false,
+    })
+    let r_neg = unwrap_re(mut p, "[^0-9]+")
+    assert(match find(r_neg, "123abc456") {
+        Some(m) => m.text.eq("abc"),
+        None => false,
+    })
+    let r_esc = unwrap_re(mut p, "\\d+-\\w+\\s+\\D\\W\\S")
+    assert(is_match(r_esc, "42-foo  a!x"))
+    assert(!is_match(r_esc, "42-foo  1!x"))
+    let r_hex = unwrap_re(mut p, "\\x41\\n\\r\\t\\u{00E9}\\u{1F41F}")
+    assert(is_match(r_hex, "A\n\r\té🐟"))
+    let r_brk = unwrap_re(mut p, "[]a-]+")
+    assert(match find(r_brk, "x]-a]y") {
+        Some(m) => m.text.eq("]-a]"),
+        None => false,
+    })
+}
+
+@test
+fn quantifiers_greedy_lazy_and_bounded() {
+    pool p = StackPool::fixed(32768)
+    let greedy = unwrap_re(mut p, "<.+>")
+    assert(match find(greedy, "<a><b>") {
+        Some(m) => m.text.eq("<a><b>"),
+        None => false,
+    })
+    let lazy = unwrap_re(mut p, "<.+?>")
+    assert(match find(lazy, "<a><b>") {
+        Some(m) => m.text.eq("<a>"),
+        None => false,
+    })
+    let star_lazy = unwrap_re(mut p, "a*?b")
+    assert(match find(star_lazy, "aaab") {
+        Some(m) => m.start == 0 && m.end == 4,
+        None => false,
+    })
+    let opt_lazy = unwrap_re(mut p, "a??")
+    assert(match find(opt_lazy, "aaa") {
+        Some(m) => m.start == 0 && m.end == 0 && m.is_empty(),
+        None => false,
+    })
+    let exact = unwrap_re(mut p, "a{3}")
+    assert(!is_match(exact, "aa"))
+    assert(match find(exact, "aaaa") {
+        Some(m) => m.start == 0 && m.end == 3,
+        None => false,
+    })
+    let at_least = unwrap_re(mut p, "a{2,}")
+    assert(!is_match(at_least, "a"))
+    assert(match find(at_least, "baaaa!") {
+        Some(m) => m.text.eq("aaaa"),
+        None => false,
+    })
+    let range_g = unwrap_re(mut p, "a{2,4}")
+    assert(match find(range_g, "aaaaa") {
+        Some(m) => m.text.eq("aaaa"),
+        None => false,
+    })
+    let range_l = unwrap_re(mut p, "a{2,4}?")
+    assert(match find(range_l, "aaaaa") {
+        Some(m) => m.text.eq("aa"),
+        None => false,
+    })
+    let zero_rep = unwrap_re(mut p, "x(ab){0}y")
+    assert(is_match(zero_rep, "xy"))
+    assert(!is_match(zero_rep, "xaby"))
+}
+
+@test
+fn anchors_flags_and_unicode_categories() {
+    pool p = StackPool::fixed(32768)
+    let r_anc = unwrap_re(mut p, "^foo$")
+    assert(is_match(r_anc, "foo"))
+    assert(!is_match(r_anc, "bar\nfoo"))
+    let r_ml = unwrap_re(mut p, "(?m)^foo$")
+    assert(is_match(r_ml, "bar\nfoo\nbaz"))
+    let r_az = unwrap_re(mut p, "(?m)\\Afoo\\z")
+    assert(is_match(r_az, "foo"))
+    assert(!is_match(r_az, "bar\nfoo"))
+    let r_wb = unwrap_re(mut p, "\\bcat\\b")
+    assert(is_match(r_wb, "the cat sat"))
+    assert(!is_match(r_wb, "concatenate"))
+    let r_nwb = unwrap_re(mut p, "\\Bcat\\B")
+    assert(is_match(r_nwb, "concatenate"))
+    assert(!is_match(r_nwb, "the cat sat"))
+    // Inline flags (?i), (?-i), (?s), scoped (?i:...)
+    let r_ci = unwrap_re(mut p, "(?i)heLLo (?-i)World")
+    assert(is_match(r_ci, "HELLO World"))
+    assert(!is_match(r_ci, "HELLO world"))
+    let r_scoped = unwrap_re(mut p, "(?i:abc)def")
+    assert(is_match(r_scoped, "AbCdef"))
+    assert(!is_match(r_scoped, "AbCDEF"))
+    let r_dot_no = unwrap_re(mut p, "a.b")
+    assert(!is_match(r_dot_no, "a\nb"))
+    let r_dot_s = unwrap_re(mut p, "(?s)a.b")
+    assert(is_match(r_dot_s, "a\nb"))
+    let r_u_ci = unwrap_re(mut p, "(?i)éσ")
+    assert(is_match(r_u_ci, "ÉΣ"))
+    // Unicode general categories via std::unicode
+    let r_letter = unwrap_re(mut p, "\\p{L}+")
+    assert(match find(r_letter, "123猫αβ456") {
+        Some(m) => m.text.eq("猫αβ"),
+        None => false,
+    })
+    let r_nd = unwrap_re(mut p, "\\p{Nd}+")
+    assert(match find(r_nd, "½Ⅳ٠١٢34") {
+        Some(m) => m.text.eq("٠١٢34"),
+        None => false,
+    })
+    let r_zs = unwrap_re(mut p, "\\p{Zs}+")
+    assert(!is_match(r_zs, "\t\n\r"))
+    assert(match find(r_zs, "a 　b") {
+        Some(m) => m.start == 1 && m.end == 6,
+        None => false,
+    })
+    let r_not_nd = unwrap_re(mut p, "\\P{Nd}+")
+    assert(match find(r_not_nd, "123abc456") {
+        Some(m) => m.text.eq("abc"),
+        None => false,
+    })
+}
+
+@test
+fn captures_replace_split_and_empty_progression() {
+    pool p = StackPool::fixed(65536)
+    let r_date = unwrap_re(mut p, "(\\d{4})-(\\d{2})-(\\d{2})")
+    let caps = match captures(mut p, r_date, "date: 2026-12-25!") {
+        Ok(opt) => match opt {
+            Some(c) => c,
+            None => {
+                assert(false)
+                Captures { groups: [] }
+            },
+        },
+        Err(_) => {
+            assert(false)
+            Captures { groups: [] }
+        },
+    }
+    assert_eq(caps.group_count(), 4)
+    assert(match caps.group(0) {
+        Some(m) => m.text.eq("2026-12-25"),
+        None => false,
+    })
+    assert(match caps.group(1) {
+        Some(m) => m.text.eq("2026"),
+        None => false,
+    })
+    assert(match caps.group(2) {
+        Some(m) => m.text.eq("12"),
+        None => false,
+    })
+    assert(match caps.group(3) {
+        Some(m) => m.text.eq("25"),
+        None => false,
+    })
+    assert(match caps.group(4) {
+        None => true,
+        Some(_) => false,
+    })
+    // Non-capturing group + optional unmatched group
+    let r_opt = unwrap_re(mut p, "(?:foo)(bar)?(baz)")
+    let c2 = match captures(mut p, r_opt, "foobaz") {
+        Ok(opt) => match opt {
+            Some(c) => c,
+            None => {
+                assert(false)
+                Captures { groups: [] }
+            },
+        },
+        Err(_) => {
+            assert(false)
+            Captures { groups: [] }
+        },
+    }
+    assert_eq(c2.group_count(), 3)
+    assert(match c2.group(1) {
+        None => true,
+        Some(_) => false,
+    })
+    assert(match c2.group(2) {
+        Some(m) => m.text.eq("baz"),
+        None => false,
+    })
+    // replace and replace_all with $0, $1..$9, ${n}, $$
+    assert(match replace(mut p, r_date, "a 2026-12-25 b 2027-01-02", "${3}/${2}/$1 ($$0=$0)") {
+        Ok(s) => s.eq("a 25/12/2026 ($0=2026-12-25) b 2027-01-02"),
+        Err(_) => false,
+    })
+    assert(match replace_all(mut p, r_date, "2026-12-25 and 2027-01-02", "$2/$3/$1") {
+        Ok(s) => s.eq("12/25/2026 and 01/02/2027"),
+        Err(_) => false,
+    })
+    // find_all and empty match progression on UTF-8
+    let r_astar = unwrap_re(mut p, "a*")
+    let ms = match find_all(mut p, r_astar, "a猫b") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            []
+        },
+    }
+    assert_eq(ms.len, 4)
+    assert(match core::get(ms, 0) {
+        Some(m) => m.start == 0 && m.end == 1,
+        None => false,
+    })
+    assert(match core::get(ms, 1) {
+        Some(m) => m.start == 1 && m.end == 1,
+        None => false,
+    })
+    assert(match core::get(ms, 2) {
+        Some(m) => m.start == 4 && m.end == 4,
+        None => false,
+    })
+    assert(match core::get(ms, 3) {
+        Some(m) => m.start == 5 && m.end == 5,
+        None => false,
+    })
+    // split
+    let r_sep = unwrap_re(mut p, "[,;]\\s*")
+    let parts = match split(mut p, r_sep, "one, two;  three,") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            []
+        },
+    }
+    assert_eq(parts.len, 4)
+    assert(match core::get(parts, 0) {
+        Some(s) => s.eq("one"),
+        None => false,
+    })
+    assert(match core::get(parts, 1) {
+        Some(s) => s.eq("two"),
+        None => false,
+    })
+    assert(match core::get(parts, 2) {
+        Some(s) => s.eq("three"),
+        None => false,
+    })
+    assert(match core::get(parts, 3) {
+        Some(s) => s.eq(""),
+        None => false,
+    })
+}
+
+@test
+fn regex_set_and_redos_and_errors() {
+    pool p = StackPool::fixed(65536)
+    let pats: Slice[Str] = ["^ERROR:", "\\bwarn\\b", "\\d{3}", "foo.*bar"]
+    let set = match compile_set(mut p, pats) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            RegexSet { insts: [], items: [], pattern_count: 0 }
+        },
+    }
+    assert_eq(set.len(), 4)
+    assert(!set.is_empty())
+    let mset = match matches(mut p, set, "ERROR: code 404 foo---bar") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            []
+        },
+    }
+    assert_eq(mset.len, 3)
+    assert(match core::get(mset, 0) {
+        Some(v) => v == 0,
+        None => false,
+    })
+    assert(match core::get(mset, 1) {
+        Some(v) => v == 2,
+        None => false,
+    })
+    assert(match core::get(mset, 2) {
+        Some(v) => v == 3,
+        None => false,
+    })
+    // Pathological ReDoS patterns run in linear time
+    let r_evil1 = unwrap_re(mut p, "(a+)+b")
+    let r_evil2 = unwrap_re(mut p, "(a|aa)+b")
+    let r_evil3 = unwrap_re(mut p, "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let long_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert(!is_match(r_evil1, long_a))
+    assert(!is_match(r_evil2, long_a))
+    assert(is_match(r_evil3, long_a))
+    // Typed errors with zero-byte pool (never exhausts pool on compile rejection)
+    pool empty = StackPool::fixed(0)
+    assert(match compile(mut empty, "a{1000000}") {
+        Err(ProgramTooLarge) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "(a)\\1") {
+        Err(UnsupportedFeature) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "a(?=b)") {
+        Err(UnsupportedFeature) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "(?<=a)b") {
+        Err(UnsupportedFeature) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "a++") {
+        Err(UnsupportedFeature) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "(unclosed") {
+        Err(SyntaxError) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "[z-a]") {
+        Err(SyntaxError) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "*abc") {
+        Err(SyntaxError) => true,
+        _ => false,
+    })
+    let shallow = Options { case_insensitive: false, multi_line: false, dot_matches_new_line: false, max_program_size: 4096, max_nesting_depth: 3 }
+    assert(match compile_with(mut empty, "((((a))))", shallow) {
+        Err(NestingTooDeep) => true,
+        _ => false,
+    })
+    assert(match compile(mut empty, "hello") {
+        Err(RegexPoolFull) => true,
+        _ => false,
+    })
+}
