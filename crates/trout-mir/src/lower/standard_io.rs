@@ -465,6 +465,7 @@ impl FnLowerer<'_> {
                 | Op::NetMulticastIfV4
                 | Op::NetMulticastIfV6
                 | Op::SecretEq
+                | Op::CompressionBudget
         ) {
             let [handle, val] = args else {
                 return Err(err("runtime integer option op expects (handle, value)"));
@@ -597,6 +598,10 @@ impl FnLowerer<'_> {
                 | Op::TlsMutualRootFile
                 | Op::TlsPrepareListener
                 | Op::TlsAccept
+                | Op::ZstdEncode
+                | Op::ZstdDecode
+                | Op::BrotliEncode
+                | Op::BrotliDecode
                 | Op::SecretGenerate,
                 [p, b, a],
             ) => (b, self.int_expr(&a.expr)?, self.resource_owner(p)?),

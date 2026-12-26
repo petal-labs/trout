@@ -163,6 +163,7 @@ jobs:
         run: |
           cargo test --locked -p trout-llvm --test wasm_codegen --test wasm_link
           cargo test --locked -p trout-cli --test wasm_build --test wasm_run_test --test wasm_differential
+          cargo test --locked -p trout-cli --test std_compress --test std_deflate --test std_json_csv --test std_toml
       - name: Run standalone starter programs with Wasmtime and Node.js
         run: |
           for target in wasm32-wasip1 wasm32-unknown-unknown; do

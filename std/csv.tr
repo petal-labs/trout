@@ -1,0 +1,724 @@
+// RFC 4180 records. Immutable inputs can lend field views; the streaming
+// adapter copies completed fields before reusing its bounded record buffer.
+use std::io
+
+use std::bytes
+
+use std::encoding
+
+pub struct CsvOptions {
+    pub delimiter: u8,
+    pub quote: u8,
+    pub comment: Option[u8],
+    pub trim: bool,
+    pub flexible: bool,
+    pub headers: bool,
+}
+
+pub fn options() -> CsvOptions {
+    CsvOptions { delimiter: 44 as u8, quote: 34 as u8, comment: None, trim: false, flexible: false, headers: false }
+}
+
+pub enum CsvErrorKind {
+    InvalidOptions,
+    MalformedField,
+    UnequalColumns,
+    RowTooLong,
+    InvalidEncoding,
+    CsvPoolFull,
+    CsvIo,
+}
+
+pub struct CsvError {
+    pub kind: CsvErrorKind,
+    pub line: i64,
+    pub column: i64,
+}
+
+fn error(kind: CsvErrorKind, line: i64, col: i64) -> CsvError {
+    CsvError { kind: kind, line: line, column: col }
+}
+
+fn mark[T](src: T, start: i64, at: i64, line: i64, kind: CsvErrorKind) -> CsvError {
+    let mut ln = line
+    let mut col = 1
+    for i in start..at {
+        if core::octet(src, i) == 10 {
+            ln += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    error(kind, ln, col)
+}
+
+fn ascii_mark(c: u8) -> bool {
+    c > 0 && c < 128 && c != 13 && c != 10
+}
+
+fn valid(o: CsvOptions) -> bool {
+    if !ascii_mark(o.delimiter) || !ascii_mark(o.quote) || o.quote == o.delimiter {
+        return false
+    }
+    match o.comment {
+        Some(c) => ascii_mark(c) && c != o.delimiter && c != o.quote,
+        None => true,
+    }
+}
+
+fn comment(o: CsvOptions, c: i64) -> bool {
+    match o.comment {
+        Some(x) => c == (x as i64),
+        None => false,
+    }
+}
+
+fn padding(o: CsvOptions, c: i64) -> bool {
+    o.trim && c != (o.delimiter as i64) && c != (o.quote as i64) && (c == 32 || c == 9)
+}
+
+pub struct CsvRow @p {
+    cells: Slice[Str],
+    names: Slice[Str],
+}
+
+impl CsvRow {
+    pub fn len(self) -> i64 {
+        self.cells.len
+    }
+
+    pub fn get(self, index: i64) -> Option[Str] {
+        core::get(self.cells, index)
+    }
+
+    pub fn field(self, name: Str) -> Option[Str] {
+        for i in 0..self.names.len {
+            let key = core::get(self.names, i)?
+            if key.eq(name) {
+                return self.get(i)
+            }
+        }
+        None
+    }
+
+    pub fn fields(self) -> Slice[Str] {
+        self.cells
+    }
+}
+
+struct Field {
+    start: i64,
+    end: i64,
+    escapes: i64,
+    next: i64,
+    more: bool,
+}
+
+fn scan[T](s: T, at: i64, limit: i64, o: CsvOptions) -> Result[Field, i64] {
+    let mut i = at
+    while i < limit && padding(o, core::octet(s, i)) {
+        i += 1
+    }
+    let q = o.quote as i64
+    let delim = o.delimiter as i64
+    let quoted = i < limit && core::octet(s, i) == q
+    if quoted {
+        i += 1
+    }
+    let start = i
+    let mut end = i
+    let mut escapes = 0
+    if quoted {
+        while true {
+            if i == limit {
+                return Err(i)
+            }
+            let c = core::octet(s, i)
+            i += 1
+            if c == q {
+                if i < limit && core::octet(s, i) == q {
+                    escapes += 1
+                    i += 1
+                } else {
+                    end = i - 1
+                    break
+                }
+            }
+        }
+        while i < limit && padding(o, core::octet(s, i)) {
+            i += 1
+        }
+    } else {
+        while i < limit {
+            let c = core::octet(s, i)
+            if c == delim || c == 10 || c == 13 {
+                break
+            }
+            if c == q {
+                return Err(i)
+            }
+            i += 1
+            if !padding(o, c) {
+                end = i
+            }
+        }
+    }
+    let sep = if i == limit {
+        -1
+    } else {
+        core::octet(s, i)
+    }
+    let more = sep == delim
+    if more || sep == 10 {
+        i += 1
+    } else if sep == 13 {
+        if i + 1 >= limit || core::octet(s, i + 1) != 10 {
+            return Err(i)
+        }
+        i += 2
+    } else if sep >= 0 {
+        return Err(i)
+    }
+    Ok(Field { start: start, end: end, escapes: escapes, next: i, more: more })
+}
+
+fn copy_field[T](mut p: @stack, s: T, f: Field, q: i64, line: i64) -> Result[Str, CsvError] @p ! Alloc(p) {
+    let n = f.end - f.start - f.escapes
+    if n == 0 {
+        return Ok("")
+    }
+    let mut buf = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(error(CsvPoolFull, line, 1)),
+    }
+    let mut j = f.start
+    for i in 0..n {
+        let c = core::octet(s, j)
+        let _ = core::set(mut buf, i, c as u8)
+        j += 1
+        if f.escapes > 0 && c == q {
+            j += 1
+        }
+    }
+    match Bytes::into_str(move buf) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(error(InvalidEncoding, line, 1)),
+    }
+}
+
+struct Record @p {
+    fields: Slice[Str],
+    next: i64,
+}
+
+fn record[T](mut p: @stack, s: T, start: i64, limit: i64, line: i64, borrow: Option[Str], o: CsvOptions, width: i64) -> Result[Record, CsvError] @p ! Alloc(p) {
+    let borrowed = match borrow {
+        Some(_) => true,
+        None => false,
+    }
+    let mut count = 0
+    let mut extra = 0
+    let mut pos = start
+    while true {
+        let f = match scan(s, pos, limit, o) {
+            Ok(v) => v,
+            Err(at) => return Err(mark(s, start, at, line, MalformedField)),
+        }
+        let n = f.end - f.start - f.escapes
+        if (!borrowed || f.escapes > 0) && n > 0 {
+            if n > i64::MAX - extra - layout_of[u8](0) {
+                return Err(error(CsvPoolFull, line, 1))
+            }
+            extra += layout_of[u8](n)
+        }
+        count += 1
+        pos = f.next
+        if !f.more {
+            break
+        }
+    }
+    if width >= 0 && !o.flexible && count != width {
+        return Err(error(UnequalColumns, line, 1))
+    }
+    // The original single-record codec owns the default dialect and its
+    // allocation guarantees. The outer scan supplies its exact record span.
+    match borrow {
+        Some(text) => {
+            if o.delimiter == 44 && o.quote == 34 && !o.trim {
+                let mut end = pos
+                if end > start && core::octet(text, end - 1) == 10 {
+                    end -= 1
+                    if end > start && core::octet(text, end - 1) == 13 {
+                        end -= 1
+                    }
+                }
+                let row = match core::view(text, start, end) {
+                    Some(v) => v,
+                    None => return Err(error(MalformedField, line, 1)),
+                }
+                return match encoding::csv_parse_row(mut p, row) {
+                    Ok(cells) => Ok(Record { fields: cells, next: pos }),
+                    Err(encoding::EncodingPoolFull) => Err(error(CsvPoolFull, line, 1)),
+                    Err(_) => Err(error(MalformedField, line, 1)),
+                }
+            }
+        },
+        None => {
+        },
+    }
+    let available = p.remaining() - extra
+    if available < layout_of[i64](0) || count > (available - layout_of[i64](0)) / 16 {
+        return Err(error(CsvPoolFull, line, 1))
+    }
+    let mut fields = match p.try_alloc_slice[Str](count, "") {
+        Ok(a) => a,
+        Err(_) => return Err(error(CsvPoolFull, line, 1)),
+    }
+    pos = start
+    for i in 0..count {
+        let f = match scan(s, pos, limit, o) {
+            Ok(v) => v,
+            Err(at) => return Err(mark(s, start, at, line, MalformedField)),
+        }
+        let v = match borrow {
+            Some(text) => if f.escapes == 0 {
+                match core::view(text, f.start, f.end) {
+                    Some(part) => part,
+                    None => return Err(error(InvalidEncoding, line, 1)),
+                }
+            } else {
+                copy_field(mut p, s, f, o.quote as i64, line)?
+            },
+            None => copy_field(mut p, s, f, o.quote as i64, line)?,
+        }
+        let _ = core::set(mut fields, i, v)
+        pos = f.next
+    }
+    Ok(Record { fields: fields, next: pos })
+}
+
+pub struct CsvReader @p {
+    source: Str,
+    opts: CsvOptions,
+    pos: i64,
+    line: i64,
+    width: i64,
+    names: Slice[Str],
+}
+
+pub fn reader(mut p: @stack, s: Str, o: CsvOptions) -> Result[CsvReader, CsvError] @p ! Alloc(p) {
+    if !valid(o) {
+        return Err(error(InvalidOptions, 1, 1))
+    }
+    let none: Slice[Str] = []
+    let mut r = CsvReader { source: s, opts: o, pos: 0, line: 1, width: -1, names: none }
+    if o.headers {
+        match r.next(mut p)? {
+            Some(header) => {
+                r.names = header.cells
+            },
+            None => {
+            },
+        }
+    }
+    Ok(r)
+}
+
+impl CsvReader {
+    pub fn next(mut self, mut p: @stack) -> Result[Option[CsvRow], CsvError] @p ! Alloc(p) {
+        let s = self.source
+        while self.pos < s.len && comment(self.opts, core::octet(s, self.pos)) {
+            while self.pos < s.len && core::octet(s, self.pos) != 10 {
+                self.pos += 1
+            }
+            if self.pos < s.len {
+                self.pos += 1
+                self.line += 1
+            }
+        }
+        if self.pos == s.len {
+            return Ok(None)
+        }
+        let rec = record(mut p, s, self.pos, s.len, self.line, Some(s), self.opts, self.width)?
+        for i in self.pos..rec.next {
+            if core::octet(s, i) == 10 {
+                self.line += 1
+            }
+        }
+        self.pos = rec.next
+        if self.width < 0 {
+            self.width = rec.fields.len
+        }
+        Ok(Some(CsvRow { cells: rec.fields, names: self.names }))
+    }
+
+    pub fn headers(self) -> Slice[Str] {
+        self.names
+    }
+}
+
+pub struct CsvStreamReader[R] @p {
+    inner: io::BufReader[R],
+    buffer: Bytes,
+    opts: CsvOptions,
+    line: i64,
+    width: i64,
+    names: Slice[Str],
+    pending: bool,
+    start_line: i64,
+    length: i64,
+}
+
+pub fn stream_reader[R: io::Read](mut p: @stack, move input: io::BufReader[R], move row_buffer: Bytes, o: CsvOptions) -> Result[CsvStreamReader[R], CsvError] @p ! Alloc(p) {
+    if !valid(o) {
+        return Err(error(InvalidOptions, 1, 1))
+    }
+    let none: Slice[Str] = []
+    let mut r = CsvStreamReader { inner: input, buffer: row_buffer, opts: o, line: 1, width: -1, names: none, pending: false, start_line: 1, length: 0 }
+    if o.headers {
+        match r.next(mut p)? {
+            Some(header) => {
+                r.names = header.cells
+            },
+            None => {
+            },
+        }
+    }
+    Ok(r)
+}
+
+impl[R: io::Read] CsvStreamReader[R] {
+    fn load(mut self) -> Result[bool, CsvError] {
+        let mut b = self.buffer
+        while true {
+            let start = self.line
+            let mut col = 1
+            let mut used = 0
+            let mut drop_comment = false
+            let mut seen = false
+            let mut pending_cr = false
+            let mut over = false
+            let mut too_long = error(RowTooLong, start, 1)
+            // 0 = field start, 1 = quoted, 2 = possible closing quote, 3 = unquoted.
+            let mut state = 0
+            while true {
+                let c = match self.inner.next_byte() {
+                    Ok(Some(v)) => v as i64,
+                    Ok(None) => -1,
+                    Err(_) => return Err(error(CsvIo, self.line, col)),
+                }
+                if !seen && comment(self.opts, c) {
+                    drop_comment = true
+                }
+                if c < 0 && !seen {
+                    return Ok(false)
+                }
+                seen = true
+                if drop_comment {
+                    if c < 0 {
+                        return Ok(false)
+                    }
+                    if c == 10 {
+                        self.line += 1
+                        break
+                    }
+                    continue
+                }
+                if c == 10 && state != 1 {
+                    self.line += 1
+                    break
+                }
+                if pending_cr {
+                    if !over && used == b.len {
+                        over = true
+                        too_long = error(RowTooLong, self.line, col - 1)
+                    }
+                    if !over {
+                        let _ = core::set(mut b, used, 13 as u8)
+                        used += 1
+                    }
+                    pending_cr = false
+                }
+                if c < 0 {
+                    break
+                }
+                if c == 13 && state != 1 {
+                    pending_cr = true
+                    col += 1
+                    continue
+                }
+                if !over && used == b.len {
+                    over = true
+                    too_long = error(RowTooLong, self.line, col)
+                }
+                if !over {
+                    let _ = core::set(mut b, used, c as u8)
+                    used += 1
+                }
+                if state == 1 {
+                    if c == (self.opts.quote as i64) {
+                        state = 2
+                    }
+                } else if (state == 0 || state == 2) && c == (self.opts.quote as i64) {
+                    state = 1
+                } else if c == (self.opts.delimiter as i64) {
+                    state = 0
+                } else if state != 0 || !padding(self.opts, c) {
+                    state = 3
+                }
+                if c == 10 {
+                    self.line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+            }
+            if !drop_comment {
+                if over {
+                    return Err(too_long)
+                }
+                self.start_line = start
+                self.length = used
+                self.pending = true
+                return Ok(true)
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn next(mut self, mut p: @stack) -> Result[Option[CsvRow], CsvError] @p ! Alloc(p) {
+        if !self.pending && !self.load()? {
+            return Ok(None)
+        }
+        let data = match core::view(self.buffer, 0, self.length) {
+            Some(v) => v,
+            None => return Err(error(CsvIo, self.start_line, 1)),
+        }
+        let mut utf8 = 0
+        while utf8 < data.len {
+            match bytes::next_codepoint(data, utf8) {
+                Some((_, next)) => {
+                    utf8 = next
+                },
+                None => {
+                    self.pending = false
+                    return Err(mark(data, 0, utf8, self.start_line, InvalidEncoding))
+                },
+            }
+        }
+        let rec = match record(mut p, data, 0, data.len, self.start_line, None, self.opts, self.width) {
+            Ok(v) => v,
+            Err(e) => {
+                match e.kind {
+                    CsvPoolFull => {
+                    },
+                    _ => {
+                        self.pending = false
+                    },
+                }
+                return Err(e)
+            },
+        }
+        self.pending = false
+        if self.width < 0 {
+            self.width = rec.fields.len
+        }
+        Ok(Some(CsvRow { cells: rec.fields, names: self.names }))
+    }
+
+    pub fn headers(self) -> Slice[Str] {
+        self.names
+    }
+
+    pub fn into_inner(move self) -> io::BufReader[R] {
+        self.inner
+    }
+}
+
+fn quoted(s: Str, o: CsvOptions, first: bool) -> bool {
+    if (first && comment(o, core::octet(s, 0))) || padding(o, core::octet(s, 0)) || padding(o, core::octet(s, s.len - 1)) {
+        return true
+    }
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        if c == (o.delimiter as i64) || c == (o.quote as i64) || c == 13 || c == 10 {
+            return true
+        }
+    }
+    false
+}
+
+fn encoded_length(fields: Slice[Str], o: CsvOptions, limit: i64) -> i64 {
+    if fields.len == 0 || fields.len - 1 > limit {
+        return -1
+    }
+    let mut size = fields.len - 1
+    for i in 0..fields.len {
+        let s = match core::get(fields, i) {
+            Some(v) => v,
+            None => return -1,
+        }
+        if s.len > limit - size {
+            return -1
+        }
+        size += s.len
+        if quoted(s, o, i == 0) {
+            if limit - size < 2 {
+                return -1
+            }
+            size += 2
+            for j in 0..s.len {
+                if core::octet(s, j) == (o.quote as i64) {
+                    if size == limit {
+                        return -1
+                    }
+                    size += 1
+                }
+            }
+        }
+    }
+    size
+}
+
+fn encode(mut b: Bytes, fields: Slice[Str], o: CsvOptions) -> i64 {
+    let mut pos = 0
+    for i in 0..fields.len {
+        let s = match core::get(fields, i) {
+            Some(v) => v,
+            None => return -1,
+        }
+        if i > 0 {
+            let _ = core::set(mut b, pos, o.delimiter)
+            pos += 1
+        }
+        let enclose = quoted(s, o, i == 0)
+        if enclose {
+            let _ = core::set(mut b, pos, o.quote)
+            pos += 1
+        }
+        for j in 0..s.len {
+            let c = core::octet(s, j) as u8
+            let _ = core::set(mut b, pos, c)
+            pos += 1
+            if c == o.quote {
+                let _ = core::set(mut b, pos, c)
+                pos += 1
+            }
+        }
+        if enclose {
+            let _ = core::set(mut b, pos, o.quote)
+            pos += 1
+        }
+    }
+    pos
+}
+
+pub fn format_row(mut p: @stack, fields: Slice[Str], o: CsvOptions) -> Result[Str, CsvError] @p ! Alloc(p) {
+    if !valid(o) {
+        return Err(error(InvalidOptions, 1, 1))
+    }
+    if fields.len == 0 {
+        return Err(error(UnequalColumns, 1, 1))
+    }
+    if o.delimiter == 44 && o.quote == 34 && !o.trim && !match o.comment {
+        Some(_) => true,
+        None => false,
+    } {
+        return match encoding::csv_format_row(mut p, fields) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(error(CsvPoolFull, 1, 1)),
+        }
+    }
+    let n = encoded_length(fields, o, p.remaining())
+    if n < 0 {
+        return Err(error(CsvPoolFull, 1, 1))
+    }
+    if n == 0 {
+        return Ok("")
+    }
+    let mut b = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(error(CsvPoolFull, 1, 1)),
+    }
+    let _ = encode(mut b, fields, o)
+    match Bytes::into_str(move b) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(error(InvalidEncoding, 1, 1)),
+    }
+}
+
+pub struct CsvWriter[W] @p {
+    inner: W,
+    buffer: Bytes,
+    opts: CsvOptions,
+    width: i64,
+    line: i64,
+    failed: bool,
+}
+
+pub fn stream_writer[W: io::Write](move inner: W, move row_buffer: Bytes, o: CsvOptions) -> Result[CsvWriter[W], CsvError] {
+    if !valid(o) {
+        return Err(error(InvalidOptions, 1, 1))
+    }
+    Ok(CsvWriter { inner: inner, buffer: row_buffer, opts: o, width: -1, line: 1, failed: false })
+}
+
+impl[W: io::Write] CsvWriter[W] {
+    pub fn write_row(mut self, fields: Slice[Str]) -> Result[i64, CsvError] {
+        if self.failed {
+            return Err(error(CsvIo, self.line, 1))
+        }
+        if fields.len == 0 || (self.width >= 0 && !self.opts.flexible && fields.len != self.width) {
+            return Err(error(UnequalColumns, self.line, 1))
+        }
+        let mut b = self.buffer
+        let n = encoded_length(fields, self.opts, b.len - 2)
+        if n < 0 {
+            return Err(error(RowTooLong, self.line, 1))
+        }
+        let _ = encode(mut b, fields, self.opts)
+        let _ = core::set(mut b, n, 13 as u8)
+        let _ = core::set(mut b, n + 1, 10 as u8)
+        let mut sent = 0
+        while sent < n + 2 {
+            let data = match core::view(b, sent, n + 2) {
+                Some(v) => v,
+                None => return Err(error(CsvIo, self.line, 1)),
+            }
+            let count = match self.inner.write(data) {
+                Ok(k) => k,
+                Err(_) => 0,
+            }
+            if count <= 0 || count > data.len {
+                self.failed = true
+                return Err(mark(b, 0, sent, self.line, CsvIo))
+            }
+            sent += count
+        }
+        self.width = fields.len
+        for i in 0..sent {
+            if core::octet(b, i) == 10 {
+                self.line += 1
+            }
+        }
+        Ok(sent)
+    }
+
+    pub fn flush(mut self) -> Result[bool, CsvError] {
+        if self.failed {
+            return Err(error(CsvIo, self.line, 1))
+        }
+        match self.inner.flush() {
+            Ok(true) => Ok(true),
+            _ => {
+                self.failed = true
+                Err(error(CsvIo, self.line, 1))
+            },
+        }
+    }
+
+    pub fn into_inner(move self) -> W {
+        self.inner
+    }
+}

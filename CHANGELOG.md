@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added bounded one-shot and streaming compression for LZ4 blocks and frames, Deflate, zlib, gzip, Zstandard and Brotli. Added Adler-32, CRC-32C and seeded xxHash32/64 to `std::hash`. (#129)
+- Added JSON pretty printing, JSON Pointer, Merge Patch, NDJSON, wide integer conversion, zero-copy writer finalization and located parse errors. Added RFC 4180 CSV readers and writers and a pool-backed TOML 1.0 document parser and writer. (#130)
 - Completed `std::crypto` with application digital signatures (`Ed25519SigningKey` / `ed25519_verify`, FIPS 204 post-quantum `MlDsa65SigningKey` / `MlDsa87SigningKey` and verifiers), X25519 key agreement (`X25519SecretKey` with constant-time low-order point rejection), `aes256_gcm_seal` / `aes256_gcm_open`, streaming `Sha512`, `hmac_sha512` / `hkdf_sha512`, `argon2id_hash`, and auto-zeroizing pool-owned `SecretBytes`. Live generators require `! Rand` and return `EntropyUnavailable` in `@sim_test` and freestanding Wasm while zero key material is written to simulator traces. (#118)
 - Added math constants (`PI`, `TAU`, `FRAC_PI_2`, `FRAC_PI_4`, `E`, `LN_2`, `LN_10`, `SQRT_2`, `INFINITY`, `NEG_INFINITY`, `NAN`, `EPSILON`), IEEE-754 helpers (`is_infinite`, `is_normal`, `is_subnormal`, `copysign`, `cbrt`, `hypot`), and pure-Trout deterministic fdlibm transcendentals (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `exp2`, `expm1`, `ln`, `log2`, `log10`, `ln_1p`, `powf`, `powi`) to `std::math`. Added `f32`, `i128`, and `u128` primitive numeric types across syntax, checker, verifier, MIR/LIR, Cranelift, LLVM (native + Wasm), `std::bytes` endian codecs, and `std::fmt` parsing/formatting without adding any C ABI lines to `trout-rt-abi`. (#119)
 

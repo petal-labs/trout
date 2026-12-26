@@ -1,0 +1,331 @@
+use std::compress
+
+use std::compress::lz4
+
+use std::encoding
+
+fn error_id(e: compress::CompressError) -> i64 {
+    match e {
+        compress::InvalidData => -1,
+        compress::ChecksumMismatch => -2,
+        compress::OutputLimitExceeded => -3,
+        compress::CompressPoolFull => -4,
+        compress::Unsupported => -5,
+        compress::StateError => -6,
+    }
+}
+
+fn rejected(kind: i64, wire: Str, limit: i64, expected: i64) {
+    pool input_pool = StackPool::fixed(256)
+    let input = match encoding::hex_decode(mut input_pool, wire) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    pool out = StackPool::fixed(128)
+    let format = if kind == 0 {
+        compress::Lz4Block
+    } else {
+        compress::Lz4Frame
+    }
+    assert_eq(match compress::decompress(mut out, format, input, limit) {
+        Err(e) => error_id(e),
+        Ok(_) => 0,
+    }, expected)
+    assert_eq(out.remaining(), 128)
+}
+
+fn linked_frames() {
+    // libxxhash produced the header, block and content checksums. liblz4
+    // independently decoded the linked blocks and the skippable prefix.
+    pool input_pool = StackPool::fixed(1024)
+    let data = match encoding::hex_decode(mut input_pool, "04224d185c40150000000000000088080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b3") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let combined = match encoding::hex_decode(mut input_pool, "5f2a4d180300000041424304224d185c40150000000000000088080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b35f2a4d180300000041424304224d185c40150000000000000088080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b35f2a4d1803000000414243") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let only_skip = match encoding::hex_decode(mut input_pool, "5f2a4d1803000000414243") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    pool too_small = StackPool::fixed(36)
+    assert(match compress::decompress(mut too_small, compress::Lz4Frame, data, 21) {
+        Err(compress::CompressPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(too_small.remaining(), 36)
+    pool out = StackPool::fixed(256)
+    let clear = match compress::decompress(mut out, compress::Lz4Frame, combined, 42) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(clear.len, 42)
+    for i in 0..42 {
+        assert_eq(core::octet(clear, i), core::octet("abcdefghabcdefgh12345", i % 21))
+    }
+    assert_eq(match compress::decompress(mut out, compress::Lz4Frame, only_skip, 0) {
+        Ok(v) => v.len,
+        Err(_) => -1,
+    }, 0)
+    pool scratch = StackPool::fixed(65900)
+    let ring = match Bytes::try_alloc(mut scratch, 65536, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut state = lz4::frame_state(ring)
+    let mut dest = match Bytes::try_alloc(mut scratch, 21, 77) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let first = match core::view(data, 0, 31) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let mut short = match core::view(dest, 0, 7) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(lz4::frame_step(mut state, first, mut short, true, 64, false), 8)
+    assert_eq(lz4::frame_step(mut state, first, mut short, false, 64, false), -4)
+    assert_eq(core::octet(short, 0), 77)
+    assert_eq(lz4::frame_step(mut state, first, mut dest, false, 64, false), 8)
+    assert_eq(lz4::consumed(state), 31)
+    let suffix = match core::view(data, 31, data.len) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    lz4::rebase(mut state)
+    assert_eq(lz4::consumed(state), 0)
+    let corrupt = match encoding::hex_decode(mut input_pool, "0900000004080050313233343596de679500000000556ef9b2") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(lz4::frame_step(mut state, corrupt, mut dest, false, 21, true), -2)
+    assert_eq(lz4::consumed(state), 0)
+    assert_eq(core::octet(dest, 8), 77)
+    assert_eq(lz4::frame_step(mut state, suffix, mut dest, true, 64, true), 13)
+    assert_eq(lz4::frame_step(mut state, suffix, mut short, false, 64, true), -4)
+    let mut final_bytes = match core::view(dest, 8, 21) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(lz4::frame_step(mut state, suffix, mut final_bytes, false, 64, true), 13)
+    for i in 0..21 {
+        assert_eq(core::octet(dest, i), core::octet("abcdefghabcdefgh12345", i))
+    }
+}
+
+// A skippable frame can be much larger than the 4 MiB maximum data block.
+// After rebase the next input chunk starts afresh at offset zero.
+fn large_skippable() {
+    pool p = StackPool::fixed(132000)
+    let ring = match Bytes::try_alloc(mut p, 65536, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let chunk = match Bytes::try_alloc(mut p, 65536, 123) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let header = match encoding::hex_decode(mut p, "502a4d1801004000") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut empty = match Bytes::try_alloc(mut p, 0, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut state = lz4::frame_state(ring)
+    assert_eq(lz4::frame_step(mut state, header, mut empty, false, 0, false), 0)
+    assert_eq(lz4::consumed(state), 8)
+    lz4::rebase(mut state)
+    for i in 0..64 {
+        assert_eq(lz4::frame_step(mut state, chunk, mut empty, false, 0, false), 0)
+        assert_eq(lz4::consumed(state), 65536)
+        lz4::rebase(mut state)
+    }
+    let last = match core::view(header, 0, 1) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let absent = match core::view(header, 0, 0) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(lz4::frame_step(mut state, absent, mut empty, true, 0, true), -1)
+    assert_eq(lz4::frame_step(mut state, last, mut empty, false, 0, true), 0)
+    assert_eq(lz4::consumed(state), 1)
+}
+
+fn short_output() {
+    pool p = StackPool::fixed(512)
+    let plain = match Bytes::from_str(mut p, "abcdefg") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut small = match Bytes::try_alloc(mut p, 2, 77) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut compressed = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for kind in 0..2 {
+        let n = lz4::encode(kind, plain, mut compressed, false)
+        assert(n > 0)
+        let wire = match core::view(compressed, 0, n) {
+            Some(v) => v,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        assert_eq(lz4::encode(kind, plain, mut small, false), -4)
+        assert_eq(lz4::decode(kind, wire, mut small, false, 100), -4)
+        assert_eq(core::octet(small, 0), 77)
+        assert_eq(core::octet(small, 1), 77)
+        assert_eq(lz4::decode(kind, wire, mut small, true, 6), -3)
+        assert_eq(lz4::decode(kind, wire, mut small, true, 7), 7)
+    }
+    assert_eq(lz4::decode(8, plain, mut small, true, 7), -5)
+    assert_eq(lz4::encode(8, plain, mut small, true), -5)
+}
+
+fn errors() {
+    // header checksum.
+    rejected(1, "04224d185c40150000000000000089080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b3", 64, -2)
+    // literal block checksum.
+    rejected(1, "04224d185c40150000000000000088080000806162636465666768bac6b30b0900000004080050313233343596de679500000000556ef9b3", 64, -2)
+    // compressed block checksum.
+    rejected(1, "04224d185c40150000000000000088080000806162636465666768bbc6b30b0900000004080050313233343597de679500000000556ef9b3", 64, -2)
+    // content checksum.
+    rejected(1, "04224d185c40150000000000000088080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b2", 64, -2)
+    // link forbidden by independent-block flag.
+    rejected(1, "04224d187c40150000000000000073080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b3", 64, -1)
+    // declared content size differs from output.
+    rejected(1, "04224d185c40140000000000000034080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b3", 64, -1)
+    // declared size exceeds maximum output.
+    rejected(1, "04224d185c40150000000000000088080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9b3", 20, -3)
+    // unsigned content size exceeds signed limit.
+    rejected(1, "04224d185c40ffffffffffffffff79", 64, -3)
+    // block exceeds advertised BD maximum.
+    rejected(1, "04224d185c4015000000000000008801000100", 100000, -1)
+    // unsupported block maximum code.
+    rejected(1, "04224d185c301500000000000000e3", 64, -1)
+    // reserved block descriptor bit.
+    rejected(1, "04224d185c411500000000000000a3", 64, -1)
+    // reserved frame flag.
+    rejected(1, "04224d185e401500000000000000a1", 64, -1)
+    // truncated optional size.
+    rejected(1, "04224d185c401500000000", 64, -1)
+    // truncated block data.
+    rejected(1, "04224d185c401500000000000000880800008061626364", 64, -1)
+    // truncated block checksum.
+    rejected(1, "04224d185c40150000000000000088080000806162636465666768bbc6", 64, -1)
+    // truncated content checksum.
+    rejected(1, "04224d185c40150000000000000088080000806162636465666768bbc6b30b0900000004080050313233343596de679500000000556ef9", 64, -1)
+    // truncated skippable payload.
+    rejected(1, "502a4d18ffffffff", 64, -1)
+    // external dictionary.
+    rejected(1, "04224d1861407b00000007", 64, -5)
+    // zero match offset.
+    rejected(0, "000000", 64, -1)
+    // offset before the history.
+    rejected(0, "000100", 64, -1)
+    // truncated literal extension.
+    rejected(0, "f0ff", 64, -1)
+    // declared literal length exceeds input.
+    rejected(0, "f001", 64, -1)
+    // truncated match offset.
+    rejected(0, "106101", 64, -1)
+    // truncated match-length extension.
+    rejected(0, "1f610100ff", 64, -1)
+    // match without final literal sequence.
+    rejected(0, "10610100", 64, -1)
+    // too few final literals.
+    rejected(0, "146101003078797a", 64, -1)
+    // last match starts too close to block end.
+    rejected(0, "10610100506162636465", 64, -1)
+    // expansion exceeds output limit.
+    rejected(0, "14610100503435363738", 13, -3)
+    rejected(0, "00", -1, -3)
+}
+
+fn main() -> i64 {
+    linked_frames()
+    large_skippable()
+    short_output()
+    errors()
+    0
+}
+
+@sim_test
+fn lz4_wire_edges() {
+    assert_eq(main(), 0)
+}

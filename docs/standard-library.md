@@ -75,7 +75,33 @@ Hash map and hash set keys require `collections::Hash` and `collections::Eq`, wh
 | Module | Operations and conventions |
 | --- | --- |
 | `std::encoding` | `hex_encode` produces lowercase hex and `hex_decode` accepts either case. Standard Base64 uses padding and Base64url is unpadded. Use the matching `base64_encode` / `base64_decode` or `base64url_encode` / `base64url_decode` pair. `hex_encoded_len` and `base64_encoded_len` give output sizes for their documented input domains. `csv_parse_row` accepts one record with optional final CRLF. `csv_format_row` quotes fields as needed and omits the trailing CRLF. |
-| `std::hash` | `fnv1a64` and `fnv1a64_str` are non-cryptographic hashes of bytes and UTF-8 text. `crc32` returns a checksum. For a SHA-256 digest, `sha256(mut p, bytes)` returns 32 bytes and `sha256_hex(mut p, bytes)` returns 64 lowercase hex characters. |
+| `std::hash` | `fnv1a64` and `fnv1a64_str` are non-cryptographic hashes of bytes and UTF-8 text. `crc32` computes IEEE CRC-32, `crc32c` computes Castagnoli CRC-32C, and `adler32` computes the RFC 1950 checksum. `xxhash32(data, seed)` and `xxhash64(data, seed)` accept seeds of the corresponding unsigned width. For a SHA-256 digest, `sha256(mut p, bytes)` returns 32 bytes and `sha256_hex(mut p, bytes)` returns 64 lowercase hex characters. |
+
+### JSON documents and streams
+
+`json::pointer(value, path)` selects a value using RFC 6901. The empty pointer selects the root and `~0` and `~1` select literal tildes and slashes in field names. `merge_patch(mut p, target, patch)` applies RFC 7396, including deletion by a null object member. `parse_with_error` reports the error kind, zero-based byte offset, and one-based line and column. `as_u64`, `as_i128` and `as_u128` perform checked integer conversions. The writer accepts `write_i128` and `write_u128`.
+
+`serialize_pretty(mut p, value, indent)` formats a parsed document. `writer_pretty(mut p, capacity, indent)` applies indentation while writing. A completed `JsonWriter` can transfer its buffer to immutable UTF-8 with `into_str()`. For NDJSON, `next_value(text, cursor)` returns a borrowed value and the next byte cursor. `read_next(mut p, mut reader, mut line)` reads from an `io::BufReader` using a reusable bounded line buffer.
+
+### CSV
+
+`csv::options()` selects comma, double quotes and strict column counts. Set `delimiter`, `quote`, `comment`, `trim`, `flexible` and `headers` to select the dialect. `csv::reader(mut p, text, options)` and `csv::stream_reader(mut p, move reader, move row_buffer, options)` both expose `next(mut row_pool)`. A row supports positional `get(i)`, header lookup with `field(name)`, and `fields()`. Quoted fields preserve embedded LF or CRLF. Errors include the physical line and column.
+
+`csv::format_row(mut p, fields, options)` emits a CRLF-terminated record. `stream_writer(move sink, move row_buffer, options)` supports bounded writes through `io::Write`. Call `write_row(fields)` and `flush()` to finish sending buffered bytes. The single-record `encoding::csv_parse_row` and `encoding::csv_format_row` are also available.
+
+### TOML
+
+`toml::parse(mut p, text)` builds a flat document arena with a nesting limit of 64. `parse_budget(text)` reports the allocation required for a syntactically valid input. `doc.get("package.name")` accepts dotted and quoted keys. Use `root()`, `field(name)` and `child(index)` to navigate tables, arrays and arrays of tables. Scalar accessors include `as_i64()`, `as_f64()`, `as_bool()`, `as_str(mut p)`, `as_date()`, `as_time()` and `as_datetime()`. Views retain the original spelling for inspection with `raw()`. Parse errors carry a byte offset, line, and column. A short pool leaves its cursor in place. Duplicate keys and table redefinitions found while linking nodes can consume the preallocated node arena.
+
+`toml::serialize(mut p, doc)` writes deterministic TOML in insertion order with quoted keys and inline nested tables. `serialized_len(doc)` measures the result. For a reusable buffer, construct `toml::writer(mut p, capacity)`, call `write_document(doc)`, then `finish(mut p)`. Call `clear()` before writing another document.
+
+## Compression
+
+`compress::compress(mut p, format, data)` writes one compressed result. `compress::decompress(mut p, format, data, max_output_bytes)` validates the stream and its output bound before committing the result to the destination pool. Choose `Lz4Block`, `Lz4Frame`, `Deflate`, `Zlib`, `Gzip`, `Zstd`, or `Brotli`. Failures distinguish `InvalidData`, `ChecksumMismatch`, `OutputLimitExceeded`, `CompressPoolFull`, `Unsupported`, and `StateError`.
+
+`encoder(mut p, format, max_input_bytes)` and `decoder(mut p, format, max_input_bytes, max_output_bytes)` create linear streaming handles. Both accept `update(chunk)` or `io::Write`. Use `io::Read` to drain available output while the stream is open. An empty queue reports `WouldBlock`. `finish(mut dest)` checks the final trailer and returns the remaining output. `into_reader(mut dest)` returns an `io::BytesCursor` over that remainder. A decoder can report a checksum failure after earlier blocks have been read. `close()` discards a stream, and leaving its pool releases the handle.
+
+The pure framed codecs queue up to 64 KiB by default. `encoder_buffered` and `decoder_buffered` accept a final queue capacity for applications with different chunk sizes. A chunk that exceeds the free queue space can be retried after a read or split into smaller chunks. Updates return the input byte count accepted. The LZ4 frame decoder can accept a prefix of a large update while completing its current block and retains at most one wire block plus its framing bytes. Raw LZ4 has an external block boundary and buffers the block until finish. The frame encoder emits one complete LZ4 frame for each nonempty update. The Zstandard encoder emits successive frames for 128 KiB chunks. [Target capabilities](spec-v0.3.md)
 
 ## Streaming SHA-256
 
@@ -309,14 +335,14 @@ For individual offsets, `m.get(i)` returns `Option[u8]`. The reader callback is 
 
 ## Verification
 
-Strict verification covers all 32 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
+Strict verification covers all 40 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
 
 | Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
-| Symbols with proven obligations | 34 | 71 |
-| Symbols with zero obligations | 461 | 1231 |
-| Proven obligations | 71 | 218 |
-| Tier 0 / Tier 1 obligations | 71 / 0 | 218 / 0 |
+| Symbols with proven obligations | 34 | 76 |
+| Symbols with zero obligations | 461 | 1588 |
+| Proven obligations | 71 | 229 |
+| Tier 0 / Tier 1 obligations | 71 / 0 | 229 / 0 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |
 
 For example, `slice::find` proves that a successful index is in bounds and contains the key. `bytes::compare` proves its result is in `[-1, 1]` and a zero result implies equal lengths. `clock::difference` proves the nonnegative millisecond count stored by `saturating_sub`. The JSON container length accessors similarly wrap the proven scalar from `count_entries` in `Some`.
