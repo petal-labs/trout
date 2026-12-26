@@ -1,0 +1,37 @@
+use std::collections
+
+fn run_hashmap(n: i64) -> i64 ! Mem {
+    pool p = StackPool::virtual(n * 96 + 65536)
+    let mut m = match collections::hash_map[i64, i64](mut p, n * 2) {
+        Ok(hm) => hm,
+        Err(_) => return -1,
+    }
+    let mut state: u64 = 1311768467463790320 as u64
+    for i in 0..n {
+        state = state ^ (state >> 12)
+        state = state ^ (state << 25)
+        state = state ^ (state >> 27)
+        let k = ((state *% (2685821657736338717 as u64)) % (200000 as u64)) as i64
+        let _ = collections::insert(mut m, k, i * 3 + 1)
+    }
+    let mut acc: i64 = 0
+    for q in 0..200000 {
+        match collections::lookup(m, q) {
+            Some(v) => {
+                acc += v
+            },
+            None => {
+            },
+        }
+    }
+    acc
+}
+
+pub fn main() -> i64 ! IO, Mem {
+    let mut total: i64 = 0
+    for _r in 0..3 {
+        total += run_hashmap(100000)
+    }
+    println(total)
+    0
+}

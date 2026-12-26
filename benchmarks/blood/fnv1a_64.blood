@@ -1,0 +1,37 @@
+namespace bench.fnv1a_64
+
+@overflow(wrap)
+priv fn make_buffer(len: u64) -> Vec<u8> {
+    let zero: u8 = 0
+    let buf: Vec<u8> = Vec.filled(len, zero)
+    let state: u64 = 0x9E3779B97F4A7C15
+    for i in 0..len {
+        state = state ^ (state >> 12)
+        state = state ^ (state << 25)
+        state = state ^ (state >> 27)
+        let out = state * 0x2545F4914F6CDD1D
+        buf[i] = (out >> 56).to_u8()
+    }
+    buf
+}
+
+@overflow(wrap)
+priv fn fnv1a64(data: [u8], seed: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ seed
+    let prime: u64 = 0x00000100000001b3
+    for i in 0..data.len() {
+        h = (h ^ data[i].to_u64()) * prime
+    }
+    h
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let len: u64 = 4 * 1024 * 1024
+    let buf = make_buffer(len)
+    let acc: u64 = 0
+    for r in 0..16 {
+        acc = acc ^ fnv1a64(buf.view_of(), r)
+    }
+    let ans = (acc & 0x7fffffffffffffff).to_i64()
+    std.sys.Stdio.write_out("$ans\n")?
+}

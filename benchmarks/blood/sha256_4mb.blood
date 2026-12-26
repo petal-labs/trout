@@ -1,0 +1,29 @@
+namespace bench.sha256_4mb
+
+@overflow(wrap)
+priv fn make_buffer(len: u64) -> Vec<u8> {
+    let zero: u8 = 0
+    let buf: Vec<u8> = Vec.filled(len, zero)
+    let state: u64 = 0x9E3779B97F4A7C15
+    for i in 0..len {
+        state = state ^ (state >> 12)
+        state = state ^ (state << 25)
+        state = state ^ (state >> 27)
+        let out = state * 0x2545F4914F6CDD1D
+        buf[i] = (out >> 56).to_u8()
+    }
+    buf
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let len: u64 = 2 * 1024 * 1024
+    let buf = make_buffer(len)
+    let acc: i64 = 0
+    for r in 0..4 {
+        buf[0] = r.to_u8()
+        let d = std.crypto.sha256(buf.view_of())
+        let head = (d[0].to_i64() << 24) | (d[1].to_i64() << 16) | (d[2].to_i64() << 8) | d[3].to_i64()
+        acc += head
+    }
+    std.sys.Stdio.write_out("$acc\n")?
+}

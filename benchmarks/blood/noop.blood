@@ -1,0 +1,5 @@
+namespace bench.noop
+
+pub fn main() -> u8 {
+    0
+}

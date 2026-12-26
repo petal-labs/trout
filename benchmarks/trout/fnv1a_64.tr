@@ -1,0 +1,37 @@
+fn make_buffer(mut p: @stack, len: i64) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut buf = Bytes::try_alloc(mut p, len, 0)?
+    let mut state: u64 = ((2654435769 as u64) << 32) | 2135587861
+    for i in 0..len {
+        state = state ^ (state >> 12)
+        state = state ^ (state << 25)
+        state = state ^ (state >> 27)
+        let out = state *% (2685821657736338717 as u64)
+        buf[i] = (out >> 56) as u8
+    }
+    Ok(buf)
+}
+
+fn fnv1a64(data: Bytes, seed: u64) -> u64 {
+    let mut h: u64 = (((3421674724 as u64) << 32) | 2216829733) ^ seed
+    let prime: u64 = 1099511628211
+    for i in 0..data.len {
+        h = (h ^ (core::octet(data, i) as u64)) *% prime
+    }
+    h
+}
+
+pub fn main() -> i64 ! IO, Mem {
+    let len: i64 = 4 * 1024 * 1024
+    pool p = StackPool::virtual(len + 4096)
+    let buf = match make_buffer(mut p, len) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    let mut acc: u64 = 0
+    for r in 0..16 {
+        acc = acc ^ fnv1a64(buf, r as u64)
+    }
+    let masked: u64 = acc & (9223372036854775807 as u64)
+    println(masked as i64)
+    0
+}

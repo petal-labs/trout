@@ -1,0 +1,41 @@
+namespace bench.matmul_f64
+
+priv fn matmul(n: u64) -> i64 {
+    let total = n * n
+    let a: Vec<f64> = Vec.filled(total, 0.0)
+    let b: Vec<f64> = Vec.filled(total, 0.0)
+    let c: Vec<f64> = Vec.filled(total, 0.0)
+
+    for i in 0..n {
+        let row = i * n
+        for j in 0..n {
+            a[row + j] = ((i * 7 + j * 13 + 3) % 97).to_f64() * 0.01
+            b[row + j] = ((i * 11 + j * 5 + 1) % 89).to_f64() * 0.01
+        }
+    }
+
+    for i in 0..n {
+        let i_row = i * n
+        for k in 0..n {
+            let aik = a[i_row + k]
+            let k_row = k * n
+            for j in 0..n {
+                c[i_row + j] = c[i_row + j] + aik * b[k_row + j]
+            }
+        }
+    }
+
+    let sum: f64 = 0.0
+    for i in 0..total {
+        sum += c[i]
+    }
+    (sum * 1000.0).to_i64()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let acc: i64 = 0
+    for _r in 0..4 {
+        acc += matmul(256)
+    }
+    std.sys.Stdio.write_out("$acc\n")?
+}
