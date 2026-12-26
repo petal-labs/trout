@@ -1,0 +1,182 @@
+use std::crypto
+
+use std::encoding
+
+fn check_vector(key_hex: Str, nonce_hex: Str, aad_hex: Str, plaintext_hex: Str, record_hex: Str) -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(1024)
+    let key = encoding::hex_decode(mut p, key_hex)?
+    let nonce = encoding::hex_decode(mut p, nonce_hex)?
+    let aad = encoding::hex_decode(mut p, aad_hex)?
+    let plaintext = encoding::hex_decode(mut p, plaintext_hex)?
+    let record = encoding::hex_decode(mut p, record_hex)?
+    let sealed = match crypto::aes256_gcm_seal(mut p, key, nonce, aad, plaintext) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    assert(sealed.eq(record))
+    Ok(match crypto::aes256_gcm_open(mut p, key, nonce, aad, record) {
+        Ok(b) => b.eq(plaintext),
+        Err(_) => false,
+    })
+}
+
+@test
+fn nist_sp800_38d_vectors() {
+    // NIST CAVS gcmEncryptExtIV256.rsp: empty plaintext & empty AAD.
+    assert(match check_vector("b52c505a37d78eda5dd34f20c22540ea1b58963cf8e5bf8ffa85f9f2492505b4", "516c33929df5a3284ff463d7", "", "", "bdc1ac884d332457a1d2664f168c76f0") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    // NIST CAVS gcmEncryptExtIV256.rsp: 16-byte plaintext, empty AAD.
+    assert(match check_vector("460fc864972261c2560e1eb88761ff1c992b982497bd2ac36c04071cbb8e5d99", "8a4a16b9e210eb68bcb6f58d", "", "99e4e926ffe927f691893fb79a96b067", "133fc15751621b5f325c7ff71ce08324ec4e87e0cf74a13618d0b68636ba9fa7") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    // 16-byte plaintext, 16-byte AAD (NIST CAVS gcmEncryptExtIV256.rsp).
+    assert(match check_vector("92e11dcdaa866f5ce790fd24501f92509aacf4cb8b1339d50c9c1240935dd08b", "ac93a1a6145299bde902f21a", "1e0889016f67601c8ebea4943bc23ad6", "2d71bcfa914e4ac045b2aa60955fad24", "8995ae2e6df3dbf96fac7b7137bae67feca5aa77d51d4a0a14d9c51e1da474ab") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match check_vector("7da3bccaffb3464178ca7c722379836db50ce0bfb47640b9572163865332e486", "c04fd2e701c3dc62b68738b3", "fec0311013202e4ffdc4204926ae0ddf", "fd671cab1ee21f0df6bb610bf94f0e69", "6be61b17b7f7d494a7cdf270562f37ba5e702a38323fe1160b780d17adad3e96") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn auth_rejected(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, record: Bytes) -> bool ! Alloc(p) {
+    match crypto::aes256_gcm_open(mut p, key, nonce, aad, record) {
+        Err(crypto::AuthenticationFailed) => true,
+        _ => false,
+    }
+}
+
+fn tampering() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let key = Bytes::try_alloc(mut p, 32, 7)?
+    let nonce = Bytes::try_alloc(mut p, 12, 8)?
+    let mut aad = Bytes::from_str(mut p, "header")?
+    let plaintext = Bytes::try_alloc(mut p, 32, 255)?
+    let mut record = match crypto::aes256_gcm_seal(mut p, key, nonce, aad, plaintext) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    pool exact = StackPool::fixed(72)
+    let prefix = Bytes::try_alloc(mut exact, 8, 42)?
+    assert_eq(exact.remaining(), 48)
+    for i in 0..record.len {
+        let original = core::octet(record, i)
+        let _ = core::set(mut record, i, ((original + 128) % 256) as u8)
+        assert(auth_rejected(mut exact, key, nonce, aad, record))
+        assert_eq(exact.remaining(), 48)
+        let _ = core::set(mut record, i, original as u8)
+    }
+    for i in 0..aad.len {
+        let original = core::octet(aad, i)
+        let _ = core::set(mut aad, i, ((original + 128) % 256) as u8)
+        assert(auth_rejected(mut exact, key, nonce, aad, record))
+        assert_eq(exact.remaining(), 48)
+        let _ = core::set(mut aad, i, original as u8)
+    }
+    let recovered = match crypto::aes256_gcm_open(mut exact, key, nonce, aad, record) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    assert_eq(core::octet(prefix, 0), 42)
+    Ok(recovered.eq(plaintext) && exact.remaining() == 0)
+}
+
+@test
+fn rejects_tampered_ciphertext_tag_and_aad_with_pool_rollback() {
+    assert(match tampering() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn boundaries() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let key = Bytes::try_alloc(mut p, 32, 1)?
+    let nonce = Bytes::try_alloc(mut p, 12, 2)?
+    let empty = Bytes::try_alloc(mut p, 0, 0)?
+    let short_record = Bytes::try_alloc(mut p, 15, 0)?
+    pool exact = StackPool::fixed(32)
+    let bad_key = Bytes::try_alloc(mut p, 31, 0)?
+    let bad_nonce = Bytes::try_alloc(mut p, 11, 0)?
+    assert(match crypto::aes256_gcm_seal(mut exact, bad_key, nonce, empty, empty) {
+        Err(crypto::InvalidKeyLength) => true,
+        _ => false,
+    })
+    assert(match crypto::aes256_gcm_seal(mut exact, key, bad_nonce, empty, empty) {
+        Err(crypto::InvalidNonceLength) => true,
+        _ => false,
+    })
+    assert(auth_rejected(mut exact, key, nonce, empty, short_record))
+    assert_eq(exact.remaining(), 32)
+    pool short = StackPool::fixed(31)
+    assert(match crypto::aes256_gcm_seal(mut short, key, nonce, empty, empty) {
+        Err(crypto::AeadPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(short.remaining(), 31)
+    Ok(true)
+}
+
+@test
+fn key_nonce_and_pool_boundaries() {
+    assert(match boundaries() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn seal_local(mut out: @stack, key: Bytes, nonce: Bytes, aad: Bytes) -> Result[Bytes, crypto::AeadError] @out ! Alloc(out) {
+    pool scratch = StackPool::fixed(32)
+    let plaintext = match Bytes::from_str(mut scratch, "temporary input") {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::AeadPoolFull),
+    }
+    crypto::aes256_gcm_seal(mut out, key, nonce, aad, plaintext)
+}
+
+fn open_local(mut out: @stack, key: Bytes, nonce: Bytes, aad: Bytes) -> Result[Bytes, crypto::AeadError] @out ! Alloc(out) {
+    pool scratch = StackPool::fixed(48)
+    let record = seal_local(mut scratch, key, nonce, aad)?
+    crypto::aes256_gcm_open(mut out, key, nonce, aad, record)
+}
+
+@test
+fn output_outlives_temporary_inputs() {
+    pool p = StackPool::fixed(256)
+    let key = match Bytes::try_alloc(mut p, 32, 3) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let nonce = match Bytes::try_alloc(mut p, 12, 4) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let aad = match Bytes::from_str(mut p, "header") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let expected = match Bytes::from_str(mut p, "temporary input") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match open_local(mut p, key, nonce, aad) {
+        Ok(b) => b.eq(expected),
+        Err(_) => false,
+    })
+}

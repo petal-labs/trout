@@ -341,7 +341,7 @@ fn emit_fn(
                 let llvm_ty = mir_ty_to_llvm(*lty);
                 let _ = writeln!(out, "  %{lname}.slot = alloca {llvm_ty}, align 8");
                 let zero = match lty {
-                    MirType::F64 => "0.0",
+                    MirType::F32 | MirType::F64 => "0.0",
                     MirType::PtrI64 | MirType::PtrF64 | MirType::PoolPtr | MirType::SliceResPtr => {
                         "null"
                     }
@@ -454,6 +454,21 @@ fn emit_fn(
                     }
                     let _ = writeln!(out, "  store i64 {res}, ptr %{dst}.slot, align 8");
                 }
+                MirStmt::F32BinOp { dst, op, lhs, rhs } => {
+                    // Strict deterministic IEEE-754 binary32 (no `fast` math flags per Spec §3.1)
+                    let l = load_typed_operand(out, lhs, "float", &mfn.locals, &mut next_tmp);
+                    let r = load_typed_operand(out, rhs, "float", &mfn.locals, &mut next_tmp);
+                    let res = next_tmp();
+                    let inst = match op {
+                        MirBinOp::Add => "fadd",
+                        MirBinOp::Sub => "fsub",
+                        MirBinOp::Mul => "fmul",
+                        MirBinOp::Div => "fdiv",
+                        _ => "fadd",
+                    };
+                    let _ = writeln!(out, "  {res} = {inst} float {l}, {r}");
+                    let _ = writeln!(out, "  store float {res}, ptr %{dst}.slot, align 8");
+                }
                 MirStmt::FBinOp { dst, op, lhs, rhs } => {
                     // Strict deterministic IEEE-754 binary64 (no `fast` math flags per Spec §3.1)
                     let l = load_typed_operand(out, lhs, "double", &mfn.locals, &mut next_tmp);
@@ -469,10 +484,40 @@ fn emit_fn(
                     let _ = writeln!(out, "  {res} = {inst} double {l}, {r}");
                     let _ = writeln!(out, "  store double {res}, ptr %{dst}.slot, align 8");
                 }
+                MirStmt::IntToF32 { dst, val } => {
+                    let i = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let f = next_tmp();
+                    let _ = writeln!(out, "  {f} = sitofp i64 {i} to float");
+                    let _ = writeln!(out, "  store float {f}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::UIntToF32 { dst, val } => {
+                    let i = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let f = next_tmp();
+                    let _ = writeln!(out, "  {f} = uitofp i64 {i} to float");
+                    let _ = writeln!(out, "  store float {f}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::F32ToInt { dst, val } => {
+                    let f = load_typed_operand(out, val, "float", &mfn.locals, &mut next_tmp);
+                    let i = next_tmp();
+                    let _ = writeln!(out, "  {i} = fptosi float {f} to i64");
+                    let _ = writeln!(out, "  store i64 {i}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::F32ToUInt { dst, val } => {
+                    let f = load_typed_operand(out, val, "float", &mfn.locals, &mut next_tmp);
+                    let i = next_tmp();
+                    let _ = writeln!(out, "  {i} = fptoui float {f} to i64");
+                    let _ = writeln!(out, "  store i64 {i}, ptr %{dst}.slot, align 8");
+                }
                 MirStmt::IntToF64 { dst, val } => {
                     let i = load_operand(out, val, &mfn.locals, &mut next_tmp);
                     let f = next_tmp();
                     let _ = writeln!(out, "  {f} = sitofp i64 {i} to double");
+                    let _ = writeln!(out, "  store double {f}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::UIntToF64 { dst, val } => {
+                    let i = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let f = next_tmp();
+                    let _ = writeln!(out, "  {f} = uitofp i64 {i} to double");
                     let _ = writeln!(out, "  store double {f}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::F64ToInt { dst, val } => {
@@ -480,6 +525,40 @@ fn emit_fn(
                     let i = next_tmp();
                     let _ = writeln!(out, "  {i} = fptosi double {f} to i64");
                     let _ = writeln!(out, "  store i64 {i}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::F64ToUInt { dst, val } => {
+                    let f = load_typed_operand(out, val, "double", &mfn.locals, &mut next_tmp);
+                    let i = next_tmp();
+                    let _ = writeln!(out, "  {i} = fptoui double {f} to i64");
+                    let _ = writeln!(out, "  store i64 {i}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::F32ToF64 { dst, val } => {
+                    let f = load_typed_operand(out, val, "float", &mfn.locals, &mut next_tmp);
+                    let d = next_tmp();
+                    let _ = writeln!(out, "  {d} = fpext float {f} to double");
+                    let _ = writeln!(out, "  store double {d}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::F64ToF32 { dst, val } => {
+                    let d = load_typed_operand(out, val, "double", &mfn.locals, &mut next_tmp);
+                    let f = next_tmp();
+                    let _ = writeln!(out, "  {f} = fptrunc double {d} to float");
+                    let _ = writeln!(out, "  store float {f}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::BitcastF32ToI64 { dst, val } => {
+                    let f = load_typed_operand(out, val, "float", &mfn.locals, &mut next_tmp);
+                    let i32_v = next_tmp();
+                    let i64_v = next_tmp();
+                    let _ = writeln!(out, "  {i32_v} = bitcast float {f} to i32");
+                    let _ = writeln!(out, "  {i64_v} = zext i32 {i32_v} to i64");
+                    let _ = writeln!(out, "  store i64 {i64_v}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::BitcastI64ToF32 { dst, val } => {
+                    let i = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let i32_v = next_tmp();
+                    let f = next_tmp();
+                    let _ = writeln!(out, "  {i32_v} = trunc i64 {i} to i32");
+                    let _ = writeln!(out, "  {f} = bitcast i32 {i32_v} to float");
+                    let _ = writeln!(out, "  store float {f}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::BitcastF64ToI64 { dst, val } => {
                     let f = load_typed_operand(out, val, "double", &mfn.locals, &mut next_tmp);
@@ -499,6 +578,23 @@ fn emit_fn(
                     let b = next_tmp();
                     let ext = next_tmp();
                     let _ = writeln!(out, "  {b} = icmp {} i64 {l}, {r}", llvm_cmp(*cmp));
+                    let _ = writeln!(out, "  {ext} = zext i1 {b} to i64");
+                    let _ = writeln!(out, "  store i64 {ext}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::F32Cmp { dst, lhs, cmp, rhs } => {
+                    let l = load_typed_operand(out, lhs, "float", &mfn.locals, &mut next_tmp);
+                    let r = load_typed_operand(out, rhs, "float", &mfn.locals, &mut next_tmp);
+                    let b = next_tmp();
+                    let ext = next_tmp();
+                    let pred = match cmp {
+                        MirCmp::Eq => "oeq",
+                        MirCmp::Ne => "une",
+                        MirCmp::Lt => "olt",
+                        MirCmp::Le => "ole",
+                        MirCmp::Gt => "ogt",
+                        MirCmp::Ge => "oge",
+                    };
+                    let _ = writeln!(out, "  {b} = fcmp {pred} float {l}, {r}");
                     let _ = writeln!(out, "  {ext} = zext i1 {b} to i64");
                     let _ = writeln!(out, "  store i64 {ext}, ptr %{dst}.slot, align 8");
                 }
@@ -882,7 +978,9 @@ fn emit_fn(
                     let v_ptr = match ptr {
                         MirOperand::ConstI64(0) => "null".to_string(),
                         MirOperand::Local(n) => load_ptr(out, n, &mfn.locals, &mut next_tmp),
-                        MirOperand::ConstI64(_) | MirOperand::ConstF64(_) => "null".to_string(),
+                        MirOperand::ConstI64(_)
+                        | MirOperand::ConstF32(_)
+                        | MirOperand::ConstF64(_) => "null".to_string(),
                     };
                     let v_len = load_operand(out, len, &mfn.locals, &mut next_tmp);
                     let p0 = next_tmp();
@@ -970,6 +1068,7 @@ fn load_typed_operand(
     match op {
         MirOperand::ConstI64(0) if ty == "ptr" => "null".into(),
         MirOperand::ConstI64(n) => n.to_string(),
+        MirOperand::ConstF32(bits) => format!("bitcast (i32 {} to float)", *bits as i32),
         MirOperand::ConstF64(bits) => format!("0x{bits:016X}"),
         MirOperand::Local(name) => {
             if locals.contains_key(name) {

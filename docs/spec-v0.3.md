@@ -114,9 +114,9 @@ Wasm virtual pools use zeroed linear-memory allocations with scope-based cleanup
 
 ## 4. Bitwise Operators & Integer Bit Intrinsics
 
-All fixed-width integer types (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`) support total, non-trapping bitwise operators and hardware-lowered bit intrinsics across MIR, Cranelift, LLVM native, and WebAssembly targets:
+All fixed-width integer types (`i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `u128`, `usize`) support total, non-trapping bitwise operators and hardware-lowered bit intrinsics across MIR, Cranelift, LLVM native, and WebAssembly targets:
 
-- **Operators:** binary `&` (AND), `|` (OR), `^` (XOR), and unary `~` (bitwise complement). On narrow unsigned types (`u8`, `u16`, `u32`), `~x` flips only the type's width bits (`0xFF`, `0xFFFF`, `0xFFFF_FFFF`). Non-integer operands (`bool`, `f64`, `Str`, `Bytes`, structs) are rejected (`E0216`).
+- **Operators:** binary `&` (AND), `|` (OR), `^` (XOR), and unary `~` (bitwise complement). On narrow unsigned types (`u8`, `u16`, `u32`), `~x` flips only the type's width bits (`0xFF`, `0xFFFF`, `0xFFFF_FFFF`). Non-integer operands (`bool`, `f32`, `f64`, `Str`, `Bytes`, structs) are rejected (`E0216`).
 - **Precedence (lowest to highest):** `||` < `&&` < comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) < `..` < `|` < `^` < `&` < additive (`+`, `-`, …) < multiplicative & shifts (`*`, `/`, `%`, `<<`, `>>`, …) < `as` < unary (`-`, `!`, `~`). Comparisons bind looser than bitwise operators, so `x & 1 == 0` parses as `(x & 1) == 0`.
 - **Integer bit intrinsics:** Available both as methods on integer values and under `core::`:
   - `x.leading_zeros()` / `core::leading_zeros(x) -> i64` (`0..=W`, where `W` is the type's bit width)
@@ -124,4 +124,13 @@ All fixed-width integer types (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, 
   - `x.count_ones()` / `core::count_ones(x) -> i64` (`0..=W`)
   - `x.swap_bytes()` / `core::swap_bytes(x)` (preserves integer type; identity on 8-bit)
   - `x.rotate_left(n)` / `core::rotate_left(x, n)` and `x.rotate_right(n)` / `core::rotate_right(x, n)` (preserves integer type; rotates modulo `W`)
+
+---
+
+## 5. Extended Numeric Primitives (`f32`, `i128`, `u128`) & Transcendental `std::math`
+
+- **IEEE-754 binary32 (`f32`):** Full primitive type (`size = 4, align = 4` in layout; single-word slot in MIR aggregates) supporting arithmetic (`+`, `-`, `*`, `/`, unary `-`), IEEE-754 comparisons, explicit `as` casts (`f32 <-> f64`, `f32 <->` all integer types), `f32::MIN` / `f32::MAX`, bit reinterpretation (`core::bits_f32(x: f32) -> u32`, `core::from_bits_f32(bits: u32) -> f32`), `std::bytes` endian codecs (`read_f32_le/be`, `write_f32_le/be`), and `std::fmt` formatting/parsing (`parse_f32`, `format_f32`, `write_f32`).
+- **128-bit integers (`i128`, `u128`):** Signed `[-2^127, 2^127 - 1]` and unsigned `[0, 2^128 - 1]` primitive types (`size = 16, align = 8`; two-word `[lo: i64, hi: i64]` aggregates in MIR with target-independent arithmetic helpers so MIR, Cranelift, LLVM native, WASI, and freestanding WebAssembly execute identically with zero compiler-rt libcalls). Supports checked/wrapping/saturating arithmetic, shifts (`0..128`), bitwise operators, bit intrinsics, `i128::MIN/MAX`, `u128::MIN/MAX`, explicit `as` casts, verifier overflow/range checking using 256-bit exact rationals in `trout-kernel` and `trout-verify`, `std::bytes` endian codecs (`read/write_u128/i128_le/be`), and `std::fmt` formatting/parsing (`parse/format/write_i128/u128`).
+- **Deterministic transcendental `std::math`:** Pure-Trout fdlibm algorithms (≤ 1 ULP, bit-identical across MIR, Cranelift, LLVM, and WebAssembly, with canonical NaN outputs) providing constants (`PI`, `TAU`, `FRAC_PI_2`, `FRAC_PI_4`, `E`, `LN_2`, `LN_10`, `SQRT_2`, `INFINITY`, `NEG_INFINITY`, `NAN`, `EPSILON`), IEEE-754 helpers (`is_infinite`, `is_normal`, `is_subnormal`, `copysign`, `cbrt`, `hypot`), trigonometric and hyperbolic functions (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`), and exponential/logarithmic/power functions (`exp`, `exp2`, `expm1`, `ln`, `log2`, `log10`, `ln_1p`, `powf`, `powi`).
+
 

@@ -13,6 +13,7 @@
 mod bytes;
 mod closures;
 mod memory;
+mod numeric;
 mod pools;
 mod regions;
 mod scope;
@@ -117,6 +118,9 @@ impl IntKind {
 pub enum ResolvedTy {
     Unit,
     Int(IntKind),
+    I128,
+    U128,
+    F32,
     F64,
     StrLit,
     Str,
@@ -166,7 +170,9 @@ impl ResolvedTy {
     pub fn is_aggregate(&self) -> bool {
         matches!(
             self,
-            Self::Struct { .. }
+            Self::I128
+                | Self::U128
+                | Self::Struct { .. }
                 | Self::Enum { .. }
                 | Self::Slice(_)
                 | Self::Str
@@ -179,8 +185,16 @@ impl ResolvedTy {
         ) || matches!(self, Self::Tuple(es) if !es.is_empty())
     }
 
+    pub fn is_f32(&self) -> bool {
+        matches!(self, Self::F32)
+    }
+
     pub fn is_f64(&self) -> bool {
         matches!(self, Self::F64)
+    }
+
+    pub fn is_int128(&self) -> bool {
+        matches!(self, Self::I128 | Self::U128)
     }
 
     pub fn int_kind(&self) -> Option<IntKind> {
@@ -194,6 +208,9 @@ impl ResolvedTy {
         match self {
             Self::Struct { name, .. } | Self::Enum { name, .. } => Some(name.as_str()),
             Self::Int(k) => Some(k.mangle()),
+            Self::I128 => Some("i128"),
+            Self::U128 => Some("u128"),
+            Self::F32 => Some("f32"),
             Self::F64 => Some("f64"),
             Self::Str | Self::StrLit => Some("Str"),
             Self::Bytes => Some("Bytes"),
@@ -205,6 +222,9 @@ impl ResolvedTy {
         match self {
             Self::Unit => "unit".into(),
             Self::Int(k) => k.mangle().into(),
+            Self::I128 => "i128".into(),
+            Self::U128 => "u128".into(),
+            Self::F32 => "f32".into(),
             Self::F64 => "f64".into(),
             Self::StrLit | Self::Str => "str".into(),
             Self::Bytes => "bytes".into(),
@@ -236,9 +256,12 @@ impl ResolvedTy {
         match self {
             Self::Unit | Self::StrLit | Self::FnClosure => MirType::Unit,
             Self::TaskPool | Self::Int(_) => MirType::I64,
+            Self::F32 => MirType::F32,
             Self::F64 => MirType::F64,
             Self::StackPool => MirType::PoolPtr,
-            Self::Str
+            Self::I128
+            | Self::U128
+            | Self::Str
             | Self::Bytes
             | Self::Pool { .. }
             | Self::Span(_)
@@ -301,6 +324,7 @@ struct WorkspaceIndex {
     mono_seen: BTreeSet<String>,
     next_closure_tag: usize,
     runtime_fns: BTreeMap<String, MirExternFn>,
+    helper_fns: BTreeMap<String, MirFn>,
 }
 
 impl WorkspaceIndex {
@@ -326,6 +350,7 @@ impl WorkspaceIndex {
             mono_seen: BTreeSet::new(),
             next_closure_tag: 0,
             runtime_fns: BTreeMap::new(),
+            helper_fns: BTreeMap::new(),
         };
 
         // Pass 1: collect structs, enums, consts, specs, and extern FFI declarations.
@@ -344,6 +369,17 @@ impl WorkspaceIndex {
                     TopItemKind::Const(c) => {
                         idx.consts
                             .insert(c.name.clone(), (c.ty.clone(), c.value.clone()));
+                        if let Some(m) = &f.std_module {
+                            let bare = m.strip_prefix("std::").unwrap_or(m);
+                            idx.consts.insert(
+                                format!("{bare}::{}", c.name),
+                                (c.ty.clone(), c.value.clone()),
+                            );
+                            idx.consts.insert(
+                                format!("std::{bare}::{}", c.name),
+                                (c.ty.clone(), c.value.clone()),
+                            );
+                        }
                     }
                     TopItemKind::ExternBlock(ex) => {
                         for sig in &ex.fns {
@@ -514,8 +550,8 @@ impl WorkspaceIndex {
         let mut candidate_types: Vec<String> = idx.structs.keys().cloned().collect();
         candidate_types.extend(idx.enums.keys().cloned());
         for builtin in [
-            "bool", "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32",
-            "f64", "Str", "Bytes",
+            "bool", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128",
+            "usize", "f32", "f64", "Str", "Bytes",
         ] {
             candidate_types.push(builtin.into());
         }
@@ -677,13 +713,16 @@ impl WorkspaceIndex {
                     "i16" => Ok(ResolvedTy::Int(IntKind::I16)),
                     "i32" => Ok(ResolvedTy::Int(IntKind::I32)),
                     "i64" | "int" => Ok(ResolvedTy::Int(IntKind::I64)),
+                    "i128" => Ok(ResolvedTy::I128),
                     "isize" => Ok(ResolvedTy::Int(IntKind::Isize)),
                     "u8" => Ok(ResolvedTy::Int(IntKind::U8)),
                     "u16" => Ok(ResolvedTy::Int(IntKind::U16)),
                     "u32" => Ok(ResolvedTy::Int(IntKind::U32)),
                     "u64" => Ok(ResolvedTy::Int(IntKind::U64)),
+                    "u128" => Ok(ResolvedTy::U128),
                     "usize" => Ok(ResolvedTy::Int(IntKind::Usize)),
-                    "f64" | "f32" | "real" => Ok(ResolvedTy::F64),
+                    "f32" => Ok(ResolvedTy::F32),
+                    "f64" | "real" => Ok(ResolvedTy::F64),
                     "Str" => Ok(ResolvedTy::Str),
                     "Bytes" => Ok(ResolvedTy::Bytes),
                     "SharedChunk" => Ok(ResolvedTy::Chunk),
@@ -867,12 +906,16 @@ impl WorkspaceIndex {
             ResolvedTy::Unit | ResolvedTy::StrLit | ResolvedTy::FnClosure => Ok(0),
             ResolvedTy::TaskPool
             | ResolvedTy::Int(_)
+            | ResolvedTy::F32
             | ResolvedTy::F64
             | ResolvedTy::StackPool
             | ResolvedTy::Chunk => Ok(1),
-            ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes | ResolvedTy::DynSpec(_) => {
-                Ok(2)
-            }
+            ResolvedTy::I128
+            | ResolvedTy::U128
+            | ResolvedTy::Slice(_)
+            | ResolvedTy::Str
+            | ResolvedTy::Bytes
+            | ResolvedTy::DynSpec(_) => Ok(2),
             ResolvedTy::Pool { .. } | ResolvedTy::PoolKey(..) | ResolvedTy::Span(_) => Ok(3),
             ResolvedTy::Tuple(elems) => {
                 let mut total = 0;
@@ -1019,6 +1062,7 @@ pub fn lower_general_functions(
         out.push(wrapper_fn);
     }
 
+    out.extend(index.helper_fns.into_values());
     extern_fns.extend(index.runtime_fns.into_values());
     Ok((out, extern_fns))
 }
@@ -1130,6 +1174,9 @@ impl<'a> FnLowerer<'a> {
                 ResolvedTy::Int(_) => {
                     self.terminate(MirTerminator::ReturnVal(MirOperand::ConstI64(0)))
                 }
+                ResolvedTy::F32 => {
+                    self.terminate(MirTerminator::ReturnVal(MirOperand::f32_const(0.0)))
+                }
                 ResolvedTy::F64 => {
                     self.terminate(MirTerminator::ReturnVal(MirOperand::f64_const(0.0)))
                 }
@@ -1165,7 +1212,19 @@ impl<'a> FnLowerer<'a> {
                 self.store_val_into_words(&mat, dst_ptr, base_word_offset)
             }
             LoweredVal::Scalar { op, ty } => {
-                if ty.is_f64() {
+                if ty.is_f32() {
+                    let bits = self.fresh_local("f32_2i", MirType::I64);
+                    self.emit(MirStmt::BitcastF32ToI64 {
+                        dst: bits.clone(),
+                        val: op.clone(),
+                    });
+                    self.emit(MirStmt::StoreI64 {
+                        base: dst_ptr.to_string(),
+                        idx: MirOperand::ConstI64(base_word_offset as i64),
+                        val: MirOperand::Local(bits),
+                        bounds_proven: true,
+                    });
+                } else if ty.is_f64() {
                     let bits = self.fresh_local("f2i", MirType::I64);
                     self.emit(MirStmt::BitcastF64ToI64 {
                         dst: bits.clone(),
@@ -1285,6 +1344,24 @@ impl<'a> FnLowerer<'a> {
                 Ok(LoweredVal::Scalar {
                     op: MirOperand::Local(dst),
                     ty: ty.clone(),
+                })
+            }
+            ResolvedTy::F32 => {
+                let bits = self.fresh_local("ld_f32_bits", MirType::I64);
+                self.emit(MirStmt::LoadI64 {
+                    dst: bits.clone(),
+                    base: src_ptr.to_string(),
+                    idx: MirOperand::ConstI64(base_word_offset as i64),
+                    bounds_proven: true,
+                });
+                let f = self.fresh_local("i2f32", MirType::F32);
+                self.emit(MirStmt::BitcastI64ToF32 {
+                    dst: f.clone(),
+                    val: MirOperand::Local(bits),
+                });
+                Ok(LoweredVal::Scalar {
+                    op: MirOperand::Local(f),
+                    ty: ResolvedTy::F32,
                 })
             }
             ResolvedTy::F64 => {
@@ -1672,6 +1749,12 @@ impl<'a> FnLowerer<'a> {
                 }
                 if binding.ty.is_aggregate() {
                     if op != AssignOp::Eq {
+                        if binding.ty.is_int128() {
+                            let cur = self.read_var(&binding);
+                            let new_val = self.lower_arith_op(assign_to_binop(op), cur, rhs)?;
+                            self.store_val_into_words(&new_val, &binding.mir_name, 0)?;
+                            return Ok(());
+                        }
                         return Err(err("compound assignment unsupported on aggregates"));
                     }
                     self.store_val_into_words(&rhs, &binding.mir_name, 0)?;
@@ -1752,22 +1835,47 @@ impl<'a> FnLowerer<'a> {
                     idx: MirOperand::ConstI64(0),
                 });
                 if elem_ty.is_aggregate() {
-                    if op != AssignOp::Eq {
-                        return Err(err("aggregate element requires simple assignment"));
-                    }
                     let stride = self.index.word_count(&elem_ty)? as i64 * 8;
                     let off = self.math(MirBinOp::Mul, idx_op, MirOperand::ConstI64(stride));
                     let addr = self.ptr_offset(&data_ptr, off);
                     let rhs = self.lower_expr(value, Some(&elem_ty))?;
-                    Self::check_element_type(&elem_ty, &rhs)?;
-                    Regions::check(self.value_region(&rhs), self.expression_region(slice_expr))?;
-                    return self.store_val_into_words(&rhs, &addr, 0);
+                    let final_val = if op == AssignOp::Eq {
+                        rhs
+                    } else if elem_ty.is_int128() {
+                        let cur = self.load_val_from_words(&addr, 0, &elem_ty)?;
+                        self.lower_arith_op(assign_to_binop(op), cur, rhs)?
+                    } else {
+                        return Err(err("aggregate element requires simple assignment"));
+                    };
+                    Self::check_element_type(&elem_ty, &final_val)?;
+                    Regions::check(
+                        self.value_region(&final_val),
+                        self.expression_region(slice_expr),
+                    )?;
+                    return self.store_val_into_words(&final_val, &addr, 0);
                 }
                 let rhs = self.lower_expr(value, Some(&elem_ty))?;
                 let final_val = if op == AssignOp::Eq {
                     rhs
                 } else {
-                    let cur = if elem_ty.is_f64() {
+                    let cur = if elem_ty.is_f32() {
+                        let bits = self.fresh_local("sl_cur_f32b", MirType::I64);
+                        self.emit(MirStmt::LoadI64 {
+                            dst: bits.clone(),
+                            base: data_ptr.clone(),
+                            idx: idx_op.clone(),
+                            bounds_proven: false,
+                        });
+                        let tmp = self.fresh_local("sl_cur_f32", MirType::F32);
+                        self.emit(MirStmt::BitcastI64ToF32 {
+                            dst: tmp.clone(),
+                            val: MirOperand::Local(bits),
+                        });
+                        LoweredVal::Scalar {
+                            op: MirOperand::Local(tmp),
+                            ty: elem_ty.clone(),
+                        }
+                    } else if elem_ty.is_f64() {
                         let tmp = self.fresh_local("sl_cur", MirType::F64);
                         self.emit(MirStmt::LoadF64 {
                             dst: tmp.clone(),
@@ -1792,7 +1900,19 @@ impl<'a> FnLowerer<'a> {
                 let LoweredVal::Scalar { op: val_op, .. } = final_val else {
                     return Err(err("slice element assignment requires scalar element"));
                 };
-                if elem_ty.is_f64() {
+                if elem_ty.is_f32() {
+                    let bits = self.fresh_local("sl_f32b", MirType::I64);
+                    self.emit(MirStmt::BitcastF32ToI64 {
+                        dst: bits.clone(),
+                        val: val_op,
+                    });
+                    self.emit(MirStmt::StoreI64 {
+                        base: data_ptr,
+                        idx: idx_op,
+                        val: MirOperand::Local(bits),
+                        bounds_proven: false,
+                    });
+                } else if elem_ty.is_f64() {
                     self.emit(MirStmt::StoreF64 {
                         base: data_ptr,
                         idx: idx_op,
@@ -1955,7 +2075,10 @@ impl<'a> FnLowerer<'a> {
             match t {
                 ResolvedTy::Struct { name, .. } if trout_check::linear_handle(name) => true,
                 ResolvedTy::TaskPool
+                | ResolvedTy::F32
                 | ResolvedTy::F64
+                | ResolvedTy::I128
+                | ResolvedTy::U128
                 | ResolvedTy::Str
                 | ResolvedTy::Bytes
                 | ResolvedTy::Pool { .. }
@@ -1985,12 +2108,14 @@ impl<'a> FnLowerer<'a> {
     ) -> Result<LoweredVal, LowerError> {
         match &expr.kind {
             ExprKind::IntLit(raw) => {
-                let cleaned = raw.replace('_', "");
-                let val = cleaned
-                    .parse::<i64>()
-                    .map_err(|_| err(format!("invalid integer literal `{raw}`")))?;
+                if let Some(ty) = expected
+                    && ty.is_int128()
+                {
+                    return self.lower_i128_literal(raw, ty.clone());
+                }
+                let val_u128 = numeric::parse_u128_literal(raw)?;
                 // The v0.1 slot API uses zero as its invalid-handle sentinel.
-                if val == 0
+                if val_u128 == 0
                     && let Some(t @ ResolvedTy::PoolKey(PoolKind::Slot, _)) = expected
                 {
                     let ptr = self.alloc_aggregate("null_handle", t)?;
@@ -2002,6 +2127,18 @@ impl<'a> FnLowerer<'a> {
                         ty: t.clone(),
                     });
                 }
+                if expected.is_none() && val_u128 > i64::MAX as u128 {
+                    let ty = if val_u128 <= i128::MAX as u128 {
+                        ResolvedTy::I128
+                    } else {
+                        ResolvedTy::U128
+                    };
+                    return self.lower_i128_const_val(val_u128, ty);
+                }
+                if val_u128 > u64::MAX as u128 {
+                    return Err(err(format!("integer literal `{raw}` out of 64-bit range")));
+                }
+                let val = val_u128 as u64 as i64;
                 let ty = match expected {
                     Some(ResolvedTy::Int(k)) if *k != IntKind::Bool => ResolvedTy::Int(*k),
                     _ => ResolvedTy::Int(IntKind::I64),
@@ -2013,6 +2150,15 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::FloatLit(raw) => {
                 let cleaned = raw.replace('_', "");
+                if expected == Some(&ResolvedTy::F32) {
+                    let val = cleaned
+                        .parse::<f32>()
+                        .map_err(|_| err(format!("invalid f32 literal `{raw}`")))?;
+                    return Ok(LoweredVal::Scalar {
+                        op: MirOperand::f32_const(val),
+                        ty: ResolvedTy::F32,
+                    });
+                }
                 let val = cleaned
                     .parse::<f64>()
                     .map_err(|_| err(format!("invalid float literal `{raw}`")))?;
@@ -2064,27 +2210,179 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Path(path) => {
                 let disp = path.display_str();
-                if disp == "i64::MAX" {
-                    return Ok(LoweredVal::Scalar {
-                        op: MirOperand::ConstI64(i64::MAX),
-                        ty: ResolvedTy::Int(IntKind::I64),
-                    });
+                match disp.as_str() {
+                    "i8::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i8::MIN as i64),
+                            ty: ResolvedTy::Int(IntKind::I8),
+                        });
+                    }
+                    "i8::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i8::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::I8),
+                        });
+                    }
+                    "u8::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(0),
+                            ty: ResolvedTy::Int(IntKind::U8),
+                        });
+                    }
+                    "u8::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(u8::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::U8),
+                        });
+                    }
+                    "i16::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i16::MIN as i64),
+                            ty: ResolvedTy::Int(IntKind::I16),
+                        });
+                    }
+                    "i16::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i16::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::I16),
+                        });
+                    }
+                    "u16::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(0),
+                            ty: ResolvedTy::Int(IntKind::U16),
+                        });
+                    }
+                    "u16::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(u16::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::U16),
+                        });
+                    }
+                    "i32::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i32::MIN as i64),
+                            ty: ResolvedTy::Int(IntKind::I32),
+                        });
+                    }
+                    "i32::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i32::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::I32),
+                        });
+                    }
+                    "u32::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(0),
+                            ty: ResolvedTy::Int(IntKind::U32),
+                        });
+                    }
+                    "u32::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(u32::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::U32),
+                        });
+                    }
+                    "i64::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i64::MIN),
+                            ty: ResolvedTy::Int(IntKind::I64),
+                        });
+                    }
+                    "i64::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i64::MAX),
+                            ty: ResolvedTy::Int(IntKind::I64),
+                        });
+                    }
+                    "isize::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i64::MIN),
+                            ty: ResolvedTy::Int(IntKind::Isize),
+                        });
+                    }
+                    "isize::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(i64::MAX),
+                            ty: ResolvedTy::Int(IntKind::Isize),
+                        });
+                    }
+                    "u64::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(0),
+                            ty: ResolvedTy::Int(IntKind::U64),
+                        });
+                    }
+                    "u64::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(u64::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::U64),
+                        });
+                    }
+                    "usize::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(0),
+                            ty: ResolvedTy::Int(IntKind::Usize),
+                        });
+                    }
+                    "usize::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::ConstI64(u64::MAX as i64),
+                            ty: ResolvedTy::Int(IntKind::Usize),
+                        });
+                    }
+                    "f32::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::f32_const(f32::MIN),
+                            ty: ResolvedTy::F32,
+                        });
+                    }
+                    "f32::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::f32_const(f32::MAX),
+                            ty: ResolvedTy::F32,
+                        });
+                    }
+                    "f64::MIN" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::f64_const(f64::MIN),
+                            ty: ResolvedTy::F64,
+                        });
+                    }
+                    "f64::MAX" => {
+                        return Ok(LoweredVal::Scalar {
+                            op: MirOperand::f64_const(f64::MAX),
+                            ty: ResolvedTy::F64,
+                        });
+                    }
+                    "i128::MIN" => {
+                        return self.lower_i128_const_val(i128::MIN as u128, ResolvedTy::I128);
+                    }
+                    "i128::MAX" => {
+                        return self.lower_i128_const_val(i128::MAX as u128, ResolvedTy::I128);
+                    }
+                    "u128::MIN" => {
+                        return self.lower_i128_const_val(0, ResolvedTy::U128);
+                    }
+                    "u128::MAX" => {
+                        return self.lower_i128_const_val(u128::MAX, ResolvedTy::U128);
+                    }
+                    _ => {}
                 }
-                if disp == "i64::MIN" {
-                    return Ok(LoweredVal::Scalar {
-                        op: MirOperand::ConstI64(i64::MIN),
-                        ty: ResolvedTy::Int(IntKind::I64),
-                    });
-                }
-                if disp == "u8::MAX" {
-                    return Ok(LoweredVal::Scalar {
-                        op: MirOperand::ConstI64(255),
-                        ty: ResolvedTy::Int(IntKind::U8),
-                    });
+                if let Some((cty, cexpr)) = self.index.consts.get(&disp).cloned() {
+                    let rty = self.index.resolve_type(&cty, &self.subst)?;
+                    return self.lower_expr(&cexpr, Some(&rty));
                 }
                 if path.segments.len() >= 2 {
                     let enum_name = &path.segments[path.segments.len() - 2].name;
                     let var_name = &path.segments[path.segments.len() - 1].name;
+                    if self.index.enums.contains_key(enum_name) {
+                        return self.construct_variant(enum_name, var_name, &[], expected);
+                    }
+                    if let Some((cty, cexpr)) = self.index.consts.get(var_name).cloned() {
+                        let rty = self.index.resolve_type(&cty, &self.subst)?;
+                        return self.lower_expr(&cexpr, Some(&rty));
+                    }
                     return self.construct_variant(enum_name, var_name, &[], expected);
                 }
                 Err(err(format!("unsupported path `{disp}`")))
@@ -2235,6 +2533,18 @@ impl<'a> FnLowerer<'a> {
                         op: MirOperand::Local(dst),
                         ty: elem_ty.clone(),
                     })
+                } else if elem_ty.is_f32() {
+                    let bits = self.fresh_local("sl_f32b", MirType::I64);
+                    self.load_indexed_int(&bits, &data_ptr, idx_op, false);
+                    let dst = self.fresh_local("sl_f32", MirType::F32);
+                    self.emit(MirStmt::BitcastI64ToF32 {
+                        dst: dst.clone(),
+                        val: MirOperand::Local(bits),
+                    });
+                    Ok(LoweredVal::Scalar {
+                        op: MirOperand::Local(dst),
+                        ty: ResolvedTy::F32,
+                    })
                 } else {
                     let dst = self.fresh_local("sl_v", MirType::I64);
                     self.load_indexed_int(
@@ -2352,7 +2662,24 @@ impl<'a> FnLowerer<'a> {
                 self.load_val_from_words(&ptr_local, off, &fty)
             }
             ExprKind::Unary { op, expr: inner } => {
+                if *op == UnaryOp::Neg
+                    && let ExprKind::IntLit(raw) = &inner.kind
+                    && matches!(
+                        expected,
+                        None | Some(ResolvedTy::Int(IntKind::I64 | IntKind::Isize))
+                    )
+                    && numeric::parse_u128_literal(raw).ok() == Some((i64::MAX as u128) + 1)
+                {
+                    let ty = expected.cloned().unwrap_or(ResolvedTy::Int(IntKind::I64));
+                    return Ok(LoweredVal::Scalar {
+                        op: MirOperand::ConstI64(i64::MIN),
+                        ty,
+                    });
+                }
                 let v = self.lower_expr(inner, expected)?;
+                if v.ty().is_int128() {
+                    return self.lower_i128_unary(*op, v);
+                }
                 let LoweredVal::Scalar { op: mop, ty } = v else {
                     return Err(err("unary operator requires scalar operand"));
                 };
@@ -2377,6 +2704,26 @@ impl<'a> FnLowerer<'a> {
                             Ok(LoweredVal::Scalar {
                                 op: MirOperand::Local(dst),
                                 ty: ResolvedTy::F64,
+                            })
+                        } else if ty.is_f32() {
+                            let dst = self.fresh_local("f32neg", MirType::F32);
+                            let bits = self.fresh_local("f32bits", MirType::I64);
+                            self.emit(MirStmt::BitcastF32ToI64 {
+                                dst: bits.clone(),
+                                val: mop,
+                            });
+                            let neg = self.math(
+                                MirBinOp::BitXor,
+                                MirOperand::Local(bits),
+                                MirOperand::ConstI64(0x8000_0000_u32 as i64),
+                            );
+                            self.emit(MirStmt::BitcastI64ToF32 {
+                                dst: dst.clone(),
+                                val: neg,
+                            });
+                            Ok(LoweredVal::Scalar {
+                                op: MirOperand::Local(dst),
+                                ty: ResolvedTy::F32,
                             })
                         } else {
                             let dst = self.fresh_local("neg", MirType::I64);
@@ -2432,30 +2779,149 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, expected),
             ExprKind::Cast { expr: inner, ty } => {
                 let dst_ty = self.index.resolve_type(ty, &self.subst)?;
-                let v = self.lower_expr(inner, None)?;
-                let LoweredVal::Scalar {
-                    op: mop,
-                    ty: src_ty,
-                } = v
-                else {
+                let inner_hint = if (dst_ty.is_int128()
+                    || matches!(dst_ty, ResolvedTy::Int(IntKind::U64 | IntKind::Usize)))
+                    && matches!(
+                        inner.kind,
+                        ExprKind::IntLit(_)
+                            | ExprKind::Unary {
+                                op: UnaryOp::Neg,
+                                ..
+                            }
+                    ) {
+                    if matches!(inner.kind, ExprKind::IntLit(_))
+                        || matches!(
+                            &inner.kind,
+                            ExprKind::Unary {
+                                op: UnaryOp::Neg,
+                                expr: e
+                            } if matches!(e.kind, ExprKind::IntLit(_))
+                        )
+                    {
+                        Some(&dst_ty)
+                    } else {
+                        None
+                    }
+                } else if dst_ty.is_f32()
+                    && (matches!(inner.kind, ExprKind::FloatLit(_))
+                        || matches!(
+                            &inner.kind,
+                            ExprKind::Unary {
+                                op: UnaryOp::Neg,
+                                expr: e
+                            } if matches!(e.kind, ExprKind::FloatLit(_))
+                        ))
+                {
+                    Some(&dst_ty)
+                } else {
+                    None
+                };
+                let v = self.lower_expr(inner, inner_hint)?;
+                let src_ty = v.ty();
+                if src_ty.is_int128() || dst_ty.is_int128() {
+                    return self.lower_i128_cast(v, dst_ty);
+                }
+                let LoweredVal::Scalar { op: mop, .. } = v else {
                     return Err(err("cast requires scalar operand"));
                 };
-                if src_ty.is_f64() && !dst_ty.is_f64() {
-                    let dst = self.fresh_local("f2i_cast", MirType::I64);
-                    self.emit(MirStmt::F64ToInt {
+                if src_ty == dst_ty {
+                    return Ok(LoweredVal::Scalar {
+                        op: mop,
+                        ty: dst_ty,
+                    });
+                }
+                if src_ty.is_f32() && dst_ty.is_f64() {
+                    let dst = self.fresh_local("f32_f64", MirType::F64);
+                    self.emit(MirStmt::F32ToF64 {
                         dst: dst.clone(),
                         val: mop,
                     });
                     Ok(LoweredVal::Scalar {
                         op: MirOperand::Local(dst),
-                        ty: dst_ty,
+                        ty: ResolvedTy::F64,
                     })
-                } else if !src_ty.is_f64() && dst_ty.is_f64() {
-                    let dst = self.fresh_local("i2f_cast", MirType::F64);
-                    self.emit(MirStmt::IntToF64 {
+                } else if src_ty.is_f64() && dst_ty.is_f32() {
+                    let dst = self.fresh_local("f64_f32", MirType::F32);
+                    self.emit(MirStmt::F64ToF32 {
                         dst: dst.clone(),
                         val: mop,
                     });
+                    Ok(LoweredVal::Scalar {
+                        op: MirOperand::Local(dst),
+                        ty: ResolvedTy::F32,
+                    })
+                } else if src_ty.is_f32() {
+                    let dst = self.fresh_local("f32_i", MirType::I64);
+                    if matches!(dst_ty, ResolvedTy::Int(IntKind::U64 | IntKind::Usize)) {
+                        self.emit(MirStmt::F32ToUInt {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    } else {
+                        self.emit(MirStmt::F32ToInt {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    }
+                    let mut out = MirOperand::Local(dst);
+                    if let Some(mask) = dst_ty.int_kind().and_then(IntKind::wrap_mask) {
+                        out = self.math(MirBinOp::BitAnd, out, MirOperand::ConstI64(mask));
+                    }
+                    Ok(LoweredVal::Scalar {
+                        op: out,
+                        ty: dst_ty,
+                    })
+                } else if src_ty.is_f64() {
+                    let dst = self.fresh_local("f2i_cast", MirType::I64);
+                    if matches!(dst_ty, ResolvedTy::Int(IntKind::U64 | IntKind::Usize)) {
+                        self.emit(MirStmt::F64ToUInt {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    } else {
+                        self.emit(MirStmt::F64ToInt {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    }
+                    let mut out = MirOperand::Local(dst);
+                    if let Some(mask) = dst_ty.int_kind().and_then(IntKind::wrap_mask) {
+                        out = self.math(MirBinOp::BitAnd, out, MirOperand::ConstI64(mask));
+                    }
+                    Ok(LoweredVal::Scalar {
+                        op: out,
+                        ty: dst_ty,
+                    })
+                } else if dst_ty.is_f32() {
+                    let dst = self.fresh_local("i2f32", MirType::F32);
+                    if matches!(src_ty, ResolvedTy::Int(IntKind::U64 | IntKind::Usize)) {
+                        self.emit(MirStmt::UIntToF32 {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    } else {
+                        self.emit(MirStmt::IntToF32 {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    }
+                    Ok(LoweredVal::Scalar {
+                        op: MirOperand::Local(dst),
+                        ty: ResolvedTy::F32,
+                    })
+                } else if dst_ty.is_f64() {
+                    let dst = self.fresh_local("i2f_cast", MirType::F64);
+                    if matches!(src_ty, ResolvedTy::Int(IntKind::U64 | IntKind::Usize)) {
+                        self.emit(MirStmt::UIntToF64 {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    } else {
+                        self.emit(MirStmt::IntToF64 {
+                            dst: dst.clone(),
+                            val: mop,
+                        });
+                    }
                     Ok(LoweredVal::Scalar {
                         op: MirOperand::Local(dst),
                         ty: ResolvedTy::F64,
@@ -2608,21 +3074,37 @@ impl<'a> FnLowerer<'a> {
             });
         }
 
-        let lv = self.lower_expr(
-            lhs,
-            if binop_to_cmp(op).is_some() {
-                None
-            } else {
-                expected
-            },
-        )?;
+        let mut lhs_expected = if binop_to_cmp(op).is_some() {
+            None
+        } else if matches!(op, BinOp::AddChk | BinOp::SubChk | BinOp::MulChk) {
+            match expected {
+                Some(ResolvedTy::Enum { name, type_args })
+                    if name == "Option" && type_args.len() == 1 =>
+                {
+                    Some(type_args[0].clone())
+                }
+                _ => None,
+            }
+        } else {
+            expected.cloned()
+        };
+        if lhs_expected.is_none() && Self::is_numeric_lit(lhs) {
+            lhs_expected = self.argument_type(rhs);
+        }
+        let lv = self.lower_expr(lhs, lhs_expected.as_ref())?;
         let lhs_ty = lv.ty();
         let byte_comparison = matches!(op, BinOp::Eq | BinOp::Ne)
             && matches!(
                 lhs_ty,
                 ResolvedTy::Str | ResolvedTy::Bytes | ResolvedTy::StrLit
             );
-        let rv = self.lower_expr(rhs, (!byte_comparison).then_some(&lhs_ty))?;
+        let rhs_hint =
+            if byte_comparison || (lhs_ty.is_int128() && matches!(op, BinOp::Shl | BinOp::Shr)) {
+                None
+            } else {
+                Some(&lhs_ty)
+            };
+        let rv = self.lower_expr(rhs, rhs_hint)?;
 
         // Comparisons (including `Str` / `Bytes` byte-for-byte equality!)
         if let Some(cmp) = binop_to_cmp(op) {
@@ -2714,6 +3196,9 @@ impl<'a> FnLowerer<'a> {
                     ty: ResolvedTy::Int(IntKind::Bool),
                 });
             }
+            if lv.ty().is_int128() {
+                return self.lower_i128_cmp(cmp, &lv, &rv);
+            }
             let (LoweredVal::Scalar { op: lop, ty: lty }, LoweredVal::Scalar { op: rop, .. }) =
                 (lv, rv)
             else {
@@ -2722,6 +3207,13 @@ impl<'a> FnLowerer<'a> {
             let dst = self.fresh_local("cmp", MirType::I64);
             if lty.is_f64() {
                 self.emit(MirStmt::FCmp {
+                    dst: dst.clone(),
+                    lhs: lop,
+                    cmp,
+                    rhs: rop,
+                });
+            } else if lty.is_f32() {
+                self.emit(MirStmt::F32Cmp {
                     dst: dst.clone(),
                     lhs: lop,
                     cmp,
@@ -2754,12 +3246,27 @@ impl<'a> FnLowerer<'a> {
         self.lower_arith_op(op, lv, rv)
     }
 
+    fn is_numeric_lit(expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::IntLit(_) | ExprKind::FloatLit(_) => true,
+            ExprKind::Grouped(inner) => Self::is_numeric_lit(inner),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => Self::is_numeric_lit(inner),
+            _ => false,
+        }
+    }
+
     fn lower_arith_op(
         &mut self,
         op: BinOp,
         lv: LoweredVal,
         rv: LoweredVal,
     ) -> Result<LoweredVal, LowerError> {
+        if lv.ty().is_int128() || rv.ty().is_int128() {
+            return self.lower_i128_arith(op, lv, rv);
+        }
         let (LoweredVal::Scalar { op: lop, ty: lty }, LoweredVal::Scalar { op: rop, ty: rty }) =
             (lv, rv)
         else {
@@ -2784,6 +3291,27 @@ impl<'a> FnLowerer<'a> {
             return Ok(LoweredVal::Scalar {
                 op: MirOperand::Local(dst),
                 ty: ResolvedTy::F64,
+            });
+        }
+
+        if lty.is_f32() || rty.is_f32() {
+            let mop = match op {
+                BinOp::Add => MirBinOp::Add,
+                BinOp::Sub => MirBinOp::Sub,
+                BinOp::Mul => MirBinOp::Mul,
+                BinOp::Div => MirBinOp::Div,
+                _ => return Err(err(format!("unsupported f32 binary op `{op:?}`"))),
+            };
+            let dst = self.fresh_local("f32op", MirType::F32);
+            self.emit(MirStmt::F32BinOp {
+                dst: dst.clone(),
+                op: mop,
+                lhs: lop,
+                rhs: rop,
+            });
+            return Ok(LoweredVal::Scalar {
+                op: MirOperand::Local(dst),
+                ty: ResolvedTy::F32,
             });
         }
 
@@ -3365,20 +3893,35 @@ impl<'a> FnLowerer<'a> {
                     self.terminate(MirTerminator::Jump(body_bb.clone()));
                 }
                 Pattern::IntLit(raw, _) => {
-                    let n = raw
-                        .replace('_', "")
-                        .parse::<i64>()
-                        .map_err(|_| err(format!("invalid int pattern `{raw}`")))?;
-                    let op = scrut_tag
-                        .clone()
-                        .ok_or_else(|| err("int pattern requires scalar scrutinee"))?;
-                    self.terminate(MirTerminator::BranchCmp {
-                        lhs: op,
-                        cmp: MirCmp::Eq,
-                        rhs: MirOperand::ConstI64(n),
-                        then_bb: body_bb.clone(),
-                        else_bb: fail_bb.clone(),
-                    });
+                    if sval.ty().is_int128() {
+                        let lit = self.lower_i128_literal(raw, sval.ty())?;
+                        let eq = self.lower_i128_cmp(MirCmp::Eq, &sval, &lit)?;
+                        let LoweredVal::Scalar { op: eq_op, .. } = eq else {
+                            unreachable!()
+                        };
+                        self.terminate(MirTerminator::BranchCmp {
+                            lhs: eq_op,
+                            cmp: MirCmp::Ne,
+                            rhs: MirOperand::ConstI64(0),
+                            then_bb: body_bb.clone(),
+                            else_bb: fail_bb.clone(),
+                        });
+                    } else {
+                        let n = raw
+                            .replace('_', "")
+                            .parse::<i64>()
+                            .map_err(|_| err(format!("invalid int pattern `{raw}`")))?;
+                        let op = scrut_tag
+                            .clone()
+                            .ok_or_else(|| err("int pattern requires scalar scrutinee"))?;
+                        self.terminate(MirTerminator::BranchCmp {
+                            lhs: op,
+                            cmp: MirCmp::Eq,
+                            rhs: MirOperand::ConstI64(n),
+                            then_bb: body_bb.clone(),
+                            else_bb: fail_bb.clone(),
+                        });
+                    }
                 }
                 Pattern::BoolLit(b, _) => {
                     let op = scrut_tag
@@ -3480,8 +4023,24 @@ impl<'a> FnLowerer<'a> {
                                 }
                             }
                             Pattern::IntLit(s, _) => {
-                                let n = s.replace('_', "").parse::<i64>().unwrap_or(0);
-                                if let LoweredVal::Scalar { op: fop, .. } = fval {
+                                if fval.ty().is_int128() {
+                                    let lit = self.lower_i128_literal(s, fval.ty())?;
+                                    let eq = self.lower_i128_cmp(MirCmp::Eq, &fval, &lit)?;
+                                    let LoweredVal::Scalar { op: eq_op, .. } = eq else {
+                                        unreachable!()
+                                    };
+                                    let ok_n = self.fresh_bb("lit_ok");
+                                    self.terminate(MirTerminator::BranchCmp {
+                                        lhs: eq_op,
+                                        cmp: MirCmp::Ne,
+                                        rhs: MirOperand::ConstI64(0),
+                                        then_bb: ok_n.clone(),
+                                        else_bb: fail_bb.clone(),
+                                    });
+                                    self.start_block(ok_n);
+                                    nested_mismatch = true;
+                                } else if let LoweredVal::Scalar { op: fop, .. } = fval {
+                                    let n = s.replace('_', "").parse::<i64>().unwrap_or(0);
                                     let ok_n = self.fresh_bb("lit_ok");
                                     self.terminate(MirTerminator::BranchCmp {
                                         lhs: fop,
@@ -3998,8 +4557,8 @@ impl<'a> FnLowerer<'a> {
                 temporary = Some(value);
                 ty
             };
-            if let ResolvedTy::Int(kind) = recv_ty
-                && kind != IntKind::Bool
+            if (matches!(recv_ty, ResolvedTy::Int(kind) if kind != IntKind::Bool)
+                || recv_ty.is_int128())
                 && matches!(
                     method_name.as_str(),
                     "leading_zeros"
@@ -4032,6 +4591,9 @@ impl<'a> FnLowerer<'a> {
                     }
                     None
                 };
+                if rv.ty().is_int128() {
+                    return self.lower_i128_bit_intrinsic(&method_name, rv, shift);
+                }
                 return self.lower_bit_intrinsic(&method_name, rv, shift);
             }
             if let Some(rname) = recv_ty.type_name()
@@ -4135,7 +4697,12 @@ impl<'a> FnLowerer<'a> {
                 if args.len() < 2 {
                     return Err(err("`assert_eq` expects 2 arguments"));
                 }
-                let lv = self.lower_expr(&args[0].expr, None)?;
+                let l_hint = if Self::is_numeric_lit(&args[0].expr) {
+                    self.argument_type(&args[1].expr)
+                } else {
+                    None
+                };
+                let lv = self.lower_expr(&args[0].expr, l_hint.as_ref())?;
                 let lt = lv.ty();
                 let hint =
                     (!matches!(lt, ResolvedTy::Str | ResolvedTy::Bytes | ResolvedTy::StrLit))
@@ -4157,6 +4724,13 @@ impl<'a> FnLowerer<'a> {
                         }
                 ) {
                     let LoweredVal::Scalar { op, .. } = self.lower_bytes_eq(lv, rv)? else {
+                        unreachable!()
+                    };
+                    op
+                } else if lv.ty().is_int128() {
+                    let LoweredVal::Scalar { op, .. } =
+                        self.lower_i128_cmp(MirCmp::Eq, &lv, &rv)?
+                    else {
                         unreachable!()
                     };
                     op
@@ -4215,6 +4789,13 @@ impl<'a> FnLowerer<'a> {
                     let eq_loc = self.fresh_local("aeq", MirType::I64);
                     if lty.is_f64() {
                         self.emit(MirStmt::FCmp {
+                            dst: eq_loc.clone(),
+                            lhs: lop,
+                            cmp: MirCmp::Eq,
+                            rhs: rop,
+                        });
+                    } else if lty.is_f32() {
+                        self.emit(MirStmt::F32Cmp {
                             dst: eq_loc.clone(),
                             lhs: lop,
                             cmp: MirCmp::Eq,
@@ -4328,13 +4909,27 @@ impl<'a> FnLowerer<'a> {
                         len: MirOperand::Local(len_loc),
                     });
                 }
+                val @ LoweredVal::AggregatePtr {
+                    ty: ResolvedTy::I128 | ResolvedTy::U128,
+                    ..
+                } => self.lower_i128_println(val)?,
                 LoweredVal::Scalar { op, ty } if ty.is_f64() => {
                     self.emit(MirStmt::PrintF64 { val: op })
+                }
+                LoweredVal::Scalar { op, ty } if ty.is_f32() => {
+                    let wide = self.fresh_local("pr_f64", MirType::F64);
+                    self.emit(MirStmt::F32ToF64 {
+                        dst: wide.clone(),
+                        val: op,
+                    });
+                    self.emit(MirStmt::PrintF64 {
+                        val: MirOperand::Local(wide),
+                    });
                 }
                 LoweredVal::Scalar { op, .. } => self.emit(MirStmt::PrintI64 { val: op }),
                 _ => {
                     return Err(err(
-                        "`println` supports string literals, `Str`, `Bytes`, ints, bools, and f64",
+                        "`println` supports string literals, `Str`, `Bytes`, ints, bools, and floats",
                     ));
                 }
             }
@@ -4972,7 +5567,53 @@ impl<'a> FnLowerer<'a> {
         match &expr.kind {
             ExprKind::Grouped(inner) => self.peek_expr_resolved_ty(inner),
             ExprKind::SelfRef => self.vars.get("self").map(|b| b.ty.clone()),
-            ExprKind::Ident(n) => self.vars.get(n).map(|b| b.ty.clone()),
+            ExprKind::Ident(n) => {
+                if let Some(b) = self.vars.get(n) {
+                    return Some(b.ty.clone());
+                }
+                if let Some((cty, _)) = self.index.consts.get(n) {
+                    return self.index.resolve_type(cty, &self.subst).ok();
+                }
+                None
+            }
+            ExprKind::Path(p) => {
+                let disp = p.display_str();
+                if let Some((cty, _)) = self.index.consts.get(&disp) {
+                    return self.index.resolve_type(cty, &self.subst).ok();
+                }
+                if p.segments.len() == 2 && matches!(p.segments[1].name.as_str(), "MIN" | "MAX") {
+                    let prim = match p.segments[0].name.as_str() {
+                        "i8" => Some(ResolvedTy::Int(IntKind::I8)),
+                        "u8" => Some(ResolvedTy::Int(IntKind::U8)),
+                        "i16" => Some(ResolvedTy::Int(IntKind::I16)),
+                        "u16" => Some(ResolvedTy::Int(IntKind::U16)),
+                        "i32" => Some(ResolvedTy::Int(IntKind::I32)),
+                        "u32" => Some(ResolvedTy::Int(IntKind::U32)),
+                        "i64" => Some(ResolvedTy::Int(IntKind::I64)),
+                        "u64" => Some(ResolvedTy::Int(IntKind::U64)),
+                        "isize" => Some(ResolvedTy::Int(IntKind::Isize)),
+                        "usize" => Some(ResolvedTy::Int(IntKind::Usize)),
+                        "i128" => Some(ResolvedTy::I128),
+                        "u128" => Some(ResolvedTy::U128),
+                        "f32" => Some(ResolvedTy::F32),
+                        "f64" => Some(ResolvedTy::F64),
+                        _ => None,
+                    };
+                    if prim.is_some() {
+                        return prim;
+                    }
+                }
+                if p.segments.len() >= 2
+                    && !self
+                        .index
+                        .enums
+                        .contains_key(&p.segments[p.segments.len() - 2].name)
+                    && let Some((cty, _)) = self.index.consts.get(p.last_ident())
+                {
+                    return self.index.resolve_type(cty, &self.subst).ok();
+                }
+                None
+            }
             ExprKind::Field { target, name } => {
                 let parent = self.peek_expr_resolved_ty(target)?;
                 self.field_offset_and_ty(&parent, name)
@@ -4986,6 +5627,10 @@ impl<'a> FnLowerer<'a> {
     fn argument_type(&self, expr: &Expr) -> Option<ResolvedTy> {
         match &expr.kind {
             ExprKind::Grouped(x) => self.argument_type(x),
+            ExprKind::Unary {
+                op: UnaryOp::Neg | UnaryOp::BitNot,
+                expr: inner,
+            } => self.argument_type(inner),
             ExprKind::Cast { ty, .. } => self.index.resolve_type(ty, &self.subst).ok(),
             ExprKind::BoolLit(_) => Some(ResolvedTy::Int(IntKind::Bool)),
             ExprKind::FloatLit(_) => Some(ResolvedTy::F64),

@@ -8,7 +8,55 @@ use super::*;
 pub(super) fn is_std_aead_copy(name: &str) -> bool {
     matches!(
         name,
-        "std__crypto__chacha20_poly1305_seal" | "std__crypto__chacha20_poly1305_open"
+        "std__crypto__chacha20_poly1305_seal"
+            | "std__crypto__chacha20_poly1305_open"
+            | "std__crypto__aes256_gcm_seal"
+            | "std__crypto__aes256_gcm_open"
+            | "std__crypto__hmac_sha256"
+            | "std__crypto__hkdf_sha256_extract"
+            | "std__crypto__hkdf_sha256_expand"
+            | "std__crypto__hkdf_sha256"
+            | "std__crypto__hmac_sha512"
+            | "std__crypto__hkdf_sha512_extract"
+            | "std__crypto__hkdf_sha512_expand"
+            | "std__crypto__hkdf_sha512"
+            | "std__crypto__argon2id_hash"
+            | "std__crypto__ed25519_from_seed"
+            | "std__crypto__ed25519_public_key"
+            | "std__crypto__ed25519_sign"
+            | "std__crypto__x25519_from_bytes"
+            | "std__crypto__x25519_public_key"
+            | "std__crypto__x25519_diffie_hellman"
+            | "std__crypto__ml_dsa65_from_seed"
+            | "std__crypto__ml_dsa65_public_key"
+            | "std__crypto__ml_dsa65_sign"
+            | "std__crypto__ml_dsa87_from_seed"
+            | "std__crypto__ml_dsa87_public_key"
+            | "std__crypto__ml_dsa87_sign"
+            | "std__crypto__secret_from_bytes"
+            | "std__crypto__secret_take_bytes"
+            | "std__crypto__secret_expose"
+    )
+}
+
+fn is_core_crypto_write(name: &str) -> bool {
+    matches!(
+        name,
+        "core::hmac_sha256"
+            | "core::hkdf_sha256_expand"
+            | "core::hkdf_sha256"
+            | "core::hmac_sha512"
+            | "core::hkdf_sha512_expand"
+            | "core::hkdf_sha512"
+            | "core::argon2id_hash"
+            | "core::ed25519_public_key"
+            | "core::ed25519_sign"
+            | "core::x25519_public_key"
+            | "core::ml_dsa65_public_key"
+            | "core::ml_dsa65_sign"
+            | "core::ml_dsa87_public_key"
+            | "core::ml_dsa87_sign"
+            | "core::secret_expose"
     )
 }
 
@@ -133,7 +181,11 @@ impl FnLowerer<'_> {
                             "from_bytes" | "from_str" | "try_alloc" | "format" | "build_text"
                         ) || matches!(
                             p.display_str().as_str(),
-                            "core::chacha20_poly1305_seal" | "core::chacha20_poly1305_open"
+                            "core::chacha20_poly1305_seal"
+                                | "core::chacha20_poly1305_open"
+                                | "core::aes256_gcm_seal"
+                                | "core::aes256_gcm_open"
+                                | "core::x25519_diffie_hellman"
                         ) =>
                     {
                         args.first().map_or(0, |a| self.expression_region(&a.expr))
@@ -165,6 +217,10 @@ impl FnLowerer<'_> {
             ExprKind::Bracket { target, .. } => target.as_ref(),
             _ => callee,
         };
+        if matches!(&callee.kind, ExprKind::Path(p) if is_core_crypto_write(p.display_str().as_str()))
+        {
+            return Ok(());
+        }
         // A collection retains inserted elements; their backing stores must
         // survive for at least as long as the collection's own storage.
         if let ExprKind::Field { target, name } = &callee.kind

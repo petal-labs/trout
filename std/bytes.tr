@@ -311,6 +311,78 @@ pub fn write_f64_be(mut b: Bytes, off: i64, value: f64) -> bool {
     write_u64_be(mut b, off, core::bits(value) as u64)
 }
 
+pub fn read_f32_le(b: Bytes, off: i64) -> Option[f32] {
+    let v = read_u32_le(b, off)?
+    Some(core::from_bits_f32(v))
+}
+
+pub fn write_f32_le(mut b: Bytes, off: i64, value: f32) -> bool {
+    write_u32_le(mut b, off, core::bits_f32(value))
+}
+
+pub fn read_f32_be(b: Bytes, off: i64) -> Option[f32] {
+    let v = read_u32_be(b, off)?
+    Some(core::from_bits_f32(v))
+}
+
+pub fn write_f32_be(mut b: Bytes, off: i64, value: f32) -> bool {
+    write_u32_be(mut b, off, core::bits_f32(value))
+}
+
+pub fn read_u128_le(b: Bytes, off: i64) -> Option[u128] {
+    if off < 0 || off > b.len || b.len - off < 16 {
+        return None
+    }
+    let lo = read_u64_le(b, off)?
+    let hi = read_u64_le(b, off + 8)?
+    Some(((hi as u128) << 64) | (lo as u128))
+}
+
+pub fn write_u128_le(mut b: Bytes, off: i64, value: u128) -> bool {
+    if off < 0 || off > b.len || b.len - off < 16 {
+        return false
+    }
+    let lo = value as u64
+    let hi = (value >> 64) as u64
+    write_u64_le(mut b, off, lo) && write_u64_le(mut b, off + 8, hi)
+}
+
+pub fn read_u128_be(b: Bytes, off: i64) -> Option[u128] {
+    if off < 0 || off > b.len || b.len - off < 16 {
+        return None
+    }
+    let hi = read_u64_be(b, off)?
+    let lo = read_u64_be(b, off + 8)?
+    Some(((hi as u128) << 64) | (lo as u128))
+}
+
+pub fn write_u128_be(mut b: Bytes, off: i64, value: u128) -> bool {
+    if off < 0 || off > b.len || b.len - off < 16 {
+        return false
+    }
+    let hi = (value >> 64) as u64
+    let lo = value as u64
+    write_u64_be(mut b, off, hi) && write_u64_be(mut b, off + 8, lo)
+}
+
+pub fn read_i128_le(b: Bytes, off: i64) -> Option[i128] {
+    let v = read_u128_le(b, off)?
+    Some(v as i128)
+}
+
+pub fn write_i128_le(mut b: Bytes, off: i64, value: i128) -> bool {
+    write_u128_le(mut b, off, value as u128)
+}
+
+pub fn read_i128_be(b: Bytes, off: i64) -> Option[i128] {
+    let v = read_u128_be(b, off)?
+    Some(v as i128)
+}
+
+pub fn write_i128_be(mut b: Bytes, off: i64, value: i128) -> bool {
+    write_u128_be(mut b, off, value as u128)
+}
+
 @test
 fn utf8_edges() {
     pool p = StackPool::fixed(512)
@@ -409,4 +481,59 @@ fn comparing_and_copying() {
     assert_eq(compare(a, a), 0)
     assert(equal(a, a))
     assert(!equal(a, b))
+}
+
+@test
+fn extended_numeric_codecs() {
+    pool p = StackPool::fixed(128)
+    let mut b = match Bytes::try_alloc(mut p, 20, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let fv: f32 = -3.25
+    assert(write_f32_le(mut b, 0, fv))
+    assert_eq(match read_f32_le(b, 0) {
+        Some(v) => v,
+        None => 0.0 as f32,
+    }, fv)
+    assert(write_f32_be(mut b, 0, fv))
+    assert_eq(match read_f32_be(b, 0) {
+        Some(v) => v,
+        None => 0.0 as f32,
+    }, fv)
+    let uv: u128 = 0x0123456789abcdef_fedcba9876543210
+    assert(write_u128_le(mut b, 4, uv))
+    assert_eq(core::octet(b, 4), 16)
+    assert_eq(core::octet(b, 19), 1)
+    assert_eq(match read_u128_le(b, 4) {
+        Some(v) => v,
+        None => 0 as u128,
+    }, uv)
+    assert(write_u128_be(mut b, 4, uv))
+    assert_eq(core::octet(b, 4), 1)
+    assert_eq(core::octet(b, 19), 16)
+    assert_eq(match read_u128_be(b, 4) {
+        Some(v) => v,
+        None => 0 as u128,
+    }, uv)
+    let iv: i128 = -170141183460469231731687303715884105727
+    assert(write_i128_le(mut b, 4, iv))
+    assert_eq(match read_i128_le(b, 4) {
+        Some(v) => v,
+        None => 0 as i128,
+    }, iv)
+    assert(write_i128_be(mut b, 4, iv))
+    assert_eq(match read_i128_be(b, 4) {
+        Some(v) => v,
+        None => 0 as i128,
+    }, iv)
+    assert(!write_u128_le(mut b, 5, uv))
+    assert(!write_f32_be(mut b, 17, fv))
+    assert(match read_u128_be(b, 5) {
+        Some(_) => false,
+        None => true,
+    })
 }

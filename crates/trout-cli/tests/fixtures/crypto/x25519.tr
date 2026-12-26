@@ -1,0 +1,219 @@
+use std::crypto
+
+use std::encoding
+
+fn check_rfc7748() -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(1024)
+    let alice_sec = encoding::hex_decode(mut p, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+    let bob_sec = encoding::hex_decode(mut p, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?
+    let expected_apub = encoding::hex_decode(mut p, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")?
+    let expected_bpub = encoding::hex_decode(mut p, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")?
+    let expected_shared = encoding::hex_decode(mut p, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")?
+    let alice = match crypto::x25519_from_bytes(mut p, alice_sec) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let bob = match crypto::x25519_from_bytes(mut p, bob_sec) {
+        Ok(k) => k,
+        Err(_) => {
+            crypto::x25519_close(move alice)
+            return Ok(false)
+        },
+    }
+    let apub = match crypto::x25519_public_key(mut p, alice) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::x25519_close(move bob)
+            crypto::x25519_close(move alice)
+            return Ok(false)
+        },
+    }
+    let bpub = match crypto::x25519_public_key(mut p, bob) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::x25519_close(move bob)
+            crypto::x25519_close(move alice)
+            return Ok(false)
+        },
+    }
+    let s1 = match crypto::x25519_diffie_hellman(mut p, alice, bpub) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::x25519_close(move bob)
+            crypto::x25519_close(move alice)
+            return Ok(false)
+        },
+    }
+    let s2 = match crypto::x25519_diffie_hellman(mut p, bob, apub) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::x25519_close(move bob)
+            crypto::x25519_close(move alice)
+            return Ok(false)
+        },
+    }
+    crypto::x25519_close(move bob)
+    crypto::x25519_close(move alice)
+    Ok(apub.eq(expected_apub) && bpub.eq(expected_bpub) && s1.eq(expected_shared) && s2.eq(expected_shared))
+}
+
+@test
+fn rfc7748_alice_and_bob_diffie_hellman() {
+    assert(match check_rfc7748() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn check_low_order_and_limits() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let secret = Bytes::try_alloc(mut p, 32, 17)?
+    assert(match crypto::x25519_from_bytes(mut p, Bytes::try_alloc(mut p, 31, 0)?) {
+        Err(crypto::InvalidSeedLength) => true,
+        _ => false,
+    })
+    let key = match crypto::x25519_from_bytes(mut p, secret) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let zero_point = Bytes::try_alloc(mut p, 32, 0)?
+    let mut order4_point = Bytes::try_alloc(mut p, 32, 0)?
+    let _ = core::set(mut order4_point, 0, 1)
+    let bad_peer = Bytes::try_alloc(mut p, 31, 0)?
+    pool exact = StackPool::fixed(48)
+    assert(match crypto::x25519_diffie_hellman(mut exact, key, zero_point) {
+        Err(crypto::LowOrderPoint) => true,
+        _ => false,
+    })
+    assert_eq(exact.remaining(), 48)
+    assert(match crypto::x25519_diffie_hellman(mut exact, key, order4_point) {
+        Err(crypto::LowOrderPoint) => true,
+        _ => false,
+    })
+    assert_eq(exact.remaining(), 48)
+    assert(match crypto::x25519_diffie_hellman(mut exact, key, bad_peer) {
+        Err(crypto::InvalidPeerKeyLength) => true,
+        _ => false,
+    })
+    assert_eq(exact.remaining(), 48)
+    let valid_peer = match crypto::x25519_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::x25519_close(move key)
+            return Ok(false)
+        },
+    }
+    pool tiny = StackPool::fixed(47)
+    assert(match crypto::x25519_diffie_hellman(mut tiny, key, valid_peer) {
+        Err(crypto::KeyPoolFull) => true,
+        _ => false,
+    })
+    assert_eq(tiny.remaining(), 47)
+    let ok_shared = match crypto::x25519_diffie_hellman(mut exact, key, valid_peer) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::x25519_close(move key)
+            return Ok(false)
+        },
+    }
+    crypto::x25519_close(move key)
+    Ok(ok_shared.len == 32 && exact.remaining() == 0)
+}
+
+@test
+fn rejects_low_order_points_without_touching_pool() {
+    assert(match check_low_order_and_limits() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+@test
+fn live_generate_and_agreement() ! Rand {
+    pool p = StackPool::fixed(512)
+    let a = match crypto::x25519_generate(mut p) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let b = match crypto::x25519_generate(mut p) {
+        Ok(k) => k,
+        Err(_) => {
+            crypto::x25519_close(move a)
+            assert(false)
+            return
+        },
+    }
+    let apub = match crypto::x25519_public_key(mut p, a) {
+        Ok(v) => v,
+        Err(_) => {
+            crypto::x25519_close(move b)
+            crypto::x25519_close(move a)
+            assert(false)
+            return
+        },
+    }
+    let bpub = match crypto::x25519_public_key(mut p, b) {
+        Ok(v) => v,
+        Err(_) => {
+            crypto::x25519_close(move b)
+            crypto::x25519_close(move a)
+            assert(false)
+            return
+        },
+    }
+    let s1 = match crypto::x25519_diffie_hellman(mut p, a, bpub) {
+        Ok(v) => v,
+        Err(_) => {
+            crypto::x25519_close(move b)
+            crypto::x25519_close(move a)
+            assert(false)
+            return
+        },
+    }
+    let s2 = match crypto::x25519_diffie_hellman(mut p, b, apub) {
+        Ok(v) => v,
+        Err(_) => {
+            crypto::x25519_close(move b)
+            crypto::x25519_close(move a)
+            assert(false)
+            return
+        },
+    }
+    crypto::x25519_close(move b)
+    crypto::x25519_close(move a)
+    assert(s1.len == 32 && s1.eq(s2))
+}
+
+@sim_test
+fn sim_rejects_live_generate_and_cleans_up_key() ! Rand {
+    pool p = StackPool::fixed(256)
+    assert(match crypto::x25519_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    let sec = match Bytes::try_alloc(mut p, 32, 3) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let key = match crypto::x25519_from_bytes(mut p, sec) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk = match crypto::x25519_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(pk.len, 32)
+}

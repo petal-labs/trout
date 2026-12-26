@@ -22,7 +22,7 @@ impl Engine<'_> {
                 return None;
             }
             let input = match kind {
-                "bool" if matches!(n.num, 0 | 1) => ConcreteVal::Bool(n.num == 1),
+                "bool" if n.num == 0 || n.num == 1 => ConcreteVal::Bool(n.num == 1),
                 _ => {
                     let (lo, hi) = integer_limits(kind)?;
                     if !(lo..=hi).contains(&n.num) {

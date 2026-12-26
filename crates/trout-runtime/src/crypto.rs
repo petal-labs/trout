@@ -1,13 +1,41 @@
-//! Streaming digests and keyed operations built on RustCrypto.
-//! Each keyed operation borrows one Trout byte view at a time. Lowering emits
-//! the whole sequence synchronously on the same thread-local runtime table.
+//! Streaming digests, keyed operations, digital signatures, key agreement,
+//! password hashing, and zeroizing secret storage built on RustCrypto.
+//! Each multi-buffer operation borrows one Trout byte view at a time. Lowering
+//! emits the whole sequence synchronously on the same thread-local runtime table.
 use crate::standard_io::Op;
+use aes_gcm::Aes256Gcm;
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, Nonce};
+use curve25519_dalek::MontgomeryPoint;
+use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use ml_dsa::{
+    EncodedVerifyingKey, MlDsa65, MlDsa87, MlDsaParams, Seed as MlDsaSeed,
+    Signature as MlDsaSignature, SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
+};
+use sha2::{Sha256, Sha512};
 use std::{fmt, mem};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+
+pub(crate) const ED25519_KEY_LEN: usize = 32;
+pub(crate) const ED25519_SIG_LEN: usize = 64;
+pub(crate) const X25519_KEY_LEN: usize = 32;
+pub(crate) const ML_DSA_SEED_LEN: usize = 32;
+pub(crate) const ML_DSA_65_PK_LEN: usize = 1952;
+pub(crate) const ML_DSA_87_PK_LEN: usize = 2592;
+pub(crate) const SECRET_MAX_LEN: usize = 64 * 1024 * 1024;
+
+const TAG_LEN: usize = 16;
+// The provider's IETF stream starts payload encryption at counter 1 and
+// supports (2^32 - 2) more 64-byte blocks from that position.
+const MAX_PAYLOAD: u64 = (u32::MAX as u64 - 1) * 64;
+// NIST SP 800-38D limits AES-GCM plaintext to (2^32 - 2) 16-byte blocks.
+const AES_GCM_MAX_PAYLOAD: u64 = (u32::MAX as u64 - 1) * 16;
+const ARGON2_MAX_OUTPUT_LEN: usize = 1024;
+
+type AesGcmNonce = aes_gcm::aead::Nonce<Aes256Gcm>;
 
 #[derive(Debug, Default)]
 pub(crate) struct Sha256Stream {
@@ -32,41 +60,234 @@ impl Sha256Stream {
     }
 }
 
-const TAG_LEN: usize = 16;
-// The provider's IETF stream starts payload encryption at counter 1 and
-// supports (2^32 - 2) more 64-byte blocks from that position.
-const MAX_PAYLOAD: u64 = (u32::MAX as u64 - 1) * 64;
+#[derive(Default)]
+pub(crate) struct Sha512Stream {
+    digest: Sha512,
+    bytes: u128,
+}
 
-fn aead_record_capacity(input_len: usize, seal: bool) -> Option<usize> {
+impl fmt::Debug for Sha512Stream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sha512Stream { .. }")
+    }
+}
+
+impl Sha512Stream {
+    pub(crate) fn update(&mut self, chunk: &[u8]) -> bool {
+        // FIPS 180-4 encodes the total message length in bits in a u128.
+        let n = chunk.len() as u128;
+        if n > u128::MAX / 8 - self.bytes {
+            return false;
+        }
+        sha2::Digest::update(&mut self.digest, chunk);
+        self.bytes += n;
+        true
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 64] {
+        sha2::Digest::finalize(self.digest).into()
+    }
+}
+
+/// Pool-owned cryptographic handle stored in `FileTable`. Every secret-bearing
+/// variant zeroizes its key material on drop.
+pub(crate) enum CryptoHandle {
+    Sha512(Sha512Stream),
+    Ed25519(SigningKey),
+    X25519(Zeroizing<[u8; 32]>),
+    MlDsa65(Box<MlDsaSigningKey<MlDsa65>>),
+    MlDsa87(Box<MlDsaSigningKey<MlDsa87>>),
+    Secret(Zeroizing<Vec<u8>>),
+}
+
+impl fmt::Debug for CryptoHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Sha512(_) => "Sha512",
+            Self::Ed25519(_) => "Ed25519",
+            Self::X25519(_) => "X25519",
+            Self::MlDsa65(_) => "MlDsa65",
+            Self::MlDsa87(_) => "MlDsa87",
+            Self::Secret(_) => "Secret",
+        };
+        write!(f, "CryptoHandle::{kind} {{ .. }}")
+    }
+}
+
+pub(crate) fn ed25519_from_seed(seed: &[u8; ED25519_KEY_LEN]) -> SigningKey {
+    SigningKey::from_bytes(seed)
+}
+
+pub(crate) fn ed25519_sign(sk: &SigningKey, message: &[u8]) -> [u8; ED25519_SIG_LEN] {
+    sk.sign(message).to_bytes()
+}
+
+pub(crate) fn ed25519_verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let Ok(pk_arr) = <[u8; ED25519_KEY_LEN]>::try_from(public_key) else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let Ok(sig) = Ed25519Signature::from_slice(signature) else {
+        return false;
+    };
+    vk.verify_strict(message, &sig).is_ok()
+}
+
+pub(crate) fn x25519_public_key(secret: &[u8; X25519_KEY_LEN]) -> [u8; X25519_KEY_LEN] {
+    MontgomeryPoint::mul_base_clamped(*secret).to_bytes()
+}
+
+/// RFC 7748 X25519 Diffie-Hellman. Rejects all-zero shared secrets in constant time.
+pub(crate) fn x25519_dh(
+    secret: &[u8; X25519_KEY_LEN],
+    peer_public: &[u8; X25519_KEY_LEN],
+) -> Option<Zeroizing<[u8; X25519_KEY_LEN]>> {
+    let shared = Zeroizing::new(
+        MontgomeryPoint(*peer_public)
+            .mul_clamped(*secret)
+            .to_bytes(),
+    );
+    if bool::from(shared[..].ct_eq(&[0u8; X25519_KEY_LEN][..])) {
+        None
+    } else {
+        Some(shared)
+    }
+}
+
+pub(crate) fn ml_dsa_from_seed<P: MlDsaParams>(
+    seed: &[u8; ML_DSA_SEED_LEN],
+) -> Box<MlDsaSigningKey<P>> {
+    let seed_arr = Zeroizing::new(MlDsaSeed::from(*seed));
+    Box::new(MlDsaSigningKey::<P>::from_seed(&seed_arr))
+}
+
+pub(crate) fn ml_dsa_public_key<P: MlDsaParams>(sk: &MlDsaSigningKey<P>) -> Vec<u8> {
+    let vk: &MlDsaVerifyingKey<P> = sk.as_ref();
+    vk.encode().to_vec()
+}
+
+pub(crate) fn ml_dsa_sign<P: MlDsaParams>(
+    sk: &MlDsaSigningKey<P>,
+    message: &[u8],
+) -> Option<Vec<u8>> {
+    let sig = sk.expanded_key().sign_deterministic(message, b"").ok()?;
+    Some(sig.encode().to_vec())
+}
+
+pub(crate) fn ml_dsa_verify<P: MlDsaParams>(
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let Ok(enc_pk) = EncodedVerifyingKey::<P>::try_from(public_key) else {
+        return false;
+    };
+    let vk = MlDsaVerifyingKey::<P>::decode(&enc_pk);
+    let Ok(sig) = MlDsaSignature::<P>::try_from(signature) else {
+        return false;
+    };
+    vk.verify_with_context(message, b"", &sig)
+}
+
+fn aead_record_capacity(input_len: usize, seal: bool, max_payload: u64) -> Option<usize> {
     let size = if seal {
         input_len.checked_add(TAG_LEN)?
     } else {
         input_len
     };
     let payload_len = size.checked_sub(TAG_LEN)?;
-    (payload_len as u64 <= MAX_PAYLOAD).then_some(size)
+    (payload_len as u64 <= max_payload).then_some(size)
 }
 
 pub(crate) fn operation(code: i64) -> Option<Op> {
-    let index = usize::try_from(code.checked_sub(Op::HmacKey as i64)?).ok()?;
-    [
-        Op::HmacKey,
-        Op::HmacMessage,
-        Op::HmacTag,
-        Op::HmacVerify,
-        Op::HkdfIkm,
-        Op::HkdfPrk,
-        Op::HkdfInfo,
-        Op::HkdfOutput,
-        Op::AeadKey,
-        Op::AeadNonce,
-        Op::AeadPlaintext,
-        Op::AeadCiphertext,
-        Op::AeadAad,
-        Op::AeadOutput,
-    ]
-    .get(index)
-    .copied()
+    if let Some(index) = code
+        .checked_sub(Op::HmacKey as i64)
+        .and_then(|d| usize::try_from(d).ok())
+        && let Some(op) = [
+            Op::HmacKey,
+            Op::HmacMessage,
+            Op::HmacTag,
+            Op::HmacVerify,
+            Op::HkdfIkm,
+            Op::HkdfPrk,
+            Op::HkdfInfo,
+            Op::HkdfOutput,
+            Op::AeadKey,
+            Op::AeadNonce,
+            Op::AeadPlaintext,
+            Op::AeadCiphertext,
+            Op::AeadAad,
+            Op::AeadOutput,
+        ]
+        .get(index)
+        .copied()
+    {
+        return Some(op);
+    }
+    if let Some(index) = code
+        .checked_sub(Op::Hmac512Key as i64)
+        .and_then(|d| usize::try_from(d).ok())
+        && let Some(op) = [
+            Op::Hmac512Key,
+            Op::Hmac512Message,
+            Op::Hmac512Tag,
+            Op::Hmac512Verify,
+            Op::Hkdf512Ikm,
+            Op::Hkdf512Prk,
+            Op::Hkdf512Info,
+            Op::Hkdf512Output,
+            Op::AesGcmKey,
+            Op::AesGcmNonce,
+            Op::AesGcmPlaintext,
+            Op::AesGcmCiphertext,
+            Op::AesGcmAad,
+            Op::AesGcmOutput,
+            Op::Argon2Password,
+            Op::Argon2Salt,
+            Op::Argon2Params,
+            Op::Argon2Output,
+        ]
+        .get(index)
+        .copied()
+    {
+        return Some(op);
+    }
+    match code {
+        x if x == Op::Ed25519SignOut as i64 => Some(Op::Ed25519SignOut),
+        x if x == Op::Ed25519VerifyKey as i64 => Some(Op::Ed25519VerifyKey),
+        x if x == Op::Ed25519VerifyMsg as i64 => Some(Op::Ed25519VerifyMsg),
+        x if x == Op::Ed25519VerifySig as i64 => Some(Op::Ed25519VerifySig),
+        x if x == Op::X25519DhOut as i64 => Some(Op::X25519DhOut),
+        x if x == Op::MlDsa65SignOut as i64 => Some(Op::MlDsa65SignOut),
+        x if x == Op::MlDsa65VerifyKey as i64 => Some(Op::MlDsa65VerifyKey),
+        x if x == Op::MlDsa65VerifyMsg as i64 => Some(Op::MlDsa65VerifyMsg),
+        x if x == Op::MlDsa65VerifySig as i64 => Some(Op::MlDsa65VerifySig),
+        x if x == Op::MlDsa87SignOut as i64 => Some(Op::MlDsa87SignOut),
+        x if x == Op::MlDsa87VerifyKey as i64 => Some(Op::MlDsa87VerifyKey),
+        x if x == Op::MlDsa87VerifyMsg as i64 => Some(Op::MlDsa87VerifyMsg),
+        x if x == Op::MlDsa87VerifySig as i64 => Some(Op::MlDsa87VerifySig),
+        x if x == Op::CryptoClearPending as i64 => Some(Op::CryptoClearPending),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyScheme {
+    Ed25519,
+    MlDsa65,
+    MlDsa87,
+}
+
+impl VerifyScheme {
+    fn public_key_len(self) -> usize {
+        match self {
+            Self::Ed25519 => ED25519_KEY_LEN,
+            Self::MlDsa65 => ML_DSA_65_PK_LEN,
+            Self::MlDsa87 => ML_DSA_87_PK_LEN,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -75,6 +296,8 @@ pub(crate) enum Pending {
     Empty,
     Mac(Hmac<Sha256>),
     Kdf(Hkdf<Sha256>),
+    Mac512(Hmac<Sha512>),
+    Kdf512(Hkdf<Sha512>),
     Output(Zeroizing<Vec<u8>>),
     AeadKey(ChaCha20Poly1305),
     AeadNonce(ChaCha20Poly1305, Nonce),
@@ -84,8 +307,32 @@ pub(crate) enum Pending {
         record: Zeroizing<Vec<u8>>,
         seal: bool,
     },
+    AesGcmKey(Aes256Gcm),
+    AesGcmNonce(Aes256Gcm, AesGcmNonce),
+    AesGcmRecord {
+        cipher: Aes256Gcm,
+        nonce: AesGcmNonce,
+        record: Zeroizing<Vec<u8>>,
+        seal: bool,
+    },
     AeadOutput(Zeroizing<Vec<u8>>),
     AuthenticationFailed,
+    Argon2Password(Zeroizing<Vec<u8>>),
+    Argon2Inputs {
+        password: Zeroizing<Vec<u8>>,
+        salt: Zeroizing<Vec<u8>>,
+    },
+    Argon2InvalidParams,
+    VerifyKey {
+        scheme: VerifyScheme,
+        key: Vec<u8>,
+    },
+    VerifyMessage {
+        scheme: VerifyScheme,
+        key: Vec<u8>,
+        message: Vec<u8>,
+    },
+    KeyError(i64),
 }
 
 impl fmt::Debug for Pending {
@@ -94,13 +341,50 @@ impl fmt::Debug for Pending {
     }
 }
 
+fn copy_zeroizing(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::new());
+    buf.try_reserve_exact(bytes.len()).ok()?;
+    buf.extend_from_slice(bytes);
+    Some(buf)
+}
+
+fn copy_public(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(bytes.len()).ok()?;
+    buf.extend_from_slice(bytes);
+    Some(buf)
+}
+
+fn parse_i64_le(bytes: &[u8], start: usize) -> Option<i64> {
+    let slice = bytes.get(start..start.checked_add(8)?)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(i64::from_le_bytes(arr))
+}
+
 impl Pending {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    pub(crate) fn set_output(&mut self, bytes: Vec<u8>) {
+        *self = Self::Output(Zeroizing::new(bytes));
+    }
+
+    pub(crate) fn set_key_error(&mut self, code: i64) {
+        *self = Self::KeyError(code);
+    }
+
     pub(crate) fn input(&mut self, op: Op, bytes: &[u8], output_len: i64) -> i64 {
+        if op == Op::CryptoClearPending {
+            *self = Self::Empty;
+            return 0;
+        }
         // Consume the previous state even on errors or a failed verification.
         *self = match (op, mem::take(self)) {
-            (Op::HmacKey, _) => {
-                Self::Mac(Hmac::new_from_slice(bytes).expect("HMAC accepts any key length"))
-            }
+            (Op::HmacKey, _) => match Hmac::<Sha256>::new_from_slice(bytes) {
+                Ok(mac) => Self::Mac(mac),
+                Err(_) => return -1,
+            },
             (Op::HmacMessage, Self::Mac(mut mac)) => {
                 mac.update(bytes);
                 Self::Mac(mac)
@@ -110,13 +394,51 @@ impl Pending {
                 // RFC 5869 section 2.2: PRK = HMAC(salt, IKM).
                 extract.update(bytes);
                 let prk = extract.finalize();
-                Self::Kdf(Hkdf::from_prk(prk.as_bytes()).expect("SHA-256 produces a 32-byte PRK"))
+                match Hkdf::<Sha256>::from_prk(prk.as_bytes()) {
+                    Ok(kdf) => Self::Kdf(kdf),
+                    Err(_) => return -1,
+                }
             }
-            (Op::HkdfPrk, _) => match Hkdf::from_prk(bytes) {
+            (Op::HkdfPrk, _) => match Hkdf::<Sha256>::from_prk(bytes) {
                 Ok(kdf) => Self::Kdf(kdf),
                 Err(_) => return -1,
             },
             (Op::HkdfInfo, Self::Kdf(kdf)) if (0..=255 * 32).contains(&output_len) => {
+                let len = output_len as usize;
+                let mut output = Zeroizing::new(Vec::new());
+                if output.try_reserve_exact(len).is_err() {
+                    return -1;
+                }
+                output.resize(len, 0);
+                if kdf.expand(bytes, &mut output).is_err() {
+                    return -1;
+                }
+                Self::Output(output)
+            }
+            (Op::Hmac512Key, _) => match Hmac::<Sha512>::new_from_slice(bytes) {
+                Ok(mac) => Self::Mac512(mac),
+                Err(_) => return -1,
+            },
+            (Op::Hmac512Message, Self::Mac512(mut mac)) => {
+                mac.update(bytes);
+                Self::Mac512(mac)
+            }
+            (Op::Hmac512Verify, Self::Mac512(mac)) => {
+                return mac.verify_slice(bytes).is_ok().into();
+            }
+            (Op::Hkdf512Ikm, Self::Mac512(mut extract)) => {
+                extract.update(bytes);
+                let prk = extract.finalize();
+                match Hkdf::<Sha512>::from_prk(prk.as_bytes()) {
+                    Ok(kdf) => Self::Kdf512(kdf),
+                    Err(_) => return -1,
+                }
+            }
+            (Op::Hkdf512Prk, _) => match Hkdf::<Sha512>::from_prk(bytes) {
+                Ok(kdf) => Self::Kdf512(kdf),
+                Err(_) => return -1,
+            },
+            (Op::Hkdf512Info, Self::Kdf512(kdf)) if (0..=255 * 64).contains(&output_len) => {
                 let len = output_len as usize;
                 let mut output = Zeroizing::new(Vec::new());
                 if output.try_reserve_exact(len).is_err() {
@@ -138,7 +460,7 @@ impl Pending {
             },
             (Op::AeadPlaintext | Op::AeadCiphertext, Self::AeadNonce(cipher, nonce)) => {
                 let seal = op == Op::AeadPlaintext;
-                let Some(record_len) = aead_record_capacity(bytes.len(), seal) else {
+                let Some(record_len) = aead_record_capacity(bytes.len(), seal, MAX_PAYLOAD) else {
                     return -1;
                 };
                 let mut record = Zeroizing::new(Vec::new());
@@ -177,6 +499,171 @@ impl Pending {
                     Self::AuthenticationFailed
                 }
             }
+            (Op::AesGcmKey, _) => match Aes256Gcm::new_from_slice(bytes) {
+                Ok(cipher) => Self::AesGcmKey(cipher),
+                Err(_) => return -1,
+            },
+            (Op::AesGcmNonce, Self::AesGcmKey(cipher)) => match AesGcmNonce::try_from(bytes) {
+                Ok(nonce) => Self::AesGcmNonce(cipher, nonce),
+                Err(_) => return -1,
+            },
+            (Op::AesGcmPlaintext | Op::AesGcmCiphertext, Self::AesGcmNonce(cipher, nonce)) => {
+                let seal = op == Op::AesGcmPlaintext;
+                let Some(record_len) = aead_record_capacity(bytes.len(), seal, AES_GCM_MAX_PAYLOAD)
+                else {
+                    return -1;
+                };
+                let mut record = Zeroizing::new(Vec::new());
+                if record.try_reserve_exact(record_len).is_err() {
+                    return -1;
+                }
+                record.extend_from_slice(bytes);
+                Self::AesGcmRecord {
+                    cipher,
+                    nonce,
+                    record,
+                    seal,
+                }
+            }
+            (
+                Op::AesGcmAad,
+                Self::AesGcmRecord {
+                    cipher,
+                    nonce,
+                    mut record,
+                    seal,
+                },
+            ) => {
+                if seal {
+                    if cipher
+                        .encrypt_in_place(&nonce, bytes, &mut *record)
+                        .is_err()
+                    {
+                        return -1;
+                    }
+                    Self::AeadOutput(record)
+                } else if cipher.decrypt_in_place(&nonce, bytes, &mut *record).is_ok() {
+                    Self::AeadOutput(record)
+                } else {
+                    Self::AuthenticationFailed
+                }
+            }
+            (Op::Argon2Password, _) => {
+                let Some(password) = copy_zeroizing(bytes) else {
+                    return -1;
+                };
+                Self::Argon2Password(password)
+            }
+            (Op::Argon2Salt, Self::Argon2Password(password)) => {
+                let Some(salt) = copy_zeroizing(bytes) else {
+                    return -1;
+                };
+                Self::Argon2Inputs { password, salt }
+            }
+            (Op::Argon2Params, Self::Argon2Inputs { password, salt }) => {
+                if bytes.len() != 24 {
+                    *self = Self::Argon2InvalidParams;
+                    return -2;
+                }
+                let (Some(mem), Some(iters), Some(par)) = (
+                    parse_i64_le(bytes, 0),
+                    parse_i64_le(bytes, 8),
+                    parse_i64_le(bytes, 16),
+                ) else {
+                    *self = Self::Argon2InvalidParams;
+                    return -2;
+                };
+                let (Ok(m_cost), Ok(t_cost), Ok(p_cost), Ok(out_len)) = (
+                    u32::try_from(mem),
+                    u32::try_from(iters),
+                    u32::try_from(par),
+                    usize::try_from(output_len),
+                ) else {
+                    *self = Self::Argon2InvalidParams;
+                    return -2;
+                };
+                if salt.len() < argon2::MIN_SALT_LEN
+                    || !(Params::MIN_OUTPUT_LEN..=ARGON2_MAX_OUTPUT_LEN).contains(&out_len)
+                {
+                    *self = Self::Argon2InvalidParams;
+                    return -2;
+                }
+                let Ok(params) = Params::new(m_cost, t_cost, p_cost, Some(out_len)) else {
+                    *self = Self::Argon2InvalidParams;
+                    return -2;
+                };
+                let mut output = Zeroizing::new(Vec::new());
+                if output.try_reserve_exact(out_len).is_err() {
+                    return -1;
+                }
+                output.resize(out_len, 0);
+                let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+                if argon2
+                    .hash_password_into(&password, &salt, &mut output)
+                    .is_err()
+                {
+                    return -1;
+                }
+                Self::Output(output)
+            }
+            (Op::Ed25519VerifyKey | Op::MlDsa65VerifyKey | Op::MlDsa87VerifyKey, _) => {
+                let scheme = match op {
+                    Op::Ed25519VerifyKey => VerifyScheme::Ed25519,
+                    Op::MlDsa65VerifyKey => VerifyScheme::MlDsa65,
+                    _ => VerifyScheme::MlDsa87,
+                };
+                if bytes.len() != scheme.public_key_len() {
+                    return 0;
+                }
+                let Some(key) = copy_public(bytes) else {
+                    return -1;
+                };
+                Self::VerifyKey { scheme, key }
+            }
+            (
+                Op::Ed25519VerifyMsg | Op::MlDsa65VerifyMsg | Op::MlDsa87VerifyMsg,
+                Self::VerifyKey { scheme, key },
+            ) => {
+                let expected = match op {
+                    Op::Ed25519VerifyMsg => VerifyScheme::Ed25519,
+                    Op::MlDsa65VerifyMsg => VerifyScheme::MlDsa65,
+                    _ => VerifyScheme::MlDsa87,
+                };
+                if scheme != expected {
+                    return 0;
+                }
+                let Some(message) = copy_public(bytes) else {
+                    return -1;
+                };
+                Self::VerifyMessage {
+                    scheme,
+                    key,
+                    message,
+                }
+            }
+            (
+                Op::Ed25519VerifySig | Op::MlDsa65VerifySig | Op::MlDsa87VerifySig,
+                Self::VerifyMessage {
+                    scheme,
+                    key,
+                    message,
+                },
+            ) => {
+                let ok = match (op, scheme) {
+                    (Op::Ed25519VerifySig, VerifyScheme::Ed25519) => {
+                        ed25519_verify(&key, &message, bytes)
+                    }
+                    (Op::MlDsa65VerifySig, VerifyScheme::MlDsa65) => {
+                        ml_dsa_verify::<MlDsa65>(&key, &message, bytes)
+                    }
+                    (Op::MlDsa87VerifySig, VerifyScheme::MlDsa87) => {
+                        ml_dsa_verify::<MlDsa87>(&key, &message, bytes)
+                    }
+                    _ => false,
+                };
+                return i64::from(ok);
+            }
+            (Op::Ed25519VerifySig | Op::MlDsa65VerifySig | Op::MlDsa87VerifySig, _) => return 0,
             _ => return -1,
         };
         0
@@ -187,12 +674,30 @@ impl Pending {
             (Op::HmacTag, Self::Mac(mac)) if dest.len() == 32 => {
                 dest.copy_from_slice(mac.finalize().as_bytes());
             }
-            (Op::HkdfOutput, Self::Output(bytes)) | (Op::AeadOutput, Self::AeadOutput(bytes))
+            (Op::Hmac512Tag, Self::Mac512(mac)) if dest.len() == 64 => {
+                dest.copy_from_slice(mac.finalize().as_bytes());
+            }
+            (
+                Op::HkdfOutput
+                | Op::Hkdf512Output
+                | Op::Argon2Output
+                | Op::Ed25519SignOut
+                | Op::X25519DhOut
+                | Op::MlDsa65SignOut
+                | Op::MlDsa87SignOut,
+                Self::Output(bytes),
+            )
+            | (Op::AeadOutput | Op::AesGcmOutput, Self::AeadOutput(bytes))
                 if dest.len() == bytes.len() =>
             {
                 dest.copy_from_slice(&bytes);
             }
-            (Op::AeadOutput, Self::AuthenticationFailed) => return -2,
+            (Op::AeadOutput | Op::AesGcmOutput, Self::AuthenticationFailed) => return -2,
+            (Op::Argon2Output, Self::Argon2InvalidParams) => return -2,
+            (
+                Op::Ed25519SignOut | Op::X25519DhOut | Op::MlDsa65SignOut | Op::MlDsa87SignOut,
+                Self::KeyError(code),
+            ) => return code,
             _ => return -1,
         }
         dest.len() as i64
@@ -202,6 +707,27 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let bytes = s.as_bytes();
+        assert_eq!(bytes.len() % 2, 0);
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for chunk in bytes.as_chunks::<2>().0 {
+            let hi = (chunk[0] as char).to_digit(16).unwrap() as u8;
+            let lo = (chunk[1] as char).to_digit(16).unwrap() as u8;
+            out.push((hi << 4) | lo);
+        }
+        out
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
 
     #[test]
     fn sha256_rejects_a_length_overflow_before_absorbing_any_bytes() {
@@ -218,19 +744,44 @@ mod tests {
     }
 
     #[test]
+    fn sha512_rejects_a_length_overflow_before_absorbing_any_bytes() {
+        let mut stream = Sha512Stream {
+            bytes: u128::MAX / 8 - 1,
+            ..Sha512Stream::default()
+        };
+        assert!(!stream.update(b"ab"));
+        assert!(stream.update(b"a"));
+        assert!(stream.update(b""));
+        assert!(!stream.update(b"b"));
+        let expected = <Sha512 as sha2::Digest>::digest(b"a");
+        assert_eq!(stream.finalize().as_slice(), expected.as_slice());
+    }
+
+    #[test]
     fn aead_length_limits_include_the_full_tag() {
-        assert_eq!(aead_record_capacity(0, true), Some(TAG_LEN));
-        assert_eq!(aead_record_capacity(TAG_LEN, false), Some(TAG_LEN));
-        assert_eq!(aead_record_capacity(TAG_LEN - 1, false), None);
-        assert_eq!(aead_record_capacity(usize::MAX, true), None);
-        if let Ok(max) = usize::try_from(MAX_PAYLOAD) {
-            assert_eq!(aead_record_capacity(max, true), Some(max + TAG_LEN));
+        for max_payload in [MAX_PAYLOAD, AES_GCM_MAX_PAYLOAD] {
+            assert_eq!(aead_record_capacity(0, true, max_payload), Some(TAG_LEN));
             assert_eq!(
-                aead_record_capacity(max + TAG_LEN, false),
-                Some(max + TAG_LEN)
+                aead_record_capacity(TAG_LEN, false, max_payload),
+                Some(TAG_LEN)
             );
-            assert_eq!(aead_record_capacity(max + 1, true), None);
-            assert_eq!(aead_record_capacity(max + TAG_LEN + 1, false), None);
+            assert_eq!(aead_record_capacity(TAG_LEN - 1, false, max_payload), None);
+            assert_eq!(aead_record_capacity(usize::MAX, true, max_payload), None);
+            if let Ok(max) = usize::try_from(max_payload) {
+                assert_eq!(
+                    aead_record_capacity(max, true, max_payload),
+                    Some(max + TAG_LEN)
+                );
+                assert_eq!(
+                    aead_record_capacity(max + TAG_LEN, false, max_payload),
+                    Some(max + TAG_LEN)
+                );
+                assert_eq!(aead_record_capacity(max + 1, true, max_payload), None);
+                assert_eq!(
+                    aead_record_capacity(max + TAG_LEN + 1, false, max_payload),
+                    None
+                );
+            }
         }
     }
 
@@ -249,6 +800,16 @@ mod tests {
             assert_eq!(state.output(Op::AeadOutput, &mut dest), -1);
             assert_eq!(dest, [0xa5; 32]);
         }
+        for op in [Op::AesGcmPlaintext, Op::AesGcmCiphertext] {
+            assert_eq!(state.input(Op::AesGcmKey, &[0; 32], 0), 0);
+            assert_eq!(state.input(Op::AesGcmNonce, &[0; 12], 0), 0);
+            assert_eq!(state.input(op, &[0; 48], 0), 0);
+            assert_eq!(state.input(Op::AesGcmAad, b"header", 0), 0);
+            let error = if op == Op::AesGcmPlaintext { -1 } else { -2 };
+            assert_eq!(state.output(Op::AesGcmOutput, &mut dest), error);
+            assert_eq!(state.output(Op::AesGcmOutput, &mut dest), -1);
+            assert_eq!(dest, [0xa5; 32]);
+        }
     }
 
     #[test]
@@ -265,5 +826,125 @@ mod tests {
         assert_eq!(state.output(Op::HkdfOutput, &mut dest[..31]), -1);
         assert_eq!(state.output(Op::HkdfOutput, &mut dest), -1);
         assert_eq!(dest, [0xa5; 32]);
+
+        let mut dest64 = [0xa5; 64];
+        assert_eq!(state.input(Op::Hmac512Key, b"key", 0), 0);
+        assert_eq!(state.input(Op::Hmac512Message, b"message", 0), 0);
+        assert_eq!(state.input(Op::Hmac512Verify, &dest64, 0), 0);
+        assert_eq!(state.output(Op::Hmac512Tag, &mut dest64), -1);
+        assert_eq!(dest64, [0xa5; 64]);
+    }
+
+    #[test]
+    fn ed25519_rfc8032_and_strict_verification() {
+        let seed: [u8; 32] =
+            hex_decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+                .try_into()
+                .unwrap();
+        let sk = ed25519_from_seed(&seed);
+        let pk = sk.verifying_key().to_bytes();
+        assert_eq!(
+            hex_encode(&pk),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        let mut sig = ed25519_sign(&sk, b"");
+        assert_eq!(
+            hex_encode(&sig),
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        );
+        assert!(ed25519_verify(&pk, b"", &sig));
+        assert!(!ed25519_verify(&pk, b"x", &sig));
+        sig[0] ^= 1;
+        assert!(!ed25519_verify(&pk, b"", &sig));
+        // Small-order identity public key is rejected by verify_strict.
+        assert!(!ed25519_verify(&[0u8; 32], b"", &[0u8; 64]));
+    }
+
+    #[test]
+    fn x25519_rfc7748_and_low_order_rejection() {
+        let alice: [u8; 32] =
+            hex_decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .try_into()
+                .unwrap();
+        let bob: [u8; 32] =
+            hex_decode("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+                .try_into()
+                .unwrap();
+        let apub = x25519_public_key(&alice);
+        let bpub = x25519_public_key(&bob);
+        assert_eq!(
+            hex_encode(&apub),
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        );
+        assert_eq!(
+            hex_encode(&bpub),
+            "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+        );
+        let shared = x25519_dh(&alice, &bpub).unwrap();
+        assert_eq!(
+            hex_encode(&shared[..]),
+            "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        );
+        assert_eq!(&x25519_dh(&bob, &apub).unwrap()[..], &shared[..]);
+        // Low-order point (all zeroes) must be rejected.
+        assert!(x25519_dh(&alice, &[0u8; 32]).is_none());
+    }
+
+    #[test]
+    fn ml_dsa_65_and_87_fips204_lamps_vectors_and_tamper_rejection() {
+        let seed: [u8; 32] = (0u8..32).collect::<Vec<_>>().try_into().unwrap();
+        let sk65 = ml_dsa_from_seed::<MlDsa65>(&seed);
+        let pk65 = ml_dsa_public_key(&sk65);
+        assert_eq!(pk65.len(), ML_DSA_65_PK_LEN);
+        assert_eq!(
+            hex_encode(&<Sha256 as sha2::Digest>::digest(&pk65)),
+            "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9"
+        );
+        let mut sig65 = ml_dsa_sign(&sk65, b"trout fips 204").unwrap();
+        assert_eq!(sig65.len(), 3309);
+        assert!(ml_dsa_verify::<MlDsa65>(&pk65, b"trout fips 204", &sig65));
+        assert!(!ml_dsa_verify::<MlDsa65>(&pk65, b"tampered", &sig65));
+        sig65[0] ^= 0x80;
+        assert!(!ml_dsa_verify::<MlDsa65>(&pk65, b"trout fips 204", &sig65));
+
+        let sk87 = ml_dsa_from_seed::<MlDsa87>(&seed);
+        let pk87 = ml_dsa_public_key(&sk87);
+        assert_eq!(pk87.len(), ML_DSA_87_PK_LEN);
+        assert_eq!(
+            hex_encode(&<Sha256 as sha2::Digest>::digest(&pk87)),
+            "91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd"
+        );
+        let mut sig87 = ml_dsa_sign(&sk87, b"trout fips 204").unwrap();
+        assert_eq!(sig87.len(), 4627);
+        assert!(ml_dsa_verify::<MlDsa87>(&pk87, b"trout fips 204", &sig87));
+        assert!(!ml_dsa_verify::<MlDsa87>(&pk87, b"tampered", &sig87));
+        sig87[0] ^= 0x80;
+        assert!(!ml_dsa_verify::<MlDsa87>(&pk87, b"trout fips 204", &sig87));
+    }
+
+    #[test]
+    fn argon2id_reference_vector_and_invalid_params() {
+        let mut state = Pending::default();
+        let mut params = [0u8; 24];
+        params[0..8].copy_from_slice(&256i64.to_le_bytes());
+        params[8..16].copy_from_slice(&2i64.to_le_bytes());
+        params[16..24].copy_from_slice(&1i64.to_le_bytes());
+        assert_eq!(state.input(Op::Argon2Password, b"password", 0), 0);
+        assert_eq!(state.input(Op::Argon2Salt, b"somesalt", 0), 0);
+        assert_eq!(state.input(Op::Argon2Params, &params, 32), 0);
+        let mut out = [0u8; 32];
+        assert_eq!(state.output(Op::Argon2Output, &mut out), 32);
+        assert_eq!(
+            hex_encode(&out),
+            "9dfeb910e80bad0311fee20f9c0e2b12c17987b4cac90c2ef54d5b3021c68bfe"
+        );
+
+        // Short salt rejected without touching destination.
+        let mut untouched = [0xa5; 32];
+        assert_eq!(state.input(Op::Argon2Password, b"password", 0), 0);
+        assert_eq!(state.input(Op::Argon2Salt, b"short", 0), 0);
+        assert_eq!(state.input(Op::Argon2Params, &params, 32), -2);
+        assert_eq!(state.output(Op::Argon2Output, &mut untouched), -2);
+        assert_eq!(untouched, [0xa5; 32]);
     }
 }

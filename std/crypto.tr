@@ -86,6 +86,53 @@ pub fn sha256_finalize(move state: Sha256) -> Result[Bytes, Sha256Error] {
     Ok(digest)
 }
 
+pub struct Sha512 @p {
+    handle: i64,
+    digest: Bytes,
+}
+
+pub enum Sha512Error {
+    Sha512PoolFull,
+    Sha512InputTooLong,
+    Sha512StateError,
+}
+
+/// Start an empty SHA-512 stream and reserve its 64-byte digest in p.
+pub fn sha512_init(mut p: @stack) -> Result[Sha512, Sha512Error] @p ! Alloc(p) {
+    let id = core::sha512_init(mut p, "")
+    if id < 0 {
+        return Err(Sha512StateError)
+    }
+    match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => Ok(Sha512 { handle: id, digest: b }),
+        Err(_) => {
+            let _ = core::sha512_discard("", id)
+            Err(Sha512PoolFull)
+        },
+    }
+}
+
+/// Absorb a binary chunk into a SHA-512 stream. The caller can reuse the input immediately.
+pub fn sha512_update(mut state: Sha512, data: Bytes) -> Result[bool, Sha512Error] {
+    let status = core::sha512_update(data, state.handle)
+    if status == -2 {
+        return Err(Sha512InputTooLong)
+    }
+    if status != 0 {
+        return Err(Sha512StateError)
+    }
+    Ok(true)
+}
+
+/// Consume the SHA-512 stream and return its 64-byte digest in the pool supplied to sha512_init.
+pub fn sha512_finalize(move state: Sha512) -> Result[Bytes, Sha512Error] {
+    let mut digest = state.digest
+    if core::sha512_finalize(mut digest, state.handle) != 64 {
+        return Err(Sha512StateError)
+    }
+    Ok(digest)
+}
+
 pub enum KeyedCryptoError {
     InvalidOutputLength,
     InvalidPrkLength,
@@ -93,8 +140,8 @@ pub enum KeyedCryptoError {
     CryptoProviderError,
 }
 
-fn output_buffer(mut p: @stack, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
-    if length < 0 || length > 8160 {
+fn output_buffer_max(mut p: @stack, length: i64, max_len: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    if length < 0 || length > max_len {
         return Err(InvalidOutputLength)
     }
     match Bytes::try_alloc(mut p, length, 0) {
@@ -105,7 +152,7 @@ fn output_buffer(mut p: @stack, length: i64) -> Result[Bytes, KeyedCryptoError] 
 
 /// Return the full 32-byte HMAC-SHA-256 tag for the binary message.
 pub fn hmac_sha256(mut p: @stack, key: Bytes, message: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
-    let mut tag = output_buffer(mut p, 32)?
+    let mut tag = output_buffer_max(mut p, 32, 8160)?
     if core::hmac_sha256(key, message, mut tag) != 32 {
         return Err(CryptoProviderError)
     }
@@ -127,7 +174,7 @@ pub fn hkdf_sha256_expand(mut p: @stack, prk: Bytes, info: Bytes, length: i64) -
     if prk.len < 32 {
         return Err(InvalidPrkLength)
     }
-    let mut out = output_buffer(mut p, length)?
+    let mut out = output_buffer_max(mut p, length, 8160)?
     if core::hkdf_sha256_expand(prk, info, mut out) != length {
         return Err(CryptoProviderError)
     }
@@ -136,8 +183,48 @@ pub fn hkdf_sha256_expand(mut p: @stack, prk: Bytes, info: Bytes, length: i64) -
 
 /// Extract and expand to 0 through 8160 bytes. Only the output occupies the caller's pool.
 pub fn hkdf_sha256(mut p: @stack, salt: Bytes, ikm: Bytes, info: Bytes, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
-    let mut out = output_buffer(mut p, length)?
+    let mut out = output_buffer_max(mut p, length, 8160)?
     if core::hkdf_sha256(salt, ikm, info, mut out) != length {
+        return Err(CryptoProviderError)
+    }
+    Ok(out)
+}
+
+/// Return the full 64-byte HMAC-SHA-512 tag for the binary message.
+pub fn hmac_sha512(mut p: @stack, key: Bytes, message: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    let mut tag = output_buffer_max(mut p, 64, 16320)?
+    if core::hmac_sha512(key, message, mut tag) != 64 {
+        return Err(CryptoProviderError)
+    }
+    Ok(tag)
+}
+
+/// Verify a full 64-byte HMAC-SHA-512 tag using the provider's constant-time comparison.
+pub fn hmac_sha512_verify(key: Bytes, message: Bytes, tag: Bytes) -> bool {
+    tag.len == 64 && core::hmac_sha512_verify(key, message, tag) == 1
+}
+
+/// HKDF-SHA-512 Extract returns a 64-byte pseudorandom key. Use empty salt for the RFC default.
+pub fn hkdf_sha512_extract(mut p: @stack, salt: Bytes, ikm: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    hmac_sha512(mut p, salt, ikm)
+}
+
+/// HKDF-SHA-512 Expand accepts a pseudorandom key of at least 64 bytes and a binary context.
+pub fn hkdf_sha512_expand(mut p: @stack, prk: Bytes, info: Bytes, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    if prk.len < 64 {
+        return Err(InvalidPrkLength)
+    }
+    let mut out = output_buffer_max(mut p, length, 16320)?
+    if core::hkdf_sha512_expand(prk, info, mut out) != length {
+        return Err(CryptoProviderError)
+    }
+    Ok(out)
+}
+
+/// Extract and expand with SHA-512 to 0 through 16320 bytes. Only the output occupies the caller's pool.
+pub fn hkdf_sha512(mut p: @stack, salt: Bytes, ikm: Bytes, info: Bytes, length: i64) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    let mut out = output_buffer_max(mut p, length, 16320)?
+    if core::hkdf_sha512(salt, ikm, info, mut out) != length {
         return Err(CryptoProviderError)
     }
     Ok(out)
@@ -152,7 +239,7 @@ pub enum AeadError {
     AeadProviderError,
 }
 
-fn check_aead_inputs(key: Bytes, nonce: Bytes, payload_len: i64) -> Result[bool, AeadError] {
+fn check_aead_inputs(key: Bytes, nonce: Bytes, payload_len: i64, max_payload: i64) -> Result[bool, AeadError] {
     if key.len != 32 {
         return Err(InvalidKeyLength)
     }
@@ -162,8 +249,7 @@ fn check_aead_inputs(key: Bytes, nonce: Bytes, payload_len: i64) -> Result[bool,
     if payload_len < 0 {
         return Err(AuthenticationFailed)
     }
-    // The provider supports (2^32 - 2) payload blocks of 64 bytes.
-    if payload_len > 274877906816 {
+    if payload_len > max_payload {
         return Err(MessageTooLong)
     }
     Ok(true)
@@ -182,7 +268,7 @@ fn aead_error(code: i64) -> AeadError {
 /// Seal with a 32-byte key and a unique 12-byte nonce per message under that key.
 /// The returned bytes contain the ciphertext followed by its full 16-byte tag.
 pub fn chacha20_poly1305_seal(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
-    let _ = check_aead_inputs(key, nonce, plaintext.len)?
+    let _ = check_aead_inputs(key, nonce, plaintext.len, 274877906816)?
     match core::chacha20_poly1305_seal(mut p, key, nonce, plaintext, aad) {
         Ok(b) => Ok(b),
         Err(code) => Err(aead_error(code)),
@@ -192,16 +278,460 @@ pub fn chacha20_poly1305_seal(mut p: @stack, key: Bytes, nonce: Bytes, aad: Byte
 /// Open a sealed record with the original nonce and associated data. A failure
 /// releases no plaintext and consumes no space in the destination pool.
 pub fn chacha20_poly1305_open(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
-    let _ = check_aead_inputs(key, nonce, sealed.len - 16)?
+    let _ = check_aead_inputs(key, nonce, sealed.len - 16, 274877906816)?
     match core::chacha20_poly1305_open(mut p, key, nonce, sealed, aad) {
         Ok(b) => Ok(b),
         Err(code) => Err(aead_error(code)),
     }
 }
 
+/// Seal with AES-256-GCM using a 32-byte key and a unique 12-byte nonce per message.
+/// The returned bytes contain the ciphertext followed by its full 16-byte tag.
+pub fn aes256_gcm_seal(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
+    // NIST SP 800-38D limits plaintext to (2^32 - 2) 16-byte blocks.
+    let _ = check_aead_inputs(key, nonce, plaintext.len, 68719476704)?
+    match core::aes256_gcm_seal(mut p, key, nonce, plaintext, aad) {
+        Ok(b) => Ok(b),
+        Err(code) => Err(aead_error(code)),
+    }
+}
+
+/// Open an AES-256-GCM record with the original nonce and associated data. A failure
+/// releases no plaintext and consumes no space in the destination pool.
+pub fn aes256_gcm_open(mut p: @stack, key: Bytes, nonce: Bytes, aad: Bytes, sealed: Bytes) -> Result[Bytes, AeadError] @p ! Alloc(p) {
+    let _ = check_aead_inputs(key, nonce, sealed.len - 16, 68719476704)?
+    match core::aes256_gcm_open(mut p, key, nonce, sealed, aad) {
+        Ok(b) => Ok(b),
+        Err(code) => Err(aead_error(code)),
+    }
+}
+
+pub enum Argon2Error {
+    Argon2InvalidParameters,
+    Argon2SaltTooShort,
+    Argon2InvalidOutputLength,
+    Argon2PoolFull,
+    Argon2ProviderError,
+}
+
+/// Derive a key or password hash using Argon2id (RFC 9106, v0x13).
+/// Production password hashing should use memory_kib >= 19456, iterations >= 2,
+/// parallelism >= 1, and a unique 16-byte random salt.
+pub fn argon2id_hash(mut p: @stack, password: Bytes, salt: Bytes, memory_kib: i64, iterations: i64, parallelism: i64, output_len: i64) -> Result[Bytes, Argon2Error] @p ! Alloc(p) {
+    if salt.len < 8 {
+        return Err(Argon2SaltTooShort)
+    }
+    if output_len < 4 || output_len > 1024 {
+        return Err(Argon2InvalidOutputLength)
+    }
+    if parallelism < 1 || parallelism > 16777215 {
+        return Err(Argon2InvalidParameters)
+    }
+    if iterations < 1 || iterations > 4294967295 {
+        return Err(Argon2InvalidParameters)
+    }
+    if memory_kib < 8 || memory_kib > 4294967295 || memory_kib < 8 * parallelism {
+        return Err(Argon2InvalidParameters)
+    }
+    let mut out = match Bytes::try_alloc(mut p, output_len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(Argon2PoolFull),
+    }
+    let written = core::argon2id_hash(password, salt, memory_kib, iterations, parallelism, mut out)
+    if written == -2 {
+        return Err(Argon2InvalidParameters)
+    }
+    if written != output_len {
+        return Err(Argon2ProviderError)
+    }
+    Ok(out)
+}
+
+pub enum CryptoKeyError {
+    KeyEntropyUnavailable,
+    InvalidSeedLength,
+    InvalidPeerKeyLength,
+    LowOrderPoint,
+    KeyPoolFull,
+    KeyHandleInvalid,
+    KeyProviderError,
+}
+
+fn key_error(code: i64) -> CryptoKeyError {
+    if code == -2 {
+        return KeyEntropyUnavailable
+    }
+    if code == -3 {
+        return InvalidSeedLength
+    }
+    if code == -4 {
+        return LowOrderPoint
+    }
+    if code == -5 {
+        return KeyPoolFull
+    }
+    if code == -6 {
+        return KeyHandleInvalid
+    }
+    KeyProviderError
+}
+
+fn dh_error(code: i64) -> CryptoKeyError {
+    if code == -3 {
+        return InvalidPeerKeyLength
+    }
+    key_error(code)
+}
+
+/// An opaque pool-owned Ed25519 signing key. Erased on close, pool exit, or cancellation.
+pub struct Ed25519SigningKey @p {
+    handle: i64,
+}
+
+/// Generate a fresh Ed25519 signing key from live OS entropy.
+/// Always returns KeyEntropyUnavailable in simulation and freestanding Wasm.
+pub fn ed25519_generate(mut p: @stack) -> Result[Ed25519SigningKey, CryptoKeyError] @p ! Alloc(p), Rand {
+    let id = core::ed25519_generate(mut p, "")
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(Ed25519SigningKey { handle: id })
+}
+
+/// Deterministically derive an Ed25519 signing key from a 32-byte seed (RFC 8032).
+pub fn ed25519_from_seed(mut p: @stack, seed: Bytes) -> Result[Ed25519SigningKey, CryptoKeyError] @p ! Alloc(p) {
+    if seed.len != 32 {
+        return Err(InvalidSeedLength)
+    }
+    let id = core::ed25519_from_seed(mut p, seed)
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(Ed25519SigningKey { handle: id })
+}
+
+/// Export the 32-byte compressed Ed25519 public key into p.
+pub fn ed25519_public_key(mut p: @stack, key: Ed25519SigningKey) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ed25519_public_key(mut out, key.handle)
+    if written != 32 {
+        return Err(key_error(written))
+    }
+    Ok(out)
+}
+
+/// Compute a deterministic 64-byte RFC 8032 Ed25519 signature over message into p.
+pub fn ed25519_sign(mut p: @stack, key: Ed25519SigningKey, message: Bytes) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut sig = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ed25519_sign(key.handle, message, mut sig)
+    if written != 64 {
+        return Err(key_error(written))
+    }
+    Ok(sig)
+}
+
+/// Erase and release the Ed25519 signing key handle before its owning pool exits.
+pub fn ed25519_close(move key: Ed25519SigningKey) {
+    let _ = core::ed25519_close("", key.handle)
+}
+
+/// Strictly verify an Ed25519 signature, rejecting malleable and low-order keys or signatures.
+pub fn ed25519_verify(public_key: Bytes, message: Bytes, signature: Bytes) -> bool {
+    public_key.len == 32 && signature.len == 64 && core::ed25519_verify(public_key, message, signature) == 1
+}
+
+/// An opaque pool-owned X25519 secret key. Erased on close, pool exit, or cancellation.
+pub struct X25519SecretKey @p {
+    handle: i64,
+}
+
+/// Generate a fresh X25519 secret key from live OS entropy.
+/// Always returns KeyEntropyUnavailable in simulation and freestanding Wasm.
+pub fn x25519_generate(mut p: @stack) -> Result[X25519SecretKey, CryptoKeyError] @p ! Alloc(p), Rand {
+    let id = core::x25519_generate(mut p, "")
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(X25519SecretKey { handle: id })
+}
+
+/// Load a 32-byte X25519 secret key into a pool-owned zeroizing handle (RFC 7748).
+pub fn x25519_from_bytes(mut p: @stack, secret: Bytes) -> Result[X25519SecretKey, CryptoKeyError] @p ! Alloc(p) {
+    if secret.len != 32 {
+        return Err(InvalidSeedLength)
+    }
+    let id = core::x25519_from_bytes(mut p, secret)
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(X25519SecretKey { handle: id })
+}
+
+/// Derive the 32-byte X25519 public key into p.
+pub fn x25519_public_key(mut p: @stack, key: X25519SecretKey) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::x25519_public_key(mut out, key.handle)
+    if written != 32 {
+        return Err(key_error(written))
+    }
+    Ok(out)
+}
+
+/// Compute the 32-byte RFC 7748 X25519 shared secret into p.
+/// Rejects low-order peer public keys in constant time without allocating or writing into p.
+pub fn x25519_diffie_hellman(mut p: @stack, key: X25519SecretKey, peer_public: Bytes) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    if peer_public.len != 32 {
+        return Err(InvalidPeerKeyLength)
+    }
+    match core::x25519_diffie_hellman(mut p, key.handle, peer_public) {
+        Ok(b) => Ok(b),
+        Err(code) => Err(dh_error(code)),
+    }
+}
+
+/// Erase and release the X25519 secret key handle before its owning pool exits.
+pub fn x25519_close(move key: X25519SecretKey) {
+    let _ = core::x25519_close("", key.handle)
+}
+
+/// An opaque pool-owned FIPS 204 ML-DSA-65 signing key. Erased on close, pool exit, or cancellation.
+pub struct MlDsa65SigningKey @p {
+    handle: i64,
+}
+
+/// Generate a fresh ML-DSA-65 signing key from live OS entropy.
+/// Always returns KeyEntropyUnavailable in simulation and freestanding Wasm.
+pub fn ml_dsa65_generate(mut p: @stack) -> Result[MlDsa65SigningKey, CryptoKeyError] @p ! Alloc(p), Rand {
+    let id = core::ml_dsa65_generate(mut p, "")
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(MlDsa65SigningKey { handle: id })
+}
+
+/// Deterministically derive an ML-DSA-65 signing key from a 32-byte seed (FIPS 204).
+pub fn ml_dsa65_from_seed(mut p: @stack, seed: Bytes) -> Result[MlDsa65SigningKey, CryptoKeyError] @p ! Alloc(p) {
+    if seed.len != 32 {
+        return Err(InvalidSeedLength)
+    }
+    let id = core::ml_dsa65_from_seed(mut p, seed)
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(MlDsa65SigningKey { handle: id })
+}
+
+/// Export the 1952-byte FIPS 204 ML-DSA-65 public key into p.
+pub fn ml_dsa65_public_key(mut p: @stack, key: MlDsa65SigningKey) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 1952, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ml_dsa65_public_key(mut out, key.handle)
+    if written != 1952 {
+        return Err(key_error(written))
+    }
+    Ok(out)
+}
+
+/// Compute a deterministic 3309-byte FIPS 204 ML-DSA-65 signature over message into p.
+pub fn ml_dsa65_sign(mut p: @stack, key: MlDsa65SigningKey, message: Bytes) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut sig = match Bytes::try_alloc(mut p, 3309, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ml_dsa65_sign(key.handle, message, mut sig)
+    if written != 3309 {
+        return Err(key_error(written))
+    }
+    Ok(sig)
+}
+
+/// Erase and release the ML-DSA-65 signing key handle before its owning pool exits.
+pub fn ml_dsa65_close(move key: MlDsa65SigningKey) {
+    let _ = core::ml_dsa65_close("", key.handle)
+}
+
+/// Verify a FIPS 204 ML-DSA-65 signature (1952-byte public key, 3309-byte signature).
+pub fn ml_dsa65_verify(public_key: Bytes, message: Bytes, signature: Bytes) -> bool {
+    public_key.len == 1952 && signature.len == 3309 && core::ml_dsa65_verify(public_key, message, signature) == 1
+}
+
+/// An opaque pool-owned FIPS 204 ML-DSA-87 signing key. Erased on close, pool exit, or cancellation.
+pub struct MlDsa87SigningKey @p {
+    handle: i64,
+}
+
+/// Generate a fresh ML-DSA-87 signing key from live OS entropy.
+/// Always returns KeyEntropyUnavailable in simulation and freestanding Wasm.
+pub fn ml_dsa87_generate(mut p: @stack) -> Result[MlDsa87SigningKey, CryptoKeyError] @p ! Alloc(p), Rand {
+    let id = core::ml_dsa87_generate(mut p, "")
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(MlDsa87SigningKey { handle: id })
+}
+
+/// Deterministically derive an ML-DSA-87 signing key from a 32-byte seed (FIPS 204).
+pub fn ml_dsa87_from_seed(mut p: @stack, seed: Bytes) -> Result[MlDsa87SigningKey, CryptoKeyError] @p ! Alloc(p) {
+    if seed.len != 32 {
+        return Err(InvalidSeedLength)
+    }
+    let id = core::ml_dsa87_from_seed(mut p, seed)
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(MlDsa87SigningKey { handle: id })
+}
+
+/// Export the 2592-byte FIPS 204 ML-DSA-87 public key into p.
+pub fn ml_dsa87_public_key(mut p: @stack, key: MlDsa87SigningKey) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 2592, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ml_dsa87_public_key(mut out, key.handle)
+    if written != 2592 {
+        return Err(key_error(written))
+    }
+    Ok(out)
+}
+
+/// Compute a deterministic 4627-byte FIPS 204 ML-DSA-87 signature over message into p.
+pub fn ml_dsa87_sign(mut p: @stack, key: MlDsa87SigningKey, message: Bytes) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut sig = match Bytes::try_alloc(mut p, 4627, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ml_dsa87_sign(key.handle, message, mut sig)
+    if written != 4627 {
+        return Err(key_error(written))
+    }
+    Ok(sig)
+}
+
+/// Erase and release the ML-DSA-87 signing key handle before its owning pool exits.
+pub fn ml_dsa87_close(move key: MlDsa87SigningKey) {
+    let _ = core::ml_dsa87_close("", key.handle)
+}
+
+/// Verify a FIPS 204 ML-DSA-87 signature (2592-byte public key, 4627-byte signature).
+pub fn ml_dsa87_verify(public_key: Bytes, message: Bytes, signature: Bytes) -> bool {
+    public_key.len == 2592 && signature.len == 4627 && core::ml_dsa87_verify(public_key, message, signature) == 1
+}
+
+/// An opaque pool-owned secret byte buffer automatically zeroized on close,
+/// pool exit, or task cancellation.
+pub struct SecretBytes @p {
+    handle: i64,
+    len: i64,
+}
+
+pub enum SecretError {
+    SecretEntropyUnavailable,
+    SecretInvalidLength,
+    SecretPoolFull,
+    SecretHandleInvalid,
+    SecretProviderError,
+}
+
+fn secret_error(code: i64) -> SecretError {
+    if code == -2 {
+        return SecretEntropyUnavailable
+    }
+    if code == -3 {
+        return SecretInvalidLength
+    }
+    if code == -6 {
+        return SecretHandleInvalid
+    }
+    SecretProviderError
+}
+
+/// Copy bytes into a pool-owned auto-zeroizing secret buffer.
+pub fn secret_from_bytes(mut p: @stack, src: Bytes) -> Result[SecretBytes, SecretError] @p ! Alloc(p) {
+    if src.len < 0 || src.len > 67108864 {
+        return Err(SecretInvalidLength)
+    }
+    let id = core::secret_from_bytes(mut p, src)
+    if id < 0 {
+        return Err(secret_error(id))
+    }
+    Ok(SecretBytes { handle: id, len: src.len })
+}
+
+/// Move bytes into a pool-owned auto-zeroizing secret buffer and immediately scrub src.
+pub fn secret_take_bytes(mut p: @stack, mut src: Bytes) -> Result[SecretBytes, SecretError] @p ! Alloc(p) {
+    let len = src.len
+    if len < 0 || len > 67108864 {
+        let _ = core::bytes_zeroize(mut src, 0)
+        return Err(SecretInvalidLength)
+    }
+    let id = core::secret_from_bytes(mut p, src)
+    let _ = core::bytes_zeroize(mut src, 0)
+    if id < 0 {
+        return Err(secret_error(id))
+    }
+    Ok(SecretBytes { handle: id, len: len })
+}
+
+/// Allocate a zeroizing secret buffer of len bytes filled with live OS entropy.
+/// Always returns SecretEntropyUnavailable in simulation and freestanding Wasm.
+pub fn secret_generate(mut p: @stack, len: i64) -> Result[SecretBytes, SecretError] @p ! Alloc(p), Rand {
+    if len < 0 || len > 67108864 {
+        return Err(SecretInvalidLength)
+    }
+    let id = core::secret_generate(mut p, "", len)
+    if id < 0 {
+        return Err(secret_error(id))
+    }
+    Ok(SecretBytes { handle: id, len: len })
+}
+
+/// Return the byte length of the secret buffer.
+pub fn secret_len(s: SecretBytes) -> i64 {
+    s.len
+}
+
+/// Compare two secret buffers in constant time. Lengths are public.
+pub fn secret_eq(a: SecretBytes, b: SecretBytes) -> bool {
+    core::secret_eq(a.handle, b.handle) == 1
+}
+
+/// Copy the secret bytes into a destination pool when an explicit Bytes view is needed.
+/// Callers should scrub the returned buffer with bytes::zeroize after use.
+pub fn secret_expose(mut p: @stack, s: SecretBytes) -> Result[Bytes, SecretError] @p ! Alloc(p) {
+    if s.len < 0 {
+        return Err(SecretInvalidLength)
+    }
+    let mut out = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(SecretPoolFull),
+    }
+    let written = core::secret_expose(mut out, s.handle)
+    if written != s.len {
+        return Err(secret_error(written))
+    }
+    Ok(out)
+}
+
+/// Immediately zeroize and release the secret buffer before its owning pool exits.
+pub fn secret_close(move s: SecretBytes) {
+    let _ = core::secret_close("", s.handle)
+}
+
 @sim_test
 fn live_entropy_is_unavailable_in_replay() ! Rand {
-    pool p = StackPool::fixed(32)
+    pool p = StackPool::fixed(64)
     let mut dest = match Bytes::try_alloc(mut p, 4, 77) {
         Ok(b) => b,
         Err(_) => {
@@ -216,6 +746,26 @@ fn live_entropy_is_unavailable_in_replay() ! Rand {
     for i in 0..dest.len {
         assert_eq(dest[i], 0)
     }
+    assert(match ed25519_generate(mut p) {
+        Err(KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match x25519_generate(mut p) {
+        Err(KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match ml_dsa65_generate(mut p) {
+        Err(KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match ml_dsa87_generate(mut p) {
+        Err(KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match secret_generate(mut p, 32) {
+        Err(SecretEntropyUnavailable) => true,
+        _ => false,
+    })
 }
 
 @test

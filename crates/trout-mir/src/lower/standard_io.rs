@@ -52,7 +52,7 @@ impl FnLowerer<'_> {
         dest_len: MirOperand,
     ) -> MirOperand {
         for (op, ptr, len) in views {
-            let arg = if op == Op::HkdfInfo {
+            let arg = if matches!(op, Op::HkdfInfo | Op::Hkdf512Info) {
                 dest_len.clone()
             } else {
                 C(0)
@@ -68,6 +68,40 @@ impl FnLowerer<'_> {
         inputs: &[CallArg],
         payload: Op,
     ) -> Result<LoweredVal, LowerError> {
+        let is_seal = payload == Op::AeadPlaintext;
+        self.aead_bytes_with(
+            p,
+            inputs,
+            &[Op::AeadKey, Op::AeadNonce, payload, Op::AeadAad],
+            Op::AeadOutput,
+            is_seal,
+        )
+    }
+
+    pub(super) fn aes_gcm_bytes(
+        &mut self,
+        p: &CallArg,
+        inputs: &[CallArg],
+        payload: Op,
+    ) -> Result<LoweredVal, LowerError> {
+        let is_seal = payload == Op::AesGcmPlaintext;
+        self.aead_bytes_with(
+            p,
+            inputs,
+            &[Op::AesGcmKey, Op::AesGcmNonce, payload, Op::AesGcmAad],
+            Op::AesGcmOutput,
+            is_seal,
+        )
+    }
+
+    fn aead_bytes_with(
+        &mut self,
+        p: &CallArg,
+        inputs: &[CallArg],
+        ops: &[Op; 4],
+        output_op: Op,
+        is_seal: bool,
+    ) -> Result<LoweredVal, LowerError> {
         if p.mode != ParamMode::Mut {
             return Err(err(
                 "authenticated encryption requires a mut destination pool",
@@ -75,9 +109,8 @@ impl FnLowerer<'_> {
         }
         let pool = self.extract_pool_arg(p, "authenticated encryption")?;
         // Stage the payload first so the provider can borrow AAD directly.
-        let views =
-            self.crypto_views(inputs, &[Op::AeadKey, Op::AeadNonce, payload, Op::AeadAad])?;
-        let size_op = if payload == Op::AeadPlaintext {
+        let views = self.crypto_views(inputs, ops)?;
+        let size_op = if is_seal {
             MirBinOp::Add
         } else {
             MirBinOp::Sub
@@ -98,8 +131,7 @@ impl FnLowerer<'_> {
         let done = self.fresh_bb("aead_done");
         self.branch(Local(ok.clone()), &run, &done);
         self.start_block(run);
-        let written =
-            self.finish_crypto_buffers(views, Op::AeadOutput, ptr.clone(), Local(len.clone()));
+        let written = self.finish_crypto_buffers(views, output_op, ptr.clone(), Local(len.clone()));
         let success = self.compare(written.clone(), MirCmp::Eq, Local(len.clone()));
         self.branch(success, &done, &failed);
         self.start_block(failed);
@@ -113,6 +145,186 @@ impl FnLowerer<'_> {
             val: written,
         });
         self.start_block(done);
+        let result = ResolvedTy::Enum {
+            name: "Result".into(),
+            type_args: vec![ResolvedTy::Bytes, ResolvedTy::Int(IntKind::I64)],
+        };
+        self.view_result(result, ok, ptr, len, Local(error))
+    }
+
+    pub(super) fn argon2id_buffers(&mut self, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
+        let [password, salt, mem, iters, par, out] = args else {
+            return Err(err(
+                "core::argon2id_hash expects (password, salt, memory_kib, iterations, parallelism, mut out)",
+            ));
+        };
+        let (pwd_ty, pwd_ptr, pwd_len, _) = self.view_parts(&password.expr)?;
+        if pwd_ty != ResolvedTy::Bytes || password.mode != ParamMode::In {
+            return Err(err("argon2id password requires Bytes"));
+        }
+        let (salt_ty, salt_ptr, salt_len, _) = self.view_parts(&salt.expr)?;
+        if salt_ty != ResolvedTy::Bytes || salt.mode != ParamMode::In {
+            return Err(err("argon2id salt requires Bytes"));
+        }
+        let mem = self.int_expr(&mem.expr)?;
+        let iters = self.int_expr(&iters.expr)?;
+        let par = self.int_expr(&par.expr)?;
+        let (out_ty, out_ptr, out_len, _) = self.view_parts(&out.expr)?;
+        if out_ty != ResolvedTy::Bytes || out.mode != ParamMode::Mut {
+            return Err(err("argon2id destination requires mut Bytes"));
+        }
+        let slot = self.fresh_local("argon2_params", MirType::PtrI64);
+        self.emit(MirStmt::StackAllocWords {
+            dst: slot.clone(),
+            words: 3,
+        });
+        self.emit(MirStmt::StoreI64 {
+            base: slot.clone(),
+            idx: C(0),
+            val: mem,
+            bounds_proven: true,
+        });
+        self.emit(MirStmt::StoreI64 {
+            base: slot.clone(),
+            idx: C(1),
+            val: iters,
+            bounds_proven: true,
+        });
+        self.emit(MirStmt::StoreI64 {
+            base: slot.clone(),
+            idx: C(2),
+            val: par,
+            bounds_proven: true,
+        });
+        self.call_buffer(Op::Argon2Password, pwd_ptr, pwd_len, C(0), C(0));
+        self.call_buffer(Op::Argon2Salt, salt_ptr, salt_len, C(0), C(0));
+        self.call_buffer(Op::Argon2Params, slot, C(24), out_len.clone(), C(0));
+        let written = self.call_buffer(Op::Argon2Output, out_ptr, out_len, C(0), C(0));
+        Ok(LoweredVal::Scalar {
+            op: written,
+            ty: ResolvedTy::Int(IntKind::I64),
+        })
+    }
+
+    pub(super) fn handle_sign_buffers(
+        &mut self,
+        args: &[CallArg],
+        msg_op: Op,
+        out_op: Op,
+    ) -> Result<LoweredVal, LowerError> {
+        let [handle, message, out] = args else {
+            return Err(err("signing expects (handle, message, mut out)"));
+        };
+        let handle = self.int_expr(&handle.expr)?;
+        let (msg_ty, msg_ptr, msg_len, _) = self.view_parts(&message.expr)?;
+        if msg_ty != ResolvedTy::Bytes || message.mode != ParamMode::In {
+            return Err(err("signing message requires Bytes"));
+        }
+        let (out_ty, out_ptr, out_len, _) = self.view_parts(&out.expr)?;
+        if out_ty != ResolvedTy::Bytes || out.mode != ParamMode::Mut {
+            return Err(err("signing destination requires mut Bytes"));
+        }
+        self.call_buffer(msg_op, msg_ptr, msg_len, handle, C(0));
+        let written = self.call_buffer(out_op, out_ptr, out_len, C(0), C(0));
+        Ok(LoweredVal::Scalar {
+            op: written,
+            ty: ResolvedTy::Int(IntKind::I64),
+        })
+    }
+
+    pub(super) fn x25519_dh_bytes(
+        &mut self,
+        p: &CallArg,
+        handle: &CallArg,
+        peer: &CallArg,
+    ) -> Result<LoweredVal, LowerError> {
+        if p.mode != ParamMode::Mut {
+            return Err(err("X25519 key agreement requires a mut destination pool"));
+        }
+        let pool = self.extract_pool_arg(p, "X25519 key agreement")?;
+        let handle = self.int_expr(&handle.expr)?;
+        let (ty, peer_ptr, peer_len, _) = self.view_parts(&peer.expr)?;
+        if ty != ResolvedTy::Bytes || peer.mode != ParamMode::In {
+            return Err(err("X25519 key agreement requires a Bytes peer public key"));
+        }
+        // Compute and validate the shared secret before allocating in the destination pool
+        // so low-order points never write to or consume space in the caller's pool.
+        let staged = self.call_buffer(Op::X25519DhPeer, peer_ptr.clone(), peer_len, handle, C(0));
+        let ok = self.fresh_local("dh_ok", MirType::I64);
+        let ptr = self.fresh_local("dh_ptr", MirType::PtrI64);
+        let len = self.fresh_local("dh_len", MirType::I64);
+        let error = self.fresh_local("dh_error", MirType::I64);
+        self.emit(MirStmt::Assign {
+            dst: ok.clone(),
+            val: C(0),
+        });
+        self.emit(MirStmt::Assign {
+            dst: ptr.clone(),
+            val: Local(peer_ptr.clone()),
+        });
+        self.emit(MirStmt::Assign {
+            dst: len.clone(),
+            val: C(0),
+        });
+        self.emit(MirStmt::Assign {
+            dst: error.clone(),
+            val: staged.clone(),
+        });
+        let alloc_bb = self.fresh_bb("dh_alloc");
+        let copy_bb = self.fresh_bb("dh_copy");
+        let pool_full_bb = self.fresh_bb("dh_pool_full");
+        let copy_fail_bb = self.fresh_bb("dh_copy_fail");
+        let done_bb = self.fresh_bb("dh_done");
+        let staged_ok = self.compare(staged, MirCmp::Eq, C(0));
+        self.branch(staged_ok, &alloc_bb, &done_bb);
+
+        self.start_block(alloc_bb);
+        let before = self.word(&pool, 2);
+        let (alloc_ok, alloc_ptr, alloc_len) = self.alloc_filled_bytes(pool.clone(), C(32), C(0));
+        self.branch(Local(alloc_ok), &copy_bb, &pool_full_bb);
+
+        self.start_block(pool_full_bb);
+        self.call_buffer(Op::CryptoClearPending, peer_ptr, C(0), C(0), C(0));
+        self.emit(MirStmt::Assign {
+            dst: error.clone(),
+            val: C(-5),
+        });
+        self.terminate(MirTerminator::Jump(done_bb.clone()));
+
+        self.start_block(copy_bb);
+        let written = self.call_buffer(
+            Op::X25519DhOut,
+            alloc_ptr.clone(),
+            Local(alloc_len.clone()),
+            C(0),
+            C(0),
+        );
+        self.emit(MirStmt::Assign {
+            dst: ptr.clone(),
+            val: Local(alloc_ptr),
+        });
+        self.emit(MirStmt::Assign {
+            dst: len.clone(),
+            val: Local(alloc_len.clone()),
+        });
+        self.emit(MirStmt::Assign {
+            dst: ok.clone(),
+            val: C(1),
+        });
+        let success = self.compare(written.clone(), MirCmp::Eq, Local(alloc_len));
+        self.branch(success, &done_bb, &copy_fail_bb);
+
+        self.start_block(copy_fail_bb);
+        self.put_word(&pool, 2, before);
+        self.emit(MirStmt::Assign {
+            dst: ok.clone(),
+            val: C(0),
+        });
+        self.emit(MirStmt::Assign {
+            dst: error.clone(),
+            val: written,
+        });
+        self.start_block(done_bb);
         let result = ResolvedTy::Enum {
             name: "Result".into(),
             type_args: vec![ResolvedTy::Bytes, ResolvedTy::Int(IntKind::I64)],
@@ -186,7 +398,7 @@ impl FnLowerer<'_> {
         }
         if matches!(
             op,
-            Op::ClockSleepNs | Op::FileSetLen | Op::NetShutdown | Op::NetSetNodelay
+            Op::ClockSleepNs | Op::FileSetLen | Op::NetShutdown | Op::NetSetNodelay | Op::SecretEq
         ) {
             let [handle, val] = args else {
                 return Err(err("runtime integer option op expects (handle, value)"));
@@ -292,6 +504,16 @@ impl FnLowerer<'_> {
                 | Op::NetListen
                 | Op::NetUdpBind
                 | Op::Sha256Init
+                | Op::Sha512Init
+                | Op::Ed25519Generate
+                | Op::Ed25519FromSeed
+                | Op::X25519Generate
+                | Op::X25519FromBytes
+                | Op::MlDsa65Generate
+                | Op::MlDsa65FromSeed
+                | Op::MlDsa87Generate
+                | Op::MlDsa87FromSeed
+                | Op::SecretFromBytes
                 | Op::ProcessSpawn,
                 [p, b],
             ) => (b, C(0), self.resource_owner(p)?),
@@ -306,7 +528,8 @@ impl FnLowerer<'_> {
                 | Op::TlsMutualRoot
                 | Op::TlsMutualRootFile
                 | Op::TlsPrepareListener
-                | Op::TlsAccept,
+                | Op::TlsAccept
+                | Op::SecretGenerate,
                 [p, b, a],
             ) => (b, self.int_expr(&a.expr)?, self.resource_owner(p)?),
             (_, [b, a]) => (b, self.int_expr(&a.expr)?, C(0)),

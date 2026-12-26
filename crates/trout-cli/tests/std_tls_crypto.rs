@@ -39,6 +39,13 @@ fn crypto_vectors_and_boundaries_on_both_native_backends() {
             ("sha256.tr", 4),
             ("chacha20_poly1305.tr", 6),
             ("sha256_stream.tr", 5),
+            ("sha512.tr", 5),
+            ("aes256_gcm.tr", 4),
+            ("argon2id.tr", 3),
+            ("ed25519.tr", 4),
+            ("x25519.tr", 4),
+            ("ml_dsa.tr", 4),
+            ("secret_bytes.tr", 4),
         ] {
             let fixture = dir.join(name);
             let out = run_cli(&["test", "--backend", backend, fixture.to_str().unwrap()]);
@@ -294,6 +301,76 @@ fn secure_apis_require_capabilities_and_keep_streams_linear() {
         (
             "use std::tls\nfn f(move l:tls::TlsListener) ! Net {let _=tls::close_listener(move l) let _=tls::close_listener(move l)}",
             "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move s:crypto::Sha512,b:Bytes){let _=crypto::sha512_finalize(move s) let _=crypto::sha512_update(mut s,b)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move k:crypto::Ed25519SigningKey,mut p:@stack) ! Alloc(p){crypto::ed25519_close(move k) let _=crypto::ed25519_public_key(mut p,k)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move k:crypto::X25519SecretKey,mut p:@stack) ! Alloc(p){crypto::x25519_close(move k) let _=crypto::x25519_public_key(mut p,k)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move k:crypto::MlDsa65SigningKey,mut p:@stack) ! Alloc(p){crypto::ml_dsa65_close(move k) let _=crypto::ml_dsa65_public_key(mut p,k)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move k:crypto::MlDsa87SigningKey,mut p:@stack) ! Alloc(p){crypto::ml_dsa87_close(move k) let _=crypto::ml_dsa87_public_key(mut p,k)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move s:crypto::SecretBytes){crypto::secret_close(move s) let _=crypto::secret_len(s)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(k:crypto::Ed25519SigningKey)->i64{k.handle}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(k:crypto::X25519SecretKey)->i64{k.handle}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(k:crypto::MlDsa65SigningKey)->i64{k.handle}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(k:crypto::MlDsa87SigningKey)->i64{k.handle}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(s:crypto::SecretBytes)->i64{s.handle}",
+            "E0320",
+        ),
+        ("fn f(b:Bytes){let _=core::sha512_update(b,1)}", "E0320"),
+        ("fn f(){let _=core::ed25519_close(\"\",1)}", "E0320"),
+        ("fn f(){let _=core::x25519_close(\"\",1)}", "E0320"),
+        ("fn f(){let _=core::ml_dsa65_close(\"\",1)}", "E0320"),
+        ("fn f(){let _=core::ml_dsa87_close(\"\",1)}", "E0320"),
+        ("fn f(){let _=core::secret_close(\"\",1)}", "E0320"),
+        (
+            "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::ed25519_generate(mut p)}",
+            "Rand",
+        ),
+        (
+            "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::x25519_generate(mut p)}",
+            "Rand",
+        ),
+        (
+            "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::ml_dsa65_generate(mut p)}",
+            "Rand",
+        ),
+        (
+            "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::ml_dsa87_generate(mut p)}",
+            "Rand",
+        ),
+        (
+            "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::secret_generate(mut p,32)}",
+            "Rand",
         ),
     ] {
         fs::write(&source, program).unwrap();

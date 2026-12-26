@@ -1,0 +1,134 @@
+use std::crypto
+
+use std::encoding
+
+fn check_argon2id(password_text: Str, salt_text: Str, mem: i64, iters: i64, par: i64, out_len: i64, expected_hex: Str) -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(512)
+    let password = Bytes::from_str(mut p, password_text)?
+    let salt = Bytes::from_str(mut p, salt_text)?
+    let out = match crypto::argon2id_hash(mut p, password, salt, mem, iters, par, out_len) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    Ok(out.len == out_len && match encoding::hex_encode(mut p, out) {
+        Ok(hex) => hex.eq(expected_hex),
+        Err(_) => false,
+    })
+}
+
+@test
+fn rfc9106_argon2id_reference_vectors() {
+    // PHC / RFC 9106 Argon2id v0x13 reference vectors (m=256 KiB, t=2, p=1 and p=2).
+    assert(match check_argon2id("password", "somesalt", 256, 2, 1, 32, "9dfeb910e80bad0311fee20f9c0e2b12c17987b4cac90c2ef54d5b3021c68bfe") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match check_argon2id("password", "somesalt", 256, 2, 2, 32, "6d093c501fd5999645e0ea3bf620d7b8be7fd2db59c20d9fff9539da2bf57037") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    // Minimal RFC 9106 parameter floor (m=32 KiB, t=3, p=4) succeeds deterministically.
+    pool p = StackPool::fixed(256)
+    let pwd = match Bytes::try_alloc(mut p, 32, 1) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let salt = match Bytes::try_alloc(mut p, 16, 2) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let a = match crypto::argon2id_hash(mut p, pwd, salt, 32, 3, 4, 32) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let b = match crypto::argon2id_hash(mut p, pwd, salt, 32, 3, 4, 32) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(a.len == 32 && a.eq(b))
+}
+
+fn check_invalid_params() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(256)
+    let pwd = Bytes::from_str(mut p, "password")?
+    let salt = Bytes::from_str(mut p, "somesalt")?
+    let short_salt = Bytes::from_str(mut p, "1234567")?
+    pool exact = StackPool::fixed(64)
+    assert(match crypto::argon2id_hash(mut exact, pwd, short_salt, 64, 1, 1, 32) {
+        Err(crypto::Argon2SaltTooShort) => true,
+        _ => false,
+    })
+    assert(match crypto::argon2id_hash(mut exact, pwd, salt, 64, 1, 1, 3) {
+        Err(crypto::Argon2InvalidOutputLength) => true,
+        _ => false,
+    })
+    assert(match crypto::argon2id_hash(mut exact, pwd, salt, 64, 1, 1, 1025) {
+        Err(crypto::Argon2InvalidOutputLength) => true,
+        _ => false,
+    })
+    assert(match crypto::argon2id_hash(mut exact, pwd, salt, 7, 1, 1, 32) {
+        Err(crypto::Argon2InvalidParameters) => true,
+        _ => false,
+    })
+    assert(match crypto::argon2id_hash(mut exact, pwd, salt, 16, 1, 3, 32) {
+        Err(crypto::Argon2InvalidParameters) => true,
+        _ => false,
+    })
+    assert(match crypto::argon2id_hash(mut exact, pwd, salt, 64, 0, 1, 32) {
+        Err(crypto::Argon2InvalidParameters) => true,
+        _ => false,
+    })
+    assert(match crypto::argon2id_hash(mut exact, pwd, salt, 64, 1, 0, 32) {
+        Err(crypto::Argon2InvalidParameters) => true,
+        _ => false,
+    })
+    assert_eq(exact.remaining(), 64)
+    pool tiny = StackPool::fixed(31)
+    assert(match crypto::argon2id_hash(mut tiny, pwd, salt, 64, 1, 1, 32) {
+        Err(crypto::Argon2PoolFull) => true,
+        _ => false,
+    })
+    Ok(tiny.remaining() == 31)
+}
+
+@test
+fn rejects_invalid_parameters_and_pool_exhaustion() {
+    assert(match check_invalid_params() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn hash_from_local(mut out: @stack) -> Result[Bytes, crypto::Argon2Error] @out ! Alloc(out) {
+    pool scratch = StackPool::fixed(128)
+    let pwd = match Bytes::from_str(mut scratch, "password") {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::Argon2PoolFull),
+    }
+    let salt = match Bytes::from_str(mut scratch, "somesalt") {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::Argon2PoolFull),
+    }
+    crypto::argon2id_hash(mut out, pwd, salt, 256, 2, 1, 32)
+}
+
+@test
+fn output_outlives_temporary_inputs() {
+    pool out = StackPool::fixed(64)
+    assert(match hash_from_local(mut out) {
+        Ok(b) => b.len == 32,
+        Err(_) => false,
+    })
+}

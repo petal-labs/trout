@@ -120,27 +120,54 @@ fn element_name(t: &TypeExpr) -> Option<&str> {
     }
 }
 
-pub(super) fn integer_limits(ty: &str) -> Option<(i128, i128)> {
-    let (lo, hi): (i128, i128) = match ty {
-        "i8" => (i8::MIN.into(), i8::MAX.into()),
-        "i16" => (i16::MIN.into(), i16::MAX.into()),
-        "i32" => (i32::MIN.into(), i32::MAX.into()),
-        "i64" | "isize" => (i64::MIN.into(), i64::MAX.into()),
-        "len" => (0, i64::MAX.into()),
-        "u8" => (0, u8::MAX.into()),
-        "u16" => (0, u16::MAX.into()),
-        "u32" => (0, u32::MAX.into()),
-        "u64" | "usize" => (0, u64::MAX.into()),
+pub(super) fn integer_limits(ty: &str) -> Option<(I256, I256)> {
+    let (lo, hi) = match ty {
+        "i8" => (
+            I256::from_i128(i8::MIN.into()),
+            I256::from_i128(i8::MAX.into()),
+        ),
+        "i16" => (
+            I256::from_i128(i16::MIN.into()),
+            I256::from_i128(i16::MAX.into()),
+        ),
+        "i32" => (
+            I256::from_i128(i32::MIN.into()),
+            I256::from_i128(i32::MAX.into()),
+        ),
+        "i64" | "isize" => (
+            I256::from_i128(i64::MIN.into()),
+            I256::from_i128(i64::MAX.into()),
+        ),
+        "i128" => (I256::from_i128(i128::MIN), I256::from_i128(i128::MAX)),
+        "len" => (I256::ZERO, I256::from_i128(i64::MAX.into())),
+        "u8" => (I256::ZERO, I256::from_i128(u8::MAX.into())),
+        "u16" => (I256::ZERO, I256::from_i128(u16::MAX.into())),
+        "u32" => (I256::ZERO, I256::from_i128(u32::MAX.into())),
+        "u64" | "usize" => (I256::ZERO, I256::from_i128(u64::MAX.into())),
+        "u128" => (I256::ZERO, I256::from_u128(u128::MAX)),
         _ => return None,
     };
     Some((lo, hi))
 }
 
+pub(super) fn int_const_path(path: &Path) -> Option<I256> {
+    if path.segments.len() == 2
+        && let Some((lo, hi)) = integer_limits(&path.segments[0].name)
+    {
+        return match path.segments[1].name.as_str() {
+            "MIN" => Some(lo),
+            "MAX" => Some(hi),
+            _ => None,
+        };
+    }
+    None
+}
+
 fn integer_range(n: &LinExpr, ty: &str) -> Option<Formula> {
     let (lo, hi) = integer_limits(ty)?;
     dnf_and(
-        &le(&LinExpr::from_const(lo), n)?,
-        &le(n, &LinExpr::from_const(hi))?,
+        &le(&LinExpr::from_i256(lo), n)?,
+        &le(n, &LinExpr::from_i256(hi))?,
     )
 }
 

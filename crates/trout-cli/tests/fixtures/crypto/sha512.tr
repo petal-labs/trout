@@ -1,0 +1,214 @@
+use std::crypto
+
+use std::encoding
+
+fn sequence(mut p: @stack, start: i64, n: i64) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut out = Bytes::try_alloc(mut p, n, 0)?
+    for i in 0..out.len {
+        let _ = core::set(mut out, i, ((start + i) % 256) as u8)
+    }
+    Ok(out)
+}
+
+fn sha512_chunked(data: Bytes, split: i64, expected: Str) -> Result[bool, crypto::Sha512Error] {
+    pool p = StackPool::fixed(256)
+    let mut state = crypto::sha512_init(mut p)?
+    let head = match core::view(data, 0, split) {
+        Some(b) => b,
+        None => return Ok(false),
+    }
+    let tail = match core::view(data, split, data.len) {
+        Some(b) => b,
+        None => return Ok(false),
+    }
+    let _ = crypto::sha512_update(mut state, head)?
+    let _ = crypto::sha512_update(mut state, tail)?
+    let digest = crypto::sha512_finalize(move state)?
+    Ok(digest.len == 64 && match encoding::hex_encode(mut p, digest) {
+        Ok(hex) => hex.eq(expected),
+        Err(_) => false,
+    })
+}
+
+fn sha512_vectors() -> Result[bool, PoolFull] {
+    pool input = StackPool::fixed(512)
+    let empty = Bytes::try_alloc(mut input, 0, 0)?
+    assert(match sha512_chunked(empty, 0, "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    let abc = Bytes::from_str(mut input, "abc")?
+    assert(match sha512_chunked(abc, 1, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    let blocks = Bytes::from_str(mut input, "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")?
+    let expected_blocks = "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+    assert(match sha512_chunked(blocks, 63, expected_blocks) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match sha512_chunked(blocks, 112, expected_blocks) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    Ok(true)
+}
+
+@test
+fn fips180_4_sha512_streaming() {
+    assert(match sha512_vectors() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn hmac512_matches(key: Bytes, message: Bytes, expected_hex: Str) -> bool {
+    pool p = StackPool::fixed(512)
+    let expected = match encoding::hex_decode(mut p, expected_hex) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let tag = match crypto::hmac_sha512(mut p, key, message) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    tag.len == 64 && tag.eq(expected) && crypto::hmac_sha512_verify(key, message, tag)
+}
+
+fn hmac512_vectors() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(2048)
+    assert(hmac512_matches(Bytes::try_alloc(mut p, 20, 11)?, Bytes::from_str(mut p, "Hi There")?, "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"))
+    assert(hmac512_matches(Bytes::from_str(mut p, "Jefe")?, Bytes::from_str(mut p, "what do ya want for nothing?")?, "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"))
+    assert(hmac512_matches(Bytes::try_alloc(mut p, 20, 170)?, Bytes::try_alloc(mut p, 50, 221)?, "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb"))
+    assert(hmac512_matches(sequence(mut p, 1, 25)?, Bytes::try_alloc(mut p, 50, 205)?, "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd"))
+    let long_key = Bytes::try_alloc(mut p, 131, 170)?
+    assert(hmac512_matches(long_key, Bytes::from_str(mut p, "Test Using Larger Than Block-Size Key - Hash Key First")?, "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"))
+    assert(hmac512_matches(long_key, Bytes::from_str(mut p, "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")?, "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58"))
+    // Reject tampered tag and wrong length.
+    let key = Bytes::from_str(mut p, "key")?
+    let msg = Bytes::from_str(mut p, "msg")?
+    let mut tag = match crypto::hmac_sha512(mut p, key, msg) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    assert(!crypto::hmac_sha512_verify(key, msg, Bytes::try_alloc(mut p, 32, 0)?))
+    let b0 = core::octet(tag, 0)
+    let _ = core::set(mut tag, 0, ((b0 + 1) % 256) as u8)
+    assert(!crypto::hmac_sha512_verify(key, msg, tag))
+    Ok(true)
+}
+
+@test
+fn rfc4231_hmac_sha512() {
+    assert(match hmac512_vectors() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn hkdf512_check() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(1024)
+    let ikm = Bytes::try_alloc(mut p, 22, 11)?
+    let salt = sequence(mut p, 0, 13)?
+    let info = sequence(mut p, 240, 10)?
+    let prk_expected = match encoding::hex_decode(mut p, "665799823737ded04a88e47e54a5890bb2c3d247c7a4254a8e61350723590a26c36238127d8661b88cf80ef802d57e2f7cebcf1e00e083848be19929c61b4237") {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    let okm_expected = match encoding::hex_decode(mut p, "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb") {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    let extracted = match crypto::hkdf_sha512_extract(mut p, salt, ikm) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    let expanded = match crypto::hkdf_sha512_expand(mut p, extracted, info, 42) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    let combined = match crypto::hkdf_sha512(mut p, salt, ikm, info, 42) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    assert(extracted.eq(prk_expected) && expanded.eq(okm_expected) && combined.eq(okm_expected))
+    let empty = Bytes::try_alloc(mut p, 0, 0)?
+    let empty_okm = match encoding::hex_decode(mut p, "f5fa02b18298a72a8c23898a8703472c6eb179dc204c03425c970e3b164bf90fff22d04836d0e2343bacc4e7cb6045faaa698e0e3b3eb91331306def1db8319e") {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    let got_empty = match crypto::hkdf_sha512(mut p, empty, ikm, empty, 64) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    assert(got_empty.eq(empty_okm))
+    // Boundary checks: short PRK (< 64) and out-of-range output lengths.
+    let short_prk = Bytes::try_alloc(mut p, 63, 1)?
+    pool exact = StackPool::fixed(16336)
+    assert(match crypto::hkdf_sha512_expand(mut exact, short_prk, empty, 32) {
+        Err(crypto::InvalidPrkLength) => true,
+        _ => false,
+    })
+    assert(match crypto::hkdf_sha512(mut exact, empty, empty, empty, 16321) {
+        Err(crypto::InvalidOutputLength) => true,
+        _ => false,
+    })
+    assert(match crypto::hkdf_sha512(mut exact, empty, empty, empty, -1) {
+        Err(crypto::InvalidOutputLength) => true,
+        _ => false,
+    })
+    assert_eq(exact.remaining(), 16336)
+    let max_out = match crypto::hkdf_sha512(mut exact, empty, empty, empty, 16320) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    assert_eq(max_out.len, 16320)
+    assert_eq(exact.remaining(), 0)
+    Ok(true)
+}
+
+@test
+fn hkdf_sha512_vectors_and_boundaries() {
+    assert(match hkdf512_check() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn derive_from_scratch(mut out: @stack) -> Result[Bytes, crypto::KeyedCryptoError] @out ! Alloc(out) {
+    pool scratch = StackPool::fixed(128)
+    let key = match Bytes::from_str(mut scratch, "ephemeral-key") {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::CryptoPoolFull),
+    }
+    let msg = match Bytes::from_str(mut scratch, "ephemeral-msg") {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::CryptoPoolFull),
+    }
+    crypto::hmac_sha512(mut out, key, msg)
+}
+
+@test
+fn sha512_output_outlives_temporary_inputs() {
+    pool out = StackPool::fixed(128)
+    assert(match derive_from_scratch(mut out) {
+        Ok(tag) => tag.len == 64,
+        Err(_) => false,
+    })
+}
+
+@sim_test
+fn sha512_pool_full_and_unfinished_stream_cleanup() {
+    pool short = StackPool::fixed(79)
+    assert(match crypto::sha512_init(mut short) {
+        Err(crypto::Sha512PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(short.remaining(), 79)
+    pool p = StackPool::fixed(80)
+    assert(match crypto::sha512_init(mut p) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+}

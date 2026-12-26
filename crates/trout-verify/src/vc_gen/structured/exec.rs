@@ -125,7 +125,18 @@ pub(super) fn applies(sig: &FnSig, decl: &FnDecl, callees: &Callees<'_>) -> bool
             }
         });
     }
-    needs || sig.contracts.iter().any(|c|matches!(c.expr.kind,ExprKind::Quant{..}))
+    let has_int128_param = sig.effects.is_empty()
+        && has_ens
+        && sig.params.iter().any(|p| {
+            matches!(
+                p,
+                Param::Named { ty: ParamType::Type(t), .. }
+                    if matches!(&t.kind, TypeKind::Named { path, .. } if matches!(path.last_ident(), "i128" | "u128"))
+            )
+        });
+    needs
+        || has_int128_param
+        || sig.contracts.iter().any(|c|matches!(c.expr.kind,ExprKind::Quant{..}))
         || index && sig.params.iter().any(|p|matches!(p,Param::Named{ty:ParamType::Type(t),..} if matches!(&t.kind,TypeKind::Array{..}) || matches!(&t.kind,TypeKind::Named{path,..} if path.last_ident()=="Slice"||path.last_ident()=="MutSlice")))
 }
 
@@ -555,11 +566,12 @@ impl Engine<'_> {
                     && let (Some(a), Some(b)) = (lo.as_const(), hi.as_const())
                     && a.den == 1
                     && b.den == 1
-                    && let Ok(count) = usize::try_from(b.num.checked_sub(a.num)?.max(0))
+                    && let (Ok(a_i), Ok(b_i)) = (i128::try_from(a.num), i128::try_from(b.num))
+                    && let Ok(count) = usize::try_from(b_i.checked_sub(a_i)?.max(0))
                     && count <= self.iterations_left
                 {
                     self.iterations_left -= count;
-                    return self.fixed_range(s, var, a.num..b.num, body);
+                    return self.fixed_range(s, var, a_i..b_i, body);
                 }
                 s.env.insert(var.clone(), lo.clone());
                 s.types.insert(var.clone(), "i64".into());

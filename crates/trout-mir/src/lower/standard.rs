@@ -26,21 +26,85 @@ impl FnLowerer<'_> {
                 args,
                 &[Op::HmacKey, Op::HkdfIkm, Op::HkdfInfo, Op::HkdfOutput],
             )?,
+            ("core::hmac_sha512", _) => {
+                self.crypto_buffers(args, &[Op::Hmac512Key, Op::Hmac512Message, Op::Hmac512Tag])?
+            }
+            ("core::hmac_sha512_verify", _) => self.crypto_buffers(
+                args,
+                &[Op::Hmac512Key, Op::Hmac512Message, Op::Hmac512Verify],
+            )?,
+            ("core::hkdf_sha512_expand", _) => {
+                self.crypto_buffers(args, &[Op::Hkdf512Prk, Op::Hkdf512Info, Op::Hkdf512Output])?
+            }
+            ("core::hkdf_sha512", _) => self.crypto_buffers(
+                args,
+                &[
+                    Op::Hmac512Key,
+                    Op::Hkdf512Ikm,
+                    Op::Hkdf512Info,
+                    Op::Hkdf512Output,
+                ],
+            )?,
             ("core::chacha20_poly1305_seal", [p, inputs @ ..]) => {
                 self.aead_bytes(p, inputs, Op::AeadPlaintext)?
             }
             ("core::chacha20_poly1305_open", [p, inputs @ ..]) => {
                 self.aead_bytes(p, inputs, Op::AeadCiphertext)?
             }
+            ("core::aes256_gcm_seal", [p, inputs @ ..]) => {
+                self.aes_gcm_bytes(p, inputs, Op::AesGcmPlaintext)?
+            }
+            ("core::aes256_gcm_open", [p, inputs @ ..]) => {
+                self.aes_gcm_bytes(p, inputs, Op::AesGcmCiphertext)?
+            }
+            ("core::argon2id_hash", _) => self.argon2id_buffers(args)?,
+            ("core::ed25519_sign", _) => {
+                self.handle_sign_buffers(args, Op::Ed25519SignMsg, Op::Ed25519SignOut)?
+            }
+            ("core::ed25519_verify", _) => self.crypto_buffers(
+                args,
+                &[
+                    Op::Ed25519VerifyKey,
+                    Op::Ed25519VerifyMsg,
+                    Op::Ed25519VerifySig,
+                ],
+            )?,
+            ("core::x25519_diffie_hellman", [p, handle, peer]) => {
+                self.x25519_dh_bytes(p, handle, peer)?
+            }
+            ("core::ml_dsa65_sign", _) => {
+                self.handle_sign_buffers(args, Op::MlDsa65SignMsg, Op::MlDsa65SignOut)?
+            }
+            ("core::ml_dsa65_verify", _) => self.crypto_buffers(
+                args,
+                &[
+                    Op::MlDsa65VerifyKey,
+                    Op::MlDsa65VerifyMsg,
+                    Op::MlDsa65VerifySig,
+                ],
+            )?,
+            ("core::ml_dsa87_sign", _) => {
+                self.handle_sign_buffers(args, Op::MlDsa87SignMsg, Op::MlDsa87SignOut)?
+            }
+            ("core::ml_dsa87_verify", _) => self.crypto_buffers(
+                args,
+                &[
+                    Op::MlDsa87VerifyKey,
+                    Op::MlDsa87VerifyMsg,
+                    Op::MlDsa87VerifySig,
+                ],
+            )?,
             ("core::is_unsigned", [k]) => {
-                let ResolvedTy::Int(kind) = self.lower_expr(&k.expr, None)?.ty() else {
-                    return Err(err("expected integer"));
+                let unsigned = match self.lower_expr(&k.expr, None)?.ty() {
+                    ResolvedTy::Int(kind) => matches!(
+                        kind,
+                        IntKind::U8 | IntKind::U16 | IntKind::U32 | IntKind::U64 | IntKind::Usize
+                    ),
+                    ResolvedTy::U128 => true,
+                    ResolvedTy::I128 => false,
+                    _ => return Err(err("expected integer")),
                 };
-                integer(C(matches!(
-                    kind,
-                    IntKind::U8 | IntKind::U16 | IntKind::U32 | IntKind::U64 | IntKind::Usize
-                )
-                .into()))
+                integer(C(unsigned.into()))
             }
             ("core::key_size", [k]) => self.key_bytes(k, None)?,
             ("core::key_octet", [k, i]) => self.key_bytes(k, Some(i))?,
@@ -97,6 +161,8 @@ impl FnLowerer<'_> {
                     ty: ResolvedTy::F64,
                 }
             }
+            ("core::bits_f32", [v]) => self.lower_f32_bits(v)?,
+            ("core::from_bits_f32", [v]) => self.lower_f32_from_bits(v)?,
             (
                 "core::leading_zeros"
                 | "core::trailing_zeros"
@@ -125,6 +191,9 @@ impl FnLowerer<'_> {
         val: LoweredVal,
         shift: Option<MirOperand>,
     ) -> Result<LoweredVal, LowerError> {
+        if val.ty().is_int128() {
+            return self.lower_i128_bit_intrinsic(name, val, shift);
+        }
         let LoweredVal::Scalar {
             op,
             ty: ResolvedTy::Int(kind),

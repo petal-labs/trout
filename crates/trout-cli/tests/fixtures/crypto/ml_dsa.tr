@@ -1,0 +1,267 @@
+use std::crypto
+
+use std::encoding
+
+fn sha256_hex_matches(data: Bytes, expected: Str) -> bool {
+    pool p = StackPool::fixed(256)
+    let mut h = match crypto::sha256_init(mut p) {
+        Ok(s) => s,
+        Err(_) => return false,
+    }
+    match crypto::sha256_update(mut h, data) {
+        Ok(_) => {
+        },
+        Err(_) => return false,
+    }
+    let digest = match crypto::sha256_finalize(move h) {
+        Ok(d) => d,
+        Err(_) => return false,
+    }
+    match encoding::hex_encode(mut p, digest) {
+        Ok(hex) => hex.eq(expected),
+        Err(_) => false,
+    }
+}
+
+fn check_ml_dsa65() -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(16384)
+    let seed = encoding::hex_decode(mut p, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let key = match crypto::ml_dsa65_from_seed(mut p, seed) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let mut pk = match crypto::ml_dsa65_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa65_close(move key)
+            return Ok(false)
+        },
+    }
+    assert_eq(pk.len, 1952)
+    // Exact SHA-256 of the IETF LAMPS FIPS 204 ML-DSA-65 public key for seed 00..1f.
+    assert(sha256_hex_matches(pk, "d666806e11cee19a7c989f7445f90dd419cf4d2d51db8c0fdb4c0f0a542238c9"))
+    let mut msg = match Bytes::from_str(mut p, "post-quantum trout message") {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa65_close(move key)
+            return Ok(false)
+        },
+    }
+    let mut sig = match crypto::ml_dsa65_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa65_close(move key)
+            return Ok(false)
+        },
+    }
+    let sig2 = match crypto::ml_dsa65_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa65_close(move key)
+            return Ok(false)
+        },
+    }
+    crypto::ml_dsa65_close(move key)
+    assert(sig.len == 3309 && sig.eq(sig2))
+    assert(crypto::ml_dsa65_verify(pk, msg, sig))
+    // Reject modified signature
+    let s0 = core::octet(sig, 0)
+    let _ = core::set(mut sig, 0, ((s0 + 128) % 256) as u8)
+    assert(!crypto::ml_dsa65_verify(pk, msg, sig))
+    let _ = core::set(mut sig, 0, s0 as u8)
+    // Reject modified message
+    let m0 = core::octet(msg, 0)
+    let _ = core::set(mut msg, 0, ((m0 + 1) % 256) as u8)
+    assert(!crypto::ml_dsa65_verify(pk, msg, sig))
+    let _ = core::set(mut msg, 0, m0 as u8)
+    // Reject modified public key
+    let k0 = core::octet(pk, 0)
+    let _ = core::set(mut pk, 0, ((k0 + 1) % 256) as u8)
+    assert(!crypto::ml_dsa65_verify(pk, msg, sig))
+    let _ = core::set(mut pk, 0, k0 as u8)
+    Ok(crypto::ml_dsa65_verify(pk, msg, sig))
+}
+
+@test
+fn fips204_ml_dsa65_lamps_vector_and_tampering() {
+    assert(match check_ml_dsa65() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn check_ml_dsa87() -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(24576)
+    let seed = encoding::hex_decode(mut p, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let key = match crypto::ml_dsa87_from_seed(mut p, seed) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let mut pk = match crypto::ml_dsa87_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa87_close(move key)
+            return Ok(false)
+        },
+    }
+    assert_eq(pk.len, 2592)
+    // Exact SHA-256 of the IETF LAMPS FIPS 204 ML-DSA-87 public key for seed 00..1f.
+    assert(sha256_hex_matches(pk, "91dc389cfaa01470b7f66eee45a4ae9026d154817c754dfe22298b3fa241ffcd"))
+    let mut msg = match Bytes::from_str(mut p, "post-quantum trout message 87") {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa87_close(move key)
+            return Ok(false)
+        },
+    }
+    let mut sig = match crypto::ml_dsa87_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa87_close(move key)
+            return Ok(false)
+        },
+    }
+    let sig2 = match crypto::ml_dsa87_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa87_close(move key)
+            return Ok(false)
+        },
+    }
+    crypto::ml_dsa87_close(move key)
+    assert(sig.len == 4627 && sig.eq(sig2))
+    assert(crypto::ml_dsa87_verify(pk, msg, sig))
+    let s0 = core::octet(sig, 0)
+    let _ = core::set(mut sig, 0, ((s0 + 128) % 256) as u8)
+    assert(!crypto::ml_dsa87_verify(pk, msg, sig))
+    let _ = core::set(mut sig, 0, s0 as u8)
+    let m0 = core::octet(msg, 0)
+    let _ = core::set(mut msg, 0, ((m0 + 1) % 256) as u8)
+    assert(!crypto::ml_dsa87_verify(pk, msg, sig))
+    let _ = core::set(mut msg, 0, m0 as u8)
+    let k0 = core::octet(pk, 0)
+    let _ = core::set(mut pk, 0, ((k0 + 1) % 256) as u8)
+    assert(!crypto::ml_dsa87_verify(pk, msg, sig))
+    let _ = core::set(mut pk, 0, k0 as u8)
+    Ok(crypto::ml_dsa87_verify(pk, msg, sig))
+}
+
+@test
+fn fips204_ml_dsa87_lamps_vector_and_tampering() {
+    assert(match check_ml_dsa87() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+@test
+fn live_ml_dsa_generate_sign_and_verify() ! Rand {
+    pool p = StackPool::fixed(24576)
+    let msg = match Bytes::from_str(mut p, "live pq sign") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let k65 = match crypto::ml_dsa65_generate(mut p) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk65 = match crypto::ml_dsa65_public_key(mut p, k65) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa65_close(move k65)
+            assert(false)
+            return
+        },
+    }
+    let sig65 = match crypto::ml_dsa65_sign(mut p, k65, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa65_close(move k65)
+            assert(false)
+            return
+        },
+    }
+    crypto::ml_dsa65_close(move k65)
+    assert(crypto::ml_dsa65_verify(pk65, msg, sig65))
+    let k87 = match crypto::ml_dsa87_generate(mut p) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk87 = match crypto::ml_dsa87_public_key(mut p, k87) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa87_close(move k87)
+            assert(false)
+            return
+        },
+    }
+    let sig87 = match crypto::ml_dsa87_sign(mut p, k87, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ml_dsa87_close(move k87)
+            assert(false)
+            return
+        },
+    }
+    crypto::ml_dsa87_close(move k87)
+    assert(crypto::ml_dsa87_verify(pk87, msg, sig87))
+}
+
+@sim_test
+fn sim_rejects_live_ml_dsa_generate_and_cleans_up_keys() ! Rand {
+    pool p = StackPool::fixed(8192)
+    assert(match crypto::ml_dsa65_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match crypto::ml_dsa87_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    let seed = match Bytes::try_alloc(mut p, 32, 7) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Leave both keys unclosed to confirm automatic pool-exit cleanup.
+    let k65 = match crypto::ml_dsa65_from_seed(mut p, seed) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let k87 = match crypto::ml_dsa87_from_seed(mut p, seed) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk65 = match crypto::ml_dsa65_public_key(mut p, k65) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk87 = match crypto::ml_dsa87_public_key(mut p, k87) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(pk65.len == 1952 && pk87.len == 2592)
+}

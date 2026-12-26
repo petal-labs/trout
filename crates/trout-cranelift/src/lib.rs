@@ -41,6 +41,7 @@ impl std::error::Error for CraneliftError {}
 
 fn mir_ty_to_clif(ty: MirType, ptr_ty: types::Type) -> types::Type {
     match ty {
+        MirType::F32 => types::F32,
         MirType::F64 => types::F64,
         MirType::PtrI64 | MirType::PtrF64 | MirType::PoolPtr | MirType::SliceResPtr => ptr_ty,
         MirType::I64 | MirType::Bool | MirType::Unit => types::I64,
@@ -312,6 +313,7 @@ fn lower_fn_to_clif(
     // Zero-initialize all locals in entry so every SSA merge across branches is always well-defined.
     for (lname, lty) in &mfn.locals {
         let zero = match lty {
+            MirType::F32 => builder.ins().f32const(0.0),
             MirType::F64 => builder.ins().f64const(0.0),
             MirType::PtrI64 | MirType::PtrF64 | MirType::PoolPtr | MirType::SliceResPtr => {
                 builder.ins().iconst(ptr_ty, 0)
@@ -367,6 +369,18 @@ fn lower_fn_to_clif(
                     };
                     builder.def_var(vars[dst], res);
                 }
+                MirStmt::F32BinOp { dst, op, lhs, rhs } => {
+                    let l = eval_operand(lhs, &vars, &mut builder)?;
+                    let r = eval_operand(rhs, &vars, &mut builder)?;
+                    let res = match op {
+                        MirBinOp::Add => builder.ins().fadd(l, r),
+                        MirBinOp::Sub => builder.ins().fsub(l, r),
+                        MirBinOp::Mul => builder.ins().fmul(l, r),
+                        MirBinOp::Div => builder.ins().fdiv(l, r),
+                        other => return Err(err(format!("unsupported f32 binop `{other:?}`"))),
+                    };
+                    builder.def_var(vars[dst], res);
+                }
                 MirStmt::FBinOp { dst, op, lhs, rhs } => {
                     let l = eval_operand(lhs, &vars, &mut builder)?;
                     let r = eval_operand(rhs, &vars, &mut builder)?;
@@ -379,15 +393,67 @@ fn lower_fn_to_clif(
                     };
                     builder.def_var(vars[dst], res);
                 }
+                MirStmt::IntToF32 { dst, val } => {
+                    let i = eval_operand(val, &vars, &mut builder)?;
+                    let f = builder.ins().fcvt_from_sint(types::F32, i);
+                    builder.def_var(vars[dst], f);
+                }
+                MirStmt::UIntToF32 { dst, val } => {
+                    let i = eval_operand(val, &vars, &mut builder)?;
+                    let f = builder.ins().fcvt_from_uint(types::F32, i);
+                    builder.def_var(vars[dst], f);
+                }
+                MirStmt::F32ToInt { dst, val } => {
+                    let f = eval_operand(val, &vars, &mut builder)?;
+                    let i = builder.ins().fcvt_to_sint(types::I64, f);
+                    builder.def_var(vars[dst], i);
+                }
+                MirStmt::F32ToUInt { dst, val } => {
+                    let f = eval_operand(val, &vars, &mut builder)?;
+                    let i = builder.ins().fcvt_to_uint(types::I64, f);
+                    builder.def_var(vars[dst], i);
+                }
                 MirStmt::IntToF64 { dst, val } => {
                     let i = eval_operand(val, &vars, &mut builder)?;
                     let f = builder.ins().fcvt_from_sint(types::F64, i);
+                    builder.def_var(vars[dst], f);
+                }
+                MirStmt::UIntToF64 { dst, val } => {
+                    let i = eval_operand(val, &vars, &mut builder)?;
+                    let f = builder.ins().fcvt_from_uint(types::F64, i);
                     builder.def_var(vars[dst], f);
                 }
                 MirStmt::F64ToInt { dst, val } => {
                     let f = eval_operand(val, &vars, &mut builder)?;
                     let i = builder.ins().fcvt_to_sint(types::I64, f);
                     builder.def_var(vars[dst], i);
+                }
+                MirStmt::F64ToUInt { dst, val } => {
+                    let f = eval_operand(val, &vars, &mut builder)?;
+                    let i = builder.ins().fcvt_to_uint(types::I64, f);
+                    builder.def_var(vars[dst], i);
+                }
+                MirStmt::F32ToF64 { dst, val } => {
+                    let f = eval_operand(val, &vars, &mut builder)?;
+                    let d = builder.ins().fpromote(types::F64, f);
+                    builder.def_var(vars[dst], d);
+                }
+                MirStmt::F64ToF32 { dst, val } => {
+                    let d = eval_operand(val, &vars, &mut builder)?;
+                    let f = builder.ins().fdemote(types::F32, d);
+                    builder.def_var(vars[dst], f);
+                }
+                MirStmt::BitcastF32ToI64 { dst, val } => {
+                    let f = eval_operand(val, &vars, &mut builder)?;
+                    let b32 = builder.ins().bitcast(types::I32, MemFlagsData::new(), f);
+                    let bits = builder.ins().uextend(types::I64, b32);
+                    builder.def_var(vars[dst], bits);
+                }
+                MirStmt::BitcastI64ToF32 { dst, val } => {
+                    let i = eval_operand(val, &vars, &mut builder)?;
+                    let b32 = builder.ins().ireduce(types::I32, i);
+                    let f = builder.ins().bitcast(types::F32, MemFlagsData::new(), b32);
+                    builder.def_var(vars[dst], f);
                 }
                 MirStmt::BitcastF64ToI64 { dst, val } => {
                     let f = eval_operand(val, &vars, &mut builder)?;
@@ -407,7 +473,7 @@ fn lower_fn_to_clif(
                     let ext = builder.ins().uextend(types::I64, b);
                     builder.def_var(vars[dst], ext);
                 }
-                MirStmt::FCmp { dst, lhs, cmp, rhs } => {
+                MirStmt::F32Cmp { dst, lhs, cmp, rhs } | MirStmt::FCmp { dst, lhs, cmp, rhs } => {
                     let l = eval_operand(lhs, &vars, &mut builder)?;
                     let r = eval_operand(rhs, &vars, &mut builder)?;
                     let cc = match cmp {
@@ -772,6 +838,7 @@ fn eval_operand(
 ) -> Result<cranelift_codegen::ir::Value, CraneliftError> {
     match op {
         MirOperand::ConstI64(n) => Ok(builder.ins().iconst(types::I64, *n)),
+        MirOperand::ConstF32(bits) => Ok(builder.ins().f32const(f32::from_bits(*bits))),
         MirOperand::ConstF64(bits) => Ok(builder.ins().f64const(f64::from_bits(*bits))),
         MirOperand::Local(name) => vars
             .get(name)
@@ -788,6 +855,7 @@ fn eval_operand_ptr(
 ) -> Result<cranelift_codegen::ir::Value, CraneliftError> {
     match op {
         MirOperand::ConstI64(n) => Ok(builder.ins().iconst(ptr_ty, *n)),
+        MirOperand::ConstF32(_) => Err(err("cannot use f32 constant as pointer".into())),
         MirOperand::ConstF64(_) => Err(err("cannot use f64 constant as pointer".into())),
         MirOperand::Local(name) => vars
             .get(name)
