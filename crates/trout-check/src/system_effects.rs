@@ -215,7 +215,10 @@ pub(super) fn check(
         // These contexts have no effect signature, even when their package holds a grant.
         super::declaration_exprs::walk(file, |_| false, false, &mut |owner, e| {
             let call = match &e.kind {
-                ExprKind::Call { callee, .. } => sigs.callee(callee),
+                ExprKind::Call { callee, .. } => resolved_calls
+                    .get(&(file_idx, e.span))
+                    .and_then(|r| r.method.as_ref().map(|m| &m.signature))
+                    .or_else(|| sigs.callee(callee)),
                 _ => sigs.value(e),
             };
             for effect in ["Process", "Thread"] {

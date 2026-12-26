@@ -802,9 +802,10 @@ pub(crate) struct CallableSigs {
 }
 
 /// Adds to `into` each effect of `from` that `into` does not already name. An effect
-/// variable of `from` bounded by `Async` means `Async` outside its function; any other
-/// effect variable of `from` means nothing outside it and is skipped (only system effects
-/// and `Async` are charged, and its name could collide with a variable of `into`).
+/// variable of `from` bounded by `Async` means `Async` outside its function; a variable
+/// named like a system effect is charged by that name (as a direct call charges it); any
+/// other effect variable means nothing outside its function and is skipped (only system
+/// effects and `Async` are charged, and its name could collide with a variable of `into`).
 fn merge_effects(into: &mut FnSig, from: &FnSig) {
     for e in &from.effects {
         let var = from
@@ -813,8 +814,8 @@ fn merge_effects(into: &mut FnSig, from: &FnSig) {
             .find(|v| v.is_effect && v.name == e.name);
         let name = match var {
             Some(v) if v.bounds.iter().any(|b| b.last_ident() == "Async") => "Async",
-            Some(_) => continue,
-            None => e.name.as_str(),
+            Some(_) if !crate::system_effects::is_system_effect(&e.name) => continue,
+            _ => e.name.as_str(),
         };
         if !into.effects.iter().any(|m| m.name == name) {
             into.effects.push(EffectSpec {
@@ -964,6 +965,28 @@ impl CallableSigs {
                 .or_else(|| self.methods.get(name)),
             _ => self.value(callee),
         }
+    }
+
+    /// The method `key` (`Type::name`, named `name`) if it is `@unverified`: its key, and
+    /// whether the root trusts it.
+    pub(crate) fn unverified_method(&self, key: &str, name: &str) -> Option<(String, bool)> {
+        let generic = self
+            .generic_methods
+            .get(key)
+            .map(|m| (m.unverified, m.approved));
+        let plain = self
+            .receiver_methods
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.key == key)
+            .map(|m| (m.unverified, m.approved));
+        let mut tainted = generic.into_iter().chain(plain).filter(|(u, _)| *u);
+        tainted
+            .clone()
+            .find(|(_, approved)| !approved)
+            .or_else(|| tainted.next())
+            .map(|(_, approved)| (key.to_owned(), approved))
     }
 
     /// The `@unverified` function a call's callee reaches, if it is one: its key, and
@@ -1313,6 +1336,9 @@ pub(crate) struct ResolvedCall {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedMethod {
     pub(crate) signature: FnSig,
+    /// `Type::name` of the one method a call on a concrete receiver runs; `None` for a
+    /// call through a spec-bounded type parameter, which may run any impl.
+    pub(crate) key: Option<String>,
     /// Whether the instantiated return type may carry a Bytes or Writer alias.
     pub(crate) returns_buffer: bool,
 }
@@ -1663,6 +1689,7 @@ impl CallChecker<'_> {
             ResolvedCall {
                 method: Some(ResolvedMethod {
                     signature: sig.clone(),
+                    key: None,
                     returns_buffer,
                 }),
                 effects: effects.into_iter().collect(),
@@ -1771,6 +1798,7 @@ impl CallChecker<'_> {
             return Ok(None);
         };
         self.check_thread_call(&name, args)?;
+        let key = name.clone();
         let mut bindings = BTreeMap::new();
         if !decl.sig.generics.is_empty() || !explicit.is_empty() {
             let types = explicit
@@ -1917,6 +1945,7 @@ impl CallChecker<'_> {
         let mut resolved = ResolvedCall {
             method: receiver.map(|_| ResolvedMethod {
                 signature: decl.sig.clone(),
+                key: Some(key.clone()),
                 returns_buffer: result.as_ref().map_or_else(
                     || {
                         decl.sig
@@ -2496,21 +2525,28 @@ fn check_expr(expr: &Expr, ctx: &mut FnCheckCtx<'_>) {
 
             // 7. Transitive `@unverified` taint check (Spec v0.1 §5.3 + v0.2 package quarantine)
             // The callee is the function the shared resolver names, as lowering calls it,
-            // or the generic method a rewritten call names. A `.name()` call whose method
-            // the typed resolver found is not judged by the other methods of that name (a
-            // non-generic method is never tainted there, as on main).
-            let typed_method = matches!(constructor.kind, ExprKind::Field { .. })
-                && ctx
+            // or the generic method a rewritten call names. A `.name()` call on a concrete
+            // receiver is judged by the one method it runs; one through a spec-bounded type
+            // parameter, or of unknown receiver, by every method of that name.
+            let concrete_method = match constructor.kind {
+                ExprKind::Field { ref name, .. } => ctx
                     .resolved_calls
                     .get(&(ctx.file_idx, expr.span))
-                    .is_some_and(|r| r.method.is_some());
-            if ctx.is_verified
-                && !typed_method
-                && let Some((callee_name, approved)) = ctx.fn_sigs.unverified_callee(
+                    .and_then(|r| r.method.as_ref())
+                    .and_then(|m| m.key.as_deref())
+                    .map(|key| (key, name.as_str())),
+                _ => None,
+            };
+            let taint = match concrete_method {
+                Some((key, name)) => ctx.fn_sigs.unverified_method(key, name),
+                None => ctx.fn_sigs.unverified_callee(
                     constructor,
                     ctx.unverified_fns,
                     ctx.approved_unverified_fns,
-                )
+                ),
+            };
+            if ctx.is_verified
+                && let Some((callee_name, approved)) = taint
             {
                 let pretty_callee = display_pkg_symbol(&callee_name, None);
                 ctx.trust_audit.push(TrustAuditEntry {

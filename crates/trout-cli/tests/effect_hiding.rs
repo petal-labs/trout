@@ -240,3 +240,83 @@ fn typed_receiver_is_not_tainted_by_another_types_unverified_method() {
     );
     clean_up(&file);
 }
+
+#[test]
+fn unresolved_receiver_reaches_impl_effects_behind_a_spec_method_declared_later() {
+    let src = format!(
+        "{STRUCTS_SU}impl Q for U {{\n    pub fn q(self) -> i64 ! IO {{\n        println(4242)\n        2\n    }}\n}}\n\n\
+         spec Q {{\n    fn q(self) -> i64\n}}\n\n\
+         {MAKE_APPLY}pub fn pure_caller() -> i64 {{\n    apply(|u| u.q(), make())\n}}\n\n{MAIN}"
+    );
+    let file = write_program("spec_method_later", &src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "check passed:\n{out}");
+    assert!(out.contains("E0316"), "{out}");
+    clean_up(&file);
+}
+
+/// `check` (strict by default) refuses the program with V0301; `--no-strict` accepts it.
+fn assert_strict_taint(label: &str, src: &str) {
+    let file = write_program(label, src);
+    let strict = trout(&["check"], &file);
+    let out = text(&strict);
+    assert!(
+        !strict.status.success(),
+        "{label}: strict check passed:\n{out}"
+    );
+    assert!(out.contains("V0301"), "{label}: {out}");
+    let lenient = trout(&["check", "--no-strict"], &file);
+    assert!(
+        lenient.status.success(),
+        "{label}: check failed:\n{}",
+        text(&lenient)
+    );
+    clean_up(&file);
+}
+
+const CALL_IT_MAIN: &str = "pub fn call_it[T: Q](t: T) -> i64 {\n    t.q(1)\n}\n\n\
+     fn main() -> i64 ! IO {\n    println(call_it(U { v: 0 }))\n    0\n}\n";
+
+#[test]
+fn bounded_call_to_an_unverified_generic_impl_is_refused_under_strict() {
+    let src = format!(
+        "spec Q {{\n    fn q[T](self, x: T) -> i64\n}}\n\n{STRUCTS_SU}\
+         impl Q for U {{\n    @unverified\n    pub fn q[T](self, x: T) -> i64 {{\n        2\n    }}\n}}\n\n{CALL_IT_MAIN}"
+    );
+    assert_strict_taint("bounded_generic", &src);
+}
+
+#[test]
+fn bounded_call_to_an_unverified_impl_is_refused_under_strict() {
+    let src = format!(
+        "spec Q {{\n    fn q(self, x: i64) -> i64\n}}\n\n{STRUCTS_SU}\
+         impl Q for U {{\n    @unverified\n    pub fn q(self, x: i64) -> i64 {{\n        2\n    }}\n}}\n\n{CALL_IT_MAIN}"
+    );
+    assert_strict_taint("bounded_plain", &src);
+}
+
+#[test]
+fn typed_call_to_an_unverified_method_is_refused_under_strict() {
+    let src = format!(
+        "{STRUCTS_SU}impl U {{\n    @unverified\n    pub fn m(self) -> i64 {{\n        2\n    }}\n}}\n\n\
+         pub fn caller() -> i64 {{\n    let u = U {{ v: 0 }}\n    u.m()\n}}\n\n\
+         fn main() -> i64 ! IO {{\n    println(caller())\n    0\n}}\n"
+    );
+    assert_strict_taint("typed_unverified", &src);
+}
+
+#[test]
+fn spec_path_charges_a_system_effect_named_variable() {
+    let src = format!(
+        "{SPEC_P}{STRUCT_S}impl P for S {{\n    pub fn g[!IO]() -> i64 ! IO {{\n        println(4242)\n        1\n    }}\n}}\n\n{}{MAIN}",
+        caller("")
+    );
+    let file = write_program("system_named_var", &src);
+    let check = trout(&["check"], &file);
+    let out = text(&check);
+    assert!(!check.status.success(), "check passed:\n{out}");
+    assert!(out.contains("E0316"), "{out}");
+    assert!(out.contains("requires ! IO"), "{out}");
+    clean_up(&file);
+}
