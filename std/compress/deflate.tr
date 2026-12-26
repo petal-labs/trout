@@ -1,0 +1,1169 @@
+use std::hash
+
+const CRC_NIBBLES: Slice[i64] = [0, 498536548, 997073096, 651767980, 1994146192, 1802195444, 1303535960, 1342533948, 3988292384, 4027552580, 3604390888, 3412177804, 2607071920, 2262029012, 2685067896, 3183342108]
+
+// RFC 1951 transmits integer fields least-significant bit first, but the bits
+// of each canonical Huffman code appear most-significant bit first.
+struct BitReader {
+    data: Bytes,
+    pos: i64,
+    hold: i64,
+    bits: i64,
+    short: bool,
+}
+
+impl BitReader {
+    fn take(mut self, width: i64) -> i64 {
+        while self.bits < width {
+            if self.pos >= self.data.len {
+                self.short = true
+                return -1
+            }
+            self.hold = self.hold | (core::octet(self.data, self.pos) << self.bits)
+            self.pos += 1
+            self.bits += 8
+        }
+        let value = self.hold & ((1 << width) - 1)
+        self.hold = self.hold >> width
+        self.bits -= width
+        value
+    }
+
+    fn align(mut self) {
+        self.hold = 0
+        self.bits = 0
+    }
+}
+
+fn item(xs: Slice[i64], i: i64) -> i64 {
+    match core::get(xs, i) {
+        Some(v) => v,
+        None => -1,
+    }
+}
+
+struct Tree {
+    counts: Slice[i64],
+    symbols: Slice[i64],
+}
+
+// The canonical representation stores counts by bit length and symbols in
+// increasing (length, symbol) order. It needs at most 288 symbol slots.
+impl Tree {
+    fn build(mut self, lengths: Bytes, start: i64, n: i64, alphabet: i64) -> bool {
+        let mut counts = self.counts
+        let mut symbols = self.symbols
+        for i in 0..16 {
+            let _ = core::set(mut counts, i, 0)
+        }
+        let mut used = 0
+        for i in 0..n {
+            let width = core::octet(lengths, start + i)
+            if width > 15 {
+                return false
+            }
+            if width > 0 {
+                let v = item(counts, width) + 1
+                let _ = core::set(mut counts, width, v)
+                used += 1
+            }
+        }
+        // RFC 1951 permits an empty distance alphabet for literal-only blocks.
+        if used == 0 {
+            return alphabet == 2
+        }
+        let mut free = 1
+        let mut offsets: Slice[i64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let mut next = 0
+        for width in 1..16 {
+            let c = item(counts, width)
+            free = free * 2 - c
+            if free < 0 {
+                return false
+            }
+            let _ = core::set(mut offsets, width, next)
+            next += c
+        }
+        if free != 0 && (alphabet == 0 || used != 1 || item(counts, 1) != 1) {
+            return false
+        }
+        for i in 0..n {
+            let width = core::octet(lengths, start + i)
+            if width != 0 {
+                let pos = item(offsets, width)
+                let _ = core::set(mut symbols, pos, i)
+                let _ = core::set(mut offsets, width, pos + 1)
+            }
+        }
+        true
+    }
+
+    fn symbol(self, mut reader: BitReader) -> i64 {
+        let mut first = 0
+        let mut code = 0
+        let mut offset = 0
+        for width in 1..16 {
+            let bit = reader.take(1)
+            if bit < 0 {
+                return -1
+            }
+            code = code * 2 + bit
+            let count = item(self.counts, width)
+            if code < first + count {
+                return item(self.symbols, offset + code - first)
+            }
+            first = (first + count) * 2
+            offset += count
+        }
+        return -1
+    }
+}
+
+fn fixed_width(symbol: i64) -> i64
+  ens ret >= 7 && ret <= 9
+{
+    if symbol < 144 {
+        8
+    } else if symbol < 256 {
+        9
+    } else if symbol < 280 {
+        7
+    } else {
+        8
+    }
+}
+
+fn fixed_trees(mut lit: Tree, mut dist: Tree, mut lengths: Bytes) -> bool {
+    for i in 0..288 {
+        lengths[i] = fixed_width(i) as u8
+    }
+    for i in 288..320 {
+        lengths[i] = 5
+    }
+    lit.build(lengths, 0, 288, 1) && dist.build(lengths, 288, 32, 2)
+}
+
+fn dynamic_trees(mut reader: BitReader, mut lit: Tree, mut dist: Tree, mut codes: Tree, mut lengths: Bytes) -> bool {
+    let nl = reader.take(5) + 257
+    let nd = reader.take(5) + 1
+    let nc = reader.take(4) + 4
+    if nl < 257 || nl > 286 || nd < 1 || nc < 4 {
+        return false
+    }
+    let order: Slice[i64] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    for i in 0..19 {
+        lengths[i] = 0
+    }
+    for i in 0..nc {
+        let n = reader.take(3)
+        if n < 0 {
+            return false
+        }
+        lengths[item(order, i)] = n as u8
+    }
+    if !codes.build(lengths, 0, 19, 0) {
+        return false
+    }
+    let mut i = 0
+    while i < nl + nd {
+        let symbol = codes.symbol(mut reader)
+        if symbol < 0 {
+            return false
+        }
+        if symbol < 16 {
+            lengths[i] = symbol as u8
+            i += 1
+        } else {
+            let mut value = 0
+            let mut extra = 0
+            let mut base = 3
+            if symbol == 16 {
+                if i == 0 {
+                    return false
+                }
+                value = core::octet(lengths, i - 1)
+                extra = reader.take(2)
+            } else if symbol == 17 {
+                extra = reader.take(3)
+            } else {
+                base = 11
+                extra = reader.take(7)
+            }
+            let count = base + extra
+            if extra < 0 || count > nl + nd - i {
+                return false
+            }
+            for j in 0..count {
+                lengths[i + j] = value as u8
+            }
+            i += count
+        }
+    }
+    core::octet(lengths, 256) > 0 && lit.build(lengths, 0, nl, 1) && dist.build(lengths, nl, nd, 2)
+}
+
+fn length_bits(code: i64) -> i64
+  ens code < 257 || code > 285 || (ret >= 0 && ret <= 5)
+{
+    if code < 265 || code == 285 {
+        0
+    } else {
+        (code - 261) / 4
+    }
+}
+
+fn length_base(code: i64) -> i64 {
+    if code < 265 {
+        code - 254
+    } else if code == 285 {
+        258
+    } else {
+        3 + ((4 + (code - 265) % 4) << length_bits(code))
+    }
+}
+
+fn distance_bits(code: i64) -> i64
+  ens code < 0 || code > 29 || (ret >= 0 && ret <= 13)
+{
+    if code < 4 {
+        0
+    } else {
+        code / 2 - 1
+    }
+}
+
+fn distance_base(code: i64) -> i64 {
+    if code < 4 {
+        code + 1
+    } else {
+        1 + ((2 + code % 2) << distance_bits(code))
+    }
+}
+
+fn crc_byte(table: Slice[i64], crc: i64, byte: i64) -> i64 {
+    let first = (crc >> 4) ^ item(table, (crc ^ byte) & 15)
+    (first >> 4) ^ item(table, (first ^ (byte >> 4)) & 15)
+}
+
+struct Sink {
+    out: Bytes,
+    history: Bytes,
+    table: Slice[i64],
+    total: i64,
+    start: i64,
+    member: i64,
+    limit: i64,
+    window: i64,
+    measure: bool,
+    kind: i64,
+    crc: i64,
+    a: i64,
+    b: i64,
+}
+
+impl Sink {
+    fn reset_member(mut self) {
+        self.member = self.total
+        self.window = 32768
+        self.crc = 4294967295
+        self.a = 1
+        self.b = 0
+    }
+
+    fn emit_byte(mut self, v: i64) {
+        let mut history = self.history
+        history[self.total & 32767] = v as u8
+        if !self.measure {
+            let mut dst = self.out
+            dst[self.total - self.start] = v as u8
+        }
+        self.total += 1
+        if self.kind == 3 {
+            self.a += v
+            if self.a >= 65521 {
+                self.a -= 65521
+            }
+            self.b += self.a
+            if self.b >= 65521 {
+                self.b -= 65521
+            }
+        } else if self.kind == 4 {
+            self.crc = crc_byte(self.table, self.crc, v)
+        }
+    }
+
+    fn space(self, n: i64) -> i64 {
+        if n > self.limit - self.total {
+            return -3
+        }
+        if !self.measure && n > self.out.len - (self.total - self.start) {
+            return -4
+        }
+        0
+    }
+}
+
+// A token spanning two chunks is retried from its starting bit. No output or
+// tree state changes until its literal or complete (length, distance) is known.
+// 0 emitted a token, 1 ended a block, 2 requests more input.
+fn token(mut reader: BitReader, mut sink: Sink, literals: Tree, distances: Tree) -> i64 {
+    let mut probe = reader
+    let symbol = literals.symbol(mut probe)
+    if probe.short {
+        return 2
+    }
+    if symbol < 0 || symbol > 285 {
+        return -1
+    }
+    let mut result = 0
+    if symbol == 256 {
+        result = 1
+    } else if symbol < 256 {
+        let status = sink.space(1)
+        if status < 0 {
+            return status
+        }
+        sink.emit_byte(symbol)
+    } else {
+        let more = probe.take(length_bits(symbol))
+        let code = distances.symbol(mut probe)
+        if probe.short {
+            return 2
+        }
+        if code < 0 || code > 29 {
+            return -1
+        }
+        let extra = probe.take(distance_bits(code))
+        if probe.short {
+            return 2
+        }
+        let length = length_base(symbol) + more
+        let distance = distance_base(code) + extra
+        if distance > sink.window || distance > sink.total - sink.member {
+            return -1
+        }
+        let status = sink.space(length)
+        if status < 0 {
+            return status
+        }
+        for j in 0..length {
+            let v = core::octet(sink.history, (sink.total - distance) & 32767)
+            sink.emit_byte(v)
+        }
+    }
+    reader.pos = probe.pos
+    reader.hold = probe.hold
+    reader.bits = probe.bits
+    result
+}
+
+// Trailers and optional gzip header fields use whole bytes.
+fn word(data: Bytes, start: i64, n: i64, little: bool) -> i64 {
+    if start < 0 || start > data.len || n > data.len - start {
+        return -1
+    }
+    let mut result = 0
+    for i in 0..n {
+        let j = if little {
+            n - i - 1
+        } else {
+            i
+        }
+        result = result * 256 + core::octet(data, start + j)
+    }
+    result
+}
+
+fn footer(mut reader: BitReader, sink: Sink) -> i64 {
+    reader.align()
+    if sink.kind == 3 {
+        let expected = word(reader.data, reader.pos, 4, false)
+        if expected < 0 {
+            return -1
+        }
+        if expected != sink.b * 65536 + sink.a {
+            return -2
+        }
+        reader.pos += 4
+    } else if sink.kind == 4 {
+        if reader.data.len - reader.pos < 8 {
+            return -1
+        }
+        let crc = word(reader.data, reader.pos, 4, true)
+        let size = word(reader.data, reader.pos + 4, 4, true)
+        if crc != (sink.crc ^ 4294967295) || size != ((sink.total - sink.member) & 4294967295) {
+            return -2
+        }
+        reader.pos += 8
+    }
+    0
+}
+
+fn new_tree(mut p: @stack, count: i64) -> Result[Tree, PoolFull] @p ! Alloc(p) {
+    let counts = p.try_alloc_slice[i64](16, 0)?
+    let symbols = p.try_alloc_slice[i64](count, 0)?
+    Ok(Tree { counts: counts, symbols: symbols })
+}
+
+struct BitWriter {
+    out: Bytes,
+    pos: i64,
+    hold: i64,
+    bits: i64,
+    measure: bool,
+    failed: bool,
+}
+
+impl BitWriter {
+    fn flush_byte(mut self) {
+        if self.pos == i64::MAX || (!self.measure && self.pos >= self.out.len) {
+            self.failed = true
+            return
+        }
+        if !self.measure {
+            let mut dst = self.out
+            dst[self.pos] = (self.hold & 255) as u8
+        }
+        self.pos += 1
+        self.hold = self.hold >> 8
+    }
+
+    fn put_bits(mut self, value: i64, width: i64) {
+        self.hold = self.hold | (value << self.bits)
+        self.bits += width
+        while self.bits >= 8 {
+            self.flush_byte()
+            self.bits -= 8
+        }
+    }
+
+    fn put_code(mut self, value: i64, width: i64) {
+        let mut reversed = 0
+        for i in 0..width {
+            reversed = reversed * 2 + ((value >> i) & 1)
+        }
+        self.put_bits(reversed, width)
+    }
+
+    fn literal(mut self, symbol: i64) {
+        let code = if symbol < 144 {
+            48 + symbol
+        } else if symbol < 256 {
+            400 + symbol - 144
+        } else if symbol < 280 {
+            symbol - 256
+        } else {
+            192 + symbol - 280
+        }
+        self.put_code(code, fixed_width(symbol))
+    }
+
+    fn backref(mut self, length: i64, distance: i64) {
+        let mut code = 257
+        while code < 285 && length >= length_base(code + 1) {
+            code += 1
+        }
+        self.literal(code)
+        self.put_bits(length - length_base(code), length_bits(code))
+        code = 0
+        while code < 29 && distance >= distance_base(code + 1) {
+            code += 1
+        }
+        self.put_code(code, 5)
+        self.put_bits(distance - distance_base(code), distance_bits(code))
+    }
+}
+
+// Record the newest occurrence of each three-byte prefix. One candidate per
+// position keeps matching linear even for collision-heavy inputs.
+fn remember(mut recent: Slice[i64], data: Bytes, pos: i64) -> i64 {
+    let a = core::octet(data, pos)
+    let b = core::octet(data, pos + 1)
+    let c = core::octet(data, pos + 2)
+    let hash = ((a * 251 + b) * 251 + c) & 4095
+    let previous = item(recent, hash)
+    let _ = core::set(mut recent, hash, pos)
+    previous
+}
+
+fn encode_fixed(data: Bytes, mut out: Bytes, start: i64, measure: bool, final_block: bool) -> i64 {
+    pool scratch = StackPool::fixed(32800)
+    let mut recent = match scratch.try_alloc_slice[i64](4096, -1) {
+        Ok(v) => v,
+        Err(_) => return -4,
+    }
+    let mut w = BitWriter { out: out, pos: start, hold: 0, bits: 0, measure: measure, failed: false }
+    w.put_bits(if final_block {
+        3
+    } else {
+        2
+    }, 3)
+    let mut pos = 0
+    while pos < data.len {
+        let mut length = 0
+        let mut previous = -1
+        if data.len - pos >= 3 {
+            previous = remember(mut recent, data, pos)
+            if previous >= 0 && pos - previous <= 32768 {
+                let end = if data.len - pos < 258 {
+                    data.len - pos
+                } else {
+                    258
+                }
+                while length < end && core::octet(data, previous + length) == core::octet(data, pos + length) {
+                    length += 1
+                }
+            }
+        }
+        if length >= 3 {
+            w.backref(length, pos - previous)
+            for n in 1..length {
+                if data.len - pos - n >= 3 {
+                    let _ = remember(mut recent, data, pos + n)
+                }
+            }
+            pos += length
+        } else {
+            w.literal(core::octet(data, pos))
+            pos += 1
+        }
+    }
+    w.literal(256)
+    // A non-final stored block with LEN=0 aligns the next chunk to a byte.
+    if !final_block {
+        w.put_bits(0, 3)
+    }
+    if w.bits != 0 {
+        w.flush_byte()
+        w.bits = 0
+    }
+    if !final_block {
+        w.put_bits(0, 16)
+        w.put_bits(65535, 16)
+    }
+    if w.failed {
+        -4
+    } else {
+        w.pos - start
+    }
+}
+
+fn put_word(mut out: Bytes, pos: i64, n: i64, value: i64, little: bool) {
+    for i in 0..n {
+        let j = if little {
+            i
+        } else {
+            n - i - 1
+        }
+        out[pos + i] = ((value >> (j * 8)) & 255) as u8
+    }
+}
+
+fn encode_stored(data: Bytes, mut out: Bytes, start: i64, final_block: bool) {
+    let mut pos = 0
+    let mut at = start
+    while true {
+        let left = data.len - pos
+        let n = if left > 65535 {
+            65535
+        } else {
+            left
+        }
+        out[at] = if n == left && final_block {
+            1 as u8
+        } else {
+            0 as u8
+        }
+        put_word(mut out, at + 1, 2, n, true)
+        put_word(mut out, at + 3, 2, n ^ 65535, true)
+        for i in 0..n {
+            out[at + 5 + i] = core::octet(data, pos + i) as u8
+        }
+        if n == left {
+            return
+        }
+        at += 5 + n
+        pos += n
+    }
+}
+
+pub struct EncoderState {
+    kind: i64,
+    started: bool,
+    finished: bool,
+    size: i64,
+    crc: i64,
+    a: i64,
+    b: i64,
+}
+
+pub fn encoder_state(kind: i64) -> EncoderState {
+    EncoderState { kind: kind, started: false, finished: false, size: 0, crc: 4294967295, a: 1, b: 0 }
+}
+
+fn checksum_input(mut state: EncoderState, data: Bytes) {
+    if state.kind == 3 {
+        if !state.started {
+            let sum = hash::adler32(data) as i64
+            state.a = sum & 65535
+            state.b = sum >> 16
+        } else {
+            for i in 0..data.len {
+                state.a += core::octet(data, i)
+                if state.a >= 65521 {
+                    state.a -= 65521
+                }
+                state.b += state.a
+                if state.b >= 65521 {
+                    state.b -= 65521
+                }
+            }
+        }
+    } else if state.kind == 4 {
+        if !state.started {
+            state.crc = (hash::crc32(data) as i64) ^ 4294967295
+        } else {
+            let table = CRC_NIBBLES
+            for i in 0..data.len {
+                state.crc = crc_byte(table, state.crc, core::octet(data, i))
+            }
+        }
+        state.size = (state.size + (data.len & 4294967295)) & 4294967295
+    }
+}
+
+pub fn encode_step(mut state: EncoderState, data: Bytes, mut out: Bytes, measure: bool, finish: bool) -> i64 {
+    let kind = state.kind
+    if kind < 2 || kind > 4 {
+        return -5
+    }
+    if state.finished {
+        return -6
+    }
+    if data.len == 0 && !finish {
+        return 0
+    }
+    let header_len = if state.started {
+        0
+    } else if kind == 3 {
+        2
+    } else if kind == 4 {
+        10
+    } else {
+        0
+    }
+    let trailer_len = if !finish {
+        0
+    } else if kind == 3 {
+        4
+    } else if kind == 4 {
+        8
+    } else {
+        0
+    }
+    let stored_blocks = if data.len == 0 {
+        1
+    } else {
+        1 + (data.len - 1) / 65535
+    }
+    if data.len > i64::MAX - stored_blocks * 5 - header_len - trailer_len {
+        return -4
+    }
+    let stored = data.len + stored_blocks * 5
+    let fixed = encode_fixed(data, mut out, 0, true, finish)
+    if fixed < 0 {
+        return fixed
+    }
+    let raw = if stored < fixed {
+        stored
+    } else {
+        fixed
+    }
+    let total = header_len + raw + trailer_len
+    if measure {
+        return total
+    }
+    if out.len < total {
+        return -4
+    }
+    if header_len == 2 {
+        put_word(mut out, 0, 2, 30721, false)
+    } else if header_len == 10 {
+        put_word(mut out, 0, 4, 529205248, false)
+        put_word(mut out, 4, 4, 0, false)
+        out[8] = 0
+        out[9] = 255
+    }
+    if stored < fixed {
+        encode_stored(data, mut out, header_len, finish)
+    } else {
+        let n = encode_fixed(data, mut out, header_len, false, finish)
+        if n < 0 {
+            return n
+        }
+    }
+    checksum_input(mut state, data)
+    if trailer_len == 4 {
+        put_word(mut out, header_len + raw, 4, state.b * 65536 + state.a, false)
+    } else if trailer_len == 8 {
+        put_word(mut out, header_len + raw, 4, state.crc ^ 4294967295, true)
+        put_word(mut out, header_len + raw + 4, 4, state.size, true)
+    }
+    state.started = true
+    state.finished = finish
+    total
+}
+
+pub fn encode(kind: i64, data: Bytes, mut out: Bytes, measure: bool) -> i64 {
+    let mut state = encoder_state(kind)
+    encode_step(mut state, data, mut out, measure, true)
+}
+
+// Each state transition consumes complete fields. Only an unfinished header or
+// Huffman token remains in pending; strings and stored data advance in chunks.
+const D_HEADER: i64 = 0
+
+const D_EXTRA_LEN: i64 = 1
+
+const D_EXTRA: i64 = 2
+
+const D_NAME: i64 = 3
+
+const D_COMMENT: i64 = 4
+
+const D_HCRC: i64 = 5
+
+const D_BLOCK: i64 = 6
+
+const D_DYNAMIC: i64 = 7
+
+const D_STORED_LEN: i64 = 8
+
+const D_STORED: i64 = 9
+
+const D_CODES: i64 = 10
+
+const D_FOOTER: i64 = 11
+
+const D_BETWEEN: i64 = 12
+
+struct DecodeMeta {
+    phase: i64,
+    flags: i64,
+    header_crc: i64,
+    left: i64,
+    final_block: bool,
+    finished: bool,
+    hold: i64,
+    bits: i64,
+    buffered: i64,
+    total: i64,
+    member: i64,
+    window: i64,
+    crc: i64,
+    a: i64,
+    b: i64,
+}
+
+pub struct DecoderState @p {
+    kind: i64,
+    limit: i64,
+    meta: DecodeMeta,
+    history: Bytes,
+    pending: Bytes,
+    lengths: Bytes,
+    literals: Tree,
+    distances: Tree,
+    alphabet: Tree,
+}
+
+pub fn decoder_workspace_bytes() -> i64 {
+    layout_of[u8](32768) + layout_of[u8](1024) + layout_of[u8](320) + 3 * layout_of[i64](16) + layout_of[i64](288) + layout_of[i64](32) + layout_of[i64](19)
+}
+
+pub fn decoder_state(mut p: @stack, kind: i64, limit: i64) -> Result[DecoderState, PoolFull] @p ! Alloc(p) {
+    if p.remaining() < decoder_workspace_bytes() {
+        return Err(PoolFull)
+    }
+    let history = Bytes::try_alloc(mut p, 32768, 0)?
+    let pending = Bytes::try_alloc(mut p, 1024, 0)?
+    let lengths = Bytes::try_alloc(mut p, 320, 0)?
+    let lit = new_tree(mut p, 288)?
+    let dist = new_tree(mut p, 32)?
+    let codes = new_tree(mut p, 19)?
+    let m = DecodeMeta { phase: D_HEADER, flags: 0, header_crc: 0, left: 0, final_block: false, finished: false, hold: 0, bits: 0, buffered: 0, total: 0, member: 0, window: 32768, crc: 4294967295, a: 1, b: 0 }
+    Ok(DecoderState { kind: kind, limit: limit, meta: m, history: history, pending: pending, lengths: lengths, literals: lit, distances: dist, alphabet: codes })
+}
+
+impl Tree {
+    fn copy_tree(mut self, src: Tree) {
+        let mut counts = self.counts
+        let mut symbols = self.symbols
+        for i in 0..counts.len {
+            let _ = core::set(mut counts, i, item(src.counts, i))
+        }
+        for i in 0..symbols.len {
+            let _ = core::set(mut symbols, i, item(src.symbols, i))
+        }
+    }
+}
+
+impl DecoderState {
+    fn copy_buffers(self, src: DecoderState) {
+        let n = src.meta.total - src.meta.member
+        let count = if n > 32768 {
+            32768
+        } else {
+            n
+        }
+        let mut history = self.history
+        for i in 0..count {
+            let slot = (src.meta.total - count + i) & 32767
+            history[slot] = core::octet(src.history, slot) as u8
+        }
+        let mut pending = self.pending
+        for i in 0..src.meta.buffered {
+            pending[i] = core::octet(src.pending, i) as u8
+        }
+        if src.meta.phase == D_CODES {
+            let mut lit = self.literals
+            let mut dist = self.distances
+            lit.copy_tree(src.literals)
+            dist.copy_tree(src.distances)
+        }
+    }
+}
+
+fn header_bytes(mut m: DecodeMeta, mut r: BitReader, n: i64, table: Slice[i64]) {
+    if (m.flags & 2) != 0 {
+        for i in 0..n {
+            m.header_crc = crc_byte(table, m.header_crc, core::octet(r.data, r.pos + i))
+        }
+    }
+    r.pos += n
+}
+
+fn read_header(mut m: DecodeMeta, mut r: BitReader, mut sink: Sink) -> i64 {
+    let avail = r.data.len - r.pos
+    if m.phase == D_HEADER {
+        if sink.kind == 3 {
+            if avail < 2 {
+                return 1
+            }
+            let cmf = core::octet(r.data, r.pos)
+            let flg = core::octet(r.data, r.pos + 1)
+            if (cmf & 15) != 8 || cmf > 120 || (cmf * 256 + flg) % 31 != 0 {
+                return -1
+            }
+            if (flg & 32) != 0 {
+                if avail < 6 {
+                    return 1
+                }
+                return -5
+            }
+            sink.window = 256 << (cmf >> 4)
+            r.pos += 2
+            m.phase = D_BLOCK
+        } else if sink.kind == 4 {
+            if avail < 10 {
+                return 1
+            }
+            if word(r.data, r.pos, 3, false) != 2067208 {
+                return -1
+            }
+            m.flags = core::octet(r.data, r.pos + 3)
+            if m.flags >= 32 {
+                return -1
+            }
+            m.header_crc = 4294967295
+            header_bytes(mut m, mut r, 10, sink.table)
+            m.phase = D_EXTRA_LEN
+        } else {
+            m.phase = D_BLOCK
+        }
+    } else if m.phase == D_EXTRA_LEN {
+        if (m.flags & 4) != 0 {
+            if avail < 2 {
+                return 1
+            }
+            m.left = word(r.data, r.pos, 2, true)
+            header_bytes(mut m, mut r, 2, sink.table)
+            m.phase = D_EXTRA
+        } else {
+            m.phase = D_NAME
+        }
+    } else if m.phase == D_EXTRA {
+        let n = if avail < m.left {
+            avail
+        } else {
+            m.left
+        }
+        header_bytes(mut m, mut r, n, sink.table)
+        m.left -= n
+        if m.left != 0 {
+            return 1
+        }
+        m.phase = D_NAME
+    } else if m.phase == D_NAME || m.phase == D_COMMENT {
+        let bit = if m.phase == D_NAME {
+            8
+        } else {
+            16
+        }
+        if (m.flags & bit) != 0 {
+            let mut n = 0
+            while n < avail && core::octet(r.data, r.pos + n) != 0 {
+                n += 1
+            }
+            if n == avail {
+                header_bytes(mut m, mut r, n, sink.table)
+                return 1
+            }
+            header_bytes(mut m, mut r, n + 1, sink.table)
+        }
+        m.phase = if bit == 8 {
+            D_COMMENT
+        } else {
+            D_HCRC
+        }
+    } else {
+        if (m.flags & 2) != 0 {
+            if avail < 2 {
+                return 1
+            }
+            if word(r.data, r.pos, 2, true) != ((m.header_crc ^ 4294967295) & 65535) {
+                return -2
+            }
+            r.pos += 2
+        }
+        m.phase = D_BLOCK
+    }
+    0
+}
+
+fn next_block(m: DecodeMeta) -> i64 {
+    if m.final_block {
+        D_FOOTER
+    } else {
+        D_BLOCK
+    }
+}
+
+fn advance(mut m: DecodeMeta, mut r: BitReader, mut sink: Sink, mut lit: Tree, mut dist: Tree, mut codes: Tree, mut lengths: Bytes) -> i64 {
+    while true {
+        let avail = r.data.len - r.pos
+        if m.phase < D_BLOCK {
+            let status = read_header(mut m, mut r, mut sink)
+            if status != 0 {
+                return status
+            }
+        } else if m.phase == D_BLOCK {
+            if r.bits + avail * 8 < 3 {
+                return 1
+            }
+            let bits = r.take(3)
+            m.final_block = (bits & 1) != 0
+            let typ = bits >> 1
+            if typ == 0 {
+                r.align()
+                m.phase = D_STORED_LEN
+            } else if typ == 1 {
+                if !fixed_trees(mut lit, mut dist, mut lengths) {
+                    return -1
+                }
+                m.phase = D_CODES
+            } else if typ == 2 {
+                m.phase = D_DYNAMIC
+            } else {
+                return -1
+            }
+        } else if m.phase == D_DYNAMIC {
+            let mut probe = r
+            if !dynamic_trees(mut probe, mut lit, mut dist, mut codes, mut lengths) {
+                if probe.short {
+                    return 1
+                }
+                return -1
+            }
+            r.pos = probe.pos
+            r.bits = probe.bits
+            r.hold = probe.hold
+            m.phase = D_CODES
+        } else if m.phase == D_CODES {
+            let status = token(mut r, mut sink, lit, dist)
+            if status == 2 {
+                return 1
+            }
+            if status < 0 {
+                return status
+            }
+            if status == 1 {
+                m.phase = next_block(m)
+            }
+        } else if m.phase == D_STORED_LEN {
+            if avail < 4 {
+                return 1
+            }
+            let n = word(r.data, r.pos, 2, true)
+            if (n ^ 65535) != word(r.data, r.pos + 2, 2, true) {
+                return -1
+            }
+            if n > sink.limit - sink.total {
+                return -3
+            }
+            m.left = n
+            r.pos += 4
+            m.phase = D_STORED
+        } else if m.phase == D_STORED {
+            let n = if avail < m.left {
+                avail
+            } else {
+                m.left
+            }
+            let status = sink.space(n)
+            if status < 0 {
+                return status
+            }
+            for i in 0..n {
+                sink.emit_byte(core::octet(r.data, r.pos + i))
+            }
+            r.pos += n
+            m.left -= n
+            if m.left > 0 {
+                return 1
+            }
+            m.phase = next_block(m)
+        } else if m.phase == D_FOOTER {
+            let need = if sink.kind == 3 {
+                4
+            } else if sink.kind == 4 {
+                8
+            } else {
+                0
+            }
+            if avail < need {
+                return 1
+            }
+            let status = footer(mut r, sink)
+            if status < 0 {
+                return status
+            }
+            m.phase = D_BETWEEN
+        } else {
+            if avail == 0 {
+                return 1
+            }
+            if sink.kind != 4 {
+                return -1
+            }
+            sink.reset_member()
+            m.phase = D_HEADER
+        }
+    }
+    return -1
+}
+
+fn process_step(mut state: DecoderState, data: Bytes, mut out: Bytes, measure: bool, finish: bool) -> i64 {
+    let mut m = state.meta
+    let start = m.total
+    let table = CRC_NIBBLES
+    let mut sink = Sink { out: out, history: state.history, table: table, total: start, start: start, member: m.member, limit: state.limit, window: m.window, measure: measure, kind: state.kind, crc: m.crc, a: m.a, b: m.b }
+    let mut pending = state.pending
+    let mut lit = state.literals
+    let mut dist = state.distances
+    let mut codes = state.alphabet
+    let mut lengths = state.lengths
+    let mut pos = 0
+    while true {
+        let room = pending.len - m.buffered
+        let n = if data.len - pos < room {
+            data.len - pos
+        } else {
+            room
+        }
+        for i in 0..n {
+            pending[m.buffered + i] = core::octet(data, pos + i) as u8
+        }
+        m.buffered += n
+        pos += n
+        let buf = match core::view(pending, 0, m.buffered) {
+            Some(v) => v,
+            None => return -1,
+        }
+        let mut r = BitReader { data: buf, pos: 0, hold: m.hold, bits: m.bits, short: false }
+        let status = advance(mut m, mut r, mut sink, mut lit, mut dist, mut codes, mut lengths)
+        if status < 0 {
+            return status
+        }
+        m.hold = r.hold
+        m.bits = r.bits
+        m.buffered -= r.pos
+        if r.pos > 0 {
+            for i in 0..m.buffered {
+                pending[i] = core::octet(buf, r.pos + i) as u8
+            }
+        }
+        if pos == data.len {
+            break
+        }
+        if r.pos == 0 && n == 0 {
+            return -1
+        }
+    }
+    if finish && (m.phase != D_BETWEEN || m.buffered != 0) {
+        return -1
+    }
+    m.total = sink.total
+    m.member = sink.member
+    m.window = sink.window
+    m.a = sink.a
+    m.b = sink.b
+    m.crc = sink.crc
+    m.finished = finish
+    state.meta = m
+    sink.total - start
+}
+
+pub fn decode_step(mut state: DecoderState, data: Bytes, mut out: Bytes, measure: bool, finish: bool) -> i64 {
+    if state.kind < 2 || state.kind > 4 {
+        return -5
+    }
+    if state.limit < 0 {
+        return -3
+    }
+    if state.meta.finished {
+        return -6
+    }
+    // A failed chunk can be retried. The committed history and input cursor
+    // survive both a measurement and an output buffer that is too short.
+    pool scratch = StackPool::fixed(38000)
+    let mut trial = match decoder_state(mut scratch, state.kind, state.limit) {
+        Ok(v) => v,
+        Err(_) => return -4,
+    }
+    trial.copy_buffers(state)
+    trial.meta = state.meta
+    let mut dest = out
+    let n = process_step(mut trial, data, mut dest, measure, finish)
+    if n >= 0 && !measure {
+        state.copy_buffers(trial)
+        state.meta = trial.meta
+    }
+    n
+}
+
+pub fn decode(kind: i64, data: Bytes, mut out: Bytes, measure: bool, limit: i64) -> i64 {
+    if kind < 2 || kind > 4 {
+        return -5
+    }
+    if limit < 0 {
+        return -3
+    }
+    pool scratch = StackPool::fixed(38000)
+    let mut state = match decoder_state(mut scratch, kind, limit) {
+        Ok(v) => v,
+        Err(_) => return -4,
+    }
+    let mut dest = out
+    process_step(mut state, data, mut dest, measure, true)
+}

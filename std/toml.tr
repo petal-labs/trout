@@ -1,0 +1,921 @@
+// TOML 1.0.0. Nodes have stable integer links into a single flat arena. Scalar
+// spellings and keys are byte spans in the immutable, pool-owned source text.
+use std::toml::lex
+
+use std::toml::scalar
+
+use std::time
+
+use std::text
+
+pub enum ErrorKind {
+    Syntax,
+    InvalidValue,
+    DuplicateKey,
+    TableRedefined,
+    MaxDepthExceeded,
+    TomlPoolFull,
+}
+
+pub struct ParseError {
+    pub kind: ErrorKind,
+    pub offset: i64,
+    pub line: i64,
+    pub column: i64,
+}
+
+pub enum Kind {
+    Table,
+    Array,
+    StringValue,
+    Integer,
+    Float,
+    Boolean,
+    OffsetDateTime,
+    LocalDateTime,
+    LocalDate,
+    LocalTime,
+}
+
+const IMPLICIT: i64 = 1
+
+const HEADER: i64 = 2
+
+const DOTTED: i64 = 3
+
+const INLINE: i64 = 4
+
+const LIST: i64 = 5
+
+const TABLE_LIST: i64 = 6
+
+const LIMIT: i64 = 64
+
+struct Node {
+    tag: i64,
+    key_lo: i64,
+    key_hi: i64,
+    lo: i64,
+    hi: i64,
+    first: i64,
+    last: i64,
+    next: i64,
+    count: i64,
+    depth: i64,
+}
+
+fn node(tag: i64, klo: i64, khi: i64, lo: i64, depth: i64) -> Node {
+    Node { tag: tag, key_lo: klo, key_hi: khi, lo: lo, hi: lo, first: -1, last: -1, next: -1, count: 0, depth: depth }
+}
+
+pub struct Document @p {
+    source: Str,
+    nodes: Slice[Node],
+}
+
+pub struct Value @p {
+    source: Str,
+    nodes: Slice[Node],
+    index: i64,
+}
+
+struct At {
+    id: i64,
+    depth: i64,
+}
+
+struct Parser {
+    s: Str,
+    nodes: Slice[Node],
+    build: bool,
+    used: i64,
+    i: i64,
+    bad: bool,
+    problem: ErrorKind,
+}
+
+fn parser(s: Str, nodes: Slice[Node], build: bool) -> Parser {
+    Parser { s: s, nodes: nodes, build: build, used: 0, i: 0, bad: false, problem: Syntax }
+}
+
+fn location(s: Str, offset: i64, kind: ErrorKind) -> ParseError {
+    let mut line = 1
+    let mut column = 1
+    let mut i = 0
+    let stop = if offset > s.len {
+        s.len
+    } else {
+        offset
+    }
+    while i < stop {
+        let c = core::octet(s, i)
+        if c == 10 {
+            line += 1
+            column = 1
+        } else if c < 128 || c >= 192 {
+            column += 1
+        }
+        i += 1
+    }
+    ParseError { kind: kind, offset: stop, line: line, column: column }
+}
+
+fn find_key(s: Str, nodes: Slice[Node], parent: i64, key: lex::Text) -> i64 {
+    let first = match core::get(nodes, parent) {
+        Some(n) => n,
+        None => return -1,
+    }
+    let mut i = first.first
+    while i >= 0 {
+        let n = match core::get(nodes, i) {
+            Some(v) => v,
+            None => return -1,
+        }
+        if lex::equal(lex::token(s, n.key_lo, n.key_hi, false), key) {
+            return i
+        }
+        i = n.next
+    }
+    return -1
+}
+
+impl Parser {
+    fn fail(mut self, kind: ErrorKind, at: i64) {
+        if !self.bad {
+            self.bad = true
+            self.problem = kind
+            self.i = at
+        }
+    }
+
+    fn horizontal(mut self) {
+        self.i = lex::horizontal(self.s, self.i)
+    }
+
+    fn trivia(mut self) {
+        while true {
+            self.horizontal()
+            if core::octet(self.s, self.i) == 35 {
+                self.i += 1
+                while self.i < self.s.len && lex::newline(self.s, self.i) == 0 {
+                    if lex::control(core::octet(self.s, self.i)) {
+                        self.fail(Syntax, self.i)
+                        return
+                    }
+                    self.i += 1
+                }
+            }
+            let lf = lex::newline(self.s, self.i)
+            if lf == 0 {
+                return
+            }
+            self.i += lf
+        }
+    }
+
+    fn add(mut self, parent: At, tag: i64, klo: i64, khi: i64, lo: i64) -> At {
+        let depth = parent.depth + 1
+        let v = At { id: self.used, depth: depth }
+        if depth > LIMIT {
+            self.fail(MaxDepthExceeded, lo)
+            return v
+        }
+        self.used += 1
+        if self.build {
+            let mut nodes = self.nodes
+            nodes[v.id] = node(tag, klo, khi, lo, depth)
+            if parent.id >= 0 {
+                let mut p = nodes[parent.id]
+                if p.last < 0 {
+                    p.first = v.id
+                } else {
+                    let mut prev = nodes[p.last]
+                    prev.next = v.id
+                    nodes[p.last] = prev
+                }
+                p.last = v.id
+                p.count += 1
+                nodes[parent.id] = p
+            }
+        }
+        v
+    }
+
+    fn change(mut self, id: i64, tag: i64, lo: i64, hi: i64) {
+        if self.build && !self.bad {
+            let mut nodes = self.nodes
+            let mut v = nodes[id]
+            v.tag = tag
+            v.lo = lo
+            v.hi = hi
+            nodes[id] = v
+        }
+    }
+
+    // mode 0 assigns a value, 1 declares a table, and 2 appends an array table.
+    fn path(mut self, base: At, mode: i64) -> At {
+        let mut parent = base
+        while !self.bad {
+            self.horizontal()
+            let start = self.i
+            let end = lex::key_end(self.s, start)
+            if end < 0 {
+                self.fail(Syntax, -1 - end)
+                return parent
+            }
+            self.i = lex::horizontal(self.s, end)
+            let more = core::octet(self.s, self.i) == 46
+            let mut found = -1
+            if self.build {
+                found = find_key(self.s, self.nodes, parent.id, lex::token(self.s, start, end, false))
+            }
+            let old_tag = if found >= 0 {
+                self.nodes[found].tag
+            } else {
+                0
+            }
+            if more {
+                if found < 0 {
+                    parent = self.add(parent, if mode == 0 {
+                        DOTTED
+                    } else {
+                        IMPLICIT
+                    }, start, end, start)
+                } else if mode == 0 && (old_tag == DOTTED || old_tag == IMPLICIT) {
+                    self.change(found, DOTTED, start, end)
+                    parent = At { id: found, depth: self.nodes[found].depth }
+                } else if mode != 0 && old_tag >= IMPLICIT && old_tag <= DOTTED {
+                    parent = At { id: found, depth: self.nodes[found].depth }
+                } else if mode != 0 && old_tag == TABLE_LIST {
+                    let child = self.nodes[found].last
+                    parent = At { id: child, depth: self.nodes[child].depth }
+                } else {
+                    self.fail(TableRedefined, start)
+                    return parent
+                }
+                if self.bad {
+                    return parent
+                }
+                self.i += 1
+            } else if mode == 0 {
+                if found >= 0 {
+                    self.fail(DuplicateKey, start)
+                    return parent
+                }
+                return self.add(parent, 0, start, end, start)
+            } else if mode == 1 {
+                if found < 0 {
+                    return self.add(parent, HEADER, start, end, start)
+                }
+                if old_tag != IMPLICIT {
+                    self.fail(TableRedefined, start)
+                    return parent
+                }
+                self.change(found, HEADER, start, end)
+                return At { id: found, depth: self.nodes[found].depth }
+            } else {
+                let mut list = parent
+                if found < 0 {
+                    list = self.add(parent, TABLE_LIST, start, end, start)
+                } else if old_tag == TABLE_LIST {
+                    list = At { id: found, depth: self.nodes[found].depth }
+                } else {
+                    self.fail(TableRedefined, start)
+                    return parent
+                }
+                if self.bad {
+                    return parent
+                }
+                return self.add(list, HEADER, 0, 0, start)
+            }
+        }
+        parent
+    }
+
+    fn assignment(mut self, base: At) {
+        let v = self.path(base, 0)
+        if self.bad {
+            return
+        }
+        if core::octet(self.s, self.i) != 61 {
+            self.fail(Syntax, self.i)
+            return
+        }
+        self.i += 1
+        self.horizontal()
+        self.value(v)
+    }
+
+    fn value(mut self, v: At) {
+        let start = self.i
+        let c = core::octet(self.s, start)
+        if c == 34 || c == 39 {
+            let end = lex::string_end(self.s, start, true)
+            if end < 0 {
+                self.fail(Syntax, -1 - end)
+                return
+            }
+            self.i = end
+            self.change(v.id, scalar::STRING, start, end)
+            return
+        }
+        if c == 91 || c == 123 {
+            let list = c == 91
+            self.i += 1
+            let end = if list {
+                93
+            } else {
+                125
+            }
+            let tag = if list {
+                LIST
+            } else {
+                INLINE
+            }
+            if list {
+                self.trivia()
+            } else {
+                self.horizontal()
+            }
+            while !self.bad && core::octet(self.s, self.i) != end {
+                if list {
+                    let child = self.add(v, 0, 0, 0, self.i)
+                    if self.bad {
+                        return
+                    }
+                    self.value(child)
+                } else {
+                    self.assignment(v)
+                }
+                if self.bad {
+                    return
+                }
+                if list {
+                    self.trivia()
+                } else {
+                    self.horizontal()
+                }
+                if self.bad {
+                    return
+                }
+                let sep = core::octet(self.s, self.i)
+                if sep == end {
+                    break
+                }
+                if sep != 44 {
+                    self.fail(Syntax, self.i)
+                    return
+                }
+                self.i += 1
+                if list {
+                    self.trivia()
+                } else {
+                    self.horizontal()
+                    if core::octet(self.s, self.i) == end {
+                        self.fail(Syntax, self.i)
+                        return
+                    }
+                }
+            }
+            if self.bad {
+                return
+            }
+            self.i += 1
+            self.change(v.id, tag, start, self.i)
+            return
+        }
+        while self.i < self.s.len {
+            let b = core::octet(self.s, self.i)
+            if b == 32 && self.i - start == 10 && core::octet(self.s, start + 4) == 45 && lex::digit(core::octet(self.s, self.i + 1)) {
+                self.i += 1
+            } else if b == 32 || b == 9 || b == 10 || b == 13 || b == 35 || b == 44 || b == 93 || b == 125 {
+                break
+            } else {
+                self.i += 1
+            }
+        }
+        let raw = match core::view(self.s, start, self.i) {
+            Some(s) => s,
+            None => "",
+        }
+        let tag = scalar::kind(raw)
+        if tag == 0 {
+            self.fail(InvalidValue, start)
+            return
+        }
+        self.change(v.id, tag, start, self.i)
+    }
+
+    fn scan(mut self) {
+        let root = self.add(At { id: -1, depth: -1 }, HEADER, 0, 0, 0)
+        let mut current = root
+        self.trivia()
+        while !self.bad && self.i < self.s.len {
+            if core::octet(self.s, self.i) == 91 {
+                self.i += 1
+                let array = core::octet(self.s, self.i) == 91
+                if array {
+                    self.i += 1
+                }
+                current = self.path(root, if array {
+                    2
+                } else {
+                    1
+                })
+                if self.bad {
+                    return
+                }
+                if core::octet(self.s, self.i) != 93 || (array && core::octet(self.s, self.i + 1) != 93) {
+                    self.fail(Syntax, self.i)
+                    return
+                }
+                self.i += if array {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                self.assignment(current)
+            }
+            if self.bad {
+                return
+            }
+            self.horizontal()
+            if self.i < self.s.len && core::octet(self.s, self.i) != 35 && lex::newline(self.s, self.i) == 0 {
+                self.fail(Syntax, self.i)
+                return
+            }
+            self.trivia()
+        }
+    }
+}
+
+fn slots(s: Str) -> Result[i64, ParseError] {
+    let empty: Slice[Node] = []
+    let mut scan = parser(s, empty, false)
+    scan.scan()
+    if scan.bad {
+        Err(location(s, scan.i, scan.problem))
+    } else {
+        Ok(scan.used)
+    }
+}
+
+// Each arena entry has ten 64-bit fields. The typed node slice needs its
+// alignment/header allowance, and the owned UTF-8 text needs its byte header.
+fn budget(s: Str, n: i64) -> Option[i64] {
+    if s.len > i64::MAX - 39 || n > (i64::MAX - 39 - s.len) / 80 {
+        return None
+    }
+    Some(39 + s.len + n * 80)
+}
+
+/// Pool bytes needed to parse the given syntax, including arena and owned source.
+pub fn parse_budget(s: Str) -> Result[i64, ParseError] {
+    let n = slots(s)?
+    match budget(s, n) {
+        Some(v) => Ok(v),
+        None => Err(location(s, 0, TomlPoolFull)),
+    }
+}
+
+/// Parse one complete TOML 1.0 document. Depth is bounded at 64. PoolFull
+/// leaves the caller's capacity untouched. The second pass resolves keys in
+/// the destination node arena. DuplicateKey, TableRedefined and a depth error
+/// discovered there retain the node allocation. Earlier pool values stay valid.
+/// Locations count Unicode scalars from column one and include the byte offset.
+pub fn parse(mut p: @stack, s: Str) -> Result[Document, ParseError] @p ! Alloc(p) {
+    let n = slots(s)?
+    let need = match budget(s, n) {
+        Some(v) => v,
+        None => return Err(location(s, 0, TomlPoolFull)),
+    }
+    if need > p.remaining() {
+        return Err(location(s, 0, TomlPoolFull))
+    }
+    let nodes = match p.try_alloc_slice[Node](n, node(0, 0, 0, 0, 0)) {
+        Ok(v) => v,
+        Err(_) => return Err(location(s, 0, TomlPoolFull)),
+    }
+    let mut build = parser(s, nodes, true)
+    build.scan()
+    if build.bad {
+        return Err(location(s, build.i, build.problem))
+    }
+    let source = match core::build_text(mut p, s.len, |i| core::octet(s, i)) {
+        Ok(v) => v,
+        Err(_) => return Err(location(s, 0, TomlPoolFull)),
+    }
+    Ok(Document { source: source, nodes: nodes })
+}
+
+impl Document {
+    pub fn root(self) -> Value {
+        Value { source: self.source, nodes: self.nodes, index: 0 }
+    }
+
+    pub fn get(self, path: Str) -> Option[Value] {
+        self.root().get(path)
+    }
+}
+
+impl Value {
+    pub fn kind(self) -> Kind {
+        match self.nodes[self.index].tag {
+            5 => Array,
+            6 => Array,
+            7 => StringValue,
+            8 => Integer,
+            9 => Float,
+            10 => Boolean,
+            11 => OffsetDateTime,
+            12 => LocalDateTime,
+            13 => LocalDate,
+            14 => LocalTime,
+            _ => Table,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        self.nodes[self.index].count
+    }
+
+    fn at(self, index: i64) -> Option[Value] {
+        if index < 0 {
+            return None
+        }
+        Some(Value { source: self.source, nodes: self.nodes, index: index })
+    }
+
+    /// Nth array element or table entry in source insertion order.
+    pub fn child(self, index: i64) -> Option[Value] {
+        if index < 0 || index >= self.len() {
+            return None
+        }
+        let mut n = self.nodes[self.index].first
+        for i in 0..index {
+            n = self.nodes[n].next
+        }
+        self.at(n)
+    }
+
+    /// Look up a literal decoded field name, including a name containing dots.
+    pub fn field(self, name: Str) -> Option[Value] {
+        if self.kind() != Table {
+            return None
+        }
+        self.at(find_key(self.source, self.nodes, self.index, lex::plain(name, 0, name.len)))
+    }
+
+    pub fn get(self, path: Str) -> Option[Value] {
+        let mut current = self
+        let mut pos = 0
+        while true {
+            pos = lex::horizontal(path, pos)
+            let end = lex::key_end(path, pos)
+            if end < 0 || current.kind() != Table {
+                return None
+            }
+            let id = find_key(self.source, self.nodes, current.index, lex::token(path, pos, end, false))
+            current = self.at(id)?
+            pos = lex::horizontal(path, end)
+            if pos == path.len {
+                return Some(current)
+            }
+            if core::octet(path, pos) != 46 {
+                return None
+            }
+            pos += 1
+        }
+        None
+    }
+
+    /// Original value spelling for scalars, arrays and inline tables.
+    pub fn raw(self) -> Str {
+        let n = self.nodes[self.index]
+        match core::view(self.source, n.lo, n.hi) {
+            Some(v) => v,
+            None => "",
+        }
+    }
+
+    pub fn key(self, mut p: @stack) -> Result[Str, PoolFull] @p ! Alloc(p) {
+        let n = self.nodes[self.index]
+        lex::decode(mut p, lex::token(self.source, n.key_lo, n.key_hi, false))
+    }
+
+    pub fn as_str(self, mut p: @stack) -> Result[Option[Str], PoolFull] @p ! Alloc(p) {
+        if self.kind() != StringValue {
+            return Ok(None)
+        }
+        let n = self.nodes[self.index]
+        let s = lex::decode(mut p, lex::token(self.source, n.lo, n.hi, true))?
+        Ok(Some(s))
+    }
+
+    pub fn as_i64(self) -> Option[i64] {
+        if self.kind() != Integer {
+            return None
+        }
+        scalar::integer(self.raw())
+    }
+
+    pub fn as_f64(self) -> Option[f64] {
+        if self.kind() != Float {
+            return None
+        }
+        scalar::float_value(self.raw())
+    }
+
+    pub fn as_bool(self) -> Option[bool] {
+        if self.kind() != Boolean {
+            return None
+        }
+        let raw = self.raw()
+        Some(raw.eq("true"))
+    }
+
+    pub fn as_date(self) -> Option[time::Date] {
+        if self.kind() != LocalDate {
+            return None
+        }
+        let v = scalar::temporal(self.raw())?
+        Some(v.dt.date)
+    }
+
+    pub fn as_time(self) -> Option[time::TimeOfDay] {
+        if self.kind() != LocalTime {
+            return None
+        }
+        let v = scalar::temporal(self.raw())?
+        Some(v.dt.time)
+    }
+
+    pub fn as_datetime(self) -> Option[time::DateTime] {
+        if self.kind() != OffsetDateTime && self.kind() != LocalDateTime {
+            return None
+        }
+        let v = scalar::temporal(self.raw())?
+        Some(v.dt)
+    }
+}
+
+// Both passes traverse the sibling links in insertion order. The count pass
+// lets a bounded writer reject a document before altering its output.
+struct Output {
+    buffer: Option[Bytes],
+    pos: i64,
+}
+
+impl Output {
+    fn emit_byte(mut self, c: i64) {
+        if self.pos < 0 || self.pos == i64::MAX {
+            self.pos = -1
+            return
+        }
+        match self.buffer {
+            Some(b) => {
+                let mut buf = b
+                buf[self.pos] = c as u8
+            },
+            None => {
+            },
+        }
+        self.pos += 1
+    }
+
+    fn emit_text(mut self, s: Str) {
+        for i in 0..s.len {
+            self.emit_byte(core::octet(s, i))
+        }
+    }
+
+    fn emit_scalar(mut self, c: i64) {
+        if c < 128 {
+            self.emit_byte(c)
+            return
+        }
+        let width = text::utf8_len_scalar(c as u32)
+        if self.pos < 0 || self.pos > i64::MAX - width {
+            self.pos = -1
+            return
+        }
+        match self.buffer {
+            Some(b) => {
+                let ch = match text::char_from_u32(c as u32) {
+                    Some(v) => v,
+                    None => {
+                        self.pos = -1
+                        return
+                    },
+                }
+                let mut buf = b
+                match text::encode_utf8(ch, mut buf, self.pos) {
+                    Some(_) => {
+                    },
+                    None => {
+                        self.pos = -1
+                        return
+                    },
+                }
+            },
+            None => {
+            },
+        }
+        self.pos += width
+    }
+
+    fn quoted(mut self, raw: lex::Text) {
+        let mut input = raw
+        self.emit_byte(34)
+        while true {
+            let c = input.next()
+            if c < 0 {
+                break
+            }
+            match c {
+                8 => self.emit_text("\\b"),
+                9 => self.emit_text("\\t"),
+                10 => self.emit_text("\\n"),
+                12 => self.emit_text("\\f"),
+                13 => self.emit_text("\\r"),
+                34 => self.emit_text("\\\""),
+                92 => self.emit_text("\\\\"),
+                _ => {
+                    if c < 32 || c == 127 {
+                        self.emit_text("\\u00")
+                        self.emit_byte(core::octet("0123456789ABCDEF", c / 16))
+                        self.emit_byte(core::octet("0123456789ABCDEF", c % 16))
+                    } else {
+                        self.emit_scalar(c)
+                    }
+                },
+            }
+        }
+        self.emit_byte(34)
+    }
+
+    fn emit_value(mut self, doc: Document, id: i64) {
+        let n = doc.nodes[id]
+        if n.tag == scalar::STRING {
+            self.quoted(lex::token(doc.source, n.lo, n.hi, true))
+        } else if n.tag >= scalar::INTEGER {
+            let raw = match core::view(doc.source, n.lo, n.hi) {
+                Some(v) => v,
+                None => "",
+            }
+            self.emit_text(raw)
+        } else {
+            let table = n.tag <= INLINE
+            self.emit_byte(if table {
+                123
+            } else {
+                91
+            })
+            let mut child = n.first
+            while child >= 0 {
+                let v = doc.nodes[child]
+                if table {
+                    self.quoted(lex::token(doc.source, v.key_lo, v.key_hi, false))
+                    self.emit_text(" = ")
+                }
+                self.emit_value(doc, child)
+                child = v.next
+                if child >= 0 {
+                    self.emit_text(", ")
+                }
+            }
+            self.emit_byte(if table {
+                125
+            } else {
+                93
+            })
+        }
+    }
+
+    fn emit_document(mut self, doc: Document) {
+        let mut id = doc.nodes[0].first
+        while id >= 0 {
+            let v = doc.nodes[id]
+            self.quoted(lex::token(doc.source, v.key_lo, v.key_hi, false))
+            self.emit_text(" = ")
+            self.emit_value(doc, id)
+            self.emit_byte(10)
+            id = v.next
+        }
+    }
+}
+
+/// Number of output bytes, excluding the pool allocation header.
+pub fn serialized_len(doc: Document) -> Option[i64] {
+    let mut out = Output { buffer: None, pos: 0 }
+    out.emit_document(doc)
+    if out.pos < 0 {
+        None
+    } else {
+        Some(out.pos)
+    }
+}
+
+pub struct TomlWriter @p {
+    buffer: Bytes,
+    used: i64,
+    complete: bool,
+}
+
+pub fn writer(mut p: @stack, capacity: i64) -> Result[TomlWriter, PoolFull] @p ! Alloc(p) {
+    let bytes = Bytes::try_alloc(mut p, capacity, 0)?
+    Ok(TomlWriter { buffer: bytes, used: 0, complete: false })
+}
+
+impl TomlWriter {
+    /// Write one complete document. Reuse starts with clear(). Failure leaves
+    /// the buffer untouched, including when there is too little space.
+    pub fn write_document(mut self, doc: Document) -> bool {
+        if self.complete {
+            return false
+        }
+        let size = match serialized_len(doc) {
+            Some(v) => v,
+            None => return false,
+        }
+        if size > self.buffer.len - self.used {
+            return false
+        }
+        let mut b = self.buffer
+        self.used = write_to(mut b, self.used, doc)
+        self.complete = true
+        true
+    }
+
+    pub fn written(self) -> i64
+      ens ret == self.used
+    {
+        self.used
+    }
+
+    pub fn remaining(self) -> i64 {
+        self.buffer.len - self.used
+    }
+
+    pub fn clear(mut self)
+      ens self.used == 0
+    {
+        self.used = 0
+        self.complete = false
+    }
+
+    pub fn finish(self, mut p: @stack) -> Result[Str, PoolFull] @p ! Alloc(p) {
+        let b = match core::view(self.buffer, 0, self.used) {
+            Some(v) => v,
+            None => return Err(PoolFull),
+        }
+        match Str::from_bytes(mut p, b) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(PoolFull),
+        }
+    }
+}
+
+pub fn serialize(mut p: @stack, doc: Document) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    let size = match serialized_len(doc) {
+        Some(v) => v,
+        None => return Err(PoolFull),
+    }
+    let mut b = Bytes::try_alloc(mut p, size, 0)?
+    let _ = write_to(mut b, 0, doc)
+    match Bytes::into_str(move b) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}
+
+fn write_to(mut b: Bytes, start: i64, doc: Document) -> i64 {
+    let mut out = Output { buffer: Some(b), pos: start }
+    out.emit_document(doc)
+    out.pos
+}
+
+@test
+fn empty_document_is_a_complete_write() {
+    pool p = StackPool::fixed(256)
+    let doc = match parse(mut p, "# a comment\n") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut w = match writer(mut p, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_document(doc))
+    assert(!w.write_document(doc))
+    assert_eq(w.written(), 0)
+    w.clear()
+    assert(w.write_document(doc))
+}

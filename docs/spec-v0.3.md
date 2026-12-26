@@ -96,6 +96,9 @@ Printing imports functions from module `trout`. Each import returns void and wri
 
 | Capability | Native Linux / macOS | WASI Preview 1 | Freestanding |
 | --- | --- | --- | --- |
+| LZ4 block/frame, Deflate, zlib, gzip, Adler-32, CRC-32C and xxHash | Pure Trout | Pure Trout | Pure Trout |
+| Zstandard and Brotli | Runtime archive | WASI runtime archive | Freestanding runtime archive |
+| JSON, CSV, TOML | Pure Trout | Pure Trout | Pure Trout |
 | Integers, strict floats, fixed stack pools and slices | Yes | Yes | Yes |
 | UTF-8 helpers, typed pools, virtual pool allocation, float runtime helpers | Native runtime | WASI runtime archive | Freestanding runtime archive |
 | Stdio and files | OS streams and full `std::fs` (`OpenOptions`, `seek`/`read_at`/`write_at`, `sync_*`, `set_len`, metadata, symlinks/hard links, `canonicalize`, `copy_file`, `remove_dir_all`, streaming `Dir`) | WASI streams and `std::fs` under preopened directories (`symlink` and `canonicalize` return `FsError::Unsupported`) | Host print imports. `std::fs` returns `FsError::Unsupported`. |
@@ -119,6 +122,8 @@ The root `[capabilities]` table must grant `"Process"` to each package that decl
 In simulation, spawning, exiting, and waiting for signals return `Unsupported`, and the numeric process ID reports the runtime’s unsupported status (-4). The environment extensions return `EnvError::Unsupported`. TTY probes return `false`. Simulation permits direct calls to these environment and terminal probes with their declared effects. Other host environment and stream calls require a simulator mock. [System interfaces](standard-library.md#paths-programs-and-system-interfaces)
 
 In simulation, `crypto::secure_fill` clears its destination and returns `EntropyUnavailable`. Creating a TLS connection or listener returns `tls::Unavailable`. [Public APIs](standard-library.md#secure-randomness-and-tls)
+
+Compression also runs under MIR and deterministic simulation. One-shot decoding requires an explicit output limit. Pool-owned streams process bytes through the same APIs on each target. The Zstandard and Brotli providers use the existing multiplexed input/output ABI and require no host I/O, entropy, filesystem, or clock. Zstandard accepts concatenated and skippable frames and supports windows through 8 MiB. Larger windows and external dictionaries return `Unsupported`. Brotli accepts RFC 7932 streams with the standard window range. LZ4 frames support linked and independent blocks, content size, block and content checksums, and skippable frames. LZ4 and zlib report `Unsupported` for external dictionary streams. [Compression API](standard-library.md#compression)
 
 Wasm virtual pools use zeroed linear-memory allocations with scope-based cleanup. The compiler can link freestanding compute and print modules without a C sysroot or Trout runtime archive. WASI commands link the target archive, command CRT and libc. The CLI reference describes installation and the runner selection order. [WebAssembly CLI workflow](cli.md#webassembly)
 

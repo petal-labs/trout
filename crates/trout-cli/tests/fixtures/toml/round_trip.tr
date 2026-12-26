@@ -1,0 +1,47 @@
+use std::io
+
+use std::toml
+
+fn main() -> i64 ! IO {
+    pool input = StackPool::fixed(8192)
+    let s = match io::stdin_text(mut input, 4096) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    pool arena = StackPool::fixed(262144)
+    let doc = match toml::parse(mut arena, s) {
+        Ok(v) => v,
+        Err(e) => {
+            println(e.offset)
+            return 2
+        },
+    }
+    let size = match toml::serialized_len(doc) {
+        Some(v) => v,
+        None => return 3,
+    }
+    let mut w = match toml::writer(mut arena, size) {
+        Ok(v) => v,
+        Err(_) => return 4,
+    }
+    if !w.write_document(doc) || w.remaining() != 0 {
+        return 5
+    }
+    let out = match w.finish(mut arena) {
+        Ok(v) => v,
+        Err(_) => return 6,
+    }
+    let reparsed = match toml::parse(mut arena, out) {
+        Ok(v) => v,
+        Err(_) => return 7,
+    }
+    let again = match toml::serialize(mut arena, reparsed) {
+        Ok(v) => v,
+        Err(_) => return 8,
+    }
+    if !again.eq(out) {
+        return 9
+    }
+    let _ = io::stdout_text(out)
+    0
+}

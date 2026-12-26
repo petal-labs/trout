@@ -1,0 +1,600 @@
+use std::bytes
+
+use std::compress::deflate
+
+use std::compress::lz4
+
+use std::io
+
+pub enum Format {
+    Lz4Block,
+    Lz4Frame,
+    Deflate,
+    Zlib,
+    Gzip,
+    Zstd,
+    Brotli,
+}
+
+pub enum CompressError {
+    InvalidData,
+    ChecksumMismatch,
+    OutputLimitExceeded,
+    CompressPoolFull,
+    Unsupported,
+    StateError,
+}
+
+fn number(format: Format) -> i64 {
+    match format {
+        Lz4Block => 0,
+        Lz4Frame => 1,
+        Deflate => 2,
+        Zlib => 3,
+        Gzip => 4,
+        Zstd => 5,
+        Brotli => 6,
+    }
+}
+
+fn error(code: i64) -> CompressError {
+    if code == -1 {
+        InvalidData
+    } else if code == -2 {
+        ChecksumMismatch
+    } else if code == -3 {
+        OutputLimitExceeded
+    } else if code == -4 {
+        CompressPoolFull
+    } else if code == -5 {
+        Unsupported
+    } else {
+        StateError
+    }
+}
+
+fn open_provider(mut p: @stack, kind: i64, decoding: bool, limit: i64) -> i64 ! Alloc(p) {
+    if kind == 5 {
+        if decoding {
+            core::compression_zstd_decode(mut p, "", limit)
+        } else {
+            core::compression_zstd_encode(mut p, "", limit)
+        }
+    } else {
+        if decoding {
+            core::compression_brotli_decode(mut p, "", limit)
+        } else {
+            core::compression_brotli_encode(mut p, "", limit)
+        }
+    }
+}
+
+fn native_result(mut p: @stack, id: i64) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+    let done = core::compression_finish("", id)
+    if done < 0 {
+        return Err(error(done))
+    }
+    let n = core::compression_available("", id)
+    if n < 0 {
+        return Err(error(n))
+    }
+    let mut out = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(CompressPoolFull),
+    }
+    let wrote = core::compression_read(mut out, id)
+    if wrote != n {
+        return Err(StateError)
+    }
+    Ok(out)
+}
+
+fn run(kind: i64, decoding: bool, data: Bytes, mut out: Bytes, measure: bool, limit: i64) -> i64 {
+    if kind < 2 {
+        if decoding {
+            lz4::decode(kind, data, mut out, measure, limit)
+        } else {
+            lz4::encode(kind, data, mut out, measure)
+        }
+    } else {
+        if decoding {
+            deflate::decode(kind, data, mut out, measure, limit)
+        } else {
+            deflate::encode(kind, data, mut out, measure)
+        }
+    }
+}
+
+fn transform(mut p: @stack, kind: i64, decoding: bool, data: Bytes, limit: i64) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+    if limit < 0 {
+        return Err(OutputLimitExceeded)
+    }
+    if kind >= 5 {
+        pool owner = StackPool::fixed(16)
+        let id = open_provider(mut owner, kind, decoding, limit)
+        if id < 0 {
+            return Err(error(id))
+        }
+        // A Bytes value charges its 16-byte header and exact payload.
+        let available = if p.remaining() >= 16 {
+            p.remaining() - 16
+        } else {
+            0
+        }
+        let _ = core::compression_budget(id, available)
+        let status = core::compression_update(data, id)
+        if status < 0 {
+            return Err(error(status))
+        }
+        return native_result(mut p, id)
+    }
+    pool scratch = StackPool::fixed(16)
+    let mut empty = match Bytes::try_alloc(mut scratch, 0, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(CompressPoolFull),
+    }
+    let size = run(kind, decoding, data, mut empty, true, limit)
+    if size < 0 {
+        return Err(error(size))
+    }
+    let mut out = match Bytes::try_alloc(mut p, size, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(CompressPoolFull),
+    }
+    let count = run(kind, decoding, data, mut out, false, limit)
+    if count != size {
+        return Err(StateError)
+    }
+    Ok(out)
+}
+
+pub fn compress(mut p: @stack, format: Format, data: Bytes) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+    transform(mut p, number(format), false, data, i64::MAX)
+}
+
+pub fn decompress(mut p: @stack, format: Format, data: Bytes, max_output_bytes: i64) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+    transform(mut p, number(format), true, data, max_output_bytes)
+}
+
+struct Stream @p {
+    input: Bytes,
+    queue: Bytes,
+    used: i64,
+    staged: i64,
+    begin: i64,
+    end: i64,
+    input_limit: i64,
+    output_limit: i64,
+    kind: i64,
+    native: i64,
+    decoding: bool,
+    encoder_state: deflate::EncoderState,
+    inflater: Option[deflate::DecoderState],
+    frame: Option[lz4::FrameState],
+}
+
+pub struct Encoder @p {
+    stream: Stream,
+}
+
+pub struct Decoder @p {
+    stream: Stream,
+}
+
+fn storage(mut p: @stack, count: i64) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+    match Bytes::try_alloc(mut p, count, 0) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(CompressPoolFull),
+    }
+}
+
+fn start(mut p: @stack, format: Format, decoding: bool, input_limit: i64, output_limit: i64, queue_bytes: i64) -> Result[Stream, CompressError] @p ! Alloc(p) {
+    if output_limit < 0 {
+        return Err(OutputLimitExceeded)
+    }
+    if input_limit < 0 || queue_bytes < 0 {
+        return Err(StateError)
+    }
+    let kind = number(format)
+    let buffered_input = if kind == 0 {
+        input_limit
+    } else if kind == 1 && decoding {
+        if input_limit > 4194312 {
+            4194312
+        } else {
+            input_limit
+        }
+    } else {
+        0
+    }
+    let queue_size = if kind > 0 && kind < 5 {
+        queue_bytes
+    } else {
+        0
+    }
+    let mut room = p.remaining() - 2 * layout_of[u8](0)
+    if decoding {
+        if kind == 1 {
+            room -= layout_of[u8](65536)
+        }
+        if kind >= 2 && kind <= 4 {
+            room -= deflate::decoder_workspace_bytes()
+        }
+    }
+    if room < buffered_input || room - buffered_input < queue_size {
+        return Err(CompressPoolFull)
+    }
+    let id = if kind >= 5 {
+        open_provider(mut p, kind, decoding, output_limit)
+    } else {
+        0
+    }
+    if id < 0 {
+        return Err(error(id))
+    }
+    let input = storage(mut p, buffered_input)?
+    let queue = storage(mut p, queue_size)?
+    let inflater = if decoding && kind >= 2 && kind <= 4 {
+        match deflate::decoder_state(mut p, kind, output_limit) {
+            Ok(s) => Some(s),
+            Err(_) => return Err(CompressPoolFull),
+        }
+    } else {
+        None
+    }
+    let frame = if decoding && kind == 1 {
+        Some(lz4::frame_state(storage(mut p, 65536)?))
+    } else {
+        None
+    }
+    Ok(Stream { input: input, queue: queue, used: 0, staged: 0, begin: 0, end: 0, input_limit: input_limit, output_limit: output_limit, kind: kind, native: id, decoding: decoding, encoder_state: deflate::encoder_state(kind), inflater: inflater, frame: frame })
+}
+
+pub fn encoder_buffered(mut p: @stack, format: Format, max_input_bytes: i64, queue_bytes: i64) -> Result[Encoder, CompressError] @p ! Alloc(p) {
+    Ok(Encoder { stream: start(mut p, format, false, max_input_bytes, i64::MAX, queue_bytes)? })
+}
+
+pub fn decoder_buffered(mut p: @stack, format: Format, max_input_bytes: i64, max_output_bytes: i64, queue_bytes: i64) -> Result[Decoder, CompressError] @p ! Alloc(p) {
+    Ok(Decoder { stream: start(mut p, format, true, max_input_bytes, max_output_bytes, queue_bytes)? })
+}
+
+pub fn encoder(mut p: @stack, format: Format, max_input_bytes: i64) -> Result[Encoder, CompressError] @p ! Alloc(p) {
+    let queue_bytes = if max_input_bytes >= 65472 {
+        65536
+    } else {
+        max_input_bytes + 64
+    }
+    encoder_buffered(mut p, format, max_input_bytes, queue_bytes)
+}
+
+pub fn decoder(mut p: @stack, format: Format, max_input_bytes: i64, max_output_bytes: i64) -> Result[Decoder, CompressError] @p ! Alloc(p) {
+    let queue_bytes = if max_output_bytes >= 65536 {
+        65536
+    } else {
+        max_output_bytes
+    }
+    decoder_buffered(mut p, format, max_input_bytes, max_output_bytes, queue_bytes)
+}
+
+fn step(mut s: Stream, data: Bytes, mut out: Bytes, measure: bool, finish: bool) -> i64 {
+    if s.kind == 1 {
+        if s.decoding {
+            let mut state = match s.frame {
+                Some(v) => v,
+                None => return -6,
+            }
+            let input = match core::view(s.input, 0, s.staged + data.len) {
+                Some(v) => v,
+                None => return -6,
+            }
+            let n = lz4::frame_step(mut state, input, mut out, measure, s.output_limit, finish)
+            if !measure && n >= 0 {
+                s.frame = Some(state)
+            }
+            return n
+        }
+        // Each update emits an independent interoperable frame. An empty
+        // stream has one frame and finishing a nonempty stream adds none.
+        if data.len == 0 && (!finish || s.used != 0) {
+            return 0
+        }
+        return lz4::encode(1, data, mut out, measure)
+    }
+    if s.decoding {
+        let mut state = match s.inflater {
+            Some(v) => v,
+            None => return -6,
+        }
+        let n = deflate::decode_step(mut state, data, mut out, measure, finish)
+        if !measure && n >= 0 {
+            s.inflater = Some(state)
+        }
+        return n
+    }
+    let mut state = s.encoder_state
+    let n = deflate::encode_step(mut state, data, mut out, measure, finish)
+    if !measure && n >= 0 {
+        s.encoder_state = state
+    }
+    n
+}
+
+fn append_chunk(mut s: Stream, data: Bytes) -> Result[i64, CompressError] {
+    if s.kind == 0 || (s.kind == 1 && s.decoding) {
+        let mut input = s.input
+        let offset = if s.kind == 0 {
+            s.used
+        } else {
+            s.staged
+        }
+        if !bytes::copy_into(mut input, offset, data) {
+            return Err(CompressPoolFull)
+        }
+    }
+    if s.kind >= 5 {
+        let status = core::compression_update(data, s.native)
+        if status < 0 {
+            return Err(error(status))
+        }
+    } else if s.kind > 0 {
+        let mut buf = s.queue
+        let n = step(mut s, data, mut buf, true, false)
+        if n < 0 {
+            return Err(error(n))
+        }
+        let queued = s.end - s.begin
+        if n > buf.len - queued {
+            return Err(CompressPoolFull)
+        }
+        if n > buf.len - s.end {
+            for i in 0..queued {
+                let byte = core::octet(buf, s.begin + i)
+                let _ = core::set(mut buf, i, byte as u8)
+            }
+            s.begin = 0
+            s.end = queued
+        }
+        let mut tail = match core::view(buf, s.end, s.end + n) {
+            Some(v) => v,
+            None => return Err(StateError),
+        }
+        let wrote = step(mut s, data, mut tail, false, false)
+        if wrote != n {
+            return Err(StateError)
+        }
+        s.end += n
+        if s.kind == 1 && s.decoding {
+            let mut frame = match s.frame {
+                Some(v) => v,
+                None => return Err(StateError),
+            }
+            let consumed = lz4::consumed(frame)
+            let left = s.staged + data.len - consumed
+            if consumed > 0 {
+                let mut input = s.input
+                for i in 0..left {
+                    let byte = core::octet(input, consumed + i)
+                    let _ = core::set(mut input, i, byte as u8)
+                }
+                lz4::rebase(mut frame)
+                s.frame = Some(frame)
+            }
+            s.staged = left
+        }
+    }
+    s.used += data.len
+    Ok(data.len)
+}
+
+fn append(mut s: Stream, data: Bytes) -> Result[i64, CompressError] {
+    if data.len > s.input_limit - s.used {
+        return Err(CompressPoolFull)
+    }
+    if s.kind == 1 && s.decoding && data.len > s.input.len - s.staged {
+        let n = s.input.len - s.staged
+        if n == 0 {
+            return Err(CompressPoolFull)
+        }
+        let chunk = match core::view(data, 0, n) {
+            Some(v) => v,
+            None => return Err(StateError),
+        }
+        return append_chunk(mut s, chunk)
+    }
+    append_chunk(mut s, data)
+}
+
+fn finish_stream(mut p: @stack, stream: Stream) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+    if stream.kind >= 5 {
+        let result = native_result(mut p, stream.native)
+        let _ = core::compression_close("", stream.native)
+        return result
+    }
+    if stream.kind == 0 {
+        let input = match core::view(stream.input, 0, stream.used) {
+            Some(v) => v,
+            None => return Err(StateError),
+        }
+        return transform(mut p, 0, stream.decoding, input, stream.output_limit)
+    }
+    let empty = match core::view(stream.input, 0, 0) {
+        Some(v) => v,
+        None => return Err(StateError),
+    }
+    let mut state = stream
+    let mut probe = state.queue
+    let n = step(mut state, empty, mut probe, true, true)
+    if n < 0 {
+        return Err(error(n))
+    }
+    let pending = state.end - state.begin
+    if n > i64::MAX - pending {
+        return Err(CompressPoolFull)
+    }
+    let mut out = storage(mut p, n + pending)?
+    let prefix = match core::view(state.queue, state.begin, state.end) {
+        Some(v) => v,
+        None => return Err(StateError),
+    }
+    let _ = bytes::copy_into(mut out, 0, prefix)
+    let mut tail = match core::view(out, pending, out.len) {
+        Some(v) => v,
+        None => return Err(StateError),
+    }
+    if step(mut state, empty, mut tail, false, true) != n {
+        return Err(StateError)
+    }
+    Ok(out)
+}
+
+fn pull(mut stream: Stream, mut dest: Bytes) -> Result[i64, io::IoError] {
+    if dest.len == 0 {
+        return Ok(0)
+    }
+    if stream.kind >= 5 {
+        let status = core::compression_read(mut dest, stream.native)
+        if status < 0 {
+            return Err(stream_error(error(status)))
+        }
+        if status == 0 {
+            return Err(io::Kind(io::WouldBlock))
+        }
+        return Ok(status)
+    }
+    let available = stream.end - stream.begin
+    if available == 0 {
+        return Err(io::Kind(io::WouldBlock))
+    }
+    let n = if dest.len < available {
+        dest.len
+    } else {
+        available
+    }
+    let src = match core::view(stream.queue, stream.begin, stream.begin + n) {
+        Some(v) => v,
+        None => return Err(io::IoFailed),
+    }
+    let _ = bytes::copy_into(mut dest, 0, src)
+    stream.begin += n
+    if stream.begin == stream.end {
+        stream.begin = 0
+        stream.end = 0
+    }
+    Ok(n)
+}
+
+fn flush_stream(stream: Stream) -> Result[bool, io::IoError] {
+    if stream.kind >= 5 {
+        let code = core::compression_flush("", stream.native)
+        if code < 0 {
+            return Err(stream_error(error(code)))
+        }
+    }
+    Ok(true)
+}
+
+fn close_stream(stream: Stream) {
+    if stream.kind >= 5 {
+        let _ = core::compression_close("", stream.native)
+    }
+}
+
+fn stream_error(e: CompressError) -> io::IoError {
+    match e {
+        CompressPoolFull => io::IoPoolFull,
+        Unsupported => io::Kind(io::Unsupported),
+        StateError => io::Kind(io::InvalidInput),
+        _ => io::Kind(io::InvalidData),
+    }
+}
+
+fn transfer(result: Result[i64, CompressError]) -> Result[i64, io::IoError] {
+    match result {
+        Ok(n) => Ok(n),
+        Err(e) => Err(stream_error(e)),
+    }
+}
+
+impl Encoder {
+    pub fn update(mut self, data: Bytes) -> Result[i64, CompressError] {
+        let mut stream = self.stream
+        let result = append(mut stream, data)
+        self.stream = stream
+        result
+    }
+
+    pub fn finish(move self, mut p: @stack) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+        finish_stream(mut p, self.stream)
+    }
+
+    /// Finish and open a standard Read cursor over the result.
+    pub fn into_reader(move self, mut p: @stack) -> Result[io::BytesCursor, CompressError] @p ! Alloc(p) {
+        let out = finish_stream(mut p, self.stream)?
+        Ok(io::cursor(out))
+    }
+
+    pub fn close(move self) {
+        close_stream(self.stream)
+    }
+}
+
+impl io::Write for Encoder {
+    pub fn write(mut self, data: Bytes) -> Result[i64, io::IoError] {
+        transfer(self.update(data))
+    }
+
+    pub fn flush(mut self) -> Result[bool, io::IoError] {
+        flush_stream(self.stream)
+    }
+}
+
+impl Decoder {
+    pub fn update(mut self, data: Bytes) -> Result[i64, CompressError] {
+        let mut stream = self.stream
+        let result = append(mut stream, data)
+        self.stream = stream
+        result
+    }
+
+    pub fn finish(move self, mut p: @stack) -> Result[Bytes, CompressError] @p ! Alloc(p) {
+        finish_stream(mut p, self.stream)
+    }
+
+    /// Finish and open a standard Read cursor over the result.
+    pub fn into_reader(move self, mut p: @stack) -> Result[io::BytesCursor, CompressError] @p ! Alloc(p) {
+        let out = finish_stream(mut p, self.stream)?
+        Ok(io::cursor(out))
+    }
+
+    pub fn close(move self) {
+        close_stream(self.stream)
+    }
+}
+
+impl io::Write for Decoder {
+    pub fn write(mut self, data: Bytes) -> Result[i64, io::IoError] {
+        transfer(self.update(data))
+    }
+
+    pub fn flush(mut self) -> Result[bool, io::IoError] {
+        flush_stream(self.stream)
+    }
+}
+
+impl io::Read for Encoder {
+    pub fn read(mut self, mut dest: Bytes) -> Result[i64, io::IoError] {
+        let mut state = self.stream
+        let result = pull(mut state, mut dest)
+        self.stream = state
+        result
+    }
+}
+
+impl io::Read for Decoder {
+    pub fn read(mut self, mut dest: Bytes) -> Result[i64, io::IoError] {
+        let mut state = self.stream
+        let result = pull(mut state, mut dest)
+        self.stream = state
+        result
+    }
+}

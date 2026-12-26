@@ -1,4 +1,5 @@
 //! Scalar and byte-buffer operations shared by both native backends and MIR.
+mod compression;
 mod file_locks;
 mod mappings;
 mod processes;
@@ -597,6 +598,7 @@ pub struct FileTable {
     virtual_locks: BTreeMap<i64, bool>,
     mappings: BTreeMap<i64, (usize, mappings::Mapping)>,
     subprocesses: processes::Subprocesses,
+    compression: BTreeMap<i64, (usize, compression::Stream)>,
     digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
     crypto_handles: BTreeMap<i64, (usize, crate::crypto::CryptoHandle)>,
     events: Vec<(i64, i64)>,
@@ -631,6 +633,7 @@ impl FileTable {
             + self.subprocesses.len()
             + self.digests.len()
             + self.crypto_handles.len()
+            + self.compression.len()
             + self.services.net.active()
             + usize::from(self.services.scope.is_some())
     }
@@ -770,6 +773,7 @@ impl FileTable {
             .max(last_owned(&self.dirs, start, extent))
             .max(last_owned(&self.mappings, start, extent))
             .max(self.subprocesses.last_owned(start, extent))
+            .max(last_owned(&self.compression, start, extent))
             .max(last_owned(&self.digests, start, extent))
             .max(last_owned(&self.crypto_handles, start, extent))
             .max(self.services.net.last_owned(start, extent))
@@ -778,7 +782,7 @@ impl FileTable {
         }
     }
     fn release_handle(&mut self, id: i64) {
-        if self.close_mapping(id) {
+        if self.close_compression(id) || self.close_mapping(id) {
             return;
         }
         if self.subprocesses.close(id) {
@@ -1510,6 +1514,17 @@ pub enum Op {
     ParseDecimalF32 = 1100,
     WriteDecimalF32,
     WriteDecimalFixedF32,
+    ZstdEncode = 1200,
+    ZstdDecode,
+    BrotliEncode,
+    BrotliDecode,
+    CompressionBudget,
+    CompressionUpdate,
+    CompressionFinish,
+    CompressionAvailable,
+    CompressionClose,
+    CompressionRead,
+    CompressionFlush,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -1716,6 +1731,17 @@ impl Op {
             "core::parse_decimal" => Self::ParseDecimal,
             "core::write_decimal" => Self::WriteDecimal,
             "core::write_decimal_fixed" => Self::WriteDecimalFixed,
+            "core::compression_zstd_encode" => Self::ZstdEncode,
+            "core::compression_zstd_decode" => Self::ZstdDecode,
+            "core::compression_brotli_encode" => Self::BrotliEncode,
+            "core::compression_brotli_decode" => Self::BrotliDecode,
+            "core::compression_budget" => Self::CompressionBudget,
+            "core::compression_update" => Self::CompressionUpdate,
+            "core::compression_finish" => Self::CompressionFinish,
+            "core::compression_available" => Self::CompressionAvailable,
+            "core::compression_close" => Self::CompressionClose,
+            "core::compression_flush" => Self::CompressionFlush,
+            "core::compression_read" => Self::CompressionRead,
             "core::parse_decimal_f32" => Self::ParseDecimalF32,
             "core::write_decimal_f32" => Self::WriteDecimalF32,
             "core::write_decimal_fixed_f32" => Self::WriteDecimalFixedF32,
@@ -1842,7 +1868,8 @@ impl Op {
         }
         matches!(
             self,
-            Self::ProcessPipeRead
+            Self::CompressionRead
+                | Self::ProcessPipeRead
                 | Self::ProcessCapture
                 | Self::WriteDecimal
                 | Self::WriteDecimalFixed
@@ -2513,6 +2540,11 @@ impl FileTable {
     }
 
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if (Op::ZstdEncode as i64..=Op::CompressionClose as i64).contains(&op)
+            || op == Op::CompressionFlush as i64
+        {
+            return self.compression_input(op, buf, arg, owner);
+        }
         if (Op::MmapOpen as i64..=Op::MmapAddress as i64).contains(&op) {
             return self.mapping_op(op, buf, arg, owner);
         }
@@ -2862,6 +2894,9 @@ impl FileTable {
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if op == Op::CompressionRead as i64 {
+            return self.compression_read(arg, buf);
+        }
         if let Some(op) = crate::threads::operation(op) {
             return self.threads.output(op, buf, arg);
         }

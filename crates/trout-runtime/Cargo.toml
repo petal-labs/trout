@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+brotli = { version = "9.1.6", features = ["disallow_large_window_size"] }
+ruzstd = "0.9.1"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 curve25519-dalek = { version = "5.1.0", default-features = false, features = ["alloc", "zeroize"] }

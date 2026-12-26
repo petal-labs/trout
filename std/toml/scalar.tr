@@ -1,0 +1,385 @@
+use std::toml::lex
+
+use std::fmt
+
+use std::str as strings
+
+use std::time
+
+pub const STRING: i64 = 7
+
+pub const INTEGER: i64 = 8
+
+pub const FLOAT: i64 = 9
+
+pub const BOOLEAN: i64 = 10
+
+pub const OFFSET: i64 = 11
+
+pub const LOCAL_DATETIME: i64 = 12
+
+pub const DATE: i64 = 13
+
+pub const TIME: i64 = 14
+
+fn separated(s: Str, at: i64, base: i64) -> i64 {
+    let mut i = at
+    let mut digits = 0
+    while i < s.len {
+        let d = lex::hex(core::octet(s, i))
+        if d < 0 || d >= base {
+            break
+        }
+        digits += 1
+        i += 1
+        if core::octet(s, i) == 95 {
+            let next = lex::hex(core::octet(s, i + 1))
+            if next < 0 || next >= base {
+                return -1
+            }
+            i += 1
+        }
+    }
+    if digits == 0 {
+        -1
+    } else {
+        i
+    }
+}
+
+pub fn integer(s: Str) -> Option[i64] {
+    let first = core::octet(s, 0)
+    let negative = first == 45
+    let mut from = if negative || first == 43 {
+        1
+    } else {
+        0
+    }
+    let mut base = 10
+    if from == 0 && first == 48 {
+        base = match core::octet(s, 1) {
+            120 => 16,
+            111 => 8,
+            98 => 2,
+            _ => 10,
+        }
+        if base != 10 {
+            from = 2
+        }
+    }
+    if separated(s, from, base) != s.len || from == s.len {
+        return None
+    }
+    if base == 10 && core::octet(s, from) == 48 && s.len - from > 1 {
+        return None
+    }
+    let limit = if negative {
+        i64::MIN
+    } else {
+        -i64::MAX
+    }
+    let mut n = 0
+    for i in from..s.len {
+        let c = core::octet(s, i)
+        if c != 95 {
+            let d = lex::hex(c)
+            if n < limit / base {
+                return None
+            }
+            n = n * base
+            if n < limit + d {
+                return None
+            }
+            n -= d
+        }
+    }
+    Some(if negative {
+        n
+    } else {
+        -n
+    })
+}
+
+fn special(s: Str) -> bool {
+    s.eq("inf") || s.eq("+inf") || s.eq("-inf") || s.eq("nan") || s.eq("+nan") || s.eq("-nan")
+}
+
+fn float_syntax(s: Str) -> bool {
+    if special(s) {
+        return true
+    }
+    let first = core::octet(s, 0)
+    let from = if first == 45 || first == 43 {
+        1
+    } else {
+        0
+    }
+    let mut i = separated(s, from, 10)
+    if i < 0 || i == s.len {
+        return false
+    }
+    if core::octet(s, from) == 48 && i - from != 1 {
+        return false
+    }
+    if core::octet(s, i) == 46 {
+        i = separated(s, i + 1, 10)
+        if i < 0 {
+            return false
+        }
+        if i == s.len {
+            return true
+        }
+    }
+    let c = core::octet(s, i)
+    if c != 69 && c != 101 {
+        return false
+    }
+    i += 1
+    if core::octet(s, i) == 43 || core::octet(s, i) == 45 {
+        i += 1
+    }
+    separated(s, i, 10) == s.len
+}
+
+fn signed_bits(n: i64, negative: bool) -> f64 {
+    core::from_bits(if negative {
+        n | i64::MIN
+    } else {
+        n
+    })
+}
+
+pub fn float_value(s: Str) -> Option[f64] {
+    let first = core::octet(s, 0)
+    let negative = first == 45
+    let start = if negative || first == 43 {
+        1
+    } else {
+        0
+    }
+    if special(s) {
+        let bits = if core::octet(s, start) == 110 {
+            9221120237041090560
+        } else {
+            9218868437227405312
+        }
+        return Some(signed_bits(bits, negative))
+    }
+    if !strings::contains(s, "_") {
+        return fmt::parse_f64(s)
+    }
+    // A binary64 rounding midpoint has at most 768 significant decimal
+    // digits. Preserve 800 and a sticky digit, even for an arbitrarily long
+    // underscore-separated mantissa. The existing decimal parser rounds it.
+    pool scratch = StackPool::fixed(880)
+    let mut w = match fmt::writer(mut scratch, 850) {
+        Ok(v) => v,
+        Err(_) => return None,
+    }
+    if negative {
+        let _ = fmt::write_byte(mut w, 45)
+    }
+    let mut i = start
+    let mut before = 0
+    let mut initial_zeroes = 0
+    let mut digits = 0
+    let mut fraction = false
+    let mut sticky = false
+    while i < s.len {
+        let c = core::octet(s, i)
+        if c == 69 || c == 101 {
+            break
+        }
+        if c == 46 {
+            fraction = true
+        }
+        if lex::digit(c) {
+            if !fraction {
+                before += 1
+            }
+            if digits == 0 && c == 48 {
+                initial_zeroes += 1
+            } else if digits < 800 {
+                if digits == 1 {
+                    let _ = fmt::write_byte(mut w, 46)
+                }
+                let _ = fmt::write_byte(mut w, c as u8)
+                digits += 1
+            } else if c != 48 {
+                sticky = true
+            }
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return Some(signed_bits(0, negative))
+    }
+    if sticky {
+        let _ = fmt::write_byte(mut w, 49)
+    }
+    let mut exp = 0
+    if i < s.len {
+        i += 1
+        let exp_negative = core::octet(s, i) == 45
+        if exp_negative || core::octet(s, i) == 43 {
+            i += 1
+        }
+        while i < s.len {
+            let c = core::octet(s, i)
+            if c != 95 {
+                let d = c - 48
+                if exp > (i64::MAX - d) / 10 {
+                    exp = i64::MAX
+                } else {
+                    exp = exp * 10 + d
+                }
+            }
+            i += 1
+        }
+        if exp_negative {
+            exp = -exp
+        }
+    }
+    let shift = before - initial_zeroes - 1
+    if shift > 0 && exp > i64::MAX - shift {
+        return Some(signed_bits(9218868437227405312, negative))
+    }
+    if shift < 0 && exp < i64::MIN - shift {
+        return Some(signed_bits(0, negative))
+    }
+    exp += shift
+    if exp > 400 {
+        return Some(signed_bits(9218868437227405312, negative))
+    }
+    if exp < -400 {
+        return Some(signed_bits(0, negative))
+    }
+    let _ = fmt::write_byte(mut w, 101)
+    let _ = fmt::write_i64(mut w, exp)
+    let compact = match fmt::into_str(move w) {
+        Ok(v) => v,
+        Err(_) => return None,
+    }
+    fmt::parse_f64(compact)
+}
+
+fn digits_at(s: Str, at: i64, count: i64) -> Option[i64] {
+    let mut n = 0
+    for i in 0..count {
+        let c = core::octet(s, at + i)
+        if !lex::digit(c) {
+            return None
+        }
+        n = n * 10 + c - 48
+    }
+    Some(n)
+}
+
+pub struct Temporal {
+    tag: i64,
+    dt: time::DateTime,
+}
+
+pub fn temporal(s: Str) -> Option[Temporal] {
+    let mut d = time::Date { year: 1970, month: 1, day: 1 }
+    let mut t = time::TimeOfDay { hour: 0, minute: 0, second: 0, nanos: 0 }
+    let date_part = core::octet(s, 4) == 45
+    let mut i = 0
+    if date_part {
+        if core::octet(s, 7) != 45 {
+            return None
+        }
+        d = time::date(digits_at(s, 0, 4)? as i32, digits_at(s, 5, 2)? as u8, digits_at(s, 8, 2)? as u8)?
+        if s.len == 10 {
+            return Some(Temporal { tag: DATE, dt: time::DateTime { date: d, time: t, offset_secs: 0 } })
+        }
+        let sep = core::octet(s, 10)
+        if sep != 84 && sep != 116 && sep != 32 {
+            return None
+        }
+        i = 11
+    }
+    if core::octet(s, i + 2) != 58 || core::octet(s, i + 5) != 58 {
+        return None
+    }
+    let h = digits_at(s, i, 2)?
+    let m = digits_at(s, i + 3, 2)?
+    let sec = digits_at(s, i + 6, 2)?
+    if h > 23 || m > 59 || sec > 60 {
+        return None
+    }
+    i += 8
+    let mut nanos = 0
+    if core::octet(s, i) == 46 {
+        i += 1
+        if !lex::digit(core::octet(s, i)) {
+            return None
+        }
+        let mut place = 100000000
+        while lex::digit(core::octet(s, i)) {
+            nanos += (core::octet(s, i) - 48) * place
+            place = place / 10
+            i += 1
+        }
+    }
+    t = time::TimeOfDay { hour: h as u8, minute: m as u8, second: sec as u8, nanos: nanos as u32 }
+    let mut tag = if date_part {
+        LOCAL_DATETIME
+    } else {
+        TIME
+    }
+    let mut offset = 0
+    if i < s.len {
+        if !date_part {
+            return None
+        }
+        tag = OFFSET
+        let c = core::octet(s, i)
+        if c == 90 || c == 122 {
+            if s.len - i != 1 {
+                return None
+            }
+        } else {
+            if (c != 43 && c != 45) || s.len - i != 6 || core::octet(s, i + 3) != 58 {
+                return None
+            }
+            let hh = digits_at(s, i + 1, 2)?
+            let mm = digits_at(s, i + 4, 2)?
+            if hh > 23 || mm > 59 {
+                return None
+            }
+            offset = hh * 3600 + mm * 60
+            if c == 45 {
+                offset = -offset
+            }
+        }
+    }
+    let dt = time::DateTime { date: d, time: t, offset_secs: offset as i32 }
+    // Local values have no UTC offset with which to locate a leap second.
+    if sec == 60 && tag == OFFSET && !time::is_rfc3339(dt) {
+        return None
+    }
+    Some(Temporal { tag: tag, dt: dt })
+}
+
+pub fn kind(s: Str) -> i64 {
+    if s.eq("true") || s.eq("false") {
+        return BOOLEAN
+    }
+    if (lex::digit(core::octet(s, 0)) && lex::digit(core::octet(s, 1)) && lex::digit(core::octet(s, 2)) && lex::digit(core::octet(s, 3)) && core::octet(s, 4) == 45) || core::octet(s, 2) == 58 {
+        return match temporal(s) {
+            Some(v) => v.tag,
+            None => 0,
+        }
+    }
+    if match integer(s) {
+        Some(_) => true,
+        None => false,
+    } {
+        return INTEGER
+    }
+    if float_syntax(s) {
+        return FLOAT
+    }
+    0
+}

@@ -1,0 +1,134 @@
+// xxHash's four independent accumulators consume little-endian stripes.
+use std::bytes
+
+const P1: u32 = 2654435761
+
+const P2: u32 = 2246822519
+
+const P3: u32 = 3266489917
+
+const P4: u32 = 668265263
+
+const P5: u32 = 374761393
+
+fn word(data: Bytes, pos: i64) -> u32 {
+    match bytes::read_u32_le(data, pos) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+pub struct Stripe32 {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+}
+
+pub fn start32(seed: u32) -> Stripe32 {
+    Stripe32 { a: seed +% P1 +% P2, b: seed +% P2, c: seed, d: seed -% P1 }
+}
+
+fn lane32(acc: u32, lane: u32) -> u32 {
+    (acc +% lane *% P2).rotate_left(13) *% P1
+}
+
+pub fn stripe32(mut state: Stripe32, data: Bytes, pos: i64) {
+    state.a = lane32(state.a, word(data, pos))
+    state.b = lane32(state.b, word(data, pos + 4))
+    state.c = lane32(state.c, word(data, pos + 8))
+    state.d = lane32(state.d, word(data, pos + 12))
+}
+
+pub fn end32(state: Stripe32, length: i64, tail: Bytes, at: i64) -> u32 {
+    let mut value = if length >= 16 {
+        state.a.rotate_left(1) +% state.b.rotate_left(7) +% state.c.rotate_left(12) +% state.d.rotate_left(18)
+    } else {
+        state.c +% P5
+    }
+    value = value +% (length as u32)
+    let mut pos = at
+    let end = at + length % 16
+    while end - pos >= 4 {
+        value = (value +% word(tail, pos) *% P3).rotate_left(17) *% P4
+        pos += 4
+    }
+    while pos < end {
+        value = (value +% (core::octet(tail, pos) as u32) *% P5).rotate_left(11) *% P1
+        pos += 1
+    }
+    value = (value ^ (value >> 15)) *% P2
+    value = (value ^ (value >> 13)) *% P3
+    value ^ (value >> 16)
+}
+
+pub fn hash32(data: Bytes, seed: u32) -> u32 {
+    let mut state = start32(seed)
+    let mut pos = 0
+    while data.len - pos >= 16 {
+        stripe32(mut state, data, pos)
+        pos += 16
+    }
+    end32(state, data.len, data, pos)
+}
+
+const Q1: u64 = 11400714785074694791
+
+const Q2: u64 = 14029467366897019727
+
+const Q3: u64 = 1609587929392839161
+
+const Q4: u64 = 9650029242287828579
+
+const Q5: u64 = 2870177450012600261
+
+fn wide(data: Bytes, pos: i64) -> u64 {
+    match bytes::read_u64_le(data, pos) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn lane64(acc: u64, lane: u64) -> u64 {
+    (acc +% lane *% Q2).rotate_left(31) *% Q1
+}
+
+fn merge64(acc: u64, lane: u64) -> u64 {
+    (acc ^ lane64(0, lane)) *% Q1 +% Q4
+}
+
+pub fn hash64(data: Bytes, seed: u64) -> u64 {
+    let mut pos = 0
+    let mut value = seed +% Q5
+    if data.len >= 32 {
+        let mut a = seed +% Q1 +% Q2
+        let mut b = seed +% Q2
+        let mut c = seed
+        let mut d = seed -% Q1
+        while data.len - pos >= 32 {
+            a = lane64(a, wide(data, pos))
+            b = lane64(b, wide(data, pos + 8))
+            c = lane64(c, wide(data, pos + 16))
+            d = lane64(d, wide(data, pos + 24))
+            pos += 32
+        }
+        value = a.rotate_left(1) +% b.rotate_left(7) +% c.rotate_left(12) +% d.rotate_left(18)
+        value = merge64(merge64(merge64(merge64(value, a), b), c), d)
+    }
+    value = value +% (data.len as u64)
+    while data.len - pos >= 8 {
+        value = (value ^ lane64(0, wide(data, pos))).rotate_left(27) *% Q1 +% Q4
+        pos += 8
+    }
+    if data.len - pos >= 4 {
+        value = (value ^ ((word(data, pos) as u64) *% Q1)).rotate_left(23) *% Q2 +% Q3
+        pos += 4
+    }
+    while pos < data.len {
+        value = (value ^ ((core::octet(data, pos) as u64) *% Q5)).rotate_left(11) *% Q1
+        pos += 1
+    }
+    value = (value ^ (value >> 33)) *% Q2
+    value = (value ^ (value >> 29)) *% Q3
+    value ^ (value >> 32)
+}

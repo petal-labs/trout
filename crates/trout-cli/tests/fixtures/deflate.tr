@@ -1,0 +1,216 @@
+use std::compress::deflate
+
+use std::encoding
+
+use std::io
+
+// RFC 1951 stored and fixed encodings of the same five bytes.
+@sim_test
+fn reference_streams() {
+    pool short = StackPool::fixed(37393)
+    assert_eq(deflate::decoder_workspace_bytes(), 37394)
+    assert(match deflate::decoder_state(mut short, 2, 5) {
+        Err(PoolFull) => true,
+        _ => false,
+    })
+    assert_eq(short.remaining(), 37393)
+    pool p = StackPool::fixed(512)
+    let vectors: Slice[Str] = ["010500faff68656c6c6f", "cb48cdc9c90700", "789ccb48cdc9c90700062c0215", "1f8b08000000000000ffcb48cdc9c9070086a6103605000000"]
+    let mut dest = match Bytes::try_alloc(mut p, 5, 77) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    for i in 0..4 {
+        let text = match core::get(vectors, i) {
+            Some(v) => v,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        let input = match encoding::hex_decode(mut p, text) {
+            Ok(v) => v,
+            Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        let kind = if i < 2 {
+            2
+        } else {
+            i + 1
+        }
+        assert_eq(deflate::decode(kind, input, mut dest, true, 4), -3)
+        assert_eq(deflate::decode(kind, input, mut dest, false, 5), 5)
+        for j in 0..5 {
+            assert_eq(core::octet(dest, j), core::octet("hello", j))
+        }
+    }
+}
+
+// Exercise replayable measurement, retry after a short destination, and a
+// separate empty finish. The reference program also calls this byte by byte.
+fn stream(mode: i64, kind: i64, limit: i64, chunk: i64, data: Bytes) -> i64 ! IO {
+    pool state_pool = StackPool::fixed(37394)
+    let mut enc = deflate::encoder_state(kind)
+    let mut decoder = match deflate::decoder_state(mut state_pool, kind, limit) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    assert_eq(state_pool.remaining(), 0)
+    pool scratch = StackPool::fixed(180100)
+    let mut dest = match Bytes::try_alloc(mut scratch, 180000, 0) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    let mut status = match Bytes::try_alloc(mut scratch, 1, 77) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    let mut pos = 0
+    let mut written = 0
+    while true {
+        let finish = pos == data.len
+        let n = if data.len - pos < chunk {
+            data.len - pos
+        } else {
+            chunk
+        }
+        let input = match core::view(data, pos, pos + n) {
+            Some(v) => v,
+            None => return 1,
+        }
+        let want = if mode == 2 {
+            deflate::encode_step(mut enc, input, mut status, true, finish)
+        } else {
+            deflate::decode_step(mut decoder, input, mut status, true, finish)
+        }
+        if core::octet(status, 0) != 77 {
+            return 2
+        }
+        if want < 0 {
+            status[0] = (0 - want) as u8
+            let _ = io::stdout(status)
+            return 0
+        }
+        if want > dest.len - written {
+            return 1
+        }
+        if want > 0 && pos == 0 {
+            let mut short = match core::view(dest, written, written + want - 1) {
+                Some(v) => v,
+                None => return 1,
+            }
+            let failed = if mode == 2 {
+                deflate::encode_step(mut enc, input, mut short, false, finish)
+            } else {
+                deflate::decode_step(mut decoder, input, mut short, false, finish)
+            }
+            assert_eq(failed, -4)
+        }
+        let mut dst = match core::view(dest, written, written + want) {
+            Some(v) => v,
+            None => return 1,
+        }
+        let got = if mode == 2 {
+            deflate::encode_step(mut enc, input, mut dst, false, finish)
+        } else {
+            deflate::decode_step(mut decoder, input, mut dst, false, finish)
+        }
+        if got != want {
+            return 3
+        }
+        written += want
+        pos += n
+        if finish {
+            let closed = if mode == 2 {
+                deflate::encode_step(mut enc, input, mut status, true, true)
+            } else {
+                deflate::decode_step(mut decoder, input, mut status, true, true)
+            }
+            assert_eq(closed, -6)
+            break
+        }
+    }
+    let result = match core::view(dest, 0, written) {
+        Some(v) => v,
+        None => return 1,
+    }
+    status[0] = 0
+    let _ = io::stdout(status)
+    let _ = io::stdout(result)
+    0
+}
+
+// The native interoperability client reads one request and prefixes its result
+// with an error byte. The four little-endian bytes after the mode carry the limit.
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(400000)
+    let packet = match io::stdin(mut p, 150000) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    if packet.len < 6 {
+        return 1
+    }
+    let mode = core::octet(packet, 0)
+    let kind = core::octet(packet, 1)
+    let mut limit = 0
+    for j in 0..4 {
+        limit += core::octet(packet, 2 + j) << (j * 8)
+    }
+    if mode == 2 || mode == 3 {
+        if packet.len < 8 {
+            return 1
+        }
+        let chunk = core::octet(packet, 6) + core::octet(packet, 7) * 256
+        if chunk == 0 {
+            return 1
+        }
+        let packed = match core::view(packet, 8, packet.len) {
+            Some(v) => v,
+            None => return 1,
+        }
+        return stream(mode, kind, limit, chunk, packed)
+    }
+    let data = match core::view(packet, 6, packet.len) {
+        Some(v) => v,
+        None => return 1,
+    }
+    let mut status = match Bytes::try_alloc(mut p, 1, 77) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let len = if mode == 0 {
+        deflate::encode(kind, data, mut status, true)
+    } else {
+        deflate::decode(kind, data, mut status, true, limit)
+    }
+    if core::octet(status, 0) != 77 {
+        return 2
+    }
+    if len < 0 {
+        status[0] = (0 - len) as u8
+        let _ = io::stdout(status)
+        return 0
+    }
+    let mut dst = match Bytes::try_alloc(mut p, len, 0) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let written = if mode == 0 {
+        deflate::encode(kind, data, mut dst, false)
+    } else {
+        deflate::decode(kind, data, mut dst, false, limit)
+    }
+    if written != len {
+        return 3
+    }
+    status[0] = 0
+    let _ = io::stdout(status)
+    let _ = io::stdout(dst)
+    0
+}

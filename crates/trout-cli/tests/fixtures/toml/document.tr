@@ -1,0 +1,263 @@
+use std::toml
+
+fn text_value(mut p: @stack, v: toml::Value) -> Option[Str] @p ! Alloc(p) {
+    match v.as_str(mut p) {
+        Ok(s) => s,
+        Err(_) => None,
+    }
+}
+
+fn int_at(doc: toml::Document, path: Str) -> Option[i64] {
+    let v = doc.get(path)?
+    v.as_i64()
+}
+
+fn float_at(doc: toml::Document, path: Str) -> Option[f64] {
+    let v = doc.get(path)?
+    v.as_f64()
+}
+
+fn nested_id(a: toml::Value, index: i64) -> Option[i64] {
+    let entry = a.child(index)?
+    let inner = entry.field("nested")?
+    let v = inner.field("v")?
+    v.as_i64()
+}
+
+fn examples(mut p: @stack, doc: toml::Document) -> Option[bool] ! Alloc(p) {
+    if int_at(doc, "low")? != i64::MIN || int_at(doc, "high")? != i64::MAX {
+        return Some(false)
+    }
+    if int_at(doc, "hex")? != 255 || int_at(doc, "oct")? != 63 || int_at(doc, "bin")? != 10 {
+        return Some(false)
+    }
+    if core::bits(float_at(doc, "tiny")?) != i64::MIN || core::bits(float_at(doc, "large")?) != 9218868437227405312 {
+        return Some(false)
+    }
+    if core::bits(float_at(doc, "nan")?) != -2251799813685248 || core::bits(float_at(doc, "special")?) != -4503599627370496 {
+        return Some(false)
+    }
+    let flag = doc.get("flag")?
+    if float_at(doc, "decimal")? != 12.375 || flag.as_bool()? {
+        return Some(false)
+    }
+    let when = doc.get("when")?
+    let dt = when.as_datetime()?
+    if dt.date.year != 1979 || dt.date.month != 5 || dt.time.nanos != 123456789 || dt.offset_secs != -25200 {
+        return Some(false)
+    }
+    let local = doc.get("local.when")?
+    let local_dt = local.as_datetime()?
+    let clock = doc.get("local.time")?
+    let t = clock.as_time()?
+    let leap = doc.get("local.leap")?
+    let leap_time = leap.as_time()?
+    if leap_time.second != 60 {
+        return Some(false)
+    }
+    let day = doc.get("local.date")?
+    let d = day.as_date()?
+    if local.kind() != toml::Kind::LocalDateTime || local_dt.time.hour != 8 || t.nanos != 100000000 || d.day != 29 {
+        return Some(false)
+    }
+    let root = doc.root()
+    let package = root.field("package")?
+    let title = text_value(mut p, package.field("dotted.name")?)?
+    let dotted = text_value(mut p, doc.get("package.'dotted.name'")?)?
+    if !title.eq("α🐟\n") || !dotted.eq(title) {
+        return Some(false)
+    }
+    let multi = text_value(mut p, doc.get("package.multiline")?)?
+    if !multi.eq("net work\nnext") {
+        return Some(false)
+    }
+    let entries = doc.get("entry")?
+    if entries.kind() != toml::Kind::Array || entries.len() != 2 {
+        return Some(false)
+    }
+    if nested_id(entries, 0)? != 4 || nested_id(entries, 1)? != 5 {
+        return Some(false)
+    }
+    let last = entries.child(1)?
+    let flags = last.field("flags")?
+    let pair = flags.child(1)?
+    let note = text_value(mut p, pair.field("note")?)?
+    if !note.eq("last") {
+        return Some(false)
+    }
+    let first = root.child(0)?
+    let key = match first.key(mut p) {
+        Ok(s) => s,
+        Err(_) => return None,
+    }
+    Some(key.eq("low"))
+}
+
+fn invalid(mut p: @stack, s: Str) -> bool ! Alloc(p) {
+    match toml::parse(mut p, s) {
+        Err(_) => true,
+        Ok(_) => false,
+    }
+}
+
+fn limits() -> i64 {
+    let s = "x=1"
+    pool short = StackPool::fixed(201)
+    if match toml::parse(mut short, s) {
+        Err(e) => e.kind != toml::ErrorKind::TomlPoolFull,
+        Ok(_) => true,
+    } {
+        return 10
+    }
+    if short.remaining() != 201 {
+        return 11
+    }
+    pool exact = StackPool::fixed(202)
+    let doc = match toml::parse(mut exact, s) {
+        Ok(d) => d,
+        Err(_) => return 12,
+    }
+    if exact.remaining() != 0 || match toml::parse_budget(s) {
+        Ok(n) => n != 202,
+        Err(_) => true,
+    } {
+        return 13
+    }
+    pool output_short = StackPool::fixed(23)
+    if match toml::serialize(mut output_short, doc) {
+        Ok(_) => true,
+        Err(_) => false,
+    } {
+        return 14
+    }
+    if output_short.remaining() != 23 {
+        return 15
+    }
+    pool output_exact = StackPool::fixed(24)
+    let canon = match toml::serialize(mut output_exact, doc) {
+        Ok(v) => v,
+        Err(_) => return 16,
+    }
+    if !canon.eq("\"x\" = 1\n") || output_exact.remaining() != 0 {
+        return 17
+    }
+    pool narrow = StackPool::fixed(23)
+    let mut small_writer = match toml::writer(mut narrow, 7) {
+        Ok(v) => v,
+        Err(_) => return 34,
+    }
+    if small_writer.write_document(doc) || small_writer.written() != 0 || small_writer.remaining() != 7 {
+        return 35
+    }
+    pool writer_pool = StackPool::fixed(31)
+    let mut writer = match toml::writer(mut writer_pool, 15) {
+        Ok(v) => v,
+        Err(_) => return 18,
+    }
+    if !writer.write_document(doc) || writer.write_document(doc) || writer.written() != 8 || writer.remaining() != 7 {
+        return 19
+    }
+    pool copies = StackPool::fixed(48)
+    let snapshot = match writer.finish(mut copies) {
+        Ok(v) => v,
+        Err(_) => return 20,
+    }
+    writer.clear()
+    if writer.written() != 0 || !writer.write_document(doc) || !snapshot.eq(canon) {
+        return 21
+    }
+    0
+}
+
+fn main() -> i64 {
+    let boundary = limits()
+    if boundary != 0 {
+        return boundary
+    }
+    pool p = StackPool::fixed(32768)
+    let src = "low=-9_223_372_036_854_775_808\nhigh=9_223_372_036_854_775_807\nhex=0xF_F\noct=0o7_7\nbin=0b1_010\ntiny=-1e-1_000\nlarge=1e1_000\nnan=-nan\nspecial=-inf\ndecimal=1_2.3_75\nflag=false\nwhen=1979-05-27 00:32:00.123456789765-07:00\nlocal.when=2001-01-02t08:11:12\nlocal.date=2000-02-29\nlocal.time=02:00:01.1\nlocal.leap=23:59:60\n[package]\n'dotted.name'=\"α\\U0001F41F\\n\"\nmultiline=\"\"\"\nnet \\\n  work\nnext\"\"\"\n[[entry]]\n[entry.nested]\nv=4\n[[entry]]\nflags=[false, {note='last'}]\n[entry.nested]\nv=5\n"
+    let doc = match toml::parse(mut p, src) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    if !match examples(mut p, doc) {
+        Some(ok) => ok,
+        None => false,
+    } {
+        return 2
+    }
+    let out = match toml::serialize(mut p, doc) {
+        Ok(v) => v,
+        Err(_) => return 3,
+    }
+    let other = match toml::parse(mut p, out) {
+        Ok(v) => v,
+        Err(_) => return 4,
+    }
+    if !match examples(mut p, other) {
+        Some(ok) => ok,
+        None => false,
+    } {
+        return 5
+    }
+    if !match toml::serialize(mut p, other) {
+        Ok(v) => v.eq(out),
+        Err(_) => false,
+    } {
+        return 6
+    }
+    let dup = match toml::parse(mut p, "\"é\" = 1\r\n\"\\u00e9\"=2") {
+        Err(e) => e,
+        Ok(_) => return 22,
+    }
+    if dup.kind != toml::ErrorKind::DuplicateKey || dup.offset != 10 || dup.line != 2 || dup.column != 1 {
+        return 23
+    }
+    let loc = match toml::parse(mut p, "\"é\" = ?") {
+        Err(e) => e,
+        Ok(_) => return 24,
+    }
+    if loc.kind != toml::ErrorKind::InvalidValue || loc.offset != 7 || loc.line != 1 || loc.column != 7 {
+        return 25
+    }
+    let prior = match doc.get("high") {
+        Some(v) => v,
+        None => return 30,
+    }
+    if match toml::parse(mut p, "[keep]\n[keep]") {
+        Err(e) => e.kind != toml::ErrorKind::TableRedefined,
+        Ok(_) => true,
+    } {
+        return 31
+    }
+    if match prior.as_i64() {
+        Some(v) => v != i64::MAX,
+        None => true,
+    } {
+        return 32
+    }
+    if !match examples(mut p, doc) {
+        Some(ok) => ok,
+        None => false,
+    } {
+        return 33
+    }
+    let bad: Slice[Str] = ["n=1_\n", "n=1.0e", "x={a=1,}", "x='line\nbreak'", "n=0x8000000000000000", "n=-9223372036854775809", "n=1900-02-29", "x={a=1}\nx.b=2", "[a]\n[a]", "[[x]]\n[x]", "a.b=2\n[a]", "x=00:00:61", "v=1985-06-02T24:00:00Z"]
+    for i in 0..bad.len {
+        let s = match core::get(bad, i) {
+            Some(v) => v,
+            None => return 26,
+        }
+        if !invalid(mut p, s) {
+            return 27
+        }
+    }
+    let deep = match toml::parse(mut p, "x=[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]") {
+        Err(e) => e,
+        Ok(_) => return 28,
+    }
+    if deep.kind != toml::ErrorKind::MaxDepthExceeded {
+        return 29
+    }
+    0
+}

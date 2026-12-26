@@ -20,6 +20,8 @@ pub fn linear_handle(name: &str) -> bool {
             | "std__crypto__MlDsa65SigningKey"
             | "std__crypto__MlDsa87SigningKey"
             | "std__crypto__SecretBytes"
+            | "std__compress__Encoder"
+            | "std__compress__Decoder"
             | "std__fs__File"
             | "std__fs__Mmap"
             | "std__fs__TempFile"
@@ -68,6 +70,7 @@ struct Check<'a> {
     io_library: bool,
     mapping_library: bool,
     crypto_library: bool,
+    compression_library: bool,
     process_library: bool,
     signal_library: bool,
     thread_library: bool,
@@ -107,6 +110,7 @@ pub(super) fn check(
         scope: None,
         io_library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
         mapping_library: file.bundled_std && module == Some("std::fs"),
+        compression_library: file.bundled_std && module == Some("std::compress"),
         crypto_library: module == Some("std::crypto"),
         process_library: file.bundled_std && module == Some("std::process"),
         thread_library: file.bundled_std && module == Some("std::thread"),
@@ -144,6 +148,15 @@ impl Check<'_> {
         match &e.kind {
             ExprKind::Grouped(inner) | ExprKind::Bracket { target: inner, .. } => {
                 self.process_primitive(inner)
+            }
+            ExprKind::Path(p)
+                if p.display_str().starts_with("core::compression_")
+                    && !self.compression_library =>
+            {
+                self.fail(
+                    e.span,
+                    "compression handles must be accessed through std::compress",
+                )
             }
             ExprKind::Path(p)
                 if p.display_str().starts_with("core::thread_") && !self.thread_library =>
@@ -392,6 +405,7 @@ impl Check<'_> {
             ExprKind::Field { target, .. } => {
                 if self.expr(target, env, false)
                     && !self.io_library
+                    && !self.compression_library
                     && !self.crypto_library
                     && !self.process_library
                 {
@@ -409,6 +423,8 @@ impl Check<'_> {
                 if linear_handle(path.last_ident()) {
                     let authorized = if path.last_ident() == "std__fs__Mmap" {
                         self.mapping_library
+                    } else if path.last_ident().starts_with("std__compress__") {
+                        self.compression_library
                     } else if path.last_ident().starts_with("std__crypto__") {
                         self.crypto_library
                     } else if path.last_ident().starts_with("std__process__") {

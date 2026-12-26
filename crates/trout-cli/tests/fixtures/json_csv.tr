@@ -1,0 +1,779 @@
+use std::json
+
+use std::csv
+
+use std::io
+
+use std::str
+
+fn raw_is(v: json::Value, text: Str) -> bool {
+    let raw: Str = json::raw(v)
+    raw.eq(text)
+}
+
+fn patch_is(mut p: @stack, a: Str, b: Str, expected: Str) -> bool ! Alloc(p) {
+    let t = match json::parse(mut p, a) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let v = match json::parse(mut p, b) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    match json::merge_patch(mut p, t, v) {
+        Ok(x) => raw_is(x, expected),
+        Err(_) => false,
+    }
+}
+
+fn objects() -> i64 {
+    pool p = StackPool::fixed(16384)
+    let s = "{\"foo\":[\"bar\",\"baz\"],\"\":0,\"a/b\":1,\"c%d\":2,\"e^f\":3,\"g|h\":4,\"i\\\\j\":5,\"k\\\"l\":6,\" \":7,\"m~n\":8,\"~1\":9,\"\\u732b\":10}"
+    let v = match json::parse(mut p, s) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let paths: Slice[Str] = ["/", "/a~1b", "/c%d", "/e^f", "/g|h", "/i\\j", "/k\"l", "/ ", "/m~0n", "/~01", "/猫"]
+    for i in 0..paths.len {
+        let path = match core::get(paths, i) {
+            Some(k) => k,
+            None => return 2,
+        }
+        let n = match json::pointer(v, path) {
+            Some(x) => x,
+            None => return 3,
+        }
+        if match json::as_i64(n) {
+            Some(k) => k != i,
+            None => true,
+        } {
+            return 4
+        }
+    }
+    if !match json::pointer(v, "") {
+        Some(n) => raw_is(n, s),
+        None => false,
+    } {
+        return 5
+    }
+    if !match json::pointer(v, "/foo/0") {
+        Some(n) => raw_is(n, "\"bar\""),
+        None => false,
+    } {
+        return 6
+    }
+    let invalid: Slice[Str] = ["no slash", "/foo/-", "/foo/01", "/foo/2", "/foo/18446744073709551617", "/m~2n", "/m~"]
+    for i in 0..invalid.len {
+        let path = match core::get(invalid, i) {
+            Some(k) => k,
+            None => return 7,
+        }
+        if match json::pointer(v, path) {
+            Some(_) => true,
+            None => false,
+        } {
+            return 8
+        }
+    }
+    let dup = match json::parse(mut p, "{\"a\":4,\"\\u0061\":5}") {
+        Ok(v) => v,
+        Err(_) => return 9,
+    }
+    if match json::pointer(dup, "/a") {
+        Some(_) => true,
+        None => false,
+    } {
+        return 10
+    }
+    if !patch_is(mut p, "{\"a\":\"b\"}", "{\"a\":\"c\"}", "{\"a\":\"c\"}") {
+        return 11
+    }
+    if !patch_is(mut p, "{\"a\":\"b\"}", "{\"b\":\"c\"}", "{\"a\":\"b\",\"b\":\"c\"}") {
+        return 12
+    }
+    if !patch_is(mut p, "{\"a\":\"b\"}", "{\"a\":null}", "{}") {
+        return 13
+    }
+    if !patch_is(mut p, "{\"a\":\"b\",\"b\":\"c\"}", "{\"a\":null}", "{\"b\":\"c\"}") {
+        return 14
+    }
+    if !patch_is(mut p, "{\"a\":[\"b\"]}", "{\"a\":\"c\"}", "{\"a\":\"c\"}") {
+        return 15
+    }
+    if !patch_is(mut p, "{\"a\":\"c\"}", "{\"a\":[\"b\"]}", "{\"a\":[\"b\"]}") {
+        return 16
+    }
+    if !patch_is(mut p, "{\"a\":{\"b\":\"c\"}}", "{\"a\":{\"b\":\"d\",\"c\":null}}", "{\"a\":{\"b\":\"d\"}}") {
+        return 17
+    }
+    if !patch_is(mut p, "{\"a\":[{\"b\":\"c\"}]}", "{\"a\":[1]}", "{\"a\":[1]}") {
+        return 18
+    }
+    if !patch_is(mut p, "[\"a\",\"b\"]", "[\"c\",\"d\"]", "[\"c\",\"d\"]") {
+        return 19
+    }
+    if !patch_is(mut p, "{\"a\":\"b\"}", "[\"c\"]", "[\"c\"]") {
+        return 20
+    }
+    if !patch_is(mut p, "{\"a\":\"foo\"}", "null", "null") {
+        return 21
+    }
+    if !patch_is(mut p, "{\"a\":\"foo\"}", "\"bar\"", "\"bar\"") {
+        return 22
+    }
+    if !patch_is(mut p, "{\"e\":null}", "{\"a\":1}", "{\"e\":null,\"a\":1}") {
+        return 23
+    }
+    if !patch_is(mut p, "[1,2]", "{\"a\":\"b\",\"c\":null}", "{\"a\":\"b\"}") {
+        return 24
+    }
+    if !patch_is(mut p, "{}", "{\"a\":{\"bb\":{\"ccc\":null}}}", "{\"a\":{\"bb\":{}}}") {
+        return 25
+    }
+    if !patch_is(mut p, "{\"\\u0061\":1}", "{\"a\":2}", "{\"a\":2}") {
+        return 26
+    }
+    pool empty = StackPool::fixed(0)
+    if !match json::merge_patch(mut empty, v, dup) {
+        Err(json::JsonPoolFull) => true,
+        _ => false,
+    } {
+        return 27
+    }
+    0
+}
+
+fn format_json() -> i64 {
+    pool p = StackPool::fixed(8192)
+    let v = match json::parse(mut p, " {\"a\": [ {}, [ 2, 3 ],  \" x, ]\" ] } ") {
+        Ok(v) => v,
+        Err(_) => return 30,
+    }
+    let expected = "{\n  \"a\": [\n    {},\n    [\n      2,\n      3\n    ],\n    \" x, ]\"\n  ]\n}"
+    if !match json::serialize_pretty(mut p, v, 2) {
+        Ok(s) => s.eq(expected),
+        Err(_) => false,
+    } {
+        return 31
+    }
+    pool tiny = StackPool::fixed(20)
+    if !match json::serialize_pretty(mut tiny, v, 2) {
+        Err(json::JsonPoolFull) => true,
+        _ => false,
+    } || tiny.remaining() != 20 {
+        return 32
+    }
+    let mut w = match json::writer_pretty(mut p, 256, 2) {
+        Ok(w) => w,
+        Err(_) => return 33,
+    }
+    if !w.begin_object() || !w.key("k") || !w.write_raw(v) || !w.key("z") || !w.begin_array() || !w.end_array() || !w.end_object() {
+        return 34
+    }
+    let result = match w.into_str() {
+        Ok(s) => s,
+        Err(_) => return 35,
+    }
+    let r = match json::parse(mut p, result) {
+        Ok(x) => x,
+        Err(_) => return 36,
+    }
+    if !match json::serialize_pretty(mut p, r, 2) {
+        Ok(s) => s.eq(result),
+        Err(_) => false,
+    } {
+        return 37
+    }
+    pool exact = StackPool::fixed(20)
+    let mut small = match json::writer_pretty(mut exact, 4, 2) {
+        Ok(w) => w,
+        Err(_) => return 38,
+    }
+    if !small.begin_array() || small.write_null() || !small.end_array() {
+        return 39
+    }
+    if !match small.into_str() {
+        Ok(s) => s.eq("[]"),
+        Err(_) => false,
+    } || exact.remaining() != 0 {
+        return 40
+    }
+    let mut nums = match json::writer(mut p, 128) {
+        Ok(w) => w,
+        Err(_) => return 41,
+    }
+    if !nums.begin_array() || !json::write_i128(mut nums, i128::MIN) || !nums.write_u128(u128::MAX) || !nums.write_u64(u64::MAX) || !nums.end_array() {
+        return 42
+    }
+    let numtext = match nums.into_str() {
+        Ok(w) => w,
+        Err(_) => return 43,
+    }
+    if !numtext.eq("[-170141183460469231731687303715884105728,340282366920938463463374607431768211455,18446744073709551615]") {
+        return 44
+    }
+    let vals = match json::parse(mut p, numtext) {
+        Ok(v) => v,
+        Err(_) => return 45,
+    }
+    let a = match vals.child(0) {
+        Some(v) => v,
+        None => return 46,
+    }
+    let b = match vals.child(1) {
+        Some(v) => v,
+        None => return 46,
+    }
+    let c = match vals.child(2) {
+        Some(v) => v,
+        None => return 46,
+    }
+    if !match a.as_i128() {
+        Some(x) => x == i128::MIN,
+        None => false,
+    } || !match b.as_u128() {
+        Some(x) => x == u128::MAX,
+        None => false,
+    } || !match c.as_u64() {
+        Some(x) => x == u64::MAX,
+        None => false,
+    } {
+        return 47
+    }
+    if match b.as_i128() {
+        Some(_) => true,
+        None => false,
+    } || match a.as_u64() {
+        Some(_) => true,
+        None => false,
+    } {
+        return 48
+    }
+    0
+}
+
+fn json_lines() -> i64 {
+    pool p = StackPool::fixed(4096)
+    let raw = " \r\n{\"x\":1}\r\n\t\n[2,3]\nnull"
+    let (one, n) = match json::next_value(raw, 0) {
+        Ok(Some(v)) => v,
+        _ => return 50,
+    }
+    let (two, m) = match json::next_value(raw, n) {
+        Ok(Some(v)) => v,
+        _ => return 51,
+    }
+    let (three, k) = match json::next_value(raw, m) {
+        Ok(Some(v)) => v,
+        _ => return 52,
+    }
+    let a: Str = json::raw(one)
+    let b: Str = json::raw(two)
+    if !a.eq("{\"x\":1}") || !b.eq("[2,3]") || !json::is_null(three) || k != raw.len {
+        return 53
+    }
+    if !match json::next_value(raw, k) {
+        Ok(None) => true,
+        _ => false,
+    } {
+        return 54
+    }
+    if !match json::next_value("0\n xx\n", 2) {
+        Err(e) => e.offset == 3 && e.line == 2 && e.column == 2,
+        _ => false,
+    } {
+        return 55
+    }
+    if !match json::parse_with_error(mut p, "{\r\n  \"x\": [0,]}") {
+        Err(e) => e.line == 2 && e.column == 11 && e.offset == 13,
+        _ => false,
+    } {
+        return 56
+    }
+    if !match json::parse_with_error(mut p, "0 42") {
+        Err(e) => match e.kind {
+            json::TrailingData => e.offset == 2,
+            _ => false,
+        },
+        _ => false,
+    } {
+        return 57
+    }
+    if !match json::parse_with_error(mut p, "[1") {
+        Err(e) => match e.kind {
+            json::UnexpectedEnd => e.offset == 2,
+            _ => false,
+        },
+        _ => false,
+    } {
+        return 58
+    }
+    let deep = match str::repeat(mut p, "[", 129) {
+        Ok(s) => s,
+        Err(_) => return 59,
+    }
+    if !match json::parse_with_error(mut p, deep) {
+        Err(e) => match e.kind {
+            json::MaxDepthExceeded => e.offset == 128,
+            _ => false,
+        },
+        _ => false,
+    } {
+        return 60
+    }
+    let input = match Bytes::from_str(mut p, raw) {
+        Ok(b) => b,
+        Err(_) => return 61,
+    }
+    let cursor = io::cursor(input)
+    let mut reader = match io::buf_reader[io::BytesCursor](mut p, move cursor, 2) {
+        Ok(v) => v,
+        Err(_) => return 62,
+    }
+    let mut line = match Bytes::try_alloc(mut p, 8, 0) {
+        Ok(b) => b,
+        Err(_) => return 63,
+    }
+    let all: Slice[Str] = ["{\"x\":1}", "[2,3]", "null"]
+    for i in 0..3 {
+        let exp = match core::get(all, i) {
+            Some(s) => s,
+            None => return 64,
+        }
+        let v = match json::read_next[io::BytesCursor](mut p, mut reader, mut line) {
+            Ok(Some(v)) => v,
+            _ => return 65,
+        }
+        let actual: Str = json::raw(v)
+        if !actual.eq(exp) {
+            return 66
+        }
+    }
+    if !match json::read_next[io::BytesCursor](mut p, mut reader, mut line) {
+        Ok(None) => true,
+        _ => false,
+    } {
+        return 67
+    }
+    0
+}
+
+fn csv_rows() -> i64 {
+    pool p = StackPool::fixed(16384)
+    let mut o = csv::options()
+    o.headers = true
+    o.delimiter = 59 as u8
+    o.quote = 39 as u8
+    o.comment = Some(35 as u8)
+    o.trim = true
+    let s = "# ignored\r\n name ; text ; value \r\n  é ; 'a''b\r\nc\nd';  3   \n# skip\n猫;'';4"
+    let mut r = match csv::reader(mut p, s, o) {
+        Ok(v) => v,
+        Err(_) => return 70,
+    }
+    if r.headers().len != 3 {
+        return 71
+    }
+    let one = match r.next(mut p) {
+        Ok(Some(row)) => row,
+        _ => return 72,
+    }
+    if !match one.field("name") {
+        Some(v) => v.eq("é"),
+        None => false,
+    } || !match one.get(1) {
+        Some(v) => v.eq("a'b\r\nc\nd"),
+        None => false,
+    } || !match one.field("value") {
+        Some(v) => v.eq("3"),
+        None => false,
+    } {
+        return 73
+    }
+    let two = match r.next(mut p) {
+        Ok(Some(row)) => row,
+        _ => return 74,
+    }
+    if !match two.field("text") {
+        Some(v) => v.eq(""),
+        None => false,
+    } || !match r.next(mut p) {
+        Ok(None) => true,
+        _ => false,
+    } {
+        return 75
+    }
+    let cells: Slice[Str] = ["#record", " apple ", "x;y", "it'is"]
+    if !match csv::format_row(mut p, cells, o) {
+        Ok(v) => v.eq("'#record';' apple ';'x;y';'it''is'"),
+        Err(_) => false,
+    } {
+        return 76
+    }
+    let mut strict = match csv::reader(mut p, "a,b\r\n1\n", csv::options()) {
+        Ok(v) => v,
+        Err(_) => return 77,
+    }
+    let _ = strict.next(mut p)
+    if !match strict.next(mut p) {
+        Err(e) => match e.kind {
+            csv::UnequalColumns => e.line == 2 && e.column == 1,
+            _ => false,
+        },
+        _ => false,
+    } {
+        return 78
+    }
+    let mut t = csv::options()
+    t.flexible = true
+    t.delimiter = 9 as u8
+    let mut tsv = match csv::reader(mut p, "a\tb\n1\n", t) {
+        Ok(v) => v,
+        Err(_) => return 79,
+    }
+    let _ = tsv.next(mut p)
+    if !match tsv.next(mut p) {
+        Ok(Some(x)) => x.len() == 1,
+        _ => false,
+    } {
+        return 80
+    }
+    let mut invalid = match csv::reader(mut p, "\"a\nb\"x", csv::options()) {
+        Ok(v) => v,
+        Err(_) => return 81,
+    }
+    if !match invalid.next(mut p) {
+        Err(e) => e.line == 2 && e.column == 3,
+        _ => false,
+    } {
+        return 82
+    }
+    pool short = StackPool::fixed(1)
+    let mut retry = match csv::reader(mut p, "name,\"x\"\"y\"", csv::options()) {
+        Ok(v) => v,
+        Err(_) => return 83,
+    }
+    if !match retry.next(mut short) {
+        Err(e) => match e.kind {
+            csv::CsvPoolFull => true,
+            _ => false,
+        },
+        _ => false,
+    } || short.remaining() != 1 {
+        return 84
+    }
+    if !match retry.next(mut p) {
+        Ok(Some(v)) => v.len() == 2,
+        _ => false,
+    } {
+        return 85
+    }
+    0
+}
+
+fn stream_csv() -> i64 {
+    pool p = StackPool::fixed(8192)
+    let mut o = csv::options()
+    o.headers = true
+    let raw = "id,text\r\n1,\"a\r\nb\"\r\n2,\"c\"\"d\"\n3,overlongfield\n4,ok"
+    let input = match Bytes::from_str(mut p, raw) {
+        Ok(b) => b,
+        Err(_) => return 90,
+    }
+    let cursor = io::cursor(input)
+    let inner = match io::buf_reader[io::BytesCursor](mut p, move cursor, 1) {
+        Ok(v) => v,
+        Err(_) => return 91,
+    }
+    let buf = match Bytes::try_alloc(mut p, 8, 0) {
+        Ok(b) => b,
+        Err(_) => return 92,
+    }
+    let mut r = match csv::stream_reader[io::BytesCursor](mut p, move inner, move buf, o) {
+        Ok(v) => v,
+        Err(_) => return 93,
+    }
+    pool tiny = StackPool::fixed(1)
+    if !match r.next(mut tiny) {
+        Err(e) => match e.kind {
+            csv::CsvPoolFull => true,
+            _ => false,
+        },
+        _ => false,
+    } || tiny.remaining() != 1 {
+        return 94
+    }
+    let a = match r.next(mut p) {
+        Ok(Some(v)) => v,
+        _ => return 95,
+    }
+    let b = match r.next(mut p) {
+        Ok(Some(v)) => v,
+        _ => return 96,
+    }
+    if !match a.field("text") {
+        Some(s) => s.eq("a\r\nb"),
+        None => false,
+    } || !match b.get(1) {
+        Some(s) => s.eq("c\"d"),
+        None => false,
+    } {
+        return 97
+    }
+    if !match r.next(mut p) {
+        Err(e) => match e.kind {
+            csv::RowTooLong => e.line == 5 && e.column == 9,
+            _ => false,
+        },
+        _ => false,
+    } {
+        return 98
+    }
+    let c = match r.next(mut p) {
+        Ok(Some(v)) => v,
+        _ => return 99,
+    }
+    if !match c.field("text") {
+        Some(s) => s.eq("ok"),
+        None => false,
+    } {
+        return 100
+    }
+    let out = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 101,
+    }
+    let sink = io::write_cursor(out)
+    let scratch = match Bytes::try_alloc(mut p, 10, 0) {
+        Ok(b) => b,
+        Err(_) => return 101,
+    }
+    let mut w = match csv::stream_writer[io::BytesCursor](move sink, move scratch, o) {
+        Ok(w) => w,
+        Err(_) => return 102,
+    }
+    let long: Slice[Str] = ["01234567890", "x"]
+    if !match w.write_row(long) {
+        Err(e) => match e.kind {
+            csv::RowTooLong => true,
+            _ => false,
+        },
+        _ => false,
+    } {
+        return 103
+    }
+    let names = r.headers()
+    if !match w.write_row(names) {
+        Ok(9) => true,
+        _ => false,
+    } || !match w.write_row(a.fields()) {
+        Ok(10) => true,
+        _ => false,
+    } || !match w.write_row(b.fields()) {
+        Ok(10) => true,
+        _ => false,
+    } || !match w.flush() {
+        Ok(true) => true,
+        _ => false,
+    } {
+        return 104
+    }
+    let written = w.into_inner().written()
+    if !match Str::from_bytes(mut p, written) {
+        Ok(s) => s.eq("id,text\r\n1,\"a\r\nb\"\r\n2,\"c\"\"d\"\r\n"),
+        Err(_) => false,
+    } {
+        return 105
+    }
+    0
+}
+
+fn grammar_and_depth() -> i64 {
+    pool p = StackPool::fixed(16384)
+    let bad: Slice[Str] = ["", " ", "+1", "01", "-", "1.", "1e-", "NaN", "Infinity", "[0,]", "[,1]", "{\"a\":1,}", "{\"a\" 0}", "{a:0}", "true false", "\"\\uD800\"", "\"\\uDC00\"", "\"\\u12xz\"", "\"a\nb\"", "[false true]"]
+    for i in 0..bad.len {
+        let s = match core::get(bad, i) {
+            Some(t) => t,
+            None => return 110,
+        }
+        if !match json::parse(mut p, s) {
+            Err(json::InvalidJson) => true,
+            _ => false,
+        } {
+            return 111
+        }
+    }
+    let good: Slice[Str] = ["-0", "0.01e-2", "1E+7", " \r\ntrue\t", "\"\\uD834\\uDD1E\"", "{}", "[]", "[null,true,false]"]
+    for i in 0..good.len {
+        let s = match core::get(good, i) {
+            Some(t) => t,
+            None => return 112,
+        }
+        if !match json::parse(mut p, s) {
+            Ok(_) => true,
+            Err(_) => false,
+        } {
+            return 113
+        }
+    }
+    let mut buffer = match Bytes::try_alloc(mut p, 769, 125 as u8) {
+        Ok(b) => b,
+        Err(_) => return 114,
+    }
+    for i in 0..640 {
+        let _ = core::set(mut buffer, i, core::octet("{\"a\":", i % 5) as u8)
+    }
+    let _ = core::set(mut buffer, 640, 49 as u8)
+    let deep = match Bytes::into_str(move buffer) {
+        Ok(s) => s,
+        Err(_) => return 114,
+    }
+    let patch = match json::parse(mut p, deep) {
+        Ok(v) => v,
+        Err(_) => return 115,
+    }
+    let target = match json::parse(mut p, "null") {
+        Ok(v) => v,
+        Err(_) => return 115,
+    }
+    if !match json::merge_patch(mut p, target, patch) {
+        Ok(v) => raw_is(v, deep),
+        Err(_) => false,
+    } {
+        return 116
+    }
+    let overflow = match json::parse(mut p, "340282366920938463463374607431768211456") {
+        Ok(v) => v,
+        Err(_) => return 117,
+    }
+    if match json::as_u128(overflow) {
+        Some(_) => true,
+        None => false,
+    } {
+        return 118
+    }
+    0
+}
+
+struct ShortWrites {
+    inner: io::BytesCursor,
+}
+
+impl io::Write for ShortWrites {
+    pub fn write(mut self, data: Bytes) -> Result[i64, io::IoError] {
+        let n = if data.len < 2 {
+            data.len
+        } else {
+            2
+        }
+        let chunk = match core::view(data, 0, n) {
+            Some(x) => x,
+            None => return Err(io::IoFailed),
+        }
+        self.inner.write(chunk)
+    }
+
+    pub fn flush(mut self) -> Result[bool, io::IoError] {
+        self.inner.flush()
+    }
+}
+
+fn stream_errors() -> i64 {
+    pool p = StackPool::fixed(4096)
+    let src = match Bytes::from_str(mut p, "12345\n0\nx\n") {
+        Ok(b) => b,
+        Err(_) => return 120,
+    }
+    let cursor = io::cursor(src)
+    let mut r = match io::buf_reader[io::BytesCursor](mut p, move cursor, 1) {
+        Ok(v) => v,
+        Err(_) => return 120,
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 2, 0) {
+        Ok(v) => v,
+        Err(_) => return 120,
+    }
+    let before = p.remaining()
+    if !match json::read_next[io::BytesCursor](mut p, mut r, mut buf) {
+        Err(e) => match e.kind {
+            json::ReadFailure => true,
+            _ => false,
+        },
+        _ => false,
+    } || p.remaining() != before {
+        return 121
+    }
+    if !match json::read_next[io::BytesCursor](mut p, mut r, mut buf) {
+        Ok(Some(v)) => raw_is(v, "0"),
+        _ => false,
+    } {
+        return 122
+    }
+    let after = p.remaining()
+    if !match json::read_next[io::BytesCursor](mut p, mut r, mut buf) {
+        Err(e) => match e.kind {
+            json::Syntax => true,
+            _ => false,
+        },
+        _ => false,
+    } || p.remaining() != after {
+        return 123
+    }
+    let dest = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => return 124,
+    }
+    let sink = ShortWrites { inner: io::write_cursor(dest) }
+    let scratch = match Bytes::try_alloc(mut p, 16, 0) {
+        Ok(b) => b,
+        Err(_) => return 124,
+    }
+    let mut w = match csv::stream_writer[ShortWrites](move sink, move scratch, csv::options()) {
+        Ok(w) => w,
+        Err(_) => return 125,
+    }
+    let fields: Slice[Str] = ["a", "x,y"]
+    if !match w.write_row(fields) {
+        Ok(9) => true,
+        _ => false,
+    } {
+        return 126
+    }
+    let output = w.into_inner()
+    let written = output.inner.written()
+    if !match Str::from_bytes(mut p, written) {
+        Ok(s) => s.eq("a,\"x,y\"\r\n"),
+        Err(_) => false,
+    } {
+        return 127
+    }
+    0
+}
+
+pub fn main() -> i64 {
+    let a = objects()
+    if a != 0 {
+        return a
+    }
+    let b = format_json()
+    if b != 0 {
+        return b
+    }
+    let c = json_lines()
+    if c != 0 {
+        return c
+    }
+    let d = csv_rows()
+    if d != 0 {
+        return d
+    }
+    let stream = stream_csv()
+    if stream != 0 {
+        return stream
+    }
+    let grammar = grammar_and_depth()
+    if grammar != 0 {
+        return grammar
+    }
+    stream_errors()
+}

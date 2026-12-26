@@ -1,0 +1,277 @@
+// TOML 1.0 strings and keys. Cursors always point into the original UTF-8 source.
+use std::str as strings
+
+use std::text
+
+pub fn horizontal(s: Str, at: i64) -> i64 {
+    let mut i = at
+    while core::octet(s, i) == 32 || core::octet(s, i) == 9 {
+        i += 1
+    }
+    i
+}
+
+pub fn newline(s: Str, at: i64) -> i64 {
+    let c = core::octet(s, at)
+    if c == 10 {
+        return 1
+    }
+    if c == 13 && core::octet(s, at + 1) == 10 {
+        return 2
+    }
+    0
+}
+
+pub fn control(c: i64) -> bool {
+    (c < 32 && c != 9) || c == 127
+}
+
+pub fn digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn bare(c: i64) -> bool {
+    digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+}
+
+pub fn hex(c: i64) -> i64 {
+    if digit(c) {
+        return c - 48
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    return -1
+}
+
+fn triple(s: Str, at: i64) -> bool {
+    let c = core::octet(s, at)
+    (c == 34 || c == 39) && core::octet(s, at + 1) == c && core::octet(s, at + 2) == c
+}
+
+// A negative next position encodes the first bad byte. A negative scalar
+// with a positive next position denotes a multiline continuation.
+fn escaped(s: Str, slash: i64, multi: bool) -> (i64, i64) {
+    let at = slash + 1
+    let c = core::octet(s, at)
+    if c == 117 || c == 85 {
+        let n = if c == 117 {
+            4
+        } else {
+            8
+        }
+        let mut value = 0
+        for i in 0..n {
+            let d = hex(core::octet(s, at + 1 + i))
+            if d < 0 {
+                return (-1, -1 - (at + 1 + i))
+            }
+            value = value * 16 + d
+        }
+        if value > 1114111 || (value >= 55296 && value <= 57343) {
+            return (-1, -1 - slash)
+        }
+        return (value, at + 1 + n)
+    }
+    let simple = match c {
+        34 => 34,
+        92 => 92,
+        98 => 8,
+        116 => 9,
+        110 => 10,
+        102 => 12,
+        114 => 13,
+        _ => -1,
+    }
+    if simple >= 0 {
+        return (simple, at + 1)
+    }
+    if multi {
+        let first = horizontal(s, at)
+        let n = newline(s, first)
+        if n > 0 {
+            let mut i = first + n
+            while true {
+                i = horizontal(s, i)
+                let width = newline(s, i)
+                if width == 0 {
+                    break
+                }
+                i += width
+            }
+            return (-1, i)
+        }
+    }
+    (-1, -1 - at)
+}
+
+pub fn string_end(s: Str, at: i64, allow_multi: bool) -> i64 {
+    let quote = core::octet(s, at)
+    let multi = allow_multi && triple(s, at)
+    let mut i = at + if multi {
+        3
+    } else {
+        1
+    }
+    while i < s.len {
+        let c = core::octet(s, i)
+        if c == quote {
+            if !multi {
+                return i + 1
+            }
+            let mut n = 1
+            while n < 5 && core::octet(s, i + n) == quote {
+                n += 1
+            }
+            if n >= 3 {
+                return i + n
+            }
+            i += n
+        } else if quote == 34 && c == 92 {
+            let (_, next) = escaped(s, i, multi)
+            if next < 0 {
+                return next
+            }
+            i = next
+        } else if multi && newline(s, i) > 0 {
+            i += newline(s, i)
+        } else {
+            if control(c) {
+                return -1 - i
+            }
+            i += 1
+        }
+    }
+    return -1 - s.len
+}
+
+pub fn key_end(s: Str, at: i64) -> i64 {
+    let c = core::octet(s, at)
+    if c == 34 || c == 39 {
+        return string_end(s, at, false)
+    }
+    let mut i = at
+    while bare(core::octet(s, i)) {
+        i += 1
+    }
+    if i == at {
+        -1 - at
+    } else {
+        i
+    }
+}
+
+pub struct Text {
+    src: Str,
+    at: i64,
+    stop: i64,
+    basic: bool,
+    multi: bool,
+}
+
+pub fn plain(s: Str, lo: i64, hi: i64) -> Text {
+    Text { src: s, at: lo, stop: hi, basic: false, multi: false }
+}
+
+pub fn token(s: Str, lo: i64, hi: i64, allow_multi: bool) -> Text {
+    let c = core::octet(s, lo)
+    if c != 34 && c != 39 {
+        return plain(s, lo, hi)
+    }
+    let multi = allow_multi && triple(s, lo)
+    let width = if multi {
+        3
+    } else {
+        1
+    }
+    let mut at = lo + width
+    if multi {
+        at += newline(s, at)
+    }
+    Text { src: s, at: at, stop: hi - width, basic: c == 34, multi: multi }
+}
+
+impl Text {
+    pub fn next(mut self) -> i64 {
+        while self.at < self.stop {
+            let c = core::octet(self.src, self.at)
+            if self.basic && c == 92 {
+                let (n, pos) = escaped(self.src, self.at, self.multi)
+                if pos < 0 {
+                    self.at = self.stop
+                    return -1
+                }
+                self.at = pos
+                if n >= 0 {
+                    return n
+                }
+            } else if self.multi && c == 13 {
+                self.at += 2
+                return 10
+            } else if c < 128 {
+                self.at += 1
+                return c
+            } else {
+                let (n, pos) = match strings::next_codepoint(self.src, self.at) {
+                    Some(v) => v,
+                    None => return -1,
+                }
+                self.at = pos
+                return n
+            }
+        }
+        return -1
+    }
+}
+
+pub fn equal(left: Text, right: Text) -> bool {
+    let mut a = left
+    let mut b = right
+    while true {
+        let x = a.next()
+        let y = b.next()
+        if x != y {
+            return false
+        }
+        if x < 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn decode(mut p: @stack, raw: Text) -> Result[Str, PoolFull] @p ! Alloc(p) {
+    let mut count = raw
+    let mut length = 0
+    while true {
+        let c = count.next()
+        if c < 0 {
+            break
+        }
+        length += text::utf8_len_scalar(c as u32)
+    }
+    let mut bytes = Bytes::try_alloc(mut p, length, 0)?
+    let mut t = raw
+    let mut pos = 0
+    while true {
+        let c = t.next()
+        if c < 0 {
+            break
+        }
+        let ch = match text::char_from_u32(c as u32) {
+            Some(v) => v,
+            None => return Err(PoolFull),
+        }
+        pos += match text::encode_utf8(ch, mut bytes, pos) {
+            Some(v) => v,
+            None => return Err(PoolFull),
+        }
+    }
+    match Bytes::into_str(move bytes) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(PoolFull),
+    }
+}

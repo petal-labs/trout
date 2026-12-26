@@ -1,0 +1,571 @@
+// LZ4 Block Format and LZ4 Frame Format v1.6.4.
+use std::bytes
+
+use std::hash::xx
+
+fn view(data: Bytes, start: i64, end: i64) -> Bytes {
+    match core::view(data, start, end) {
+        Some(v) => v,
+        None => data,
+    }
+}
+
+fn word(data: Bytes, at: i64) -> u32 {
+    match bytes::read_u32_le(data, at) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+struct Sink @p {
+    data: Bytes,
+    used: i64,
+    measure: bool,
+}
+
+fn put(mut sink: Sink, value: i64) {
+    if !sink.measure {
+        let mut data = sink.data
+        let _ = core::set(mut data, sink.used, value as u8)
+    }
+    sink.used += 1
+}
+
+fn little(mut sink: Sink, value: u32) {
+    for i in 0..4 {
+        put(mut sink, (value >> (8 * i)) as i64)
+    }
+}
+
+fn copy(mut sink: Sink, source: Bytes, start: i64, count: i64) {
+    if !sink.measure {
+        let mut data = sink.data
+        let _ = bytes::copy_into(mut data, sink.used, view(source, start, start + count))
+    }
+    sink.used += count
+}
+
+fn extension(mut sink: Sink, n: i64) {
+    if n < 15 {
+        return
+    }
+    let mut left = n - 15
+    while left >= 255 {
+        put(mut sink, 255)
+        left -= 255
+    }
+    put(mut sink, left)
+}
+
+fn nibble(n: i64) -> i64 {
+    if n < 15 {
+        n
+    } else {
+        15
+    }
+}
+
+fn block(mut sink: Sink, input: Bytes) -> i64 {
+    pool scratch = StackPool::fixed(32800)
+    let mut table = match scratch.try_alloc_slice[i64](4096, -1) {
+        Ok(v) => v,
+        Err(_) => return -4,
+    }
+    let mut pos = 0
+    let mut anchor = 0
+    while input.len - pos >= 12 {
+        let key = word(input, pos)
+        let slot = ((key *% 2654435761) >> 20) as i64
+        let prior = match core::get(table, slot) {
+            Some(v) => v,
+            None => return -6,
+        }
+        let _ = core::set(mut table, slot, pos)
+        if prior < 0 || pos - prior > 65535 || word(input, prior) != key {
+            pos += 1
+        } else {
+            let mut n = 4
+            while n < input.len - pos - 5 && core::octet(input, prior + n) == core::octet(input, pos + n) {
+                n += 1
+            }
+            let literals = pos - anchor
+            put(mut sink, (nibble(literals) << 4) | nibble(n - 4))
+            extension(mut sink, literals)
+            copy(mut sink, input, anchor, literals)
+            put(mut sink, pos - prior)
+            put(mut sink, (pos - prior) >> 8)
+            extension(mut sink, n - 4)
+            pos += n
+            anchor = pos
+        }
+    }
+    let literals = input.len - anchor
+    put(mut sink, nibble(literals) << 4)
+    extension(mut sink, literals)
+    copy(mut sink, input, anchor, literals)
+    sink.used
+}
+
+fn encode_to(kind: i64, input: Bytes, mut out: Bytes, measure: bool) -> i64 {
+    let mut sink = Sink { data: out, used: 0, measure: measure }
+    if kind == 0 {
+        return block(mut sink, input)
+    }
+    little(mut sink, 407708164)
+    // Version 1, independent blocks, content checksum, 64 KiB maximum block.
+    put(mut sink, 100)
+    put(mut sink, 64)
+    put(mut sink, 167)
+    let mut pos = 0
+    while pos < input.len {
+        let n = if input.len - pos > 65536 {
+            65536
+        } else {
+            input.len - pos
+        }
+        let chunk = view(input, pos, pos + n)
+        let mut probe = Sink { data: out, used: 0, measure: true }
+        let coded = block(mut probe, chunk)
+        if coded < 0 {
+            return coded
+        }
+        if coded >= n {
+            little(mut sink, (n as u32) | 2147483648)
+            copy(mut sink, chunk, 0, n)
+        } else {
+            little(mut sink, coded as u32)
+            if measure {
+                sink.used += coded
+            } else {
+                let written = block(mut sink, chunk)
+                if written < 0 {
+                    return written
+                }
+            }
+        }
+        pos += n
+    }
+    little(mut sink, 0)
+    little(mut sink, xx::hash32(input, 0))
+    sink.used
+}
+
+pub fn encode(kind: i64, input: Bytes, mut out: Bytes, measure: bool) -> i64 {
+    if kind != 0 && kind != 1 {
+        return -5
+    }
+    let overhead = if kind == 0 {
+        16 + input.len / 255
+    } else {
+        19 + 4 * (input.len / 65536)
+    }
+    if input.len > i64::MAX - overhead {
+        return -4
+    }
+    // The bound permits a single pass for a generously sized destination.
+    // An exact-size destination can still hold a compressible block.
+    if !measure && out.len < input.len + overhead {
+        let want = encode_to(kind, input, mut out, true)
+        if want < 0 {
+            return want
+        }
+        if want > out.len {
+            return -4
+        }
+    }
+    encode_to(kind, input, mut out, measure)
+}
+
+struct History @p {
+    ring: Bytes,
+    out: Bytes,
+    state: xx::Stripe32,
+    used: i64,
+    frame: i64,
+    base: i64,
+    output_start: i64,
+    checksum: bool,
+    measure: bool,
+}
+
+fn emit(mut h: History, byte: i64) {
+    let pos = (h.used - h.frame) & 65535
+    let mut ring = h.ring
+    let _ = core::set(mut ring, pos, byte as u8)
+    if h.checksum && (pos & 15) == 15 {
+        let mut state = h.state
+        xx::stripe32(mut state, ring, pos - 15)
+        h.state = state
+    }
+    if !h.measure {
+        let mut out = h.out
+        let _ = core::set(mut out, h.used - h.output_start, byte as u8)
+    }
+    h.used += 1
+}
+
+// A negative cursor marks a truncated length extension.
+fn length(data: Bytes, pos: i64, nib: i64) -> (i64, i64) {
+    let mut n = nib
+    let mut at = pos
+    if n == 15 {
+        while at < data.len {
+            let byte = core::octet(data, at)
+            if n > i64::MAX - byte {
+                return (0, -1)
+            }
+            n += byte
+            at += 1
+            if byte < 255 {
+                return (n, at)
+            }
+        }
+        return (0, -1)
+    }
+    (n, at)
+}
+
+fn unpack(mut h: History, data: Bytes, limit: i64, block_max: i64) -> i64 {
+    let start = h.used
+    let mut at = 0
+    let mut last_match = -1
+    while at < data.len {
+        let token = core::octet(data, at)
+        let (n, after) = length(data, at + 1, token >> 4)
+        if after < 0 || n > data.len - after || n > block_max - (h.used - start) {
+            return -1
+        }
+        if n > limit - h.used {
+            return -3
+        }
+        for i in 0..n {
+            emit(mut h, core::octet(data, after + i))
+        }
+        at = after + n
+        if at == data.len {
+            if last_match >= 0 && (n < 5 || h.used - last_match < 12) {
+                return -1
+            }
+            return h.used
+        }
+        if data.len - at < 2 {
+            return -1
+        }
+        let distance = core::octet(data, at) | (core::octet(data, at + 1) << 8)
+        if distance == 0 || distance > h.used - h.base {
+            return -1
+        }
+        let (extra, next) = length(data, at + 2, token & 15)
+        if next < 0 || extra > i64::MAX - 4 {
+            return -1
+        }
+        let count = extra + 4
+        if count > block_max - (h.used - start) {
+            return -1
+        }
+        if count > limit - h.used {
+            return -3
+        }
+        last_match = h.used
+        for i in 0..count {
+            let byte = core::octet(h.ring, (h.used - h.frame - distance) & 65535)
+            emit(mut h, byte)
+        }
+        at = next
+    }
+    return -1
+}
+
+// Between calls the frame cursor retains the history and the position of the
+// next complete wire block. The stream owner supplies input through that position.
+pub struct FrameState @p {
+    ring: Bytes,
+    stripe: xx::Stripe32,
+    total: i64,
+    frame: i64,
+    base: i64,
+    at: i64,
+    skip: i64,
+    block_max: i64,
+    flags: i64,
+    declared: u64,
+    seen: bool,
+}
+
+pub fn frame_state(ring: Bytes) -> FrameState {
+    FrameState { ring: ring, stripe: xx::start32(0), total: 0, frame: 0, base: 0, at: 0, skip: 0, block_max: 0, flags: 0, declared: 0, seen: false }
+}
+
+/// Number of complete wire bytes accepted from the current input buffer.
+pub fn consumed(state: FrameState) -> i64 {
+    state.at
+}
+
+/// The caller discarded the consumed prefix and retained the incomplete suffix.
+pub fn rebase(mut state: FrameState) {
+    state.at = 0
+}
+
+fn header(mut state: FrameState, data: Bytes, limit: i64) -> i64 {
+    let offset = state.at
+    if data.len - offset < 4 {
+        return 0
+    }
+    let magic = word(data, offset)
+    if (magic & 4294967280) == 407710288 {
+        if data.len - offset < 8 {
+            return 0
+        }
+        state.skip = word(data, offset + 4) as i64
+        if state.skip == 0 {
+            state.seen = true
+        }
+        return 8
+    }
+    if magic != 407708164 {
+        return -1
+    }
+    let start = offset + 4
+    if data.len - start < 3 {
+        return 0
+    }
+    let flags = core::octet(data, start)
+    let bd = core::octet(data, start + 1)
+    let size_id = bd >> 4
+    if (flags & 194) != 64 || (bd & 143) != 0 || size_id < 4 || size_id > 7 {
+        return -1
+    }
+    let mut at = start + 2
+    let mut declared: u64 = 0
+    if (flags & 8) != 0 {
+        declared = match bytes::read_u64_le(data, at) {
+            Some(v) => v,
+            None => return 0,
+        }
+        at += 8
+    }
+    let mut dictionary: u32 = 0
+    if (flags & 1) != 0 {
+        if data.len - at < 4 {
+            return 0
+        }
+        dictionary = word(data, at)
+        at += 4
+    }
+    if at >= data.len {
+        return 0
+    }
+    let expected = (xx::hash32(view(data, start, at), 0) >> 8) & 255
+    if core::octet(data, at) != expected as i64 {
+        return -2
+    }
+    if dictionary != 0 {
+        return -5
+    }
+    if declared > ((limit - state.total) as u64) {
+        return -3
+    }
+    state.flags = flags
+    state.declared = declared
+    state.block_max = 65536 << (2 * (size_id - 4))
+    state.frame = state.total
+    state.base = state.total
+    state.stripe = xx::start32(0)
+    at + 1 - offset
+}
+
+fn frame_block(mut state: FrameState, data: Bytes, mut out: Bytes, output_start: i64, measure: bool, limit: i64) -> i64 {
+    if data.len - state.at < 4 {
+        return 0
+    }
+    let field = word(data, state.at)
+    let at = state.at + 4
+    let checksum = (state.flags & 4) != 0
+    if field == 0 {
+        let n = state.total - state.frame
+        if (state.flags & 8) != 0 && state.declared != n as u64 {
+            return -1
+        }
+        if checksum {
+            if data.len - at < 4 {
+                return 0
+            }
+            let sum = xx::end32(state.stripe, n, state.ring, (n & 65535) - n % 16)
+            if word(data, at) != sum {
+                return -2
+            }
+        }
+        state.seen = true
+        state.block_max = 0
+        return if checksum {
+            8
+        } else {
+            4
+        }
+    }
+    let n = (field & 2147483647) as i64
+    if n > state.block_max {
+        return -1
+    }
+    let extra = if (state.flags & 16) != 0 {
+        4
+    } else {
+        0
+    }
+    if data.len - at < n + extra {
+        return 0
+    }
+    let chunk = view(data, at, at + n)
+    if extra != 0 && word(data, at + n) != xx::hash32(chunk, 0) {
+        return -2
+    }
+    let base = if (state.flags & 32) != 0 {
+        state.total
+    } else {
+        state.base
+    }
+    let mut h = History { ring: state.ring, out: out, state: state.stripe, used: state.total, frame: state.frame, base: base, output_start: output_start, checksum: checksum, measure: measure }
+    if field >> 31 == 1 {
+        if n > limit - h.used {
+            return -3
+        }
+        for i in 0..n {
+            emit(mut h, core::octet(chunk, i))
+        }
+    } else {
+        let status = unpack(mut h, chunk, limit, state.block_max)
+        if status < 0 {
+            return status
+        }
+    }
+    state.total = h.used
+    state.stripe = h.state
+    state.base = h.base
+    4 + n + extra
+}
+
+fn frames(mut state: FrameState, data: Bytes, mut out: Bytes, measure: bool, limit: i64, finish: bool) -> i64 {
+    let start = state.total
+    while state.at < data.len {
+        if state.skip > 0 {
+            let available = data.len - state.at
+            let n = if available < state.skip {
+                available
+            } else {
+                state.skip
+            }
+            state.skip -= n
+            state.at += n
+            if state.skip == 0 {
+                state.seen = true
+            }
+            continue
+        }
+        let n = if state.block_max == 0 {
+            header(mut state, data, limit)
+        } else {
+            frame_block(mut state, data, mut out, start, measure, limit)
+        }
+        if n < 0 {
+            return n
+        }
+        if n == 0 {
+            break
+        }
+        state.at += n
+    }
+    if finish && (!state.seen || state.skip != 0 || state.block_max != 0 || state.at != data.len) {
+        return -1
+    }
+    state.total - start
+}
+
+fn measure_frame(state: FrameState, data: Bytes, mut out: Bytes, limit: i64, finish: bool) -> i64 {
+    pool scratch = StackPool::fixed(65552)
+    let mut ring = match Bytes::try_alloc(mut scratch, 65536, 0) {
+        Ok(v) => v,
+        Err(_) => return -4,
+    }
+    let mut trial = state
+    // Previous bytes are needed only for linked blocks or a pending content hash.
+    let used = state.total - state.frame
+    let n = if used >= 65536 {
+        65536
+    } else {
+        used
+    }
+    let _ = bytes::copy_into(mut ring, 0, view(state.ring, 0, n))
+    trial.ring = ring
+    let mut dest = out
+    frames(mut trial, data, mut dest, true, limit, finish)
+}
+
+pub fn frame_step(mut state: FrameState, data: Bytes, mut out: Bytes, measure: bool, limit: i64, finish: bool) -> i64 {
+    if state.ring.len < 65536 {
+        return -4
+    }
+    if limit < state.total {
+        return -3
+    }
+    if state.at > data.len {
+        return -6
+    }
+    let available = data.len - state.at
+    if state.skip > 0 && available <= state.skip {
+        if finish && available < state.skip {
+            return -1
+        }
+        if !measure {
+            state.skip -= available
+            state.at = data.len
+            if state.skip == 0 {
+                state.seen = true
+            }
+        }
+        return 0
+    }
+    // A failed later block can already have overwritten part of the older
+    // history ring. Validate on the private ring before committing any block.
+    let want = measure_frame(state, data, mut out, limit, finish)
+    if measure || want < 0 {
+        return want
+    }
+    if want > out.len {
+        return -4
+    }
+    frames(mut state, data, mut out, false, limit, finish)
+}
+
+fn decode_to(kind: i64, data: Bytes, mut out: Bytes, measure: bool, limit: i64) -> i64 {
+    pool scratch = StackPool::fixed(65552)
+    let ring = match Bytes::try_alloc(mut scratch, 65536, 0) {
+        Ok(v) => v,
+        Err(_) => return -4,
+    }
+    if kind == 1 {
+        let mut state = frame_state(ring)
+        let mut dest = out
+        return frames(mut state, data, mut dest, measure, limit, true)
+    }
+    let mut h = History { ring: ring, out: out, state: xx::start32(0), used: 0, frame: 0, base: 0, output_start: 0, checksum: false, measure: measure }
+    unpack(mut h, data, limit, i64::MAX)
+}
+
+pub fn decode(kind: i64, data: Bytes, mut out: Bytes, measure: bool, limit: i64) -> i64 {
+    if kind != 0 && kind != 1 {
+        return -5
+    }
+    if limit < 0 {
+        return -3
+    }
+    if !measure && out.len < limit {
+        let want = decode_to(kind, data, mut out, true, limit)
+        if want < 0 {
+            return want
+        }
+        if want > out.len {
+            return -4
+        }
+    }
+    decode_to(kind, data, mut out, measure, limit)
+}

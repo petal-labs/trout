@@ -1,0 +1,40 @@
+use std::compress
+
+use std::io
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(650000)
+    let packet = match io::stdin(mut p, 210000) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    if packet.len < 2 {
+        return 1
+    }
+    let format = if core::octet(packet, 0) == 0 {
+        compress::Lz4Block
+    } else if core::octet(packet, 0) == 1 {
+        compress::Lz4Frame
+    } else if core::octet(packet, 0) == 5 {
+        compress::Zstd
+    } else {
+        compress::Brotli
+    }
+    let data = match core::view(packet, 2, packet.len) {
+        Some(v) => v,
+        None => return 1,
+    }
+    let res = if core::octet(packet, 1) == 0 {
+        compress::compress(mut p, format, data)
+    } else {
+        compress::decompress(mut p, format, data, 200000)
+    }
+    match res {
+        Ok(out) => if io::stdout(out) == out.len {
+            0
+        } else {
+            2
+        },
+        Err(_) => 3,
+    }
+}
