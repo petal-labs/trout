@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Effect checking: a call through a spec path (`P::g()`) is now charged the implementing member's effects, and a method call whose receiver type is not known (a closure parameter) is charged the effects and `@unverified` status of every method with that name. Before, both could hide effects such as `! IO` from a pure caller (#91, #92).
 - Added pure-Trout linear-time `std::regex` (`std/regex.tr`) backed by a Thompson NFA / PikeVM bytecode engine with `O(m · n)` worst-case matching guarantees, bounded compilation budgets (`max_program_size`, `max_nesting_depth`), prefix byte acceleration, RE2 / Rust `regex` syntax including Unicode general-category classes (`\p{L}`, `\p{Nd}`, `\p{Zs}`, `\P{...}`) via `std::unicode`, explicit rejection of backreferences/lookaround (`UnsupportedFeature`), pure `is_match` / `find` / `find_from`, pool-owned `find_all`, `captures` (`group`, `group_count`), `replace` / `replace_all` (`$0`, `$1`..`$9`, `${n}`, `$$`), `split`, and single-pass multi-pattern `RegexSet` (`compile_set`, `matches`). (#132)
 - Added bounded one-shot and streaming compression for LZ4 blocks and frames, Deflate, zlib, gzip, Zstandard and Brotli. Added Adler-32, CRC-32C and seeded xxHash32/64 to `std::hash`. (#129)
 - Added JSON pretty printing, JSON Pointer, Merge Patch, NDJSON, wide integer conversion, zero-copy writer finalization and located parse errors. Added RFC 4180 CSV readers and writers and a pool-backed TOML 1.0 document parser and writer. (#130)

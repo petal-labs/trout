@@ -116,7 +116,45 @@ enum CallbackAsyncMode {
     SyncBounded,
     SyncOnly,
 }
-fn expr_suspends(expr: &Expr, sigs: &CallableSigs, async_closure_vars: &BTreeSet<String>) -> bool {
+/// What a call in one file reaches: the typed resolver's method when it found one (the one
+/// method a concrete receiver runs, or a bounded spec's), else the signature `sigs` names.
+#[derive(Clone, Copy)]
+struct Calls<'a> {
+    sigs: &'a CallableSigs,
+    resolved: &'a ResolvedCalls,
+    file_idx: usize,
+}
+
+impl<'a> Calls<'a> {
+    fn resolved_method(&self, call: &Expr) -> Option<&'a crate::checker::ResolvedCall> {
+        self.resolved
+            .get(&(self.file_idx, call.span))
+            .filter(|r| r.method.is_some())
+    }
+
+    /// The signature the call `call` (with callee `callee`) reaches.
+    fn sig(&self, call: &Expr, callee: &Expr) -> Option<&'a FnSig> {
+        match self.resolved_method(call) {
+            Some(r) => r.method.as_ref().map(|m| &m.signature),
+            None => self.sigs.callee(callee),
+        }
+    }
+
+    /// Whether the call `call` (with callee `callee`) reaches an `Async` function.
+    fn is_async(&self, call: &Expr, callee: &Expr) -> bool {
+        match self.resolved_method(call) {
+            Some(r) => {
+                r.effects.iter().any(|e| e == "Async")
+                    || r.method
+                        .as_ref()
+                        .is_some_and(|m| sig_has_async(&m.signature))
+            }
+            None => self.sigs.callee(callee).is_some_and(sig_has_async),
+        }
+    }
+}
+
+fn expr_suspends(expr: &Expr, calls: Calls<'_>, async_closure_vars: &BTreeSet<String>) -> bool {
     let mut found = false;
     visit::expr(expr, &mut |x| {
         if found {
@@ -136,12 +174,12 @@ fn expr_suspends(expr: &Expr, sigs: &CallableSigs, async_closure_vars: &BTreeSet
                 if let Some(n) = name(callee) {
                     if host_effects(&n).contains(&"Async")
                         || async_closure_vars.contains(&n)
-                        || sigs.callee(callee).is_some_and(sig_has_async)
+                        || calls.is_async(x, callee)
                     {
                         found = true;
                         return;
                     }
-                    if let Some(sig) = sigs.callee(callee) {
+                    if let Some(sig) = calls.sig(x, callee) {
                         for (arg, param) in args.iter().zip(&sig.params) {
                             if let Param::Named {
                                 ty:
@@ -152,7 +190,7 @@ fn expr_suspends(expr: &Expr, sigs: &CallableSigs, async_closure_vars: &BTreeSet
                                 ..
                             } = param
                                 && callback_async_mode(sig, effects) == CallbackAsyncMode::Allowed
-                                && arg_is_async_callback(&arg.expr, sigs, async_closure_vars)
+                                && arg_is_async_callback(&arg.expr, calls, async_closure_vars)
                             {
                                 found = true;
                                 return;
@@ -168,11 +206,12 @@ fn expr_suspends(expr: &Expr, sigs: &CallableSigs, async_closure_vars: &BTreeSet
 }
 fn arg_is_async_callback(
     expr: &Expr,
-    sigs: &CallableSigs,
+    calls: Calls<'_>,
     async_closure_vars: &BTreeSet<String>,
 ) -> bool {
+    let sigs = calls.sigs;
     match &expr.kind {
-        ExprKind::Closure { body, .. } => expr_suspends(body, sigs, async_closure_vars),
+        ExprKind::Closure { body, .. } => expr_suspends(body, calls, async_closure_vars),
         ExprKind::Ident(n) => {
             async_closure_vars.contains(n) || sigs.value(expr).is_some_and(sig_has_async)
         }
@@ -180,11 +219,11 @@ fn arg_is_async_callback(
         _ => false,
     }
 }
-fn collect_async_closure_vars(blk: &Block, sigs: &CallableSigs, out: &mut BTreeSet<String>) {
+fn collect_async_closure_vars(blk: &Block, calls: Calls<'_>, out: &mut BTreeSet<String>) {
     for st in &blk.stmts {
         if let StmtKind::Let { pattern, value, .. } = &st.kind
             && let ExprKind::Closure { body, .. } = &value.kind
-            && expr_suspends(body, sigs, out)
+            && expr_suspends(body, calls, out)
             && let Pattern::Ident(n, _) | Pattern::MutIdent(n, _) = pattern
         {
             out.insert(n.clone());
@@ -215,7 +254,10 @@ pub(super) fn check(
         // These contexts have no effect signature, even when their package holds a grant.
         super::declaration_exprs::walk(file, |_| false, false, &mut |owner, e| {
             let call = match &e.kind {
-                ExprKind::Call { callee, .. } => sigs.callee(callee),
+                ExprKind::Call { callee, .. } => resolved_calls
+                    .get(&(file_idx, e.span))
+                    .and_then(|r| r.method.as_ref().map(|m| &m.signature))
+                    .or_else(|| sigs.callee(callee)),
                 _ => sigs.value(e),
             };
             for effect in ["Process", "Thread"] {
@@ -253,8 +295,13 @@ pub(super) fn check(
             if sig_has_async(&f.sig) {
                 allowed.insert("Async");
             }
+            let calls = Calls {
+                sigs,
+                resolved: resolved_calls,
+                file_idx,
+            };
             let mut async_closure_vars = BTreeSet::new();
-            collect_async_closure_vars(&f.body, sigs, &mut async_closure_vars);
+            collect_async_closure_vars(&f.body, calls, &mut async_closure_vars);
 
             let mut report = |code: &'static str, msg: String, span: Span| {
                 out.push(CheckDiagnostic {
@@ -370,7 +417,7 @@ pub(super) fn check(
                                         .filter(|eff| system(eff)),
                                 );
                             }
-                            if arg_is_async_callback(&arg.expr, sigs, &async_closure_vars) {
+                            if arg_is_async_callback(&arg.expr, calls, &async_closure_vars) {
                                 match callback_async_mode(sig, cb_effs) {
                                     CallbackAsyncMode::Allowed => {
                                         required.insert("Async");
