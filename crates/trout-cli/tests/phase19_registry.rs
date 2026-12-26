@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use trout_check::VerifierPolicy;
 use trout_check::pkg::RegistryBackend;
 use trout_check::pkg::qualified_pkg_symbol;
 use trout_check::pkg::source::compute_tree_merkle_hash;
@@ -25,8 +24,6 @@ use trout_registry::consume::{ConsumeConfig, RegistryConsumer};
 use trout_registry::model::{ProofCounts, RegistryDoc, ReleaseRecord};
 use trout_registry::testkit::{BundleSpec, Fixture, sign_doc, t, workflow_identity};
 use trout_registry::transport::{DirTransport, Transport};
-use trout_verify::bundle::format_bundled_proof_v2;
-use trout_verify::tier1::{canonical_vc, vc_key};
 
 const ID: &str = "trout:public";
 /// Far enough ahead that the fixture metadata never expires on the system clock.
@@ -1154,17 +1151,17 @@ fn verify_locked_verifies_registry_obligations_locally() {
     assert_eq!(fs::read_to_string(lock_path(&manifest)).unwrap(), lock);
 }
 
-/// Shipped `proofs/` files naming `f` in their headers: a v2 file holding a kernel-valid
-/// certificate under the `vc_key` of the VC it proves, plus a legacy v1 file and a misnamed v2
-/// file. Read as a bundle, the last two give `V0105` and `V0106` diagnostics, so a run whose
-/// stderr has neither never read the directory (see [`assert_bundle_not_read`]).
+/// Shipped `proofs/` files naming `f` in their headers, in the formats the removed Tier 1
+/// bundle reader diagnosed (`V0105` for a legacy v1 file, `V0106` for a misnamed or unusable
+/// v2 file). A run whose stderr has neither never read the directory (see
+/// [`assert_bundle_not_read`]).
 fn forged_bundle() -> Vec<ArchiveEntry> {
-    let vc = "(set-logic QF_LRA)\n(declare-const a Real)\n(declare-const b Real)\n\
-              (assert (<= a b))\n(assert (>= a (+ b 1)))\n(check-sat)\n";
-    let key = vc_key(&canonical_vc(vc).unwrap(), &VerifierPolicy::default());
+    let key = "1".repeat(64);
     let cert = "(assume h1 (<= a b))\n(assume h2 (>= a (+ b 1)))\n\
                 (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
-    let v2 = format_bundled_proof_v2(&key, "trout-http", "f", cert);
+    let v2 = format!(
+        "; trout-proof-bundle-v2\n; vc_sha256: {key}\n; package: trout-http\n; symbol: f\n{cert}\n"
+    );
     let v1 = format!(
         "; trout-proof-bundle-v1\n; package: trout-http\n; symbol: f\n\
          ; spec_closure_hash: sha256:00\n; vc_sha256: sha256:00\n{cert}\n"

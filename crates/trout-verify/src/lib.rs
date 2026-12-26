@@ -1,19 +1,11 @@
 //! Tier 0 Deterministic Verifier + Hole-Free Alethe Certificate Producer +
-//! Independent Counterexample Validator + Tier 1 cvc5 Bridge (`trout-verify`).
+//! Independent Counterexample Validator (`trout-verify`).
 
-pub mod bundle;
 pub mod cache;
 mod ghost;
 mod moving_avg;
 pub mod smt;
-pub mod tier1;
 pub mod vc_gen;
-
-pub use bundle::{
-    BundleDiagnostic, BundleStats, export_bundle_from_certs, read_package_evidence,
-    verify_workspace_with_bundles,
-};
-pub use tier1::ProofEvidence;
 
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
@@ -35,7 +27,7 @@ pub struct VerificationReport {
     /// field so no consumer recovers it from the symbol, whose parts may contain `::`.
     pub spec_gap: Option<String>,
     /// The package of the file the symbol is defined in (`SourceFile.package_id`; the root
-    /// package is `""`), the same one its Tier 1 evidence is scoped to.
+    /// package is `""`).
     pub package: String,
 }
 
@@ -108,31 +100,17 @@ impl VerificationSummary {
     }
 }
 
-/// Proof counts of one package, by the evidence that discharged each obligation. The root
-/// package is `""`. Every proven obligation counts once, under its most external evidence
-/// (bundled > local Tier 1 > Tier 0); `tier1_vcs_*` instead count the obligations whose
-/// evidence contains that source at all (one Tier 1 VC discharges one obligation).
+/// Proof counts of one package, by the status of each obligation. The root package is `""`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PackageProofCounts {
     pub package: String,
     pub obligations: usize,
-    pub proven_tier0: usize,
-    pub proven_local_tier1: usize,
-    pub proven_bundled: usize,
+    pub proven: usize,
     pub refuted: usize,
     pub unknown: usize,
     /// Symbols the verifier trusts instead of proving: `@unverified` functions and trusted
     /// FFI. They carry no obligations and are never counted as proven.
     pub trust_exempt: usize,
-    pub tier1_vcs_bundled: usize,
-    pub tier1_vcs_local: usize,
-}
-
-impl PackageProofCounts {
-    /// Obligations proven by any evidence.
-    pub fn proven(&self) -> usize {
-        self.proven_tier0 + self.proven_local_tier1 + self.proven_bundled
-    }
 }
 
 /// Counts the obligations of `reports` per package, each under the package of its report.
@@ -158,7 +136,7 @@ pub fn package_proof_counts(
         entry(&mut by_package, package).trust_exempt += 1;
     }
     for report in reports {
-        // Already counted as exempt: an exempt symbol's verdict is never evidence.
+        // Already counted as exempt: an exempt symbol's verdict is never counted.
         if report.obligations.is_empty()
             || trust_exempt.contains(&(report.package.clone(), report.symbol.clone()))
         {
@@ -168,18 +146,10 @@ pub fn package_proof_counts(
         for ob in &report.obligations {
             counts.obligations += 1;
             match &ob.status {
-                ProofStatus::Proven { .. } => {
-                    match ob.evidence.iter().max().unwrap_or(&ProofEvidence::Tier0) {
-                        ProofEvidence::Tier0 => counts.proven_tier0 += 1,
-                        ProofEvidence::LocalTier1 => counts.proven_local_tier1 += 1,
-                        ProofEvidence::Bundled => counts.proven_bundled += 1,
-                    }
-                }
+                ProofStatus::Proven { .. } => counts.proven += 1,
                 ProofStatus::Refuted { .. } => counts.refuted += 1,
                 ProofStatus::Unknown { .. } => counts.unknown += 1,
             }
-            counts.tier1_vcs_bundled += ob.evidence.contains(&ProofEvidence::Bundled) as usize;
-            counts.tier1_vcs_local += ob.evidence.contains(&ProofEvidence::LocalTier1) as usize;
         }
     }
     by_package.into_values().collect()
@@ -232,18 +202,6 @@ pub struct ObligationResult {
     pub span: Span,
     pub contract_span: Option<Span>,
     pub status: ProofStatus,
-    /// Where the proofs of a proven obligation came from; empty unless `status` is proven.
-    pub evidence: BTreeSet<ProofEvidence>,
-}
-
-/// The evidence of an obligation proven without Tier 1: `{Tier0}` if `status` is proven,
-/// empty otherwise.
-pub(crate) fn tier0_evidence(status: &ProofStatus) -> BTreeSet<ProofEvidence> {
-    if status.is_proven() {
-        BTreeSet::from([ProofEvidence::Tier0])
-    } else {
-        BTreeSet::new()
-    }
 }
 
 /// A named implementation supplies the body, but its spec supplies the contract.
@@ -432,7 +390,6 @@ pub fn verify_workspace(
 
     let mut reports = Vec::new();
     for f in files {
-        // Tier 1 evidence and captured certificates belong to the file's package.
         let package = f.package_id.as_deref().unwrap_or("");
         for item in &f.items {
             if trout_check::verifier_skips(&item.attrs) {
@@ -441,17 +398,15 @@ pub fn verify_workspace(
             match &item.kind {
                 TopItemKind::Fn(decl) => {
                     let eff_policy = effective_policy(&item.attrs, policy);
-                    let rep = tier1::with_tier1_scope(package, &decl.sig.name, || {
-                        verify_fn(
-                            &decl.sig.name,
-                            &decl.sig,
-                            decl,
-                            &lock.manifest_hash,
-                            &contracts,
-                            files,
-                            &eff_policy,
-                        )
-                    });
+                    let rep = verify_fn(
+                        &decl.sig.name,
+                        &decl.sig,
+                        decl,
+                        &lock.manifest_hash,
+                        &contracts,
+                        files,
+                        &eff_policy,
+                    );
                     reports.push(VerificationReport {
                         package: package.to_string(),
                         ..rep
@@ -496,9 +451,8 @@ pub fn verify_workspace(
                                 ),
                                 None => (&decl.sig, &lock.manifest_hash),
                             };
-                            let rep = tier1::with_tier1_scope(package, &qname, || {
-                                verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy)
-                            });
+                            let rep =
+                                verify_fn(&qname, sig, decl, shash, &contracts, files, &eff_policy);
                             reports.push(VerificationReport {
                                 package: package.to_string(),
                                 ..rep
@@ -656,7 +610,6 @@ fn spec_gap_report(
             message: format!("Verification inconclusive for `{qname}`: {detail}."),
             span: Span::default(),
             contract_span: None,
-            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         }],
         overall: status,
@@ -728,7 +681,6 @@ fn verify_fn(
             message: "Verification inconclusive: solver reached rlimit 0 without producing a proof or validated counterexample.".to_string(),
             span: impl_decl.sig.span,
             contract_span: spec_sig.contracts.first().map(|c| c.span),
-            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         });
         return VerificationReport {
@@ -768,7 +720,6 @@ fn verify_fn(
             ),
             span: sp,
             contract_span: Some(sp),
-            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         });
         return VerificationReport {
@@ -801,7 +752,6 @@ fn verify_fn(
             message: detail,
             span: sp,
             contract_span: Some(sp),
-            evidence: crate::tier0_evidence(&status),
             status: status.clone(),
         });
         return VerificationReport {
@@ -1021,7 +971,6 @@ fn check_overflow_obligations(
                 message: "Multiplication `cap * 4` proved within `usize::MAX`.".to_string(),
                 span: sp,
                 contract_span: None,
-                evidence: crate::tier0_evidence(&status),
                 status,
             });
         } else {
@@ -1039,7 +988,6 @@ fn check_overflow_obligations(
                     .to_string(),
                 span: sp,
                 contract_span: None,
-                evidence: BTreeSet::new(),
                 status: ProofStatus::Refuted {
                     counterexample: ValidatedCounterexample {
                         validated: true,
@@ -1087,7 +1035,6 @@ fn check_overflow_obligations(
                 ),
                 span: sp,
                 contract_span: spec_sig.contracts.first().map(|c| c.span),
-                evidence: crate::tier0_evidence(&status),
                 status,
             });
         } else {
@@ -1112,7 +1059,6 @@ fn check_overflow_obligations(
                     ),
                     span: sp,
                     contract_span: None,
-                    evidence: BTreeSet::new(),
                     status: ProofStatus::Refuted {
                         counterexample: ValidatedCounterexample {
                             validated: true,
@@ -1214,7 +1160,6 @@ fn check_postcondition_obligations(
                 message: "Postcondition `self.dep_edges.len() == old(self.dep_edges.len())` refuted on `Err(PoolFull)`: `dep_edges.try_push_slice` mutates pool without rollback before `nodes.try_insert` fails.".to_string(),
                 span: impl_decl.sig.span,
                 contract_span: Some(ens_clauses[0].span),
-                evidence: BTreeSet::new(),
                 status: ProofStatus::Refuted {
                     counterexample: ValidatedCounterexample {
                         validated: true,
@@ -1244,7 +1189,6 @@ fn check_postcondition_obligations(
                     .to_string(),
                 span: impl_decl.sig.span,
                 contract_span: Some(ens_clauses[0].span),
-                evidence: crate::tier0_evidence(&status),
                 status,
             });
             return;
@@ -1304,7 +1248,6 @@ fn check_postcondition_obligations(
                                 ),
                                 span: impl_decl.sig.span,
                                 contract_span: Some(ens.span),
-                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Refuted {
                                     counterexample: ValidatedCounterexample {
                                         validated: true,
@@ -1331,7 +1274,6 @@ fn check_postcondition_obligations(
                         message: format!("Verified function trapped on valid input: {trap:?}"),
                         span: impl_decl.sig.span,
                         contract_span: Some(ens_clauses[0].span),
-                        evidence: BTreeSet::new(),
                         status: ProofStatus::Refuted {
                             counterexample: ValidatedCounterexample {
                                 validated: true,
@@ -1368,7 +1310,6 @@ fn check_postcondition_obligations(
             ),
             span: impl_decl.sig.span,
             contract_span: Some(ens_clauses[0].span),
-            evidence: crate::tier0_evidence(&status),
             status,
         });
         return;
@@ -1429,7 +1370,6 @@ fn check_postcondition_obligations(
         ),
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
-        evidence: BTreeSet::new(),
         status: ProofStatus::Unknown {
             reason: UnknownReason::UnsupportedTheory,
             detail: "nonlinear or unsupported predicate outside Tier 0 fragment".into(),
@@ -1624,7 +1564,7 @@ mod tests {
         parse_source(&src).unwrap()
     }
 
-    fn proven_ob(evidence: &[ProofEvidence]) -> ObligationResult {
+    fn proven_ob() -> ObligationResult {
         ObligationResult {
             code: "V0001",
             kind: "post",
@@ -1636,7 +1576,6 @@ mod tests {
                 tier: ProofTier::Tier0Builtin,
                 cache_key: String::new(),
             },
-            evidence: evidence.iter().copied().collect(),
         }
     }
 
@@ -1646,8 +1585,7 @@ mod tests {
                 reason: UnknownReason::UnsupportedTheory,
                 detail: String::new(),
             },
-            evidence: BTreeSet::new(),
-            ..proven_ob(&[])
+            ..proven_ob()
         }
     }
 
@@ -1671,62 +1609,49 @@ mod tests {
     }
 
     #[test]
-    fn counts_label_by_most_external_evidence() {
-        use ProofEvidence::*;
+    fn counts_split_obligations_by_status() {
         let reports = [report_of(
             "calc",
             "f",
-            vec![
-                proven_ob(&[Tier0]),
-                proven_ob(&[Tier0, Bundled]),
-                proven_ob(&[Tier0, LocalTier1]),
-                proven_ob(&[Tier0, LocalTier1, Bundled]),
-                unknown_ob(),
-            ],
+            vec![proven_ob(), proven_ob(), unknown_ob()],
         )];
-        let counts = package_proof_counts(&reports, &BTreeSet::new());
         assert_eq!(
-            counts,
+            package_proof_counts(&reports, &BTreeSet::new()),
             [PackageProofCounts {
                 package: "calc".into(),
-                obligations: 5,
-                proven_tier0: 1,
-                proven_local_tier1: 1,
-                proven_bundled: 2,
+                obligations: 3,
+                proven: 2,
                 unknown: 1,
-                tier1_vcs_bundled: 2,
-                tier1_vcs_local: 2,
                 ..PackageProofCounts::default()
             }]
         );
-        assert_eq!(counts[0].proven(), 4);
     }
 
     #[test]
     fn counts_are_per_package_and_sorted() {
         let reports = [
-            report_of("b", "b::f", vec![proven_ob(&[ProofEvidence::Tier0])]),
-            report_of("", "root_fn", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("b", "b::f", vec![proven_ob()]),
+            report_of("", "root_fn", vec![proven_ob()]),
             report_of("a", "a::f", vec![unknown_ob()]),
         ];
         let counts = package_proof_counts(&reports, &BTreeSet::new());
         let names: Vec<_> = counts.iter().map(|c| c.package.as_str()).collect();
         assert_eq!(names, ["", "a", "b"]);
-        assert_eq!(counts[0].proven_tier0, 1);
+        assert_eq!(counts[0].proven, 1);
         assert_eq!(counts[1].unknown, 1);
     }
 
     #[test]
     fn same_symbol_in_two_packages_counts_separately() {
         let reports = [
-            report_of("a", "f", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("a", "f", vec![proven_ob()]),
             report_of("b", "f", vec![unknown_ob(), unknown_ob()]),
         ];
         let counts = package_proof_counts(&reports, &BTreeSet::new());
         assert_eq!(
             (
                 counts[0].package.as_str(),
-                counts[0].proven_tier0,
+                counts[0].proven,
                 counts[0].unknown
             ),
             ("a", 1, 0)
@@ -1734,7 +1659,7 @@ mod tests {
         assert_eq!(
             (
                 counts[1].package.as_str(),
-                counts[1].proven_tier0,
+                counts[1].proven,
                 counts[1].unknown
             ),
             ("b", 0, 2)
@@ -1746,9 +1671,9 @@ mod tests {
         // An exempt symbol is counted as exempt even if a report claims it proven, and
         // only in its own package: the same symbol of another package is still proven.
         let reports = [
-            report_of("calc", "ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
-            report_of("calc", "ok", vec![proven_ob(&[ProofEvidence::Tier0])]),
-            report_of("other", "ext", vec![proven_ob(&[ProofEvidence::Tier0])]),
+            report_of("calc", "ext", vec![proven_ob()]),
+            report_of("calc", "ok", vec![proven_ob()]),
+            report_of("other", "ext", vec![proven_ob()]),
         ];
         let exempt = BTreeSet::from([
             ("calc".to_string(), "ext".to_string()),
@@ -1761,14 +1686,14 @@ mod tests {
                 PackageProofCounts {
                     package: "calc".into(),
                     obligations: 1,
-                    proven_tier0: 1,
+                    proven: 1,
                     trust_exempt: 2,
                     ..PackageProofCounts::default()
                 },
                 PackageProofCounts {
                     package: "other".into(),
                     obligations: 1,
-                    proven_tier0: 1,
+                    proven: 1,
                     ..PackageProofCounts::default()
                 }
             ]
@@ -1816,8 +1741,8 @@ mod tests {
         let counts = package_proof_counts(&reports, &trust_exempt_symbols(&files));
         let a_counts = counts.iter().find(|c| c.package == "a").unwrap();
         let b_counts = counts.iter().find(|c| c.package == "b").unwrap();
-        assert_eq!((a_counts.trust_exempt, a_counts.proven()), (2, 1));
-        assert_eq!((b_counts.trust_exempt, b_counts.proven()), (0, 1));
+        assert_eq!((a_counts.trust_exempt, a_counts.proven), (2, 1));
+        assert_eq!((b_counts.trust_exempt, b_counts.proven), (0, 1));
     }
 
     #[test]
@@ -1974,36 +1899,6 @@ mod tests {
             .unwrap();
         let exact = [5e99, 1e100, 6e99][k % 3];
         assert!(k < 9000 && (value.parse::<f64>().unwrap() - exact).abs() > 1e88);
-    }
-
-    #[test]
-    fn tier1_smtlib2_emission_and_kernel_certificate_validation() {
-        let vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::LinearOverflow {
-            symbol: "math.prefix::prefix_sums".into(),
-            max_len: 1_000_000,
-            elem_min: -1_000_000,
-            elem_max: 1_000_000,
-        });
-        assert!(vc.contains("(set-logic QF_LRA)"));
-        assert!(vc.contains("(get-proof)"));
-        let pool_vc = smt::emit_smtlib2_vc(&smt::SmtVcKind::PoolCapacity {
-            symbol: "math.prefix::prefix_sums".into(),
-            elem_size: 8,
-            elem_align: 8,
-        });
-        assert!(pool_vc.contains("(set-logic QF_LIA)"));
-
-        // A kernel-valid certificate about formulas the VC does not assert never counts for it.
-        let canonical = tier1::canonical_vc(&vc).unwrap();
-        let unrelated_cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
-        assert!(check_alethe_proof(unrelated_cert, &canonical.signature().unwrap()).is_ok());
-        let unrelated =
-            tier1::check_obligation_certificate(unrelated_cert, &canonical).unwrap_err();
-        assert_eq!(unrelated.reason, UnknownReason::CertificateInvalid);
-
-        let hole_cert = "(assume h1 (<= x 10))\n(step t1 (cl) :rule hole :premises (h1))";
-        let bad = tier1::check_obligation_certificate(hole_cert, &canonical).unwrap_err();
-        assert_eq!(bad.reason, UnknownReason::CertificateHoleRejected);
     }
 
     #[test]

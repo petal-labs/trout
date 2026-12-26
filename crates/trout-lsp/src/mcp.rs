@@ -37,7 +37,7 @@ use trout_kernel::{JsonVal, ProofStatus};
 use trout_runtime::run_canonical_planner_sim;
 use trout_syntax::ast::*;
 use trout_syntax::{SourceFileMap, format_file, parse_source};
-use trout_verify::{VerificationSummary, verify_workspace_with_bundles};
+use trout_verify::{VerificationSummary, verify_workspace};
 
 pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
     while let Some(msg) = read_mcp_message(reader)? {
@@ -212,7 +212,7 @@ fn list_all_tools() -> Vec<JsonVal> {
     );
     let verify = make_tool(
         "trout_verify",
-        "Run deterministic Tier 0/1 verification (including general AST-to-SMT proofs and bundled Alethe certificates) and return 3-valued proven/refuted/unknown verdicts.",
+        "Run deterministic Tier 0 verification (including general AST-to-SMT proofs checked as Alethe certificates by trout-kernel) and return 3-valued proven/refuted/unknown verdicts.",
         verify_props,
         &[],
     );
@@ -863,12 +863,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 db.policy.rlimit = rl as u64;
             }
             let files = db.files();
-            let (reports, _stats, bundle_diagnostics) = verify_workspace_with_bundles(
-                &files,
-                &db.trust_modules,
-                &db.policy,
-                &db.package_roots,
-            );
+            let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
             let summary = VerificationSummary::from_reports(&reports);
             let verified = reports.iter().all(|r| r.overall.is_proven());
             let report_vals: Vec<JsonVal> = reports
@@ -933,26 +928,6 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 JsonVal::Int(summary.total_obligations as i128),
             );
             root.insert("reports".into(), JsonVal::Array(report_vals));
-            root.insert(
-                "bundle_diagnostics".into(),
-                JsonVal::Array(
-                    bundle_diagnostics
-                        .iter()
-                        .map(|d| {
-                            let mut o = BTreeMap::new();
-                            o.insert("severity".into(), JsonVal::Str(d.severity.to_string()));
-                            o.insert("code".into(), JsonVal::Str(d.code.into()));
-                            o.insert("package".into(), JsonVal::Str(d.package.clone()));
-                            o.insert(
-                                "path".into(),
-                                JsonVal::Str(d.path.to_string_lossy().into_owned()),
-                            );
-                            o.insert("message".into(), JsonVal::Str(d.message.clone()));
-                            JsonVal::Object(o)
-                        })
-                        .collect(),
-                ),
-            );
             Ok(JsonVal::Object(root))
         }
         "trout_effects" => {

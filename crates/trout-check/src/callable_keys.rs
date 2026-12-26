@@ -74,7 +74,7 @@ pub fn static_call_path(imp: &ImplDecl, name: &str) -> String {
 /// It is a plain name that a release record can list. Paths may themselves contain `::`,
 /// so a symbol is never parsed back into its parts (a spec gap carries its spec as a
 /// field), and E0319 refuses two members with one symbol. The
-/// verifier, the proof cache, the bundle checker, the trust audit (and so a release
+/// verifier, the proof cache, the trust audit (and so a release
 /// record's `unverified`) and acceptance all name impl members through this function.
 /// Calls are resolved separately: a named call `Spec::name` gets the spec's contract.
 pub fn member_symbol(imp: &ImplDecl, name: &str) -> String {

@@ -153,15 +153,11 @@ You can also place `req` and `ens` directly on a function before its body.
 - Use `inv` for a fact that stays true and `dec` for a value that decreases in a loop.
 - Check for contradictory requirements (V0201) and integer overflow (V0108).
 
-## Check and share proofs
+## Check proofs
 Alethe is a format for recording proof steps. You write the contract.
-Trout looks for a proof and `trout-kernel` checks the steps locally.
-The built-in verifier handles this example. For harder problems you can
-install the optional cvc5 solver with `trout setup cvc5`.
-
-In a package directory, `trout verify --emit-proofs proofs/` exports available
-proofs. When you verify a dependency, Trout checks its .alethe files against
-the local source and rejects invalid or mismatched proofs.
+Trout's built-in verifier looks for a proof and `trout-kernel` checks the
+steps locally. A dependency is verified from its source; any `proofs/`
+folder it ships is ignored.
 
 ## Protect a spec during a refactor
 Save the approved rules once with `trout spec lock budget.tr -o trout.lock.spec`.

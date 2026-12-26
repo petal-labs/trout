@@ -257,18 +257,12 @@ fn scaffold_templates_default_cli_lib_and_async_net_verify_and_test_on_both_back
         }
     }
     let verified_fully = verify_json.status.success();
-    if trout_verify::smt::discover_cvc5().is_some() {
-        assert!(
-            verified_fully && non_proven.is_empty(),
-            "with cvc5 installed, async-net must fully verify; non-proven: {non_proven:?}"
-        );
-    } else if !verified_fully {
-        // Without cvc5 (before std::net::valid_count Tier 0 fix lands), every user symbol must still
-        // prove cleanly; only `std__net__valid_count` may be `unknown`.
+    if !verified_fully {
+        // Every user symbol must prove cleanly; only `std__net__valid_count` may be `unknown`.
         assert_eq!(
             non_proven,
             vec![("std__net__valid_count".to_string(), "unknown".to_string())],
-            "only std__net__valid_count may be unknown without cvc5"
+            "only std__net__valid_count may be unknown"
         );
     }
 
@@ -382,7 +376,7 @@ fn trout_guide_lists_topics_supports_json_and_explains_pool_overhead() {
 }
 
 #[test]
-fn trout_verify_prints_cvc5_hint_on_unknown_only_when_cvc5_absent_and_not_in_json() {
+fn trout_verify_never_prints_a_cvc5_hint_on_unknown() {
     let base = fresh_temp_dir("cvc5_hint");
     let sample = base.join("sample.tr");
     fs::write(
@@ -390,74 +384,39 @@ fn trout_verify_prints_cvc5_hint_on_unknown_only_when_cvc5_absent_and_not_in_jso
         "pub fn clamp(x: i64, lo: i64, hi: i64) -> i64\n  req lo <= hi\n  ens ret >= lo && ret <= hi\n{\n    if x < lo {\n        lo\n    } else if x > hi {\n        hi\n    } else {\n        x\n    }\n}\n",
     )
     .unwrap();
-
-    // 1. Isolate HOME / PATH / TROUT_CVC5 so `discover_cvc5()` is deterministically `None`
-    //    even when `cvc5` is installed at `~/.trout/bin/cvc5` on the host.
-    let system_cvc5_present =
-        Path::new("/opt/homebrew/bin/cvc5").is_file() || Path::new("/usr/local/bin/cvc5").is_file();
-    if !system_cvc5_present {
-        let isolated_home = base.join("empty_home");
-        fs::create_dir_all(&isolated_home).unwrap();
+    let isolated_home = base.join("empty_home");
+    fs::create_dir_all(&isolated_home).unwrap();
+    for json in [false, true] {
+        let mut args = vec!["verify", "--rlimit", "0", "sample.tr"];
+        if json {
+            args.insert(1, "--json");
+        }
         let out = Command::new(trout_bin())
             .current_dir(&base)
             .env("HOME", &isolated_home)
             .env_remove("USERPROFILE")
             .env_remove("TROUT_CVC5")
             .env("PATH", "")
-            .args(["verify", "--rlimit", "0", "sample.tr"])
+            .args(&args)
             .output()
             .unwrap();
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("trout setup cvc5"),
-            "expected `trout setup cvc5` hint on stderr when cvc5 absent, got:\n{stderr}"
-        );
-
-        // In `--json` mode, output remains strict JSON with no extra hint line.
-        let out_json = Command::new(trout_bin())
-            .current_dir(&base)
-            .env("HOME", &isolated_home)
-            .env_remove("USERPROFILE")
-            .env_remove("TROUT_CVC5")
-            .env("PATH", "")
-            .args(["verify", "--rlimit", "0", "--json", "sample.tr"])
-            .output()
-            .unwrap();
-        assert!(!out_json.status.success());
-        let parsed = parse_json(std::str::from_utf8(&out_json.stdout).unwrap()).unwrap();
-        assert_eq!(
-            json_obj_get(&parsed, "verified").and_then(json_bool),
-            Some(false)
-        );
-        assert!(
-            !String::from_utf8_lossy(&out_json.stderr).contains("trout setup cvc5"),
-            "JSON mode must not emit text hint"
-        );
+        assert!(!stderr.contains("cvc5"), "{stderr}");
+        if json {
+            let parsed = parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+            assert_eq!(
+                json_obj_get(&parsed, "verified").and_then(json_bool),
+                Some(false)
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("clamp -> unknown"),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
     }
-
-    // 2. When `TROUT_CVC5` points to an executable cvc5 binary, no setup hint is printed.
-    let stub = base.join("cvc5_stub");
-    fs::write(&stub, "#!/bin/sh\necho 'This is cvc5 version 1.3.2'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&stub, perms).unwrap();
-    }
-    let with_cvc5 = Command::new(trout_bin())
-        .current_dir(&base)
-        .env("TROUT_CVC5", &stub)
-        .args(["verify", "--rlimit", "0", "sample.tr"])
-        .output()
-        .unwrap();
-    assert!(!with_cvc5.status.success());
-    let with_stderr = String::from_utf8_lossy(&with_cvc5.stderr);
-    assert!(
-        !with_stderr.contains("trout setup cvc5"),
-        "must not print setup hint when cvc5 is discovered:\n{with_stderr}"
-    );
 
     let _ = fs::remove_dir_all(&base);
 }

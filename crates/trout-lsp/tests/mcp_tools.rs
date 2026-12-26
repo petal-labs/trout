@@ -197,10 +197,10 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
-/// `trout_verify` reads each dependency's bundle and reports its problems under
+/// `trout_verify` never reads a dependency's `proofs/` folder and reports no
 /// `bundle_diagnostics`, like `trout verify --json`.
 #[test]
-fn mcp_verify_reports_bundle_diagnostics() {
+fn mcp_verify_ignores_dependency_proofs() {
     let dir = std::env::temp_dir().join(format!("trout_mcp_bundle_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("calc/src")).unwrap();
@@ -246,14 +246,9 @@ fn mcp_verify_reports_bundle_diagnostics() {
         json_obj_get(&verify, "verified").and_then(json_bool),
         Some(true)
     );
-    let Some(JsonVal::Array(diags)) = json_obj_get(&verify, "bundle_diagnostics") else {
-        panic!("expected bundle_diagnostics: {verify:?}");
-    };
-    assert_eq!(diags.len(), 1, "{diags:?}");
-    let field = |k| json_obj_get(&diags[0], k).and_then(json_str);
-    assert_eq!(field("severity"), Some("warning"));
-    assert_eq!(field("code"), Some("V0105"));
-    assert_eq!(field("package"), Some("calc"));
-    assert_eq!(field("path"), Some(legacy.to_str().unwrap()));
+    assert!(
+        json_obj_get(&verify, "bundle_diagnostics").is_none(),
+        "{verify:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

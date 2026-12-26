@@ -1,14 +1,12 @@
 //! Regression tests for Tier 0 boolean-linear equivalences, implications,
 //! piecewise boolean returns, call-site predicate propagation, and 3-valued soundness.
 //!
-//! Every proven verdict is explicitly asserted to be `ProofTier::Tier0Builtin` (never Tier 1
-//! `cvc5`).
+//! Every proven verdict is explicitly asserted to be `ProofTier::Tier0Builtin`.
 
 use std::path::PathBuf;
 use trout_check::VerifierPolicy;
 use trout_kernel::{ProofStatus, ProofTier, UnknownReason};
 use trout_syntax::parse_source;
-use trout_verify::vc_gen::extract_monic_smtlib2_vcs;
 use trout_verify::{VerificationReport, verify_workspace};
 
 fn verify_tier0_only(src: &str) -> Vec<VerificationReport> {
@@ -30,7 +28,7 @@ fn assert_proven_tier0(rep: &VerificationReport) {
             );
         }
         other => panic!(
-            "expected `{}` to be Proven(Tier0Builtin) without cvc5, got: {other:?}\nreport={rep:#?}",
+            "expected `{}` to be Proven(Tier0Builtin), got: {other:?}\nreport={rep:#?}",
             rep.symbol
         ),
     }
@@ -158,17 +156,6 @@ pub fn constant_false() -> bool
     assert_eq!(reports.len(), 8);
     for rep in &reports {
         assert_proven_tier0(rep);
-    }
-
-    // Also verify monic SMT-LIB2 extraction works cleanly on boolean-linear functions.
-    let ast = parse_source(src).unwrap();
-    if let trout_syntax::ast::TopItemKind::Fn(decl) = &ast.items[0].kind {
-        let vcs = extract_monic_smtlib2_vcs(&decl.sig, decl)
-            .expect("monic SMT VC extraction for valid_count");
-        assert!(
-            !vcs.is_empty(),
-            "expected non-empty monic VCs for valid_count"
-        );
     }
 }
 

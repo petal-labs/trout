@@ -9,12 +9,9 @@
 //! 3. Concrete back-substitution counterexample synthesis independently validated by executing
 //!    the Trout function's `req`, body, and `ens` on concrete integer inputs (zero spurious
 //!    counterexamples, Spec v0.1 §8.1).
-//! 4. Canonical monic `QF_LRA` SMT-LIB2 VC emission for live `cvc5 1.3.2` -> `Tier1AletheKernel`
-//!    verification.
 
 pub(crate) mod structured;
 
-use crate::tier1::{ProofEvidence, prove_tier1, tier1_available};
 use crate::{Callee, Callees, ObligationResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -174,20 +171,6 @@ impl Rat {
             }
         } else if self.num.is_neg() {
             format!("(- (/ {} {}))", self.num.abs_string(), self.den)
-        } else {
-            format!("(/ {} {})", self.num, self.den)
-        }
-    }
-
-    fn to_smt_real(self) -> String {
-        if self.den == 1 {
-            if self.num.is_neg() {
-                format!("(- {})", self.num.abs_string())
-            } else {
-                self.num.to_string()
-            }
-        } else if self.num.is_neg() {
-            format!("(/ (- {}) {})", self.num.abs_string(), self.den)
         } else {
             format!("(/ {} {})", self.num, self.den)
         }
@@ -1819,7 +1802,6 @@ fn sym_exec_call(
                                     ),
                                     span: call_span,
                                     contract_span: Some(req.span),
-                                    evidence: crate::tier0_evidence(&status),
                                     status,
                                 });
                                 return None;
@@ -1852,7 +1834,6 @@ fn sym_exec_call(
                                 ),
                                 span: call_span,
                                 contract_span: Some(req.span),
-                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Refuted { counterexample: ce },
                             });
                         } else {
@@ -1864,7 +1845,6 @@ fn sym_exec_call(
                                 ),
                                 span: call_span,
                                 contract_span: Some(req.span),
-                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Unknown {
                                     reason: UnknownReason::UnsupportedTheory,
                                     detail: format!(
@@ -1896,7 +1876,6 @@ fn sym_exec_call(
                     message: format!("Precondition of `{callee_name}` at call site: proven."),
                     span: call_span,
                     contract_span: Some(req.span),
-                    evidence: crate::tier0_evidence(&status),
                     status,
                 });
             }
@@ -2849,183 +2828,6 @@ fn emit_and_check_farkas_cert(
     }
 }
 
-/// Emits canonical monic positive-leading-coefficient `QF_LRA` SMT-LIB2 scripts for all
-/// path/postcondition VCs extracted from an arbitrary linear Trout function AST.
-///
-/// Every non-trivial linear inequality is normalized so its first variable in sorted
-/// declaration order has coefficient `+1` (monic), ensuring `cvc5 1.3.2` produces strictly
-/// hole-free Alethe certificates checked by `trout-kernel`!
-pub fn extract_monic_smtlib2_vcs(spec_sig: &FnSig, impl_decl: &FnDecl) -> Option<Vec<String>> {
-    let ens_clauses: Vec<&ContractClause> = spec_sig
-        .contracts
-        .iter()
-        .filter(|c| c.kind == ContractKind::Ens)
-        .collect();
-    if ens_clauses.is_empty() {
-        return None;
-    }
-
-    let sig_env = seed_sig_env(spec_sig)?;
-    let no_callees = Callees::default();
-    let mut req_dnf: Vec<Vec<LinIneq>> = vec![sig_env.type_guards.clone()];
-    for c in &spec_sig.contracts {
-        if c.kind == ContractKind::Req {
-            let bf = lower_bool_form(
-                &c.expr,
-                &sig_env.init_env,
-                &sig_env.init_env,
-                None,
-                &no_callees,
-                0,
-            )?;
-            req_dnf = dnf_and(&req_dnf, &bf.pos)?;
-        }
-    }
-
-    let policy = VerifierPolicy::default();
-    let mut scripts = Vec::new();
-    for r_conj in &req_dnf {
-        let mut ctx = SymExecCtx {
-            qname: &spec_sig.name,
-            spec_sig,
-            impl_decl,
-            sig_env: &sig_env,
-            callees: &no_callees,
-            spec_hash: "",
-            policy: &policy,
-            certify: false,
-            serial: 0,
-            proven_count: 0,
-            last_proven: None,
-            call_obligations: Vec::new(),
-            hard_failure: None,
-            rem_hints: Vec::new(),
-        };
-        let paths = sym_exec_block(
-            &impl_decl.body,
-            vec![SymState {
-                guards: r_conj.clone(),
-                env: sig_env.init_env.clone(),
-                early_return: None,
-            }],
-            &mut ctx,
-        )?;
-        for (p, ret_v) in &paths {
-            for ens in &ens_clauses {
-                let ens_bf = lower_bool_form(
-                    &ens.expr,
-                    &p.env,
-                    &sig_env.init_env,
-                    Some(ret_v),
-                    &no_callees,
-                    0,
-                )?;
-                for n_conj in &ens_bf.neg {
-                    let mut atoms = p.guards.clone();
-                    atoms.extend(n_conj.iter().cloned());
-                    if let Some(smt) = format_monic_qflra_vc(&spec_sig.name, &atoms) {
-                        scripts.push(smt);
-                    }
-                }
-            }
-        }
-    }
-    Some(scripts)
-}
-
-fn format_monic_qflra_vc(symbol: &str, atoms: &[LinIneq]) -> Option<String> {
-    // Collect all variables in deterministic sorted order.
-    let mut vars: BTreeSet<String> = BTreeSet::new();
-    let mut trivial_unsat = false;
-    for a in atoms {
-        if a.lhs.terms.is_empty() {
-            if a.lhs.constant.is_pos() || (a.strict && !a.lhs.constant.is_neg()) {
-                trivial_unsat = true;
-            }
-            continue;
-        }
-        for v in a.lhs.terms.keys() {
-            vars.insert(v.clone());
-        }
-    }
-    if trivial_unsat || vars.is_empty() {
-        return None; // Trivially discharged without calling SMT solver
-    }
-
-    let mut out = format!("; Trout General AST-to-SMT VC ({symbol})\n(set-logic QF_LRA)\n");
-    for v in &vars {
-        out.push_str(&format!("(declare-const {v} Real)\n"));
-    }
-
-    for a in atoms {
-        if a.lhs.terms.is_empty() {
-            continue;
-        }
-        // `lhs <= 0` or `lhs < 0`, where `lhs = sum(c_i * x_i) + k`.
-        // Leading variable is the first entry in BTreeMap (matches sorted declaration order!).
-        let (_, &lead_c) = a.lhs.terms.iter().next()?;
-        // Over integers:
-        // - If lead_c < 0: negate both sides -> `(-lhs_vars) >= k` (if !strict) or `(-lhs_vars) >= k + 1` (if strict).
-        //   Dividing by |lead_c| gives monic `(>= monic_poly rhs)`.
-        // - If lead_c > 0: `lhs_vars <= -k` (if !strict) -> integer `not (lhs_vars >= -k + 1)`;
-        //   `lhs_vars < -k` (if strict) -> `not (lhs_vars >= -k)`.
-        //   Dividing by lead_c gives monic `(not (>= monic_poly rhs))`.
-        if lead_c.is_neg() {
-            let scale = lead_c.neg()?; // > 0
-            let rhs_raw = if a.strict {
-                a.lhs.constant.add(Rat::ONE)?
-            } else {
-                a.lhs.constant
-            };
-            let rhs = rhs_raw.div(scale)?;
-            let mut terms = Vec::new();
-            for (v, &c) in &a.lhs.terms {
-                let mc = c.neg()?.div(scale)?;
-                if mc == Rat::ONE {
-                    terms.push(v.clone());
-                } else {
-                    terms.push(format!("(* {} {v})", mc.to_smt_real()));
-                }
-            }
-            let lhs_s = if terms.len() == 1 {
-                terms[0].clone()
-            } else {
-                format!("(+ {})", terms.join(" "))
-            };
-            out.push_str(&format!("(assert (>= {lhs_s} {}))\n", rhs.to_smt_real()));
-        } else {
-            let scale = lead_c; // > 0
-            let rhs_raw = if a.strict {
-                a.lhs.constant.neg()?
-            } else {
-                a.lhs.constant.neg()?.add(Rat::ONE)?
-            };
-            let rhs = rhs_raw.div(scale)?;
-            let mut terms = Vec::new();
-            for (v, &c) in &a.lhs.terms {
-                let mc = c.div(scale)?;
-                if mc == Rat::ONE {
-                    terms.push(v.clone());
-                } else {
-                    terms.push(format!("(* {} {v})", mc.to_smt_real()));
-                }
-            }
-            let lhs_s = if terms.len() == 1 {
-                terms[0].clone()
-            } else {
-                format!("(+ {})", terms.join(" "))
-            };
-            out.push_str(&format!(
-                "(assert (not (>= {lhs_s} {})))\n",
-                rhs.to_smt_real()
-            ));
-        }
-    }
-
-    out.push_str("(check-sat)\n(get-proof)\n");
-    Some(out)
-}
-
 /// General AST-to-SMT symbolic verifier for arbitrary linear-arithmetic Trout functions
 /// with `req`, `ens`, `old(...)`, `let`, `mut` assignments, struct fields, and `if/else` paths.
 ///
@@ -3101,8 +2903,6 @@ pub(crate) fn verify_general_fn_with_callees(
     };
 
     let mut obligations = Vec::new();
-    // The sources of the postcondition's path VC proofs.
-    let mut evidence = BTreeSet::new();
     let mut all_paths: Vec<(SymState, SymVal)> = Vec::new();
     for r_conj in &req_dnf {
         let Some(paths) = sym_exec_block(
@@ -3155,12 +2955,10 @@ pub(crate) fn verify_general_fn_with_callees(
                                 ),
                                 span: impl_decl.sig.span,
                                 contract_span: Some(ens.span),
-                                evidence: crate::tier0_evidence(&status),
                                 status,
                             });
                             return Some(obligations);
                         }
-                        evidence.insert(ProofEvidence::Tier0);
                         ctx.proven_count += 1;
                         ctx.last_proven = Some(status);
                     }
@@ -3183,44 +2981,11 @@ pub(crate) fn verify_general_fn_with_callees(
                                 ),
                                 span: impl_decl.sig.span,
                                 contract_span: Some(ens.span),
-                                evidence: BTreeSet::new(),
                                 status: ProofStatus::Refuted { counterexample: ce },
                             });
                             return Some(obligations);
                         }
-                        // Rational SAT point had no integer counterexample: escalate the monic
-                        // VC to Tier 1 (bundled evidence or local cvc5), else honest Unknown!
-                        if tier1_available()
-                            && let Some(smt) = format_monic_qflra_vc(qname, &atoms)
-                        {
-                            let (t1, source) = prove_tier1(&smt, spec_hash, policy);
-                            if let Some(source) = source {
-                                evidence.insert(source);
-                                ctx.proven_count += 1;
-                                ctx.last_proven = Some(t1);
-                                continue;
-                            }
-                            if let ProofStatus::Unknown {
-                                reason:
-                                    UnknownReason::CertificateInvalid
-                                    | UnknownReason::CertificateHoleRejected,
-                                ..
-                            } = t1
-                            {
-                                obligations.push(ObligationResult {
-                                    code: "V0402",
-                                    kind: "certificate_check_failed",
-                                    message: format!(
-                                        "Tier 1 certificate failed the obligation check for `{qname}`."
-                                    ),
-                                    span: impl_decl.sig.span,
-                                    contract_span: Some(ens.span),
-                                    evidence: BTreeSet::new(),
-                                    status: t1,
-                                });
-                                return Some(obligations);
-                            }
-                        }
+                        // Rational SAT point had no integer counterexample: honest Unknown.
                         obligations.push(ObligationResult {
                             code: "V0402",
                             kind: "integer_gap_inconclusive",
@@ -3229,7 +2994,6 @@ pub(crate) fn verify_general_fn_with_callees(
                             ),
                             span: impl_decl.sig.span,
                             contract_span: Some(ens.span),
-                            evidence: BTreeSet::new(),
                             status: ProofStatus::Unknown {
                                 reason: UnknownReason::CounterexampleSpurious,
                                 detail: "fractional linear relaxation witness did not validate as an integer counterexample".into(),
@@ -3265,11 +3029,6 @@ pub(crate) fn verify_general_fn_with_callees(
         ),
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
-        evidence: if evidence.is_empty() {
-            crate::tier0_evidence(&st)
-        } else {
-            evidence
-        },
         status: st,
     });
     Some(obligations)
@@ -3494,77 +3253,6 @@ pub fn impossible_order(a: i64, b: i64, c: i64) -> i64
         let r3 = verify_workspace(&[f3], &[], &VerifierPolicy::default());
         assert_eq!(r3[0].obligations[0].code, "V0201");
         assert!(matches!(r3[0].overall, ProofStatus::Refuted { .. }));
-    }
-
-    #[test]
-    fn general_ast_to_smt_live_cvc5_alethe_verification_when_installed() {
-        if !crate::smt::cvc5_available() {
-            return;
-        }
-        let src = r#"
-pub fn clamp(x: i64, lo: i64, hi: i64) -> i64
-  req lo <= hi
-  ens ret >= lo && ret <= hi
-{
-    if x < lo {
-        lo
-    } else if x > hi {
-        hi
-    } else {
-        x
-    }
-}
-
-pub fn reserve_units(avail: i64, qty: i64) -> i64
-  req avail >= 0 && qty >= 1 && qty <= avail
-  ens ret >= 0 && ret < avail
-{
-    let rem = avail - qty
-    rem
-}
-
-pub fn deposit(mut bal: i64, amt: i64) -> i64
-  req bal >= 0 && amt >= 1
-  ens ret == old(bal) + amt
-  ens ret > old(bal)
-{
-    bal += amt
-    bal
-}
-
-pub fn transitive_bound(a: i64, b: i64, c: i64) -> i64
-  req a >= b && b >= c
-  ens ret >= c
-{
-    a
-}
-"#;
-        let file = parse_source(src).unwrap();
-        let mut total_vcs = 0usize;
-        for item in &file.items {
-            if let TopItemKind::Fn(decl) = &item.kind {
-                let vcs = extract_monic_smtlib2_vcs(&decl.sig, decl)
-                    .expect("AST-to-SMT extraction failed");
-                for (i, vc) in vcs.iter().enumerate() {
-                    let (st, _) =
-                        prove_tier1(vc, "sha256:general-ast-ci", &VerifierPolicy::default());
-                    eprintln!("live cvc5 AST VC [{} #{i}] -> {st:?}", decl.sig.name);
-                    assert!(
-                        matches!(
-                            st,
-                            ProofStatus::Proven {
-                                tier: ProofTier::Tier1AletheKernel,
-                                ..
-                            }
-                        ),
-                        "AST-extracted VC `{} #{i}` must verify hole-free via cvc5 -> trout-kernel:\n{vc}\nstatus={st:?}",
-                        decl.sig.name
-                    );
-                    total_vcs += 1;
-                }
-            }
-        }
-        assert!(total_vcs >= 6, "expected >= 6 live AST-extracted SMT VCs");
     }
 
     #[test]

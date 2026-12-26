@@ -225,7 +225,6 @@ impl Engine<'_> {
             message: format!("{}: {}", self.qname, kind.replace('_', " ")),
             span,
             contract_span: Some(span),
-            evidence: crate::tier0_evidence(&status),
             status,
         });
         Some(())
@@ -433,7 +432,6 @@ pub(crate) fn verify<'a>(
             span: decl.sig.span,
             contract_span: None,
             status: unknown("unsupported expression or symbolic path budget exhausted"),
-            evidence: std::collections::BTreeSet::new(),
         });
     }
     Some(engine.obligations)
