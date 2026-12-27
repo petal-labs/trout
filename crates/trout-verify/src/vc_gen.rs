@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
 use trout_kernel::alethe::I256;
 use trout_kernel::{
-    ProofCacheKeyInput, ProofStatus, ProofTier, Signature, UnknownReason, ValidatedCounterexample,
+    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
     check_alethe_proof, compute_proof_cache_key,
 };
 use trout_syntax::ast::*;
@@ -1859,16 +1859,7 @@ fn sym_exec_call(
                 }
             }
             if ctx.certify {
-                let status = req_status.unwrap_or_else(|| {
-                    crate::prove_via_alethe(
-                        "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
-                        &Signature::default(),
-                        &format!("(vc call_req {}->{callee_name} tautology)", ctx.qname),
-                        ctx.spec_hash,
-                        ctx.policy,
-                        ProofTier::Tier0Builtin,
-                    )
-                });
+                let status = req_status.unwrap_or_else(ProofStatus::proven_without_certificate);
                 ctx.last_proven = Some(status.clone());
                 ctx.call_obligations.push(ObligationResult {
                     code: "V0101",
@@ -2816,11 +2807,7 @@ fn emit_and_check_farkas_cert(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(&cert_src, &sig) {
-        Ok(checked) => ProofStatus::Proven {
-            cert_hash: checked.cert_hash,
-            tier: ProofTier::Tier0Builtin,
-            cache_key,
-        },
+        Ok(checked) => ProofStatus::proven(checked.cert_hash, ProofTier::Tier0Builtin, cache_key),
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
@@ -3009,24 +2996,24 @@ pub(crate) fn verify_general_fn_with_callees(
         }
     }
 
-    let st = ctx.last_proven.unwrap_or_else(|| {
-        crate::prove_via_alethe(
-            "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
-            &Signature::default(),
-            &format!("(vc general_post {qname} tautology)"),
-            spec_hash,
-            policy,
-            ProofTier::Tier0Builtin,
-        )
-    });
+    let st = ctx
+        .last_proven
+        .unwrap_or_else(ProofStatus::proven_without_certificate);
     obligations.push(ObligationResult {
         code: "V0104",
         kind: "postcondition_proven",
-        message: format!(
-            "All {} postcondition clause(s) ({} path VC(s)) for `{qname}` proved via exact Farkas certificates checked by trout-kernel.",
-            ens_clauses.len(),
-            ctx.proven_count
-        ),
+        message: if st.cert().is_some() {
+            format!(
+                "All {} postcondition clause(s) ({} path VC(s)) for `{qname}` proved via exact Farkas certificates checked by trout-kernel.",
+                ens_clauses.len(),
+                ctx.proven_count
+            )
+        } else {
+            format!(
+                "All {} postcondition clause(s) for `{qname}` discharged by simplification; no certificate was produced.",
+                ens_clauses.len()
+            )
+        },
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
         status: st,

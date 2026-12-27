@@ -632,11 +632,7 @@ mod tests {
     }
 
     fn proven() -> ProofStatus {
-        ProofStatus::Proven {
-            cert_hash: String::new(),
-            tier: ProofTier::Tier0Builtin,
-            cache_key: String::new(),
-        }
+        ProofStatus::proven("", ProofTier::Tier0Builtin, "")
     }
 
     fn refuted() -> ProofStatus {

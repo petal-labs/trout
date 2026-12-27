@@ -11,7 +11,7 @@ pub use json::JsonVal;
 pub use sha256::{Sha256, sha256_hex, sha256_prefixed};
 pub use sorts::{FunSort, Signature, Sort};
 pub use verdict::{
-    KERNEL_VERSION, ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason,
+    KERNEL_VERSION, ProofCacheKeyInput, ProofCert, ProofStatus, ProofTier, UnknownReason,
     ValidatedCounterexample, compute_proof_cache_key,
 };
 

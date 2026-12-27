@@ -798,18 +798,14 @@ fn verify_fn(
         .find(|o| matches!(o.status, ProofStatus::Unknown { .. }))
     {
         unk.status.clone()
+    } else if obligations.iter().any(|o| o.status.cert().is_none()) {
+        // Every obligation is proven, but at least one carries no certificate (discharged by
+        // simplification alone, or there are none): the report claims no certificate either.
+        ProofStatus::proven_without_certificate()
     } else if let Some(first) = obligations.first() {
         first.status.clone()
     } else {
-        // Pure trivial function with no failing obligations -> generate reflexivity cert via kernel
-        prove_via_alethe(
-            "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
-            &Signature::default(),
-            "(vc trivial)",
-            spec_hash,
-            policy,
-            ProofTier::Tier0Builtin,
-        )
+        ProofStatus::proven_without_certificate()
     };
 
     VerificationReport {
@@ -1402,11 +1398,7 @@ fn prove_via_alethe(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(cert_src, sig) {
-        Ok(checked) => ProofStatus::Proven {
-            cert_hash: checked.cert_hash,
-            tier,
-            cache_key,
-        },
+        Ok(checked) => ProofStatus::proven(checked.cert_hash, tier, cache_key),
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
@@ -1570,11 +1562,7 @@ mod tests {
             message: String::new(),
             span: Span::default(),
             contract_span: None,
-            status: ProofStatus::Proven {
-                cert_hash: String::new(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: String::new(),
-            },
+            status: ProofStatus::proven("", ProofTier::Tier0Builtin, ""),
         }
     }
 
@@ -1596,15 +1584,116 @@ mod tests {
         VerificationReport {
             symbol: symbol.into(),
             spec_closure_hash: String::new(),
-            overall: ProofStatus::Proven {
-                cert_hash: String::new(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: String::new(),
-            },
+            overall: ProofStatus::proven("", ProofTier::Tier0Builtin, ""),
             obligations,
             spec_gap: None,
             package: package.into(),
         }
+    }
+
+    #[test]
+    fn fallback_sites_do_not_build_a_certificate() {
+        // Built at runtime so this test does not match its own source.
+        let needle = format!("(= {} {})", 0, 0);
+        for (name, src) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("vc_gen.rs", include_str!("vc_gen.rs")),
+            ("vc_gen/structured.rs", include_str!("vc_gen/structured.rs")),
+        ] {
+            assert!(
+                !src.contains(&needle),
+                "{name} builds a reflexivity certificate"
+            );
+        }
+    }
+
+    /// Verifies `src` and returns the report for `symbol`.
+    fn report_for(src: &str, symbol: &str) -> VerificationReport {
+        let file = parse_source(src).unwrap();
+        verify_workspace(&[file], &[], &VerifierPolicy::default())
+            .into_iter()
+            .find(|r| r.symbol == symbol)
+            .unwrap_or_else(|| panic!("report for {symbol}"))
+    }
+
+    /// Asserts the report is proven and carries the obligation `code`/`kind`, itself proven
+    /// with no certificate.
+    fn assert_cert_less_obligation(report: &VerificationReport, code: &str, kind: &str) {
+        assert!(report.overall.is_proven());
+        assert!(!report.obligations.is_empty(), "expected an obligation");
+        let ob = report
+            .obligations
+            .iter()
+            .find(|o| o.code == code && o.kind == kind)
+            .unwrap_or_else(|| panic!("expected obligation {code} {kind}"));
+        assert!(ob.status.is_proven());
+        assert!(ob.status.cert().is_none());
+    }
+
+    /// Covers both fallbacks on an infeasible path: the `call_precondition` obligation is the
+    /// `call_req` site, and the `arithmetic_range` obligation is the `empty-disjunction` site.
+    #[test]
+    fn call_on_infeasible_path_is_proven_without_certificate() {
+        let report = report_for(
+            "fn spend(n: i64) -> i64 req n > 0 { n - 1 }\n\
+             fn skipped() -> i64 { if false { spend(0) } else { 0 } }\n",
+            "skipped",
+        );
+        assert_cert_less_obligation(&report, "V0101", "call_precondition");
+        assert_cert_less_obligation(&report, "V0104", "arithmetic_range");
+        assert!(report.overall.cert().is_none());
+    }
+
+    #[test]
+    fn constant_postcondition_is_proven_without_certificate() {
+        let report = report_for("pub fn f() -> bool ens ret == true ens ret { true }\n", "f");
+        assert_cert_less_obligation(&report, "V0104", "postcondition_proven");
+        assert!(report.overall.cert().is_none());
+        let ob = report
+            .obligations
+            .iter()
+            .find(|o| o.kind == "postcondition_proven")
+            .unwrap();
+        assert!(!ob.message.contains("Farkas"));
+        assert!(ob.message.contains("no certificate was produced"));
+    }
+
+    #[test]
+    fn report_without_certificate_when_any_obligation_is_cert_less() {
+        let report = report_for(
+            "fn spend(n: i64) -> i64 req n > 0 { n - 1 }\n\
+             fn g(a: i64) -> i64 req a >= 1 && a <= 100 { let x = a - 1\n\
+             if false { spend(0) } else { x } }\n",
+            "g",
+        );
+        assert!(report.overall.is_proven());
+        assert!(report.obligations.iter().any(|o| o.status.cert().is_none()));
+        assert!(report.obligations.iter().any(|o| o.status.cert().is_some()));
+        assert!(report.overall.cert().is_none());
+    }
+
+    #[test]
+    fn fully_certified_report_keeps_a_certificate() {
+        let report = report_for(
+            "fn nonneg(x: i64) -> i64 req true ens ret >= 0 { if x < 0 { -x } else { x } }\n",
+            "nonneg",
+        );
+        assert!(report.overall.is_proven());
+        assert!(!report.obligations.is_empty());
+        assert!(report.obligations.iter().all(|o| o.status.cert().is_some()));
+        assert!(report.overall.cert().is_some());
+    }
+
+    #[test]
+    fn function_without_contracts_has_no_certificate() {
+        let file = parse_source("pub fn plain(x: i64) -> i64 { x }\n").unwrap();
+        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
+        let report = reports
+            .iter()
+            .find(|r| r.symbol.ends_with("plain"))
+            .expect("report for plain");
+        assert!(report.overall.is_proven());
+        assert!(report.overall.cert().is_none());
     }
 
     #[test]

@@ -2971,14 +2971,13 @@ fn report_to_json(r: &VerificationReport) -> JsonVal {
         JsonVal::Str(r.spec_closure_hash.clone()),
     );
     match &r.overall {
-        ProofStatus::Proven {
-            cert_hash,
-            tier,
-            cache_key,
-        } => {
-            obj.insert("cert_hash".into(), JsonVal::Str(cert_hash.clone()));
-            obj.insert("tier".into(), JsonVal::Str(tier.as_str().into()));
-            obj.insert("cache_key".into(), JsonVal::Str(cache_key.clone()));
+        ProofStatus::Proven { cert: Some(cert) } => {
+            obj.insert("cert_hash".into(), JsonVal::Str(cert.hash.clone()));
+            obj.insert("tier".into(), JsonVal::Str(cert.tier.as_str().into()));
+            obj.insert("cache_key".into(), JsonVal::Str(cert.cache_key.clone()));
+        }
+        ProofStatus::Proven { cert: None } => {
+            obj.insert("tier".into(), JsonVal::Str("none".into()));
         }
         ProofStatus::Refuted { counterexample } => {
             let mut ce = BTreeMap::new();

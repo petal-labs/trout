@@ -881,19 +881,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                         "spec_closure_hash".into(),
                         JsonVal::Str(r.spec_closure_hash.clone()),
                     );
-                    match &r.overall {
-                        ProofStatus::Proven {
-                            cert_hash, tier, ..
-                        } => {
-                            o.insert("tier".into(), JsonVal::Str(tier.as_str().into()));
-                            o.insert("cert_hash".into(), JsonVal::Str(cert_hash.clone()));
-                        }
-                        ProofStatus::Unknown { reason, detail } => {
-                            o.insert("reason".into(), JsonVal::Str(reason.as_str().into()));
-                            o.insert("detail".into(), JsonVal::Str(detail.clone()));
-                        }
-                        ProofStatus::Refuted { .. } => {}
-                    }
+                    insert_overall_fields(&mut o, &r.overall);
                     o.insert(
                         "obligations".into(),
                         JsonVal::Array(
@@ -1047,5 +1035,46 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
             Ok(JsonVal::Array(matches))
         }
         other => Err(format!("unknown trout MCP tool `{other}`")),
+    }
+}
+
+/// Adds the verdict-specific fields of a verify report. A proven verdict without a
+/// certificate reports `tier` as `none` and carries no `cert_hash`.
+fn insert_overall_fields(o: &mut BTreeMap<String, JsonVal>, overall: &ProofStatus) {
+    match overall {
+        ProofStatus::Proven { cert: Some(cert) } => {
+            o.insert("tier".into(), JsonVal::Str(cert.tier.as_str().into()));
+            o.insert("cert_hash".into(), JsonVal::Str(cert.hash.clone()));
+        }
+        ProofStatus::Proven { cert: None } => {
+            o.insert("tier".into(), JsonVal::Str("none".into()));
+        }
+        ProofStatus::Unknown { reason, detail } => {
+            o.insert("reason".into(), JsonVal::Str(reason.as_str().into()));
+            o.insert("detail".into(), JsonVal::Str(detail.clone()));
+        }
+        ProofStatus::Refuted { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod cert_tests {
+    use super::*;
+    use trout_kernel::ProofTier;
+
+    #[test]
+    fn certless_proven_report_has_no_cert_hash_key() {
+        let mut o = BTreeMap::new();
+        insert_overall_fields(&mut o, &ProofStatus::proven_without_certificate());
+        assert!(!o.contains_key("cert_hash"));
+        assert!(matches!(o.get("tier"), Some(JsonVal::Str(t)) if t == "none"));
+    }
+
+    #[test]
+    fn certified_proven_report_keeps_cert_hash_key() {
+        let mut o = BTreeMap::new();
+        let s = ProofStatus::proven("sha256:x", ProofTier::Tier0Builtin, "sha256:k");
+        insert_overall_fields(&mut o, &s);
+        assert!(o.contains_key("cert_hash"));
     }
 }

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use trout_kernel::JsonVal;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -42,6 +43,43 @@ fn cli_verifies_milestone1_prefix_sums_and_returns_proven_json() {
     assert!(stdout.contains("\"verified\": true"));
     assert!(stdout.contains("\"status\": \"proven\""));
     assert!(stdout.contains("\"cert_hash\": \"sha256:"));
+}
+
+#[test]
+fn cli_reports_no_certificate_for_function_without_contracts() {
+    let root = repo_root();
+    let out = Command::new(trout_bin())
+        .args([
+            "verify",
+            root.join("examples/moving_avg/stats.tr").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("failed to execute trout");
+    assert!(out.status.success(), "expected verify success");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json = trout_lsp::json_rpc::parse_json(&stdout).expect("verify --json is valid JSON");
+    let JsonVal::Object(top) = json else {
+        panic!("verify --json is not an object");
+    };
+    let Some(JsonVal::Array(reports)) = top.get("reports") else {
+        panic!("verify --json has no reports array");
+    };
+    let report = reports
+        .iter()
+        .find_map(|r| match r {
+            JsonVal::Object(o)
+                if matches!(o.get("symbol"), Some(JsonVal::Str(s)) if s == "math.stats::moving_avg") =>
+            {
+                Some(o)
+            }
+            _ => None,
+        })
+        .expect("moving_avg report present");
+    assert!(matches!(report.get("status"), Some(JsonVal::Str(s)) if s == "proven"));
+    assert!(matches!(report.get("tier"), Some(JsonVal::Str(s)) if s == "none"));
+    assert!(!report.contains_key("cert_hash"));
+    assert!(!report.contains_key("cache_key"));
 }
 
 #[test]

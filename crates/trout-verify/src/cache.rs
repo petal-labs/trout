@@ -1,37 +1,36 @@
 //! The obligations a proof disk cache entry keeps for a proven symbol.
 //!
 //! A cached symbol keeps every obligation, so a warm run reports the same obligations and
-//! counts as the cold run that stored them. Only obligations that are all proven by Tier 0
-//! are ever encoded.
+//! counts as the cold run that stored them. Only proven obligations are ever encoded: one that
+//! carries a certificate must be a Tier 0 one, and one without is stored with tier `none` and
+//! `-` for both the certificate hash and the cache key.
 
 use crate::ObligationResult;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use trout_kernel::{ProofStatus, ProofTier};
+use trout_kernel::{ProofCert, ProofStatus, ProofTier};
 use trout_syntax::span::Span;
 
 /// Encodes the obligations of a proven report for the proof disk cache: one line per
 /// obligation, fields separated by tabs. `None` when the report may not be cached: an
-/// obligation is not proven by Tier 0.
+/// obligation is not proven, or is certified by anything other than Tier 0.
 pub fn encode_obligations(obligations: &[ObligationResult]) -> Option<String> {
     let mut lines = Vec::with_capacity(obligations.len());
     for ob in obligations {
-        let ProofStatus::Proven {
-            cert_hash,
-            tier,
-            cache_key,
-        } = &ob.status
-        else {
-            return None;
-        };
-        if *tier != ProofTier::Tier0Builtin
-            || !is_code(ob.code)
-            || !is_kind(ob.kind)
-            || !is_plain(cert_hash)
-            || !is_plain(cache_key)
-        {
+        if !ob.status.is_proven() || !is_code(ob.code) || !is_kind(ob.kind) {
             return None;
         }
+        let (tier, cert_hash, cache_key) = match ob.status.cert() {
+            None => ("none", "-", "-"),
+            Some(ProofCert {
+                hash,
+                tier: ProofTier::Tier0Builtin,
+                cache_key,
+            }) if is_certified_field(hash) && is_certified_field(cache_key) => {
+                ("tier0_builtin", hash.as_str(), cache_key.as_str())
+            }
+            Some(_) => return None,
+        };
         let contract = ob
             .contract_span
             .map_or_else(|| "-".to_string(), |s| format!("{}..{}", s.start, s.end));
@@ -41,9 +40,9 @@ pub fn encode_obligations(obligations: &[ObligationResult]) -> Option<String> {
                 ob.kind.to_string(),
                 format!("{}..{}", ob.span.start, ob.span.end),
                 contract,
-                tier.as_str().to_string(),
-                cert_hash.clone(),
-                cache_key.clone(),
+                tier.to_string(),
+                cert_hash.to_string(),
+                cache_key.to_string(),
                 escape(&ob.message),
             ]
             .join("\t"),
@@ -77,12 +76,16 @@ fn decode_obligation(line: &str) -> Option<ObligationResult> {
     else {
         return None;
     };
-    if !is_code(code) || !is_kind(kind) || cert_hash.is_empty() || cache_key.is_empty() {
+    if !is_code(code) || !is_kind(kind) {
         return None;
     }
-    if *tier != "tier0_builtin" {
-        return None;
-    }
+    let status = match (*tier, *cert_hash, *cache_key) {
+        ("none", "-", "-") => ProofStatus::proven_without_certificate(),
+        ("tier0_builtin", h, k) if is_certified_field(h) && is_certified_field(k) => {
+            ProofStatus::proven(h.to_string(), ProofTier::Tier0Builtin, k.to_string())
+        }
+        _ => return None,
+    };
     let contract_span = match *contract {
         "-" => None,
         s => Some(parse_span(s)?),
@@ -93,11 +96,7 @@ fn decode_obligation(line: &str) -> Option<ObligationResult> {
         message: unescape(message)?,
         span: parse_span(span)?,
         contract_span,
-        status: ProofStatus::Proven {
-            cert_hash: (*cert_hash).to_string(),
-            tier: ProofTier::Tier0Builtin,
-            cache_key: (*cache_key).to_string(),
-        },
+        status,
     })
 }
 
@@ -113,8 +112,10 @@ fn is_kind(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn is_plain(s: &str) -> bool {
-    !s.is_empty() && !s.contains(['\t', '\n', '\r'])
+/// A certificate hash or cache key of a certified obligation: plain text, and not the `-`
+/// that stands for an absent one.
+fn is_certified_field(s: &str) -> bool {
+    s != "-" && !s.is_empty() && !s.contains(['\t', '\n', '\r'])
 }
 
 fn parse_span(s: &str) -> Option<Span> {
@@ -180,11 +181,7 @@ mod tests {
             message: message.to_string(),
             span: Span::new(3, 17),
             contract_span: Some(Span::new(5, 9)),
-            status: ProofStatus::Proven {
-                cert_hash: "sha256:cert".into(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: "sha256:key".into(),
-            },
+            status: ProofStatus::proven("sha256:cert", ProofTier::Tier0Builtin, "sha256:key"),
         }
     }
 
@@ -194,16 +191,51 @@ mod tests {
         overflow.code = "V0108";
         overflow.kind = "overflow_proven";
         overflow.contract_span = None;
-        overflow.status = ProofStatus::Proven {
-            cert_hash: "sha256:c2".into(),
-            tier: ProofTier::Tier0Builtin,
-            cache_key: "sha256:k2".into(),
-        };
+        overflow.status = ProofStatus::proven("sha256:c2", ProofTier::Tier0Builtin, "sha256:k2");
         let obs = vec![proven("ret `a\tb`\nline \\ two\r"), overflow, proven("")];
         let text = encode_obligations(&obs).unwrap();
         assert_eq!(decode_obligations(&text), Some(obs));
         assert_eq!(decode_obligations(""), Some(Vec::new()));
         assert_eq!(encode_obligations(&[]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn certless_obligation_round_trips_as_tier_none() {
+        let mut ob = proven("x");
+        ob.status = ProofStatus::proven_without_certificate();
+        let text = encode_obligations(std::slice::from_ref(&ob)).unwrap();
+        assert!(text.contains("\tnone\t-\t-\t"));
+        assert_eq!(decode_obligations(&text), Some(vec![ob]));
+    }
+
+    #[test]
+    fn mixed_certified_and_certless_obligations_round_trip() {
+        let mut certless = proven("y");
+        certless.status = ProofStatus::proven_without_certificate();
+        let obs = vec![proven("x"), certless];
+        let text = encode_obligations(&obs).unwrap();
+        assert_eq!(decode_obligations(&text), Some(obs));
+    }
+
+    #[test]
+    fn cross_shaped_tier_and_hashes_never_decode() {
+        let line = |tier: &str, hash: &str, key: &str| {
+            format!("V0104\tpostcondition_proven\t3..17\t5..9\t{tier}\t{hash}\t{key}\tm")
+        };
+        assert!(decode_obligations(&line("none", "-", "-")).is_some());
+        assert!(decode_obligations(&line("tier0_builtin", "sha256:c", "sha256:k")).is_some());
+        for (tier, hash, key) in [
+            ("none", "sha256:c", "sha256:k"),
+            ("none", "sha256:c", "-"),
+            ("none", "-", "sha256:k"),
+            ("tier0_builtin", "-", "-"),
+            ("tier0_builtin", "sha256:c", "-"),
+            ("tier0_builtin", "-", "sha256:k"),
+            ("tier0_builtin", "", "sha256:k"),
+        ] {
+            let l = line(tier, hash, key);
+            assert_eq!(decode_obligations(&l), None, "{l}");
+        }
     }
 
     #[test]

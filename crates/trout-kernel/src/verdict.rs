@@ -49,14 +49,19 @@ pub struct ValidatedCounterexample {
     pub expected: BTreeMap<String, String>,
 }
 
+/// Certificate attached to a proven verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofCert {
+    pub hash: String,
+    pub tier: ProofTier,
+    pub cache_key: String,
+}
+
 /// Strict 3-valued verification verdict (Spec v0.1 §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProofStatus {
-    Proven {
-        cert_hash: String,
-        tier: ProofTier,
-        cache_key: String,
-    },
+    /// Proven; `cert` is `None` when the proof carries no checkable certificate.
+    Proven { cert: Option<ProofCert> },
     Refuted {
         counterexample: ValidatedCounterexample,
     },
@@ -67,6 +72,30 @@ pub enum ProofStatus {
 }
 
 impl ProofStatus {
+    /// A proven verdict backed by a certificate.
+    pub fn proven(hash: impl Into<String>, tier: ProofTier, cache_key: impl Into<String>) -> Self {
+        Self::Proven {
+            cert: Some(ProofCert {
+                hash: hash.into(),
+                tier,
+                cache_key: cache_key.into(),
+            }),
+        }
+    }
+
+    /// A proven verdict that carries no certificate.
+    pub const fn proven_without_certificate() -> Self {
+        Self::Proven { cert: None }
+    }
+
+    /// The certificate, if this is a proven verdict that carries one.
+    pub const fn cert(&self) -> Option<&ProofCert> {
+        match self {
+            Self::Proven { cert } => cert.as_ref(),
+            _ => None,
+        }
+    }
+
     pub const fn tag(&self) -> &'static str {
         match self {
             Self::Proven { .. } => "proven",
@@ -104,4 +133,23 @@ pub fn compute_proof_cache_key(input: &ProofCacheKeyInput<'_>) -> String {
     }
     h.update(input.regenerated_vc_sexpr.as_bytes());
     format!("sha256:{}", h.finalize_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proven_without_certificate_is_proven() {
+        let s = ProofStatus::proven_without_certificate();
+        assert!(s.is_proven());
+        assert_eq!(s.tag(), "proven");
+        assert!(s.cert().is_none());
+    }
+
+    #[test]
+    fn proven_with_certificate_exposes_it() {
+        let s = ProofStatus::proven("sha256:x", ProofTier::Tier0Builtin, "sha256:k");
+        assert_eq!(s.cert().map(|c| c.hash.as_str()), Some("sha256:x"));
+    }
 }
