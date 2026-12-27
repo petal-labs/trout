@@ -51,3 +51,19 @@ pub(super) fn header(out: &mut String, f: &MirFn, params: &str, bytes: u64, targ
         "}}\n\ndefine internal {ret} @{name}.stack_body({params}) noinline {probes} {{"
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trout_mir::lower_to_mir;
+    use trout_syntax::parse_source;
+
+    #[test]
+    fn linux_arm64_large_frames_use_inline_probes_without_runtime_call() {
+        let src = include_str!("../../trout-cli/tests/fixtures/large_pool.tr");
+        let mir = lower_to_mir("f", &[parse_source(src).unwrap()], &Default::default()).unwrap();
+        let ir = crate::emit_llvm_ir_for_target(&mir, TargetProfile::LINUX_ARM64);
+        assert!(ir.contains(r#""probe-stack"="inline-asm""#));
+        assert!(!ir.contains("trout_rt_probe_stack"));
+    }
+}
