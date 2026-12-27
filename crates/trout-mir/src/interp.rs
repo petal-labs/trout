@@ -365,6 +365,12 @@ impl<'a> Machine<'a> {
                             MirBinOp::BitXor => l ^ r,
                             MirBinOp::Rotl => (l as u64).rotate_left(r as u32) as i64,
                             MirBinOp::Rotr => (l as u64).rotate_right(r as u32) as i64,
+                            MirBinOp::Rotl32 => {
+                                (l as u32).rotate_left((r & 31) as u32) as u64 as i64
+                            }
+                            MirBinOp::Rotr32 => {
+                                (l as u32).rotate_right((r & 31) as u32) as u64 as i64
+                            }
                         };
                         env.insert(dst.clone(), MVal::I64(res));
                     }
@@ -474,6 +480,7 @@ impl<'a> Machine<'a> {
                             MirCmp::Le => l <= r,
                             MirCmp::Gt => l > r,
                             MirCmp::Ge => l >= r,
+                            MirCmp::ULt => unreachable!("ULt is integer-only"),
                         };
                         env.insert(dst.clone(), MVal::I64(if b { 1 } else { 0 }));
                     }
@@ -487,6 +494,7 @@ impl<'a> Machine<'a> {
                             MirCmp::Le => l <= r,
                             MirCmp::Gt => l > r,
                             MirCmp::Ge => l >= r,
+                            MirCmp::ULt => unreachable!("ULt is integer-only"),
                         };
                         env.insert(dst.clone(), MVal::I64(if b { 1 } else { 0 }));
                     }
@@ -731,6 +739,7 @@ fn eval_icomp(cmp: MirCmp, l: i64, r: i64) -> bool {
         MirCmp::Le => l <= r,
         MirCmp::Gt => l > r,
         MirCmp::Ge => l >= r,
+        MirCmp::ULt => (l as u64) < (r as u64),
     }
 }
 

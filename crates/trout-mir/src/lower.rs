@@ -285,6 +285,8 @@ struct FnTemplate {
     proven: bool,
     receiver_type: Option<TypeExpr>,
     channel_library: bool,
+    /// Root-file `pub fn` or an included test: eligible for external linkage.
+    exported: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -448,6 +450,8 @@ impl WorkspaceIndex {
                                     receiver_type: None,
                                     channel_library: f.bundled_std
                                         && f.std_module.as_deref() == Some("std::channel"),
+                                    exported: trout_check::is_test_attrs(&item.attrs)
+                                        || (f.std_module.is_none() && item.is_pub),
                                 },
                             );
                         }
@@ -509,6 +513,8 @@ impl WorkspaceIndex {
                                         receiver_type: recv.map(|_| receiver_type.clone()),
                                         channel_library: f.bundled_std
                                             && f.std_module.as_deref() == Some("std::channel"),
+                                        exported: trout_check::is_test_attrs(&m.attrs)
+                                            || (f.std_module.is_none() && m.is_pub),
                                     };
                                     if has_recv {
                                         idx.fns.insert(fn_key, template);
@@ -1058,6 +1064,10 @@ pub fn lower_general_functions(
             &mut index,
         )
         .map_err(|e| err(format!("{}: {}", tmpl.qname, e.message)))?;
+        let mut mfn = mfn;
+        // Monomorphized instances are never exported: C callers cannot name them.
+        mfn.exported = mfn.export_name == "trout_main"
+            || (tmpl.exported && key.type_args.is_empty() && key.closure_bindings.is_empty());
         if tmpl.decl.sig.effects.iter().any(|e| {
             trout_check::TroutManifest::is_ambient_effect(&e.name)
                 && !matches!(e.name.as_str(), "Thread" | "Mem")
@@ -6236,6 +6246,7 @@ fn synthesize_ffi_wrapper(
         locals: locals_out,
         blocks,
         proven_verified: false,
+        exported: false,
     };
     Ok((ext_decl, wrapper))
 }
@@ -6457,6 +6468,7 @@ fn lower_single_fn(
         locals: locals_out,
         blocks,
         proven_verified: tmpl.proven,
+        exported: false,
     })
 }
 

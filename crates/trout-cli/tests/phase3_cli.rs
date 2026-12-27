@@ -86,7 +86,7 @@ fn cli_build_llvm_emits_strict_ieee754_for_moving_avg() {
         String::from_utf8_lossy(&out.stderr)
     );
     let ir = String::from_utf8_lossy(&out.stdout);
-    assert!(ir.contains("define void @trout_moving_avg"));
+    assert!(ir.contains("define dso_local void @trout_moving_avg"));
     assert!(ir.contains("fadd double"));
     assert!(ir.contains("fdiv double"));
     assert!(!ir.contains("fadd fast"));

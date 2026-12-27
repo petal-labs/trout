@@ -17,7 +17,7 @@ use trout_runtime::{SimRuntime, StackPool, TaskPool};
 use trout_syntax::parse_source;
 
 const ASYNC_SRC: &str = r#"
-fn async_pipeline(seed: i64, bonus: i64) -> i64 ! Async {
+pub fn async_pipeline(seed: i64, bonus: i64) -> i64 ! Async {
     let step1 = fetch_score(seed).await
     let mid = step1 * 2 + bonus
     let step2 = fetch_score(mid).await
@@ -365,7 +365,7 @@ fn apply_twice[!E](seed: i64, bonus: i64, f: fn(i64) -> i64 ! E) -> i64 ! E {
     step1 + mid + step2
 }
 
-fn poly_async_pipeline(seed: i64, bonus: i64) -> i64 ! Async {
+pub fn poly_async_pipeline(seed: i64, bonus: i64) -> i64 ! Async {
     apply_twice[!Async](seed, bonus, |x| fetch_score(x).await)
 }
 "#;

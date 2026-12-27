@@ -85,7 +85,10 @@ pub fn lower_async_to_mir(
             {
                 let mut counter = 0usize;
                 let specialized = specialize_poly_async_fn(decl, &fn_map, &mut counter);
-                let (spec, init_fn, poll_fn) = lower_single_async_fn(&specialized)?;
+                let (spec, mut init_fn, mut poll_fn) = lower_single_async_fn(&specialized)?;
+                let exported = f.std_module.is_none() && item.is_pub;
+                init_fn.exported = exported;
+                poll_fn.exported = exported;
                 frames.push(spec);
                 functions.push(init_fn);
                 functions.push(poll_fn);
@@ -723,6 +726,7 @@ fn lower_scoped_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn)
             term: MirTerminator::Return,
         }],
         proven_verified: true,
+        exported: false,
     };
 
     // 2. Emit `trout_{fn}_poll(frame: ptr noalias, ev_kind: i64, ev_child: i64, ev_val: i64, out_poll: ptr noalias)`
@@ -1469,6 +1473,7 @@ fn lower_scoped_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, MirFn)
         locals: poll_locals,
         blocks,
         proven_verified: true,
+        exported: false,
     };
 
     let spec = AsyncFrameSpec {
@@ -1594,6 +1599,7 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
             term: MirTerminator::Return,
         }],
         proven_verified: true,
+        exported: false,
     };
 
     // 4. Emit `trout_{fn}_poll(frame: ptr noalias, resume_val: i64, out_poll: ptr noalias)`
@@ -1883,6 +1889,7 @@ fn lower_sequential_async_fn(decl: &FnDecl) -> Result<(AsyncFrameSpec, MirFn, Mi
         locals: poll_locals,
         blocks,
         proven_verified: true,
+        exported: false,
     };
 
     let spec = AsyncFrameSpec {

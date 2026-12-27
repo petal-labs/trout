@@ -51,6 +51,9 @@ pub fn compile_mir_to_object_for_target(
     if lto == LtoMode::Thin {
         clang.arg("-flto=thin");
     }
+    if target.is_linux() {
+        clang.args(super::link::section_compile_args_for_target(target));
+    }
     let status = clang
         .args(["-x", "ir", "-c"])
         .arg(&ll_path)

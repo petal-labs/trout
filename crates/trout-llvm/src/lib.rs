@@ -85,19 +85,22 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     let _ = writeln!(out, "target datalayout = \"{}\"", target.llvm_datalayout);
     let _ = writeln!(out, "%struct.TroutStackPool = type {{ ptr, i64, i64 }}");
     let _ = writeln!(out, "%struct.TroutSliceRes = type {{ i64, ptr, i64 }}");
-    if target.is_freestanding_wasm() && !mir.functions.is_empty() {
+    if target.is_freestanding_wasm() {
         // ThinLTO resolves symbol liveness before wasm-export-name is applied.
         let exports = mir
             .functions
             .iter()
+            .filter(|f| f.exported)
             .map(|f| format!("ptr @{}", f.export_name))
             .collect::<Vec<_>>();
-        let _ = writeln!(
-            out,
-            "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"",
-            exports.len(),
-            exports.join(", ")
-        );
+        if !exports.is_empty() {
+            let _ = writeln!(
+                out,
+                "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"",
+                exports.len(),
+                exports.join(", ")
+            );
+        }
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "declare void @llvm.assume(i1 noundef)");
@@ -129,7 +132,10 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
         if target.is_freestanding_wasm() {
             let _ = writeln!(out, "declare void @llvm.trap()");
         } else {
-            let _ = writeln!(out, "declare void @trout_rt_trap(i64)");
+            let _ = writeln!(
+                out,
+                "declare void @trout_rt_trap(i64) noreturn cold nounwind"
+            );
         }
     }
     for ext in &mir.extern_fns {
@@ -139,6 +145,8 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     }
     let (mut has_clz, mut has_ctz, mut has_popcnt, mut has_bswap, mut has_rotl, mut has_rotr) =
         (false, false, false, false, false, false);
+    let (mut has_rotl32, mut has_rotr32) = (false, false);
+    let mut has_ptrmask = false;
     for mfn in &mir.functions {
         for blk in &mfn.blocks {
             for stmt in &blk.stmts {
@@ -149,12 +157,23 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
                         MirBitUnOp::Popcnt => has_popcnt = true,
                         MirBitUnOp::Bswap => has_bswap = true,
                     },
+                    MirStmt::PoolAllocI64 { .. } | MirStmt::PoolAllocF64 { .. } => {
+                        has_ptrmask = true
+                    }
                     MirStmt::BinOp {
                         op: MirBinOp::Rotl, ..
                     } => has_rotl = true,
                     MirStmt::BinOp {
                         op: MirBinOp::Rotr, ..
                     } => has_rotr = true,
+                    MirStmt::BinOp {
+                        op: MirBinOp::Rotl32,
+                        ..
+                    } => has_rotl32 = true,
+                    MirStmt::BinOp {
+                        op: MirBinOp::Rotr32,
+                        ..
+                    } => has_rotr32 = true,
                     _ => {}
                 }
             }
@@ -177,6 +196,20 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     }
     if has_rotr {
         let _ = writeln!(out, "declare i64 @llvm.fshr.i64(i64, i64, i64)");
+    }
+    if has_rotl32 {
+        let _ = writeln!(out, "declare i32 @llvm.fshl.i32(i32, i32, i32)");
+    }
+    if has_rotr32 {
+        let _ = writeln!(out, "declare i32 @llvm.fshr.i32(i32, i32, i32)");
+    }
+    if has_ptrmask {
+        let idx = if target.pointer.size == 8 {
+            "i64"
+        } else {
+            "i32"
+        };
+        let _ = writeln!(out, "declare ptr @llvm.ptrmask.p0.{idx}(ptr, {idx})");
     }
     let _ = writeln!(out);
 
@@ -225,9 +258,51 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
         );
         let _ = writeln!(out);
     }
+    if target.is_freestanding_wasm() {
+        out.push_str(WASM_MULTI3);
+    }
 
     out
 }
+
+/// Freestanding Wasm has no compiler-rt, but LLVM lowers 128-bit multiplies (such as the
+/// closed forms scalar evolution builds for `sum(i * i)`) to a `__multi3` libcall during
+/// code generation. The libcall passes `(sret, a_lo, a_hi, b_lo, b_hi)` as
+/// `(i32, i64, i64, i64, i64)`. `weak hidden` keeps the definition through optimization
+/// (libcalls appear after it, so internal or linkonce linkage would be discarded) and lets
+/// wasm-ld resolve it without exporting it. The body avoids `mul i128`, which would recurse.
+const WASM_MULTI3: &str = r#"define weak hidden void @__multi3(ptr %out, i64 %a_lo, i64 %a_hi, i64 %b_lo, i64 %b_hi) {
+entry:
+  %a0 = and i64 %a_lo, 4294967295
+  %a1 = lshr i64 %a_lo, 32
+  %b0 = and i64 %b_lo, 4294967295
+  %b1 = lshr i64 %b_lo, 32
+  %p00 = mul i64 %a0, %b0
+  %p01 = mul i64 %a0, %b1
+  %p10 = mul i64 %a1, %b0
+  %p11 = mul i64 %a1, %b1
+  %p00_hi = lshr i64 %p00, 32
+  %p01_lo = and i64 %p01, 4294967295
+  %p10_lo = and i64 %p10, 4294967295
+  %mid0 = add i64 %p00_hi, %p01_lo
+  %mid = add i64 %mid0, %p10_lo
+  %mid_hi = lshr i64 %mid, 32
+  %p01_hi = lshr i64 %p01, 32
+  %p10_hi = lshr i64 %p10, 32
+  %h0 = add i64 %p11, %p01_hi
+  %h1 = add i64 %h0, %p10_hi
+  %wide_hi = add i64 %h1, %mid_hi
+  %lo = mul i64 %a_lo, %b_lo
+  %cross0 = mul i64 %a_lo, %b_hi
+  %cross1 = mul i64 %a_hi, %b_lo
+  %cross = add i64 %cross0, %cross1
+  %hi = add i64 %wide_hi, %cross
+  store i64 %lo, ptr %out, align 8
+  %out_hi = getelementptr inbounds i8, ptr %out, i32 8
+  store i64 %hi, ptr %out_hi, align 8
+  ret void
+}
+"#;
 
 fn escape_llvm_bytes(bytes: &[u8]) -> String {
     let mut out = String::new();
@@ -407,6 +482,23 @@ fn emit_fn(
                                 "  {res} = call i64 @llvm.fshr.i64(i64 {l}, i64 {l}, i64 {r})"
                             );
                         }
+                        MirBinOp::Rotl32 | MirBinOp::Rotr32 => {
+                            let intrinsic = if matches!(op, MirBinOp::Rotl32) {
+                                "fshl"
+                            } else {
+                                "fshr"
+                            };
+                            let l32 = next_tmp();
+                            let r32 = next_tmp();
+                            let rot = next_tmp();
+                            let _ = writeln!(out, "  {l32} = trunc i64 {l} to i32");
+                            let _ = writeln!(out, "  {r32} = trunc i64 {r} to i32");
+                            let _ = writeln!(
+                                out,
+                                "  {rot} = call i32 @llvm.{intrinsic}.i32(i32 {l32}, i32 {l32}, i32 {r32})"
+                            );
+                            let _ = writeln!(out, "  {res} = zext i32 {rot} to i64");
+                        }
                         _ => {
                             let inst = match op {
                                 MirBinOp::Add => format!("add{nsw_flag}"),
@@ -422,7 +514,10 @@ fn emit_fn(
                                 MirBinOp::BitAnd => "and".to_string(),
                                 MirBinOp::BitOr => "or".to_string(),
                                 MirBinOp::BitXor => "xor".to_string(),
-                                MirBinOp::Rotl | MirBinOp::Rotr => unreachable!(),
+                                MirBinOp::Rotl
+                                | MirBinOp::Rotr
+                                | MirBinOp::Rotl32
+                                | MirBinOp::Rotr32 => unreachable!(),
                             };
                             let _ = writeln!(out, "  {res} = {inst} i64 {l}, {r}");
                         }
@@ -593,6 +688,7 @@ fn emit_fn(
                         MirCmp::Le => "ole",
                         MirCmp::Gt => "ogt",
                         MirCmp::Ge => "oge",
+                        MirCmp::ULt => unreachable!("ULt is integer-only"),
                     };
                     let _ = writeln!(out, "  {b} = fcmp {pred} float {l}, {r}");
                     let _ = writeln!(out, "  {ext} = zext i1 {b} to i64");
@@ -610,6 +706,7 @@ fn emit_fn(
                         MirCmp::Le => "ole",
                         MirCmp::Gt => "ogt",
                         MirCmp::Ge => "oge",
+                        MirCmp::ULt => unreachable!("ULt is integer-only"),
                     };
                     let _ = writeln!(out, "  {b} = fcmp {pred} double {l}, {r}");
                     let _ = writeln!(out, "  {ext} = zext i1 {b} to i64");
@@ -905,19 +1002,39 @@ fn emit_fn(
 
                     let _ = writeln!(out, "{ok_lbl}:");
                     let raw_ptr = next_tmp();
-                    let raw_int = next_tmp();
-                    let plus7 = next_tmp();
-                    let aligned_int = next_tmp();
-                    let aligned_ptr = next_tmp();
+                    let aligned_ptr = if stride == 1 {
+                        let _ = writeln!(
+                            out,
+                            "  {raw_ptr} = getelementptr inbounds i8, ptr {base}, i64 {used}"
+                        );
+                        raw_ptr
+                    } else {
+                        // Round the absolute address up to `stride` (child pools from `try_split`
+                        // start at arbitrary offsets). `ptrmask` keeps provenance, unlike ptrtoint.
+                        let bump = next_tmp();
+                        let aligned = next_tmp();
+                        let idx = if target.pointer.size == 8 {
+                            "i64"
+                        } else {
+                            "i32"
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {raw_ptr} = getelementptr inbounds i8, ptr {base}, i64 {used}"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "  {bump} = getelementptr inbounds i8, ptr {raw_ptr}, i64 {}",
+                            stride - 1
+                        );
+                        let _ = writeln!(
+                            out,
+                            "  {aligned} = call ptr @llvm.ptrmask.p0.{idx}(ptr {bump}, {idx} {})",
+                            -stride
+                        );
+                        aligned
+                    };
                     let new_used = next_tmp();
-                    let _ = writeln!(
-                        out,
-                        "  {raw_ptr} = getelementptr inbounds i8, ptr {base}, i64 {used}"
-                    );
-                    let _ = writeln!(out, "  {raw_int} = ptrtoint ptr {raw_ptr} to i64");
-                    let _ = writeln!(out, "  {plus7} = add i64 {raw_int}, {}", stride - 1);
-                    let _ = writeln!(out, "  {aligned_int} = and i64 {plus7}, {}", -stride);
-                    let _ = writeln!(out, "  {aligned_ptr} = inttoptr i64 {aligned_int} to ptr");
                     let _ = writeln!(out, "  {new_used} = add i64 {used}, {needed}");
                     let _ = writeln!(out, "  store i64 {new_used}, ptr {used_p}, align 8");
                     let _ = writeln!(out, "  store i64 1, ptr %{dst_ok}.slot, align 8");
@@ -938,7 +1055,11 @@ fn emit_fn(
                     let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
                     let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
                     let (addr, byte, ext) = (next_tmp(), next_tmp(), next_tmp());
-                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    // `inbounds` is safe here: the address is dereferenced immediately, so an out-of-range one is already UB.
+                    let _ = writeln!(
+                        out,
+                        "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
+                    );
                     let _ = writeln!(out, "  {byte} = load i8, ptr {addr}, align 1");
                     let _ = writeln!(out, "  {ext} = zext i8 {byte} to i64");
                     let _ = writeln!(out, "  store i64 {ext}, ptr %{dst}.slot, align 8");
@@ -948,7 +1069,11 @@ fn emit_fn(
                     let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
                     let v = load_operand(out, val, &mfn.locals, &mut next_tmp);
                     let (addr, byte) = (next_tmp(), next_tmp());
-                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    // `inbounds` is safe here: the address is dereferenced immediately, so an out-of-range one is already UB.
+                    let _ = writeln!(
+                        out,
+                        "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
+                    );
                     let _ = writeln!(out, "  {byte} = trunc i64 {v} to i8");
                     let _ = writeln!(out, "  store i8 {byte}, ptr {addr}, align 1");
                 }

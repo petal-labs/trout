@@ -312,6 +312,23 @@ impl FnLowerer<'_> {
                 let left = name == "rotate_left";
                 let out = if width == 64 {
                     self.math(if left { MirBinOp::Rotl } else { MirBinOp::Rotr }, op, sh)
+                } else if width == 32 {
+                    let wrapped = self.math(
+                        if left {
+                            MirBinOp::Rotl32
+                        } else {
+                            MirBinOp::Rotr32
+                        },
+                        op,
+                        sh,
+                    );
+                    if kind.is_signed() {
+                        let pad = C(32);
+                        let lifted = self.math(MirBinOp::Shl, wrapped, pad.clone());
+                        self.math(MirBinOp::Shr, lifted, pad)
+                    } else {
+                        wrapped
+                    }
                 } else {
                     let m = mask.expect("narrow integer has width mask");
                     let masked = if kind.is_signed() {

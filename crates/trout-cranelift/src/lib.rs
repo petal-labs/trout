@@ -117,7 +117,15 @@ pub fn compile_mir_to_object_for_target(
                 .push(AbiParam::new(mir_ty_to_clif(mfn.ret_ty, ptr_ty)));
         }
         let id = module
-            .declare_function(&mfn.export_name, Linkage::Export, &sig)
+            .declare_function(
+                &mfn.export_name,
+                if mfn.exported {
+                    Linkage::Export
+                } else {
+                    Linkage::Local
+                },
+                &sig,
+            )
             .map_err(|e| {
                 err(format!(
                     "declare_function `{}` failed: {e}",
@@ -356,6 +364,16 @@ fn lower_fn_to_clif(
                         MirBinOp::BitXor => builder.ins().bxor(l, r),
                         MirBinOp::Rotl => builder.ins().rotl(l, r),
                         MirBinOp::Rotr => builder.ins().rotr(l, r),
+                        MirBinOp::Rotl32 | MirBinOp::Rotr32 => {
+                            let l32 = builder.ins().ireduce(types::I32, l);
+                            let r32 = builder.ins().ireduce(types::I32, r);
+                            let rot = if matches!(op, MirBinOp::Rotl32) {
+                                builder.ins().rotl(l32, r32)
+                            } else {
+                                builder.ins().rotr(l32, r32)
+                            };
+                            builder.ins().uextend(types::I64, rot)
+                        }
                     };
                     builder.def_var(vars[dst], res);
                 }
@@ -483,6 +501,7 @@ fn lower_fn_to_clif(
                         MirCmp::Le => FloatCC::LessThanOrEqual,
                         MirCmp::Gt => FloatCC::GreaterThan,
                         MirCmp::Ge => FloatCC::GreaterThanOrEqual,
+                        MirCmp::ULt => unreachable!("ULt is integer-only"),
                     };
                     let b = builder.ins().fcmp(cc, l, r);
                     let ext = builder.ins().uextend(types::I64, b);
@@ -846,6 +865,7 @@ fn to_int_cc(cmp: MirCmp) -> IntCC {
         MirCmp::Le => IntCC::SignedLessThanOrEqual,
         MirCmp::Gt => IntCC::SignedGreaterThan,
         MirCmp::Ge => IntCC::SignedGreaterThanOrEqual,
+        MirCmp::ULt => IntCC::UnsignedLessThan,
     }
 }
 

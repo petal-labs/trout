@@ -81,7 +81,7 @@ Linear-memory pointers have size and alignment 4 (`p:32:32`). MIR indexes aggreg
 
 ### Freestanding host ABI
 
-A function's internal linkage symbol retains its `trout_` prefix. The compiler strips one leading `trout_` from its WebAssembly export name through LLVM's `wasm-export-name`. For example, `trout_add` exports as `add` and `trout_main` as `main`. A freestanding library may omit `main`. Wasm `i64` values cross the JavaScript boundary as `BigInt`.
+A function's internal linkage symbol retains its `trout_` prefix. The compiler strips one leading `trout_` from its WebAssembly export name through LLVM's `wasm-export-name`. For example, `trout_add` exports as `add` and `trout_main` as `main`. A freestanding library may omit `main`. The module exports `main`, every `pub fn` outside the standard library and, in test builds, every `@test` function; all other functions are internal and not exported. Wasm `i64` values cross the JavaScript boundary as `BigInt`.
 
 Printing imports functions from module `trout`. Each import returns void and writes a line. A pure compute module can have an empty import table. An assertion failure executes Wasm `unreachable` and traps in the caller.
 
