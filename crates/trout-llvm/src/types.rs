@@ -19,5 +19,6 @@ pub(super) fn llvm_cmp(cmp: MirCmp) -> &'static str {
         MirCmp::Le => "sle",
         MirCmp::Gt => "sgt",
         MirCmp::Ge => "sge",
+        MirCmp::ULt => "ult",
     }
 }

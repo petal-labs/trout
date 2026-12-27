@@ -61,6 +61,8 @@ pub enum MirCmp {
     Le,
     Gt,
     Ge,
+    /// Unsigned `<` on the i64 bit patterns (integer compares only).
+    ULt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

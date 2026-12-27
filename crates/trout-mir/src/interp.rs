@@ -474,6 +474,7 @@ impl<'a> Machine<'a> {
                             MirCmp::Le => l <= r,
                             MirCmp::Gt => l > r,
                             MirCmp::Ge => l >= r,
+                            MirCmp::ULt => unreachable!("ULt is integer-only"),
                         };
                         env.insert(dst.clone(), MVal::I64(if b { 1 } else { 0 }));
                     }
@@ -487,6 +488,7 @@ impl<'a> Machine<'a> {
                             MirCmp::Le => l <= r,
                             MirCmp::Gt => l > r,
                             MirCmp::Ge => l >= r,
+                            MirCmp::ULt => unreachable!("ULt is integer-only"),
                         };
                         env.insert(dst.clone(), MVal::I64(if b { 1 } else { 0 }));
                     }
@@ -731,6 +733,7 @@ fn eval_icomp(cmp: MirCmp, l: i64, r: i64) -> bool {
         MirCmp::Le => l <= r,
         MirCmp::Gt => l > r,
         MirCmp::Ge => l >= r,
+        MirCmp::ULt => (l as u64) < (r as u64),
     }
 }
 

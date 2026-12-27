@@ -33,19 +33,15 @@ impl FnLowerer<'_> {
             idx: MirOperand::ConstI64(1),
             bounds_proven: true,
         });
-        for (cmp, rhs) in [
-            (MirCmp::Ge, MirOperand::ConstI64(0)),
-            (MirCmp::Lt, MirOperand::Local(len)),
-        ] {
-            let ok = self.fresh_local("index_ok", MirType::I64);
-            self.emit(MirStmt::Cmp {
-                dst: ok.clone(),
-                lhs: idx.clone(),
-                cmp,
-                rhs,
-            });
-            self.emit_trap_if_zero(MirOperand::Local(ok), 105);
-        }
+        // One unsigned compare covers negative indices too (len is never negative).
+        let ok = self.fresh_local("index_ok", MirType::I64);
+        self.emit(MirStmt::Cmp {
+            dst: ok.clone(),
+            lhs: idx.clone(),
+            cmp: MirCmp::ULt,
+            rhs: MirOperand::Local(len),
+        });
+        self.emit_trap_if_zero(MirOperand::Local(ok), 105);
     }
 
     pub(super) fn load_indexed_int(

@@ -219,6 +219,7 @@ impl FnLowerer<'_> {
                 let lt = self.cmp128_lt(alo, ahi, blo, bhi, signed);
                 self.compare(lt, MirCmp::Eq, C(0))
             }
+            MirCmp::ULt => unreachable!("ULt is never produced by 128-bit comparisons"),
         };
         Ok(LoweredVal::Scalar {
             op: res,

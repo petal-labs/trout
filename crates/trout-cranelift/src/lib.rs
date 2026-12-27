@@ -483,6 +483,7 @@ fn lower_fn_to_clif(
                         MirCmp::Le => FloatCC::LessThanOrEqual,
                         MirCmp::Gt => FloatCC::GreaterThan,
                         MirCmp::Ge => FloatCC::GreaterThanOrEqual,
+                        MirCmp::ULt => unreachable!("ULt is integer-only"),
                     };
                     let b = builder.ins().fcmp(cc, l, r);
                     let ext = builder.ins().uextend(types::I64, b);
@@ -846,6 +847,7 @@ fn to_int_cc(cmp: MirCmp) -> IntCC {
         MirCmp::Le => IntCC::SignedLessThanOrEqual,
         MirCmp::Gt => IntCC::SignedGreaterThan,
         MirCmp::Ge => IntCC::SignedGreaterThanOrEqual,
+        MirCmp::ULt => IntCC::UnsignedLessThan,
     }
 }
 

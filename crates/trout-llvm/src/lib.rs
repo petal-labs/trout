@@ -593,6 +593,7 @@ fn emit_fn(
                         MirCmp::Le => "ole",
                         MirCmp::Gt => "ogt",
                         MirCmp::Ge => "oge",
+                        MirCmp::ULt => unreachable!("ULt is integer-only"),
                     };
                     let _ = writeln!(out, "  {b} = fcmp {pred} float {l}, {r}");
                     let _ = writeln!(out, "  {ext} = zext i1 {b} to i64");
@@ -610,6 +611,7 @@ fn emit_fn(
                         MirCmp::Le => "ole",
                         MirCmp::Gt => "ogt",
                         MirCmp::Ge => "oge",
+                        MirCmp::ULt => unreachable!("ULt is integer-only"),
                     };
                     let _ = writeln!(out, "  {b} = fcmp {pred} double {l}, {r}");
                     let _ = writeln!(out, "  {ext} = zext i1 {b} to i64");
@@ -769,7 +771,10 @@ fn emit_fn(
                     let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
                     let i = load_operand(out, bytes, &mfn.locals, &mut next_tmp);
                     let addr = next_tmp();
-                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    let _ = writeln!(
+                        out,
+                        "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
+                    );
                     let _ = writeln!(out, "  store ptr {addr}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::PtrNonNull { dst, ptr } => {
@@ -904,20 +909,17 @@ fn emit_fn(
                     let _ = writeln!(out, "  br i1 {fits}, label %{ok_lbl}, label %{fail_lbl}");
 
                     let _ = writeln!(out, "{ok_lbl}:");
-                    let raw_ptr = next_tmp();
-                    let raw_int = next_tmp();
-                    let plus7 = next_tmp();
-                    let aligned_int = next_tmp();
+                    let plus_mask = next_tmp();
+                    let aligned_off = next_tmp();
                     let aligned_ptr = next_tmp();
                     let new_used = next_tmp();
+                    // The arena is 8-aligned, so aligning the offset aligns the address.
+                    let _ = writeln!(out, "  {plus_mask} = add i64 {used}, {}", stride - 1);
+                    let _ = writeln!(out, "  {aligned_off} = and i64 {plus_mask}, {}", -stride);
                     let _ = writeln!(
                         out,
-                        "  {raw_ptr} = getelementptr inbounds i8, ptr {base}, i64 {used}"
+                        "  {aligned_ptr} = getelementptr inbounds i8, ptr {base}, i64 {aligned_off}"
                     );
-                    let _ = writeln!(out, "  {raw_int} = ptrtoint ptr {raw_ptr} to i64");
-                    let _ = writeln!(out, "  {plus7} = add i64 {raw_int}, {}", stride - 1);
-                    let _ = writeln!(out, "  {aligned_int} = and i64 {plus7}, {}", -stride);
-                    let _ = writeln!(out, "  {aligned_ptr} = inttoptr i64 {aligned_int} to ptr");
                     let _ = writeln!(out, "  {new_used} = add i64 {used}, {needed}");
                     let _ = writeln!(out, "  store i64 {new_used}, ptr {used_p}, align 8");
                     let _ = writeln!(out, "  store i64 1, ptr %{dst_ok}.slot, align 8");
@@ -938,7 +940,10 @@ fn emit_fn(
                     let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
                     let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
                     let (addr, byte, ext) = (next_tmp(), next_tmp(), next_tmp());
-                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    let _ = writeln!(
+                        out,
+                        "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
+                    );
                     let _ = writeln!(out, "  {byte} = load i8, ptr {addr}, align 1");
                     let _ = writeln!(out, "  {ext} = zext i8 {byte} to i64");
                     let _ = writeln!(out, "  store i64 {ext}, ptr %{dst}.slot, align 8");
@@ -948,7 +953,10 @@ fn emit_fn(
                     let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
                     let v = load_operand(out, val, &mfn.locals, &mut next_tmp);
                     let (addr, byte) = (next_tmp(), next_tmp());
-                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
+                    let _ = writeln!(
+                        out,
+                        "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
+                    );
                     let _ = writeln!(out, "  {byte} = trunc i64 {v} to i8");
                     let _ = writeln!(out, "  store i8 {byte}, ptr {addr}, align 1");
                 }
