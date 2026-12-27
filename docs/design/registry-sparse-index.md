@@ -21,7 +21,7 @@ The guiding security rule is: **a signature authenticates bytes; it grants no ef
 - No code path may let a valid signature, mirror, or redirect change what capabilities a package is allowed to exercise.
 - Storage URLs must never leak into release identity or lock inputs so hosting migrations never require re-signing releases.
 - No hand-rolled elliptic-curve or X.509 cryptography.
-- `trout-kernel` remains strictly zero-dependency and `unsafe`-free; registry verification lives in `crates/trout-registry` (`#![forbid(unsafe_code)]`), reusing `trout-core`'s SHA-256 implementation.
+- `trout-kernel` remains strictly zero-dependency and `unsafe`-free; registry verification lives in `crates/trout-registry` (`#![forbid(unsafe_code)]`), reusing `trout-core`'s SHA-256 (backed by the RustCrypto `sha2` crate).
 
 ## Architecture Decisions & Tradeoffs
 
