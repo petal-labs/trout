@@ -1,0 +1,1415 @@
+use std::bytes
+
+use std::clock
+
+use std::collections
+
+use std::crypto
+
+use std::rand
+
+use std::slice
+
+use std::time
+
+pub enum UuidError {
+    InvalidUuid,
+    InvalidUlid,
+    ClockUnavailable,
+    RandUnavailable,
+    EntropyUnavailable,
+    UuidPoolFull,
+}
+
+pub enum Variant {
+    Ncs,
+    Rfc9562,
+    Microsoft,
+    Future,
+}
+
+/// A 128-bit RFC 9562 UUID stored in big-endian word order.
+pub struct Uuid {
+    hi: u64,
+    lo: u64,
+}
+
+/// A 128-bit Crockford Base32 ULID stored in big-endian word order.
+/// The top 48 bits hold the Unix timestamp in milliseconds; the low 80 bits hold randomness.
+pub struct Ulid {
+    hi: u64,
+    lo: u64,
+}
+
+fn fnv1a_mix_u64_be(mut state: u64, word: u64) -> u64 {
+    for i in 0..8 {
+        let shift = (7 - i) * 8
+        let octet = (word >> shift) & 255
+        state = (state ^ octet) *% 1099511628211
+    }
+    state
+}
+
+fn hash_128(hi: u64, lo: u64) -> u64 {
+    let seed: u64 = ((3421674724 as u64) << 32) | 2216829733
+    let h1 = fnv1a_mix_u64_be(seed, hi)
+    fnv1a_mix_u64_be(h1, lo)
+}
+
+fn cmp_128(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> slice::Ordering {
+    if a_hi < b_hi {
+        slice::Less
+    } else if a_hi > b_hi {
+        slice::Greater
+    } else if a_lo < b_lo {
+        slice::Less
+    } else if a_lo > b_lo {
+        slice::Greater
+    } else {
+        slice::Equal
+    }
+}
+
+impl slice::Ord for Uuid {
+    pub fn cmp(self, other: Uuid) -> slice::Ordering {
+        cmp_128(self.hi, self.lo, other.hi, other.lo)
+    }
+}
+
+impl collections::Eq for Uuid {
+    pub fn eq(self, other: Uuid) -> bool {
+        self.hi == other.hi && self.lo == other.lo
+    }
+}
+
+impl collections::Hash for Uuid {
+    pub fn hash(self) -> u64 {
+        hash_128(self.hi, self.lo)
+    }
+}
+
+impl slice::Ord for Ulid {
+    pub fn cmp(self, other: Ulid) -> slice::Ordering {
+        cmp_128(self.hi, self.lo, other.hi, other.lo)
+    }
+}
+
+impl collections::Eq for Ulid {
+    pub fn eq(self, other: Ulid) -> bool {
+        self.hi == other.hi && self.lo == other.lo
+    }
+}
+
+impl collections::Hash for Ulid {
+    pub fn hash(self) -> u64 {
+        hash_128(self.hi, self.lo)
+    }
+}
+
+/// The nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub fn nil() -> Uuid {
+    Uuid { hi: 0, lo: 0 }
+}
+
+/// The max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+pub fn max() -> Uuid {
+    Uuid { hi: u64::MAX, lo: u64::MAX }
+}
+
+/// RFC 9562 DNS namespace UUID (`6ba7b810-9dad-11d1-80b4-00c04fd430c8`).
+pub fn namespace_dns() -> Uuid {
+    Uuid { hi: ((1806153744 as u64) << 32) | 2645365201, lo: ((2159280320 as u64) << 32) | 1339306184 }
+}
+
+/// RFC 9562 URL namespace UUID (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`).
+pub fn namespace_url() -> Uuid {
+    Uuid { hi: ((1806153745 as u64) << 32) | 2645365201, lo: ((2159280320 as u64) << 32) | 1339306184 }
+}
+
+/// RFC 9562 OID namespace UUID (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
+pub fn namespace_oid() -> Uuid {
+    Uuid { hi: ((1806153746 as u64) << 32) | 2645365201, lo: ((2159280320 as u64) << 32) | 1339306184 }
+}
+
+/// RFC 9562 X.500 DN namespace UUID (`6ba7b814-9dad-11d1-80b4-00c04fd430c8`).
+pub fn namespace_x500() -> Uuid {
+    Uuid { hi: ((1806153748 as u64) << 32) | 2645365201, lo: ((2159280320 as u64) << 32) | 1339306184 }
+}
+
+/// Construct a UUID from a 128-bit unsigned integer (big-endian layout).
+pub fn from_u128(value: u128) -> Uuid {
+    Uuid { hi: (value >> 64) as u64, lo: value as u64 }
+}
+
+/// Convert a UUID to a 128-bit unsigned integer (big-endian layout).
+pub fn to_u128(id: Uuid) -> u128 {
+    ((id.hi as u128) << 64) | (id.lo as u128)
+}
+
+/// Construct a UUID from exactly 16 big-endian bytes.
+pub fn from_bytes(data: Bytes) -> Result[Uuid, UuidError] {
+    if data.len != 16 {
+        return Err(InvalidUuid)
+    }
+    let hi = match bytes::read_u64_be(data, 0) {
+        Some(v) => v,
+        None => return Err(InvalidUuid),
+    }
+    let lo = match bytes::read_u64_be(data, 8) {
+        Some(v) => v,
+        None => return Err(InvalidUuid),
+    }
+    Ok(Uuid { hi: hi, lo: lo })
+}
+
+/// Allocate a 16-byte big-endian representation of `id` in `p`.
+pub fn to_bytes(mut p: @stack, id: Uuid) -> Result[Bytes, UuidError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 16, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(UuidPoolFull),
+    }
+    let _ = bytes::write_u64_be(mut out, 0, id.hi)
+    let _ = bytes::write_u64_be(mut out, 8, id.lo)
+    Ok(out)
+}
+
+fn stamp_version_variant(hi: u64, lo: u64, version: u64) -> Uuid {
+    let ver_mask: u64 = 61440
+    let var_clear: u64 = 4611686018427387903
+    let var_rfc: u64 = (1 as u64) << 63
+    let h = (hi & ~ver_mask) | ((version & 15) << 12)
+    let l = (lo & var_clear) | var_rfc
+    Uuid { hi: h, lo: l }
+}
+
+fn uuid_byte(id: Uuid, idx: i64) -> i64 {
+    if idx < 0 || idx >= 16 {
+        return 0
+    }
+    if idx < 8 {
+        ((id.hi >> ((7 - idx) * 8)) & 255) as i64
+    } else {
+        ((id.lo >> ((15 - idx) * 8)) & 255) as i64
+    }
+}
+
+fn hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else {
+        -1
+    }
+}
+
+fn hex_char(nibble: i64, upper: bool) -> i64 {
+    if nibble < 10 {
+        48 + nibble
+    } else if upper {
+        55 + nibble
+    } else {
+        87 + nibble
+    }
+}
+
+fn uuid_nibble(id: Uuid, nibble_idx: i64) -> i64 {
+    let b = uuid_byte(id, nibble_idx / 2)
+    if nibble_idx % 2 == 0 {
+        b / 16
+    } else {
+        b % 16
+    }
+}
+
+fn format_hyphenated(mut p: @stack, id: Uuid, upper: bool) -> Result[Str, UuidError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 36, 45) {
+        Ok(b) => b,
+        Err(_) => return Err(UuidPoolFull),
+    }
+    let mut nib = 0
+    for i in 0..36 {
+        if i != 8 && i != 13 && i != 18 && i != 23 {
+            out[i] = hex_char(uuid_nibble(id, nib), upper) as u8
+            nib += 1
+        }
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUuid),
+    }
+}
+
+/// Format a UUID in canonical lowercase hyphenated form (`8-4-4-4-12`).
+pub fn format(mut p: @stack, id: Uuid) -> Result[Str, UuidError] @p ! Alloc(p) {
+    format_hyphenated(mut p, id, false)
+}
+
+/// Format a UUID in uppercase hyphenated form (`8-4-4-4-12`).
+pub fn format_upper(mut p: @stack, id: Uuid) -> Result[Str, UuidError] @p ! Alloc(p) {
+    format_hyphenated(mut p, id, true)
+}
+
+/// Format a UUID as 32 lowercase hexadecimal characters without hyphens.
+pub fn format_simple(mut p: @stack, id: Uuid) -> Result[Str, UuidError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 32, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(UuidPoolFull),
+    }
+    for i in 0..32 {
+        out[i] = hex_char(uuid_nibble(id, i), false) as u8
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUuid),
+    }
+}
+
+/// Format a UUID in RFC 9562 URN form (`urn:uuid:xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+pub fn format_urn(mut p: @stack, id: Uuid) -> Result[Str, UuidError] @p ! Alloc(p) {
+    let prefix = "urn:uuid:"
+    let mut out = match Bytes::try_alloc(mut p, 45, 45) {
+        Ok(b) => b,
+        Err(_) => return Err(UuidPoolFull),
+    }
+    for i in 0..9 {
+        out[i] = core::octet(prefix, i) as u8
+    }
+    let mut nib = 0
+    for j in 0..36 {
+        if j != 8 && j != 13 && j != 18 && j != 23 {
+            out[9 + j] = hex_char(uuid_nibble(id, nib), false) as u8
+            nib += 1
+        }
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUuid),
+    }
+}
+
+fn ascii_eq_ignore_case(a: i64, b: i64) -> bool {
+    let la = if a >= 65 && a <= 90 {
+        a + 32
+    } else {
+        a
+    }
+    let lb = if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+    la == lb
+}
+
+fn has_urn_prefix(s: Str) -> bool {
+    let prefix = "urn:uuid:"
+    if s.len < 9 {
+        return false
+    }
+    for i in 0..9 {
+        if !ascii_eq_ignore_case(core::octet(s, i), core::octet(prefix, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_hyphenated_at(s: Str, start: i64) -> Result[Uuid, UuidError] {
+    if core::octet(s, start + 8) != 45 || core::octet(s, start + 13) != 45 || core::octet(s, start + 18) != 45 || core::octet(s, start + 23) != 45 {
+        return Err(InvalidUuid)
+    }
+    let mut hi: u64 = 0
+    let mut lo: u64 = 0
+    let mut nib_idx = 0
+    for i in 0..36 {
+        if i != 8 && i != 13 && i != 18 && i != 23 {
+            let v = hex_nibble(core::octet(s, start + i))
+            if v < 0 {
+                return Err(InvalidUuid)
+            }
+            if nib_idx < 16 {
+                hi = (hi << 4) | (v as u64)
+            } else {
+                lo = (lo << 4) | (v as u64)
+            }
+            nib_idx += 1
+        }
+    }
+    Ok(Uuid { hi: hi, lo: lo })
+}
+
+fn parse_simple(s: Str) -> Result[Uuid, UuidError] {
+    let mut hi: u64 = 0
+    let mut lo: u64 = 0
+    for i in 0..32 {
+        let v = hex_nibble(core::octet(s, i))
+        if v < 0 {
+            return Err(InvalidUuid)
+        }
+        if i < 16 {
+            hi = (hi << 4) | (v as u64)
+        } else {
+            lo = (lo << 4) | (v as u64)
+        }
+    }
+    Ok(Uuid { hi: hi, lo: lo })
+}
+
+/// Parse a UUID from canonical hyphenated (`8-4-4-4-12`), simple 32-char hex,
+/// or URN (`urn:uuid:...`) form. Parsing is case-insensitive.
+pub fn parse(s: Str) -> Result[Uuid, UuidError] {
+    if s.len == 36 {
+        parse_hyphenated_at(s, 0)
+    } else if s.len == 32 {
+        parse_simple(s)
+    } else if s.len == 45 && has_urn_prefix(s) {
+        parse_hyphenated_at(s, 9)
+    } else {
+        Err(InvalidUuid)
+    }
+}
+
+/// Generate a random RFC 9562 UUIDv4 using `std::rand`.
+/// Deterministic and replayable inside `@sim_test`.
+pub fn new_v4() -> Result[Uuid, UuidError] ! Rand {
+    let hi = match rand::next_u64() {
+        Ok(v) => v,
+        Err(_) => return Err(RandUnavailable),
+    }
+    let lo = match rand::next_u64() {
+        Ok(v) => v,
+        Err(_) => return Err(RandUnavailable),
+    }
+    Ok(stamp_version_variant(hi, lo, 4))
+}
+
+/// Generate a cryptographically random RFC 9562 UUIDv4 using OS CSPRNG entropy.
+/// Returns `Err(EntropyUnavailable)` in `@sim_test` and freestanding environments.
+pub fn new_v4_secure() -> Result[Uuid, UuidError] ! Rand {
+    pool scratch = StackPool::fixed(32)
+    let mut raw = match Bytes::try_alloc(mut scratch, 16, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(UuidPoolFull),
+    }
+    match crypto::secure_fill(mut raw) {
+        Ok(_) => {
+        },
+        Err(_) => return Err(EntropyUnavailable),
+    }
+    let hi = match bytes::read_u64_be(raw, 0) {
+        Some(v) => v,
+        None => return Err(EntropyUnavailable),
+    }
+    let lo = match bytes::read_u64_be(raw, 8) {
+        Some(v) => v,
+        None => return Err(EntropyUnavailable),
+    }
+    Ok(stamp_version_variant(hi, lo, 4))
+}
+
+/// Deterministically construct an RFC 9562 UUIDv7 from a 48-bit Unix millisecond
+/// timestamp, 12-bit `rand_a`, and 62-bit `rand_b`.
+pub fn v7_from_parts(unix_ms: u64, rand_a: u16, rand_b: u64) -> Uuid {
+    let ts48 = unix_ms & 281474976710655
+    let ra12 = (rand_a as u64) & 4095
+    let rb62 = rand_b & 4611686018427387903
+    let hi = (ts48 << 16) | ((7 as u64) << 12) | ra12
+    let lo = ((1 as u64) << 63) | rb62
+    Uuid { hi: hi, lo: lo }
+}
+
+fn system_time_ms(t: time::SystemTime) -> Result[u64, UuidError] {
+    if t.secs < 0 {
+        return Err(ClockUnavailable)
+    }
+    let secs_u = t.secs as u64
+    let ms = secs_u *% 1000 +% ((t.nanos / 1000000) as u64)
+    if ms > 281474976710655 {
+        return Err(ClockUnavailable)
+    }
+    Ok(ms)
+}
+
+/// Generate a time-ordered RFC 9562 UUIDv7 using `std::time` and `std::rand`.
+/// Deterministic and replayable inside `@sim_test`.
+pub fn new_v7() -> Result[Uuid, UuidError] ! Clock, Rand {
+    let now = match time::system_now() {
+        Ok(t) => t,
+        Err(_) => return Err(ClockUnavailable),
+    }
+    let unix_ms = system_time_ms(now)?
+    let r1 = match rand::next_u64() {
+        Ok(v) => v,
+        Err(_) => return Err(RandUnavailable),
+    }
+    let r2 = match rand::next_u64() {
+        Ok(v) => v,
+        Err(_) => return Err(RandUnavailable),
+    }
+    Ok(v7_from_parts(unix_ms, (r1 & 4095) as u16, r2))
+}
+
+/// Construct an RFC 9562 UUIDv8 from custom 48-bit, 12-bit, and 62-bit fields.
+pub fn new_v8(custom_a: u64, custom_b: u16, custom_c: u64) -> Uuid {
+    let a48 = custom_a & 281474976710655
+    let b12 = (custom_b as u64) & 4095
+    let c62 = custom_c & 4611686018427387903
+    let hi = (a48 << 16) | ((8 as u64) << 12) | b12
+    let lo = ((1 as u64) << 63) | c62
+    Uuid { hi: hi, lo: lo }
+}
+
+// --- Pure-Trout streaming FIPS 180-4 SHA-1 (for RFC 9562 UUIDv5) ---
+fn rotl32(x: u32, n: u32) -> u32 {
+    x.rotate_right(32 - n)
+}
+
+fn rotr32(x: u32, n: u32) -> u32 {
+    x.rotate_right(n)
+}
+
+fn word_at(w: Slice[u32], idx: i64) -> u32 {
+    match core::get(w, idx) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn clear_16_words(mut w: Slice[u32]) {
+    for i in 0..16 {
+        let _ = core::set(mut w, i, 0)
+    }
+}
+
+fn load_block_word[T](ns: Uuid, data: T, byte_off: i64) -> u32 {
+    let mut acc: u32 = 0
+    for j in 0..4 {
+        let pos = byte_off + j
+        let b: u32 = if pos < 16 {
+            uuid_byte(ns, pos) as u32
+        } else {
+            core::octet(data, pos - 16) as u32
+        }
+        acc = (acc << 8) | b
+    }
+    acc
+}
+
+fn sha1_compress(mut state: Slice[u32], mut w: Slice[u32]) {
+    for i in 16..80 {
+        let v = word_at(w, i - 3) ^ word_at(w, i - 8) ^ word_at(w, i - 14) ^ word_at(w, i - 16)
+        let _ = core::set(mut w, i, rotl32(v, 1))
+    }
+    let mut a = word_at(state, 0)
+    let mut b = word_at(state, 1)
+    let mut c = word_at(state, 2)
+    let mut d = word_at(state, 3)
+    let mut e = word_at(state, 4)
+    for i in 0..80 {
+        let f: u32 = if i < 20 {
+            (b & c) | (~b & d)
+        } else if i < 40 {
+            b ^ c ^ d
+        } else if i < 60 {
+            (b & c) | (b & d) | (c & d)
+        } else {
+            b ^ c ^ d
+        }
+        let k: u32 = if i < 20 {
+            1518500249
+        } else if i < 40 {
+            1859775393
+        } else if i < 60 {
+            2400959708
+        } else {
+            3395469782
+        }
+        let temp = rotl32(a, 5) +% f +% e +% k +% word_at(w, i)
+        e = d
+        d = c
+        c = rotl32(b, 30)
+        b = a
+        a = temp
+    }
+    let _ = core::set(mut state, 0, word_at(state, 0) +% a)
+    let _ = core::set(mut state, 1, word_at(state, 1) +% b)
+    let _ = core::set(mut state, 2, word_at(state, 2) +% c)
+    let _ = core::set(mut state, 3, word_at(state, 3) +% d)
+    let _ = core::set(mut state, 4, word_at(state, 4) +% e)
+}
+
+fn sha1_ns_and_data[T](ns: Uuid, data: T) -> Uuid {
+    pool scratch = StackPool::fixed(1024)
+    let mut state: Slice[u32] = [1732584193, 4023233417, 2562383102, 271733878, 3285377520]
+    let mut w = match scratch.try_alloc_slice[u32](80, 0) {
+        Ok(s) => s,
+        Err(_) => return nil(),
+    }
+    let total = 16 + data.len
+    let mut off = 0
+    while total - off >= 64 {
+        for i in 0..16 {
+            let _ = core::set(mut w, i, load_block_word[T](ns, data, off + i * 4))
+        }
+        sha1_compress(mut state, mut w)
+        off += 64
+    }
+    clear_16_words(mut w)
+    let rem = total - off
+    for i in 0..rem {
+        let pos = off + i
+        let byte: u32 = if pos < 16 {
+            uuid_byte(ns, pos) as u32
+        } else {
+            core::octet(data, pos - 16) as u32
+        }
+        let wi = i / 4
+        let prev = word_at(w, wi)
+        let _ = core::set(mut w, wi, prev +% (byte << (24 - 8 * (i % 4))))
+    }
+    let pad_wi = rem / 4
+    let pad_prev = word_at(w, pad_wi)
+    let _ = core::set(mut w, pad_wi, pad_prev +% ((128 as u32) << (24 - 8 * (rem % 4))))
+    if rem >= 56 {
+        sha1_compress(mut state, mut w)
+        clear_16_words(mut w)
+    }
+    let bits = (total as u64) *% 8
+    let _ = core::set(mut w, 14, (bits >> 32) as u32)
+    let _ = core::set(mut w, 15, bits as u32)
+    sha1_compress(mut state, mut w)
+    let hi = ((word_at(state, 0) as u64) << 32) | (word_at(state, 1) as u64)
+    let lo = ((word_at(state, 2) as u64) << 32) | (word_at(state, 3) as u64)
+    stamp_version_variant(hi, lo, 5)
+}
+
+/// Generate a deterministic RFC 9562 UUIDv5 (SHA-1) from a namespace UUID and UTF-8 name.
+pub fn new_v5(namespace: Uuid, name: Str) -> Uuid {
+    sha1_ns_and_data[Str](namespace, name)
+}
+
+/// Generate a deterministic RFC 9562 UUIDv5 (SHA-1) from a namespace UUID and raw bytes.
+pub fn new_v5_bytes(namespace: Uuid, name: Bytes) -> Uuid {
+    sha1_ns_and_data[Bytes](namespace, name)
+}
+
+// --- Pure-Trout streaming FIPS 180-4 SHA-256 (for RFC 9562 UUIDv8 name-based helper) ---
+fn sha256_compress(mut state: Slice[u32], mut w: Slice[u32]) {
+    let k: Slice[u32] = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
+    for i in 16..64 {
+        let x = word_at(w, i - 15)
+        let y = word_at(w, i - 2)
+        let s0 = rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3)
+        let s1 = rotr32(y, 17) ^ rotr32(y, 19) ^ (y >> 10)
+        let val = word_at(w, i - 16) +% s0 +% word_at(w, i - 7) +% s1
+        let _ = core::set(mut w, i, val)
+    }
+    let mut a = word_at(state, 0)
+    let mut b = word_at(state, 1)
+    let mut c = word_at(state, 2)
+    let mut d = word_at(state, 3)
+    let mut e = word_at(state, 4)
+    let mut f = word_at(state, 5)
+    let mut g = word_at(state, 6)
+    let mut h = word_at(state, 7)
+    for i in 0..64 {
+        let sum1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let choose = (e & f) ^ (~e & g)
+        let t1 = h +% sum1 +% choose +% word_at(k, i) +% word_at(w, i)
+        let sum0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = sum0 +% majority
+        h = g
+        g = f
+        f = e
+        e = d +% t1
+        d = c
+        c = b
+        b = a
+        a = t1 +% t2
+    }
+    let _ = core::set(mut state, 0, word_at(state, 0) +% a)
+    let _ = core::set(mut state, 1, word_at(state, 1) +% b)
+    let _ = core::set(mut state, 2, word_at(state, 2) +% c)
+    let _ = core::set(mut state, 3, word_at(state, 3) +% d)
+    let _ = core::set(mut state, 4, word_at(state, 4) +% e)
+    let _ = core::set(mut state, 5, word_at(state, 5) +% f)
+    let _ = core::set(mut state, 6, word_at(state, 6) +% g)
+    let _ = core::set(mut state, 7, word_at(state, 7) +% h)
+}
+
+fn sha256_ns_and_data[T](ns: Uuid, data: T) -> Uuid {
+    pool scratch = StackPool::fixed(1024)
+    let mut state: Slice[u32] = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
+    let mut w = match scratch.try_alloc_slice[u32](64, 0) {
+        Ok(s) => s,
+        Err(_) => return nil(),
+    }
+    let total = 16 + data.len
+    let mut off = 0
+    while total - off >= 64 {
+        for i in 0..16 {
+            let _ = core::set(mut w, i, load_block_word[T](ns, data, off + i * 4))
+        }
+        sha256_compress(mut state, mut w)
+        off += 64
+    }
+    clear_16_words(mut w)
+    let rem = total - off
+    for i in 0..rem {
+        let pos = off + i
+        let byte: u32 = if pos < 16 {
+            uuid_byte(ns, pos) as u32
+        } else {
+            core::octet(data, pos - 16) as u32
+        }
+        let wi = i / 4
+        let prev = word_at(w, wi)
+        let _ = core::set(mut w, wi, prev +% (byte << (24 - 8 * (i % 4))))
+    }
+    let pad_wi = rem / 4
+    let pad_prev = word_at(w, pad_wi)
+    let _ = core::set(mut w, pad_wi, pad_prev +% ((128 as u32) << (24 - 8 * (rem % 4))))
+    if rem >= 56 {
+        sha256_compress(mut state, mut w)
+        clear_16_words(mut w)
+    }
+    let bits = (total as u64) *% 8
+    let _ = core::set(mut w, 14, (bits >> 32) as u32)
+    let _ = core::set(mut w, 15, bits as u32)
+    sha256_compress(mut state, mut w)
+    let hi = ((word_at(state, 0) as u64) << 32) | (word_at(state, 1) as u64)
+    let lo = ((word_at(state, 2) as u64) << 32) | (word_at(state, 3) as u64)
+    stamp_version_variant(hi, lo, 8)
+}
+
+/// Generate a deterministic SHA-256-based RFC 9562 UUIDv8 from a namespace UUID and UTF-8 name.
+pub fn new_v8_sha256(namespace: Uuid, name: Str) -> Uuid {
+    sha256_ns_and_data[Str](namespace, name)
+}
+
+/// Generate a deterministic SHA-256-based RFC 9562 UUIDv8 from a namespace UUID and raw bytes.
+pub fn new_v8_sha256_bytes(namespace: Uuid, name: Bytes) -> Uuid {
+    sha256_ns_and_data[Bytes](namespace, name)
+}
+
+impl Uuid {
+    /// Return the 4-bit UUID version field (bits 48..52).
+    pub fn version(self) -> u8 {
+        ((self.hi >> 12) & 15) as u8
+    }
+
+    /// Return the RFC 9562 variant field (top bits of octet 8).
+    pub fn variant(self) -> Variant {
+        let top = (self.lo >> 61) & 7
+        if top < 4 {
+            Ncs
+        } else if top < 6 {
+            Rfc9562
+        } else if top == 6 {
+            Microsoft
+        } else {
+            Future
+        }
+    }
+
+    /// Return `true` if this is the nil UUID (`00000000-0000-0000-0000-000000000000`).
+    pub fn is_nil(self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+
+    /// Return `true` if this is the max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+    pub fn is_max(self) -> bool {
+        self.hi == u64::MAX && self.lo == u64::MAX
+    }
+
+    /// Return the 48-bit Unix millisecond timestamp for UUIDv7 values, or `None` otherwise.
+    pub fn timestamp_ms(self) -> Option[u64] {
+        if self.version() == 7 {
+            Some(self.hi >> 16)
+        } else {
+            None
+        }
+    }
+
+    /// Convert this UUID to a 128-bit unsigned integer.
+    pub fn to_u128(self) -> u128 {
+        to_u128(self)
+    }
+
+    /// Allocate a 16-byte big-endian representation in `p`.
+    pub fn to_bytes(self, mut p: @stack) -> Result[Bytes, UuidError] @p ! Alloc(p) {
+        to_bytes(mut p, self)
+    }
+
+    /// Write 16 big-endian bytes into `out` starting at `offset`.
+    pub fn write_bytes(self, mut out: Bytes, offset: i64) -> bool {
+        if offset < 0 || offset > out.len - 16 {
+            return false
+        }
+        bytes::write_u64_be(mut out, offset, self.hi) && bytes::write_u64_be(mut out, offset + 8, self.lo)
+    }
+
+    /// Format in canonical lowercase hyphenated form (`8-4-4-4-12`).
+    pub fn format(self, mut p: @stack) -> Result[Str, UuidError] @p ! Alloc(p) {
+        format(mut p, self)
+    }
+
+    /// Format in uppercase hyphenated form (`8-4-4-4-12`).
+    pub fn format_upper(self, mut p: @stack) -> Result[Str, UuidError] @p ! Alloc(p) {
+        format_upper(mut p, self)
+    }
+
+    /// Format as 32 lowercase hexadecimal characters without hyphens.
+    pub fn format_simple(self, mut p: @stack) -> Result[Str, UuidError] @p ! Alloc(p) {
+        format_simple(mut p, self)
+    }
+
+    /// Format in RFC 9562 URN form (`urn:uuid:...`).
+    pub fn format_urn(self, mut p: @stack) -> Result[Str, UuidError] @p ! Alloc(p) {
+        format_urn(mut p, self)
+    }
+}
+
+// --- ULID (128-bit Crockford Base32 time-ordered identifiers) ---
+fn crockford_decode(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    let ch = if c >= 97 && c <= 122 {
+        c - 32
+    } else {
+        c
+    }
+    if ch == 79 {
+        return 0
+    }
+    if ch == 73 || ch == 76 {
+        return 1
+    }
+    if ch >= 65 && ch <= 72 {
+        return 10 + (ch - 65)
+    }
+    if ch == 74 || ch == 75 {
+        return 18 + (ch - 74)
+    }
+    if ch == 77 || ch == 78 {
+        return 20 + (ch - 77)
+    }
+    if ch >= 80 && ch <= 84 {
+        return 22 + (ch - 80)
+    }
+    if ch >= 86 && ch <= 90 {
+        return 27 + (ch - 86)
+    }
+    return -1
+}
+
+fn ulid_digit_val(id: Ulid, idx: i64) -> i64 {
+    if idx == 0 {
+        return ((id.hi >> 61) & 7) as i64
+    }
+    if idx >= 1 && idx <= 12 {
+        let shift = 61 - idx * 5
+        return ((id.hi >> shift) & 31) as i64
+    }
+    if idx == 13 {
+        return (((id.hi & 1) << 4) | (id.lo >> 60)) as i64
+    }
+    if idx >= 14 && idx <= 25 {
+        let shift = (25 - idx) * 5
+        return ((id.lo >> shift) & 31) as i64
+    }
+    0
+}
+
+/// Deterministically construct a ULID from a 48-bit Unix millisecond timestamp
+/// and 80 bits of randomness (`rand_hi` = top 16 bits, `rand_lo` = low 64 bits).
+pub fn ulid_from_parts(timestamp_ms: u64, rand_hi: u16, rand_lo: u64) -> Ulid {
+    let ts48 = timestamp_ms & 281474976710655
+    Ulid { hi: (ts48 << 16) | (rand_hi as u64), lo: rand_lo }
+}
+
+/// Generate a time-ordered ULID using `std::time` and `std::rand`.
+/// Deterministic and replayable inside `@sim_test`.
+pub fn ulid_new() -> Result[Ulid, UuidError] ! Clock, Rand {
+    let now = match time::system_now() {
+        Ok(t) => t,
+        Err(_) => return Err(ClockUnavailable),
+    }
+    let ts_ms = system_time_ms(now)?
+    let r1 = match rand::next_u64() {
+        Ok(v) => v,
+        Err(_) => return Err(RandUnavailable),
+    }
+    let r2 = match rand::next_u64() {
+        Ok(v) => v,
+        Err(_) => return Err(RandUnavailable),
+    }
+    Ok(ulid_from_parts(ts_ms, (r1 & 65535) as u16, r2))
+}
+
+/// Construct a ULID from a 128-bit unsigned integer.
+pub fn ulid_from_u128(value: u128) -> Ulid {
+    Ulid { hi: (value >> 64) as u64, lo: value as u64 }
+}
+
+/// Construct a ULID from exactly 16 big-endian bytes.
+pub fn ulid_from_bytes(data: Bytes) -> Result[Ulid, UuidError] {
+    if data.len != 16 {
+        return Err(InvalidUlid)
+    }
+    let hi = match bytes::read_u64_be(data, 0) {
+        Some(v) => v,
+        None => return Err(InvalidUlid),
+    }
+    let lo = match bytes::read_u64_be(data, 8) {
+        Some(v) => v,
+        None => return Err(InvalidUlid),
+    }
+    Ok(Ulid { hi: hi, lo: lo })
+}
+
+/// Convert a UUID into a ULID with the same 128-bit value.
+pub fn ulid_from_uuid(id: Uuid) -> Ulid {
+    Ulid { hi: id.hi, lo: id.lo }
+}
+
+/// Parse a 26-character Crockford Base32 ULID string (case-insensitive, accepts I/L as 1 and O as 0).
+pub fn ulid_parse(s: Str) -> Result[Ulid, UuidError] {
+    if s.len != 26 {
+        return Err(InvalidUlid)
+    }
+    let d0 = crockford_decode(core::octet(s, 0))
+    if d0 < 0 || d0 > 7 {
+        return Err(InvalidUlid)
+    }
+    let mut hi: u64 = (d0 as u64) << 61
+    for i in 1..13 {
+        let d = crockford_decode(core::octet(s, i))
+        if d < 0 {
+            return Err(InvalidUlid)
+        }
+        let shift = 61 - i * 5
+        hi = hi | ((d as u64) << shift)
+    }
+    let d13 = crockford_decode(core::octet(s, 13))
+    if d13 < 0 {
+        return Err(InvalidUlid)
+    }
+    hi = hi | (((d13 >> 4) & 1) as u64)
+    let mut lo: u64 = ((d13 & 15) as u64) << 60
+    for i in 14..26 {
+        let d = crockford_decode(core::octet(s, i))
+        if d < 0 {
+            return Err(InvalidUlid)
+        }
+        let shift = (25 - i) * 5
+        lo = lo | ((d as u64) << shift)
+    }
+    Ok(Ulid { hi: hi, lo: lo })
+}
+
+/// Format a ULID as a 26-character uppercase Crockford Base32 string.
+pub fn ulid_format(mut p: @stack, id: Ulid) -> Result[Str, UuidError] @p ! Alloc(p) {
+    let alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let mut out = match Bytes::try_alloc(mut p, 26, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(UuidPoolFull),
+    }
+    for i in 0..26 {
+        out[i] = core::octet(alphabet, ulid_digit_val(id, i)) as u8
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUlid),
+    }
+}
+
+impl Ulid {
+    /// Return the 48-bit Unix millisecond timestamp embedded in this ULID.
+    pub fn timestamp_ms(self) -> u64 {
+        self.hi >> 16
+    }
+
+    /// Convert this ULID to a 128-bit unsigned integer.
+    pub fn to_u128(self) -> u128 {
+        ((self.hi as u128) << 64) | (self.lo as u128)
+    }
+
+    /// Allocate a 16-byte big-endian representation in `p`.
+    pub fn to_bytes(self, mut p: @stack) -> Result[Bytes, UuidError] @p ! Alloc(p) {
+        let mut out = match Bytes::try_alloc(mut p, 16, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(UuidPoolFull),
+        }
+        let _ = bytes::write_u64_be(mut out, 0, self.hi)
+        let _ = bytes::write_u64_be(mut out, 8, self.lo)
+        Ok(out)
+    }
+
+    /// Convert this ULID into a UUID with the same 128-bit value.
+    pub fn to_uuid(self) -> Uuid {
+        Uuid { hi: self.hi, lo: self.lo }
+    }
+
+    /// Format as a 26-character uppercase Crockford Base32 string.
+    pub fn format(self, mut p: @stack) -> Result[Str, UuidError] @p ! Alloc(p) {
+        ulid_format(mut p, self)
+    }
+}
+
+// --- Tests ---
+@test
+fn rfc9562_v5_and_v8_vectors() {
+    pool p = StackPool::fixed(1024)
+    assert(nil().is_nil())
+    assert(!nil().is_max())
+    assert(max().is_max())
+    assert(!max().is_nil())
+    let dns_s = match format(mut p, namespace_dns()) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(dns_s, "6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+    let url_s = match format(mut p, namespace_url()) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(url_s, "6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+    let oid_s = match format(mut p, namespace_oid()) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(oid_s, "6ba7b812-9dad-11d1-80b4-00c04fd430c8")
+    let x500_s = match format(mut p, namespace_x500()) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(x500_s, "6ba7b814-9dad-11d1-80b4-00c04fd430c8")
+    // RFC 9562 / RFC 4122 Appendix B UUIDv5 vectors
+    let ex_v5 = new_v5(namespace_dns(), "www.example.com")
+    assert_eq(ex_v5.version() as i64, 5)
+    assert(match ex_v5.variant() {
+        Rfc9562 => true,
+        _ => false,
+    })
+    assert_eq(match format(mut p, ex_v5) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "2ed6657d-e927-568b-95e1-2665a8aea6a2")
+    let py_v5 = new_v5(namespace_dns(), "python.org")
+    assert_eq(match format(mut p, py_v5) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "886313e1-3b8a-5372-9b90-0c9aee199e5d")
+    let url_v5 = new_v5(namespace_url(), "https://trout.dev")
+    assert_eq(match format(mut p, url_v5) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "c02360e6-b68c-548a-b8fa-c8798515a158")
+    // Multi-block input (> 64 bytes) to exercise streaming block loop
+    let long_name = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-extra"
+    let long_bytes = match Bytes::from_str(mut p, long_name) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let long_a = new_v5(namespace_dns(), long_name)
+    let long_b = new_v5_bytes(namespace_dns(), long_bytes)
+    assert(long_a.eq(long_b))
+    assert_eq(long_a.version() as i64, 5)
+    // RFC 9562 UUIDv8 SHA-256 name-based vector
+    let ex_v8 = new_v8_sha256(namespace_dns(), "www.example.com")
+    assert_eq(ex_v8.version() as i64, 8)
+    assert(match ex_v8.variant() {
+        Rfc9562 => true,
+        _ => false,
+    })
+    assert_eq(match format(mut p, ex_v8) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "5c146b14-3c52-8afd-938a-375d0df1fbf6")
+    let ex_v8_bytes = new_v8_sha256_bytes(namespace_dns(), match Bytes::from_str(mut p, "www.example.com") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    })
+    assert(ex_v8.eq(ex_v8_bytes))
+    // Custom UUIDv8 fields
+    let custom_v8 = new_v8(123456789, 2730, 987654321)
+    assert_eq(custom_v8.version() as i64, 8)
+    assert(match custom_v8.variant() {
+        Rfc9562 => true,
+        _ => false,
+    })
+}
+
+@test
+fn parse_format_and_conversions() {
+    pool p = StackPool::fixed(1024)
+    let id = match parse("2ED6657D-E927-568B-95E1-2665A8AEA6A2") {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let simple = match parse("2ed6657de927568b95e12665a8aea6a2") {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let urn = match parse("URN:UUID:2ed6657d-e927-568b-95e1-2665a8aea6a2") {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(id.eq(simple))
+    assert(id.eq(urn))
+    assert_eq(match id.format(mut p) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "2ed6657d-e927-568b-95e1-2665a8aea6a2")
+    assert_eq(match id.format_upper(mut p) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "2ED6657D-E927-568B-95E1-2665A8AEA6A2")
+    assert_eq(match id.format_simple(mut p) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "2ed6657de927568b95e12665a8aea6a2")
+    assert_eq(match id.format_urn(mut p) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "urn:uuid:2ed6657d-e927-568b-95e1-2665a8aea6a2")
+    // u128 & bytes round-trip
+    let as_int = id.to_u128()
+    assert(from_u128(as_int).eq(id))
+    let raw = match id.to_bytes(mut p) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(raw.len, 16)
+    let from_raw = match from_bytes(raw) {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(from_raw.eq(id))
+    // Invalid inputs rejected
+    assert(match parse("") {
+        Err(e) => match e {
+            InvalidUuid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    assert(match parse("2ed6657d-e927-568b-95e1-2665a8aea6az") {
+        Err(e) => match e {
+            InvalidUuid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    assert(match parse("2ed6657d_e927_568b_95e1_2665a8aea6a2") {
+        Err(e) => match e {
+            InvalidUuid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    assert(match parse("urn:uuid:2ed6657de927568b95e12665a8aea6a2") {
+        Err(e) => match e {
+            InvalidUuid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    let short_buf = match Bytes::try_alloc(mut p, 15, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match from_bytes(short_buf) {
+        Err(e) => match e {
+            InvalidUuid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    // Bounded pool exhaustion
+    pool tiny = StackPool::fixed(16)
+    assert(match format(mut tiny, id) {
+        Err(e) => match e {
+            UuidPoolFull => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+}
+
+@test
+fn uuid_v7_ordering_and_map_keys() {
+    pool p = StackPool::fixed(4096)
+    let a = v7_from_parts(1700000000000, 1, 100)
+    let b = v7_from_parts(1700000000001, 0, 0)
+    let c = v7_from_parts(1700000000001, 0, 1)
+    assert_eq(a.version() as i64, 7)
+    assert(match a.variant() {
+        Rfc9562 => true,
+        _ => false,
+    })
+    assert_eq(match a.timestamp_ms() {
+        Some(ms) => ms as i64,
+        None => -1,
+    }, 1700000000000)
+    assert(match nil().timestamp_ms() {
+        None => true,
+        Some(_) => false,
+    })
+    assert(a.cmp(b).is_less())
+    assert(b.cmp(c).is_less())
+    assert(c.cmp(a).is_greater())
+    assert(a.cmp(a).is_equal())
+    // HashMap[Uuid, i64]
+    let mut hm = match collections::hash_map[Uuid, i64](mut p, 16) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(hm.insert(a, 10))
+    assert(hm.insert(b, 20))
+    assert_eq(match hm.get(a) {
+        Some(v) => v,
+        None => -1,
+    }, 10)
+    assert_eq(match hm.get(b) {
+        Some(v) => v,
+        None => -1,
+    }, 20)
+    assert(match hm.get(c) {
+        None => true,
+        Some(_) => false,
+    })
+    // BTreeMap[Uuid, i64]
+    let mut bm = match collections::btree_map[Uuid, i64](mut p, 16) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(bm.insert(c, 30))
+    assert(bm.insert(a, 10))
+    assert(bm.insert(b, 20))
+    assert_eq(match bm.get(a) {
+        Some(v) => v,
+        None => -1,
+    }, 10)
+    assert_eq(match bm.get(b) {
+        Some(v) => v,
+        None => -1,
+    }, 20)
+    assert_eq(match bm.get(c) {
+        Some(v) => v,
+        None => -1,
+    }, 30)
+}
+
+@test
+fn ulid_parse_format_and_ordering() {
+    pool p = StackPool::fixed(4096)
+    // Standard ULID reference vector
+    let parsed = match ulid_parse("01ARZ3NDEKTSV4RRFFQ69G5FAV") {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(parsed.timestamp_ms() as i64, 1469922850259)
+    assert_eq(match ulid_format(mut p, parsed) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    // Case-insensitive and Crockford aliases (i/l -> 1, o -> 0)
+    let aliased = match ulid_parse("olARZ3NDEKTSV4RRFFQ69G5FAV") {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(parsed.eq(aliased))
+    // Min & max ULID boundaries
+    let umin = match ulid_parse("00000000000000000000000000") {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(umin.to_u128(), 0)
+    let umax = match ulid_parse("7ZZZZZZZZZZZZZZZZZZZZZZZZZ") {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match ulid_format(mut p, umax) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "7ZZZZZZZZZZZZZZZZZZZZZZZZZ")
+    assert(umax.to_uuid().is_max())
+    // Overflow (> 128 bits) and invalid characters rejected
+    assert(match ulid_parse("80000000000000000000000000") {
+        Err(e) => match e {
+            InvalidUlid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    assert(match ulid_parse("01ARZ3NDEKTSV4RRFFQ69G5FAU") {
+        Err(e) => match e {
+            InvalidUlid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    assert(match ulid_parse("01ARZ3NDEKTSV4RRFFQ69G5FA") {
+        Err(e) => match e {
+            InvalidUlid => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    // Deterministic construction, ordering, and map key support
+    let u1 = ulid_from_parts(1700000000000, 1, 2)
+    let u2 = ulid_from_parts(1700000000001, 0, 0)
+    assert(u1.cmp(u2).is_less())
+    let raw = match u1.to_bytes(mut p) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let u1_rt = match ulid_from_bytes(raw) {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(u1.eq(u1_rt))
+    assert(ulid_from_u128(u1.to_u128()).eq(u1))
+    assert(ulid_from_uuid(u1.to_uuid()).eq(u1))
+    let mut um = match collections::hash_map[Ulid, i64](mut p, 16) {
+        Ok(m) => m,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(um.insert(u1, 42))
+    assert_eq(match um.get(u1) {
+        Some(v) => v,
+        None => -1,
+    }, 42)
+}
+
+@sim_test
+fn deterministic_v4_v7_and_ulid_in_sim() ! Clock, Rand, Async {
+    let a4 = match new_v4() {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let b4 = match new_v4() {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(a4.version() as i64, 4)
+    assert(match a4.variant() {
+        Rfc9562 => true,
+        _ => false,
+    })
+    assert(!a4.eq(b4))
+    // Secure CSPRNG is intentionally unavailable under deterministic simulation.
+    assert(match new_v4_secure() {
+        Err(e) => match e {
+            EntropyUnavailable => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    // UUIDv7 and ULID advance monotonically with simulated virtual time.
+    let v7_a = match new_v7() {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let ulid_a = match ulid_new() {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(clock::sleep_ms(25).await)
+    let v7_b = match new_v7() {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let ulid_b = match ulid_new() {
+        Ok(u) => u,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(v7_a.cmp(v7_b).is_less())
+    assert(ulid_a.cmp(ulid_b).is_less())
+    assert_eq(match v7_a.timestamp_ms() {
+        Some(ms) => ms as i64,
+        None => -1,
+    }, 0)
+    assert_eq(match v7_b.timestamp_ms() {
+        Some(ms) => ms as i64,
+        None => -1,
+    }, 25)
+    assert_eq(ulid_a.timestamp_ms() as i64, 0)
+    assert_eq(ulid_b.timestamp_ms() as i64, 25)
+}
