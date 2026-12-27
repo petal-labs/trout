@@ -1618,6 +1618,8 @@ dependencies = [
  "memmap2",
  "mio",
  "ml-dsa",
+ "p256",
+ "p384",
  "rustix",
  "rustls",
  "rustls-native-certs",

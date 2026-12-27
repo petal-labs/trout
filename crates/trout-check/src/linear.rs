@@ -14,8 +14,11 @@ pub fn linear_handle(name: &str) -> bool {
     matches!(
         name,
         "std__crypto__Sha256"
+            | "std__crypto__Sha384"
             | "std__crypto__Sha512"
             | "std__crypto__Ed25519SigningKey"
+            | "std__crypto__EcdsaP256SigningKey"
+            | "std__crypto__EcdsaP384SigningKey"
             | "std__crypto__X25519SecretKey"
             | "std__crypto__MlDsa65SigningKey"
             | "std__crypto__MlDsa87SigningKey"
@@ -281,8 +284,11 @@ impl Check<'_> {
                     ExprKind::Path(p) if {
                         let name = p.display_str();
                         name.starts_with("core::sha256_")
+                            || name.starts_with("core::sha384_")
                             || name.starts_with("core::sha512_")
                             || name.starts_with("core::ed25519_")
+                            || name.starts_with("core::ecdsa_p256_")
+                            || name.starts_with("core::ecdsa_p384_")
                             || name.starts_with("core::x25519_")
                             || name.starts_with("core::ml_dsa65_")
                             || name.starts_with("core::ml_dsa87_")
