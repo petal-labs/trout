@@ -11,8 +11,7 @@ pub use json::JsonVal;
 pub use sha256::{Sha256, sha256_hex, sha256_prefixed};
 pub use sorts::{FunSort, Signature, Sort};
 pub use verdict::{
-    KERNEL_VERSION, ProofCacheKeyInput, ProofCert, ProofStatus, ProofTier, UnknownReason,
-    ValidatedCounterexample, compute_proof_cache_key,
+    KERNEL_VERSION, ProofCert, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
 };
 
 #[cfg(test)]
@@ -57,7 +56,20 @@ mod tests {
         "#;
         let checked = check_alethe_proof(cert, &sig()).expect("valid Farkas proof must pass");
         assert_eq!(checked.step_count, 1);
-        assert!(checked.cert_hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn checked_certificate_returns_canonical_text() {
+        let cert = "(assume   h1 (<= x 10))\n(assume h2   (>= x 11))\n\
+                    (step t2 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+        let checked = check_alethe_proof(cert, &sig()).expect("valid certificate must pass");
+        let expected = [
+            "(assume h1 (<= x 10))",
+            "(assume h2 (>= x 11))",
+            "(step t2 (cl) :rule la_generic :premises (h1 h2) :args (1 1))",
+        ]
+        .join("\n");
+        assert_eq!(checked.canonical, expected);
     }
 
     #[test]

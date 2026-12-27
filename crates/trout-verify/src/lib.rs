@@ -2,15 +2,17 @@
 //! Independent Counterexample Validator (`trout-verify`).
 
 pub mod cache;
+pub mod cache_key;
 mod ghost;
 mod moving_avg;
 pub mod vc_gen;
 
+use crate::cache_key::{ProofCacheKeyInput, compute_proof_cache_key};
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
 use trout_kernel::{
-    FunSort, ProofCacheKeyInput, ProofStatus, ProofTier, Signature, Sort, UnknownReason,
-    ValidatedCounterexample, check_alethe_proof, compute_proof_cache_key,
+    CheckedCertificate, FunSort, ProofStatus, ProofTier, Signature, Sort, UnknownReason,
+    ValidatedCounterexample, check_alethe_proof, sha256_prefixed,
 };
 use trout_lir::{ExecContext, RuntimeTrap, StackPoolRuntime, Val};
 use trout_syntax::ast::*;
@@ -1377,6 +1379,11 @@ pub(crate) fn int_signature<S: Into<String>>(names: impl IntoIterator<Item = S>)
     sig
 }
 
+/// The certificate hash: SHA-256 of the canonical certificate text the kernel returns.
+pub(crate) fn certificate_hash(checked: &CheckedCertificate) -> String {
+    sha256_prefixed(checked.canonical.as_bytes())
+}
+
 /// Checks a Tier 0 certificate against `sig`, the constants and functions its generator
 /// declares.
 fn prove_via_alethe(
@@ -1393,7 +1400,11 @@ fn prove_via_alethe(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(cert_src, sig) {
-        Ok(checked) => ProofStatus::proven(checked.cert_hash, ProofTier::Tier0Builtin, cache_key),
+        Ok(checked) => ProofStatus::proven(
+            certificate_hash(&checked),
+            ProofTier::Tier0Builtin,
+            cache_key,
+        ),
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
@@ -1537,6 +1548,18 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use trout_syntax::parse_source;
+
+    #[test]
+    fn certificate_hash_matches_kernel_era_hash() {
+        let sig = int_signature(["x".to_string()]);
+        let cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n\
+                    (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+        let checked = check_alethe_proof(cert, &sig).expect("valid Farkas proof must pass");
+        assert_eq!(
+            certificate_hash(&checked),
+            "sha256:021503249708f272561fad9fffc3e0bba5983f6f1b140762fbddf9022e97ecda"
+        );
+    }
 
     fn load_example(rel: &str) -> SourceFile {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

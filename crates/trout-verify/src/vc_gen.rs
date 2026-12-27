@@ -12,14 +12,14 @@
 
 pub(crate) mod structured;
 
-use crate::{Callee, Callees, ObligationResult};
+use crate::cache_key::{ProofCacheKeyInput, compute_proof_cache_key};
+use crate::{Callee, Callees, ObligationResult, certificate_hash};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
 use trout_kernel::alethe::I256;
 use trout_kernel::{
-    ProofCacheKeyInput, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
-    check_alethe_proof, compute_proof_cache_key,
+    ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample, check_alethe_proof,
 };
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
@@ -2807,7 +2807,11 @@ fn emit_and_check_farkas_cert(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(&cert_src, &sig) {
-        Ok(checked) => ProofStatus::proven(checked.cert_hash, ProofTier::Tier0Builtin, cache_key),
+        Ok(checked) => ProofStatus::proven(
+            certificate_hash(&checked),
+            ProofTier::Tier0Builtin,
+            cache_key,
+        ),
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
