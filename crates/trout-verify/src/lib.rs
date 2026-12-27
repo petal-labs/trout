@@ -958,7 +958,6 @@ fn check_overflow_obligations(
                 &format!("(vc mul4_no_overflow {qname})"),
                 spec_hash,
                 policy,
-                ProofTier::Tier0Builtin,
             );
             obligations.push(ObligationResult {
                 code: "V0108",
@@ -1018,7 +1017,6 @@ fn check_overflow_obligations(
                 &format!("(vc prefix_add_no_overflow {qname} [{lo}, {hi}])"),
                 spec_hash,
                 policy,
-                ProofTier::Tier0Builtin,
             );
             obligations.push(ObligationResult {
                 code: "V0108",
@@ -1175,7 +1173,6 @@ fn check_postcondition_obligations(
                 &format!("(vc atomic_rollback {qname})"),
                 spec_hash,
                 policy,
-                ProofTier::Tier0Builtin,
             );
             obligations.push(ObligationResult {
                 code: "V0104",
@@ -1294,7 +1291,6 @@ fn check_postcondition_obligations(
             &format!("(vc postconditions {qname})"),
             spec_hash,
             policy,
-            ProofTier::Tier0Builtin,
         );
         obligations.push(ObligationResult {
             code: "V0104",
@@ -1389,7 +1385,6 @@ fn prove_via_alethe(
     vc_sexpr: &str,
     spec_hash: &str,
     policy: &VerifierPolicy,
-    tier: ProofTier,
 ) -> ProofStatus {
     let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
         regenerated_vc_sexpr: vc_sexpr,
@@ -1398,7 +1393,7 @@ fn prove_via_alethe(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(cert_src, sig) {
-        Ok(checked) => ProofStatus::proven(checked.cert_hash, tier, cache_key),
+        Ok(checked) => ProofStatus::proven(checked.cert_hash, ProofTier::Tier0Builtin, cache_key),
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
