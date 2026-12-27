@@ -1,0 +1,575 @@
+// Integer metrics. Allocate storage once, then update and scrape into a
+// caller-provided bounded writer without allocating per observation.
+use std::fmt
+
+use std::thread
+
+pub enum MetricsError {
+    InvalidBounds,
+    InvalidName,
+    MetricsPoolFull,
+    OutputFull,
+}
+
+pub struct Counter @p {
+    slot: Slice[u64],
+}
+
+pub struct Gauge @p {
+    slot: Slice[i64],
+}
+
+pub struct Histogram @p {
+    bounds: Slice[u64],
+    bins: Slice[u64],
+    totals: Slice[u64],
+}
+
+fn item(xs: Slice[u64], i: i64) -> u64 {
+    match core::get(xs, i) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+pub fn counter(mut p: @stack) -> Result[Counter, PoolFull] @p ! Alloc(p) {
+    let slot = p.try_alloc_slice[u64](1, 0)?
+    Ok(Counter { slot: slot })
+}
+
+impl Counter {
+    pub fn value(self) -> u64 {
+        item(self.slot, 0)
+    }
+
+    pub fn add(mut self, n: u64) -> bool {
+        let v = self.value()
+        if n > u64::MAX - v {
+            return false
+        }
+        let mut slot = self.slot
+        core::set(mut slot, 0, v + n)
+    }
+}
+
+pub fn gauge(mut p: @stack) -> Result[Gauge, PoolFull] @p ! Alloc(p) {
+    let slot = p.try_alloc_slice[i64](1, 0)?
+    Ok(Gauge { slot: slot })
+}
+
+impl Gauge {
+    pub fn value(self) -> i64 {
+        match core::get(self.slot, 0) {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    pub fn set(mut self, n: i64) {
+        let mut slot = self.slot
+        let _ = core::set(mut slot, 0, n)
+    }
+}
+
+fn increasing(bounds: Slice[u64]) -> bool {
+    for i in 1..bounds.len {
+        if item(bounds, i) <= item(bounds, i - 1) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn histogram(mut p: @stack, bounds: Slice[u64]) -> Result[Histogram, MetricsError] @p ! Alloc(p) {
+    if !increasing(bounds) {
+        return Err(InvalidBounds)
+    }
+    let mut limits = match p.try_alloc_slice[u64](bounds.len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(MetricsPoolFull),
+    }
+    for i in 0..bounds.len {
+        let _ = core::set(mut limits, i, item(bounds, i))
+    }
+    let bins = match p.try_alloc_slice[u64](bounds.len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(MetricsPoolFull),
+    }
+    let totals = match p.try_alloc_slice[u64](2, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(MetricsPoolFull),
+    }
+    Ok(Histogram { bounds: limits, bins: bins, totals: totals })
+}
+
+impl Histogram {
+    pub fn count(self) -> u64 {
+        item(self.totals, 0)
+    }
+
+    pub fn sum(self) -> u64 {
+        item(self.totals, 1)
+    }
+
+    pub fn observe(mut self, n: u64) -> bool {
+        let count = self.count()
+        let sum = self.sum()
+        if count == u64::MAX || n > u64::MAX - sum {
+            return false
+        }
+        let mut lo = 0
+        let mut hi = self.bounds.len
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if item(self.bounds, mid) < n {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let mut bins = self.bins
+        if lo < bins.len {
+            let next = item(bins, lo) + 1
+            let _ = core::set(mut bins, lo, next)
+        }
+        let mut totals = self.totals
+        let _ = core::set(mut totals, 0, count + 1)
+        let _ = core::set(mut totals, 1, sum + n)
+        true
+    }
+}
+
+pub struct AtomicCounter @p {
+    value: thread::AtomicU64,
+}
+
+pub struct AtomicGauge @p {
+    value: thread::AtomicI64,
+}
+
+pub fn atomic_counter(mut p: @stack) -> Result[AtomicCounter, thread::ThreadError] @p ! Thread, Alloc(p) {
+    let cell = thread::atomic_u64(mut p, 0)?
+    Ok(AtomicCounter { value: cell })
+}
+
+impl AtomicCounter {
+    pub fn value(self) -> Result[u64, thread::ThreadError] ! Thread {
+        self.value.load()
+    }
+
+    pub fn add(self, n: u64) -> Result[bool, thread::ThreadError] ! Thread {
+        while true {
+            let v = self.value.load()?
+            if n > u64::MAX - v {
+                return Ok(false)
+            }
+            if self.value.compare_exchange(v, v + n)? {
+                return Ok(true)
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub fn atomic_gauge(mut p: @stack) -> Result[AtomicGauge, thread::ThreadError] @p ! Thread, Alloc(p) {
+    let cell = thread::atomic_i64(mut p, 0)?
+    Ok(AtomicGauge { value: cell })
+}
+
+impl AtomicGauge {
+    pub fn value(self) -> Result[i64, thread::ThreadError] ! Thread {
+        self.value.load()
+    }
+
+    pub fn set(self, n: i64) -> Result[bool, thread::ThreadError] ! Thread {
+        self.value.store(n)
+    }
+}
+
+// Scoped workers accept records of scalars and synchronization handles.
+// Store the finite bucket handles inline so no slice crosses a worker boundary.
+struct AtomicBin {
+    upper: u64,
+    count: thread::AtomicU64,
+}
+
+pub struct AtomicHistogram @p {
+    gate: thread::Semaphore,
+    count: thread::AtomicU64,
+    sum: thread::AtomicU64,
+    length: i64,
+    bin0: AtomicBin,
+    bin1: AtomicBin,
+    bin2: AtomicBin,
+    bin3: AtomicBin,
+    bin4: AtomicBin,
+    bin5: AtomicBin,
+    bin6: AtomicBin,
+    bin7: AtomicBin,
+}
+
+fn atomic_bin(mut p: @stack, bounds: Slice[u64], i: i64, unused: thread::AtomicU64) -> Result[AtomicBin, thread::ThreadError] @p ! Thread, Alloc(p) {
+    match core::get(bounds, i) {
+        Some(limit) => {
+            let cell = thread::atomic_u64(mut p, 0)?
+            Ok(AtomicBin { upper: limit, count: cell })
+        },
+        None => Ok(AtomicBin { upper: 0, count: unused }),
+    }
+}
+
+pub fn atomic_histogram(mut p: @stack, bounds: Slice[u64]) -> Result[AtomicHistogram, thread::ThreadError] @p ! Thread, Alloc(p) {
+    if bounds.len > 8 || !increasing(bounds) {
+        return Err(thread::Invalid)
+    }
+    let gate = thread::semaphore(mut p, 1)?
+    let count = thread::atomic_u64(mut p, 0)?
+    let sum = thread::atomic_u64(mut p, 0)?
+    Ok(AtomicHistogram { gate: gate, count: count, sum: sum, length: bounds.len, bin0: atomic_bin(mut p, bounds, 0, count)?, bin1: atomic_bin(mut p, bounds, 1, count)?, bin2: atomic_bin(mut p, bounds, 2, count)?, bin3: atomic_bin(mut p, bounds, 3, count)?, bin4: atomic_bin(mut p, bounds, 4, count)?, bin5: atomic_bin(mut p, bounds, 5, count)?, bin6: atomic_bin(mut p, bounds, 6, count)?, bin7: atomic_bin(mut p, bounds, 7, count)? })
+}
+
+impl AtomicHistogram {
+    fn bin(self, i: i64) -> AtomicBin {
+        match i {
+            0 => self.bin0,
+            1 => self.bin1,
+            2 => self.bin2,
+            3 => self.bin3,
+            4 => self.bin4,
+            5 => self.bin5,
+            6 => self.bin6,
+            _ => self.bin7,
+        }
+    }
+
+    fn record(self, n: u64) -> Result[bool, thread::ThreadError] ! Thread {
+        let count = self.count.load()?
+        let sum = self.sum.load()?
+        if count == u64::MAX || n > u64::MAX - sum {
+            return Ok(false)
+        }
+        for i in 0..self.length {
+            let b = self.bin(i)
+            if n <= b.upper {
+                let _ = b.count.fetch_add(1)?
+                break
+            }
+        }
+        let _ = self.sum.store(sum + n)?
+        self.count.store(count + 1)
+    }
+
+    pub fn observe(self, n: u64) -> Result[bool, thread::ThreadError] ! Thread {
+        let _ = self.gate.acquire()?
+        let result = self.record(n)
+        let _ = self.gate.release()?
+        result
+    }
+
+    fn copy_bins(self, mut dst: Histogram) -> Result[bool, thread::ThreadError] ! Thread {
+        let mut bins = dst.bins
+        for i in 0..self.length {
+            let b = self.bin(i)
+            let n = b.count.load()?
+            let _ = core::set(mut bins, i, n)
+        }
+        let mut totals = dst.totals
+        let _ = core::set(mut totals, 0, self.count.load()?)
+        let _ = core::set(mut totals, 1, self.sum.load()?)
+        Ok(true)
+    }
+
+    pub fn snapshot(self, mut dst: Histogram) -> Result[bool, thread::ThreadError] ! Thread {
+        if dst.bounds.len != self.length {
+            return Err(thread::Invalid)
+        }
+        for i in 0..self.length {
+            let b = self.bin(i)
+            if b.upper != item(dst.bounds, i) {
+                return Err(thread::Invalid)
+            }
+        }
+        let _ = self.gate.acquire()?
+        let result = self.copy_bins(mut dst)
+        let _ = self.gate.release()?
+        result
+    }
+}
+
+pub enum Sample {
+    CounterValue(Str, u64),
+    GaugeValue(Str, i64),
+    HistogramValue(Str, Histogram),
+}
+
+fn metric_name(s: Str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        if !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && c != 95 && c != 58 && !(i > 0 && c >= 48 && c <= 57) {
+            return false
+        }
+    }
+    true
+}
+
+fn header(mut w: fmt::Writer, name: Str, suffix: Str, kind: Str) -> bool {
+    w.write_str("# TYPE ") && w.write_str(name) && w.write_str(suffix) && w.write_str(" ") && w.write_str(kind) && w.write_str("\n")
+}
+
+fn hist_text(mut w: fmt::Writer, name: Str, h: Histogram) -> bool {
+    if !header(mut w, name, "", "histogram") {
+        return false
+    }
+    let mut cumulative: u64 = 0
+    for i in 0..h.bounds.len {
+        cumulative += item(h.bins, i)
+        if !w.write_str(name) || !w.write_str("_bucket{le=\"") || !w.write_u64(item(h.bounds, i)) || !w.write_str("\"} ") || !w.write_u64(cumulative) || !w.write_str("\n") {
+            return false
+        }
+    }
+    w.write_str(name) && w.write_str("_bucket{le=\"+Inf\"} ") && w.write_u64(h.count()) && w.write_str("\n") && w.write_str(name) && w.write_str("_sum ") && w.write_u64(h.sum()) && w.write_str("\n") && w.write_str(name) && w.write_str("_count ") && w.write_u64(h.count()) && w.write_str("\n")
+}
+
+fn family(sample: Sample) -> Str {
+    match sample {
+        CounterValue(s, _) => s,
+        GaugeValue(s, _) => s,
+        HistogramValue(s, _) => s,
+    }
+}
+
+fn derived(base: Str, suffix: Str, other: Str) -> bool {
+    if other.len - base.len != suffix.len {
+        return false
+    }
+    let prefix = match core::view(other, 0, base.len) {
+        Some(v) => v,
+        None => return false,
+    }
+    let end = match core::view(other, base.len, other.len) {
+        Some(v) => v,
+        None => return false,
+    }
+    prefix.eq(base) && end.eq(suffix)
+}
+
+fn reserves(sample: Sample, other: Str) -> bool {
+    match sample {
+        CounterValue(s, _) => derived(s, "_total", other) || derived(s, "_created", other),
+        HistogramValue(s, _) => derived(s, "_bucket", other) || derived(s, "_sum", other) || derived(s, "_count", other) || derived(s, "_created", other),
+        GaugeValue(_, _) => false,
+    }
+}
+
+fn exposition(mut w: fmt::Writer, samples: Slice[Sample], open: bool) -> Result[bool, MetricsError] {
+    for i in 0..samples.len {
+        let sample = match core::get(samples, i) {
+            Some(v) => v,
+            None => return Err(InvalidName),
+        }
+        let name = family(sample)
+        if !metric_name(name) {
+            return Err(InvalidName)
+        }
+        for j in 0..i {
+            let prior = match core::get(samples, j) {
+                Some(v) => v,
+                None => return Err(InvalidName),
+            }
+            let before = family(prior)
+            if name.eq(before) || reserves(prior, name) || reserves(sample, before) {
+                return Err(InvalidName)
+            }
+        }
+        let ok = match sample {
+            CounterValue(name, v) => {
+                let suffix = if open {
+                    ""
+                } else {
+                    "_total"
+                }
+                header(mut w, name, suffix, "counter") && w.write_str(name) && w.write_str("_total ") && w.write_u64(v) && w.write_str("\n")
+            },
+            GaugeValue(name, v) => {
+                header(mut w, name, "", "gauge") && w.write_str(name) && w.write_str(" ") && w.write_i64(v) && w.write_str("\n")
+            },
+            HistogramValue(name, h) => {
+                hist_text(mut w, name, h)
+            },
+        }
+        if !ok {
+            return Err(OutputFull)
+        }
+    }
+    if open && !w.write_str("# EOF\n") {
+        return Err(OutputFull)
+    }
+    Ok(true)
+}
+
+pub fn write_prometheus(mut w: fmt::Writer, samples: Slice[Sample]) -> Result[bool, MetricsError] {
+    let mut cursor = w
+    let _ = exposition(mut cursor, samples, false)?
+    w = cursor
+    Ok(true)
+}
+
+pub fn write_openmetrics(mut w: fmt::Writer, samples: Slice[Sample]) -> Result[bool, MetricsError] {
+    let mut cursor = w
+    let _ = exposition(mut cursor, samples, true)?
+    w = cursor
+    Ok(true)
+}
+
+fn exposition_examples() -> bool {
+    pool p = StackPool::fixed(4000)
+    let mut c = match counter(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let mut g = match gauge(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let bounds: Slice[u64] = [2, 4]
+    let mut h = match histogram(mut p, bounds) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    assert(c.add(3) && !c.add(u64::MAX))
+    g.set(-5)
+    assert(h.observe(2) && h.observe(3) && h.observe(5))
+    assert(!h.observe(u64::MAX))
+    let samples: Slice[Sample] = [CounterValue("requests", c.value()), GaugeValue("offset", g.value()), HistogramValue("size", h)]
+    let mut w = match fmt::writer(mut p, 512) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if !match write_openmetrics(mut w, samples) {
+        Ok(v) => v,
+        Err(_) => false,
+    } {
+        return false
+    }
+    let invalid: Slice[Sample] = [HistogramValue("size", h), GaugeValue("size_sum", 0)]
+    assert(match write_prometheus(mut w, invalid) {
+        Err(InvalidName) => true,
+        _ => false,
+    })
+    let output = match w.into_str() {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if !output.eq("# TYPE requests counter\nrequests_total 3\n# TYPE offset gauge\noffset -5\n# TYPE size histogram\nsize_bucket{le=\"2\"} 1\nsize_bucket{le=\"4\"} 2\nsize_bucket{le=\"+Inf\"} 3\nsize_sum 10\nsize_count 3\n# EOF\n") {
+        return false
+    }
+    let mut prometheus = match fmt::writer(mut p, 128) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let sample: Slice[Sample] = [CounterValue("requests", 3)]
+    if !match write_prometheus(mut prometheus, sample) {
+        Ok(v) => v,
+        Err(_) => false,
+    } {
+        return false
+    }
+    let plain = match prometheus.into_str() {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    plain.eq("# TYPE requests_total counter\nrequests_total 3\n")
+}
+
+@test
+fn checked_exposition_text() {
+    assert(exposition_examples())
+}
+
+struct WorkerMetrics {
+    counter: AtomicCounter,
+    gauge: AtomicGauge,
+    hist: AtomicHistogram,
+}
+
+fn count_requests(m: WorkerMetrics) -> i64 ! Thread {
+    for i in 0..20 {
+        if !match m.counter.add(1) {
+            Ok(v) => v,
+            Err(_) => false,
+        } {
+            return -1
+        }
+        if !match m.hist.observe(i as u64) {
+            Ok(v) => v,
+            Err(_) => false,
+        } {
+            return -1
+        }
+    }
+    if match m.gauge.set(-2) {
+        Ok(v) => v,
+        Err(_) => false,
+    } {
+        20
+    } else {
+        -1
+    }
+}
+
+fn concurrent_samples() -> bool ! Thread {
+    if !thread::supported() {
+        return true
+    }
+    pool p = StackPool::fixed(10000)
+    let c = match atomic_counter(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let g = match atomic_gauge(mut p) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let bounds: Slice[u64] = [4, 9]
+    let h = match atomic_histogram(mut p, bounds) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let job = WorkerMetrics { counter: c, gauge: g, hist: h }
+    match thread::scope[WorkerMetrics, WorkerMetrics](count_requests, job, count_requests, job) {
+        Ok(pair) => {
+            let (a, b) = pair
+            if a != 20 || b != 20 {
+                return false
+            }
+        },
+        Err(_) => return false,
+    }
+    let mut snapshot = match histogram(mut p, bounds) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if !match h.snapshot(mut snapshot) {
+        Ok(v) => v,
+        Err(_) => false,
+    } {
+        return false
+    }
+    let count = match c.value() {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let gauge = match g.value() {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    count == 40 && gauge == -2 && snapshot.count() == 40 && snapshot.sum() == 380 && item(snapshot.bins, 0) == 10 && item(snapshot.bins, 1) == 10
+}
+
+@test
+fn atomic_metrics_in_scoped_workers() ! Thread {
+    assert(concurrent_samples())
+}

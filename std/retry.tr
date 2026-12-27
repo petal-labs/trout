@@ -1,0 +1,108 @@
+use std::clock
+
+use std::rand
+
+pub struct BackoffPolicy {
+    pub max_attempts: i64,
+    pub initial_ms: i64,
+    pub max_ms: i64,
+    pub jitter_ms: i64,
+}
+
+pub enum RetryError[X] {
+    InvalidPolicy,
+    Exhausted(X),
+    RandomUnavailable,
+    SleepFailed,
+}
+
+// Attempts are numbered from one. Jitter is uniform in [0,jitter_ms],
+// clipped to the headroom below max_ms before sampling.
+pub fn retry_async[T, X, !E](policy: BackoffPolicy, operation: fn(i64) -> Result[T, X] ! E) -> Result[T, RetryError[X]] ! Async, Clock, Rand, E {
+    if policy.max_attempts < 1 || policy.initial_ms < 0 || policy.max_ms < policy.initial_ms || policy.jitter_ms < 0 {
+        return Err(InvalidPolicy)
+    }
+    let mut attempt = 1
+    let mut delay = policy.initial_ms
+    while true {
+        match operation(attempt) {
+            Ok(v) => return Ok(v),
+            Err(e) => if attempt == policy.max_attempts {
+                return Err(Exhausted(e))
+            },
+        }
+        let room = policy.max_ms - delay
+        let jitter = if policy.jitter_ms < room {
+            policy.jitter_ms
+        } else {
+            room
+        }
+        let extra = if jitter == 0 {
+            0
+        } else {
+            match rand::below((jitter as u64) + 1) {
+                Ok(v) => v as i64,
+                Err(_) => return Err(RandomUnavailable),
+            }
+        }
+        if !clock::sleep_ms(delay + extra).await {
+            return Err(SleepFailed)
+        }
+        delay = if delay > room {
+            policy.max_ms
+        } else {
+            delay + delay
+        }
+        attempt += 1
+    }
+    Err(InvalidPolicy)
+}
+
+fn succeed_on_four(attempt: i64) -> Result[i64, i64] ! Clock {
+    if attempt == 4 {
+        Ok(clock::now_ms())
+    } else {
+        Err(attempt)
+    }
+}
+
+@sim_test
+fn simulated_retries() ! Async, Clock, Rand {
+    let mut policy = BackoffPolicy { max_attempts: 4, initial_ms: 10, max_ms: 25, jitter_ms: 0 }
+    let start = clock::now_ms()
+    assert(match retry_async[i64, i64](policy, succeed_on_four).await {
+        Ok(t) => t - start == 55,
+        Err(_) => false,
+    })
+    policy.jitter_ms = 3
+    let later = clock::now_ms()
+    assert(match retry_async[i64, i64](policy, succeed_on_four).await {
+        Ok(t) => t - later >= 55 && t - later <= 61,
+        Err(_) => false,
+    })
+    policy.max_attempts = 1
+    let before = clock::now_ms()
+    assert(match retry_async[i64, i64](policy, succeed_on_four).await {
+        Err(Exhausted(n)) => n == 1,
+        _ => false,
+    })
+    assert_eq(clock::now_ms(), before)
+}
+
+fn delayed_attempt(n: i64) -> Result[i64, i64] ! Async, Clock {
+    if !clock::sleep_ms(2).await || n < 2 {
+        return Err(n)
+    }
+    Ok(n)
+}
+
+@sim_test
+fn suspending_operation() ! Async, Clock, Rand {
+    let start = clock::now_ms()
+    let policy = BackoffPolicy { max_attempts: 2, initial_ms: 5, max_ms: 5, jitter_ms: 0 }
+    assert(match retry_async[i64, i64](policy, delayed_attempt).await {
+        Ok(v) => v == 2,
+        Err(_) => false,
+    })
+    assert_eq(clock::now_ms() - start, 9)
+}

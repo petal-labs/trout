@@ -67,6 +67,10 @@ The constructors in `std::collections` take a pool and fixed capacity. Allocatio
 
 Hash map and hash set keys require `collections::Hash` and `collections::Eq`, which are implemented for `bool`, all signed/unsigned integers, and immutable `Str` (mutable `Bytes` does not implement `Hash`). User-defined structs and enums can implement `collections::Hash` and `collections::Eq` to serve directly as map or set keys. Built-in hashing uses a fixed seed, little-endian integer bytes, and UTF-8 string bytes. The table probes consecutive slots and repairs the probe sequence after removal. To iterate over a map, call `entry(slot)` for slots from zero up to capacity. Equal capacities and equal operation sequences produce equal iteration order on both architectures. A full map accepts an update to an existing key and rejects insertion of a new one.
 
+### Bounded LRU cache
+
+`collections::lru_cache[K, V](mut p, capacity)` reserves all slots and the hash index up front. Keys implement `collections::Hash + Eq`. Both `get` and `put` make the key most recently used. `peek` and `contains_key` preserve eviction order. Inserting into a full cache evicts the least recently used key. At capacity zero, `put` returns `false`. `remove` returns the previous value. `clear` resets the cache in constant time and retains its capacity. Hash lookup is expected O(1), and changing a slot's position in the recency list is O(1).
+
 ## JSON, encodings, and hashes
 
 `std::json::parse(mut p, text)` validates one value and copies its source into the pool. It accepts up to 128 nested arrays and objects, validates number syntax and Unicode escape pairs, and distinguishes `InvalidJson` from `JsonPoolFull`. A `Value` exposes `kind()`, `is_null()`, `raw()`, `as_bool()`, `as_i64()`, and `as_f64()`. `as_str(mut p)` decodes escapes into caller-owned storage. `child(index)` and `field(key)` return views. Field lookup compares decoded names and returns the first matching member. Use `array_len()`, `object_len()`, `has_field(key)`, or `field_at(mut p, index)` to inspect a container.
@@ -109,6 +113,10 @@ Inspect decoded items with `kind()`, `raw()`, `is_null()`, `is_undefined()`, `as
 `toml::parse(mut p, text)` builds a flat document arena with a nesting limit of 64. `parse_budget(text)` reports the allocation required for a syntactically valid input. `doc.get("package.name")` accepts dotted and quoted keys. Use `root()`, `field(name)` and `child(index)` to navigate tables, arrays and arrays of tables. Scalar accessors include `as_i64()`, `as_f64()`, `as_bool()`, `as_str(mut p)`, `as_date()`, `as_time()` and `as_datetime()`. Views retain the original spelling for inspection with `raw()`. Parse errors carry a byte offset, line, and column. A short pool leaves its cursor in place. Duplicate keys and table redefinitions found while linking nodes can consume the preallocated node arena.
 
 `toml::serialize(mut p, doc)` writes deterministic TOML in insertion order with quoted keys and inline nested tables. `serialized_len(doc)` measures the result. For a reusable buffer, construct `toml::writer(mut p, capacity)`, call `write_document(doc)`, then `finish(mut p)`. Call `clear()` before writing another document.
+
+### SipHash and BLAKE3
+
+`hash::siphash24(key0, key1, data)` takes two 64-bit key words and returns a 64-bit tag. `hash::blake3(mut p, data)` and `hash::blake3_keyed(mut p, key, data)` return a 32-byte digest. Keyed BLAKE3 requires a 32-byte key. For a stream, create a state with `hash::blake3_init(mut p)` or `hash::blake3_init_keyed(mut p, key)`, call `update(data)` for each chunk, then consume the state with `finish(mut p)`. Updates use fixed workspace independent of chunk size.
 
 ## Compression
 
@@ -337,6 +345,12 @@ Outside simulation, native binaries use host files and sockets. WASI Preview 1 c
 
 The audit tracks the client, server, and remaining application cryptography work. [TLS and cryptography audit](tls-crypto-audit.md)
 
+## Path globs and semantic versions
+
+`glob::compile(mut p, pattern)` produces a reusable matcher. `matches(path)` matches the whole path. Within a segment, `*` matches any number of Unicode scalars and `?` matches one. Bracket classes support ranges and negation, as in `[a-z]` and `[!0-9]`. A backslash quotes the next character. A whole `**` segment can match zero or more path segments, so `src/**/*.tr` includes `src/main.tr`. A compiled pattern takes time linear in the length of each path. `glob::walk(mut p, root, pattern, opts)` applies the pattern to names relative to `root` and returns the matching `fs::WalkEntry` values with their original paths. The supplied `fs::WalkOptions` govern traversal limits and symlinks.
+
+`semver::parse(text)` validates a SemVer 2.0.0 version and borrows its components. `semver::compare(a, b)` and `slice::Ord` use SemVer precedence, including numeric prerelease identifiers of arbitrary length. Build metadata has no effect on precedence. `semver::matches(version, requirement)` accepts exact versions, inequalities, caret and tilde ranges, and comma-separated intersections such as `>=1.2.3, <2.0.0`. A prerelease requires a comparator with the same major, minor, and patch that explicitly includes a prerelease.
+
 ## Channels, timers, and workers
 
 `channel::bounded[T](mut p, capacity)` reserves a fixed-size FIFO in the pool. Copies of the handle share the queue. An asynchronous `send` waits for a slot and `recv` waits for a message. For immediate attempts, `try_send` returns `Ok(false)` when full and `try_recv` returns `Err(Empty)` when empty. Closing wakes waiters. Receivers drain queued values before seeing `Ok(None)`, and senders receive `Err(Closed)`. Use `channel::oneshot[T](mut p)` for a single response. Message types can contain scalars and self-contained records, tuples, or variants. A text view must be a static literal. The checker rejects borrowed payloads and linear handles.
@@ -344,6 +358,20 @@ The audit tracks the client, server, and remaining application cryptography work
 `clock::race` returns the first completed result. Use `clock::select` to distinguish `First` and `Second` results of different types. Both take deferred zero-argument callbacks. `clock::timeout(duration, work)` races work against a deadline. Inside an async scope, `s.race(a, b, ...)` accepts two or more spawned handles. Losing tasks acknowledge cancellation and release their resources before the caller resumes. `clock::interval(period)` preserves its schedule across late ticks.
 
 `thread::scope(left, a, right, b)` joins two native workers and returns their results in argument order. Use `scope_into` for fixed-size record results. Pass worker inputs explicitly. Share state using `AtomicI64`, `AtomicU64`, `AtomicBool`, `Mutex[T]`, `RwLock[T]`, `Semaphore`, or `Barrier` allocated in an enclosing pool. Thread operations require `! Thread`. Simulated workers have deterministic turns at synchronization points. WASI and freestanding WebAssembly return `Unsupported`.
+
+### Retry and rate limiting
+
+`retry::retry_async(policy, operation).await` numbers attempts from one and propagates the callback's effects. `BackoffPolicy` sets the attempt limit, initial delay, maximum delay, and maximum additive jitter in milliseconds. After a failure the delay doubles up to the cap. Jitter is sampled uniformly within the remaining headroom. Exhaustion returns the last operation error. Under `@sim_test`, both sleeps and random draws use the simulator.
+
+`rate::token_bucket(capacity, period_ms)` starts full and refills one token per period. `allow()` consumes a token when available, `tokens_available()` inspects the balance, and `acquire().await` waits for a token. Use `rate::circuit_breaker(threshold, cooldown_ms)` to gate calls after consecutive failures. Check `allow()` before each call and report its outcome with `success()` or `failure()`. After cooldown, the breaker admits a single half-open probe. Success closes the breaker and failure starts a new cooldown.
+
+## Metrics exposition
+
+`metrics::counter(mut p)`, `gauge(mut p)`, and `histogram(mut p, bounds)` reserve storage at construction. Counters accumulate unsigned values, gauges hold signed values, and histograms record unsigned observations against strictly increasing inclusive upper bounds. Counter additions and histogram observations return `false` on overflow. Updates require no further pool allocations.
+
+Use `atomic_counter`, `atomic_gauge`, or `atomic_histogram` to share handles between scoped workers with the `Thread` effect. Atomic histograms accept up to eight finite bounds plus the implicit infinity bucket. To scrape an atomic histogram, allocate a regular histogram with the same bounds and pass it to `snapshot(mut dst)` for a consistent set of counts and sum.
+
+Pass a slice of `CounterValue(name, value)`, `GaugeValue(name, value)`, or `HistogramValue(name, histogram)` to `metrics::write_prometheus(mut writer, samples)` or `write_openmetrics`. Supply the counter family name (for example, `requests` yields `requests_total`). Both exporters write cumulative histogram buckets, count, and sum. OpenMetrics output ends with `# EOF`. Invalid or colliding family names and insufficient writer capacity return an error.
 
 ## Local sockets, scatter/gather, and mapped files
 

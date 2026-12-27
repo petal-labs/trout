@@ -1928,3 +1928,284 @@ fn deque_and_bitset_operations() {
     assert(!a.test(130))
     assert(!a.set(-1))
 }
+
+// The bucket chain indexes stable slots; recency and the free list use those
+// same slot numbers. A high-water mark makes clear independent of capacity.
+struct LruLinks {
+    bucket: i64,
+    chain: i64,
+    chain_prev: i64,
+    older: i64,
+    newer: i64,
+}
+
+pub struct LruCache[K, V] @p {
+    values: Slice[Option[(K, V)]],
+    links: Slice[LruLinks],
+    heads: Slice[i64],
+    used: i64,
+    free: i64,
+    first: i64,
+    last: i64,
+    count: i64,
+}
+
+pub fn lru_cache[K: Hash + Eq, V](mut p: @stack, capacity: i64) -> Result[LruCache[K, V], PoolFull] @p ! Alloc(p) {
+    if capacity < 0 {
+        return Err(PoolFull)
+    }
+    let empty: Option[(K, V)] = None
+    let values = p.try_alloc_slice(capacity, empty)?
+    let links = p.try_alloc_slice(capacity, LruLinks { bucket: -1, chain: -1, chain_prev: -1, older: -1, newer: -1 })?
+    let heads = p.try_alloc_slice[i64](capacity, -1)?
+    Ok(LruCache { values: values, links: links, heads: heads, used: 0, free: -1, first: -1, last: -1, count: 0 })
+}
+
+impl[K: Hash + Eq, V] LruCache[K, V] {
+    pub fn capacity(self) -> i64 {
+        self.values.len
+    }
+
+    pub fn len(self) -> i64 {
+        self.count
+    }
+
+    fn link(self, i: i64) -> LruLinks {
+        match core::get(self.links, i) {
+            Some(v) => v,
+            None => LruLinks { bucket: -1, chain: -1, chain_prev: -1, older: -1, newer: -1 },
+        }
+    }
+
+    fn set_link(mut self, i: i64, v: LruLinks) {
+        let mut links = self.links
+        let _ = core::set(mut links, i, v)
+    }
+
+    fn head(self, bucket: i64) -> i64 {
+        let i = match core::get(self.heads, bucket) {
+            Some(v) => v,
+            None => -1,
+        }
+        if i < 0 || i >= self.used {
+            return -1
+        }
+        let node = self.link(i)
+        if node.bucket == bucket {
+            i
+        } else {
+            -1
+        }
+    }
+
+    fn find_slot(self, key: K) -> i64 {
+        if self.count == 0 {
+            return -1
+        }
+        let bucket = (key.hash() % (self.heads.len as u64)) as i64
+        let mut i = self.head(bucket)
+        while i >= 0 {
+            let value = match core::get(self.values, i) {
+                Some(v) => v,
+                None => return -1,
+            }
+            match value {
+                Some(pair) => {
+                    let (k, v) = pair
+                    if k.eq(key) {
+                        return i
+                    }
+                },
+                None => return -1,
+            }
+            let node = self.link(i)
+            i = node.chain
+        }
+        return -1
+    }
+
+    fn detach(mut self, node: LruLinks) {
+        if node.older >= 0 {
+            let mut prev = self.link(node.older)
+            prev.newer = node.newer
+            self.set_link(node.older, prev)
+        } else {
+            self.first = node.newer
+        }
+        if node.newer >= 0 {
+            let mut after = self.link(node.newer)
+            after.older = node.older
+            self.set_link(node.newer, after)
+        } else {
+            self.last = node.older
+        }
+    }
+
+    fn append_slot(mut self, i: i64, base: LruLinks) {
+        let mut node = base
+        node.older = self.last
+        node.newer = -1
+        self.set_link(i, node)
+        if self.last >= 0 {
+            let mut prev = self.link(self.last)
+            prev.newer = i
+            let last = self.last
+            self.set_link(last, prev)
+        } else {
+            self.first = i
+        }
+        self.last = i
+    }
+
+    fn promote(mut self, i: i64) {
+        if i != self.last {
+            let node = self.link(i)
+            self.detach(node)
+            self.append_slot(i, node)
+        }
+    }
+
+    pub fn contains_key(self, key: K) -> bool {
+        self.find_slot(key) >= 0
+    }
+
+    fn value_at(self, i: i64) -> Option[V] {
+        let pair = core::get(self.values, i)??
+        let (key, value) = pair
+        Some(value)
+    }
+
+    pub fn peek(self, key: K) -> Option[V] {
+        self.value_at(self.find_slot(key))
+    }
+
+    pub fn get(mut self, key: K) -> Option[V] {
+        let i = self.find_slot(key)
+        if i < 0 {
+            return None
+        }
+        self.promote(i)
+        self.value_at(i)
+    }
+
+    fn erase(mut self, i: i64) {
+        let mut node = self.link(i)
+        if node.chain_prev < 0 {
+            let mut heads = self.heads
+            let _ = core::set(mut heads, node.bucket, node.chain)
+        } else {
+            let mut prev = self.link(node.chain_prev)
+            prev.chain = node.chain
+            self.set_link(node.chain_prev, prev)
+        }
+        if node.chain >= 0 {
+            let mut next = self.link(node.chain)
+            next.chain_prev = node.chain_prev
+            self.set_link(node.chain, next)
+        }
+        self.detach(node)
+        let mut values = self.values
+        let _ = core::set(mut values, i, None)
+        node.bucket = -1
+        node.chain = self.free
+        self.set_link(i, node)
+        self.free = i
+        self.count -= 1
+    }
+
+    pub fn remove(mut self, key: K) -> Option[V] {
+        let i = self.find_slot(key)
+        let result = self.value_at(i)?
+        self.erase(i)
+        Some(result)
+    }
+
+    pub fn put(mut self, key: K, value: V) -> bool {
+        let n = self.values.len
+        if n == 0 {
+            return false
+        }
+        let i = self.find_slot(key)
+        let mut values = self.values
+        if i >= 0 {
+            let _ = core::set(mut values, i, Some((key, value)))
+            self.promote(i)
+            return true
+        }
+        if self.count == n {
+            let first = self.first
+            self.erase(first)
+        }
+        let bucket = (key.hash() % (n as u64)) as i64
+        let head = self.head(bucket)
+        let slot = if self.free >= 0 {
+            let at = self.free
+            let freed = self.link(at)
+            self.free = freed.chain
+            at
+        } else {
+            self.used += 1
+            self.used - 1
+        }
+        let node = LruLinks { bucket: bucket, chain: head, chain_prev: -1, older: -1, newer: -1 }
+        if head >= 0 {
+            let mut next = self.link(head)
+            next.chain_prev = slot
+            self.set_link(head, next)
+        }
+        self.append_slot(slot, node)
+        let mut heads = self.heads
+        let _ = core::set(mut heads, bucket, slot)
+        let _ = core::set(mut values, slot, Some((key, value)))
+        self.count += 1
+        true
+    }
+
+    pub fn clear(mut self) {
+        self.count = 0
+        self.used = 0
+        self.free = -1
+        self.first = -1
+        self.last = -1
+    }
+}
+
+@test
+fn bounded_lru_eviction() {
+    pool p = StackPool::fixed(8192)
+    let mut cache = match lru_cache[i64, i64](mut p, 3) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(cache.capacity(), 3)
+    assert(cache.put(0, 20) && cache.put(3, 21) && cache.put(6, 22))
+    assert(match cache.get(0) {
+        Some(v) => v == 20,
+        None => false,
+    })
+    assert(match cache.peek(3) {
+        Some(v) => v == 21,
+        None => false,
+    })
+    assert(cache.put(9, 23) && !cache.contains_key(3))
+    assert(cache.put(0, 24) && cache.len() == 3)
+    assert(match cache.remove(9) {
+        Some(v) => v == 23,
+        None => false,
+    })
+    assert(cache.put(7, 25) && cache.contains_key(0))
+    cache.clear()
+    assert_eq(cache.len(), 0)
+    assert(cache.put(9, 3) && cache.put(7, 1) && !cache.contains_key(0))
+    let mut zero = match lru_cache[i64, i64](mut p, 0) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!zero.put(1, 2))
+}
