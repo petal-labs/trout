@@ -203,23 +203,38 @@ fn removed_form_signature() -> Signature {
     )
 }
 
-fn assert_certificate_invalid(cert: &str) {
+/// Requires `cert` to be rejected as `CertificateInvalid` with a message containing `cut`, the
+/// fixed text that names the specific removed form, so an unrelated failure cannot satisfy it.
+fn assert_certificate_invalid(cert: &str, cut: &str) {
     let err = check_alethe_proof(cert, &removed_form_signature())
         .expect_err("a form the Tier 0 prover never writes must be rejected");
     assert_eq!(err.reason, trout_kernel::UnknownReason::CertificateInvalid);
+    assert!(
+        err.message.contains(cut),
+        "rejected, but not by the check that removes this form"
+    );
 }
 
 #[test]
 fn string_step_arg_is_rejected() {
+    // `refl` ignores `:args`, so only the sort checker can reject the string.
     assert_certificate_invalid(
-        r#"(assume a (<= x 0)) (assume b (>= x 1))
-        (step s (cl) :rule la_generic :premises (a b) :args ("w" 1))"#,
+        r#"(assume h (not (= x x)))
+        (step r (= x x) :rule refl :args ("w"))
+        (step done (cl) :rule resolution :premises (h r))"#,
+        "ill-sorted term",
     );
 }
 
 #[test]
 fn clause_form_la_generic_is_rejected() {
-    assert_certificate_invalid("(step s (cl (<= x 0) (> x 0)) :rule la_generic :args (1 1))");
+    assert_certificate_invalid(
+        "(assume a (<= x 0)) (assume b (> x 0))
+        (step t (cl (not (<= x 0)) (not (> x 0))) :rule la_generic :args (1 1))
+        (step r1 (cl (not (> x 0))) :rule resolution :premises (t a))
+        (step done (cl) :rule resolution :premises (r1 b))",
+        "requires at least one premise",
+    );
 }
 
 #[test]
@@ -227,6 +242,7 @@ fn la_generic_without_weights_is_rejected() {
     assert_certificate_invalid(
         "(assume a (<= x 0)) (assume b (>= x 1))
         (step s (cl) :rule la_generic :premises (a b))",
+        "one weight per premise",
     );
 }
 
@@ -235,6 +251,7 @@ fn la_generic_weight_count_mismatch_is_rejected() {
     assert_certificate_invalid(
         "(assume a (<= x 0)) (assume b (>= x 1))
         (step s (cl) :rule la_generic :premises (a b) :args (1))",
+        "one weight per premise",
     );
 }
 
@@ -243,6 +260,7 @@ fn resolution_with_explicit_pivot_is_rejected() {
     assert_certificate_invalid(
         "(assume a p) (assume b (not p))
         (step s (cl) :rule resolution :premises (a b) :args (p true))",
+        "takes no `:args`",
     );
 }
 
@@ -251,12 +269,16 @@ fn resolution_with_three_premises_is_rejected() {
     assert_certificate_invalid(
         "(assume c (cl (not p) q)) (assume a p) (assume b (not q))
         (step s (cl) :rule resolution :premises (c a b))",
+        "exactly 2 premises",
     );
 }
 
 #[test]
 fn resolution_with_one_premise_is_rejected() {
-    assert_certificate_invalid("(assume a p) (step s (cl p) :rule resolution :premises (a))");
+    assert_certificate_invalid(
+        "(assume a p) (step s (cl p) :rule resolution :premises (a))",
+        "exactly 2 premises",
+    );
 }
 
 #[test]
