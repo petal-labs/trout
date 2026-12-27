@@ -43,11 +43,34 @@ pub fn logical_path(name: &str) -> PathBuf {
         .join(name.trim_start_matches("std::").replace("::", "/"))
         .with_extension("tr")
 }
-fn physical_name(path: &Path, root: Option<&Path>) -> Option<String> {
+/// Name a file as a std module. With an installed std root the path decides;
+/// otherwise a file is std only if it sits under a `std/` directory and its text
+/// equals the embedded copy, so identity never depends on where this binary was built.
+fn physical_name(path: &Path, source: &str, root: Option<&Path>) -> Option<String> {
     let path = path.canonicalize().ok()?;
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
-    let dir = root.unwrap_or(&dev).canonicalize().ok()?;
-    let rel = path.strip_prefix(dir).ok()?.with_extension("");
+    let rel = match root {
+        Some(root) => path
+            .strip_prefix(root.canonicalize().ok()?)
+            .ok()?
+            .to_owned(),
+        None => path.ancestors().skip(1).find_map(|dir| {
+            if dir.file_name()? != "std" {
+                return None;
+            }
+            let rel = path
+                .strip_prefix(dir)
+                .ok()?
+                .iter()
+                .map(|s| s.to_str())
+                .collect::<Option<Vec<_>>>()?
+                .join("/");
+            BUNDLED
+                .iter()
+                .any(|(name, text)| *name == rel && *text == source)
+                .then(|| PathBuf::from(rel))
+        })?,
+    };
+    let rel = rel.with_extension("");
     let mut parts: Vec<_> = rel.iter().map(|s| s.to_str()).collect::<Option<_>>()?;
     if parts.last() == Some(&"mod") {
         parts.pop();
@@ -207,9 +230,9 @@ pub fn link(mut inputs: Vec<SourceUnit>) -> Result<Vec<SourceUnit>, ManifestErro
         root: discovery(),
         ..Library::default()
     };
-    for (path, _, ast) in &mut inputs {
+    for (path, source, ast) in &mut inputs {
         if ast.std_module.is_none() {
-            ast.std_module = physical_name(path, library.root.as_deref());
+            ast.std_module = physical_name(path, source, library.root.as_deref());
         }
     }
     for (_, _, ast) in &mut inputs {
@@ -244,4 +267,103 @@ pub fn link(mut inputs: Vec<SourceUnit>) -> Result<Vec<SourceUnit>, ManifestErro
         bind::file(ast, &symbols)?;
     }
     Ok(inputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundled(rel: &str) -> &'static str {
+        BUNDLED
+            .iter()
+            .find(|(k, _)| *k == rel)
+            .map(|(_, t)| *t)
+            .unwrap_or_else(|| panic!("{rel} is not bundled"))
+    }
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("trout-stdlib-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+        fn write(&self, rel: &str, text: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, text).unwrap();
+            p
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn identical_copy_outside_repo_is_std() {
+        let s = Scratch::new("identical");
+        let text = bundled("hash.tr");
+        let p = s.write("x/std/hash.tr", text);
+        assert_eq!(physical_name(&p, text, None).as_deref(), Some("std::hash"));
+    }
+
+    #[test]
+    fn edited_copy_is_not_std() {
+        let s = Scratch::new("edited");
+        let text = format!("{}\n// edited\n", bundled("hash.tr"));
+        let p = s.write("x/std/hash.tr", &text);
+        assert_eq!(physical_name(&p, &text, None), None);
+    }
+
+    #[test]
+    fn nested_module_name() {
+        let s = Scratch::new("nested");
+        let text = bundled("hash/xx.tr");
+        let p = s.write("std/hash/xx.tr", text);
+        assert_eq!(
+            physical_name(&p, text, None).as_deref(),
+            Some("std::hash::xx")
+        );
+    }
+
+    #[test]
+    fn nested_std_dirs_pick_matching_ancestor() {
+        let s = Scratch::new("ancestors");
+        let text = bundled("hash.tr");
+        let p = s.write("std/vendor/std/hash.tr", text);
+        assert_eq!(physical_name(&p, text, None).as_deref(), Some("std::hash"));
+    }
+
+    #[test]
+    fn file_outside_std_dir_is_not_std() {
+        let s = Scratch::new("outside");
+        let text = bundled("hash.tr");
+        let p = s.write("src/hash.tr", text);
+        assert_eq!(physical_name(&p, text, None), None);
+    }
+
+    #[test]
+    fn explicit_root_unchanged() {
+        let s = Scratch::new("root");
+        let p = s.write("alt/foo/bar.tr", "anything");
+        let root = s.0.join("alt");
+        assert_eq!(
+            physical_name(&p, "anything", Some(&root)).as_deref(),
+            Some("std::foo::bar")
+        );
+    }
+
+    #[test]
+    fn link_marks_identical_copy_bundled() {
+        let s = Scratch::new("link");
+        let text = bundled("hash.tr");
+        let p = s.write("x/std/hash.tr", text);
+        let ast = parse_source(text).expect("bundled hash.tr parses");
+        let units = link(vec![(p, text.to_string(), ast)]).expect("links");
+        assert_eq!(units[0].2.std_module.as_deref(), Some("std::hash"));
+        assert!(units[0].2.bundled_std);
+    }
 }
