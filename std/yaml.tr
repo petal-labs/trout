@@ -1,0 +1,3770 @@
+// YAML 1.2 Core Schema parser, serializer, and JSON converter.
+// Backed by caller-owned pools (`@p ! Alloc(p)`) and flat arena slices.
+// Strictly implements the YAML 1.2 Core Schema (no YAML 1.1 `yes`/`no`/`on`/`off`
+// or sexagesimal coercion) with bounded nesting depth, alias cycle detection,
+// and an explicit alias-expansion node budget.
+use std::bytes
+
+use std::fmt
+
+use std::math
+
+use std::str
+
+use std::text
+
+/// Errors returned by YAML parsing, serialization, and JSON conversion.
+pub enum YamlError {
+    InvalidSyntax,
+    InvalidIndentation,
+    InvalidEscape,
+    InvalidNumber,
+    InvalidAnchor,
+    UndefinedAlias,
+    AliasCycle,
+    AliasBudgetExceeded,
+    MaxDepthExceeded,
+    MaxNodesExceeded,
+    MultipleDocuments,
+    NonFiniteFloatForJson,
+    NonStringKeyForJson,
+    InvalidWriterState,
+    YamlPoolFull,
+}
+
+/// Configurable security and resource bounds for YAML parsing.
+pub struct YamlOptions {
+    pub max_depth: i64,
+    pub max_nodes: i64,
+    pub max_alias_expansions: i64,
+    pub max_anchors: i64,
+}
+
+/// Returns default hardened YAML 1.2 parsing options (max depth 64, max 16,384
+/// nodes, max 1,024 expanded alias nodes, max 256 anchors).
+pub fn options() -> YamlOptions {
+    YamlOptions { max_depth: 64, max_nodes: 16384, max_alias_expansions: 1024, max_anchors: 256 }
+}
+
+/// Stable index handle into a flat pool-backed `Document` arena.
+pub struct NodeId {
+    pub index: i64,
+}
+
+impl NodeId {
+    pub fn is_valid(self) -> bool {
+        self.index >= 0
+    }
+
+    pub fn eq(self, other: NodeId) -> bool {
+        self.index == other.index
+    }
+}
+
+/// Value kind under the YAML 1.2 Core Schema.
+pub enum Kind {
+    Null,
+    Bool,
+    Int,
+    Float,
+    String,
+    Sequence,
+    Mapping,
+}
+
+/// Key-value pair belonging to a YAML mapping node.
+pub struct MapEntry {
+    pub key: NodeId,
+    pub key_str: Str,
+    pub value: NodeId,
+}
+
+/// Flat arena node entry in a parsed YAML `Document`.
+pub struct YamlNode {
+    pub kind: Kind,
+    pub bool_val: bool,
+    pub int_val: i64,
+    pub float_val: f64,
+    pub str_val: Str,
+    child_start: i64,
+    child_len: i64,
+}
+
+/// Pool-backed flat arena YAML 1.2 document (or multi-document stream).
+pub struct Document @p {
+    roots_slice: Slice[NodeId],
+    nodes: Slice[YamlNode],
+    seq_items_slice: Slice[NodeId],
+    map_entries_slice: Slice[MapEntry],
+}
+
+// ============================================================================
+// Low-level slice, string, and byte helpers
+// ============================================================================
+fn set_at[T](mut s: Slice[T], idx: i64, val: T) -> bool {
+    if idx < 0 || idx >= s.len {
+        return false
+    }
+    s[idx] = val
+    true
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn empty_node() -> YamlNode {
+    YamlNode { kind: Null, bool_val: false, int_val: 0, float_val: 0.0, str_val: "", child_start: 0, child_len: 0 }
+}
+
+fn empty_entry() -> MapEntry {
+    MapEntry { key: NodeId { index: -1 }, key_str: "", value: NodeId { index: -1 } }
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, YamlError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut b = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    for i in 0..s.len {
+        b[i] = core::octet(s, i) as u8
+    }
+    match Bytes::into_str(move b) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(InvalidSyntax),
+    }
+}
+
+fn is_break(b: i64) -> bool {
+    b == 10 || b == 13 || b < 0
+}
+
+fn is_blank(b: i64) -> bool {
+    b == 32 || b == 9
+}
+
+fn is_ws(b: i64) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_flow_indicator(b: i64) -> bool {
+    b == 44 || b == 91 || b == 93 || b == 123 || b == 125
+}
+
+fn hex_val(b: i64) -> i64
+  ens ret >= -1 && ret <= 15
+  ens (ret >= 0) == ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+{
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+fn is_digit(b: i64) -> bool
+  ens ret == (b >= 48 && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+fn is_octal(b: i64) -> bool
+  ens ret == (b >= 48 && b <= 55)
+{
+    b >= 48 && b <= 55
+}
+
+fn is_doc_marker_at(s: Str, pos: i64, ch: i64) -> bool {
+    if pos + 3 > s.len {
+        return false
+    }
+    if core::octet(s, pos) != ch || core::octet(s, pos + 1) != ch || core::octet(s, pos + 2) != ch {
+        return false
+    }
+    let after = core::octet(s, pos + 3)
+    after < 0 || after == 32 || after == 9 || after == 10 || after == 13
+}
+
+fn trim_end_blank(s: Str) -> Str {
+    let mut hi = s.len
+    while hi > 0 && is_blank(core::octet(s, hi - 1)) {
+        hi -= 1
+    }
+    slice_str(s, 0, hi)
+}
+
+// ============================================================================
+// YAML 1.2 Core Schema scalar resolution (Section 10.3.2)
+// ============================================================================
+fn is_core_null(s: Str) -> bool {
+    s.len == 0 || s.eq("~") || s.eq("null") || s.eq("Null") || s.eq("NULL")
+}
+
+fn parse_core_bool(s: Str) -> Option[bool] {
+    if s.eq("true") || s.eq("True") || s.eq("TRUE") {
+        return Some(true)
+    }
+    if s.eq("false") || s.eq("False") || s.eq("FALSE") {
+        return Some(false)
+    }
+    None
+}
+
+fn is_core_int_syntax(s: Str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    if s.len >= 3 && core::octet(s, 0) == 48 && core::octet(s, 1) == 120 {
+        for i in 2..s.len {
+            if hex_val(core::octet(s, i)) < 0 {
+                return false
+            }
+        }
+        return true
+    }
+    if s.len >= 3 && core::octet(s, 0) == 48 && core::octet(s, 1) == 111 {
+        for i in 2..s.len {
+            if !is_octal(core::octet(s, i)) {
+                return false
+            }
+        }
+        return true
+    }
+    let mut i = 0
+    let c0 = core::octet(s, 0)
+    if c0 == 43 || c0 == 45 {
+        i = 1
+    }
+    if i >= s.len {
+        return false
+    }
+    while i < s.len {
+        if !is_digit(core::octet(s, i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn parse_core_int(s: Str) -> Result[i64, YamlError] {
+    if s.len >= 3 && core::octet(s, 0) == 48 && core::octet(s, 1) == 120 {
+        let digits = slice_str(s, 2, s.len)
+        match fmt::parse_radix(digits, 16) {
+            Some(u) => {
+                if u > 9223372036854775807 as u64 {
+                    return Err(InvalidNumber)
+                }
+                return Ok(u as i64)
+            },
+            None => return Err(InvalidNumber),
+        }
+    }
+    if s.len >= 3 && core::octet(s, 0) == 48 && core::octet(s, 1) == 111 {
+        let digits = slice_str(s, 2, s.len)
+        match fmt::parse_radix(digits, 8) {
+            Some(u) => {
+                if u > 9223372036854775807 as u64 {
+                    return Err(InvalidNumber)
+                }
+                return Ok(u as i64)
+            },
+            None => return Err(InvalidNumber),
+        }
+    }
+    let trimmed = if core::octet(s, 0) == 43 {
+        slice_str(s, 1, s.len)
+    } else {
+        s
+    }
+    match fmt::parse_i64(trimmed) {
+        Some(v) => Ok(v),
+        None => Err(InvalidNumber),
+    }
+}
+
+fn parse_special_float(s: Str) -> Option[f64] {
+    if s.eq(".inf") || s.eq(".Inf") || s.eq(".INF") || s.eq("+.inf") || s.eq("+.Inf") || s.eq("+.INF") {
+        return Some(math::INFINITY)
+    }
+    if s.eq("-.inf") || s.eq("-.Inf") || s.eq("-.INF") {
+        return Some(math::NEG_INFINITY)
+    }
+    if s.eq(".nan") || s.eq(".NaN") || s.eq(".NAN") {
+        return Some(math::NAN)
+    }
+    None
+}
+
+fn is_core_float_syntax(s: Str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    let mut i = 0
+    let c0 = core::octet(s, 0)
+    if c0 == 43 || c0 == 45 {
+        i = 1
+    }
+    if i >= s.len {
+        return false
+    }
+    let mut saw_dot = false
+    let mut saw_exp = false
+    let mut int_digits = 0
+    let mut frac_digits = 0
+    if core::octet(s, i) == 46 {
+        saw_dot = true
+        i += 1
+        while i < s.len && is_digit(core::octet(s, i)) {
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 {
+            return false
+        }
+    } else {
+        while i < s.len && is_digit(core::octet(s, i)) {
+            int_digits += 1
+            i += 1
+        }
+        if int_digits == 0 {
+            return false
+        }
+        if i < s.len && core::octet(s, i) == 46 {
+            saw_dot = true
+            i += 1
+            while i < s.len && is_digit(core::octet(s, i)) {
+                frac_digits += 1
+                i += 1
+            }
+        }
+    }
+    if i < s.len && (core::octet(s, i) == 101 || core::octet(s, i) == 69) {
+        saw_exp = true
+        i += 1
+        if i < s.len && (core::octet(s, i) == 43 || core::octet(s, i) == 45) {
+            i += 1
+        }
+        let mut exp_digits = 0
+        while i < s.len && is_digit(core::octet(s, i)) {
+            exp_digits += 1
+            i += 1
+        }
+        if exp_digits == 0 {
+            return false
+        }
+    }
+    i == s.len && (saw_dot || saw_exp)
+}
+
+fn parse_core_float(mut p: @stack, s: Str) -> Result[f64, YamlError] ! Alloc(p) {
+    match parse_special_float(s) {
+        Some(v) => return Ok(v),
+        None => {
+        },
+    }
+    // Normalize forms like "+1.5", ".5", "-.5", "1.", "1.e3" for fmt::parse_f64.
+    let mut norm = s
+    let needs_norm = core::octet(s, 0) == 43 || core::octet(s, 0) == 46 || (s.len >= 2 && core::octet(s, 0) == 45 && core::octet(s, 1) == 46) || core::octet(s, s.len - 1) == 46 || str::find(s, ".e") >= 0 || str::find(s, ".E") >= 0
+    if needs_norm {
+        let mut buf = match Bytes::try_alloc(mut p, s.len + 4, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(YamlPoolFull),
+        }
+        let mut out = 0
+        let mut i = 0
+        if core::octet(s, 0) == 43 {
+            i = 1
+        } else if core::octet(s, 0) == 45 {
+            buf[out] = 45 as u8
+            out += 1
+            i = 1
+        }
+        if i < s.len && core::octet(s, i) == 46 {
+            buf[out] = 48 as u8
+            out += 1
+        }
+        while i < s.len {
+            let c = core::octet(s, i)
+            buf[out] = c as u8
+            out += 1
+            if c == 46 && (i + 1 >= s.len || !is_digit(core::octet(s, i + 1))) {
+                buf[out] = 48 as u8
+                out += 1
+            }
+            i += 1
+        }
+        norm = match Bytes::into_str_prefix(move buf, out) {
+            Ok(ns) => ns,
+            Err(_) => return Err(InvalidNumber),
+        }
+    }
+    match fmt::parse_f64(norm) {
+        Some(v) => Ok(v),
+        None => Err(InvalidNumber),
+    }
+}
+
+fn resolve_plain_scalar(mut p: @stack, raw: Str, tag: Str) -> Result[YamlNode, YamlError] ! Alloc(p) {
+    if tag.eq("!!str") {
+        let mut n = empty_node()
+        n.kind = String
+        n.str_val = raw
+        return Ok(n)
+    }
+    if tag.eq("!!null") {
+        if !is_core_null(raw) {
+            return Err(InvalidSyntax)
+        }
+        return Ok(empty_node())
+    }
+    if tag.eq("!!bool") {
+        match parse_core_bool(raw) {
+            Some(b) => {
+                let mut n = empty_node()
+                n.kind = Bool
+                n.bool_val = b
+                return Ok(n)
+            },
+            None => return Err(InvalidSyntax),
+        }
+    }
+    if tag.eq("!!int") {
+        if !is_core_int_syntax(raw) {
+            return Err(InvalidNumber)
+        }
+        let v = parse_core_int(raw)?
+        let mut n = empty_node()
+        n.kind = Int
+        n.int_val = v
+        return Ok(n)
+    }
+    if tag.eq("!!float") {
+        match parse_special_float(raw) {
+            Some(f) => {
+                let mut n = empty_node()
+                n.kind = Float
+                n.float_val = f
+                return Ok(n)
+            },
+            None => {
+            },
+        }
+        if !is_core_float_syntax(raw) && !is_core_int_syntax(raw) {
+            return Err(InvalidNumber)
+        }
+        let f = parse_core_float(mut p, raw)?
+        let mut n = empty_node()
+        n.kind = Float
+        n.float_val = f
+        return Ok(n)
+    }
+    // Untagged YAML 1.2 Core Schema resolution:
+    if is_core_null(raw) {
+        return Ok(empty_node())
+    }
+    match parse_core_bool(raw) {
+        Some(b) => {
+            let mut n = empty_node()
+            n.kind = Bool
+            n.bool_val = b
+            return Ok(n)
+        },
+        None => {
+        },
+    }
+    if is_core_int_syntax(raw) {
+        let v = parse_core_int(raw)?
+        let mut n = empty_node()
+        n.kind = Int
+        n.int_val = v
+        return Ok(n)
+    }
+    match parse_special_float(raw) {
+        Some(f) => {
+            let mut n = empty_node()
+            n.kind = Float
+            n.float_val = f
+            return Ok(n)
+        },
+        None => {
+        },
+    }
+    if is_core_float_syntax(raw) {
+        let f = parse_core_float(mut p, raw)?
+        let mut n = empty_node()
+        n.kind = Float
+        n.float_val = f
+        return Ok(n)
+    }
+    let mut n = empty_node()
+    n.kind = String
+    n.str_val = raw
+    Ok(n)
+}
+
+// ============================================================================
+// Flat Arena Builder & Parser State
+// ============================================================================
+struct AnchorRec {
+    name: Str,
+    node_idx: i64,
+    active: bool,
+}
+
+struct ChildLink {
+    parent_idx: i64,
+    key_idx: i64,
+    key_str: Str,
+    val_idx: i64,
+}
+
+struct ParserState {
+    src: Str,
+    pos: i64,
+    opts: YamlOptions,
+    nodes: Slice[YamlNode],
+    node_used: i64,
+    links: Slice[ChildLink],
+    link_used: i64,
+    anchors: Slice[AnchorRec],
+    anchor_used: i64,
+    alias_expansions: i64,
+    depth: i64,
+}
+
+fn empty_anchor() -> AnchorRec {
+    AnchorRec { name: "", node_idx: -1, active: false }
+}
+
+fn empty_link() -> ChildLink {
+    ChildLink { parent_idx: -1, key_idx: -1, key_str: "", val_idx: -1 }
+}
+
+impl ParserState {
+    fn alloc_node(mut self, mut p: @stack, node: YamlNode) -> Result[i64, YamlError] ! Alloc(p) {
+        if self.node_used >= self.opts.max_nodes {
+            return Err(MaxNodesExceeded)
+        }
+        if self.node_used >= self.nodes.len {
+            let mut new_cap = self.nodes.len * 2
+            if new_cap < 16 {
+                new_cap = 16
+            }
+            if new_cap > self.opts.max_nodes {
+                new_cap = self.opts.max_nodes
+            }
+            let mut grown = match p.try_alloc_slice[YamlNode](new_cap, empty_node()) {
+                Ok(s) => s,
+                Err(_) => return Err(YamlPoolFull),
+            }
+            for i in 0..self.node_used {
+                match core::get(self.nodes, i) {
+                    Some(v) => {
+                        let _ = set_at[YamlNode](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.nodes = grown
+        }
+        let idx = self.node_used
+        let mut nodes = self.nodes
+        if !set_at[YamlNode](mut nodes, idx, node) {
+            return Err(YamlPoolFull)
+        }
+        self.nodes = nodes
+        self.node_used += 1
+        Ok(idx)
+    }
+
+    fn set_node(mut self, idx: i64, node: YamlNode) -> Result[bool, YamlError] {
+        let mut nodes = self.nodes
+        if !set_at[YamlNode](mut nodes, idx, node) {
+            return Err(YamlPoolFull)
+        }
+        self.nodes = nodes
+        Ok(true)
+    }
+
+    fn add_link(mut self, mut p: @stack, parent_idx: i64, key_idx: i64, key_str: Str, val_idx: i64) -> Result[bool, YamlError] ! Alloc(p) {
+        if self.link_used >= self.links.len {
+            let mut new_cap = self.links.len * 2
+            if new_cap < 16 {
+                new_cap = 16
+            }
+            let max_links = self.opts.max_nodes * 2
+            if new_cap > max_links {
+                new_cap = max_links
+            }
+            if self.link_used >= new_cap {
+                return Err(MaxNodesExceeded)
+            }
+            let mut grown = match p.try_alloc_slice[ChildLink](new_cap, empty_link()) {
+                Ok(s) => s,
+                Err(_) => return Err(YamlPoolFull),
+            }
+            for i in 0..self.link_used {
+                match core::get(self.links, i) {
+                    Some(v) => {
+                        let _ = set_at[ChildLink](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.links = grown
+        }
+        let mut links = self.links
+        if !set_at[ChildLink](mut links, self.link_used, ChildLink { parent_idx: parent_idx, key_idx: key_idx, key_str: key_str, val_idx: val_idx }) {
+            return Err(YamlPoolFull)
+        }
+        self.links = links
+        self.link_used += 1
+        match core::get(self.nodes, parent_idx) {
+            Some(pn) => {
+                let mut updated = pn
+                updated.child_len += 1
+                let _ = self.set_node(parent_idx, updated)?
+            },
+            None => return Err(InvalidSyntax),
+        }
+        Ok(true)
+    }
+
+    fn register_anchor_start(mut self, mut p: @stack, name: Str, node_idx: i64) -> Result[i64, YamlError] ! Alloc(p) {
+        // Update existing anchor slot if redefined (per YAML 1.2, later anchor overrides earlier).
+        for i in 0..self.anchor_used {
+            match core::get(self.anchors, i) {
+                Some(a) => {
+                    if a.name.eq(name) {
+                        if a.active {
+                            return Err(AliasCycle)
+                        }
+                        let mut anchors = self.anchors
+                        let _ = set_at[AnchorRec](mut anchors, i, AnchorRec { name: name, node_idx: node_idx, active: true })
+                        self.anchors = anchors
+                        return Ok(i)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        if self.anchor_used >= self.opts.max_anchors {
+            return Err(InvalidAnchor)
+        }
+        if self.anchor_used >= self.anchors.len {
+            let mut new_cap = self.anchors.len * 2
+            if new_cap < 8 {
+                new_cap = 8
+            }
+            if new_cap > self.opts.max_anchors {
+                new_cap = self.opts.max_anchors
+            }
+            let mut grown = match p.try_alloc_slice[AnchorRec](new_cap, empty_anchor()) {
+                Ok(s) => s,
+                Err(_) => return Err(YamlPoolFull),
+            }
+            for i in 0..self.anchor_used {
+                match core::get(self.anchors, i) {
+                    Some(v) => {
+                        let _ = set_at[AnchorRec](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.anchors = grown
+        }
+        let slot = self.anchor_used
+        let mut anchors = self.anchors
+        if !set_at[AnchorRec](mut anchors, slot, AnchorRec { name: name, node_idx: node_idx, active: true }) {
+            return Err(YamlPoolFull)
+        }
+        self.anchors = anchors
+        self.anchor_used += 1
+        Ok(slot)
+    }
+
+    fn finish_anchor(mut self, slot: i64, node_idx: i64) {
+        if slot < 0 || slot >= self.anchor_used {
+            return
+        }
+        match core::get(self.anchors, slot) {
+            Some(a) => {
+                let mut anchors = self.anchors
+                let _ = set_at[AnchorRec](mut anchors, slot, AnchorRec { name: a.name, node_idx: node_idx, active: false })
+                self.anchors = anchors
+            },
+            None => {
+            },
+        }
+    }
+
+    fn lookup_anchor(self, name: Str) -> Result[i64, YamlError] {
+        for i in 0..self.anchor_used {
+            match core::get(self.anchors, i) {
+                Some(a) => {
+                    if a.name.eq(name) {
+                        if a.active {
+                            return Err(AliasCycle)
+                        }
+                        return Ok(a.node_idx)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        Err(UndefinedAlias)
+    }
+
+    // Deep-clones an anchored subtree while enforcing explicit alias-expansion node budget
+    // and max_depth bounds (prevents YAML billion-laughs exponential expansion bombs).
+    fn clone_subtree(mut self, mut p: @stack, src_idx: i64, cur_depth: i64) -> Result[i64, YamlError] ! Alloc(p) {
+        if cur_depth > self.opts.max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        self.alias_expansions += 1
+        if self.alias_expansions > self.opts.max_alias_expansions {
+            return Err(AliasBudgetExceeded)
+        }
+        let orig = match core::get(self.nodes, src_idx) {
+            Some(n) => n,
+            None => return Err(UndefinedAlias),
+        }
+        let mut copy_n = orig
+        copy_n.child_start = 0
+        copy_n.child_len = 0
+        let new_idx = self.alloc_node(mut p, copy_n)?
+        let is_container = match orig.kind {
+            Sequence => true,
+            Mapping => true,
+            _ => false,
+        }
+        if !is_container {
+            return Ok(new_idx)
+        }
+        // Snapshot current link_used so cloning appends don't interfere with scanning original links.
+        let scan_end = self.link_used
+        for i in 0..scan_end {
+            match core::get(self.links, i) {
+                Some(lk) => {
+                    if lk.parent_idx == src_idx {
+                        let cloned_val = self.clone_subtree(mut p, lk.val_idx, cur_depth + 1)?
+                        let cloned_key = if lk.key_idx >= 0 {
+                            self.clone_subtree(mut p, lk.key_idx, cur_depth + 1)?
+                        } else {
+                            -1
+                        }
+                        let _ = self.add_link(mut p, new_idx, cloned_key, lk.key_str, cloned_val)?
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        Ok(new_idx)
+    }
+
+    // ---- Cursor & Whitespace helpers ----
+    fn peek(self) -> i64 {
+        core::octet(self.src, self.pos)
+    }
+
+    fn peek_at(self, offset: i64) -> i64 {
+        core::octet(self.src, self.pos + offset)
+    }
+
+    fn skip_blanks(mut self) {
+        while is_blank(self.peek()) {
+            self.pos += 1
+        }
+    }
+
+    fn skip_to_eol(mut self) {
+        while !is_break(self.peek()) {
+            self.pos += 1
+        }
+    }
+
+    fn consume_newline(mut self) -> bool {
+        let c = self.peek()
+        if c == 13 {
+            self.pos += 1
+            if self.peek() == 10 {
+                self.pos += 1
+            }
+            return true
+        }
+        if c == 10 {
+            self.pos += 1
+            return true
+        }
+        false
+    }
+
+    fn skip_comment_to_eol(mut self) {
+        self.skip_blanks()
+        if self.peek() == 35 {
+            self.skip_to_eol()
+        }
+    }
+
+    fn current_column(self) -> i64 {
+        let mut i = self.pos
+        while i > 0 {
+            let prev = core::octet(self.src, i - 1)
+            if prev == 10 || prev == 13 {
+                break
+            }
+            i -= 1
+        }
+        self.pos - i
+    }
+
+    // Skips blank lines and full-line comments, landing on the first non-space byte
+    // of the next content line. Rejects tabs used as leading block indentation.
+    fn skip_blank_and_comment_lines(mut self) -> Result[bool, YamlError] {
+        while self.pos < self.src.len {
+            let line_start = self.pos
+            let mut i = line_start
+            while core::octet(self.src, i) == 32 {
+                i += 1
+            }
+            let c = core::octet(self.src, i)
+            if c == 9 {
+                // Check if rest of line is blank or comment; tabs on empty/comment lines are allowed.
+                let mut j = i
+                while is_blank(core::octet(self.src, j)) {
+                    j += 1
+                }
+                let after = core::octet(self.src, j)
+                if after == 35 || is_break(after) {
+                    self.pos = j
+                    if self.peek() == 35 {
+                        self.skip_to_eol()
+                    }
+                    let _ = self.consume_newline()
+                    continue
+                }
+                return Err(InvalidIndentation)
+            }
+            if c == 35 {
+                self.pos = i
+                self.skip_to_eol()
+                let _ = self.consume_newline()
+                continue
+            }
+            if c == 10 || c == 13 {
+                self.pos = i
+                let _ = self.consume_newline()
+                continue
+            }
+            if c < 0 {
+                self.pos = i
+                return Ok(false)
+            }
+            self.pos = i
+            return Ok(true)
+        }
+        Ok(false)
+    }
+
+    // Skips whitespace and comments in flow context (tabs and newlines allowed freely).
+    fn skip_flow_ws(mut self) {
+        while self.pos < self.src.len {
+            let c = self.peek()
+            if is_ws(c) {
+                self.pos += 1
+            } else if c == 35 {
+                self.skip_to_eol()
+            } else {
+                break
+            }
+        }
+    }
+
+    fn at_doc_boundary(self) -> bool {
+        self.current_column() == 0 && (is_doc_marker_at(self.src, self.pos, 45) || is_doc_marker_at(self.src, self.pos, 46))
+    }
+
+    // ---- Scalar parsers ----
+    fn parse_single_quoted(mut self, mut p: @stack) -> Result[Str, YamlError] ! Alloc(p) {
+        // Consume opening '\''
+        self.pos += 1
+        let start = self.pos
+        // Pass 1: measure decoded length and validate closing quote.
+        let mut i = start
+        let mut out_len = 0
+        let mut closed = false
+        while i < self.src.len {
+            let c = core::octet(self.src, i)
+            if c == 39 {
+                if core::octet(self.src, i + 1) == 39 {
+                    out_len += 1
+                    i += 2
+                } else {
+                    closed = true
+                    break
+                }
+            } else if c == 10 || c == 13 {
+                // Trim trailing spaces before newline (accounted for in pass 2; reserve upper bound).
+                let mut nl_count = 0
+                while i < self.src.len {
+                    let b = core::octet(self.src, i)
+                    if b == 13 {
+                        i += 1
+                        if core::octet(self.src, i) == 10 {
+                            i += 1
+                        }
+                        nl_count += 1
+                    } else if b == 10 {
+                        i += 1
+                        nl_count += 1
+                    } else if is_blank(b) {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if nl_count <= 1 {
+                    out_len += 1
+                } else {
+                    out_len += nl_count - 1
+                }
+            } else {
+                out_len += 1
+                i += 1
+            }
+        }
+        if !closed {
+            return Err(InvalidSyntax)
+        }
+        let end_pos = i
+        if out_len == 0 {
+            self.pos = end_pos + 1
+            return Ok("")
+        }
+        let mut buf = match Bytes::try_alloc(mut p, out_len, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(YamlPoolFull),
+        }
+        let mut out = 0
+        i = start
+        while i < end_pos {
+            let c = core::octet(self.src, i)
+            if c == 39 && core::octet(self.src, i + 1) == 39 {
+                buf[out] = 39 as u8
+                out += 1
+                i += 2
+            } else if c == 10 || c == 13 {
+                // Strip trailing spaces/tabs before the line break.
+                while out > 0 && is_blank(core::octet(buf, out - 1)) {
+                    out -= 1
+                }
+                let mut nl_count = 0
+                while i < end_pos {
+                    let b = core::octet(self.src, i)
+                    if b == 13 {
+                        i += 1
+                        if core::octet(self.src, i) == 10 {
+                            i += 1
+                        }
+                        nl_count += 1
+                    } else if b == 10 {
+                        i += 1
+                        nl_count += 1
+                    } else if is_blank(b) {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if nl_count <= 1 {
+                    buf[out] = 32 as u8
+                    out += 1
+                } else {
+                    for k in 0..(nl_count - 1) {
+                        buf[out] = 10 as u8
+                        out += 1
+                    }
+                }
+            } else {
+                buf[out] = c as u8
+                out += 1
+                i += 1
+            }
+        }
+        self.pos = end_pos + 1
+        match Bytes::into_str_prefix(move buf, out) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidSyntax),
+        }
+    }
+
+    fn parse_hex_escape(self, start: i64, count: i64) -> Result[i64, YamlError] {
+        if start + count > self.src.len {
+            return Err(InvalidEscape)
+        }
+        let mut cp: i64 = 0
+        for k in 0..count {
+            let d = hex_val(core::octet(self.src, start + k))
+            if d < 0 {
+                return Err(InvalidEscape)
+            }
+            cp = cp * 16 + d
+        }
+        if !text::is_valid_scalar(cp as u32) {
+            return Err(InvalidEscape)
+        }
+        Ok(cp)
+    }
+
+    fn parse_double_quoted(mut self, mut p: @stack) -> Result[Str, YamlError] ! Alloc(p) {
+        // Consume opening '"'
+        self.pos += 1
+        let start = self.pos
+        // Pass 1: validate escapes and compute upper-bound output bytes.
+        let mut i = start
+        let mut cap = 0
+        let mut closed = false
+        while i < self.src.len {
+            let c = core::octet(self.src, i)
+            if c == 34 {
+                closed = true
+                break
+            }
+            if c == 92 {
+                let esc = core::octet(self.src, i + 1)
+                if esc < 0 {
+                    return Err(InvalidEscape)
+                }
+                if esc == 10 || esc == 13 {
+                    // Escaped line break: skip newline and leading blanks on next line.
+                    i += 2
+                    if esc == 13 && core::octet(self.src, i) == 10 {
+                        i += 1
+                    }
+                    while is_blank(core::octet(self.src, i)) {
+                        i += 1
+                    }
+                } else if esc == 120 {
+                    let _ = self.parse_hex_escape(i + 2, 2)?
+                    cap += 4
+                    i += 4
+                } else if esc == 117 {
+                    let _ = self.parse_hex_escape(i + 2, 4)?
+                    cap += 4
+                    i += 6
+                } else if esc == 85 {
+                    let _ = self.parse_hex_escape(i + 2, 8)?
+                    cap += 4
+                    i += 10
+                } else if esc == 48 || esc == 97 || esc == 98 || esc == 116 || esc == 9 || esc == 110 || esc == 118 || esc == 102 || esc == 114 || esc == 101 || esc == 32 || esc == 34 || esc == 47 || esc == 92 || esc == 78 || esc == 95 || esc == 76 || esc == 80 {
+                    cap += 4
+                    i += 2
+                } else {
+                    return Err(InvalidEscape)
+                }
+            } else if c == 10 || c == 13 {
+                let mut nl_count = 0
+                while i < self.src.len {
+                    let b = core::octet(self.src, i)
+                    if b == 13 {
+                        i += 1
+                        if core::octet(self.src, i) == 10 {
+                            i += 1
+                        }
+                        nl_count += 1
+                    } else if b == 10 {
+                        i += 1
+                        nl_count += 1
+                    } else if is_blank(b) {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                cap += nl_count + 1
+            } else {
+                cap += 1
+                i += 1
+            }
+        }
+        if !closed {
+            return Err(InvalidSyntax)
+        }
+        let end_pos = i
+        if cap == 0 {
+            self.pos = end_pos + 1
+            return Ok("")
+        }
+        let mut buf = match Bytes::try_alloc(mut p, cap, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(YamlPoolFull),
+        }
+        let mut out = 0
+        i = start
+        while i < end_pos {
+            let c = core::octet(self.src, i)
+            if c == 92 {
+                let esc = core::octet(self.src, i + 1)
+                if esc == 10 || esc == 13 {
+                    i += 2
+                    if esc == 13 && core::octet(self.src, i) == 10 {
+                        i += 1
+                    }
+                    while i < end_pos && is_blank(core::octet(self.src, i)) {
+                        i += 1
+                    }
+                    continue
+                }
+                let mut cp: i64 = -1
+                if esc == 48 {
+                    cp = 0
+                    i += 2
+                } else if esc == 97 {
+                    cp = 7
+                    i += 2
+                } else if esc == 98 {
+                    cp = 8
+                    i += 2
+                } else if esc == 116 || esc == 9 {
+                    cp = 9
+                    i += 2
+                } else if esc == 110 {
+                    cp = 10
+                    i += 2
+                } else if esc == 118 {
+                    cp = 11
+                    i += 2
+                } else if esc == 102 {
+                    cp = 12
+                    i += 2
+                } else if esc == 114 {
+                    cp = 13
+                    i += 2
+                } else if esc == 101 {
+                    cp = 27
+                    i += 2
+                } else if esc == 32 {
+                    cp = 32
+                    i += 2
+                } else if esc == 34 {
+                    cp = 34
+                    i += 2
+                } else if esc == 47 {
+                    cp = 47
+                    i += 2
+                } else if esc == 92 {
+                    cp = 92
+                    i += 2
+                } else if esc == 78 {
+                    cp = 133
+                    i += 2
+                } else if esc == 95 {
+                    cp = 160
+                    i += 2
+                } else if esc == 76 {
+                    cp = 8232
+                    i += 2
+                } else if esc == 80 {
+                    cp = 8233
+                    i += 2
+                } else if esc == 120 {
+                    cp = self.parse_hex_escape(i + 2, 2)?
+                    i += 4
+                } else if esc == 117 {
+                    cp = self.parse_hex_escape(i + 2, 4)?
+                    i += 6
+                } else if esc == 85 {
+                    cp = self.parse_hex_escape(i + 2, 8)?
+                    i += 10
+                } else {
+                    return Err(InvalidEscape)
+                }
+                let ch = match text::char_from_u32(cp as u32) {
+                    Some(v) => v,
+                    None => return Err(InvalidEscape),
+                }
+                let wrote = match text::encode_utf8(ch, mut buf, out) {
+                    Some(n) => n,
+                    None => return Err(YamlPoolFull),
+                }
+                out += wrote
+            } else if c == 10 || c == 13 {
+                while out > 0 && is_blank(core::octet(buf, out - 1)) {
+                    out -= 1
+                }
+                let mut nl_count = 0
+                while i < end_pos {
+                    let b = core::octet(self.src, i)
+                    if b == 13 {
+                        i += 1
+                        if core::octet(self.src, i) == 10 {
+                            i += 1
+                        }
+                        nl_count += 1
+                    } else if b == 10 {
+                        i += 1
+                        nl_count += 1
+                    } else if is_blank(b) {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                if nl_count <= 1 {
+                    buf[out] = 32 as u8
+                    out += 1
+                } else {
+                    for k in 0..(nl_count - 1) {
+                        buf[out] = 10 as u8
+                        out += 1
+                    }
+                }
+            } else {
+                buf[out] = c as u8
+                out += 1
+                i += 1
+            }
+        }
+        self.pos = end_pos + 1
+        match Bytes::into_str_prefix(move buf, out) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidSyntax),
+        }
+    }
+
+    // Parses literal (`|`) or folded (`>`) block scalar with chomping (-/clip/+) and indent indicator (1..9).
+    fn parse_block_scalar(mut self, mut p: @stack, parent_indent: i64) -> Result[Str, YamlError] ! Alloc(p) {
+        let folded = self.peek() == 62
+        self.pos += 1
+        // Header: optional chomp (- or +) and indent digit (1..9) in either order.
+        let mut chomp = 0
+        // 0 = clip, -1 = strip, 1 = keep
+        let mut explicit_indent = 0
+        for step in 0..2 {
+            let c = self.peek()
+            if c == 45 && chomp == 0 {
+                chomp = -1
+                self.pos += 1
+            } else if c == 43 && chomp == 0 {
+                chomp = 1
+                self.pos += 1
+            } else if c >= 49 && c <= 57 && explicit_indent == 0 {
+                explicit_indent = c - 48
+                self.pos += 1
+            }
+        }
+        self.skip_blanks()
+        if self.peek() == 35 {
+            self.skip_to_eol()
+        }
+        if !is_break(self.peek()) {
+            return Err(InvalidSyntax)
+        }
+        let _ = self.consume_newline()
+        let content_start = self.pos
+        // Determine block indentation.
+        let mut block_indent = if explicit_indent > 0 {
+            let base = if parent_indent < 0 {
+                0
+            } else {
+                parent_indent
+            }
+            base + explicit_indent
+        } else {
+            -1
+        }
+        // Scan forward to detect auto-indent (if needed) and find end of block scalar.
+        let mut scan = content_start
+        let mut max_empty_spaces = 0
+        while scan < self.src.len {
+            let ls = scan
+            let mut sp = 0
+            while core::octet(self.src, scan) == 32 {
+                sp += 1
+                scan += 1
+            }
+            let c = core::octet(self.src, scan)
+            if is_break(c) {
+                if sp > max_empty_spaces {
+                    max_empty_spaces = sp
+                }
+                if c == 13 {
+                    scan += 1
+                    if core::octet(self.src, scan) == 10 {
+                        scan += 1
+                    }
+                } else if c == 10 {
+                    scan += 1
+                }
+                continue
+            }
+            if block_indent < 0 {
+                if sp <= parent_indent {
+                    scan = ls
+                    break
+                }
+                if sp < max_empty_spaces {
+                    return Err(InvalidIndentation)
+                }
+                block_indent = sp
+            } else if sp < block_indent {
+                scan = ls
+                break
+            }
+            // Advance to end of this content line.
+            while !is_break(core::octet(self.src, scan)) {
+                scan += 1
+            }
+            let eol = core::octet(self.src, scan)
+            if eol == 13 {
+                scan += 1
+                if core::octet(self.src, scan) == 10 {
+                    scan += 1
+                }
+            } else if eol == 10 {
+                scan += 1
+            }
+        }
+        let content_end = scan
+        self.pos = content_end
+        if block_indent < 0 {
+            // All lines were empty.
+            if chomp <= 0 {
+                return Ok("")
+            }
+            // Count newlines for keep (+).
+            let mut nls = 0
+            let mut k = content_start
+            while k < content_end {
+                let b = core::octet(self.src, k)
+                if b == 13 {
+                    k += 1
+                    if core::octet(self.src, k) == 10 {
+                        k += 1
+                    }
+                    nls += 1
+                } else if b == 10 {
+                    k += 1
+                    nls += 1
+                } else {
+                    k += 1
+                }
+            }
+            if nls == 0 {
+                return Ok("")
+            }
+            let mut buf = match Bytes::try_alloc(mut p, nls, 10 as u8) {
+                Ok(b) => b,
+                Err(_) => return Err(YamlPoolFull),
+            }
+            return match Bytes::into_str(move buf) {
+                Ok(s) => Ok(s),
+                Err(_) => Err(InvalidSyntax),
+            }
+        }
+        // Build block scalar text in a single pass into upper-bound buffer (content_end - content_start + 2).
+        let cap = (content_end - content_start) + 2
+        let mut buf = match Bytes::try_alloc(mut p, cap, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(YamlPoolFull),
+        }
+        let mut out = 0
+        let mut i = content_start
+        let mut trailing_empty = 0
+        let mut has_content = false
+        let mut prev_more_indented = false
+        let mut pending_empty = 0
+        while i < content_end {
+            let ls = i
+            let mut sp = 0
+            while i < content_end && core::octet(self.src, i) == 32 {
+                sp += 1
+                i += 1
+            }
+            let line_content_start = if sp > block_indent {
+                ls + block_indent
+            } else {
+                i
+            }
+            let mut le = i
+            while le < content_end && !is_break(core::octet(self.src, le)) {
+                le += 1
+            }
+            let mut next_i = le
+            if next_i < content_end {
+                if core::octet(self.src, next_i) == 13 {
+                    next_i += 1
+                    if next_i < content_end && core::octet(self.src, next_i) == 10 {
+                        next_i += 1
+                    }
+                } else if core::octet(self.src, next_i) == 10 {
+                    next_i += 1
+                }
+            }
+            let is_empty_line = i == le && sp <= block_indent
+            if is_empty_line {
+                pending_empty += 1
+                trailing_empty += 1
+                i = next_i
+                continue
+            }
+            let cur_more_indented = sp > block_indent || (i < le && core::octet(self.src, i) == 9)
+            if has_content {
+                if !folded {
+                    // Literal: emit newline for previous content line + each pending empty line.
+                    buf[out] = 10 as u8
+                    out += 1
+                    for e in 0..pending_empty {
+                        buf[out] = 10 as u8
+                        out += 1
+                    }
+                } else {
+                    if prev_more_indented || cur_more_indented {
+                        buf[out] = 10 as u8
+                        out += 1
+                        for e in 0..pending_empty {
+                            buf[out] = 10 as u8
+                            out += 1
+                        }
+                    } else if pending_empty > 0 {
+                        for e in 0..pending_empty {
+                            buf[out] = 10 as u8
+                            out += 1
+                        }
+                    } else {
+                        buf[out] = 32 as u8
+                        out += 1
+                    }
+                }
+            } else if pending_empty > 0 {
+                for e in 0..pending_empty {
+                    buf[out] = 10 as u8
+                    out += 1
+                }
+            }
+            for k in line_content_start..le {
+                buf[out] = core::octet(self.src, k) as u8
+                out += 1
+            }
+            has_content = true
+            prev_more_indented = cur_more_indented
+            pending_empty = 0
+            trailing_empty = 0
+            i = next_i
+        }
+        // Apply chomping indicator to trailing line breaks.
+        if has_content {
+            if chomp == 0 {
+                buf[out] = 10 as u8
+                out += 1
+            } else if chomp > 0 {
+                buf[out] = 10 as u8
+                out += 1
+                for e in 0..trailing_empty {
+                    buf[out] = 10 as u8
+                    out += 1
+                }
+            }
+        } else if chomp > 0 {
+            for e in 0..trailing_empty {
+                buf[out] = 10 as u8
+                out += 1
+            }
+        }
+        match Bytes::into_str_prefix(move buf, out) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidSyntax),
+        }
+    }
+
+    // Parses a plain scalar in block (`in_flow == false`) or flow (`in_flow == true`) context.
+    fn parse_plain_scalar(mut self, mut p: @stack, min_indent: i64, in_flow: bool) -> Result[Str, YamlError] ! Alloc(p) {
+        let start = self.pos
+        // Scan first line until stop token.
+        let mut i = start
+        while i < self.src.len {
+            let c = core::octet(self.src, i)
+            if is_break(c) {
+                break
+            }
+            if in_flow && is_flow_indicator(c) {
+                break
+            }
+            if c == 58 {
+                let nxt = core::octet(self.src, i + 1)
+                if is_break(nxt) || is_blank(nxt) || (in_flow && is_flow_indicator(nxt)) {
+                    break
+                }
+            }
+            if c == 35 && i > start && is_blank(core::octet(self.src, i - 1)) {
+                break
+            }
+            i += 1
+        }
+        let first_line = trim_end_blank(slice_str(self.src, start, i))
+        self.pos = i
+        // Check if plain scalar continues on subsequent lines (only when non-empty and not immediately followed by ':').
+        if first_line.len == 0 || self.peek() == 58 {
+            return copy_str(mut p, first_line)
+        }
+        // Peek ahead to see if there are continuation lines.
+        let saved_after_first = self.pos
+        let mut has_cont = false
+        let mut scan_end = self.pos
+        let mut scan = self.pos
+        while scan < self.src.len {
+            // Skip trailing blanks/comment on current line only if no comment was seen.
+            while is_blank(core::octet(self.src, scan)) {
+                scan += 1
+            }
+            let c0 = core::octet(self.src, scan)
+            if c0 == 35 {
+                break
+            }
+            if !is_break(c0) {
+                break
+            }
+            // Consume line breaks and count blank lines.
+            let mut next_line = scan
+            while next_line < self.src.len {
+                let b = core::octet(self.src, next_line)
+                if b == 13 {
+                    next_line += 1
+                    if core::octet(self.src, next_line) == 10 {
+                        next_line += 1
+                    }
+                } else if b == 10 {
+                    next_line += 1
+                } else {
+                    break
+                }
+                // Check if this line is blank
+                let mut k = next_line
+                while is_blank(core::octet(self.src, k)) {
+                    k += 1
+                }
+                if is_break(core::octet(self.src, k)) {
+                    next_line = k
+                } else {
+                    break
+                }
+            }
+            if next_line >= self.src.len {
+                break
+            }
+            // Measure indentation of candidate continuation line.
+            let mut ind = 0
+            let mut p_line = next_line
+            while core::octet(self.src, p_line) == 32 {
+                ind += 1
+                p_line += 1
+            }
+            if ind == 0 && (is_doc_marker_at(self.src, p_line, 45) || is_doc_marker_at(self.src, p_line, 46)) {
+                break
+            }
+            let fc = core::octet(self.src, p_line)
+            if fc == 35 || fc < 0 {
+                break
+            }
+            if !in_flow && ind <= min_indent {
+                break
+            }
+            if in_flow && is_flow_indicator(fc) {
+                break
+            }
+            // Stop if this line starts a block sequence item or mapping key (unless in_flow).
+            if !in_flow && fc == 45 && (is_blank(core::octet(self.src, p_line + 1)) || is_break(core::octet(self.src, p_line + 1))) {
+                break
+            }
+            // Scan this continuation line; if it contains ": " (key: val), stop unless in_flow without key.
+            let mut le = p_line
+            let mut saw_colon = false
+            while le < self.src.len {
+                let ch = core::octet(self.src, le)
+                if is_break(ch) {
+                    break
+                }
+                if in_flow && is_flow_indicator(ch) {
+                    break
+                }
+                if ch == 58 {
+                    let nxt = core::octet(self.src, le + 1)
+                    if is_break(nxt) || is_blank(nxt) || (in_flow && is_flow_indicator(nxt)) {
+                        saw_colon = true
+                        break
+                    }
+                }
+                if ch == 35 && le > p_line && is_blank(core::octet(self.src, le - 1)) {
+                    break
+                }
+                le += 1
+            }
+            if saw_colon {
+                break
+            }
+            has_cont = true
+            scan = le
+            scan_end = le
+        }
+        if !has_cont {
+            self.pos = saved_after_first
+            return copy_str(mut p, first_line)
+        }
+        // Assemble folded multiline plain scalar into buffer.
+        let cap = (scan_end - start) + 4
+        let mut buf = match Bytes::try_alloc(mut p, cap, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(YamlPoolFull),
+        }
+        let mut out = 0
+        for k in 0..first_line.len {
+            buf[out] = core::octet(first_line, k) as u8
+            out += 1
+        }
+        let mut cur = saved_after_first
+        while cur < scan_end {
+            while cur < scan_end && is_blank(core::octet(self.src, cur)) {
+                cur += 1
+            }
+            let mut nls = 0
+            while cur < scan_end {
+                let b = core::octet(self.src, cur)
+                if b == 13 {
+                    cur += 1
+                    if cur < scan_end && core::octet(self.src, cur) == 10 {
+                        cur += 1
+                    }
+                    nls += 1
+                } else if b == 10 {
+                    cur += 1
+                    nls += 1
+                } else if is_blank(b) {
+                    cur += 1
+                } else {
+                    break
+                }
+            }
+            if cur >= scan_end {
+                break
+            }
+            if nls <= 1 {
+                buf[out] = 32 as u8
+                out += 1
+            } else {
+                for e in 0..(nls - 1) {
+                    buf[out] = 10 as u8
+                    out += 1
+                }
+            }
+            let mut le = cur
+            while le < scan_end && !is_break(core::octet(self.src, le)) {
+                le += 1
+            }
+            let seg = trim_end_blank(slice_str(self.src, cur, le))
+            for k in 0..seg.len {
+                buf[out] = core::octet(seg, k) as u8
+                out += 1
+            }
+            cur = le
+        }
+        self.pos = scan_end
+        match Bytes::into_str_prefix(move buf, out) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidSyntax),
+        }
+    }
+
+    // ---- Anchor & Tag properties ----
+    fn scan_anchor_name(mut self) -> Result[Str, YamlError] {
+        let start = self.pos
+        while self.pos < self.src.len {
+            let c = self.peek()
+            if is_ws(c) || is_flow_indicator(c) {
+                break
+            }
+            self.pos += 1
+        }
+        if self.pos == start {
+            return Err(InvalidAnchor)
+        }
+        Ok(slice_str(self.src, start, self.pos))
+    }
+
+    fn scan_tag(mut self) -> Result[Str, YamlError] {
+        let start = self.pos
+        while self.pos < self.src.len {
+            let c = self.peek()
+            if is_ws(c) || is_flow_indicator(c) {
+                break
+            }
+            self.pos += 1
+        }
+        Ok(slice_str(self.src, start, self.pos))
+    }
+
+    fn parse_properties(mut self) -> Result[(Str, Str), YamlError] {
+        let mut anchor = ""
+        let mut tag = ""
+        for step in 0..2 {
+            let c = self.peek()
+            if c == 38 && anchor.len == 0 {
+                self.pos += 1
+                anchor = self.scan_anchor_name()?
+                self.skip_blanks()
+            } else if c == 33 && tag.len == 0 {
+                tag = self.scan_tag()?
+                self.skip_blanks()
+            } else {
+                break
+            }
+        }
+        Ok((anchor, tag))
+    }
+
+    // ---- Flow collection parsers ----
+    fn parse_flow_seq(mut self, mut p: @stack, anchor_name: Str) -> Result[i64, YamlError] ! Alloc(p) {
+        if self.depth >= self.opts.max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        self.depth += 1
+        // Consume '['
+        self.pos += 1
+        let mut seq_n = empty_node()
+        seq_n.kind = Sequence
+        let seq_idx = self.alloc_node(mut p, seq_n)?
+        let anchor_slot = if anchor_name.len > 0 {
+            self.register_anchor_start(mut p, anchor_name, seq_idx)?
+        } else {
+            -1
+        }
+        self.skip_flow_ws()
+        if self.peek() == 93 {
+            self.pos += 1
+            self.finish_anchor(anchor_slot, seq_idx)
+            self.depth -= 1
+            return Ok(seq_idx)
+        }
+        while true {
+            self.skip_flow_ws()
+            if self.peek() == 93 {
+                self.pos += 1
+                break
+            }
+            if self.pos >= self.src.len {
+                return Err(InvalidSyntax)
+            }
+            let item_idx = self.parse_flow_node(mut p)?
+            self.skip_flow_ws()
+            // Support YAML 1.2 single-pair implicit mapping inside flow sequence: [k: v]
+            let final_item = if self.peek() == 58 {
+                let nxt = self.peek_at(1)
+                let was_quoted = match core::get(self.nodes, item_idx) {
+                    Some(kn) => match kn.kind {
+                        String => true,
+                        _ => false,
+                    },
+                    None => false,
+                }
+                if was_quoted || is_ws(nxt) || is_flow_indicator(nxt) || nxt < 0 {
+                    self.pos += 1
+                    self.skip_flow_ws()
+                    let val_idx = if self.peek() == 44 || self.peek() == 93 {
+                        self.alloc_node(mut p, empty_node())?
+                    } else {
+                        self.parse_flow_node(mut p)?
+                    }
+                    let mut mp = empty_node()
+                    mp.kind = Mapping
+                    let map_idx = self.alloc_node(mut p, mp)?
+                    let kstr = node_to_key_str(mut p, self.nodes, item_idx)?
+                    let _ = self.add_link(mut p, map_idx, item_idx, kstr, val_idx)?
+                    map_idx
+                } else {
+                    item_idx
+                }
+            } else {
+                item_idx
+            }
+            let _ = self.add_link(mut p, seq_idx, -1, "", final_item)?
+            self.skip_flow_ws()
+            if self.peek() == 44 {
+                self.pos += 1
+                continue
+            }
+            if self.peek() == 93 {
+                self.pos += 1
+                break
+            }
+            return Err(InvalidSyntax)
+        }
+        self.finish_anchor(anchor_slot, seq_idx)
+        self.depth -= 1
+        Ok(seq_idx)
+    }
+
+    fn parse_flow_map(mut self, mut p: @stack, anchor_name: Str) -> Result[i64, YamlError] ! Alloc(p) {
+        if self.depth >= self.opts.max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        self.depth += 1
+        // Consume '{'
+        self.pos += 1
+        let mut map_n = empty_node()
+        map_n.kind = Mapping
+        let map_idx = self.alloc_node(mut p, map_n)?
+        let anchor_slot = if anchor_name.len > 0 {
+            self.register_anchor_start(mut p, anchor_name, map_idx)?
+        } else {
+            -1
+        }
+        self.skip_flow_ws()
+        if self.peek() == 125 {
+            self.pos += 1
+            self.finish_anchor(anchor_slot, map_idx)
+            self.depth -= 1
+            return Ok(map_idx)
+        }
+        while true {
+            self.skip_flow_ws()
+            if self.peek() == 125 {
+                self.pos += 1
+                break
+            }
+            if self.pos >= self.src.len {
+                return Err(InvalidSyntax)
+            }
+            if self.peek() == 63 && (is_ws(self.peek_at(1)) || is_flow_indicator(self.peek_at(1))) {
+                self.pos += 1
+                self.skip_flow_ws()
+            }
+            let key_idx = if self.peek() == 58 {
+                self.alloc_node(mut p, empty_node())?
+            } else {
+                self.parse_flow_node(mut p)?
+            }
+            self.skip_flow_ws()
+            let val_idx = if self.peek() == 58 {
+                self.pos += 1
+                self.skip_flow_ws()
+                if self.peek() == 44 || self.peek() == 125 {
+                    self.alloc_node(mut p, empty_node())?
+                } else {
+                    self.parse_flow_node(mut p)?
+                }
+            } else {
+                self.alloc_node(mut p, empty_node())?
+            }
+            let kstr = node_to_key_str(mut p, self.nodes, key_idx)?
+            let _ = self.add_link(mut p, map_idx, key_idx, kstr, val_idx)?
+            self.skip_flow_ws()
+            if self.peek() == 44 {
+                self.pos += 1
+                continue
+            }
+            if self.peek() == 125 {
+                self.pos += 1
+                break
+            }
+            return Err(InvalidSyntax)
+        }
+        self.finish_anchor(anchor_slot, map_idx)
+        self.depth -= 1
+        Ok(map_idx)
+    }
+
+    fn parse_flow_node(mut self, mut p: @stack) -> Result[i64, YamlError] ! Alloc(p) {
+        self.skip_flow_ws()
+        if self.peek() == 42 {
+            // Alias *name
+            self.pos += 1
+            let name = self.scan_anchor_name()?
+            let target = self.lookup_anchor(name)?
+            return self.clone_subtree(mut p, target, self.depth)
+        }
+        let (anchor, tag) = self.parse_properties()?
+        self.skip_flow_ws()
+        let c = self.peek()
+        if c == 91 {
+            return self.parse_flow_seq(mut p, anchor)
+        }
+        if c == 123 {
+            return self.parse_flow_map(mut p, anchor)
+        }
+        let mut node = empty_node()
+        if c == 39 {
+            let s = self.parse_single_quoted(mut p)?
+            node.kind = String
+            node.str_val = s
+        } else if c == 34 {
+            let s = self.parse_double_quoted(mut p)?
+            node.kind = String
+            node.str_val = s
+        } else {
+            let raw = self.parse_plain_scalar(mut p, -1, true)?
+            node = resolve_plain_scalar(mut p, raw, tag)?
+        }
+        let idx = self.alloc_node(mut p, node)?
+        if anchor.len > 0 {
+            let slot = self.register_anchor_start(mut p, anchor, idx)?
+            self.finish_anchor(slot, idx)
+        }
+        Ok(idx)
+    }
+
+    // ---- Block detection & collection parsers ----
+    // Checks whether the current line (starting at `self.pos`) is a block mapping entry (`key: ...`).
+    fn line_has_mapping_colon(self) -> bool {
+        let mut i = self.pos
+        let c0 = core::octet(self.src, i)
+        if c0 == 63 && (is_blank(core::octet(self.src, i + 1)) || is_break(core::octet(self.src, i + 1))) {
+            return true
+        }
+        if c0 == 34 {
+            // Scan double-quoted key on this line
+            i += 1
+            while i < self.src.len {
+                let c = core::octet(self.src, i)
+                if c == 92 {
+                    i += 2
+                } else if c == 34 {
+                    i += 1
+                    break
+                } else if is_break(c) {
+                    return false
+                } else {
+                    i += 1
+                }
+            }
+            while is_blank(core::octet(self.src, i)) {
+                i += 1
+            }
+            let colon = core::octet(self.src, i)
+            let nxt = core::octet(self.src, i + 1)
+            return colon == 58 && (is_blank(nxt) || is_break(nxt))
+        }
+        if c0 == 39 {
+            // Scan single-quoted key on this line
+            i += 1
+            while i < self.src.len {
+                let c = core::octet(self.src, i)
+                if c == 39 {
+                    if core::octet(self.src, i + 1) == 39 {
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else if is_break(c) {
+                    return false
+                } else {
+                    i += 1
+                }
+            }
+            while is_blank(core::octet(self.src, i)) {
+                i += 1
+            }
+            let colon = core::octet(self.src, i)
+            let nxt = core::octet(self.src, i + 1)
+            return colon == 58 && (is_blank(nxt) || is_break(nxt))
+        }
+        if c0 == 91 || c0 == 123 || c0 == 124 || c0 == 62 {
+            return false
+        }
+        if c0 == 45 && (is_blank(core::octet(self.src, i + 1)) || is_break(core::octet(self.src, i + 1))) {
+            return false
+        }
+        while i < self.src.len {
+            let c = core::octet(self.src, i)
+            if is_break(c) {
+                return false
+            }
+            if c == 35 && i > self.pos && is_blank(core::octet(self.src, i - 1)) {
+                return false
+            }
+            if c == 58 {
+                let nxt = core::octet(self.src, i + 1)
+                if is_blank(nxt) || is_break(nxt) {
+                    return true
+                }
+            }
+            i += 1
+        }
+        false
+    }
+
+    fn parse_block_seq(mut self, mut p: @stack, seq_indent: i64, anchor_name: Str) -> Result[i64, YamlError] ! Alloc(p) {
+        if self.depth >= self.opts.max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        self.depth += 1
+        let mut seq_n = empty_node()
+        seq_n.kind = Sequence
+        let seq_idx = self.alloc_node(mut p, seq_n)?
+        let anchor_slot = if anchor_name.len > 0 {
+            self.register_anchor_start(mut p, anchor_name, seq_idx)?
+        } else {
+            -1
+        }
+        while true {
+            let has_more = self.skip_blank_and_comment_lines()?
+            if !has_more || self.at_doc_boundary() {
+                break
+            }
+            let col = self.current_column()
+            if col < seq_indent {
+                break
+            }
+            if col > seq_indent {
+                return Err(InvalidIndentation)
+            }
+            if self.peek() != 45 {
+                break
+            }
+            let after_dash = self.peek_at(1)
+            if !is_blank(after_dash) && !is_break(after_dash) {
+                break
+            }
+            // Consume '-'
+            self.pos += 1
+            self.skip_blanks()
+            let item_idx = if self.peek() == 35 || is_break(self.peek()) {
+                // Value is on subsequent indented line(s), or null if dedented.
+                self.skip_comment_to_eol()
+                let _ = self.consume_newline()
+                let saved = self.pos
+                let has_val = self.skip_blank_and_comment_lines()?
+                if !has_val || self.at_doc_boundary() || self.current_column() <= seq_indent {
+                    self.pos = saved
+                    self.alloc_node(mut p, empty_node())?
+                } else {
+                    self.parse_block_node(mut p, seq_indent, "", "")?
+                }
+            } else {
+                // Inline value (possibly compact nested seq `- - a` or compact map `- k: v`).
+                let item_col = self.current_column()
+                self.parse_block_node_inline(mut p, item_col, seq_indent)?
+            }
+            let _ = self.add_link(mut p, seq_idx, -1, "", item_idx)?
+        }
+        self.finish_anchor(anchor_slot, seq_idx)
+        self.depth -= 1
+        Ok(seq_idx)
+    }
+
+    fn parse_block_map(mut self, mut p: @stack, map_indent: i64, anchor_name: Str) -> Result[i64, YamlError] ! Alloc(p) {
+        if self.depth >= self.opts.max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        self.depth += 1
+        let mut map_n = empty_node()
+        map_n.kind = Mapping
+        let map_idx = self.alloc_node(mut p, map_n)?
+        let anchor_slot = if anchor_name.len > 0 {
+            self.register_anchor_start(mut p, anchor_name, map_idx)?
+        } else {
+            -1
+        }
+        let mut first_entry = true
+        while true {
+            if !first_entry {
+                let has_more = self.skip_blank_and_comment_lines()?
+                if !has_more || self.at_doc_boundary() {
+                    break
+                }
+                let col = self.current_column()
+                if col < map_indent {
+                    break
+                }
+                if col > map_indent {
+                    return Err(InvalidIndentation)
+                }
+            }
+            first_entry = false
+            // Explicit key `? key`
+            let mut key_idx = -1
+            if self.peek() == 63 && (is_blank(self.peek_at(1)) || is_break(self.peek_at(1))) {
+                self.pos += 1
+                self.skip_blanks()
+                if self.peek() == 35 || is_break(self.peek()) {
+                    self.skip_comment_to_eol()
+                    let _ = self.consume_newline()
+                    let saved = self.pos
+                    let has_k = self.skip_blank_and_comment_lines()?
+                    if !has_k || self.at_doc_boundary() || self.current_column() <= map_indent {
+                        self.pos = saved
+                        key_idx = self.alloc_node(mut p, empty_node())?
+                    } else {
+                        key_idx = self.parse_block_node(mut p, map_indent, "", "")?
+                    }
+                } else {
+                    let kcol = self.current_column()
+                    key_idx = self.parse_block_node_inline(mut p, kcol, map_indent)?
+                }
+                let has_colon_line = self.skip_blank_and_comment_lines()?
+                if has_colon_line && self.current_column() == map_indent && self.peek() == 58 && (is_blank(self.peek_at(1)) || is_break(self.peek_at(1))) {
+                    self.pos += 1
+                    self.skip_blanks()
+                } else {
+                    let kstr = node_to_key_str(mut p, self.nodes, key_idx)?
+                    let null_v = self.alloc_node(mut p, empty_node())?
+                    let _ = self.add_link(mut p, map_idx, key_idx, kstr, null_v)?
+                    continue
+                }
+            } else {
+                // Implicit key on current line
+                if !self.line_has_mapping_colon() {
+                    break
+                }
+                let (k_anchor, k_tag) = self.parse_properties()?
+                let kc = self.peek()
+                if kc == 34 {
+                    let ks = self.parse_double_quoted(mut p)?
+                    let mut kn = empty_node()
+                    kn.kind = String
+                    kn.str_val = ks
+                    key_idx = self.alloc_node(mut p, kn)?
+                } else if kc == 39 {
+                    let ks = self.parse_single_quoted(mut p)?
+                    let mut kn = empty_node()
+                    kn.kind = String
+                    kn.str_val = ks
+                    key_idx = self.alloc_node(mut p, kn)?
+                } else if kc == 42 {
+                    self.pos += 1
+                    let aname = self.scan_anchor_name()?
+                    let target = self.lookup_anchor(aname)?
+                    key_idx = self.clone_subtree(mut p, target, self.depth)?
+                } else {
+                    let raw_k = self.parse_plain_scalar(mut p, map_indent, false)?
+                    let kn = resolve_plain_scalar(mut p, raw_k, k_tag)?
+                    key_idx = self.alloc_node(mut p, kn)?
+                }
+                if k_anchor.len > 0 {
+                    let ks_slot = self.register_anchor_start(mut p, k_anchor, key_idx)?
+                    self.finish_anchor(ks_slot, key_idx)
+                }
+                self.skip_blanks()
+                if self.peek() != 58 {
+                    return Err(InvalidSyntax)
+                }
+                self.pos += 1
+                self.skip_blanks()
+            }
+            // Parse value for this mapping key.
+            let val_idx = self.parse_mapping_value(mut p, map_indent)?
+            let kstr = node_to_key_str(mut p, self.nodes, key_idx)?
+            let _ = self.add_link(mut p, map_idx, key_idx, kstr, val_idx)?
+        }
+        self.finish_anchor(anchor_slot, map_idx)
+        self.depth -= 1
+        Ok(map_idx)
+    }
+
+    fn parse_mapping_value(mut self, mut p: @stack, map_indent: i64) -> Result[i64, YamlError] ! Alloc(p) {
+        // Optional node properties on same line as `key:` (e.g. `foo: &a\n  x: 1`)
+        let (v_anchor, v_tag) = if self.peek() == 38 || self.peek() == 33 {
+            self.parse_properties()?
+        } else {
+            ("", "")
+        }
+        if self.peek() == 35 || is_break(self.peek()) {
+            self.skip_comment_to_eol()
+            let _ = self.consume_newline()
+            let saved = self.pos
+            let has_next = self.skip_blank_and_comment_lines()?
+            if !has_next || self.at_doc_boundary() {
+                self.pos = saved
+                let n = resolve_plain_scalar(mut p, "", v_tag)?
+                let idx = self.alloc_node(mut p, n)?
+                if v_anchor.len > 0 {
+                    let slot = self.register_anchor_start(mut p, v_anchor, idx)?
+                    self.finish_anchor(slot, idx)
+                }
+                return Ok(idx)
+            }
+            let next_col = self.current_column()
+            // YAML 1.2 allows a block sequence as a mapping value at `next_col == map_indent`.
+            if next_col < map_indent {
+                self.pos = saved
+                let n = resolve_plain_scalar(mut p, "", v_tag)?
+                let idx = self.alloc_node(mut p, n)?
+                if v_anchor.len > 0 {
+                    let slot = self.register_anchor_start(mut p, v_anchor, idx)?
+                    self.finish_anchor(slot, idx)
+                }
+                return Ok(idx)
+            }
+            if next_col == map_indent {
+                if self.peek() == 45 && (is_blank(self.peek_at(1)) || is_break(self.peek_at(1))) {
+                    return self.parse_block_seq(mut p, next_col, v_anchor)
+                }
+                self.pos = saved
+                let n = resolve_plain_scalar(mut p, "", v_tag)?
+                let idx = self.alloc_node(mut p, n)?
+                if v_anchor.len > 0 {
+                    let slot = self.register_anchor_start(mut p, v_anchor, idx)?
+                    self.finish_anchor(slot, idx)
+                }
+                return Ok(idx)
+            }
+            return self.parse_block_node(mut p, map_indent, v_anchor, v_tag)
+        }
+        // Value starts on the same line after `key: `.
+        let c = self.peek()
+        if c == 42 {
+            if v_anchor.len > 0 || v_tag.len > 0 {
+                return Err(InvalidSyntax)
+            }
+            self.pos += 1
+            let aname = self.scan_anchor_name()?
+            let target = self.lookup_anchor(aname)?
+            let cloned = self.clone_subtree(mut p, target, self.depth)?
+            self.skip_comment_to_eol()
+            let _ = self.consume_newline()
+            return Ok(cloned)
+        }
+        if c == 124 || c == 62 {
+            let txt = self.parse_block_scalar(mut p, map_indent)?
+            let mut n = empty_node()
+            n.kind = String
+            n.str_val = txt
+            let idx = self.alloc_node(mut p, n)?
+            if v_anchor.len > 0 {
+                let slot = self.register_anchor_start(mut p, v_anchor, idx)?
+                self.finish_anchor(slot, idx)
+            }
+            return Ok(idx)
+        }
+        if c == 91 {
+            let idx = self.parse_flow_seq(mut p, v_anchor)?
+            self.skip_comment_to_eol()
+            let _ = self.consume_newline()
+            return Ok(idx)
+        }
+        if c == 123 {
+            let idx = self.parse_flow_map(mut p, v_anchor)?
+            self.skip_comment_to_eol()
+            let _ = self.consume_newline()
+            return Ok(idx)
+        }
+        let mut node = empty_node()
+        if c == 39 {
+            let s = self.parse_single_quoted(mut p)?
+            node.kind = String
+            node.str_val = s
+        } else if c == 34 {
+            let s = self.parse_double_quoted(mut p)?
+            node.kind = String
+            node.str_val = s
+        } else {
+            let raw = self.parse_plain_scalar(mut p, map_indent, false)?
+            node = resolve_plain_scalar(mut p, raw, v_tag)?
+        }
+        let idx = self.alloc_node(mut p, node)?
+        if v_anchor.len > 0 {
+            let slot = self.register_anchor_start(mut p, v_anchor, idx)?
+            self.finish_anchor(slot, idx)
+        }
+        self.skip_comment_to_eol()
+        let _ = self.consume_newline()
+        Ok(idx)
+    }
+
+    // Parses a block node starting inline (e.g. after `- ` in a block sequence).
+    fn parse_block_node_inline(mut self, mut p: @stack, item_col: i64, parent_indent: i64) -> Result[i64, YamlError] ! Alloc(p) {
+        if self.peek() == 45 && (is_blank(self.peek_at(1)) || is_break(self.peek_at(1))) {
+            return self.parse_block_seq(mut p, item_col, "")
+        }
+        if self.line_has_mapping_colon() {
+            return self.parse_block_map(mut p, item_col, "")
+        }
+        self.parse_block_node(mut p, parent_indent, "", "")
+    }
+
+    // Parses any block node at current cursor position, given inherited anchor/tag properties.
+    fn parse_block_node(mut self, mut p: @stack, parent_indent: i64, inh_anchor: Str, inh_tag: Str) -> Result[i64, YamlError] ! Alloc(p) {
+        let col = self.current_column()
+        let c0 = self.peek()
+        if c0 == 42 {
+            if inh_anchor.len > 0 || inh_tag.len > 0 {
+                return Err(InvalidSyntax)
+            }
+            self.pos += 1
+            let aname = self.scan_anchor_name()?
+            let target = self.lookup_anchor(aname)?
+            let cloned = self.clone_subtree(mut p, target, self.depth)?
+            self.skip_comment_to_eol()
+            let _ = self.consume_newline()
+            return Ok(cloned)
+        }
+        // Check if current line is a mapping BEFORE consuming properties (so `&k foo: 1` is a mapping,
+        // whereas `&m\n  a: 1` anchors the mapping!).
+        if inh_anchor.len == 0 && inh_tag.len == 0 && self.line_has_mapping_colon() {
+            return self.parse_block_map(mut p, col, "")
+        }
+        let mut anchor = inh_anchor
+        let mut tag = inh_tag
+        if c0 == 38 || c0 == 33 {
+            let (a2, t2) = self.parse_properties()?
+            if a2.len > 0 {
+                if anchor.len > 0 {
+                    return Err(InvalidAnchor)
+                }
+                anchor = a2
+            }
+            if t2.len > 0 {
+                if tag.len > 0 {
+                    return Err(InvalidSyntax)
+                }
+                tag = t2
+            }
+            if self.peek() == 35 || is_break(self.peek()) {
+                self.skip_comment_to_eol()
+                let _ = self.consume_newline()
+                let saved = self.pos
+                let has_next = self.skip_blank_and_comment_lines()?
+                if !has_next || self.at_doc_boundary() || self.current_column() < col {
+                    self.pos = saved
+                    let n = resolve_plain_scalar(mut p, "", tag)?
+                    let idx = self.alloc_node(mut p, n)?
+                    if anchor.len > 0 {
+                        let slot = self.register_anchor_start(mut p, anchor, idx)?
+                        self.finish_anchor(slot, idx)
+                    }
+                    return Ok(idx)
+                }
+                return self.parse_block_node(mut p, parent_indent, anchor, tag)
+            }
+        }
+        let c = self.peek()
+        if c == 45 && (is_blank(self.peek_at(1)) || is_break(self.peek_at(1))) {
+            return self.parse_block_seq(mut p, self.current_column(), anchor)
+        }
+        if self.line_has_mapping_colon() {
+            return self.parse_block_map(mut p, self.current_column(), anchor)
+        }
+        if c == 124 || c == 62 {
+            let txt = self.parse_block_scalar(mut p, parent_indent)?
+            let mut n = empty_node()
+            n.kind = String
+            n.str_val = txt
+            let idx = self.alloc_node(mut p, n)?
+            if anchor.len > 0 {
+                let slot = self.register_anchor_start(mut p, anchor, idx)?
+                self.finish_anchor(slot, idx)
+            }
+            return Ok(idx)
+        }
+        if c == 91 {
+            let idx = self.parse_flow_seq(mut p, anchor)?
+            self.skip_comment_to_eol()
+            let _ = self.consume_newline()
+            return Ok(idx)
+        }
+        if c == 123 {
+            let idx = self.parse_flow_map(mut p, anchor)?
+            self.skip_comment_to_eol()
+            let _ = self.consume_newline()
+            return Ok(idx)
+        }
+        let mut node = empty_node()
+        if c == 39 {
+            let s = self.parse_single_quoted(mut p)?
+            node.kind = String
+            node.str_val = s
+        } else if c == 34 {
+            let s = self.parse_double_quoted(mut p)?
+            node.kind = String
+            node.str_val = s
+        } else {
+            let raw = self.parse_plain_scalar(mut p, parent_indent, false)?
+            node = resolve_plain_scalar(mut p, raw, tag)?
+        }
+        let idx = self.alloc_node(mut p, node)?
+        if anchor.len > 0 {
+            let slot = self.register_anchor_start(mut p, anchor, idx)?
+            self.finish_anchor(slot, idx)
+        }
+        self.skip_comment_to_eol()
+        let _ = self.consume_newline()
+        Ok(idx)
+    }
+}
+
+fn node_to_key_str(mut p: @stack, nodes: Slice[YamlNode], key_idx: i64) -> Result[Str, YamlError] ! Alloc(p) {
+    let kn = match core::get(nodes, key_idx) {
+        Some(n) => n,
+        None => return Ok(""),
+    }
+    match kn.kind {
+        String => Ok(kn.str_val),
+        Null => Ok("null"),
+        Bool => {
+            if kn.bool_val {
+                Ok("true")
+            } else {
+                Ok("false")
+            }
+        },
+        Int => match fmt::format_i64(mut p, kn.int_val) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(YamlPoolFull),
+        },
+        Float => {
+            if math::is_nan(kn.float_val) {
+                Ok(".nan")
+            } else if math::is_infinite(kn.float_val) {
+                if kn.float_val < 0.0 {
+                    Ok("-.inf")
+                } else {
+                    Ok(".inf")
+                }
+            } else {
+                match fmt::format_f64(mut p, kn.float_val) {
+                    Ok(s) => Ok(s),
+                    Err(_) => Err(YamlPoolFull),
+                }
+            }
+        },
+        Sequence => Ok(""),
+        Mapping => Ok(""),
+    }
+}
+
+// ============================================================================
+// Top-level YAML 1.2 Stream & Document Parsing
+// ============================================================================
+fn parse_internal(mut p: @stack, input: Str, opts: YamlOptions, allow_multi: bool) -> Result[Document, YamlError] @p ! Alloc(p) {
+    let max_d = if opts.max_depth < 1 {
+        1
+    } else {
+        opts.max_depth
+    }
+    let max_n = if opts.max_nodes < 1 {
+        1
+    } else {
+        opts.max_nodes
+    }
+    let max_al = if opts.max_alias_expansions < 0 {
+        0
+    } else {
+        opts.max_alias_expansions
+    }
+    let max_an = if opts.max_anchors < 0 {
+        0
+    } else {
+        opts.max_anchors
+    }
+    let eff_opts = YamlOptions { max_depth: max_d, max_nodes: max_n, max_alias_expansions: max_al, max_anchors: max_an }
+    let mut init_nodes = input.len / 4 + 8
+    if init_nodes < 8 {
+        init_nodes = 8
+    }
+    if init_nodes > eff_opts.max_nodes {
+        init_nodes = eff_opts.max_nodes
+    }
+    let nodes = match p.try_alloc_slice[YamlNode](init_nodes, empty_node()) {
+        Ok(s) => s,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    let links = match p.try_alloc_slice[ChildLink](init_nodes, empty_link()) {
+        Ok(s) => s,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    let init_anc = if eff_opts.max_anchors < 8 {
+        eff_opts.max_anchors
+    } else {
+        8
+    }
+    let anchors = match p.try_alloc_slice[AnchorRec](init_anc, empty_anchor()) {
+        Ok(s) => s,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    // Skip optional UTF-8 BOM
+    let start_pos = if input.len >= 3 && core::octet(input, 0) == 239 && core::octet(input, 1) == 187 && core::octet(input, 2) == 191 {
+        3
+    } else {
+        0
+    }
+    let mut st = ParserState { src: input, pos: start_pos, opts: eff_opts, nodes: nodes, node_used: 0, links: links, link_used: 0, anchors: anchors, anchor_used: 0, alias_expansions: 0, depth: 0 }
+    let mut root_cap = 8
+    let mut roots = match p.try_alloc_slice[NodeId](root_cap, NodeId { index: -1 }) {
+        Ok(s) => s,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    let mut root_count = 0
+    while true {
+        // Anchors are scoped per YAML document (YAML 1.2 §6.9.2).
+        st.anchor_used = 0
+        let has_more = st.skip_blank_and_comment_lines()?
+        if !has_more {
+            break
+        }
+        // Skip document end markers `...` between documents.
+        if st.current_column() == 0 && is_doc_marker_at(st.src, st.pos, 46) {
+            st.pos += 3
+            st.skip_comment_to_eol()
+            let _ = st.consume_newline()
+            continue
+        }
+        // Parse optional directives (%YAML 1.2, %TAG ...).
+        let mut saw_directive = false
+        while st.current_column() == 0 && st.peek() == 37 {
+            saw_directive = true
+            let dstart = st.pos
+            st.skip_to_eol()
+            let dline = trim_end_blank(slice_str(st.src, dstart, st.pos))
+            if str::starts_with(dline, "%YAML") {
+                if str::find(dline, "1.2") < 0 {
+                    return Err(InvalidSyntax)
+                }
+            }
+            let _ = st.consume_newline()
+            let more_d = st.skip_blank_and_comment_lines()?
+            if !more_d {
+                break
+            }
+        }
+        let mut saw_doc_start = false
+        if st.current_column() == 0 && is_doc_marker_at(st.src, st.pos, 45) {
+            saw_doc_start = true
+            st.pos += 3
+            st.skip_blanks()
+            if st.peek() == 35 || is_break(st.peek()) {
+                st.skip_comment_to_eol()
+                let _ = st.consume_newline()
+            }
+        } else if saw_directive {
+            return Err(InvalidSyntax)
+        }
+        if root_count > 0 && !allow_multi {
+            return Err(MultipleDocuments)
+        }
+        let doc_root = if saw_doc_start {
+            if st.pos < st.src.len && !is_break(st.peek()) && st.peek() != 35 && st.current_column() > 0 {
+                st.parse_block_node(mut p, -1, "", "")?
+            } else {
+                let has_body = st.skip_blank_and_comment_lines()?
+                if !has_body || st.at_doc_boundary() {
+                    st.alloc_node(mut p, empty_node())?
+                } else {
+                    st.parse_block_node(mut p, -1, "", "")?
+                }
+            }
+        } else {
+            st.parse_block_node(mut p, -1, "", "")?
+        }
+        if root_count >= root_cap {
+            root_cap = root_cap * 2
+            let mut grown = match p.try_alloc_slice[NodeId](root_cap, NodeId { index: -1 }) {
+                Ok(s) => s,
+                Err(_) => return Err(YamlPoolFull),
+            }
+            for r in 0..root_count {
+                match core::get(roots, r) {
+                    Some(v) => {
+                        let _ = set_at[NodeId](mut grown, r, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            roots = grown
+        }
+        let _ = set_at[NodeId](mut roots, root_count, NodeId { index: doc_root })
+        root_count += 1
+        // Consume optional trailing `...`
+        let has_after = st.skip_blank_and_comment_lines()?
+        if has_after && st.current_column() == 0 && is_doc_marker_at(st.src, st.pos, 46) {
+            st.pos += 3
+            st.skip_comment_to_eol()
+            let _ = st.consume_newline()
+        } else if has_after && !st.at_doc_boundary() {
+            return Err(InvalidSyntax)
+        }
+    }
+    if root_count == 0 {
+        // Empty YAML document resolves to a single Null node.
+        let null_idx = st.alloc_node(mut p, empty_node())?
+        let _ = set_at[NodeId](mut roots, 0, NodeId { index: null_idx })
+        root_count = 1
+    }
+    // Flatten `links` into contiguous `seq_items` and `map_entries` slices for O(1) traversal.
+    let mut total_seq = 0
+    let mut total_map = 0
+    for i in 0..st.node_used {
+        match core::get(st.nodes, i) {
+            Some(n) => {
+                match n.kind {
+                    Sequence => {
+                        total_seq += n.child_len
+                    },
+                    Mapping => {
+                        total_map += n.child_len
+                    },
+                    _ => {
+                    },
+                }
+            },
+            None => {
+            },
+        }
+    }
+    let mut seq_items = match p.try_alloc_slice[NodeId](total_seq, NodeId { index: -1 }) {
+        Ok(s) => s,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    let mut map_entries = match p.try_alloc_slice[MapEntry](total_map, empty_entry()) {
+        Ok(s) => s,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    let mut cursors = match p.try_alloc_slice[i64](st.node_used, 0) {
+        Ok(s) => s,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    let mut seq_off = 0
+    let mut map_off = 0
+    let mut final_nodes = st.nodes
+    for i in 0..st.node_used {
+        match core::get(final_nodes, i) {
+            Some(n) => {
+                let mut updated = n
+                match n.kind {
+                    Sequence => {
+                        updated.child_start = seq_off
+                        let _ = set_at[i64](mut cursors, i, seq_off)
+                        seq_off += n.child_len
+                    },
+                    Mapping => {
+                        updated.child_start = map_off
+                        let _ = set_at[i64](mut cursors, i, map_off)
+                        map_off += n.child_len
+                    },
+                    _ => {
+                    },
+                }
+                let _ = set_at[YamlNode](mut final_nodes, i, updated)
+            },
+            None => {
+            },
+        }
+    }
+    for i in 0..st.link_used {
+        match core::get(st.links, i) {
+            Some(lk) => {
+                let cur = match core::get(cursors, lk.parent_idx) {
+                    Some(v) => v,
+                    None => 0,
+                }
+                match core::get(final_nodes, lk.parent_idx) {
+                    Some(pn) => {
+                        match pn.kind {
+                            Sequence => {
+                                let _ = set_at[NodeId](mut seq_items, cur, NodeId { index: lk.val_idx })
+                                let _ = set_at[i64](mut cursors, lk.parent_idx, cur + 1)
+                            },
+                            Mapping => {
+                                let _ = set_at[MapEntry](mut map_entries, cur, MapEntry { key: NodeId { index: lk.key_idx }, key_str: lk.key_str, value: NodeId { index: lk.val_idx } })
+                                let _ = set_at[i64](mut cursors, lk.parent_idx, cur + 1)
+                            },
+                            _ => {
+                            },
+                        }
+                    },
+                    None => {
+                    },
+                }
+            },
+            None => {
+            },
+        }
+    }
+    let roots_view = match core::view(roots, 0, root_count) {
+        Some(v) => v,
+        None => return Err(YamlPoolFull),
+    }
+    let nodes_view = match core::view(final_nodes, 0, st.node_used) {
+        Some(v) => v,
+        None => return Err(YamlPoolFull),
+    }
+    Ok(Document { roots_slice: roots_view, nodes: nodes_view, seq_items_slice: seq_items, map_entries_slice: map_entries })
+}
+
+/// Parses a single YAML 1.2 Core Schema document into caller pool `p`.
+pub fn parse(mut p: @stack, input: Str) -> Result[Document, YamlError] @p ! Alloc(p) {
+    parse_internal(mut p, input, options(), false)
+}
+
+/// Parses a single YAML 1.2 document with custom security/resource bounds.
+pub fn parse_with(mut p: @stack, input: Str, opts: YamlOptions) -> Result[Document, YamlError] @p ! Alloc(p) {
+    parse_internal(mut p, input, opts, false)
+}
+
+/// Parses a multi-document YAML 1.2 stream (`---` / `...`) into a flat pool arena.
+pub fn parse_all(mut p: @stack, input: Str) -> Result[Document, YamlError] @p ! Alloc(p) {
+    parse_internal(mut p, input, options(), true)
+}
+
+/// Parses a multi-document YAML 1.2 stream with custom security/resource bounds.
+pub fn parse_all_with(mut p: @stack, input: Str, opts: YamlOptions) -> Result[Document, YamlError] @p ! Alloc(p) {
+    parse_internal(mut p, input, opts, true)
+}
+
+// ============================================================================
+// Document Traversal API
+// ============================================================================
+impl Document {
+    /// Returns the root `NodeId` of the first document in the stream.
+    pub fn root(self) -> NodeId {
+        match core::get(self.roots_slice, 0) {
+            Some(id) => id,
+            None => NodeId { index: -1 },
+        }
+    }
+
+    /// Returns the number of documents in this stream (1 for single-document `parse`).
+    pub fn doc_count(self) -> i64 {
+        self.roots_slice.len
+    }
+
+    /// Returns the root `NodeId` of the `index`-th document in a multi-document stream.
+    pub fn doc_root(self, index: i64) -> Option[NodeId] {
+        core::get(self.roots_slice, index)
+    }
+
+    /// Returns a slice of all document root `NodeId`s.
+    pub fn roots(self) -> Slice[NodeId] {
+        self.roots_slice
+    }
+
+    /// Returns total arena nodes allocated across this document/stream.
+    pub fn node_count(self) -> i64 {
+        self.nodes.len
+    }
+
+    /// Returns the YAML 1.2 Core Schema `Kind` of `id`.
+    pub fn kind(self, id: NodeId) -> Option[Kind] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => Some(n.kind),
+            None => None,
+        }
+    }
+
+    /// Returns true if `id` is a `Null` node.
+    pub fn is_null(self, id: NodeId) -> bool {
+        match core::get(self.nodes, id.index) {
+            Some(n) => match n.kind {
+                Null => true,
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Extracts boolean value if `id` has kind `Bool`.
+    pub fn as_bool(self, id: NodeId) -> Option[bool] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => match n.kind {
+                Bool => Some(n.bool_val),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Extracts signed 64-bit integer if `id` has kind `Int`.
+    pub fn as_i64(self, id: NodeId) -> Option[i64] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => match n.kind {
+                Int => Some(n.int_val),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Extracts IEEE-754 `f64` if `id` has kind `Float`.
+    pub fn as_f64(self, id: NodeId) -> Option[f64] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => match n.kind {
+                Float => Some(n.float_val),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Extracts UTF-8 string value if `id` has kind `String`.
+    pub fn as_str(self, id: NodeId) -> Option[Str] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => match n.kind {
+                String => Some(n.str_val),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Returns the number of elements (for `Sequence`) or entries (for `Mapping`).
+    pub fn len(self, id: NodeId) -> i64 {
+        match core::get(self.nodes, id.index) {
+            Some(n) => n.child_len,
+            None => 0,
+        }
+    }
+
+    /// Returns a zero-allocation `Slice[NodeId]` of items in a `Sequence` node.
+    pub fn seq_items(self, id: NodeId) -> Slice[NodeId] {
+        let empty = match core::view(self.seq_items_slice, 0, 0) {
+            Some(v) => v,
+            None => self.seq_items_slice,
+        }
+        let n = match core::get(self.nodes, id.index) {
+            Some(v) => v,
+            None => return empty,
+        }
+        match n.kind {
+            Sequence => match core::view(self.seq_items_slice, n.child_start, n.child_start + n.child_len) {
+                Some(v) => v,
+                None => empty,
+            },
+            _ => empty,
+        }
+    }
+
+    /// Returns the `index`-th item of a `Sequence` node.
+    pub fn seq_get(self, id: NodeId, index: i64) -> Option[NodeId] {
+        let items = self.seq_items(id)
+        core::get(items, index)
+    }
+
+    /// Alias for `seq_get`.
+    pub fn child(self, id: NodeId, index: i64) -> Option[NodeId] {
+        self.seq_get(id, index)
+    }
+
+    /// Returns a zero-allocation `Slice[MapEntry]` of entries in a `Mapping` node.
+    pub fn map_entries(self, id: NodeId) -> Slice[MapEntry] {
+        let empty = match core::view(self.map_entries_slice, 0, 0) {
+            Some(v) => v,
+            None => self.map_entries_slice,
+        }
+        let n = match core::get(self.nodes, id.index) {
+            Some(v) => v,
+            None => return empty,
+        }
+        match n.kind {
+            Mapping => match core::view(self.map_entries_slice, n.child_start, n.child_start + n.child_len) {
+                Some(v) => v,
+                None => empty,
+            },
+            _ => empty,
+        }
+    }
+
+    /// Looks up a mapping value by string key (returning the last matching entry per YAML semantics).
+    pub fn map_get(self, id: NodeId, key: Str) -> Option[NodeId] {
+        let entries = self.map_entries(id)
+        let mut found: Option[NodeId] = None
+        for i in 0..entries.len {
+            let e = entries[i]
+            if e.key_str.eq(key) {
+                found = Some(e.value)
+            }
+        }
+        found
+    }
+
+    /// Alias for `map_get`.
+    pub fn field(self, id: NodeId, key: Str) -> Option[NodeId] {
+        self.map_get(id, key)
+    }
+}
+
+// ============================================================================
+// YamlWriter & YAML 1.2 Serialization
+// ============================================================================
+fn needs_yaml_quotes(s: Str) -> bool {
+    if s.len == 0 {
+        return true
+    }
+    if is_core_null(s) {
+        return true
+    }
+    match parse_core_bool(s) {
+        Some(_) => return true,
+        None => {
+        },
+    }
+    if is_core_int_syntax(s) || is_core_float_syntax(s) {
+        return true
+    }
+    match parse_special_float(s) {
+        Some(_) => return true,
+        None => {
+        },
+    }
+    let c0 = core::octet(s, 0)
+    let cl = core::octet(s, s.len - 1)
+    if is_ws(c0) || is_ws(cl) {
+        return true
+    }
+    // Leading indicator characters that change YAML grammar.
+    if c0 == 45 || c0 == 63 || c0 == 58 || c0 == 44 || c0 == 91 || c0 == 93 || c0 == 123 || c0 == 125 || c0 == 35 || c0 == 38 || c0 == 42 || c0 == 33 || c0 == 124 || c0 == 62 || c0 == 39 || c0 == 34 || c0 == 37 || c0 == 64 || c0 == 96 {
+        return true
+    }
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b < 32 || b == 127 || b == 34 || b == 92 || is_flow_indicator(b) {
+            return true
+        }
+        if b == 58 {
+            let nxt = core::octet(s, i + 1)
+            if nxt < 0 || is_ws(nxt) {
+                return true
+            }
+        }
+        if b == 35 && i > 0 && is_blank(core::octet(s, i - 1)) {
+            return true
+        }
+    }
+    false
+}
+
+fn hex_upper(n: i64) -> u8 {
+    if n < 10 {
+        (48 + n) as u8
+    } else {
+        (55 + n) as u8
+    }
+}
+
+/// Bounded YAML 1.2 writer backed by a caller-owned pool buffer.
+pub struct YamlWriter @p {
+    buffer: Bytes,
+    used: i64,
+    indent: i64,
+}
+
+/// Creates a `YamlWriter` with default 2-space indentation and `capacity` byte buffer.
+pub fn writer(mut p: @stack, capacity: i64) -> Result[YamlWriter, YamlError] @p ! Alloc(p) {
+    writer_with(mut p, capacity, 2)
+}
+
+/// Creates a `YamlWriter` with custom indentation width and `capacity` byte buffer.
+pub fn writer_with(mut p: @stack, capacity: i64, indent: i64) -> Result[YamlWriter, YamlError] @p ! Alloc(p) {
+    let cap = if capacity < 0 {
+        0
+    } else {
+        capacity
+    }
+    let ind = if indent < 1 {
+        2
+    } else {
+        indent
+    }
+    let buf = match Bytes::try_alloc(mut p, cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    Ok(YamlWriter { buffer: buf, used: 0, indent: ind })
+}
+
+impl YamlWriter {
+    pub fn written(self) -> i64
+      ens ret == self.used
+    {
+        self.used
+    }
+
+    pub fn remaining(self) -> i64 {
+        self.buffer.len - self.used
+    }
+
+    pub fn clear(mut self)
+      ens self.used == 0
+    {
+        self.used = 0
+    }
+
+    fn push_byte(mut self, b: u8) -> bool {
+        if self.used >= self.buffer.len {
+            return false
+        }
+        let mut buf = self.buffer
+        buf[self.used] = b
+        self.used += 1
+        true
+    }
+
+    fn push_str(mut self, s: Str) -> bool {
+        if s.len > self.buffer.len - self.used {
+            return false
+        }
+        let mut buf = self.buffer
+        for i in 0..s.len {
+            buf[self.used + i] = core::octet(s, i) as u8
+        }
+        self.used += s.len
+        true
+    }
+
+    fn push_spaces(mut self, count: i64) -> bool {
+        if count <= 0 {
+            return true
+        }
+        if count > self.buffer.len - self.used {
+            return false
+        }
+        let mut buf = self.buffer
+        for i in 0..count {
+            buf[self.used + i] = 32 as u8
+        }
+        self.used += count
+        true
+    }
+
+    fn push_quoted_str(mut self, s: Str) -> bool {
+        if !self.push_byte(34 as u8) {
+            return false
+        }
+        for i in 0..s.len {
+            let b = core::octet(s, i)
+            if b == 34 {
+                if !self.push_str("\\\"") {
+                    return false
+                }
+            } else if b == 92 {
+                if !self.push_str("\\\\") {
+                    return false
+                }
+            } else if b == 10 {
+                if !self.push_str("\\n") {
+                    return false
+                }
+            } else if b == 13 {
+                if !self.push_str("\\r") {
+                    return false
+                }
+            } else if b == 9 {
+                if !self.push_str("\\t") {
+                    return false
+                }
+            } else if b == 8 {
+                if !self.push_str("\\b") {
+                    return false
+                }
+            } else if b == 12 {
+                if !self.push_str("\\f") {
+                    return false
+                }
+            } else if b == 0 {
+                if !self.push_str("\\0") {
+                    return false
+                }
+            } else if b < 32 || b == 127 {
+                if !self.push_str("\\x") || !self.push_byte(hex_upper(b / 16)) || !self.push_byte(hex_upper(b % 16)) {
+                    return false
+                }
+            } else {
+                if !self.push_byte(b as u8) {
+                    return false
+                }
+            }
+        }
+        self.push_byte(34 as u8)
+    }
+
+    pub fn write_scalar_str(mut self, s: Str) -> bool {
+        if needs_yaml_quotes(s) {
+            self.push_quoted_str(s)
+        } else {
+            self.push_str(s)
+        }
+    }
+
+    pub fn write_i64_val(mut self, mut p: @stack, n: i64) -> Result[bool, YamlError] ! Alloc(p) {
+        let s = match fmt::format_i64(mut p, n) {
+            Ok(v) => v,
+            Err(_) => return Err(YamlPoolFull),
+        }
+        Ok(self.push_str(s))
+    }
+
+    pub fn write_f64_val(mut self, mut p: @stack, x: f64) -> Result[bool, YamlError] ! Alloc(p) {
+        if math::is_nan(x) {
+            return Ok(self.push_str(".nan"))
+        }
+        if math::is_infinite(x) {
+            if x < 0.0 {
+                return Ok(self.push_str("-.inf"))
+            }
+            return Ok(self.push_str(".inf"))
+        }
+        let s = match fmt::format_f64(mut p, x) {
+            Ok(v) => v,
+            Err(_) => return Err(YamlPoolFull),
+        }
+        if !self.push_str(s) {
+            return Ok(false)
+        }
+        // Ensure YAML 1.2 Core Schema parses it back as Float rather than Int.
+        if str::find(s, ".") < 0 && str::find(s, "e") < 0 && str::find(s, "E") < 0 {
+            if !self.push_str(".0") {
+                return Ok(false)
+            }
+        }
+        Ok(true)
+    }
+
+    fn emit_node(mut self, mut p: @stack, doc: Document, id: NodeId, level: i64, max_depth: i64) -> Result[bool, YamlError] ! Alloc(p) {
+        if level > max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        let n = match core::get(doc.nodes, id.index) {
+            Some(v) => v,
+            None => return Ok(self.push_str("null")),
+        }
+        match n.kind {
+            Null => Ok(self.push_str("null")),
+            Bool => Ok(self.push_str(if n.bool_val {
+                "true"
+            } else {
+                "false"
+            })),
+            Int => self.write_i64_val(mut p, n.int_val),
+            Float => self.write_f64_val(mut p, n.float_val),
+            String => Ok(self.write_scalar_str(n.str_val)),
+            Sequence => {
+                let items = doc.seq_items(id)
+                if items.len == 0 {
+                    return Ok(self.push_str("[]"))
+                }
+                for i in 0..items.len {
+                    if i > 0 {
+                        if !self.push_byte(10 as u8) || !self.push_spaces(level * self.indent) {
+                            return Ok(false)
+                        }
+                    }
+                    let cid = items[i]
+                    let child_is_nonempty_container = match doc.kind(cid) {
+                        Some(k) => match k {
+                            Sequence => doc.len(cid) > 0,
+                            Mapping => doc.len(cid) > 0,
+                            _ => false,
+                        },
+                        None => false,
+                    }
+                    if child_is_nonempty_container {
+                        if !self.push_str("-\n") || !self.push_spaces((level + 1) * self.indent) {
+                            return Ok(false)
+                        }
+                        if !self.emit_node(mut p, doc, cid, level + 1, max_depth)? {
+                            return Ok(false)
+                        }
+                    } else {
+                        if !self.push_str("- ") {
+                            return Ok(false)
+                        }
+                        if !self.emit_node(mut p, doc, cid, level + 1, max_depth)? {
+                            return Ok(false)
+                        }
+                    }
+                }
+                Ok(true)
+            },
+            Mapping => {
+                let entries = doc.map_entries(id)
+                if entries.len == 0 {
+                    return Ok(self.push_str("{}"))
+                }
+                for i in 0..entries.len {
+                    if i > 0 {
+                        if !self.push_byte(10 as u8) || !self.push_spaces(level * self.indent) {
+                            return Ok(false)
+                        }
+                    }
+                    let e = entries[i]
+                    if !self.write_scalar_str(e.key_str) || !self.push_byte(58 as u8) {
+                        return Ok(false)
+                    }
+                    let val_is_nonempty_container = match doc.kind(e.value) {
+                        Some(k) => match k {
+                            Sequence => doc.len(e.value) > 0,
+                            Mapping => doc.len(e.value) > 0,
+                            _ => false,
+                        },
+                        None => false,
+                    }
+                    if val_is_nonempty_container {
+                        if !self.push_byte(10 as u8) || !self.push_spaces((level + 1) * self.indent) {
+                            return Ok(false)
+                        }
+                        if !self.emit_node(mut p, doc, e.value, level + 1, max_depth)? {
+                            return Ok(false)
+                        }
+                    } else {
+                        if !self.push_byte(32 as u8) {
+                            return Ok(false)
+                        }
+                        if !self.emit_node(mut p, doc, e.value, level + 1, max_depth)? {
+                            return Ok(false)
+                        }
+                    }
+                }
+                Ok(true)
+            },
+        }
+    }
+
+    /// Writes a single node (or root of a single-document `Document`).
+    pub fn write_node(mut self, mut p: @stack, doc: Document, id: NodeId) -> Result[bool, YamlError] ! Alloc(p) {
+        self.emit_node(mut p, doc, id, 0, 128)
+    }
+
+    /// Writes a full YAML document or multi-document stream (`---` separated).
+    pub fn write_document(mut self, mut p: @stack, doc: Document) -> Result[bool, YamlError] ! Alloc(p) {
+        let count = doc.doc_count()
+        if count <= 1 {
+            return self.emit_node(mut p, doc, doc.root(), 0, 128)
+        }
+        for i in 0..count {
+            if i > 0 {
+                if !self.push_byte(10 as u8) {
+                    return Ok(false)
+                }
+            }
+            if !self.push_str("---\n") {
+                return Ok(false)
+            }
+            let r = match doc.doc_root(i) {
+                Some(id) => id,
+                None => NodeId { index: -1 },
+            }
+            if !self.emit_node(mut p, doc, r, 0, 128)? {
+                return Ok(false)
+            }
+        }
+        Ok(true)
+    }
+
+    /// Copies the written YAML output into a caller-pool-owned `Str`.
+    pub fn finish(self, mut p: @stack) -> Result[Str, YamlError] @p ! Alloc(p) {
+        let view = match core::view(self.buffer, 0, self.used) {
+            Some(v) => v,
+            None => return Err(YamlPoolFull),
+        }
+        match Str::from_bytes(mut p, view) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(YamlPoolFull),
+        }
+    }
+}
+
+fn estimate_yaml_bytes(doc: Document) -> i64 {
+    let mut est = 64 + doc.doc_count() * 8
+    for i in 0..doc.nodes.len {
+        let n = doc.nodes[i]
+        est += n.str_val.len * 4 + 32
+    }
+    for i in 0..doc.map_entries_slice.len {
+        let e = doc.map_entries_slice[i]
+        est += e.key_str.len * 4 + 16
+    }
+    est
+}
+
+/// Serializes a YAML `Document` (or multi-doc stream) into canonical YAML 1.2 text.
+pub fn serialize(mut p: @stack, doc: Document) -> Result[Str, YamlError] @p ! Alloc(p) {
+    let cap = estimate_yaml_bytes(doc)
+    let mut w = writer(mut p, cap)?
+    if !w.write_document(mut p, doc)? {
+        return Err(YamlPoolFull)
+    }
+    w.finish(mut p)
+}
+
+// ============================================================================
+// JSON Conversion (`to_json` / `to_json_node`)
+// ============================================================================
+struct JsonBuf {
+    buf: Bytes,
+    used: i64,
+}
+
+impl JsonBuf {
+    fn push_byte(mut self, b: u8) -> bool {
+        if self.used >= self.buf.len {
+            return false
+        }
+        let mut buf = self.buf
+        buf[self.used] = b
+        self.used += 1
+        true
+    }
+
+    fn push_str(mut self, s: Str) -> bool {
+        if s.len > self.buf.len - self.used {
+            return false
+        }
+        let mut buf = self.buf
+        for i in 0..s.len {
+            buf[self.used + i] = core::octet(s, i) as u8
+        }
+        self.used += s.len
+        true
+    }
+
+    fn push_json_str(mut self, s: Str) -> bool {
+        if !self.push_byte(34 as u8) {
+            return false
+        }
+        for i in 0..s.len {
+            let b = core::octet(s, i)
+            if b == 34 {
+                if !self.push_str("\\\"") {
+                    return false
+                }
+            } else if b == 92 {
+                if !self.push_str("\\\\") {
+                    return false
+                }
+            } else if b == 8 {
+                if !self.push_str("\\b") {
+                    return false
+                }
+            } else if b == 12 {
+                if !self.push_str("\\f") {
+                    return false
+                }
+            } else if b == 10 {
+                if !self.push_str("\\n") {
+                    return false
+                }
+            } else if b == 13 {
+                if !self.push_str("\\r") {
+                    return false
+                }
+            } else if b == 9 {
+                if !self.push_str("\\t") {
+                    return false
+                }
+            } else if b < 32 {
+                if !self.push_str("\\u00") || !self.push_byte(hex_upper(b / 16)) || !self.push_byte(hex_upper(b % 16)) {
+                    return false
+                }
+            } else {
+                if !self.push_byte(b as u8) {
+                    return false
+                }
+            }
+        }
+        self.push_byte(34 as u8)
+    }
+
+    fn emit_json(mut self, mut p: @stack, doc: Document, id: NodeId, depth: i64) -> Result[bool, YamlError] ! Alloc(p) {
+        if depth > 128 {
+            return Err(MaxDepthExceeded)
+        }
+        let n = match core::get(doc.nodes, id.index) {
+            Some(v) => v,
+            None => return Ok(self.push_str("null")),
+        }
+        match n.kind {
+            Null => Ok(self.push_str("null")),
+            Bool => Ok(self.push_str(if n.bool_val {
+                "true"
+            } else {
+                "false"
+            })),
+            Int => {
+                let s = match fmt::format_i64(mut p, n.int_val) {
+                    Ok(v) => v,
+                    Err(_) => return Err(YamlPoolFull),
+                }
+                Ok(self.push_str(s))
+            },
+            Float => {
+                if !math::is_finite(n.float_val) {
+                    return Err(NonFiniteFloatForJson)
+                }
+                let s = match fmt::format_f64(mut p, n.float_val) {
+                    Ok(v) => v,
+                    Err(_) => return Err(YamlPoolFull),
+                }
+                Ok(self.push_str(s))
+            },
+            String => Ok(self.push_json_str(n.str_val)),
+            Sequence => {
+                if !self.push_byte(91 as u8) {
+                    return Ok(false)
+                }
+                let items = doc.seq_items(id)
+                for i in 0..items.len {
+                    if i > 0 {
+                        if !self.push_byte(44 as u8) {
+                            return Ok(false)
+                        }
+                    }
+                    if !self.emit_json(mut p, doc, items[i], depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                Ok(self.push_byte(93 as u8))
+            },
+            Mapping => {
+                if !self.push_byte(123 as u8) {
+                    return Ok(false)
+                }
+                let entries = doc.map_entries(id)
+                for i in 0..entries.len {
+                    let e = entries[i]
+                    // Reject complex container keys that cannot be represented in JSON objects.
+                    match doc.kind(e.key) {
+                        Some(kk) => match kk {
+                            Sequence => return Err(NonStringKeyForJson),
+                            Mapping => return Err(NonStringKeyForJson),
+                            _ => {
+                            },
+                        },
+                        None => {
+                        },
+                    }
+                    if i > 0 {
+                        if !self.push_byte(44 as u8) {
+                            return Ok(false)
+                        }
+                    }
+                    if !self.push_json_str(e.key_str) || !self.push_byte(58 as u8) {
+                        return Ok(false)
+                    }
+                    if !self.emit_json(mut p, doc, e.value, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                Ok(self.push_byte(125 as u8))
+            },
+        }
+    }
+}
+
+/// Converts a single YAML node `id` into RFC 8259 JSON text in caller pool `p`.
+pub fn to_json_node(mut p: @stack, doc: Document, id: NodeId) -> Result[Str, YamlError] @p ! Alloc(p) {
+    let cap = estimate_yaml_bytes(doc) * 2
+    let buf = match Bytes::try_alloc(mut p, cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(YamlPoolFull),
+    }
+    let mut jb = JsonBuf { buf: buf, used: 0 }
+    if !jb.emit_json(mut p, doc, id, 0)? {
+        return Err(YamlPoolFull)
+    }
+    let view = match core::view(jb.buf, 0, jb.used) {
+        Some(v) => v,
+        None => return Err(YamlPoolFull),
+    }
+    match Str::from_bytes(mut p, view) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(YamlPoolFull),
+    }
+}
+
+/// Converts the root of a YAML `Document` into RFC 8259 JSON text in caller pool `p`.
+pub fn to_json(mut p: @stack, doc: Document) -> Result[Str, YamlError] @p ! Alloc(p) {
+    to_json_node(mut p, doc, doc.root())
+}
+
+// ============================================================================
+// Built-in unit tests
+// ============================================================================
+@test
+fn yaml_1_2_core_schema_types_and_no_1_1_footguns() {
+    pool p = StackPool::fixed(65536)
+    let src = "null_tilde: ~\nnull_word: Null\nnull_empty:\nb_true: true\nb_false: FALSE\nword_yes: yes\nword_no: no\nword_on: on\nword_off: off\nsexagesimal: 12:34\noctal_12: 0o10\nleading_zero_dec: 010\nhex_num: 0x2a\nneg_int: -99\nfl_std: 3.14\nfl_exp: 1e3\nfl_inf: .inf\nfl_ninf: -.Inf\nfl_nan: .NaN\nquoted_num: \"42\"\nquoted_bool: 'true'\n"
+    let doc = match parse(mut p, src) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let root = doc.root()
+    assert(doc.is_null(match doc.map_get(root, "null_tilde") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }))
+    assert(doc.is_null(match doc.map_get(root, "null_word") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }))
+    assert(doc.is_null(match doc.map_get(root, "null_empty") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }))
+    assert(match doc.as_bool(match doc.map_get(root, "b_true") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(b) => b,
+        None => false,
+    })
+    assert(match doc.as_bool(match doc.map_get(root, "b_false") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(b) => !b,
+        None => false,
+    })
+    // YAML 1.1 footguns MUST stay Strings under YAML 1.2 Core Schema!
+    assert(match doc.as_str(match doc.map_get(root, "word_yes") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("yes"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(root, "word_no") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("no"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(root, "word_on") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("on"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(root, "word_off") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("off"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(root, "sexagesimal") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("12:34"),
+        None => false,
+    })
+    // Numbers: 0o10 == 8, 010 == 10 (NOT octal!), 0x2a == 42
+    assert(match doc.as_i64(match doc.map_get(root, "octal_12") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(n) => n == 8,
+        None => false,
+    })
+    assert(match doc.as_i64(match doc.map_get(root, "leading_zero_dec") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(n) => n == 10,
+        None => false,
+    })
+    assert(match doc.as_i64(match doc.map_get(root, "hex_num") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(n) => n == 42,
+        None => false,
+    })
+    assert(match doc.as_i64(match doc.map_get(root, "neg_int") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(n) => n == -99,
+        None => false,
+    })
+    assert(match doc.as_f64(match doc.map_get(root, "fl_inf") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(x) => math::is_infinite(x) && x > 0.0,
+        None => false,
+    })
+    assert(match doc.as_f64(match doc.map_get(root, "fl_ninf") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(x) => math::is_infinite(x) && x < 0.0,
+        None => false,
+    })
+    assert(match doc.as_f64(match doc.map_get(root, "fl_nan") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(x) => math::is_nan(x),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(root, "quoted_num") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("42"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(root, "quoted_bool") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("true"),
+        None => false,
+    })
+}
+
+@test
+fn yaml_block_scalars_multidoc_flow_and_to_json() {
+    pool p = StackPool::fixed(65536)
+    // Block scalars: literal clip/strip/keep and folded
+    let src = "lit: |\n  line1\n  line2\nstrip: |-\n  no_nl\nkeep: |+\n  keep_nl\n\nfold: >\n  hello\n  world\n\n  para2\nflow: {a: [1, 2, true], b: \"hi\\n\"}\n"
+    let doc = match parse(mut p, src) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let r = doc.root()
+    assert(match doc.as_str(match doc.map_get(r, "lit") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("line1\nline2\n"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(r, "strip") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("no_nl"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(r, "keep") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("keep_nl\n\n"),
+        None => false,
+    })
+    assert(match doc.as_str(match doc.map_get(r, "fold") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("hello world\npara2\n"),
+        None => false,
+    })
+    // Convert to JSON
+    let json_text = match to_json(mut p, doc) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(str::contains(json_text, "\"flow\":{\"a\":[1,2,true],\"b\":\"hi\\n\"}"))
+    // Multi-document stream
+    let multi = "---\nname: first\n...\n---\n- 10\n- 20\n...\n"
+    let stream = match parse_all(mut p, multi) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(stream.doc_count(), 2)
+    let d0 = match stream.doc_root(0) {
+        Some(id) => id,
+        None => NodeId { index: -1 },
+    }
+    let d1 = match stream.doc_root(1) {
+        Some(id) => id,
+        None => NodeId { index: -1 },
+    }
+    assert(match stream.as_str(match stream.map_get(d0, "name") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(s) => s.eq("first"),
+        None => false,
+    })
+    assert_eq(stream.len(d1), 2)
+}
+
+@test
+fn yaml_anchors_cycle_detection_and_bomb_budget() {
+    pool p = StackPool::fixed(524288)
+    // Valid anchor and alias
+    let ok_yaml = "base: &b\n  x: 10\n  y: 20\ncopy: *b\n"
+    let doc = match parse(mut p, ok_yaml) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let copy_id = match doc.map_get(doc.root(), "copy") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match doc.as_i64(match doc.map_get(copy_id, "x") {
+        Some(v) => v,
+        None => NodeId { index: -1 },
+    }) {
+        Some(n) => n == 10,
+        None => false,
+    })
+    // Direct alias cycle rejected
+    assert(match parse(mut p, "a: &a [*a]\n") {
+        Err(AliasCycle) => true,
+        _ => false,
+    })
+    // Undefined alias rejected
+    assert(match parse(mut p, "a: *missing\n") {
+        Err(UndefinedAlias) => true,
+        _ => false,
+    })
+    // YAML billion-laughs bomb blocked by alias-expansion budget
+    let bomb = "a: &a [1, 1, 1, 1]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: &d [*c, *c, *c, *c]\ne: &e [*d, *d, *d, *d]\nf: [*e, *e, *e, *e]\n"
+    assert(match parse(mut p, bomb) {
+        Err(AliasBudgetExceeded) => true,
+        _ => false,
+    })
+    // Nesting depth cap
+    let mut opts = options()
+    opts.max_depth = 3
+    assert(match parse_with(mut p, "[[[[1]]]]", opts) {
+        Err(MaxDepthExceeded) => true,
+        _ => false,
+    })
+    // PoolFull handled cleanly
+    pool tiny = StackPool::fixed(32)
+    assert(match parse(mut tiny, "a: 1\nb: 2\nc: 3\n") {
+        Err(YamlPoolFull) => true,
+        _ => false,
+    })
+}

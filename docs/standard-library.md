@@ -345,15 +345,25 @@ For HTTP/1.1 and HTTPS clients, `http::request`, `http::get`, `http::post`, and 
 
 For servers, implement `http::Handler` and drive accepted connections with `serve_conn`, `serve_tls_conn`, or `http::Server` (`serve_tcp_once`, `serve_tcp`, `serve_tls_once`, `serve_tls`) over `net::TcpListener` or `tls::TlsListener`. The server supports persistent keep-alive connections (`max_requests_per_conn`, `keep_alive_timeout_ms`), per-request read/write deadlines, graceful shutdown via `channel::Channel[bool]`, and structured HTTP error responses (`400`, `408`, `413`, `431`, `501`). [URL API](../std/url.tr) · [HTTP API](../std/http.tr) · [Integration & simulation tests](../crates/trout-cli/tests/std_url_http.rs)
 
+## XML, YAML, and Markdown
+
+| Module | Operations and conventions |
+| --- | --- |
+| `std::xml` | Pure-Trout XML 1.0 (Fifth Edition) and Namespaces in XML 1.0 module using caller-owned pools (`@p ! Alloc(p)`). `reader(input)` / `reader_with(input, XmlOptions)` provide a zero-allocation pull/event `XmlReader` yielding `Decl`, `StartElement`, `EndElement`, `EmptyElement`, `Text`, `CData`, `Comment`, and `ProcessingInstruction`, with zero-allocation `AttrIter` iteration and built-in entity decoding (`unescape`, `unescape_attr` for `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#...;`, `&#x...;`). `parse(mut p, input)` / `parse_with(mut p, input, XmlOptions)` build a flat arena `XmlDocument @p` (`NodeId`, `root`, `children`, `attrs`, `attr`, `attr_ns`, `find_child`, `find_child_ns`, `text`, `direct_text`) with full namespace scope resolution. `XmlWriter` (`writer`, `writer_indented`, `writer_with`, `serialize`, `serialize_pretty`) enforces balanced tags and proper text/attribute escaping. Hardened by construction: DTDs, external entities (XXE), and entity expansion ("billion laughs") are unconditionally rejected (`DtdNotAllowed`, `InvalidEntity`), with configurable `max_depth`, `max_attributes`, and `max_nodes` bounds. |
+| `std::yaml` | Pure-Trout YAML 1.2 Core Schema parser, serializer, and JSON converter using caller-owned pools (`@p ! Alloc(p)`). Strictly follows YAML 1.2 Core Schema (keeping YAML 1.1 strings like `yes`/`no`/`on`/`off` and sexagesimals like `12:34` as `String`, treating `010` as decimal `10`, `0o10` as octal `8`, `0x...` as hex, and `.inf`/`-.inf`/`.nan` as IEEE-754 floats). Supports single documents (`parse`, `parse_with`) and multi-document streams (`parse_all`, `parse_all_with` with `---` / `...`), block and flow mappings/sequences, plain/single-quoted/double-quoted/literal (`|`) and folded (`>`) block scalars with chomping and indentation indicators, comments, and anchors/aliases (`&` / `*`). Flat arena `Document @p` traversal exposes `root`, `doc_count`, `doc_root`, `kind`, `is_null`, `as_bool`, `as_i64`, `as_f64`, `as_str`, `seq_items`, `seq_get`, `map_entries`, and `map_get` / `field`. Hardened with `max_depth`, `max_nodes`, cycle detection (`AliasCycle`), and an explicit alias-expansion node budget (`max_alias_expansions` / `AliasBudgetExceeded`). `YamlWriter` / `serialize` round-trip documents with Core-Schema-safe quoting, and `to_json` / `to_json_node` emit RFC 8259 JSON. |
+| `std::markdown` | Pure-Trout two-phase CommonMark 0.31.2 parser with optional GitHub Flavored Markdown (GFM) extensions (`gfm_options()`), backed by caller-owned flat arena slices (`Document.blocks: Slice[Block]`, `Document.inlines: Slice[Inline]`). Parses ATX and Setext headings, paragraphs, fenced and indented code blocks with info strings, block quotes, tight/loose ordered and unordered lists, thematic breaks, HTML blocks, link reference definitions, backslash escapes, entities, code spans, emphasis/strong (with CommonMark delimiter stack and intraword `_` rules), links, images, autolinks, and hard/soft line breaks. Optional GFM extensions add pipe tables (with column alignment), strikethrough (`~`/`~~`), task lists (`- [x]` / `- [ ]`), and extended autolinks. Built-in safe-by-default HTML renderer (`to_html` / `to_html_with` with `HtmlOptions { safe_html: true }`) HTML-escapes raw HTML blocks/inlines and neutralizes `javascript:`, `vbscript:`, and `data:text/html` URLs (`is_safe_url`); `to_plain_text` extracts plain text. |
+
+[XML API](../std/xml.tr) · [YAML API](../std/yaml.tr) · [Markdown API](../std/markdown.tr) · [Cross-backend tests](../crates/trout-cli/tests/std_xml_yaml_markdown.rs)
+
 ## Verification
 
 Strict verification covers all shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
 
 | Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
-| Symbols with proven obligations | 34 | 86 |
-| Symbols with zero obligations | 461 | 1961 |
-| Proven obligations | 71 | 239 |
+| Symbols with proven obligations | 34 | 98 |
+| Symbols with zero obligations | 461 | 2255 |
+| Proven obligations | 71 | 258 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |
 
 For example, `slice::find` proves that a successful index is in bounds and contains the key. `bytes::compare` proves its result is in `[-1, 1]` and a zero result implies equal lengths. `clock::difference` proves the nonnegative millisecond count stored by `saturating_sub`. The JSON container length accessors similarly wrap the proven scalar from `count_entries` in `Some`.
