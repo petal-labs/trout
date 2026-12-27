@@ -113,7 +113,7 @@ def ensure_launcher() -> Path | None:
         return _LAUNCHER
     _LAUNCHER_TRIED = True
     src = ROOT / "measure_rss.c"
-    exe = OUT / "measure_rss"
+    exe = OUT / f"measure_rss-{sys.platform}-{platform.machine()}"
     if exe.exists() and exe.stat().st_mtime >= src.stat().st_mtime:
         _LAUNCHER = exe
         return exe
