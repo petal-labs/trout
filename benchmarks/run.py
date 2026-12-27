@@ -295,6 +295,14 @@ def compare_reports(base_path: Path, cand_path: Path) -> None:
     cand = json.loads(cand_path.read_text())
     print(f"Baseline:  {base_path} ({base['meta'].get('trout_version', 'unknown')})")
     print(f"Candidate: {cand_path} ({cand['meta'].get('trout_version', 'unknown')})\n")
+    base_rss = base["meta"].get("rss_source", "python-wait4")
+    cand_rss = cand["meta"].get("rss_source", "python-wait4")
+    if base_rss != cand_rss:
+        print(
+            f"warning: RSS measured differently (base: {base_rss}, candidate: {cand_rss}); "
+            "maxrss and, to a lesser degree, wall time are not comparable",
+            file=sys.stderr,
+        )
     print(f"{'benchmark':14s} {'variant':18s} {'base ms':>10s} {'cand ms':>10s} {'speedup':>9s} {'base strip':>11s} {'cand strip':>11s}")
     print("-" * 92)
     for bench, binfo in base["benchmarks"].items():

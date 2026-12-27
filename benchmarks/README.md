@@ -46,6 +46,8 @@ python3 benchmarks/run.py --out benchmarks/out/after.json
 python3 benchmarks/run.py --compare benchmarks/out/before.json benchmarks/out/after.json
 ```
 
+`--compare` warns on stderr when the two reports measured RSS differently (for example, a report from before the C launcher), since their memory and timing columns are not comparable.
+
 Environment overrides: `TROUT_BIN`, `TROUT_RT_ARCHIVE`, `RUSTC_BIN`, `BLOOD_BIN`, `TROUT_CC`.
 
 Every benchmark enforces **exact stdout checksum parity** across all enabled toolchains and profiles before timing is recorded. Build outputs and JSON reports in `benchmarks/out/` are gitignored.

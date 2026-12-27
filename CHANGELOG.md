@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `benchmarks/run.py --compare` now warns when the two reports measured RSS differently (for example a report from before the C launcher), since their memory and timing columns are not comparable. (#181)
 - Added the native Linux ARM64 target (`aarch64-unknown-linux-gnu`): `trout build --bin`, `trout run` and `trout test` work on aarch64 Linux hosts with both backends, using the same LP64 / IEEE-754 arithmetic profile as the other 64-bit targets. (#182)
 - Added the `hashmap_rand_i64` benchmark (Trout, Rust, Blood): full-entropy keys and random lookups alternating hits and misses, for judging HashMap hash and probing changes that sequential `hashmap_i64` lookups can hide. (#174)
 - Benchmark peak RSS is now measured by a small C launcher (`benchmarks/measure_rss.c`) instead of from the Python harness, whose own ~18 MB high-water mark was reported for every benchmark on Linux. (#167)
