@@ -992,7 +992,7 @@ fn proof_badge_for_report(rep: &VerificationReport) -> (String, String) {
             let noun = if n == 1 { "obligation" } else { "obligations" };
             let how = match cert {
                 Some(c) => format!("{}, cert {}, ", c.tier.as_str(), c.hash),
-                None => String::new(),
+                None => "no certificate was produced, ".to_string(),
             };
             (
                 format!("✓ proven ({n})"),
@@ -1738,12 +1738,14 @@ pub fn build_code_actions(
     JsonVal::Array(actions)
 }
 
-/// Adds `tier` and `certHash` for a verdict that carries a certificate; a verdict without
-/// one leaves both out.
+/// Adds `tier` and `certHash` for a verdict that carries a certificate. A verdict without
+/// one reports tier `none` and no `certHash`, as the CLI and MCP do.
 fn insert_cert_fields(o: &mut BTreeMap<String, JsonVal>, overall: &ProofStatus) {
     if let Some(cert) = overall.cert() {
         o.insert("tier".into(), JsonVal::Str(cert.tier.as_str().into()));
         o.insert("certHash".into(), JsonVal::Str(cert.hash.clone()));
+    } else {
+        o.insert("tier".into(), JsonVal::Str("none".into()));
     }
 }
 
@@ -1757,7 +1759,35 @@ mod cert_tests {
         let mut o = BTreeMap::new();
         insert_cert_fields(&mut o, &ProofStatus::proven_without_certificate());
         assert!(!o.contains_key("certHash"));
-        assert!(!o.contains_key("tier"));
+        assert!(matches!(o.get("tier"), Some(JsonVal::Str(t)) if t == "none"));
+    }
+
+    fn report_with(status: ProofStatus) -> VerificationReport {
+        VerificationReport {
+            symbol: "f".into(),
+            spec_closure_hash: "sha256:s".into(),
+            obligations: vec![trout_verify::ObligationResult {
+                code: "V0104",
+                kind: "postcondition_proven",
+                message: String::new(),
+                span: trout_syntax::span::Span::default(),
+                contract_span: None,
+                status: status.clone(),
+            }],
+            overall: status,
+            spec_gap: None,
+            package: String::new(),
+        }
+    }
+
+    #[test]
+    fn certless_badge_says_no_certificate_was_produced() {
+        let (_, detail) =
+            proof_badge_for_report(&report_with(ProofStatus::proven_without_certificate()));
+        assert!(detail.contains("no certificate was produced"));
+        let certified = ProofStatus::proven("sha256:x", ProofTier::Tier0Builtin, "sha256:k");
+        let (_, detail) = proof_badge_for_report(&report_with(certified));
+        assert!(!detail.contains("no certificate"));
     }
 
     #[test]
