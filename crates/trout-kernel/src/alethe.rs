@@ -599,13 +599,16 @@ impl Rat {
 /// Every `assume` formula, `step` clause and `:args` term is first checked to be
 /// well-sorted under `sig` (see [`crate::sorts`]); only then does any rule checker run.
 ///
-/// The kernel accepts exactly what the built-in Tier 0 prover emits:
+/// The kernel accepts only these commands, rules and shapes:
 /// - Commands: `assume` and `step`.
 /// - Rules:
 ///   - `refl`;
-///   - `resolution`: exactly two premises, an implicit complementary pivot and no `:args`;
-///   - `la_generic`: premises plus one exact rational weight per premise, deriving `(cl)`;
+///   - `resolution`: exactly two premises, an implicit complementary pivot and no non-empty
+///     `:args`; the conclusion must contain every unresolved literal;
+///   - `la_generic`: at least one premise and one exact rational weight per premise, deriving
+///     the empty clause; a premise with weight zero is ignored;
 ///   - `bounds_elim`.
+/// - The empty clause may be written `(cl)`, `(cl false)` or `false`.
 ///
 /// Any `hole`, `trust`, `trust_f`, `oracle`, `sorry`, `admit`, or other rule is
 /// strictly rejected.
@@ -839,6 +842,7 @@ fn verify_rule(
 
 /// Binary propositional resolution (`resolution`): exactly two premises, no `:args`.
 /// The pivot is the first complementary literal pair found between the two premises.
+/// The conclusion may be a superset of the resolvent (weakening).
 fn verify_resolution(
     clause: &SExpr,
     premises: &[&SExpr],
