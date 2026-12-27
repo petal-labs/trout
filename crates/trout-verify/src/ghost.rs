@@ -258,14 +258,7 @@ pub(super) fn verify(
         let cert = format!(
             "(assume h (not {goal}))\n(step r {goal} :rule refl)\n(step done (cl) :rule resolution :premises (h r))"
         );
-        prove_via_alethe(
-            &cert,
-            &signature(params.len()),
-            &goal,
-            hash,
-            policy,
-            ProofTier::Tier0Builtin,
-        )
+        prove_via_alethe(&cert, &signature(params.len()), &goal, hash, policy)
     } else {
         // An empty byte string may make both sides executable via short-circuiting.
         // An opaque call on either path aborts replay, never guess its result.

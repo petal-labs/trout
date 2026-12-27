@@ -25,9 +25,13 @@ fn propositional_case(rng: &mut SimRng) {
     let positive_q = rng.range_u64(0, 2) == 1;
     let p = if positive_p { "p" } else { "(not p)" };
     let q = if positive_q { "q" } else { "(not q)" };
+    // Binary resolution: `c` with `a` leaves `q` only when `a` is `p`; resolving that with `b`
+    // closes the proof only when `b` is `(not q)`. Every other polarity pair is satisfiable and
+    // one of the two steps finds no complementary pivot.
     let cert = format!(
         "(assume c (cl (not p) q)) (assume a {p}) (assume b {q})
-        (step done (cl) :rule resolution :premises (c a b))"
+        (step r1 (cl q) :rule resolution :premises (c a))
+        (step done (cl) :rule resolution :premises (r1 b))"
     );
     let satisfiable = [false, true].iter().any(|&p| {
         [false, true]

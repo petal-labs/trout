@@ -62,7 +62,7 @@ impl Bounds {
                 ids.join(" ")
             ));
             let vc = format!("(vc moving_avg {kind} {})", assumptions.join(" "));
-            let status = prove_via_alethe(&cert, &sig, &vc, hash, policy, ProofTier::Tier0Builtin);
+            let status = prove_via_alethe(&cert, &sig, &vc, hash, policy);
             let ok = status.is_proven();
             obs.push(ObligationResult {
                 code: if ok { "V0104" } else { "V0402" },
