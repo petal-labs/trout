@@ -1,0 +1,4675 @@
+// CommonMark 0.31.2 parser with optional GitHub Flavored Markdown (GFM)
+// extensions, safe-by-default HTML rendering, and plain-text extraction.
+// Two-phase block + inline parser backed by caller-owned pools (`@p ! Alloc(p)`)
+// and flat arena slices (`Slice[Block]` / `Slice[Inline]`).
+use std::bytes
+
+use std::fmt
+
+use std::str
+
+use std::text
+
+use std::unicode
+
+/// Errors returned by Markdown parsing and rendering.
+pub enum MarkdownError {
+    MaxDepthExceeded,
+    MaxBlocksExceeded,
+    MaxInlinesExceeded,
+    MarkdownPoolFull,
+}
+
+/// Configurable parser options and resource bounds.
+pub struct MarkdownOptions {
+    pub gfm_tables: bool,
+    pub gfm_strikethrough: bool,
+    pub gfm_task_lists: bool,
+    pub gfm_autolinks: bool,
+    pub max_depth: i64,
+    pub max_blocks: i64,
+    pub max_inlines: i64,
+}
+
+/// Returns pure CommonMark 0.31.2 options (GFM extensions disabled, max depth 64).
+pub fn options() -> MarkdownOptions {
+    MarkdownOptions { gfm_tables: false, gfm_strikethrough: false, gfm_task_lists: false, gfm_autolinks: false, max_depth: 64, max_blocks: 16384, max_inlines: 65536 }
+}
+
+/// Returns CommonMark 0.31.2 options with all GFM extensions enabled
+/// (pipe tables, strikethrough, task lists, and extended autolinks).
+pub fn gfm_options() -> MarkdownOptions {
+    MarkdownOptions { gfm_tables: true, gfm_strikethrough: true, gfm_task_lists: true, gfm_autolinks: true, max_depth: 64, max_blocks: 16384, max_inlines: 65536 }
+}
+
+/// Options controlling HTML rendering security and formatting.
+pub struct HtmlOptions {
+    pub safe_html: bool,
+    pub hard_breaks: bool,
+}
+
+/// Returns safe-by-default HTML rendering options (`safe_html: true` escapes raw
+/// HTML and neutralizes `javascript:` / `vbscript:` / `data:text/html` URLs).
+pub fn html_options() -> HtmlOptions {
+    HtmlOptions { safe_html: true, hard_breaks: false }
+}
+
+/// Stable index handle into `Document.blocks`.
+pub struct BlockId {
+    pub index: i64,
+}
+
+impl BlockId {
+    pub fn is_valid(self) -> bool {
+        self.index >= 0
+    }
+
+    pub fn eq(self, other: BlockId) -> bool {
+        self.index == other.index
+    }
+}
+
+/// Stable index handle into `Document.inlines`.
+pub struct InlineId {
+    pub index: i64,
+}
+
+impl InlineId {
+    pub fn is_valid(self) -> bool {
+        self.index >= 0
+    }
+
+    pub fn eq(self, other: InlineId) -> bool {
+        self.index == other.index
+    }
+}
+
+/// Column alignment for GFM pipe tables.
+pub enum Alignment {
+    AlignNone,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+}
+
+/// Block-level AST node discriminant.
+pub enum BlockKind {
+    DocumentRoot,
+    Heading,
+    Paragraph,
+    CodeBlock,
+    BlockQuote,
+    List,
+    ListItem,
+    ThematicBreak,
+    HtmlBlock,
+    Table,
+    TableHead,
+    TableBody,
+    TableRow,
+    TableCell,
+}
+
+/// Inline-level AST node discriminant.
+pub enum InlineKind {
+    Text,
+    SoftBreak,
+    HardBreak,
+    CodeSpan,
+    Emphasis,
+    Strong,
+    Strikethrough,
+    Link,
+    Image,
+    HtmlInline,
+}
+
+/// Flat arena block node stored in `Document.blocks`.
+pub struct Block {
+    pub kind: BlockKind,
+    pub level: i64,
+    pub ordered: bool,
+    pub list_start: i64,
+    pub tight: bool,
+    pub task_checked: Option[bool],
+    pub align: Alignment,
+    pub is_header: bool,
+    pub info: Str,
+    pub literal: Str,
+    pub child_start: i64,
+    pub child_len: i64,
+    pub inline_start: i64,
+    pub inline_len: i64,
+}
+
+/// Flat arena inline node stored in `Document.inlines`.
+pub struct Inline {
+    pub kind: InlineKind,
+    pub literal: Str,
+    pub url: Str,
+    pub title: Str,
+    pub child_start: i64,
+    pub child_len: i64,
+}
+
+/// Pool-backed flat arena Markdown document.
+pub struct Document @p {
+    pub blocks: Slice[Block],
+    pub inlines: Slice[Inline],
+    block_children: Slice[BlockId],
+    inline_children: Slice[InlineId],
+}
+
+// ============================================================================
+// Low-level helpers
+// ============================================================================
+fn set_at[T](mut s: Slice[T], idx: i64, val: T) -> bool {
+    if idx < 0 || idx >= s.len {
+        return false
+    }
+    s[idx] = val
+    true
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    if lo >= hi {
+        return ""
+    }
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn empty_block() -> Block {
+    Block { kind: DocumentRoot, level: 0, ordered: false, list_start: 1, tight: true, task_checked: None, align: AlignNone, is_header: false, info: "", literal: "", child_start: 0, child_len: 0, inline_start: 0, inline_len: 0 }
+}
+
+fn empty_inline() -> Inline {
+    Inline { kind: Text, literal: "", url: "", title: "", child_start: 0, child_len: 0 }
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, MarkdownError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut b = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    for i in 0..s.len {
+        b[i] = core::octet(s, i) as u8
+    }
+    match Bytes::into_str(move b) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+fn is_ascii_punct(b: i64) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+fn is_ascii_ws(b: i64) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn is_ascii_alpha(b: i64) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ascii_digit(b: i64) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_ascii_alnum(b: i64) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn ascii_lower(b: i64) -> i64 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn hex_val(b: i64) -> i64
+  ens ret >= -1 && ret <= 15
+  ens (ret >= 0) == ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+{
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+fn hex_upper(n: i64) -> u8 {
+    if n < 10 {
+        (48 + n) as u8
+    } else {
+        (55 + n) as u8
+    }
+}
+
+fn eq_ci(a: Str, b: Str) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if ascii_lower(core::octet(a, i)) != ascii_lower(core::octet(b, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn starts_with_ci(s: Str, pos: i64, needle: Str) -> bool {
+    if pos < 0 || pos + needle.len > s.len {
+        return false
+    }
+    for i in 0..needle.len {
+        if ascii_lower(core::octet(s, pos + i)) != ascii_lower(core::octet(needle, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_blank_line(s: Str) -> bool {
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b != 32 && b != 9 {
+            return false
+        }
+    }
+    true
+}
+
+fn trim_spaces_tabs(s: Str) -> Str {
+    let mut lo = 0
+    let mut hi = s.len
+    while lo < hi && (core::octet(s, lo) == 32 || core::octet(s, lo) == 9) {
+        lo += 1
+    }
+    while hi > lo && (core::octet(s, hi - 1) == 32 || core::octet(s, hi - 1) == 9) {
+        hi -= 1
+    }
+    slice_str(s, lo, hi)
+}
+
+fn trim_end_spaces_tabs(s: Str) -> Str {
+    let mut hi = s.len
+    while hi > 0 && (core::octet(s, hi - 1) == 32 || core::octet(s, hi - 1) == 9) {
+        hi -= 1
+    }
+    slice_str(s, 0, hi)
+}
+
+// Counts leading visual columns (tabs expand to 4-column stops) and returns `(cols, byte_index)`.
+fn leading_indent(line: Str) -> (i64, i64) {
+    let mut col = 0
+    let mut i = 0
+    while i < line.len {
+        let b = core::octet(line, i)
+        if b == 32 {
+            col += 1
+            i += 1
+        } else if b == 9 {
+            col = col + (4 - (col % 4))
+            i += 1
+        } else {
+            break
+        }
+    }
+    (col, i)
+}
+
+// Strips up to `max_cols` leading columns from `line` (handling partial tab expansion).
+fn strip_indent(mut p: @stack, line: Str, max_cols: i64) -> Result[Str, MarkdownError] ! Alloc(p) {
+    if max_cols <= 0 || line.len == 0 {
+        return Ok(line)
+    }
+    let mut col = 0
+    let mut i = 0
+    let mut leftover_spaces = 0
+    while i < line.len && col < max_cols {
+        let b = core::octet(line, i)
+        if b == 32 {
+            col += 1
+            i += 1
+        } else if b == 9 {
+            let next_col = col + (4 - (col % 4))
+            i += 1
+            if next_col > max_cols {
+                leftover_spaces = next_col - max_cols
+                col = max_cols
+                break
+            }
+            col = next_col
+        } else {
+            break
+        }
+    }
+    if leftover_spaces == 0 {
+        return Ok(slice_str(line, i, line.len))
+    }
+    let rest = slice_str(line, i, line.len)
+    let mut buf = match Bytes::try_alloc(mut p, leftover_spaces + rest.len, 32 as u8) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    for k in 0..rest.len {
+        buf[leftover_spaces + k] = core::octet(rest, k) as u8
+    }
+    match Bytes::into_str(move buf) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+// Normalizes \r\n and \r to \n and replaces U+0000 with U+FFFD per CommonMark §2.3.
+fn normalize_input(mut p: @stack, input: Str) -> Result[Str, MarkdownError] @p ! Alloc(p) {
+    let mut nul_count = 0
+    let mut needs_norm = false
+    for i in 0..input.len {
+        let b = core::octet(input, i)
+        if b == 0 {
+            nul_count += 1
+            needs_norm = true
+        } else if b == 13 {
+            needs_norm = true
+        }
+    }
+    if !needs_norm {
+        return copy_str(mut p, input)
+    }
+    let cap = input.len + nul_count * 2
+    let mut buf = match Bytes::try_alloc(mut p, cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = 0
+    let mut i = 0
+    while i < input.len {
+        let b = core::octet(input, i)
+        if b == 0 {
+            buf[out] = 239 as u8
+            buf[out + 1] = 191 as u8
+            buf[out + 2] = 189 as u8
+            out += 3
+            i += 1
+        } else if b == 13 {
+            buf[out] = 10 as u8
+            out += 1
+            if i + 1 < input.len && core::octet(input, i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            buf[out] = b as u8
+            out += 1
+            i += 1
+        }
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+fn split_lines(mut p: @stack, text: Str) -> Result[Slice[Str], MarkdownError] ! Alloc(p) {
+    if text.len == 0 {
+        return match p.try_alloc_slice[Str](0, "") {
+            Ok(s) => Ok(s),
+            Err(_) => Err(MarkdownPoolFull),
+        }
+    }
+    let mut count = 1
+    for i in 0..text.len {
+        if core::octet(text, i) == 10 {
+            if i + 1 < text.len {
+                count += 1
+            }
+        }
+    }
+    let mut lines = match p.try_alloc_slice[Str](count, "") {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut idx = 0
+    let mut start = 0
+    for i in 0..text.len {
+        if core::octet(text, i) == 10 {
+            let _ = set_at[Str](mut lines, idx, slice_str(text, start, i))
+            idx += 1
+            start = i + 1
+        }
+    }
+    if start < text.len || idx == 0 {
+        if idx < count {
+            let _ = set_at[Str](mut lines, idx, slice_str(text, start, text.len))
+        }
+    }
+    Ok(lines)
+}
+
+fn set_byte(mut b: Bytes, idx: i64, val: u8) -> bool {
+    if idx < 0 || idx >= b.len {
+        return false
+    }
+    b[idx] = val
+    true
+}
+
+fn join_lines(mut p: @stack, lines: Slice[Str], lo: i64, hi: i64, trailing_nl: bool) -> Result[Str, MarkdownError] ! Alloc(p) {
+    if lo >= hi {
+        return Ok("")
+    }
+    let mut total = 0
+    for i in lo..hi {
+        match core::get(lines, i) {
+            Some(l) => {
+                total += l.len
+            },
+            None => {
+            },
+        }
+        if i + 1 < hi || trailing_nl {
+            total += 1
+        }
+    }
+    if total == 0 {
+        return Ok("")
+    }
+    let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = 0
+    for i in lo..hi {
+        match core::get(lines, i) {
+            Some(l) => {
+                for k in 0..l.len {
+                    let _ = set_byte(mut buf, out, core::octet(l, k) as u8)
+                    out += 1
+                }
+            },
+            None => {
+            },
+        }
+        if i + 1 < hi || trailing_nl {
+            let _ = set_byte(mut buf, out, 10 as u8)
+            out += 1
+        }
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+// ============================================================================
+// Entity & Backslash Unescaping (CommonMark §2.4 & §2.5)
+// ============================================================================
+fn decode_named_entity(name: Str) -> i64 {
+    if name.eq("amp") {
+        return 38
+    }
+    if name.eq("lt") {
+        return 60
+    }
+    if name.eq("gt") {
+        return 62
+    }
+    if name.eq("quot") {
+        return 34
+    }
+    if name.eq("apos") {
+        return 39
+    }
+    if name.eq("nbsp") {
+        return 160
+    }
+    if name.eq("copy") {
+        return 169
+    }
+    if name.eq("reg") {
+        return 174
+    }
+    if name.eq("trade") {
+        return 8482
+    }
+    if name.eq("mdash") {
+        return 8212
+    }
+    if name.eq("ndash") {
+        return 8211
+    }
+    if name.eq("hellip") {
+        return 8230
+    }
+    if name.eq("lsquo") {
+        return 8216
+    }
+    if name.eq("rsquo") {
+        return 8217
+    }
+    if name.eq("ldquo") {
+        return 8220
+    }
+    if name.eq("rdquo") {
+        return 8221
+    }
+    if name.eq("bull") {
+        return 8226
+    }
+    if name.eq("deg") {
+        return 176
+    }
+    if name.eq("plusmn") {
+        return 177
+    }
+    if name.eq("times") {
+        return 215
+    }
+    if name.eq("divide") {
+        return 247
+    }
+    if name.eq("larr") {
+        return 8592
+    }
+    if name.eq("uarr") {
+        return 8593
+    }
+    if name.eq("rarr") {
+        return 8594
+    }
+    if name.eq("darr") {
+        return 8595
+    }
+    return -1
+}
+
+// Attempts to parse an HTML entity or numeric character reference at `amp_pos`.
+// Returns `Some((codepoint, next_pos))` or `None`.
+fn try_parse_entity(s: Str, amp_pos: i64) -> Option[(i64, i64)] {
+    if core::octet(s, amp_pos) != 38 {
+        return None
+    }
+    let mut semi = amp_pos + 1
+    while semi < s.len && semi - amp_pos <= 32 {
+        let c = core::octet(s, semi)
+        if c == 59 {
+            break
+        }
+        if is_ascii_ws(c) || c == 38 || c == 60 {
+            return None
+        }
+        semi += 1
+    }
+    if semi >= s.len || core::octet(s, semi) != 59 {
+        return None
+    }
+    let body = slice_str(s, amp_pos + 1, semi)
+    if body.len == 0 {
+        return None
+    }
+    if core::octet(body, 0) == 35 {
+        if body.len < 2 {
+            return None
+        }
+        let mut cp: i64 = 0
+        let c1 = core::octet(body, 1)
+        if c1 == 120 || c1 == 88 {
+            let digits = body.len - 2
+            if digits < 1 || digits > 6 {
+                return None
+            }
+            for i in 2..body.len {
+                let d = hex_val(core::octet(body, i))
+                if d < 0 {
+                    return None
+                }
+                cp = cp * 16 + d
+            }
+        } else {
+            let digits = body.len - 1
+            if digits < 1 || digits > 7 {
+                return None
+            }
+            for i in 1..body.len {
+                let b = core::octet(body, i)
+                if !is_ascii_digit(b) {
+                    return None
+                }
+                cp = cp * 10 + (b - 48)
+            }
+        }
+        if cp == 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            cp = 65533
+        }
+        return Some((cp, semi + 1))
+    }
+    let named = decode_named_entity(body)
+    if named >= 0 {
+        return Some((named, semi + 1))
+    }
+    None
+}
+
+fn unescape_md_string(mut p: @stack, s: Str) -> Result[Str, MarkdownError] ! Alloc(p) {
+    let mut has_special = false
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 92 || b == 38 {
+            has_special = true
+            break
+        }
+    }
+    if !has_special {
+        return Ok(s)
+    }
+    let mut buf = match Bytes::try_alloc(mut p, s.len * 3 + 4, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = 0
+    let mut i = 0
+    while i < s.len {
+        let b = core::octet(s, i)
+        if b == 92 && i + 1 < s.len && is_ascii_punct(core::octet(s, i + 1)) {
+            buf[out] = core::octet(s, i + 1) as u8
+            out += 1
+            i += 2
+        } else if b == 38 {
+            match try_parse_entity(s, i) {
+                Some(pair) => {
+                    let (cp, nxt) = pair
+                    let ch = match text::char_from_u32(cp as u32) {
+                        Some(c) => c,
+                        None => text::replacement_char(),
+                    }
+                    let wrote = match text::encode_utf8(ch, mut buf, out) {
+                        Some(n) => n,
+                        None => return Err(MarkdownPoolFull),
+                    }
+                    out += wrote
+                    i = nxt
+                },
+                None => {
+                    buf[out] = 38 as u8
+                    out += 1
+                    i += 1
+                },
+            }
+        } else {
+            buf[out] = b as u8
+            out += 1
+            i += 1
+        }
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(res) => Ok(res),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+// ============================================================================
+// Block-level Pattern Recognizers
+// ============================================================================
+fn is_thematic_break(line: Str) -> bool {
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len {
+        return false
+    }
+    let marker = core::octet(line, pos)
+    if marker != 42 && marker != 45 && marker != 95 {
+        return false
+    }
+    let mut count = 0
+    for i in pos..line.len {
+        let c = core::octet(line, i)
+        if c == marker {
+            count += 1
+        } else if c != 32 && c != 9 {
+            return false
+        }
+    }
+    count >= 3
+}
+
+// Returns `(level, raw_heading_text)` if `line` is an ATX heading, else `(0, "")`.
+fn match_atx_heading(line: Str) -> (i64, Str) {
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len {
+        return (0, "")
+    }
+    let mut level = 0
+    let mut i = pos
+    while i < line.len && core::octet(line, i) == 35 {
+        level += 1
+        i += 1
+    }
+    if level < 1 || level > 6 {
+        return (0, "")
+    }
+    if i < line.len && core::octet(line, i) != 32 && core::octet(line, i) != 9 {
+        return (0, "")
+    }
+    let trimmed = trim_spaces_tabs(slice_str(line, i, line.len))
+    // Strip optional closing sequence of '#'s preceded by space/tab (or whole string of '#'s).
+    let mut end = trimmed.len
+    while end > 0 && core::octet(trimmed, end - 1) == 35 {
+        end -= 1
+    }
+    let content = if end == 0 {
+        ""
+    } else if end < trimmed.len && (core::octet(trimmed, end - 1) == 32 || core::octet(trimmed, end - 1) == 9) {
+        trim_end_spaces_tabs(slice_str(trimmed, 0, end))
+    } else {
+        trimmed
+    }
+    (level, content)
+}
+
+// Returns 1 for `===` Setext underline, 2 for `---`, or 0 if not a Setext underline.
+fn match_setext_underline(line: Str) -> i64 {
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len {
+        return 0
+    }
+    let ch = core::octet(line, pos)
+    if ch != 61 && ch != 45 {
+        return 0
+    }
+    let mut i = pos
+    while i < line.len && core::octet(line, i) == ch {
+        i += 1
+    }
+    while i < line.len {
+        let c = core::octet(line, i)
+        if c != 32 && c != 9 {
+            return 0
+        }
+        i += 1
+    }
+    if ch == 61 {
+        1
+    } else {
+        2
+    }
+}
+
+// Returns `(fence_char, fence_len, indent, info_raw)` or `(0, 0, 0, "")`.
+fn match_fence_open(line: Str) -> (i64, i64, i64, Str) {
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len {
+        return (0, 0, 0, "")
+    }
+    let ch = core::octet(line, pos)
+    if ch != 96 && ch != 126 {
+        return (0, 0, 0, "")
+    }
+    let mut flen = 0
+    let mut i = pos
+    while i < line.len && core::octet(line, i) == ch {
+        flen += 1
+        i += 1
+    }
+    if flen < 3 {
+        return (0, 0, 0, "")
+    }
+    let info = trim_spaces_tabs(slice_str(line, i, line.len))
+    if ch == 96 && str::find(info, "`") >= 0 {
+        return (0, 0, 0, "")
+    }
+    (ch, flen, ind, info)
+}
+
+fn match_fence_close(line: Str, fence_ch: i64, min_len: i64) -> bool {
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len {
+        return false
+    }
+    let mut flen = 0
+    let mut i = pos
+    while i < line.len && core::octet(line, i) == fence_ch {
+        flen += 1
+        i += 1
+    }
+    if flen < min_len {
+        return false
+    }
+    while i < line.len {
+        let c = core::octet(line, i)
+        if c != 32 && c != 9 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn is_block_quote_line(line: Str) -> bool {
+    let (ind, pos) = leading_indent(line)
+    ind < 4 && pos < line.len && core::octet(line, pos) == 62
+}
+
+fn strip_blockquote_marker(mut p: @stack, line: Str) -> Result[Str, MarkdownError] ! Alloc(p) {
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len || core::octet(line, pos) != 62 {
+        return Ok(line)
+    }
+    let after = pos + 1
+    if after >= line.len {
+        return Ok("")
+    }
+    let nxt = core::octet(line, after)
+    if nxt == 32 {
+        return Ok(slice_str(line, after + 1, line.len))
+    }
+    if nxt == 9 {
+        // Tab after '>' expands to 4-col stop; consume 1 space of it, keep remaining spaces.
+        let col_after_gt = ind + 1
+        let tab_width = 4 - (col_after_gt % 4)
+        let rem = tab_width - 1
+        if rem <= 0 {
+            return Ok(slice_str(line, after + 1, line.len))
+        }
+        let rest = slice_str(line, after + 1, line.len)
+        let mut buf = match Bytes::try_alloc(mut p, rem + rest.len, 32 as u8) {
+            Ok(b) => b,
+            Err(_) => return Err(MarkdownPoolFull),
+        }
+        for k in 0..rest.len {
+            buf[rem + k] = core::octet(rest, k) as u8
+        }
+        return match Bytes::into_str(move buf) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(MarkdownPoolFull),
+        }
+    }
+    Ok(slice_str(line, after, line.len))
+}
+
+struct ListMarker {
+    valid: bool,
+    ordered: bool,
+    delim: i64,
+    start: i64,
+    content_indent: i64,
+    content_start: i64,
+    is_empty: bool,
+}
+
+fn match_list_marker(line: Str) -> ListMarker {
+    let none_m = ListMarker { valid: false, ordered: false, delim: 0, start: 1, content_indent: 0, content_start: 0, is_empty: false }
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len {
+        return none_m
+    }
+    let c0 = core::octet(line, pos)
+    if c0 == 45 || c0 == 42 || c0 == 43 {
+        let after = pos + 1
+        if after < line.len && core::octet(line, after) != 32 && core::octet(line, after) != 9 {
+            return none_m
+        }
+        let rest = slice_str(line, after, line.len)
+        let (sp_cols, sp_bytes) = leading_indent(rest)
+        let empty = after + sp_bytes >= line.len
+        let c_indent = if empty || sp_cols >= 5 {
+            ind + 2
+        } else {
+            ind + 1 + sp_cols
+        }
+        let c_start = if empty {
+            line.len
+        } else if sp_cols >= 5 {
+            after + 1
+        } else {
+            after + sp_bytes
+        }
+        return ListMarker { valid: true, ordered: false, delim: c0, start: 1, content_indent: c_indent, content_start: c_start, is_empty: empty }
+    }
+    if is_ascii_digit(c0) {
+        let mut i = pos
+        let mut digits = 0
+        let mut num: i64 = 0
+        while i < line.len && is_ascii_digit(core::octet(line, i)) {
+            digits += 1
+            if digits > 9 {
+                return none_m
+            }
+            num = num * 10 + (core::octet(line, i) - 48)
+            i += 1
+        }
+        if i >= line.len {
+            return none_m
+        }
+        let delim = core::octet(line, i)
+        if delim != 46 && delim != 41 {
+            return none_m
+        }
+        let after = i + 1
+        if after < line.len && core::octet(line, after) != 32 && core::octet(line, after) != 9 {
+            return none_m
+        }
+        let marker_w = (i - pos) + 1
+        let rest = slice_str(line, after, line.len)
+        let (sp_cols, sp_bytes) = leading_indent(rest)
+        let empty = after + sp_bytes >= line.len
+        let c_indent = if empty || sp_cols >= 5 {
+            ind + marker_w + 1
+        } else {
+            ind + marker_w + sp_cols
+        }
+        let c_start = if empty {
+            line.len
+        } else if sp_cols >= 5 {
+            after + 1
+        } else {
+            after + sp_bytes
+        }
+        return ListMarker { valid: true, ordered: true, delim: delim, start: num, content_indent: c_indent, content_start: c_start, is_empty: empty }
+    }
+    none_m
+}
+
+// HTML block type detector (CommonMark §4.6 types 1-7; returns 0 if not HTML block start).
+fn is_html_type6_tag(tag: Str) -> bool {
+    if eq_ci(tag, "address") || eq_ci(tag, "article") || eq_ci(tag, "aside") || eq_ci(tag, "base") || eq_ci(tag, "basefont") || eq_ci(tag, "blockquote") || eq_ci(tag, "body") || eq_ci(tag, "caption") || eq_ci(tag, "center") {
+        return true
+    }
+    if eq_ci(tag, "col") || eq_ci(tag, "colgroup") || eq_ci(tag, "dd") || eq_ci(tag, "details") || eq_ci(tag, "dialog") || eq_ci(tag, "dir") || eq_ci(tag, "div") || eq_ci(tag, "dl") || eq_ci(tag, "dt") {
+        return true
+    }
+    if eq_ci(tag, "fieldset") || eq_ci(tag, "figcaption") || eq_ci(tag, "figure") || eq_ci(tag, "footer") || eq_ci(tag, "form") || eq_ci(tag, "frame") || eq_ci(tag, "frameset") || eq_ci(tag, "h1") || eq_ci(tag, "h2") {
+        return true
+    }
+    if eq_ci(tag, "h3") || eq_ci(tag, "h4") || eq_ci(tag, "h5") || eq_ci(tag, "h6") || eq_ci(tag, "head") || eq_ci(tag, "header") || eq_ci(tag, "hr") || eq_ci(tag, "html") || eq_ci(tag, "iframe") {
+        return true
+    }
+    if eq_ci(tag, "legend") || eq_ci(tag, "li") || eq_ci(tag, "link") || eq_ci(tag, "main") || eq_ci(tag, "menu") || eq_ci(tag, "menuitem") || eq_ci(tag, "nav") || eq_ci(tag, "noframes") || eq_ci(tag, "ol") {
+        return true
+    }
+    if eq_ci(tag, "optgroup") || eq_ci(tag, "option") || eq_ci(tag, "p") || eq_ci(tag, "param") || eq_ci(tag, "search") || eq_ci(tag, "section") || eq_ci(tag, "summary") || eq_ci(tag, "table") || eq_ci(tag, "tbody") {
+        return true
+    }
+    eq_ci(tag, "td") || eq_ci(tag, "tfoot") || eq_ci(tag, "th") || eq_ci(tag, "thead") || eq_ci(tag, "title") || eq_ci(tag, "tr") || eq_ci(tag, "track") || eq_ci(tag, "ul")
+}
+
+fn match_html_block_start(line: Str) -> i64 {
+    let (ind, pos) = leading_indent(line)
+    if ind >= 4 || pos >= line.len || core::octet(line, pos) != 60 {
+        return 0
+    }
+    if starts_with_ci(line, pos, "<!--") {
+        return 2
+    }
+    if starts_with_ci(line, pos, "<?") {
+        return 3
+    }
+    if starts_with_ci(line, pos, "<![CDATA[") {
+        return 5
+    }
+    if pos + 2 < line.len && core::octet(line, pos + 1) == 33 && is_ascii_alpha(core::octet(line, pos + 2)) {
+        return 4
+    }
+    let mut tstart = pos + 1
+    let mut is_close = false
+    if tstart < line.len && core::octet(line, tstart) == 47 {
+        is_close = true
+        tstart += 1
+    }
+    let mut tend = tstart
+    while tend < line.len && (is_ascii_alnum(core::octet(line, tend)) || core::octet(line, tend) == 45) {
+        tend += 1
+    }
+    if tend == tstart {
+        return 0
+    }
+    let tag = slice_str(line, tstart, tend)
+    let after = core::octet(line, tend)
+    // Type 1: <pre, <script, <style, <textarea (opening only)
+    if !is_close && (eq_ci(tag, "pre") || eq_ci(tag, "script") || eq_ci(tag, "style") || eq_ci(tag, "textarea")) {
+        if after < 0 || after == 32 || after == 9 || after == 62 {
+            return 1
+        }
+    }
+    // Type 6: block-level HTML tags
+    if is_html_type6_tag(tag) {
+        if after < 0 || after == 32 || after == 9 || after == 62 || (after == 47 && core::octet(line, tend + 1) == 62) {
+            return 6
+        }
+    }
+    // Type 7: complete single open or close tag on line
+    let trimmed = trim_end_spaces_tabs(slice_str(line, pos, line.len))
+    if trimmed.len >= 3 && core::octet(trimmed, trimmed.len - 1) == 62 {
+        // Make sure there is only one tag on the line (no '>' before end)
+        let mut extra_gt = false
+        for k in 1..(trimmed.len - 1) {
+            if core::octet(trimmed, k) == 62 || core::octet(trimmed, k) == 60 {
+                extra_gt = true
+                break
+            }
+        }
+        if !extra_gt && is_ascii_alpha(core::octet(tag, 0)) {
+            return 7
+        }
+    }
+    0
+}
+
+fn html_block_ends_on_line(line: Str, htype: i64) -> bool {
+    if htype == 1 {
+        for i in 0..line.len {
+            if core::octet(line, i) == 60 {
+                if starts_with_ci(line, i, "</pre>") || starts_with_ci(line, i, "</script>") || starts_with_ci(line, i, "</style>") || starts_with_ci(line, i, "</textarea>") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if htype == 2 {
+        return str::find(line, "-->") >= 0
+    }
+    if htype == 3 {
+        return str::find(line, "?>") >= 0
+    }
+    if htype == 4 {
+        return str::find(line, ">") >= 0
+    }
+    if htype == 5 {
+        return str::find(line, "]]>") >= 0
+    }
+    false
+}
+
+// ============================================================================
+// GFM Pipe Table Recognizers
+// ============================================================================
+fn split_table_cells(mut p: @stack, line: Str) -> Result[Slice[Str], MarkdownError] ! Alloc(p) {
+    let trimmed = trim_spaces_tabs(line)
+    let mut lo = 0
+    let mut hi = trimmed.len
+    if lo < hi && core::octet(trimmed, lo) == 124 {
+        lo += 1
+    }
+    // Strip unescaped trailing pipe
+    if hi > lo && core::octet(trimmed, hi - 1) == 124 {
+        let mut bs = 0
+        let mut k = hi - 2
+        while k >= lo && core::octet(trimmed, k) == 92 {
+            bs += 1
+            k -= 1
+        }
+        if bs % 2 == 0 {
+            hi -= 1
+        }
+    }
+    let body = slice_str(trimmed, lo, hi)
+    // Count unescaped pipes outside code spans
+    let mut count = 1
+    let mut i = 0
+    while i < body.len {
+        let c = core::octet(body, i)
+        if c == 92 && i + 1 < body.len {
+            i += 2
+        } else if c == 124 {
+            count += 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let mut cells = match p.try_alloc_slice[Str](count, "") {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut cidx = 0
+    let mut start = 0
+    i = 0
+    while i < body.len {
+        let c = core::octet(body, i)
+        if c == 92 && i + 1 < body.len {
+            i += 2
+        } else if c == 124 {
+            let cell = trim_spaces_tabs(slice_str(body, start, i))
+            let unesc = unescape_table_pipe(mut p, cell)?
+            let _ = set_at[Str](mut cells, cidx, unesc)
+            cidx += 1
+            start = i + 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let last_cell = trim_spaces_tabs(slice_str(body, start, body.len))
+    let last_unesc = unescape_table_pipe(mut p, last_cell)?
+    let _ = set_at[Str](mut cells, cidx, last_unesc)
+    Ok(cells)
+}
+
+fn unescape_table_pipe(mut p: @stack, cell: Str) -> Result[Str, MarkdownError] ! Alloc(p) {
+    if str::find(cell, "\\|") < 0 {
+        return Ok(cell)
+    }
+    let mut buf = match Bytes::try_alloc(mut p, cell.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = 0
+    let mut i = 0
+    while i < cell.len {
+        if core::octet(cell, i) == 92 && i + 1 < cell.len && core::octet(cell, i + 1) == 124 {
+            buf[out] = 124 as u8
+            out += 1
+            i += 2
+        } else {
+            buf[out] = core::octet(cell, i) as u8
+            out += 1
+            i += 1
+        }
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+// Parses a GFM table delimiter row (`| :--- | :---: | ---: |`). Returns `Some(alignments)` or `None`.
+fn parse_table_delim_row(mut p: @stack, line: Str) -> Result[Option[Slice[Alignment]], MarkdownError] ! Alloc(p) {
+    let (ind, _) = leading_indent(line)
+    if ind >= 4 || is_blank_line(line) {
+        return Ok(None)
+    }
+    let trimmed = trim_spaces_tabs(line)
+    // Must contain only '|', '-', ':', ' ', '\t'
+    let mut saw_dash = false
+    for i in 0..trimmed.len {
+        let c = core::octet(trimmed, i)
+        if c == 45 {
+            saw_dash = true
+        } else if c != 124 && c != 58 && c != 32 && c != 9 {
+            return Ok(None)
+        }
+    }
+    if !saw_dash {
+        return Ok(None)
+    }
+    let cells = split_table_cells(mut p, trimmed)?
+    if cells.len == 0 {
+        return Ok(None)
+    }
+    let mut aligns = match p.try_alloc_slice[Alignment](cells.len, AlignNone) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    for i in 0..cells.len {
+        let c = match core::get(cells, i) {
+            Some(v) => v,
+            None => return Ok(None),
+        }
+        if c.len == 0 {
+            return Ok(None)
+        }
+        let left = core::octet(c, 0) == 58
+        let right = core::octet(c, c.len - 1) == 58
+        let lo = if left {
+            1
+        } else {
+            0
+        }
+        let hi = if right && c.len > lo {
+            c.len - 1
+        } else {
+            c.len
+        }
+        if hi <= lo {
+            return Ok(None)
+        }
+        for k in lo..hi {
+            if core::octet(c, k) != 45 {
+                return Ok(None)
+            }
+        }
+        let al = if left && right {
+            AlignCenter
+        } else if left {
+            AlignLeft
+        } else if right {
+            AlignRight
+        } else {
+            AlignNone
+        }
+        let _ = set_at[Alignment](mut aligns, i, al)
+    }
+    Ok(Some(aligns))
+}
+
+fn is_paragraph_interrupter(line: Str) -> bool {
+    if is_blank_line(line) {
+        return true
+    }
+    if is_thematic_break(line) {
+        return true
+    }
+    let (h_lvl, _htxt) = match_atx_heading(line)
+    if h_lvl > 0 {
+        return true
+    }
+    let (fch, _flen, _find, _finfo) = match_fence_open(line)
+    if fch != 0 {
+        return true
+    }
+    if is_block_quote_line(line) {
+        return true
+    }
+    let htype = match_html_block_start(line)
+    if htype >= 1 && htype <= 6 {
+        return true
+    }
+    let lm = match_list_marker(line)
+    if lm.valid && !lm.is_empty {
+        if !lm.ordered || lm.start == 1 {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Link Reference Definition Table (CommonMark §4.7)
+// ============================================================================
+struct LinkRefDef {
+    label: Str,
+    url: Str,
+    title: Str,
+}
+
+fn empty_link_ref() -> LinkRefDef {
+    LinkRefDef { label: "", url: "", title: "" }
+}
+
+// Normalizes link reference labels per CommonMark §4.7: trim, collapse internal ws, ASCII/Unicode lower.
+fn normalize_label(mut p: @stack, raw: Str) -> Result[Str, MarkdownError] ! Alloc(p) {
+    let mut buf = match Bytes::try_alloc(mut p, raw.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = 0
+    let mut in_ws = true
+    for i in 0..raw.len {
+        let b = core::octet(raw, i)
+        if is_ascii_ws(b) {
+            if !in_ws {
+                buf[out] = 32 as u8
+                out += 1
+                in_ws = true
+            }
+        } else {
+            buf[out] = ascii_lower(b) as u8
+            out += 1
+            in_ws = false
+        }
+    }
+    if out > 0 && core::octet(buf, out - 1) == 32 {
+        out -= 1
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+// Tries to parse a link reference definition starting at `lines[start]`.
+// Returns `Some((lines_consumed, LinkRefDef))` or `None`.
+fn try_parse_link_ref_def(mut p: @stack, lines: Slice[Str], start: i64, end: i64) -> Result[Option[(i64, LinkRefDef)], MarkdownError] ! Alloc(p) {
+    let l0 = match core::get(lines, start) {
+        Some(v) => v,
+        None => return Ok(None),
+    }
+    let (ind, pos0) = leading_indent(l0)
+    if ind >= 4 || pos0 >= l0.len || core::octet(l0, pos0) != 91 {
+        return Ok(None)
+    }
+    // Join up to 3 lines for multi-line ref defs (common case is 1-2 lines).
+    let max_span = if start + 4 < end {
+        start + 4
+    } else {
+        end
+    }
+    let mut look = start
+    while look < max_span {
+        let ln = match core::get(lines, look) {
+            Some(v) => v,
+            None => break,
+        }
+        if look > start && is_blank_line(ln) {
+            break
+        }
+        look += 1
+    }
+    let joined = join_lines(mut p, lines, start, look, false)?
+    let mut i = pos0 + 1
+    let label_start = i
+    let mut label_end = -1
+    while i < joined.len {
+        let c = core::octet(joined, i)
+        if c == 92 && i + 1 < joined.len {
+            i += 2
+        } else if c == 93 {
+            label_end = i
+            break
+        } else if c == 91 {
+            return Ok(None)
+        } else {
+            i += 1
+        }
+    }
+    if label_end < 0 || label_end == label_start || label_end - label_start > 999 {
+        return Ok(None)
+    }
+    let raw_label = slice_str(joined, label_start, label_end)
+    let norm_label = normalize_label(mut p, raw_label)?
+    if norm_label.len == 0 {
+        return Ok(None)
+    }
+    i = label_end + 1
+    if i >= joined.len || core::octet(joined, i) != 58 {
+        return Ok(None)
+    }
+    i += 1
+    // Skip optional spaces/tabs and at most one newline
+    let mut nls = 0
+    while i < joined.len {
+        let c = core::octet(joined, i)
+        if c == 32 || c == 9 {
+            i += 1
+        } else if c == 10 && nls == 0 {
+            nls += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i >= joined.len {
+        return Ok(None)
+    }
+    // Parse destination: `<...>` or bare non-space with balanced parens
+    let mut raw_url = ""
+    if core::octet(joined, i) == 60 {
+        i += 1
+        let ustart = i
+        while i < joined.len {
+            let c = core::octet(joined, i)
+            if c == 92 && i + 1 < joined.len {
+                i += 2
+            } else if c == 62 {
+                break
+            } else if c == 10 || c == 60 {
+                return Ok(None)
+            } else {
+                i += 1
+            }
+        }
+        if i >= joined.len || core::octet(joined, i) != 62 {
+            return Ok(None)
+        }
+        raw_url = slice_str(joined, ustart, i)
+        i += 1
+    } else {
+        let ustart = i
+        let mut parens = 0
+        while i < joined.len {
+            let c = core::octet(joined, i)
+            if c == 92 && i + 1 < joined.len {
+                i += 2
+            } else if is_ascii_ws(c) || c < 32 {
+                break
+            } else if c == 40 {
+                parens += 1
+                i += 1
+            } else if c == 41 {
+                if parens == 0 {
+                    return Ok(None)
+                }
+                parens -= 1
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if parens != 0 || i == ustart {
+            return Ok(None)
+        }
+        raw_url = slice_str(joined, ustart, i)
+    }
+    let after_url = i
+    // Optional title separated by whitespace
+    let mut raw_title = ""
+    let mut has_ws = false
+    let mut title_nls = 0
+    while i < joined.len {
+        let c = core::octet(joined, i)
+        if c == 32 || c == 9 {
+            has_ws = true
+            i += 1
+        } else if c == 10 && title_nls == 0 {
+            has_ws = true
+            title_nls += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    let mut final_pos = after_url
+    if has_ws && i < joined.len {
+        let q = core::octet(joined, i)
+        let close_q = if q == 34 {
+            34
+        } else if q == 39 {
+            39
+        } else if q == 40 {
+            41
+        } else {
+            0
+        }
+        if close_q != 0 {
+            let tstart = i + 1
+            let mut j = tstart
+            while j < joined.len {
+                let c = core::octet(joined, j)
+                if c == 92 && j + 1 < joined.len {
+                    j += 2
+                } else if c == close_q {
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if j < joined.len && core::octet(joined, j) == close_q {
+                // Verify nothing non-space remains on title's line
+                let mut k = j + 1
+                while k < joined.len && (core::octet(joined, k) == 32 || core::octet(joined, k) == 9) {
+                    k += 1
+                }
+                if k >= joined.len || core::octet(joined, k) == 10 {
+                    raw_title = slice_str(joined, tstart, j)
+                    final_pos = k
+                }
+            }
+        }
+    }
+    // Verify nothing non-space remains on final line after definition
+    while final_pos < joined.len && (core::octet(joined, final_pos) == 32 || core::octet(joined, final_pos) == 9) {
+        final_pos += 1
+    }
+    if final_pos < joined.len && core::octet(joined, final_pos) != 10 {
+        return Ok(None)
+    }
+    // Count how many lines were consumed up to `final_pos`
+    let mut consumed = 1
+    for k in 0..final_pos {
+        if core::octet(joined, k) == 10 {
+            consumed += 1
+        }
+    }
+    let dec_url = unescape_md_string(mut p, raw_url)?
+    let dec_title = unescape_md_string(mut p, raw_title)?
+    Ok(Some((consumed, LinkRefDef { label: norm_label, url: dec_url, title: dec_title })))
+}
+
+// ============================================================================
+// Flat Arena Builder (Phase 1 & Phase 2)
+// ============================================================================
+struct BlockEdge {
+    parent_idx: i64,
+    child_idx: i64,
+}
+
+struct InlineEdge {
+    parent_is_block: bool,
+    parent_idx: i64,
+    child_idx: i64,
+}
+
+struct Builder {
+    opts: MarkdownOptions,
+    blocks: Slice[Block],
+    block_used: i64,
+    block_edges: Slice[BlockEdge],
+    block_edge_used: i64,
+    inlines: Slice[Inline],
+    inline_used: i64,
+    inline_edges: Slice[InlineEdge],
+    inline_edge_used: i64,
+    refs: Slice[LinkRefDef],
+    ref_used: i64,
+}
+
+impl Builder {
+    fn alloc_block(mut self, mut p: @stack, blk: Block) -> Result[i64, MarkdownError] ! Alloc(p) {
+        if self.block_used >= self.opts.max_blocks {
+            return Err(MaxBlocksExceeded)
+        }
+        if self.block_used >= self.blocks.len {
+            let mut ncap = self.blocks.len * 2
+            if ncap < 16 {
+                ncap = 16
+            }
+            if ncap > self.opts.max_blocks {
+                ncap = self.opts.max_blocks
+            }
+            let mut grown = match p.try_alloc_slice[Block](ncap, empty_block()) {
+                Ok(s) => s,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            for i in 0..self.block_used {
+                match core::get(self.blocks, i) {
+                    Some(v) => {
+                        let _ = set_at[Block](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.blocks = grown
+        }
+        let idx = self.block_used
+        let mut blks = self.blocks
+        if !set_at[Block](mut blks, idx, blk) {
+            return Err(MarkdownPoolFull)
+        }
+        self.blocks = blks
+        self.block_used += 1
+        Ok(idx)
+    }
+
+    fn link_block(mut self, mut p: @stack, parent_idx: i64, child_idx: i64) -> Result[bool, MarkdownError] ! Alloc(p) {
+        if self.block_edge_used >= self.block_edges.len {
+            let mut ncap = self.block_edges.len * 2
+            if ncap < 16 {
+                ncap = 16
+            }
+            let mut grown = match p.try_alloc_slice[BlockEdge](ncap, BlockEdge { parent_idx: -1, child_idx: -1 }) {
+                Ok(s) => s,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            for i in 0..self.block_edge_used {
+                match core::get(self.block_edges, i) {
+                    Some(v) => {
+                        let _ = set_at[BlockEdge](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.block_edges = grown
+        }
+        let mut edges = self.block_edges
+        let _ = set_at[BlockEdge](mut edges, self.block_edge_used, BlockEdge { parent_idx: parent_idx, child_idx: child_idx })
+        self.block_edges = edges
+        self.block_edge_used += 1
+        match core::get(self.blocks, parent_idx) {
+            Some(pb) => {
+                let mut upd = pb
+                upd.child_len += 1
+                let mut blks = self.blocks
+                let _ = set_at[Block](mut blks, parent_idx, upd)
+                self.blocks = blks
+            },
+            None => {
+            },
+        }
+        Ok(true)
+    }
+
+    fn alloc_inline(mut self, mut p: @stack, inl: Inline) -> Result[i64, MarkdownError] ! Alloc(p) {
+        if self.inline_used >= self.opts.max_inlines {
+            return Err(MaxInlinesExceeded)
+        }
+        if self.inline_used >= self.inlines.len {
+            let mut ncap = self.inlines.len * 2
+            if ncap < 32 {
+                ncap = 32
+            }
+            if ncap > self.opts.max_inlines {
+                ncap = self.opts.max_inlines
+            }
+            let mut grown = match p.try_alloc_slice[Inline](ncap, empty_inline()) {
+                Ok(s) => s,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            for i in 0..self.inline_used {
+                match core::get(self.inlines, i) {
+                    Some(v) => {
+                        let _ = set_at[Inline](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.inlines = grown
+        }
+        let idx = self.inline_used
+        let mut inls = self.inlines
+        if !set_at[Inline](mut inls, idx, inl) {
+            return Err(MarkdownPoolFull)
+        }
+        self.inlines = inls
+        self.inline_used += 1
+        Ok(idx)
+    }
+
+    fn link_inline(mut self, mut p: @stack, parent_is_block: bool, parent_idx: i64, child_idx: i64) -> Result[bool, MarkdownError] ! Alloc(p) {
+        if self.inline_edge_used >= self.inline_edges.len {
+            let mut ncap = self.inline_edges.len * 2
+            if ncap < 32 {
+                ncap = 32
+            }
+            let mut grown = match p.try_alloc_slice[InlineEdge](ncap, InlineEdge { parent_is_block: false, parent_idx: -1, child_idx: -1 }) {
+                Ok(s) => s,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            for i in 0..self.inline_edge_used {
+                match core::get(self.inline_edges, i) {
+                    Some(v) => {
+                        let _ = set_at[InlineEdge](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.inline_edges = grown
+        }
+        let mut edges = self.inline_edges
+        let _ = set_at[InlineEdge](mut edges, self.inline_edge_used, InlineEdge { parent_is_block: parent_is_block, parent_idx: parent_idx, child_idx: child_idx })
+        self.inline_edges = edges
+        self.inline_edge_used += 1
+        if parent_is_block {
+            match core::get(self.blocks, parent_idx) {
+                Some(pb) => {
+                    let mut upd = pb
+                    upd.inline_len += 1
+                    let mut blks = self.blocks
+                    let _ = set_at[Block](mut blks, parent_idx, upd)
+                    self.blocks = blks
+                },
+                None => {
+                },
+            }
+        } else {
+            match core::get(self.inlines, parent_idx) {
+                Some(pi) => {
+                    let mut upd = pi
+                    upd.child_len += 1
+                    let mut inls = self.inlines
+                    let _ = set_at[Inline](mut inls, parent_idx, upd)
+                    self.inlines = inls
+                },
+                None => {
+                },
+            }
+        }
+        Ok(true)
+    }
+
+    fn add_link_ref(mut self, mut p: @stack, def: LinkRefDef) -> Result[bool, MarkdownError] ! Alloc(p) {
+        // CommonMark §4.7: first matching definition wins.
+        for i in 0..self.ref_used {
+            match core::get(self.refs, i) {
+                Some(r) => {
+                    if r.label.eq(def.label) {
+                        return Ok(false)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        if self.ref_used >= self.refs.len {
+            let mut ncap = self.refs.len * 2
+            if ncap < 8 {
+                ncap = 8
+            }
+            let mut grown = match p.try_alloc_slice[LinkRefDef](ncap, empty_link_ref()) {
+                Ok(s) => s,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            for i in 0..self.ref_used {
+                match core::get(self.refs, i) {
+                    Some(v) => {
+                        let _ = set_at[LinkRefDef](mut grown, i, v)
+                    },
+                    None => {
+                    },
+                }
+            }
+            self.refs = grown
+        }
+        let mut refs = self.refs
+        let _ = set_at[LinkRefDef](mut refs, self.ref_used, def)
+        self.refs = refs
+        self.ref_used += 1
+        Ok(true)
+    }
+
+    fn lookup_link_ref(self, norm_label: Str) -> Option[LinkRefDef] {
+        for i in 0..self.ref_used {
+            match core::get(self.refs, i) {
+                Some(r) => {
+                    if r.label.eq(norm_label) {
+                        return Some(r)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        None
+    }
+
+    // ---- Phase 1: Recursive Block Parser (depth-bounded by opts.max_depth) ----
+    fn parse_blocks(mut self, mut p: @stack, lines: Slice[Str], start: i64, end: i64, parent_idx: i64, depth: i64) -> Result[bool, MarkdownError] ! Alloc(p) {
+        if depth > self.opts.max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        let mut i = start
+        while i < end {
+            let line = match core::get(lines, i) {
+                Some(v) => v,
+                None => break,
+            }
+            if is_blank_line(line) {
+                i += 1
+                continue
+            }
+            // 1. Indented code block (4+ leading columns)
+            let (ind, _pos) = leading_indent(line)
+            if ind >= 4 {
+                let mut j = i
+                let mut last_non_blank = i
+                while j < end {
+                    let ln = match core::get(lines, j) {
+                        Some(v) => v,
+                        None => break,
+                    }
+                    if is_blank_line(ln) {
+                        j += 1
+                        continue
+                    }
+                    let (j_ind, _jp) = leading_indent(ln)
+                    if j_ind >= 4 {
+                        last_non_blank = j
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                let count = (last_non_blank - i) + 1
+                let mut stripped = match p.try_alloc_slice[Str](count, "") {
+                    Ok(s) => s,
+                    Err(_) => return Err(MarkdownPoolFull),
+                }
+                for k in 0..count {
+                    let ln = match core::get(lines, i + k) {
+                        Some(v) => v,
+                        None => "",
+                    }
+                    let sl = strip_indent(mut p, ln, 4)?
+                    let _ = set_at[Str](mut stripped, k, sl)
+                }
+                let code = join_lines(mut p, stripped, 0, count, true)?
+                let mut blk = empty_block()
+                blk.kind = CodeBlock
+                blk.literal = code
+                let bid = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bid)?
+                i = last_non_blank + 1
+                continue
+            }
+            // 2. Thematic break
+            if is_thematic_break(line) {
+                let mut blk = empty_block()
+                blk.kind = ThematicBreak
+                let bid = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bid)?
+                i += 1
+                continue
+            }
+            // 3. ATX Heading
+            let (h_level, h_text) = match_atx_heading(line)
+            if h_level > 0 {
+                let mut blk = empty_block()
+                blk.kind = Heading
+                blk.level = h_level
+                blk.literal = h_text
+                let bid = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bid)?
+                i += 1
+                continue
+            }
+            // 4. Fenced Code Block
+            let (fch, flen, findent, raw_info) = match_fence_open(line)
+            if fch != 0 {
+                let body_start = i + 1
+                let mut j = body_start
+                while j < end {
+                    let ln = match core::get(lines, j) {
+                        Some(v) => v,
+                        None => break,
+                    }
+                    if match_fence_close(ln, fch, flen) {
+                        break
+                    }
+                    j += 1
+                }
+                let body_count = j - body_start
+                let code = if body_count > 0 {
+                    let mut stripped = match p.try_alloc_slice[Str](body_count, "") {
+                        Ok(s) => s,
+                        Err(_) => return Err(MarkdownPoolFull),
+                    }
+                    for k in 0..body_count {
+                        let ln = match core::get(lines, body_start + k) {
+                            Some(v) => v,
+                            None => "",
+                        }
+                        let sl = strip_indent(mut p, ln, findent)?
+                        let _ = set_at[Str](mut stripped, k, sl)
+                    }
+                    join_lines(mut p, stripped, 0, body_count, true)?
+                } else {
+                    ""
+                }
+                let info_dec = unescape_md_string(mut p, raw_info)?
+                let mut blk = empty_block()
+                blk.kind = CodeBlock
+                blk.info = info_dec
+                blk.literal = code
+                let bid = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bid)?
+                i = if j < end {
+                    j + 1
+                } else {
+                    end
+                }
+                continue
+            }
+            // 5. HTML Block (types 1-7)
+            let htype = match_html_block_start(line)
+            if htype > 0 {
+                let mut j = i
+                if htype <= 5 {
+                    while j < end {
+                        let ln = match core::get(lines, j) {
+                            Some(v) => v,
+                            None => break,
+                        }
+                        j += 1
+                        if html_block_ends_on_line(ln, htype) {
+                            break
+                        }
+                    }
+                } else {
+                    while j < end {
+                        let ln = match core::get(lines, j) {
+                            Some(v) => v,
+                            None => break,
+                        }
+                        if is_blank_line(ln) {
+                            break
+                        }
+                        j += 1
+                    }
+                }
+                let html_raw = join_lines(mut p, lines, i, j, true)?
+                let mut blk = empty_block()
+                blk.kind = HtmlBlock
+                blk.literal = html_raw
+                let bid = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bid)?
+                i = j
+                continue
+            }
+            // 6. Block Quote
+            if is_block_quote_line(line) {
+                let mut j = i
+                while j < end {
+                    let ln = match core::get(lines, j) {
+                        Some(v) => v,
+                        None => break,
+                    }
+                    if is_block_quote_line(ln) {
+                        j += 1
+                    } else if j > i && !is_blank_line(ln) && !is_paragraph_interrupter(ln) {
+                        // Lazy continuation line if previous line wasn't blank/fence/heading
+                        let prev_ln = match core::get(lines, j - 1) {
+                            Some(v) => v,
+                            None => "",
+                        }
+                        let stripped_prev = strip_blockquote_marker(mut p, prev_ln)?
+                        if !is_blank_line(stripped_prev) && !is_thematic_break(stripped_prev) {
+                            let (pl, _pt) = match_atx_heading(stripped_prev)
+                            if pl == 0 {
+                                j += 1
+                                continue
+                            }
+                        }
+                        break
+                    } else {
+                        break
+                    }
+                }
+                let count = j - i
+                let mut inner = match p.try_alloc_slice[Str](count, "") {
+                    Ok(s) => s,
+                    Err(_) => return Err(MarkdownPoolFull),
+                }
+                for k in 0..count {
+                    let ln = match core::get(lines, i + k) {
+                        Some(v) => v,
+                        None => "",
+                    }
+                    let sl = strip_blockquote_marker(mut p, ln)?
+                    let _ = set_at[Str](mut inner, k, sl)
+                }
+                let mut blk = empty_block()
+                blk.kind = BlockQuote
+                let bq_id = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bq_id)?
+                let _ = self.parse_blocks(mut p, inner, 0, count, bq_id, depth + 1)?
+                i = j
+                continue
+            }
+            // 7. Unordered / Ordered List
+            let lm = match_list_marker(line)
+            if lm.valid {
+                i = self.parse_list(mut p, lines, i, end, parent_idx, depth, lm)?
+                continue
+            }
+            // 8. Link Reference Definition (`[label]: url "title"`)
+            let maybe_ref = try_parse_link_ref_def(mut p, lines, i, end)?
+            match maybe_ref {
+                Some(pair) => {
+                    let (consumed, def) = pair
+                    let _ = self.add_link_ref(mut p, def)?
+                    i += consumed
+                    continue
+                },
+                None => {
+                },
+            }
+            // 9. GFM Pipe Table (when enabled)
+            if self.opts.gfm_tables && i + 1 < end {
+                let next_ln = match core::get(lines, i + 1) {
+                    Some(v) => v,
+                    None => "",
+                }
+                let maybe_aligns = parse_table_delim_row(mut p, next_ln)?
+                match maybe_aligns {
+                    Some(aligns) => {
+                        let header_cells = split_table_cells(mut p, line)?
+                        if header_cells.len == aligns.len {
+                            i = self.parse_gfm_table(mut p, lines, i, end, parent_idx, header_cells, aligns)?
+                            continue
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            // 10. Paragraph or Setext Heading
+            let mut j = i + 1
+            let mut setext_level = 0
+            while j < end {
+                let ln = match core::get(lines, j) {
+                    Some(v) => v,
+                    None => break,
+                }
+                if is_blank_line(ln) {
+                    break
+                }
+                let s_lvl = match_setext_underline(ln)
+                if s_lvl > 0 {
+                    setext_level = s_lvl
+                    break
+                }
+                if is_paragraph_interrupter(ln) {
+                    break
+                }
+                if self.opts.gfm_tables && j + 1 < end {
+                    let nxt2 = match core::get(lines, j + 1) {
+                        Some(v) => v,
+                        None => "",
+                    }
+                    let maybe_al = parse_table_delim_row(mut p, nxt2)?
+                    match maybe_al {
+                        Some(al) => {
+                            let hcells = split_table_cells(mut p, ln)?
+                            if hcells.len == al.len {
+                                break
+                            }
+                        },
+                        None => {
+                        },
+                    }
+                }
+                j += 1
+            }
+            let pcount = j - i
+            let mut plines = match p.try_alloc_slice[Str](pcount, "") {
+                Ok(s) => s,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            for k in 0..pcount {
+                let ln = match core::get(lines, i + k) {
+                    Some(v) => v,
+                    None => "",
+                }
+                // Strip leading spaces/tabs on each paragraph line, preserving trailing spaces for hard breaks except last line.
+                let mut lo = 0
+                while lo < ln.len && (core::octet(ln, lo) == 32 || core::octet(ln, lo) == 9) {
+                    lo += 1
+                }
+                let trimmed_l = if k == pcount - 1 {
+                    trim_end_spaces_tabs(slice_str(ln, lo, ln.len))
+                } else {
+                    slice_str(ln, lo, ln.len)
+                }
+                let _ = set_at[Str](mut plines, k, trimmed_l)
+            }
+            let raw_text = join_lines(mut p, plines, 0, pcount, false)?
+            let mut blk = empty_block()
+            if setext_level > 0 {
+                blk.kind = Heading
+                blk.level = setext_level
+                blk.literal = raw_text
+                let bid = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bid)?
+                i = j + 1
+            } else {
+                blk.kind = Paragraph
+                blk.literal = raw_text
+                let bid = self.alloc_block(mut p, blk)?
+                let _ = self.link_block(mut p, parent_idx, bid)?
+                i = j
+            }
+        }
+        Ok(true)
+    }
+
+    fn parse_list(mut self, mut p: @stack, lines: Slice[Str], start: i64, end: i64, parent_idx: i64, depth: i64, first_m: ListMarker) -> Result[i64, MarkdownError] ! Alloc(p) {
+        let mut list_blk = empty_block()
+        list_blk.kind = List
+        list_blk.ordered = first_m.ordered
+        list_blk.list_start = first_m.start
+        list_blk.tight = true
+        let list_id = self.alloc_block(mut p, list_blk)?
+        let _ = self.link_block(mut p, parent_idx, list_id)?
+        let mut i = start
+        let mut is_tight = true
+        let mut item_count = 0
+        while i < end {
+            let line = match core::get(lines, i) {
+                Some(v) => v,
+                None => break,
+            }
+            // Check blank lines between list items
+            let mut saw_blank_before = false
+            let mut k = i
+            while k < end {
+                let ln = match core::get(lines, k) {
+                    Some(v) => v,
+                    None => break,
+                }
+                if is_blank_line(ln) {
+                    saw_blank_before = true
+                    k += 1
+                } else {
+                    break
+                }
+            }
+            if k >= end {
+                i = k
+                break
+            }
+            let cand = match core::get(lines, k) {
+                Some(v) => v,
+                None => break,
+            }
+            if is_thematic_break(cand) {
+                break
+            }
+            let cm = match_list_marker(cand)
+            if !cm.valid || cm.ordered != first_m.ordered || cm.delim != first_m.delim {
+                break
+            }
+            if item_count > 0 && saw_blank_before {
+                is_tight = false
+            }
+            i = k
+            // Collect lines belonging to this list item
+            let mut item_end = i + 1
+            let mut last_content = i
+            let mut saw_internal_blank = false
+            let mut blank_since_last = false
+            while item_end < end {
+                let ln = match core::get(lines, item_end) {
+                    Some(v) => v,
+                    None => break,
+                }
+                if is_blank_line(ln) {
+                    blank_since_last = true
+                    item_end += 1
+                    continue
+                }
+                let (ln_ind, _lp) = leading_indent(ln)
+                if ln_ind >= cm.content_indent {
+                    if blank_since_last {
+                        saw_internal_blank = true
+                    }
+                    blank_since_last = false
+                    last_content = item_end
+                    item_end += 1
+                    continue
+                }
+                // Check lazy continuation if no blank line preceded and not a block interrupter
+                if !blank_since_last && !is_paragraph_interrupter(ln) && !cm.is_empty {
+                    let next_m = match_list_marker(ln)
+                    if !next_m.valid {
+                        last_content = item_end
+                        item_end += 1
+                        continue
+                    }
+                }
+                break
+            }
+            if saw_internal_blank {
+                is_tight = false
+            }
+            let icount = (last_content - i) + 1
+            let mut item_lines = match p.try_alloc_slice[Str](icount, "") {
+                Ok(s) => s,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            let first_content = if cm.is_empty {
+                ""
+            } else {
+                slice_str(cand, cm.content_start, cand.len)
+            }
+            let _ = set_at[Str](mut item_lines, 0, first_content)
+            for m in 1..icount {
+                let ln = match core::get(lines, i + m) {
+                    Some(v) => v,
+                    None => "",
+                }
+                let sl = strip_indent(mut p, ln, cm.content_indent)?
+                let _ = set_at[Str](mut item_lines, m, sl)
+            }
+            let mut item_blk = empty_block()
+            item_blk.kind = ListItem
+            // GFM task list detection (`[ ] `, `[x] `, `[X] `)
+            if self.opts.gfm_task_lists && icount > 0 {
+                let l0 = match core::get(item_lines, 0) {
+                    Some(v) => v,
+                    None => "",
+                }
+                if l0.len >= 3 && core::octet(l0, 0) == 91 && core::octet(l0, 2) == 93 {
+                    let mid = core::octet(l0, 1)
+                    let after = core::octet(l0, 3)
+                    if (mid == 32 || mid == 120 || mid == 88) && (after < 0 || after == 32 || after == 9) {
+                        item_blk.task_checked = Some(mid != 32)
+                        let rest_start = if l0.len > 3 {
+                            4
+                        } else {
+                            3
+                        }
+                        let _ = set_at[Str](mut item_lines, 0, slice_str(l0, rest_start, l0.len))
+                    }
+                }
+            }
+            let item_id = self.alloc_block(mut p, item_blk)?
+            let _ = self.link_block(mut p, list_id, item_id)?
+            let _ = self.parse_blocks(mut p, item_lines, 0, icount, item_id, depth + 1)?
+            item_count += 1
+            i = last_content + 1
+        }
+        // Update tight flag on list block
+        match core::get(self.blocks, list_id) {
+            Some(lb) => {
+                let mut upd = lb
+                upd.tight = is_tight
+                let mut blks = self.blocks
+                let _ = set_at[Block](mut blks, list_id, upd)
+                self.blocks = blks
+            },
+            None => {
+            },
+        }
+        Ok(i)
+    }
+
+    fn parse_gfm_table(mut self, mut p: @stack, lines: Slice[Str], start: i64, end: i64, parent_idx: i64, header_cells: Slice[Str], aligns: Slice[Alignment]) -> Result[i64, MarkdownError] ! Alloc(p) {
+        let mut tbl = empty_block()
+        tbl.kind = Table
+        let tbl_id = self.alloc_block(mut p, tbl)?
+        let _ = self.link_block(mut p, parent_idx, tbl_id)?
+        // TableHead -> TableRow -> TableCell*
+        let mut thead = empty_block()
+        thead.kind = TableHead
+        let thead_id = self.alloc_block(mut p, thead)?
+        let _ = self.link_block(mut p, tbl_id, thead_id)?
+        let mut hrow = empty_block()
+        hrow.kind = TableRow
+        let hrow_id = self.alloc_block(mut p, hrow)?
+        let _ = self.link_block(mut p, thead_id, hrow_id)?
+        for c in 0..aligns.len {
+            let mut cell = empty_block()
+            cell.kind = TableCell
+            cell.is_header = true
+            cell.align = match core::get(aligns, c) {
+                Some(a) => a,
+                None => AlignNone,
+            }
+            cell.literal = match core::get(header_cells, c) {
+                Some(v) => v,
+                None => "",
+            }
+            let cid = self.alloc_block(mut p, cell)?
+            let _ = self.link_block(mut p, hrow_id, cid)?
+        }
+        // Scan body rows starting at start + 2
+        let mut j = start + 2
+        let mut tbody_id = -1
+        while j < end {
+            let ln = match core::get(lines, j) {
+                Some(v) => v,
+                None => break,
+            }
+            if is_paragraph_interrupter(ln) {
+                break
+            }
+            if tbody_id < 0 {
+                let mut tbody = empty_block()
+                tbody.kind = TableBody
+                tbody_id = self.alloc_block(mut p, tbody)?
+                let _ = self.link_block(mut p, tbl_id, tbody_id)?
+            }
+            let rcells = split_table_cells(mut p, ln)?
+            let mut brow = empty_block()
+            brow.kind = TableRow
+            let brow_id = self.alloc_block(mut p, brow)?
+            let _ = self.link_block(mut p, tbody_id, brow_id)?
+            for c in 0..aligns.len {
+                let mut cell = empty_block()
+                cell.kind = TableCell
+                cell.is_header = false
+                cell.align = match core::get(aligns, c) {
+                    Some(a) => a,
+                    None => AlignNone,
+                }
+                cell.literal = match core::get(rcells, c) {
+                    Some(v) => v,
+                    None => "",
+                }
+                let cid = self.alloc_block(mut p, cell)?
+                let _ = self.link_block(mut p, brow_id, cid)?
+            }
+            j += 1
+        }
+        Ok(j)
+    }
+}
+
+// ============================================================================
+// Phase 2: CommonMark 0.31.2 + GFM Inline Parser (Delimiter & Bracket Stack)
+// ============================================================================
+struct InlineToken {
+    node_idx: i64,
+    delim_ch: i64,
+    orig_len: i64,
+    cur_len: i64,
+    can_open: bool,
+    can_close: bool,
+    active: bool,
+}
+
+fn empty_tok() -> InlineToken {
+    InlineToken { node_idx: -1, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: false }
+}
+
+struct BracketRec {
+    tok_idx: i64,
+    is_image: bool,
+    active: bool,
+}
+
+fn is_unicode_ws_at(s: Str, byte_pos: i64, before: bool) -> bool {
+    if before {
+        if byte_pos <= 0 {
+            return true
+        }
+        let b = core::octet(s, byte_pos - 1)
+        if b < 128 {
+            return is_ascii_ws(b)
+        }
+        match str::prev_codepoint(s, byte_pos) {
+            Some(pair) => {
+                let (ch, _p) = pair
+                unicode::is_whitespace(ch)
+            },
+            None => true,
+        }
+    } else {
+        if byte_pos >= s.len {
+            return true
+        }
+        let b = core::octet(s, byte_pos)
+        if b < 128 {
+            return is_ascii_ws(b)
+        }
+        match str::next_codepoint(s, byte_pos) {
+            Some(pair) => {
+                let (cp, _p) = pair
+                match text::char_from_u32(cp as u32) {
+                    Some(ch) => unicode::is_whitespace(ch),
+                    None => false,
+                }
+            },
+            None => true,
+        }
+    }
+}
+
+fn is_unicode_punct_at(s: Str, byte_pos: i64, before: bool) -> bool {
+    if before {
+        if byte_pos <= 0 {
+            return false
+        }
+        let b = core::octet(s, byte_pos - 1)
+        if b < 128 {
+            return is_ascii_punct(b)
+        }
+        match str::prev_codepoint(s, byte_pos) {
+            Some(pair) => {
+                let (ch, _p) = pair
+                unicode::is_punctuation(ch)
+            },
+            None => false,
+        }
+    } else {
+        if byte_pos >= s.len {
+            return false
+        }
+        let b = core::octet(s, byte_pos)
+        if b < 128 {
+            return is_ascii_punct(b)
+        }
+        match str::next_codepoint(s, byte_pos) {
+            Some(pair) => {
+                let (cp, _p) = pair
+                match text::char_from_u32(cp as u32) {
+                    Some(ch) => unicode::is_punctuation(ch),
+                    None => false,
+                }
+            },
+            None => false,
+        }
+    }
+}
+
+// Tries to parse `<https://...>` or `<user@host>` autolink at `pos`.
+// Returns `Some((url, display_text, next_pos))` or `None`.
+fn try_parse_autolink(mut p: @stack, s: Str, pos: i64) -> Result[Option[(Str, Str, i64)], MarkdownError] ! Alloc(p) {
+    if core::octet(s, pos) != 60 {
+        return Ok(None)
+    }
+    let mut end = pos + 1
+    while end < s.len {
+        let c = core::octet(s, end)
+        if c == 62 {
+            break
+        }
+        if is_ascii_ws(c) || c == 60 || c < 32 {
+            return Ok(None)
+        }
+        end += 1
+    }
+    if end >= s.len || core::octet(s, end) != 62 {
+        return Ok(None)
+    }
+    let inner = slice_str(s, pos + 1, end)
+    if inner.len < 3 {
+        return Ok(None)
+    }
+    // URI autolink: scheme (2..32 chars) + ':'
+    if is_ascii_alpha(core::octet(inner, 0)) {
+        let mut colon = -1
+        for k in 1..inner.len {
+            let c = core::octet(inner, k)
+            if c == 58 {
+                colon = k
+                break
+            }
+            if !is_ascii_alnum(c) && c != 43 && c != 45 && c != 46 {
+                break
+            }
+        }
+        if colon >= 2 && colon <= 32 {
+            return Ok(Some((inner, inner, end + 1)))
+        }
+    }
+    // Email autolink: local@domain
+    let at_pos = str::find(inner, "@")
+    if at_pos > 0 && at_pos + 1 < inner.len && str::find_from(inner, "@", at_pos + 1) < 0 {
+        let domain = slice_str(inner, at_pos + 1, inner.len)
+        if str::find(domain, ".") > 0 && core::octet(domain, domain.len - 1) != 46 {
+            let mut mailto = match Bytes::try_alloc(mut p, 7 + inner.len, 0) {
+                Ok(b) => b,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            let prefix = "mailto:"
+            for k in 0..7 {
+                mailto[k] = core::octet(prefix, k) as u8
+            }
+            for k in 0..inner.len {
+                mailto[7 + k] = core::octet(inner, k) as u8
+            }
+            let murl = match Bytes::into_str(move mailto) {
+                Ok(v) => v,
+                Err(_) => return Err(MarkdownPoolFull),
+            }
+            return Ok(Some((murl, inner, end + 1)))
+        }
+    }
+    Ok(None)
+}
+
+// Tries to parse raw inline HTML (`<tag>`, `</tag>`, `<!-- ... -->`, `<? ... ?>`, `<![CDATA[...]]>`) at `pos`.
+fn try_parse_html_inline(s: Str, pos: i64) -> Option[i64] {
+    if core::octet(s, pos) != 60 || pos + 2 >= s.len {
+        return None
+    }
+    if starts_with_ci(s, pos, "<!--") {
+        let end = str::find_from(s, "-->", pos + 4)
+        if end >= 0 {
+            return Some(end + 3)
+        }
+        return None
+    }
+    if starts_with_ci(s, pos, "<?") {
+        let end = str::find_from(s, "?>", pos + 2)
+        if end >= 0 {
+            return Some(end + 2)
+        }
+        return None
+    }
+    if starts_with_ci(s, pos, "<![CDATA[") {
+        let end = str::find_from(s, "]]>", pos + 9)
+        if end >= 0 {
+            return Some(end + 3)
+        }
+        return None
+    }
+    let c1 = core::octet(s, pos + 1)
+    if c1 == 33 && is_ascii_alpha(core::octet(s, pos + 2)) {
+        let end = str::find_from(s, ">", pos + 2)
+        if end >= 0 {
+            return Some(end + 1)
+        }
+        return None
+    }
+    let mut i = pos + 1
+    let is_close = c1 == 47
+    if is_close {
+        i += 1
+    }
+    if i >= s.len || !is_ascii_alpha(core::octet(s, i)) {
+        return None
+    }
+    while i < s.len && (is_ascii_alnum(core::octet(s, i)) || core::octet(s, i) == 45) {
+        i += 1
+    }
+    if is_close {
+        while i < s.len && is_ascii_ws(core::octet(s, i)) {
+            i += 1
+        }
+        if i < s.len && core::octet(s, i) == 62 {
+            return Some(i + 1)
+        }
+        return None
+    }
+    // Open tag: scan attributes until unquoted '>'
+    let mut quote = 0
+    while i < s.len {
+        let c = core::octet(s, i)
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            }
+            i += 1
+        } else {
+            if c == 34 || c == 39 {
+                quote = c
+                i += 1
+            } else if c == 62 {
+                return Some(i + 1)
+            } else if c == 60 {
+                return None
+            } else {
+                i += 1
+            }
+        }
+    }
+    None
+}
+
+// Parses inline link destination & optional title inside `(...)` starting at `pos` (pointing at `'('`).
+// Returns `Some((url, title, next_pos))` or `None`.
+fn try_parse_inline_link_dest(mut p: @stack, s: Str, pos: i64) -> Result[Option[(Str, Str, i64)], MarkdownError] ! Alloc(p) {
+    if core::octet(s, pos) != 40 {
+        return Ok(None)
+    }
+    let mut i = pos + 1
+    while i < s.len && is_ascii_ws(core::octet(s, i)) {
+        i += 1
+    }
+    if i >= s.len {
+        return Ok(None)
+    }
+    if core::octet(s, i) == 41 {
+        return Ok(Some(("", "", i + 1)))
+    }
+    let mut raw_url = ""
+    if core::octet(s, i) == 60 {
+        i += 1
+        let ustart = i
+        while i < s.len {
+            let c = core::octet(s, i)
+            if c == 92 && i + 1 < s.len {
+                i += 2
+            } else if c == 62 {
+                break
+            } else if c == 10 || c == 60 {
+                return Ok(None)
+            } else {
+                i += 1
+            }
+        }
+        if i >= s.len || core::octet(s, i) != 62 {
+            return Ok(None)
+        }
+        raw_url = slice_str(s, ustart, i)
+        i += 1
+    } else {
+        let ustart = i
+        let mut parens = 0
+        while i < s.len {
+            let c = core::octet(s, i)
+            if c == 92 && i + 1 < s.len {
+                i += 2
+            } else if is_ascii_ws(c) || c < 32 {
+                break
+            } else if c == 40 {
+                parens += 1
+                i += 1
+            } else if c == 41 {
+                if parens == 0 {
+                    break
+                }
+                parens -= 1
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        if parens != 0 {
+            return Ok(None)
+        }
+        raw_url = slice_str(s, ustart, i)
+    }
+    let mut saw_ws = false
+    while i < s.len && is_ascii_ws(core::octet(s, i)) {
+        saw_ws = true
+        i += 1
+    }
+    let mut raw_title = ""
+    if saw_ws && i < s.len && core::octet(s, i) != 41 {
+        let q = core::octet(s, i)
+        let close_q = if q == 34 {
+            34
+        } else if q == 39 {
+            39
+        } else if q == 40 {
+            41
+        } else {
+            return Ok(None)
+        }
+        let tstart = i + 1
+        i = tstart
+        while i < s.len {
+            let c = core::octet(s, i)
+            if c == 92 && i + 1 < s.len {
+                i += 2
+            } else if c == close_q {
+                break
+            } else {
+                i += 1
+            }
+        }
+        if i >= s.len || core::octet(s, i) != close_q {
+            return Ok(None)
+        }
+        raw_title = slice_str(s, tstart, i)
+        i += 1
+        while i < s.len && is_ascii_ws(core::octet(s, i)) {
+            i += 1
+        }
+    }
+    if i >= s.len || core::octet(s, i) != 41 {
+        return Ok(None)
+    }
+    let dec_url = unescape_md_string(mut p, raw_url)?
+    let dec_title = unescape_md_string(mut p, raw_title)?
+    Ok(Some((dec_url, dec_title, i + 1)))
+}
+
+// Parses inline content `src` and attaches resulting inline tree to `block_idx` in `b`.
+fn parse_inlines_for_block(mut b: Builder, mut p: @stack, block_idx: i64, src: Str) -> Result[Builder, MarkdownError] ! Alloc(p) {
+    if src.len == 0 {
+        return Ok(b)
+    }
+    let mut tok_cap = src.len + 8
+    if tok_cap < 16 {
+        tok_cap = 16
+    }
+    let mut toks = match p.try_alloc_slice[InlineToken](tok_cap, empty_tok()) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut tok_len = 0
+    let mut brackets = match p.try_alloc_slice[BracketRec](64, BracketRec { tok_idx: -1, is_image: false, active: false }) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut br_len = 0
+    let mut i = 0
+    let mut text_buf = match Bytes::try_alloc(mut p, src.len * 3 + 8, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut text_used = 0
+    while i < src.len {
+        let c = core::octet(src, i)
+        // 1. Backslash escape or hard line break
+        if c == 92 {
+            if i + 1 < src.len {
+                let nxt = core::octet(src, i + 1)
+                if nxt == 10 {
+                    // Flush text, emit HardBreak, skip leading spaces after newline
+                    if text_used > 0 {
+                        let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                        text_used = 0
+                        let mut inl = empty_inline()
+                        inl.kind = Text
+                        inl.literal = ts
+                        let nid = b.alloc_inline(mut p, inl)?
+                        let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                        tok_len += 1
+                    }
+                    let mut hb = empty_inline()
+                    hb.kind = HardBreak
+                    let nid = b.alloc_inline(mut p, hb)?
+                    let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                    tok_len += 1
+                    i += 2
+                    while i < src.len && (core::octet(src, i) == 32 || core::octet(src, i) == 9) {
+                        i += 1
+                    }
+                    continue
+                }
+                if is_ascii_punct(nxt) {
+                    text_buf[text_used] = nxt as u8
+                    text_used += 1
+                    i += 2
+                    continue
+                }
+            }
+            text_buf[text_used] = 92 as u8
+            text_used += 1
+            i += 1
+            continue
+        }
+        // 2. Newline -> SoftBreak or HardBreak (2+ trailing spaces)
+        if c == 10 {
+            let mut trailing_sp = 0
+            while trailing_sp < text_used && core::octet(text_buf, text_used - 1 - trailing_sp) == 32 {
+                trailing_sp += 1
+            }
+            let is_hard = trailing_sp >= 2
+            text_used -= trailing_sp
+            if text_used > 0 {
+                let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                text_used = 0
+                let mut inl = empty_inline()
+                inl.kind = Text
+                inl.literal = ts
+                let nid = b.alloc_inline(mut p, inl)?
+                let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                tok_len += 1
+            }
+            let mut brk = empty_inline()
+            brk.kind = if is_hard {
+                HardBreak
+            } else {
+                SoftBreak
+            }
+            let nid = b.alloc_inline(mut p, brk)?
+            let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+            tok_len += 1
+            i += 1
+            while i < src.len && (core::octet(src, i) == 32 || core::octet(src, i) == 9) {
+                i += 1
+            }
+            continue
+        }
+        // 3. Entity & Numeric Character Reference
+        if c == 38 {
+            match try_parse_entity(src, i) {
+                Some(pair) => {
+                    let (cp, nxt) = pair
+                    let ch = match text::char_from_u32(cp as u32) {
+                        Some(v) => v,
+                        None => text::replacement_char(),
+                    }
+                    let wrote = match text::encode_utf8(ch, mut text_buf, text_used) {
+                        Some(n) => n,
+                        None => return Err(MarkdownPoolFull),
+                    }
+                    text_used += wrote
+                    i = nxt
+                    continue
+                },
+                None => {
+                },
+            }
+            text_buf[text_used] = 38 as u8
+            text_used += 1
+            i += 1
+            continue
+        }
+        // 4. Code Span (`...`)
+        if c == 96 {
+            let mut ticks = 0
+            while i + ticks < src.len && core::octet(src, i + ticks) == 96 {
+                ticks += 1
+            }
+            let content_start = i + ticks
+            let mut j = content_start
+            let mut close_pos = -1
+            while j < src.len {
+                if core::octet(src, j) == 96 {
+                    let mut run = 0
+                    while j + run < src.len && core::octet(src, j + run) == 96 {
+                        run += 1
+                    }
+                    if run == ticks {
+                        close_pos = j
+                        break
+                    }
+                    j += run
+                } else {
+                    j += 1
+                }
+            }
+            if close_pos >= 0 {
+                if text_used > 0 {
+                    let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                    text_used = 0
+                    let mut inl = empty_inline()
+                    inl.kind = Text
+                    inl.literal = ts
+                    let nid = b.alloc_inline(mut p, inl)?
+                    let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                    tok_len += 1
+                }
+                let raw_code = slice_str(src, content_start, close_pos)
+                let norm_code = normalize_code_span(mut p, raw_code)?
+                let mut cs = empty_inline()
+                cs.kind = CodeSpan
+                cs.literal = norm_code
+                let nid = b.alloc_inline(mut p, cs)?
+                let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                tok_len += 1
+                i = close_pos + ticks
+                continue
+            }
+            // No matching closing backticks -> literal backticks
+            for k in 0..ticks {
+                text_buf[text_used] = 96 as u8
+                text_used += 1
+            }
+            i += ticks
+            continue
+        }
+        // 5. Autolink or Raw Inline HTML (`<...>`)
+        if c == 60 {
+            let maybe_auto = try_parse_autolink(mut p, src, i)?
+            match maybe_auto {
+                Some(triple) => {
+                    let (aurl, adisp, nxt) = triple
+                    if text_used > 0 {
+                        let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                        text_used = 0
+                        let mut inl = empty_inline()
+                        inl.kind = Text
+                        inl.literal = ts
+                        let nid = b.alloc_inline(mut p, inl)?
+                        let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                        tok_len += 1
+                    }
+                    let mut lnk = empty_inline()
+                    lnk.kind = Link
+                    lnk.url = aurl
+                    let lid = b.alloc_inline(mut p, lnk)?
+                    let mut txt = empty_inline()
+                    txt.kind = Text
+                    txt.literal = adisp
+                    let tid = b.alloc_inline(mut p, txt)?
+                    let _ = b.link_inline(mut p, false, lid, tid)?
+                    let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: lid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                    tok_len += 1
+                    i = nxt
+                    continue
+                },
+                None => {
+                },
+            }
+            match try_parse_html_inline(src, i) {
+                Some(nxt) => {
+                    if text_used > 0 {
+                        let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                        text_used = 0
+                        let mut inl = empty_inline()
+                        inl.kind = Text
+                        inl.literal = ts
+                        let nid = b.alloc_inline(mut p, inl)?
+                        let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                        tok_len += 1
+                    }
+                    let mut hi_inl = empty_inline()
+                    hi_inl.kind = HtmlInline
+                    hi_inl.literal = slice_str(src, i, nxt)
+                    let nid = b.alloc_inline(mut p, hi_inl)?
+                    let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                    tok_len += 1
+                    i = nxt
+                    continue
+                },
+                None => {
+                },
+            }
+            text_buf[text_used] = 60 as u8
+            text_used += 1
+            i += 1
+            continue
+        }
+        // 6. Emphasis / Strong (`*`, `_`) and GFM Strikethrough (`~`) delimiter runs
+        if c == 42 || c == 95 || (c == 126 && b.opts.gfm_strikethrough) {
+            let run_start = i
+            while i < src.len && core::octet(src, i) == c {
+                i += 1
+            }
+            let rlen = i - run_start
+            if c == 126 && rlen > 2 {
+                // GFM strikethrough only matches 1 or 2 tildes.
+                for k in 0..rlen {
+                    text_buf[text_used] = 126 as u8
+                    text_used += 1
+                }
+                continue
+            }
+            let before_ws = is_unicode_ws_at(src, run_start, true)
+            let before_punct = is_unicode_punct_at(src, run_start, true)
+            let after_ws = is_unicode_ws_at(src, i, false)
+            let after_punct = is_unicode_punct_at(src, i, false)
+            let left_flanking = !after_ws && (!after_punct || before_ws || before_punct)
+            let right_flanking = !before_ws && (!before_punct || after_ws || after_punct)
+            let can_open = if c == 95 {
+                left_flanking && (!right_flanking || before_punct)
+            } else {
+                left_flanking
+            }
+            let can_close = if c == 95 {
+                right_flanking && (!left_flanking || after_punct)
+            } else {
+                right_flanking
+            }
+            if text_used > 0 {
+                let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                text_used = 0
+                let mut inl = empty_inline()
+                inl.kind = Text
+                inl.literal = ts
+                let nid = b.alloc_inline(mut p, inl)?
+                let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                tok_len += 1
+            }
+            let mut dtxt = empty_inline()
+            dtxt.kind = Text
+            dtxt.literal = slice_str(src, run_start, i)
+            let nid = b.alloc_inline(mut p, dtxt)?
+            let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: c, orig_len: rlen, cur_len: rlen, can_open: can_open, can_close: can_close, active: true })
+            tok_len += 1
+            continue
+        }
+        // 7. Link / Image open bracket (`[` or `![`)
+        if c == 91 || (c == 33 && i + 1 < src.len && core::octet(src, i + 1) == 91) {
+            let is_img = c == 33
+            if text_used > 0 {
+                let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                text_used = 0
+                let mut inl = empty_inline()
+                inl.kind = Text
+                inl.literal = ts
+                let nid = b.alloc_inline(mut p, inl)?
+                let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                tok_len += 1
+            }
+            let mut btxt = empty_inline()
+            btxt.kind = Text
+            btxt.literal = if is_img {
+                "!["
+            } else {
+                "["
+            }
+            let nid = b.alloc_inline(mut p, btxt)?
+            let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+            if br_len < brackets.len {
+                let _ = set_at[BracketRec](mut brackets, br_len, BracketRec { tok_idx: tok_len, is_image: is_img, active: true })
+                br_len += 1
+            }
+            tok_len += 1
+            i += if is_img {
+                2
+            } else {
+                1
+            }
+            continue
+        }
+        // 8. Link / Image close bracket (`]`)
+        if c == 93 && br_len > 0 {
+            if text_used > 0 {
+                let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+                text_used = 0
+                let mut inl = empty_inline()
+                inl.kind = Text
+                inl.literal = ts
+                let nid = b.alloc_inline(mut p, inl)?
+                let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                tok_len += 1
+            }
+            let opener = match core::get(brackets, br_len - 1) {
+                Some(v) => v,
+                None => BracketRec { tok_idx: -1, is_image: false, active: false },
+            }
+            br_len -= 1
+            let mut matched_link = false
+            let mut l_url = ""
+            let mut l_title = ""
+            let mut next_i = i + 1
+            if opener.active && opener.tok_idx >= 0 {
+                // Case A: Inline link `[text](url "title")`
+                if i + 1 < src.len && core::octet(src, i + 1) == 40 {
+                    let maybe_dest = try_parse_inline_link_dest(mut p, src, i + 1)?
+                    match maybe_dest {
+                        Some(triple) => {
+                            let (u, t, nxt) = triple
+                            l_url = u
+                            l_title = t
+                            next_i = nxt
+                            matched_link = true
+                        },
+                        None => {
+                        },
+                    }
+                }
+                // Case B: Full reference `[text][label]` or collapsed `[label][]`
+                if !matched_link && i + 1 < src.len && core::octet(src, i + 1) == 91 {
+                    let mut rb = i + 2
+                    while rb < src.len {
+                        let rc = core::octet(src, rb)
+                        if rc == 92 && rb + 1 < src.len {
+                            rb += 2
+                        } else if rc == 93 {
+                            break
+                        } else if rc == 91 {
+                            rb = -1
+                            break
+                        } else {
+                            rb += 1
+                        }
+                    }
+                    if rb >= 0 && rb < src.len && core::octet(src, rb) == 93 {
+                        let ref_raw = if rb == i + 2 {
+                            collect_tokens_raw_label(mut p, b.inlines, toks, opener.tok_idx + 1, tok_len)?
+                        } else {
+                            slice_str(src, i + 2, rb)
+                        }
+                        let norm = normalize_label(mut p, ref_raw)?
+                        match b.lookup_link_ref(norm) {
+                            Some(def) => {
+                                l_url = def.url
+                                l_title = def.title
+                                next_i = rb + 1
+                                matched_link = true
+                            },
+                            None => {
+                            },
+                        }
+                    }
+                }
+                if !matched_link {
+                    let ref_raw = collect_tokens_raw_label(mut p, b.inlines, toks, opener.tok_idx + 1, tok_len)?
+                    let norm = normalize_label(mut p, ref_raw)?
+                    if norm.len > 0 {
+                        match b.lookup_link_ref(norm) {
+                            Some(def) => {
+                                l_url = def.url
+                                l_title = def.title
+                                next_i = i + 1
+                                matched_link = true
+                            },
+                            None => {
+                            },
+                        }
+                    }
+                }
+            }
+            if matched_link {
+                // Process emphasis inside `[...]` range before wrapping in Link / Image!
+                let (b2, toks2) = resolve_emphasis_range(b, mut p, toks, opener.tok_idx + 1, tok_len)?
+                b = b2
+                toks = toks2
+                let mut lnk = empty_inline()
+                lnk.kind = if opener.is_image {
+                    Image
+                } else {
+                    Link
+                }
+                lnk.url = l_url
+                lnk.title = l_title
+                let lid = b.alloc_inline(mut p, lnk)?
+                for k in (opener.tok_idx + 1)..tok_len {
+                    match core::get(toks, k) {
+                        Some(tk) => {
+                            if tk.active && tk.node_idx >= 0 {
+                                let _ = b.link_inline(mut p, false, lid, tk.node_idx)?
+                            }
+                        },
+                        None => {
+                        },
+                    }
+                }
+                // Replace `[` token with the new Link/Image node and shrink `tok_len`.
+                let _ = set_at[InlineToken](mut toks, opener.tok_idx, InlineToken { node_idx: lid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+                tok_len = opener.tok_idx + 1
+                // Deactivate all earlier non-image brackets if this was a Link (CommonMark §6.5).
+                if !opener.is_image {
+                    for bk in 0..br_len {
+                        match core::get(brackets, bk) {
+                            Some(br) => {
+                                if !br.is_image {
+                                    let _ = set_at[BracketRec](mut brackets, bk, BracketRec { tok_idx: br.tok_idx, is_image: false, active: false })
+                                }
+                            },
+                            None => {
+                            },
+                        }
+                    }
+                }
+                i = next_i
+                continue
+            }
+            text_buf[text_used] = 93 as u8
+            text_used += 1
+            i += 1
+            continue
+        }
+        // Regular character
+        text_buf[text_used] = c as u8
+        text_used += 1
+        i += 1
+    }
+    if text_used > 0 {
+        let ts = copy_bytes_slice(mut p, text_buf, text_used)?
+        let mut inl = empty_inline()
+        inl.kind = Text
+        inl.literal = ts
+        let nid = b.alloc_inline(mut p, inl)?
+        let _ = set_at[InlineToken](mut toks, tok_len, InlineToken { node_idx: nid, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+        tok_len += 1
+    }
+    // Resolve remaining emphasis / strong / strikethrough delimiters across the full token list.
+    let (b3, toks3) = resolve_emphasis_range(b, mut p, toks, 0, tok_len)?
+    b = b3
+    toks = toks3
+    // Attach top-level inline tokens to `block_idx` (expanding GFM extended autolinks on Text tokens if enabled).
+    for k in 0..tok_len {
+        match core::get(toks, k) {
+            Some(tk) => {
+                if tk.active && tk.node_idx >= 0 {
+                    if b.opts.gfm_autolinks {
+                        let is_text = match core::get(b.inlines, tk.node_idx) {
+                            Some(inl) => match inl.kind {
+                                Text => true,
+                                _ => false,
+                            },
+                            None => false,
+                        }
+                        if is_text {
+                            let txt = match core::get(b.inlines, tk.node_idx) {
+                                Some(inl) => inl.literal,
+                                None => "",
+                            }
+                            b = emit_gfm_autolinked_text(b, mut p, true, block_idx, txt)?
+                            continue
+                        }
+                    }
+                    let _ = b.link_inline(mut p, true, block_idx, tk.node_idx)?
+                }
+            },
+            None => {
+            },
+        }
+    }
+    Ok(b)
+}
+
+fn copy_bytes_slice(mut p: @stack, buf: Bytes, len: i64) -> Result[Str, MarkdownError] ! Alloc(p) {
+    let view = match core::view(buf, 0, len) {
+        Some(v) => v,
+        None => return Err(MarkdownPoolFull),
+    }
+    match Str::from_bytes(mut p, view) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+fn normalize_code_span(mut p: @stack, raw: Str) -> Result[Str, MarkdownError] ! Alloc(p) {
+    if raw.len == 0 {
+        return Ok("")
+    }
+    let mut buf = match Bytes::try_alloc(mut p, raw.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut all_space = true
+    for i in 0..raw.len {
+        let c = core::octet(raw, i)
+        let out_b = if c == 10 {
+            32
+        } else {
+            c
+        }
+        if out_b != 32 {
+            all_space = false
+        }
+        buf[i] = out_b as u8
+    }
+    let s = match Bytes::into_str(move buf) {
+        Ok(v) => v,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    if !all_space && s.len >= 2 && core::octet(s, 0) == 32 && core::octet(s, s.len - 1) == 32 {
+        return Ok(slice_str(s, 1, s.len - 1))
+    }
+    Ok(s)
+}
+
+fn collect_tokens_raw_label(mut p: @stack, inlines: Slice[Inline], toks: Slice[InlineToken], lo: i64, hi: i64) -> Result[Str, MarkdownError] ! Alloc(p) {
+    let mut total = 0
+    for k in lo..hi {
+        match core::get(toks, k) {
+            Some(tk) => {
+                if tk.active && tk.node_idx >= 0 {
+                    match core::get(inlines, tk.node_idx) {
+                        Some(inl) => {
+                            total += inl.literal.len
+                        },
+                        None => {
+                        },
+                    }
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if total == 0 {
+        return Ok("")
+    }
+    let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = 0
+    for k in lo..hi {
+        match core::get(toks, k) {
+            Some(tk) => {
+                if tk.active && tk.node_idx >= 0 {
+                    match core::get(inlines, tk.node_idx) {
+                        Some(inl) => {
+                            for j in 0..inl.literal.len {
+                                buf[out] = core::octet(inl.literal, j) as u8
+                                out += 1
+                            }
+                        },
+                        None => {
+                        },
+                    }
+                }
+            },
+            None => {
+            },
+        }
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+// CommonMark §6.2 + GFM Strikethrough delimiter stack resolution over `toks[lo..hi]`.
+fn resolve_emphasis_range(mut b: Builder, mut p: @stack, mut toks: Slice[InlineToken], lo: i64, hi: i64) -> Result[(Builder, Slice[InlineToken]), MarkdownError] ! Alloc(p) {
+    let mut ci = lo
+    while ci < hi {
+        let closer = match core::get(toks, ci) {
+            Some(v) => v,
+            None => {
+                ci += 1
+                continue
+            },
+        }
+        if !closer.active || !closer.can_close || closer.delim_ch == 0 || closer.cur_len <= 0 {
+            ci += 1
+            continue
+        }
+        // Search backward for matching opener
+        let mut oi = ci - 1
+        let mut found_oi = -1
+        while oi >= lo {
+            let op = match core::get(toks, oi) {
+                Some(v) => v,
+                None => {
+                    oi -= 1
+                    continue
+                },
+            }
+            if op.active && op.can_open && op.delim_ch == closer.delim_ch && op.cur_len > 0 {
+                if closer.delim_ch == 126 {
+                    if op.orig_len == closer.orig_len {
+                        found_oi = oi
+                        break
+                    }
+                } else {
+                    // CommonMark Rule of 3: if either can both open and close, sum of original
+                    // lengths cannot be a multiple of 3 unless both are multiples of 3.
+                    let rule3_blocked = (op.can_close || closer.can_open) && ((op.orig_len + closer.orig_len) % 3 == 0) && (op.orig_len % 3 != 0 || closer.orig_len % 3 != 0)
+                    if !rule3_blocked {
+                        found_oi = oi
+                        break
+                    }
+                }
+            }
+            oi -= 1
+        }
+        if found_oi < 0 {
+            ci += 1
+            continue
+        }
+        let op = match core::get(toks, found_oi) {
+            Some(v) => v,
+            None => {
+                ci += 1
+                continue
+            },
+        }
+        let use_delims = if closer.delim_ch == 126 {
+            closer.cur_len
+        } else if op.cur_len >= 2 && closer.cur_len >= 2 {
+            2
+        } else {
+            1
+        }
+        let mut wrap = empty_inline()
+        wrap.kind = if closer.delim_ch == 126 {
+            Strikethrough
+        } else if use_delims == 2 {
+            Strong
+        } else {
+            Emphasis
+        }
+        let wrap_id = b.alloc_inline(mut p, wrap)?
+        // Link all active tokens strictly between opener and closer as children of `wrap_id`
+        for k in (found_oi + 1)..ci {
+            match core::get(toks, k) {
+                Some(mid) => {
+                    if mid.active && mid.node_idx >= 0 {
+                        let _ = b.link_inline(mut p, false, wrap_id, mid.node_idx)?
+                    }
+                    let mut deact = mid
+                    deact.active = false
+                    let _ = set_at[InlineToken](mut toks, k, deact)
+                },
+                None => {
+                },
+            }
+        }
+        // Decrement opener & closer lengths and trim their literal text nodes
+        let mut new_op = op
+        new_op.cur_len -= use_delims
+        if new_op.cur_len == 0 {
+            // Replace opener slot directly with the wrapped node!
+            let _ = set_at[InlineToken](mut toks, found_oi, InlineToken { node_idx: wrap_id, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+        } else {
+            // Trim opener text node and place wrapped node at `found_oi + 1`
+            match core::get(b.inlines, new_op.node_idx) {
+                Some(oinl) => {
+                    let mut upd = oinl
+                    upd.literal = slice_str(oinl.literal, 0, new_op.cur_len)
+                    let mut inls = b.inlines
+                    let _ = set_at[Inline](mut inls, new_op.node_idx, upd)
+                    b.inlines = inls
+                },
+                None => {
+                },
+            }
+            let _ = set_at[InlineToken](mut toks, found_oi, new_op)
+            if found_oi + 1 < ci {
+                let _ = set_at[InlineToken](mut toks, found_oi + 1, InlineToken { node_idx: wrap_id, delim_ch: 0, orig_len: 0, cur_len: 0, can_open: false, can_close: false, active: true })
+            }
+        }
+        let mut new_cl = closer
+        new_cl.cur_len -= use_delims
+        if new_cl.cur_len == 0 {
+            new_cl.active = false
+            new_cl.node_idx = -1
+            let _ = set_at[InlineToken](mut toks, ci, new_cl)
+            ci += 1
+        } else {
+            match core::get(b.inlines, new_cl.node_idx) {
+                Some(cinl) => {
+                    let mut upd = cinl
+                    upd.literal = slice_str(cinl.literal, 0, new_cl.cur_len)
+                    let mut inls = b.inlines
+                    let _ = set_at[Inline](mut inls, new_cl.node_idx, upd)
+                    b.inlines = inls
+                },
+                None => {
+                },
+            }
+            let _ = set_at[InlineToken](mut toks, ci, new_cl)
+        }
+    }
+    Ok((b, toks))
+}
+
+// GFM Extended Autolinks (`https://...`, `http://...`, `www....`, `user@domain.tld`).
+fn is_gfm_url_trailing_punct(b: i64) -> bool {
+    b == 63 || b == 33 || b == 46 || b == 44 || b == 58 || b == 42 || b == 95 || b == 126 || b == 39 || b == 34 || b == 59
+}
+
+fn emit_gfm_autolinked_text(mut b: Builder, mut p: @stack, parent_is_block: bool, parent_idx: i64, txt: Str) -> Result[Builder, MarkdownError] ! Alloc(p) {
+    let mut i = 0
+    let mut seg_start = 0
+    while i < txt.len {
+        let mut url_start = -1
+        let mut add_http = false
+        let prev_ok = i == 0 || is_ascii_ws(core::octet(txt, i - 1)) || core::octet(txt, i - 1) == 40 || core::octet(txt, i - 1) == 42 || core::octet(txt, i - 1) == 95 || core::octet(txt, i - 1) == 126
+        if prev_ok && (starts_with_ci(txt, i, "https://") || starts_with_ci(txt, i, "http://")) {
+            url_start = i
+        } else if prev_ok && starts_with_ci(txt, i, "www.") {
+            url_start = i
+            add_http = true
+        }
+        if url_start >= 0 {
+            let mut end = url_start
+            while end < txt.len {
+                let ch = core::octet(txt, end)
+                if is_ascii_ws(ch) || ch == 60 {
+                    break
+                }
+                end += 1
+            }
+            // Trim trailing punctuation and unbalanced ')'
+            while end > url_start {
+                let last = core::octet(txt, end - 1)
+                if is_gfm_url_trailing_punct(last) {
+                    end -= 1
+                } else if last == 41 {
+                    let mut opens = 0
+                    let mut closes = 0
+                    for k in url_start..end {
+                        let ck = core::octet(txt, k)
+                        if ck == 40 {
+                            opens += 1
+                        } else if ck == 41 {
+                            closes += 1
+                        }
+                    }
+                    if closes > opens {
+                        end -= 1
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            let min_len = if add_http {
+                6
+            } else {
+                10
+            }
+            let cand = slice_str(txt, url_start, end)
+            if cand.len >= min_len && str::find(cand, ".") >= 0 {
+                if url_start > seg_start {
+                    let mut tnode = empty_inline()
+                    tnode.kind = Text
+                    tnode.literal = slice_str(txt, seg_start, url_start)
+                    let tid = b.alloc_inline(mut p, tnode)?
+                    let _ = b.link_inline(mut p, parent_is_block, parent_idx, tid)?
+                }
+                let href = if add_http {
+                    let mut hb = match Bytes::try_alloc(mut p, 7 + cand.len, 0) {
+                        Ok(v) => v,
+                        Err(_) => return Err(MarkdownPoolFull),
+                    }
+                    let pre = "http://"
+                    for k in 0..7 {
+                        hb[k] = core::octet(pre, k) as u8
+                    }
+                    for k in 0..cand.len {
+                        hb[7 + k] = core::octet(cand, k) as u8
+                    }
+                    match Bytes::into_str(move hb) {
+                        Ok(v) => v,
+                        Err(_) => return Err(MarkdownPoolFull),
+                    }
+                } else {
+                    cand
+                }
+                let mut lnode = empty_inline()
+                lnode.kind = Link
+                lnode.url = href
+                let lid = b.alloc_inline(mut p, lnode)?
+                let mut disp = empty_inline()
+                disp.kind = Text
+                disp.literal = cand
+                let did = b.alloc_inline(mut p, disp)?
+                let _ = b.link_inline(mut p, false, lid, did)?
+                let _ = b.link_inline(mut p, parent_is_block, parent_idx, lid)?
+                i = end
+                seg_start = end
+                continue
+            }
+        }
+        i += 1
+    }
+    if seg_start < txt.len {
+        let mut tnode = empty_inline()
+        tnode.kind = Text
+        tnode.literal = slice_str(txt, seg_start, txt.len)
+        let tid = b.alloc_inline(mut p, tnode)?
+        let _ = b.link_inline(mut p, parent_is_block, parent_idx, tid)?
+    }
+    Ok(b)
+}
+
+// ============================================================================
+// Top-level Parsing Entrypoints
+// ============================================================================
+/// Parses CommonMark 0.31.2 input into a flat pool-backed `Document @p`.
+pub fn parse(mut p: @stack, input: Str) -> Result[Document, MarkdownError] @p ! Alloc(p) {
+    parse_with(mut p, input, options())
+}
+
+/// Parses CommonMark + optional GFM input into a flat pool-backed `Document @p`.
+pub fn parse_with(mut p: @stack, input: Str, opts: MarkdownOptions) -> Result[Document, MarkdownError] @p ! Alloc(p) {
+    let max_d = if opts.max_depth < 1 {
+        1
+    } else {
+        opts.max_depth
+    }
+    let max_b = if opts.max_blocks < 1 {
+        1
+    } else {
+        opts.max_blocks
+    }
+    let max_i = if opts.max_inlines < 1 {
+        1
+    } else {
+        opts.max_inlines
+    }
+    let eff = MarkdownOptions { gfm_tables: opts.gfm_tables, gfm_strikethrough: opts.gfm_strikethrough, gfm_task_lists: opts.gfm_task_lists, gfm_autolinks: opts.gfm_autolinks, max_depth: max_d, max_blocks: max_b, max_inlines: max_i }
+    let norm = normalize_input(mut p, input)?
+    let lines = split_lines(mut p, norm)?
+    let init_b = if lines.len + 8 < max_b {
+        lines.len + 8
+    } else {
+        max_b
+    }
+    let init_i = if input.len / 2 + 16 < max_i {
+        input.len / 2 + 16
+    } else {
+        max_i
+    }
+    let blocks = match p.try_alloc_slice[Block](init_b, empty_block()) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let bedges = match p.try_alloc_slice[BlockEdge](init_b, BlockEdge { parent_idx: -1, child_idx: -1 }) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let inlines = match p.try_alloc_slice[Inline](init_i, empty_inline()) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let iedges = match p.try_alloc_slice[InlineEdge](init_i, InlineEdge { parent_is_block: false, parent_idx: -1, child_idx: -1 }) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let refs = match p.try_alloc_slice[LinkRefDef](8, empty_link_ref()) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut b = Builder { opts: eff, blocks: blocks, block_used: 0, block_edges: bedges, block_edge_used: 0, inlines: inlines, inline_used: 0, inline_edges: iedges, inline_edge_used: 0, refs: refs, ref_used: 0 }
+    // Root block at index 0
+    let root_idx = b.alloc_block(mut p, empty_block())?
+    // Phase 1: block structure & link reference definitions
+    let _ = b.parse_blocks(mut p, lines, 0, lines.len, root_idx, 0)?
+    // Phase 2: inline structure for every Heading, Paragraph, and TableCell
+    for bi in 0..b.block_used {
+        let blk = match core::get(b.blocks, bi) {
+            Some(v) => v,
+            None => continue,
+        }
+        let parse_inl = match blk.kind {
+            Heading => true,
+            Paragraph => true,
+            TableCell => true,
+            _ => false,
+        }
+        if parse_inl && blk.literal.len > 0 {
+            b = parse_inlines_for_block(b, mut p, bi, blk.literal)?
+        }
+    }
+    // Flatten block child edges into contiguous `block_children` slice
+    let mut b_children = match p.try_alloc_slice[BlockId](b.block_edge_used, BlockId { index: -1 }) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut b_cursors = match p.try_alloc_slice[i64](b.block_used, 0) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut b_off = 0
+    let mut final_blocks = b.blocks
+    for i in 0..b.block_used {
+        match core::get(final_blocks, i) {
+            Some(blk) => {
+                let mut upd = blk
+                upd.child_start = b_off
+                let _ = set_at[i64](mut b_cursors, i, b_off)
+                b_off += blk.child_len
+                let _ = set_at[Block](mut final_blocks, i, upd)
+            },
+            None => {
+            },
+        }
+    }
+    for i in 0..b.block_edge_used {
+        match core::get(b.block_edges, i) {
+            Some(e) => {
+                let cur = match core::get(b_cursors, e.parent_idx) {
+                    Some(v) => v,
+                    None => 0,
+                }
+                let _ = set_at[BlockId](mut b_children, cur, BlockId { index: e.child_idx })
+                let _ = set_at[i64](mut b_cursors, e.parent_idx, cur + 1)
+            },
+            None => {
+            },
+        }
+    }
+    // Flatten inline child edges into contiguous `inline_children` slice
+    let mut i_children = match p.try_alloc_slice[InlineId](b.inline_edge_used, InlineId { index: -1 }) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut bi_cursors = match p.try_alloc_slice[i64](b.block_used, 0) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut ii_cursors = match p.try_alloc_slice[i64](b.inline_used, 0) {
+        Ok(s) => s,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut i_off = 0
+    for i in 0..b.block_used {
+        match core::get(final_blocks, i) {
+            Some(blk) => {
+                let mut upd = blk
+                upd.inline_start = i_off
+                let _ = set_at[i64](mut bi_cursors, i, i_off)
+                i_off += blk.inline_len
+                let _ = set_at[Block](mut final_blocks, i, upd)
+            },
+            None => {
+            },
+        }
+    }
+    let mut final_inlines = b.inlines
+    for i in 0..b.inline_used {
+        match core::get(final_inlines, i) {
+            Some(inl) => {
+                let mut upd = inl
+                upd.child_start = i_off
+                let _ = set_at[i64](mut ii_cursors, i, i_off)
+                i_off += inl.child_len
+                let _ = set_at[Inline](mut final_inlines, i, upd)
+            },
+            None => {
+            },
+        }
+    }
+    for i in 0..b.inline_edge_used {
+        match core::get(b.inline_edges, i) {
+            Some(e) => {
+                if e.parent_is_block {
+                    let cur = match core::get(bi_cursors, e.parent_idx) {
+                        Some(v) => v,
+                        None => 0,
+                    }
+                    let _ = set_at[InlineId](mut i_children, cur, InlineId { index: e.child_idx })
+                    let _ = set_at[i64](mut bi_cursors, e.parent_idx, cur + 1)
+                } else {
+                    let cur = match core::get(ii_cursors, e.parent_idx) {
+                        Some(v) => v,
+                        None => 0,
+                    }
+                    let _ = set_at[InlineId](mut i_children, cur, InlineId { index: e.child_idx })
+                    let _ = set_at[i64](mut ii_cursors, e.parent_idx, cur + 1)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    let b_view = match core::view(final_blocks, 0, b.block_used) {
+        Some(v) => v,
+        None => return Err(MarkdownPoolFull),
+    }
+    let i_view = match core::view(final_inlines, 0, b.inline_used) {
+        Some(v) => v,
+        None => return Err(MarkdownPoolFull),
+    }
+    Ok(Document { blocks: b_view, inlines: i_view, block_children: b_children, inline_children: i_children })
+}
+
+// ============================================================================
+// Document Traversal API
+// ============================================================================
+impl Document {
+    /// Returns the root `DocumentRoot` block ID.
+    pub fn root(self) -> BlockId {
+        BlockId { index: 0 }
+    }
+
+    /// Returns the `Block` at `id`, or `None` if out of bounds.
+    pub fn block(self, id: BlockId) -> Option[Block] {
+        core::get(self.blocks, id.index)
+    }
+
+    /// Returns the `Inline` at `id`, or `None` if out of bounds.
+    pub fn inline(self, id: InlineId) -> Option[Inline] {
+        core::get(self.inlines, id.index)
+    }
+
+    /// Returns a zero-allocation `Slice[BlockId]` of direct child blocks of `id`.
+    pub fn child_blocks(self, id: BlockId) -> Slice[BlockId] {
+        let empty = match core::view(self.block_children, 0, 0) {
+            Some(v) => v,
+            None => self.block_children,
+        }
+        let blk = match core::get(self.blocks, id.index) {
+            Some(v) => v,
+            None => return empty,
+        }
+        match core::view(self.block_children, blk.child_start, blk.child_start + blk.child_len) {
+            Some(v) => v,
+            None => empty,
+        }
+    }
+
+    /// Returns a zero-allocation `Slice[InlineId]` of top-level inlines of block `id`.
+    pub fn block_inlines(self, id: BlockId) -> Slice[InlineId] {
+        let empty = match core::view(self.inline_children, 0, 0) {
+            Some(v) => v,
+            None => self.inline_children,
+        }
+        let blk = match core::get(self.blocks, id.index) {
+            Some(v) => v,
+            None => return empty,
+        }
+        match core::view(self.inline_children, blk.inline_start, blk.inline_start + blk.inline_len) {
+            Some(v) => v,
+            None => empty,
+        }
+    }
+
+    /// Returns a zero-allocation `Slice[InlineId]` of direct child inlines of inline `id`.
+    pub fn child_inlines(self, id: InlineId) -> Slice[InlineId] {
+        let empty = match core::view(self.inline_children, 0, 0) {
+            Some(v) => v,
+            None => self.inline_children,
+        }
+        let inl = match core::get(self.inlines, id.index) {
+            Some(v) => v,
+            None => return empty,
+        }
+        match core::view(self.inline_children, inl.child_start, inl.child_start + inl.child_len) {
+            Some(v) => v,
+            None => empty,
+        }
+    }
+}
+
+// ============================================================================
+// URL Safety Filter & Safe-by-Default HTML Renderer
+// ============================================================================
+/// Returns true if `url` uses a safe scheme (relative URL, `http:`, `https:`,
+/// `mailto:`, `tel:`, `ftp:`, or safe raster `data:image/{png,jpeg,gif,webp};`).
+/// Rejects `javascript:`, `vbscript:`, `data:text/html`, and control-character
+/// obfuscated schemes.
+pub fn is_safe_url(url: Str) -> bool {
+    // Skip leading whitespace and ASCII control characters
+    let mut start = 0
+    while start < url.len && core::octet(url, start) <= 32 {
+        start += 1
+    }
+    // Scan scheme ignoring embedded ASCII control chars/tabs (defeats `java\tscript:` bypasses)
+    let mut colon = -1
+    let mut i = start
+    while i < url.len {
+        let b = core::octet(url, i)
+        if b == 58 {
+            colon = i
+            break
+        }
+        if b == 47 || b == 63 || b == 35 {
+            return true
+        }
+        i += 1
+    }
+    if colon < 0 {
+        return true
+    }
+    // Compare normalized scheme (ignoring ASCII control chars <= 32)
+    if scheme_matches_stripped(url, start, colon, "javascript") || scheme_matches_stripped(url, start, colon, "vbscript") || scheme_matches_stripped(url, start, colon, "file") {
+        return false
+    }
+    if scheme_matches_stripped(url, start, colon, "data") {
+        // Block `data:text/html` and any non-raster-image data URLs.
+        let mut dpos = colon + 1
+        while dpos < url.len && core::octet(url, dpos) <= 32 {
+            dpos += 1
+        }
+        if starts_with_ci(url, dpos, "image/png;") || starts_with_ci(url, dpos, "image/jpeg;") || starts_with_ci(url, dpos, "image/gif;") || starts_with_ci(url, dpos, "image/webp;") {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+fn scheme_matches_stripped(s: Str, lo: i64, hi: i64, target: Str) -> bool {
+    let mut ti = 0
+    for i in lo..hi {
+        let b = core::octet(s, i)
+        if b <= 32 {
+            continue
+        }
+        if ti >= target.len || ascii_lower(b) != ascii_lower(core::octet(target, ti)) {
+            return false
+        }
+        ti += 1
+    }
+    ti == target.len
+}
+
+struct OutBuf {
+    buf: Bytes,
+    used: i64,
+}
+
+impl OutBuf {
+    fn push_byte(mut self, b: u8) -> bool {
+        if self.used >= self.buf.len {
+            return false
+        }
+        let mut buf = self.buf
+        buf[self.used] = b
+        self.used += 1
+        true
+    }
+
+    fn push_str(mut self, s: Str) -> bool {
+        if s.len > self.buf.len - self.used {
+            return false
+        }
+        let mut buf = self.buf
+        for i in 0..s.len {
+            buf[self.used + i] = core::octet(s, i) as u8
+        }
+        self.used += s.len
+        true
+    }
+
+    fn push_html_escaped(mut self, s: Str) -> bool {
+        for i in 0..s.len {
+            let b = core::octet(s, i)
+            if b == 38 {
+                if !self.push_str("&amp;") {
+                    return false
+                }
+            } else if b == 60 {
+                if !self.push_str("&lt;") {
+                    return false
+                }
+            } else if b == 62 {
+                if !self.push_str("&gt;") {
+                    return false
+                }
+            } else if b == 34 {
+                if !self.push_str("&quot;") {
+                    return false
+                }
+            } else {
+                if !self.push_byte(b as u8) {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    fn push_href_escaped(mut self, s: Str) -> bool {
+        for i in 0..s.len {
+            let b = core::octet(s, i)
+            if b == 38 {
+                if !self.push_str("&amp;") {
+                    return false
+                }
+            } else if b == 34 {
+                if !self.push_str("%22") {
+                    return false
+                }
+            } else if b == 32 {
+                if !self.push_str("%20") {
+                    return false
+                }
+            } else if b == 60 {
+                if !self.push_str("%3C") {
+                    return false
+                }
+            } else if b == 62 {
+                if !self.push_str("%3E") {
+                    return false
+                }
+            } else {
+                if !self.push_byte(b as u8) {
+                    return false
+                }
+            }
+        }
+        true
+    }
+
+    fn emit_inlines_plain(mut self, doc: Document, kids: Slice[InlineId], depth: i64) -> bool {
+        if depth > 128 {
+            return true
+        }
+        for i in 0..kids.len {
+            let id = match core::get(kids, i) {
+                Some(v) => v,
+                None => continue,
+            }
+            match doc.inline(id) {
+                Some(inl) => {
+                    match inl.kind {
+                        Text => {
+                            if !self.push_html_escaped(inl.literal) {
+                                return false
+                            }
+                        },
+                        CodeSpan => {
+                            if !self.push_html_escaped(inl.literal) {
+                                return false
+                            }
+                        },
+                        SoftBreak => {
+                            if !self.push_byte(32 as u8) {
+                                return false
+                            }
+                        },
+                        HardBreak => {
+                            if !self.push_byte(32 as u8) {
+                                return false
+                            }
+                        },
+                        HtmlInline => {
+                        },
+                        _ => {
+                            if !self.emit_inlines_plain(doc, doc.child_inlines(id), depth + 1) {
+                                return false
+                            }
+                        },
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        true
+    }
+
+    fn emit_inlines_html(mut self, doc: Document, kids: Slice[InlineId], opts: HtmlOptions, depth: i64) -> bool {
+        if depth > 128 {
+            return true
+        }
+        for i in 0..kids.len {
+            let id = match core::get(kids, i) {
+                Some(v) => v,
+                None => continue,
+            }
+            let inl = match doc.inline(id) {
+                Some(v) => v,
+                None => continue,
+            }
+            match inl.kind {
+                Text => {
+                    if !self.push_html_escaped(inl.literal) {
+                        return false
+                    }
+                },
+                SoftBreak => {
+                    if opts.hard_breaks {
+                        if !self.push_str("<br />\n") {
+                            return false
+                        }
+                    } else {
+                        if !self.push_byte(10 as u8) {
+                            return false
+                        }
+                    }
+                },
+                HardBreak => {
+                    if !self.push_str("<br />\n") {
+                        return false
+                    }
+                },
+                CodeSpan => {
+                    if !self.push_str("<code>") || !self.push_html_escaped(inl.literal) || !self.push_str("</code>") {
+                        return false
+                    }
+                },
+                Emphasis => {
+                    if !self.push_str("<em>") || !self.emit_inlines_html(doc, doc.child_inlines(id), opts, depth + 1) || !self.push_str("</em>") {
+                        return false
+                    }
+                },
+                Strong => {
+                    if !self.push_str("<strong>") || !self.emit_inlines_html(doc, doc.child_inlines(id), opts, depth + 1) || !self.push_str("</strong>") {
+                        return false
+                    }
+                },
+                Strikethrough => {
+                    if !self.push_str("<del>") || !self.emit_inlines_html(doc, doc.child_inlines(id), opts, depth + 1) || !self.push_str("</del>") {
+                        return false
+                    }
+                },
+                Link => {
+                    let safe_href = if opts.safe_html && !is_safe_url(inl.url) {
+                        ""
+                    } else {
+                        inl.url
+                    }
+                    if !self.push_str("<a href=\"") || !self.push_href_escaped(safe_href) || !self.push_byte(34 as u8) {
+                        return false
+                    }
+                    if inl.title.len > 0 {
+                        if !self.push_str(" title=\"") || !self.push_html_escaped(inl.title) || !self.push_byte(34 as u8) {
+                            return false
+                        }
+                    }
+                    if !self.push_byte(62 as u8) || !self.emit_inlines_html(doc, doc.child_inlines(id), opts, depth + 1) || !self.push_str("</a>") {
+                        return false
+                    }
+                },
+                Image => {
+                    let safe_src = if opts.safe_html && !is_safe_url(inl.url) {
+                        ""
+                    } else {
+                        inl.url
+                    }
+                    if !self.push_str("<img src=\"") || !self.push_href_escaped(safe_src) || !self.push_str("\" alt=\"") {
+                        return false
+                    }
+                    if !self.emit_inlines_plain(doc, doc.child_inlines(id), depth + 1) || !self.push_byte(34 as u8) {
+                        return false
+                    }
+                    if inl.title.len > 0 {
+                        if !self.push_str(" title=\"") || !self.push_html_escaped(inl.title) || !self.push_byte(34 as u8) {
+                            return false
+                        }
+                    }
+                    if !self.push_str(" />") {
+                        return false
+                    }
+                },
+                HtmlInline => {
+                    if opts.safe_html {
+                        if !self.push_html_escaped(inl.literal) {
+                            return false
+                        }
+                    } else {
+                        if !self.push_str(inl.literal) {
+                            return false
+                        }
+                    }
+                },
+            }
+        }
+        true
+    }
+
+    fn emit_block_html(mut self, mut p: @stack, doc: Document, id: BlockId, opts: HtmlOptions, tight_list: bool, depth: i64) -> Result[bool, MarkdownError] ! Alloc(p) {
+        if depth > 128 {
+            return Err(MaxDepthExceeded)
+        }
+        let blk = match doc.block(id) {
+            Some(v) => v,
+            None => return Ok(true),
+        }
+        let kids = doc.child_blocks(id)
+        let inls = doc.block_inlines(id)
+        match blk.kind {
+            DocumentRoot => {
+                for i in 0..kids.len {
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, false, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+            },
+            Heading => {
+                let tag = if blk.level == 1 {
+                    "h1"
+                } else if blk.level == 2 {
+                    "h2"
+                } else if blk.level == 3 {
+                    "h3"
+                } else if blk.level == 4 {
+                    "h4"
+                } else if blk.level == 5 {
+                    "h5"
+                } else {
+                    "h6"
+                }
+                if !self.push_byte(60 as u8) || !self.push_str(tag) || !self.push_byte(62 as u8) {
+                    return Ok(false)
+                }
+                if !self.emit_inlines_html(doc, inls, opts, 0) {
+                    return Ok(false)
+                }
+                if !self.push_str("</") || !self.push_str(tag) || !self.push_str(">\n") {
+                    return Ok(false)
+                }
+            },
+            Paragraph => {
+                if tight_list {
+                    if !self.emit_inlines_html(doc, inls, opts, 0) {
+                        return Ok(false)
+                    }
+                } else {
+                    if !self.push_str("<p>") || !self.emit_inlines_html(doc, inls, opts, 0) || !self.push_str("</p>\n") {
+                        return Ok(false)
+                    }
+                }
+            },
+            CodeBlock => {
+                // First word of info string is the language identifier
+                let mut lang_end = 0
+                while lang_end < blk.info.len && !is_ascii_ws(core::octet(blk.info, lang_end)) {
+                    lang_end += 1
+                }
+                let lang = slice_str(blk.info, 0, lang_end)
+                if lang.len > 0 {
+                    if !self.push_str("<pre><code class=\"language-") || !self.push_html_escaped(lang) || !self.push_str("\">") {
+                        return Ok(false)
+                    }
+                } else {
+                    if !self.push_str("<pre><code>") {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_html_escaped(blk.literal) || !self.push_str("</code></pre>\n") {
+                    return Ok(false)
+                }
+            },
+            BlockQuote => {
+                if !self.push_str("<blockquote>\n") {
+                    return Ok(false)
+                }
+                for i in 0..kids.len {
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, false, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_str("</blockquote>\n") {
+                    return Ok(false)
+                }
+            },
+            List => {
+                if blk.ordered {
+                    if blk.list_start != 1 {
+                        let start_s = match fmt::format_i64(mut p, blk.list_start) {
+                            Ok(v) => v,
+                            Err(_) => return Err(MarkdownPoolFull),
+                        }
+                        if !self.push_str("<ol start=\"") || !self.push_str(start_s) || !self.push_str("\">\n") {
+                            return Ok(false)
+                        }
+                    } else {
+                        if !self.push_str("<ol>\n") {
+                            return Ok(false)
+                        }
+                    }
+                } else {
+                    if !self.push_str("<ul>\n") {
+                        return Ok(false)
+                    }
+                }
+                for i in 0..kids.len {
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, blk.tight, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if blk.ordered {
+                    if !self.push_str("</ol>\n") {
+                        return Ok(false)
+                    }
+                } else {
+                    if !self.push_str("</ul>\n") {
+                        return Ok(false)
+                    }
+                }
+            },
+            ListItem => {
+                if !self.push_str("<li>") {
+                    return Ok(false)
+                }
+                let first_is_para = if kids.len > 0 {
+                    match doc.block(kids[0]) {
+                        Some(fb) => match fb.kind {
+                            Paragraph => true,
+                            _ => false,
+                        },
+                        None => false,
+                    }
+                } else {
+                    false
+                }
+                let need_leading_nl = kids.len > 0 && (!tight_list || !first_is_para)
+                if need_leading_nl {
+                    if !self.push_byte(10 as u8) {
+                        return Ok(false)
+                    }
+                }
+                match blk.task_checked {
+                    Some(checked) => {
+                        if checked {
+                            if !self.push_str("<input checked=\"\" disabled=\"\" type=\"checkbox\" /> ") {
+                                return Ok(false)
+                            }
+                        } else {
+                            if !self.push_str("<input disabled=\"\" type=\"checkbox\" /> ") {
+                                return Ok(false)
+                            }
+                        }
+                    },
+                    None => {
+                    },
+                }
+                for i in 0..kids.len {
+                    let is_para = match doc.block(kids[i]) {
+                        Some(kb) => match kb.kind {
+                            Paragraph => true,
+                            _ => false,
+                        },
+                        None => false,
+                    }
+                    if i > 0 && tight_list && !is_para {
+                        if !self.push_byte(10 as u8) {
+                            return Ok(false)
+                        }
+                    }
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, tight_list, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_str("</li>\n") {
+                    return Ok(false)
+                }
+            },
+            ThematicBreak => {
+                if !self.push_str("<hr />\n") {
+                    return Ok(false)
+                }
+            },
+            HtmlBlock => {
+                if opts.safe_html {
+                    if !self.push_html_escaped(blk.literal) {
+                        return Ok(false)
+                    }
+                } else {
+                    if !self.push_str(blk.literal) {
+                        return Ok(false)
+                    }
+                }
+            },
+            Table => {
+                if !self.push_str("<table>\n") {
+                    return Ok(false)
+                }
+                for i in 0..kids.len {
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, false, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_str("</table>\n") {
+                    return Ok(false)
+                }
+            },
+            TableHead => {
+                if !self.push_str("<thead>\n") {
+                    return Ok(false)
+                }
+                for i in 0..kids.len {
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, false, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_str("</thead>\n") {
+                    return Ok(false)
+                }
+            },
+            TableBody => {
+                if !self.push_str("<tbody>\n") {
+                    return Ok(false)
+                }
+                for i in 0..kids.len {
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, false, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_str("</tbody>\n") {
+                    return Ok(false)
+                }
+            },
+            TableRow => {
+                if !self.push_str("<tr>\n") {
+                    return Ok(false)
+                }
+                for i in 0..kids.len {
+                    if !self.emit_block_html(mut p, doc, kids[i], opts, false, depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_str("</tr>\n") {
+                    return Ok(false)
+                }
+            },
+            TableCell => {
+                let tag = if blk.is_header {
+                    "th"
+                } else {
+                    "td"
+                }
+                if !self.push_byte(60 as u8) || !self.push_str(tag) {
+                    return Ok(false)
+                }
+                match blk.align {
+                    AlignLeft => {
+                        if !self.push_str(" align=\"left\"") {
+                            return Ok(false)
+                        }
+                    },
+                    AlignCenter => {
+                        if !self.push_str(" align=\"center\"") {
+                            return Ok(false)
+                        }
+                    },
+                    AlignRight => {
+                        if !self.push_str(" align=\"right\"") {
+                            return Ok(false)
+                        }
+                    },
+                    AlignNone => {
+                    },
+                }
+                if !self.push_byte(62 as u8) || !self.emit_inlines_html(doc, inls, opts, 0) || !self.push_str("</") || !self.push_str(tag) || !self.push_str(">\n") {
+                    return Ok(false)
+                }
+            },
+        }
+        Ok(true)
+    }
+
+    // ---- Plain Text Renderer ----
+    fn emit_inlines_raw_text(mut self, doc: Document, kids: Slice[InlineId], depth: i64) -> bool {
+        if depth > 128 {
+            return true
+        }
+        for i in 0..kids.len {
+            let id = match core::get(kids, i) {
+                Some(v) => v,
+                None => continue,
+            }
+            let inl = match doc.inline(id) {
+                Some(v) => v,
+                None => continue,
+            }
+            match inl.kind {
+                Text => {
+                    if !self.push_str(inl.literal) {
+                        return false
+                    }
+                },
+                CodeSpan => {
+                    if !self.push_str(inl.literal) {
+                        return false
+                    }
+                },
+                SoftBreak => {
+                    if !self.push_byte(32 as u8) {
+                        return false
+                    }
+                },
+                HardBreak => {
+                    if !self.push_byte(10 as u8) {
+                        return false
+                    }
+                },
+                HtmlInline => {
+                },
+                _ => {
+                    if !self.emit_inlines_raw_text(doc, doc.child_inlines(id), depth + 1) {
+                        return false
+                    }
+                },
+            }
+        }
+        true
+    }
+
+    fn emit_block_plain(mut self, doc: Document, id: BlockId, depth: i64) -> Result[bool, MarkdownError] {
+        if depth > 128 {
+            return Err(MaxDepthExceeded)
+        }
+        let blk = match doc.block(id) {
+            Some(v) => v,
+            None => return Ok(true),
+        }
+        let kids = doc.child_blocks(id)
+        let inls = doc.block_inlines(id)
+        match blk.kind {
+            Heading => {
+                if !self.emit_inlines_raw_text(doc, inls, 0) || !self.push_byte(10 as u8) {
+                    return Ok(false)
+                }
+            },
+            Paragraph => {
+                if !self.emit_inlines_raw_text(doc, inls, 0) || !self.push_byte(10 as u8) {
+                    return Ok(false)
+                }
+            },
+            CodeBlock => {
+                if !self.push_str(blk.literal) {
+                    return Ok(false)
+                }
+            },
+            TableCell => {
+                if !self.emit_inlines_raw_text(doc, inls, 0) {
+                    return Ok(false)
+                }
+            },
+            TableRow => {
+                for i in 0..kids.len {
+                    if i > 0 {
+                        if !self.push_byte(9 as u8) {
+                            return Ok(false)
+                        }
+                    }
+                    if !self.emit_block_plain(doc, kids[i], depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+                if !self.push_byte(10 as u8) {
+                    return Ok(false)
+                }
+            },
+            HtmlBlock => {
+            },
+            ThematicBreak => {
+            },
+            _ => {
+                for i in 0..kids.len {
+                    if !self.emit_block_plain(doc, kids[i], depth + 1)? {
+                        return Ok(false)
+                    }
+                }
+            },
+        }
+        Ok(true)
+    }
+}
+
+fn estimate_html_bytes(doc: Document) -> i64 {
+    let mut est = 128
+    for i in 0..doc.blocks.len {
+        let blk = doc.blocks[i]
+        est += blk.literal.len * 6 + blk.info.len * 4 + 64
+    }
+    for i in 0..doc.inlines.len {
+        let inl = doc.inlines[i]
+        est += inl.literal.len * 6 + inl.url.len * 4 + inl.title.len * 6 + 48
+    }
+    est
+}
+
+/// Renders a parsed Markdown `Document` to safe-by-default HTML (`safe_html: true`).
+pub fn to_html(mut p: @stack, doc: Document) -> Result[Str, MarkdownError] @p ! Alloc(p) {
+    to_html_with(mut p, doc, html_options())
+}
+
+/// Renders a parsed Markdown `Document` to HTML using custom `HtmlOptions`.
+pub fn to_html_with(mut p: @stack, doc: Document, opts: HtmlOptions) -> Result[Str, MarkdownError] @p ! Alloc(p) {
+    let cap = estimate_html_bytes(doc)
+    let buf = match Bytes::try_alloc(mut p, cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = OutBuf { buf: buf, used: 0 }
+    if !out.emit_block_html(mut p, doc, doc.root(), opts, false, 0)? {
+        return Err(MarkdownPoolFull)
+    }
+    let view = match core::view(out.buf, 0, out.used) {
+        Some(v) => v,
+        None => return Err(MarkdownPoolFull),
+    }
+    match Str::from_bytes(mut p, view) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+/// Extracts plain text from a parsed Markdown `Document` into caller pool `p`.
+pub fn to_plain_text(mut p: @stack, doc: Document) -> Result[Str, MarkdownError] @p ! Alloc(p) {
+    let cap = estimate_html_bytes(doc)
+    let buf = match Bytes::try_alloc(mut p, cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(MarkdownPoolFull),
+    }
+    let mut out = OutBuf { buf: buf, used: 0 }
+    if !out.emit_block_plain(doc, doc.root(), 0)? {
+        return Err(MarkdownPoolFull)
+    }
+    let view = match core::view(out.buf, 0, out.used) {
+        Some(v) => v,
+        None => return Err(MarkdownPoolFull),
+    }
+    match Str::from_bytes(mut p, view) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(MarkdownPoolFull),
+    }
+}
+
+// ============================================================================
+// Built-in unit tests
+// ============================================================================
+@test
+fn markdown_commonmark_blocks_and_inlines() {
+    pool p = StackPool::fixed(131072)
+    let md = "# Hello *World*\n\nSubhead\n-------\n\nA **bold** and `code` [link][ref] with ![img](https://example.com/a.png \"pic\") and <https://trout.dev>.\n\n> Quoted line\n\n- one\n- two\n\n1. first\n2. second\n\n```rust\nlet x = 1 < 2;\n```\n\n---\n\n[ref]: https://example.org \"Example\"\n"
+    let doc = match parse(mut p, md) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let html = match to_html(mut p, doc) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(str::contains(html, "<h1>Hello <em>World</em></h1>\n"))
+    assert(str::contains(html, "<h2>Subhead</h2>\n"))
+    assert(str::contains(html, "<strong>bold</strong>"))
+    assert(str::contains(html, "<code>code</code>"))
+    assert(str::contains(html, "<a href=\"https://example.org\" title=\"Example\">link</a>"))
+    assert(str::contains(html, "<img src=\"https://example.com/a.png\" alt=\"img\" title=\"pic\" />"))
+    assert(str::contains(html, "<a href=\"https://trout.dev\">https://trout.dev</a>"))
+    assert(str::contains(html, "<blockquote>\n<p>Quoted line</p>\n</blockquote>\n"))
+    assert(str::contains(html, "<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n"))
+    assert(str::contains(html, "<ol>\n<li>first</li>\n<li>second</li>\n</ol>\n"))
+    assert(str::contains(html, "<pre><code class=\"language-rust\">let x = 1 &lt; 2;\n</code></pre>\n"))
+    assert(str::contains(html, "<hr />\n"))
+    let plain = match to_plain_text(mut p, doc) {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(str::contains(plain, "Hello World\n"))
+    assert(str::contains(plain, "Quoted line\n"))
+}
+
+@test
+fn markdown_gfm_tables_strikethrough_tasklists_and_autolinks() {
+    pool p = StackPool::fixed(131072)
+    let md = "| Name | Score |\n| :--- | ---: |\n| ~~old~~ **new** | 42 |\n\n- [x] Done\n- [ ] Todo\n\nVisit www.example.com and https://trout.dev/docs.\n"
+    let doc = match parse_with(mut p, md, gfm_options()) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let html = match to_html(mut p, doc) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(str::contains(html, "<table>\n<thead>\n<tr>\n<th align=\"left\">Name</th>\n<th align=\"right\">Score</th>\n</tr>\n</thead>\n"))
+    assert(str::contains(html, "<td align=\"left\"><del>old</del> <strong>new</strong></td>\n"))
+    assert(str::contains(html, "<td align=\"right\">42</td>\n"))
+    assert(str::contains(html, "<input checked=\"\" disabled=\"\" type=\"checkbox\" /> Done"))
+    assert(str::contains(html, "<input disabled=\"\" type=\"checkbox\" /> Todo"))
+    assert(str::contains(html, "<a href=\"http://www.example.com\">www.example.com</a>"))
+    assert(str::contains(html, "<a href=\"https://trout.dev/docs\">https://trout.dev/docs</a>"))
+}
+
+@test
+fn markdown_safe_html_xss_neutralization_and_pool_full() {
+    pool p = StackPool::fixed(65536)
+    let xss = "<script>alert(1)</script>\n\nInline <b>raw</b> [click](javascript:alert(1)) [vb](VbScRiPt:msg) [data](data:text/html,<script>) [ok](https://safe.test)\n"
+    let doc = match parse(mut p, xss) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Safe-by-default escapes raw HTML and neutralizes dangerous URL schemes
+    let safe = match to_html(mut p, doc) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(str::contains(safe, "&lt;script&gt;alert(1)&lt;/script&gt;"))
+    assert(str::contains(safe, "&lt;b&gt;raw&lt;/b&gt;"))
+    assert(str::find(safe, "javascript:") < 0)
+    assert(str::find(safe, "VbScRiPt:") < 0)
+    assert(str::find(safe, "data:text/html") < 0)
+    assert(str::contains(safe, "<a href=\"\">click</a>"))
+    assert(str::contains(safe, "<a href=\"https://safe.test\">ok</a>"))
+    // Explicit safe_html: false permits raw HTML
+    let mut unsafe_opts = html_options()
+    unsafe_opts.safe_html = false
+    let raw = match to_html_with(mut p, doc, unsafe_opts) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(str::contains(raw, "<script>alert(1)</script>"))
+    // PoolFull handled cleanly
+    pool tiny = StackPool::fixed(32)
+    assert(match parse(mut tiny, "# A heading\n\nWith some paragraph text.") {
+        Err(MarkdownPoolFull) => true,
+        _ => false,
+    })
+}

@@ -1,0 +1,2923 @@
+// XML 1.0 (Fifth Edition) and Namespaces in XML 1.0.
+// Provides a zero-allocation pull reader (`XmlReader`), a caller-pool-backed
+// flat arena DOM (`XmlDocument @p`), and a tag-balanced serializer (`XmlWriter`).
+// DTDs, external entities (XXE), and entity expansion ("billion laughs") are
+// unconditionally rejected by construction.
+use std::bytes
+
+use std::str
+
+use std::text
+
+const XML_NS_URI: Str = "http://www.w3.org/XML/1998/namespace"
+
+const XMLNS_NS_URI: Str = "http://www.w3.org/2000/xmlns/"
+
+/// Errors returned by XML reading, parsing, entity decoding, and writing.
+pub enum XmlError {
+    EmptyInput,
+    UnexpectedEof,
+    InvalidSyntax,
+    InvalidChar,
+    InvalidName,
+    InvalidDecl,
+    InvalidEntity,
+    InvalidAttribute,
+    DuplicateAttribute,
+    MismatchedTag,
+    UnclosedTag,
+    UnexpectedEndTag,
+    MultipleRoots,
+    MissingRoot,
+    InvalidComment,
+    InvalidCData,
+    InvalidProcessingInstruction,
+    DtdNotAllowed,
+    InvalidNamespace,
+    UnboundPrefix,
+    MaxDepthExceeded,
+    MaxAttributesExceeded,
+    MaxNodesExceeded,
+    InvalidWriterState,
+    XmlPoolFull,
+}
+
+/// Configurable security and parsing bounds for `XmlReader` and `parse_with`.
+pub struct XmlOptions {
+    pub max_depth: i64,
+    pub max_attributes: i64,
+    pub max_nodes: i64,
+    pub namespaces: bool,
+    pub preserve_whitespace: bool,
+}
+
+/// Returns default hardened XML parsing options (max depth 128, max 128
+/// attributes per element, max 65,536 arena nodes, Namespaces 1.0 enabled).
+pub fn options() -> XmlOptions {
+    XmlOptions { max_depth: 128, max_attributes: 128, max_nodes: 65536, namespaces: true, preserve_whitespace: true }
+}
+
+/// Parsed XML declaration (`<?xml version="1.0" ...?>`).
+pub struct XmlDecl {
+    pub version: Str,
+    pub encoding: Option[Str],
+    pub standalone: Option[bool],
+}
+
+/// A raw attribute yielded by `AttrIter` during zero-allocation pull reading.
+pub struct XmlAttr {
+    pub name: Str,
+    pub raw_value: Str,
+}
+
+/// Start or empty element payload yielded by `XmlReader`.
+pub struct StartTag {
+    pub name: Str,
+    pub raw_attrs: Str,
+}
+
+/// Processing instruction payload yielded by `XmlReader`.
+pub struct PiEvent {
+    pub target: Str,
+    pub data: Str,
+}
+
+/// Events yielded by the zero-allocation pull reader `XmlReader`.
+pub enum XmlEvent {
+    Decl(XmlDecl),
+    StartElement(StartTag),
+    EndElement(Str),
+    EmptyElement(StartTag),
+    Text(Str),
+    CData(Str),
+    Comment(Str),
+    ProcessingInstruction(PiEvent),
+}
+
+/// Zero-allocation attribute iterator over a `StartTag`'s raw attribute slice.
+pub struct AttrIter {
+    raw: Str,
+    pos: i64,
+}
+
+/// Stable index handle into a flat pool-backed `XmlDocument` arena.
+pub struct NodeId {
+    pub index: i64,
+}
+
+impl NodeId {
+    pub fn is_valid(self) -> bool {
+        self.index >= 0
+    }
+
+    pub fn eq(self, other: NodeId) -> bool {
+        self.index == other.index
+    }
+}
+
+/// Discriminant for nodes stored in `XmlDocument`.
+pub enum NodeKind {
+    Element,
+    TextNode,
+    CDataNode,
+    CommentNode,
+    PiNode,
+}
+
+/// Decoded and namespace-resolved element attribute stored in `XmlDocument`.
+pub struct Attribute {
+    pub name: Str,
+    pub prefix: Str,
+    pub local_name: Str,
+    pub namespace_uri: Str,
+    pub value: Str,
+}
+
+/// Flat arena node entry in `XmlDocument`.
+pub struct XmlNode {
+    pub kind: NodeKind,
+    pub name: Str,
+    pub prefix: Str,
+    pub local_name: Str,
+    pub namespace_uri: Str,
+    pub text: Str,
+    parent: i64,
+    first_child: i64,
+    last_child: i64,
+    next_sibling: i64,
+    child_start: i64,
+    child_len: i64,
+    attr_start: i64,
+    attr_len: i64,
+}
+
+/// Pool-backed flat arena XML DOM document.
+pub struct XmlDocument @p {
+    decl_val: Option[XmlDecl],
+    root_index: i64,
+    nodes: Slice[XmlNode],
+    child_ids: Slice[NodeId],
+    attributes: Slice[Attribute],
+}
+
+/// Zero-allocation pull/event XML 1.0 reader.
+pub struct XmlReader {
+    src: Str,
+    pos: i64,
+    depth: i64,
+    max_depth: i64,
+    max_attributes: i64,
+    started: bool,
+    saw_root: bool,
+    root_closed: bool,
+}
+
+// ============================================================================
+// XML 1.0 5th Edition character & name validation
+// ============================================================================
+fn is_xml_space(b: i64) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Returns true iff `cp` is a valid XML 1.0 Fifth Edition `Char` production.
+pub fn is_xml_char(cp: i64) -> bool {
+    if cp == 9 || cp == 10 || cp == 13 {
+        return true
+    }
+    if cp >= 32 && cp <= 55295 {
+        return true
+    }
+    if cp >= 57344 && cp <= 65533 {
+        return true
+    }
+    cp >= 65536 && cp <= 1114111
+}
+
+fn is_name_start_char(cp: i64) -> bool {
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95 || cp == 58 {
+        return true
+    }
+    if cp < 128 {
+        return false
+    }
+    if (cp >= 192 && cp <= 214) || (cp >= 216 && cp <= 246) || (cp >= 248 && cp <= 767) {
+        return true
+    }
+    if (cp >= 880 && cp <= 893) || (cp >= 895 && cp <= 8191) {
+        return true
+    }
+    if cp == 8204 || cp == 8205 || (cp >= 8304 && cp <= 8591) {
+        return true
+    }
+    if (cp >= 11264 && cp <= 12271) || (cp >= 12289 && cp <= 55295) {
+        return true
+    }
+    if (cp >= 63744 && cp <= 64975) || (cp >= 65008 && cp <= 65533) {
+        return true
+    }
+    cp >= 65536 && cp <= 983039
+}
+
+fn is_name_char(cp: i64) -> bool {
+    if is_name_start_char(cp) {
+        return true
+    }
+    if cp == 45 || cp == 46 || (cp >= 48 && cp <= 57) || cp == 183 {
+        return true
+    }
+    if cp >= 768 && cp <= 879 {
+        return true
+    }
+    cp == 8255 || cp == 8256
+}
+
+fn hex_val(b: i64) -> i64
+  ens ret >= -1 && ret <= 15
+  ens (ret >= 0) == ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+{
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+fn slice_str(s: Str, lo: i64, hi: i64) -> Str {
+    match core::view(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn starts_with_at(s: Str, pos: i64, needle: Str) -> bool {
+    if pos < 0 || pos + needle.len > s.len {
+        return false
+    }
+    for i in 0..needle.len {
+        if core::octet(s, pos + i) != core::octet(needle, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_xml_ci_3(s: Str) -> bool {
+    if s.len != 3 {
+        return false
+    }
+    let c0 = core::octet(s, 0)
+    let c1 = core::octet(s, 1)
+    let c2 = core::octet(s, 2)
+    (c0 == 120 || c0 == 88) && (c1 == 109 || c1 == 77) && (c2 == 108 || c2 == 76)
+}
+
+fn scan_name(s: Str, start: i64) -> Result[i64, XmlError] {
+    if start >= s.len {
+        return Err(InvalidName)
+    }
+    let first = match str::next_codepoint(s, start) {
+        Some(pair) => pair,
+        None => return Err(InvalidChar),
+    }
+    let (cp0, first_next) = first
+    if !is_name_start_char(cp0) {
+        return Err(InvalidName)
+    }
+    let mut pos = first_next
+    while pos < s.len {
+        let next = match str::next_codepoint(s, pos) {
+            Some(pair) => pair,
+            None => return Err(InvalidChar),
+        }
+        let (cp, next_pos) = next
+        if !is_name_char(cp) {
+            break
+        }
+        pos = next_pos
+    }
+    Ok(pos)
+}
+
+fn is_valid_xml_name(name: Str) -> bool {
+    if name.len == 0 {
+        return false
+    }
+    match scan_name(name, 0) {
+        Ok(end) => end == name.len,
+        Err(_) => false,
+    }
+}
+
+fn validate_qname(name: Str) -> Result[(Str, Str), XmlError] {
+    if name.len == 0 {
+        return Err(InvalidName)
+    }
+    let mut colon = -1
+    for i in 0..name.len {
+        if core::octet(name, i) == 58 {
+            if colon >= 0 {
+                return Err(InvalidNamespace)
+            }
+            colon = i
+        }
+    }
+    if colon < 0 {
+        return Ok(("", name))
+    }
+    if colon == 0 || colon == name.len - 1 {
+        return Err(InvalidNamespace)
+    }
+    let prefix = slice_str(name, 0, colon)
+    let local = slice_str(name, colon + 1, name.len)
+    // Both prefix and local must start with NCNameStartChar (already validated as Name,
+    // and colon is excluded, so check local's first codepoint is a NameStartChar).
+    let local_pair = match str::next_codepoint(local, 0) {
+        Some(pair) => pair,
+        None => return Err(InvalidNamespace),
+    }
+    let (local_first, _end) = local_pair
+    if !is_name_start_char(local_first) {
+        return Err(InvalidNamespace)
+    }
+    Ok((prefix, local))
+}
+
+fn skip_space(s: Str, start: i64) -> i64 {
+    let mut i = start
+    while i < s.len && is_xml_space(core::octet(s, i)) {
+        i += 1
+    }
+    i
+}
+
+fn is_all_xml_space(s: Str) -> bool {
+    for i in 0..s.len {
+        if !is_xml_space(core::octet(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn validate_xml_chars(s: Str) -> Result[bool, XmlError] {
+    let mut i = 0
+    while i < s.len {
+        let pair = match str::next_codepoint(s, i) {
+            Some(v) => v,
+            None => return Err(InvalidChar),
+        }
+        let (cp, next_i) = pair
+        if !is_xml_char(cp) {
+            return Err(InvalidChar)
+        }
+        i = next_i
+    }
+    Ok(true)
+}
+
+// ============================================================================
+// Built-in entity & numeric character reference parsing
+// ============================================================================
+// Parses an entity reference starting at `amp_pos` (where `s[amp_pos] == '&'`).
+// Returns `(decoded_codepoint, end_pos_after_semicolon)`.
+fn parse_entity_ref(s: Str, amp_pos: i64) -> Result[(i64, i64), XmlError] {
+    let mut semi = amp_pos + 1
+    while semi < s.len && core::octet(s, semi) != 59 {
+        let c = core::octet(s, semi)
+        if c == 38 || c == 60 || is_xml_space(c) {
+            return Err(InvalidEntity)
+        }
+        semi += 1
+        if semi - amp_pos > 32 {
+            return Err(InvalidEntity)
+        }
+    }
+    if semi >= s.len || core::octet(s, semi) != 59 {
+        return Err(InvalidEntity)
+    }
+    let body = slice_str(s, amp_pos + 1, semi)
+    if body.len == 0 {
+        return Err(InvalidEntity)
+    }
+    if core::octet(body, 0) == 35 {
+        // Numeric character reference: &#DEC; or &#xHEX;
+        if body.len < 2 {
+            return Err(InvalidEntity)
+        }
+        let mut cp: i64 = 0
+        if core::octet(body, 1) == 120 {
+            // Hexadecimal: &#x...;
+            if body.len < 3 {
+                return Err(InvalidEntity)
+            }
+            for i in 2..body.len {
+                let d = hex_val(core::octet(body, i))
+                if d < 0 {
+                    return Err(InvalidEntity)
+                }
+                cp = cp * 16 + d
+                if cp > 1114111 {
+                    return Err(InvalidEntity)
+                }
+            }
+        } else {
+            for i in 1..body.len {
+                let b = core::octet(body, i)
+                if b < 48 || b > 57 {
+                    return Err(InvalidEntity)
+                }
+                cp = cp * 10 + (b - 48)
+                if cp > 1114111 {
+                    return Err(InvalidEntity)
+                }
+            }
+        }
+        if !is_xml_char(cp) {
+            return Err(InvalidEntity)
+        }
+        return Ok((cp, semi + 1))
+    }
+    if body.eq("amp") {
+        return Ok((38, semi + 1))
+    }
+    if body.eq("lt") {
+        return Ok((60, semi + 1))
+    }
+    if body.eq("gt") {
+        return Ok((62, semi + 1))
+    }
+    if body.eq("quot") {
+        return Ok((34, semi + 1))
+    }
+    if body.eq("apos") {
+        return Ok((39, semi + 1))
+    }
+    Err(InvalidEntity)
+}
+
+fn utf8_width(cp: i64) -> i64 {
+    if cp < 128 {
+        1
+    } else if cp < 2048 {
+        2
+    } else if cp < 65536 {
+        3
+    } else {
+        4
+    }
+}
+
+fn unescape_measure(raw: Str, is_attr: bool) -> Result[(i64, bool), XmlError] {
+    let mut out_len = 0
+    let mut needs_decode = false
+    let mut i = 0
+    while i < raw.len {
+        let b = core::octet(raw, i)
+        if b == 38 {
+            let (cp, next_i) = parse_entity_ref(raw, i)?
+            out_len += utf8_width(cp)
+            needs_decode = true
+            i = next_i
+        } else if b == 13 {
+            needs_decode = true
+            out_len += 1
+            if i + 1 < raw.len && core::octet(raw, i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if is_attr && (b == 9 || b == 10) {
+            needs_decode = true
+            out_len += 1
+            i += 1
+        } else if b < 128 {
+            if !is_xml_char(b) {
+                return Err(InvalidChar)
+            }
+            out_len += 1
+            i += 1
+        } else {
+            let pair = match str::next_codepoint(raw, i) {
+                Some(v) => v,
+                None => return Err(InvalidChar),
+            }
+            let (cp, next_i) = pair
+            if !is_xml_char(cp) {
+                return Err(InvalidChar)
+            }
+            out_len += next_i - i
+            i = next_i
+        }
+    }
+    Ok((out_len, needs_decode))
+}
+
+fn decode_text_internal(mut p: @stack, raw: Str, is_attr: bool) -> Result[Str, XmlError] @p ! Alloc(p) {
+    let (out_len, needs_decode) = unescape_measure(raw, is_attr)?
+    if !needs_decode {
+        return copy_str(mut p, raw)
+    }
+    let mut buf = match Bytes::try_alloc(mut p, out_len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    let mut i = 0
+    let mut out = 0
+    while i < raw.len {
+        let b = core::octet(raw, i)
+        if b == 38 {
+            let (cp, next_i) = parse_entity_ref(raw, i)?
+            let ch = match text::char_from_u32(cp as u32) {
+                Some(c) => c,
+                None => return Err(InvalidEntity),
+            }
+            let wrote = match text::encode_utf8(ch, mut buf, out) {
+                Some(n) => n,
+                None => return Err(XmlPoolFull),
+            }
+            out += wrote
+            i = next_i
+        } else if b == 13 {
+            buf[out] = if is_attr {
+                32 as u8
+            } else {
+                10 as u8
+            }
+            out += 1
+            if i + 1 < raw.len && core::octet(raw, i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if is_attr && (b == 9 || b == 10) {
+            buf[out] = 32 as u8
+            out += 1
+            i += 1
+        } else {
+            buf[out] = b as u8
+            out += 1
+            i += 1
+        }
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidChar),
+    }
+}
+
+/// Decodes built-in XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
+/// `&#...;`, `&#x...;`) and normalizes `\r\n` / `\r` line endings to `\n`.
+pub fn unescape(mut p: @stack, raw: Str) -> Result[Str, XmlError] @p ! Alloc(p) {
+    decode_text_internal(mut p, raw, false)
+}
+
+/// Decodes built-in XML entities in an attribute value and applies XML 1.0
+/// Section 3.3.3 whitespace normalization.
+pub fn unescape_attr(mut p: @stack, raw: Str) -> Result[Str, XmlError] @p ! Alloc(p) {
+    decode_text_internal(mut p, raw, true)
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, XmlError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut b = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    for i in 0..s.len {
+        b[i] = core::octet(s, i) as u8
+    }
+    match Bytes::into_str(move b) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(InvalidChar),
+    }
+}
+
+fn normalize_newlines_copy(mut p: @stack, raw: Str) -> Result[Str, XmlError] @p ! Alloc(p) {
+    let mut out_len = 0
+    let mut i = 0
+    while i < raw.len {
+        let b = core::octet(raw, i)
+        if b == 13 {
+            out_len += 1
+            if i + 1 < raw.len && core::octet(raw, i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out_len += 1
+            i += 1
+        }
+    }
+    if out_len == 0 {
+        return Ok("")
+    }
+    let mut buf = match Bytes::try_alloc(mut p, out_len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    i = 0
+    let mut out = 0
+    while i < raw.len {
+        let b = core::octet(raw, i)
+        if b == 13 {
+            buf[out] = 10 as u8
+            out += 1
+            if i + 1 < raw.len && core::octet(raw, i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            buf[out] = b as u8
+            out += 1
+            i += 1
+        }
+    }
+    match Bytes::into_str_prefix(move buf, out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidChar),
+    }
+}
+
+// ============================================================================
+// Attribute iteration & validation (zero-allocation)
+// ============================================================================
+impl StartTag {
+    /// Returns a zero-allocation iterator over the attributes of this element.
+    pub fn attrs(self) -> AttrIter {
+        AttrIter { raw: self.raw_attrs, pos: 0 }
+    }
+}
+
+impl AttrIter {
+    /// Yields the next raw attribute `(name, raw_value)` or `None` at the end.
+    pub fn next(mut self) -> Result[Option[XmlAttr], XmlError] {
+        let p = skip_space(self.raw, self.pos)
+        if p >= self.raw.len {
+            self.pos = p
+            return Ok(None)
+        }
+        // If not at offset 0 of raw_attrs, there must have been whitespace before this attr.
+        if self.pos > 0 && p == self.pos {
+            return Err(InvalidAttribute)
+        }
+        let name_end = scan_name(self.raw, p)?
+        let name = slice_str(self.raw, p, name_end)
+        let after_name = skip_space(self.raw, name_end)
+        if after_name >= self.raw.len || core::octet(self.raw, after_name) != 61 {
+            return Err(InvalidAttribute)
+        }
+        let val_quote_pos = skip_space(self.raw, after_name + 1)
+        if val_quote_pos >= self.raw.len {
+            return Err(InvalidAttribute)
+        }
+        let quote = core::octet(self.raw, val_quote_pos)
+        if quote != 34 && quote != 39 {
+            return Err(InvalidAttribute)
+        }
+        let val_start = val_quote_pos + 1
+        let mut i = val_start
+        while i < self.raw.len {
+            let c = core::octet(self.raw, i)
+            if c == quote {
+                let raw_val = slice_str(self.raw, val_start, i)
+                self.pos = i + 1
+                return Ok(Some(XmlAttr { name: name, raw_value: raw_val }))
+            }
+            if c == 60 {
+                return Err(InvalidAttribute)
+            }
+            if c == 38 {
+                let (_cp, next_i) = parse_entity_ref(self.raw, i)?
+                i = next_i
+            } else if c < 128 {
+                if !is_xml_char(c) {
+                    return Err(InvalidChar)
+                }
+                i += 1
+            } else {
+                let pair = match str::next_codepoint(self.raw, i) {
+                    Some(v) => v,
+                    None => return Err(InvalidChar),
+                }
+                let (cp, next_i) = pair
+                if !is_xml_char(cp) {
+                    return Err(InvalidChar)
+                }
+                i = next_i
+            }
+        }
+        Err(UnexpectedEof)
+    }
+
+    /// Counts attributes in this tag.
+    pub fn count(self) -> Result[i64, XmlError] {
+        let mut it = self
+        let mut n = 0
+        while true {
+            match it.next()? {
+                Some(_) => {
+                    n += 1
+                },
+                None => return Ok(n),
+            }
+        }
+        Ok(n)
+    }
+
+    /// Finds the first attribute matching `name` and returns its raw value.
+    pub fn find(self, name: Str) -> Result[Option[Str], XmlError] {
+        let mut it = self
+        while true {
+            match it.next()? {
+                Some(a) => {
+                    if a.name.eq(name) {
+                        return Ok(Some(a.raw_value))
+                    }
+                },
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn validate_raw_attrs(raw_attrs: Str, max_attributes: i64) -> Result[i64, XmlError] {
+    let mut it = AttrIter { raw: raw_attrs, pos: 0 }
+    let mut count = 0
+    while true {
+        let attr = match it.next()? {
+            Some(a) => a,
+            None => break,
+        }
+        count += 1
+        if count > max_attributes {
+            return Err(MaxAttributesExceeded)
+        }
+        // Check for duplicate literal attribute names against earlier attributes.
+        let mut prev = AttrIter { raw: raw_attrs, pos: 0 }
+        let mut seen = 0
+        while seen < count - 1 {
+            match prev.next()? {
+                Some(p_attr) => {
+                    if p_attr.name.eq(attr.name) {
+                        return Err(DuplicateAttribute)
+                    }
+                },
+                None => break,
+            }
+            seen += 1
+        }
+    }
+    Ok(count)
+}
+
+// ============================================================================
+// XML Declaration parser (`<?xml version="1.0" ...?>`)
+// ============================================================================
+fn is_enc_start(b: i64) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_enc_char(b: i64) -> bool {
+    is_enc_start(b) || (b >= 48 && b <= 57) || b == 46 || b == 95 || b == 45
+}
+
+fn is_valid_encoding_name(s: Str) -> bool {
+    if s.len == 0 || !is_enc_start(core::octet(s, 0)) {
+        return false
+    }
+    for i in 1..s.len {
+        if !is_enc_char(core::octet(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_decl_attr(body: Str, pos: i64, expected_name: Str) -> Result[(Str, i64), XmlError] {
+    let p = skip_space(body, pos)
+    if p == pos {
+        return Err(InvalidDecl)
+    }
+    if !starts_with_at(body, p, expected_name) {
+        return Err(InvalidDecl)
+    }
+    let after_name = skip_space(body, p + expected_name.len)
+    if after_name >= body.len || core::octet(body, after_name) != 61 {
+        return Err(InvalidDecl)
+    }
+    let qpos = skip_space(body, after_name + 1)
+    if qpos >= body.len {
+        return Err(InvalidDecl)
+    }
+    let q = core::octet(body, qpos)
+    if q != 34 && q != 39 {
+        return Err(InvalidDecl)
+    }
+    let mut i = qpos + 1
+    while i < body.len && core::octet(body, i) != q {
+        i += 1
+    }
+    if i >= body.len {
+        return Err(InvalidDecl)
+    }
+    Ok((slice_str(body, qpos + 1, i), i + 1))
+}
+
+fn parse_xml_decl(body: Str) -> Result[XmlDecl, XmlError] {
+    // Must start with whitespace followed by version="1.x"
+    let (ver, pos0) = parse_decl_attr(body, 0, "version")?
+    let mut pos = pos0
+    if ver.len < 3 || core::octet(ver, 0) != 49 || core::octet(ver, 1) != 46 {
+        return Err(InvalidDecl)
+    }
+    for i in 2..ver.len {
+        let d = core::octet(ver, i)
+        if d < 48 || d > 57 {
+            return Err(InvalidDecl)
+        }
+    }
+    let mut enc: Option[Str] = None
+    let mut standalone: Option[bool] = None
+    let p1 = skip_space(body, pos)
+    if p1 < body.len && starts_with_at(body, p1, "encoding") {
+        let (e, next_p) = parse_decl_attr(body, pos, "encoding")?
+        if !is_valid_encoding_name(e) {
+            return Err(InvalidDecl)
+        }
+        enc = Some(e)
+        pos = next_p
+    }
+    let p2 = skip_space(body, pos)
+    if p2 < body.len && starts_with_at(body, p2, "standalone") {
+        let (st, next_p) = parse_decl_attr(body, pos, "standalone")?
+        if st.eq("yes") {
+            standalone = Some(true)
+        } else if st.eq("no") {
+            standalone = Some(false)
+        } else {
+            return Err(InvalidDecl)
+        }
+        pos = next_p
+    }
+    let end = skip_space(body, pos)
+    if end != body.len {
+        return Err(InvalidDecl)
+    }
+    Ok(XmlDecl { version: ver, encoding: enc, standalone: standalone })
+}
+
+// ============================================================================
+// Zero-allocation XmlReader implementation
+// ============================================================================
+/// Creates a zero-allocation pull reader with default hardened options.
+pub fn reader(input: Str) -> XmlReader {
+    reader_with(input, options())
+}
+
+/// Creates a zero-allocation pull reader with custom options.
+pub fn reader_with(input: Str, opts: XmlOptions) -> XmlReader {
+    let start = if input.len >= 3 && core::octet(input, 0) == 239 && core::octet(input, 1) == 187 && core::octet(input, 2) == 191 {
+        3
+    } else {
+        0
+    }
+    let max_d = if opts.max_depth < 1 {
+        1
+    } else {
+        opts.max_depth
+    }
+    let max_a = if opts.max_attributes < 0 {
+        0
+    } else {
+        opts.max_attributes
+    }
+    XmlReader { src: input, pos: start, depth: 0, max_depth: max_d, max_attributes: max_a, started: false, saw_root: false, root_closed: false }
+}
+
+impl XmlReader {
+    /// Returns the current byte offset into the input string.
+    pub fn pos(self) -> i64 {
+        self.pos
+    }
+
+    /// Returns the current open element nesting depth.
+    pub fn depth(self) -> i64 {
+        self.depth
+    }
+
+    /// Advances the pull reader and yields the next `XmlEvent`, or `None` at EOF.
+    pub fn next(mut self) -> Result[Option[XmlEvent], XmlError] {
+        let s = self.src
+        if self.pos >= s.len {
+            if self.depth > 0 {
+                return Err(UnclosedTag)
+            }
+            return Ok(None)
+        }
+        let at_start = !self.started
+        self.started = true
+        let c = core::octet(s, self.pos)
+        if c != 60 {
+            // Character data up to next '<' or EOF.
+            let start = self.pos
+            let mut i = start
+            while i < s.len {
+                let b = core::octet(s, i)
+                if b == 60 {
+                    break
+                }
+                if b == 93 && i + 2 < s.len && core::octet(s, i + 1) == 93 && core::octet(s, i + 2) == 62 {
+                    return Err(InvalidSyntax)
+                }
+                if b == 38 {
+                    let (_cp, next_i) = parse_entity_ref(s, i)?
+                    i = next_i
+                } else if b < 128 {
+                    if !is_xml_char(b) {
+                        return Err(InvalidChar)
+                    }
+                    i += 1
+                } else {
+                    let pair = match str::next_codepoint(s, i) {
+                        Some(v) => v,
+                        None => return Err(InvalidChar),
+                    }
+                    let (cp, next_i) = pair
+                    if !is_xml_char(cp) {
+                        return Err(InvalidChar)
+                    }
+                    i = next_i
+                }
+            }
+            self.pos = i
+            let chunk = slice_str(s, start, i)
+            if self.depth == 0 {
+                if !is_all_xml_space(chunk) {
+                    return Err(InvalidSyntax)
+                }
+                return self.next()
+            }
+            return Ok(Some(Text(chunk)))
+        }
+        // Starts with '<'
+        if self.pos + 1 >= s.len {
+            return Err(UnexpectedEof)
+        }
+        let next_b = core::octet(s, self.pos + 1)
+        // 1. Processing Instruction or XML Declaration: <? ... ?>
+        if next_b == 63 {
+            let target_start = self.pos + 2
+            let target_end = scan_name(s, target_start)?
+            let target = slice_str(s, target_start, target_end)
+            let mut close = target_end
+            while close + 1 < s.len {
+                if core::octet(s, close) == 63 && core::octet(s, close + 1) == 62 {
+                    break
+                }
+                close += 1
+            }
+            if close + 1 >= s.len || core::octet(s, close) != 63 || core::octet(s, close + 1) != 62 {
+                return Err(UnexpectedEof)
+            }
+            let raw_body = slice_str(s, target_end, close)
+            let _ = validate_xml_chars(raw_body)?
+            self.pos = close + 2
+            if is_xml_ci_3(target) {
+                if !at_start || !target.eq("xml") {
+                    return Err(InvalidProcessingInstruction)
+                }
+                let decl = parse_xml_decl(raw_body)?
+                return Ok(Some(Decl(decl)))
+            }
+            if raw_body.len > 0 && !is_xml_space(core::octet(raw_body, 0)) {
+                return Err(InvalidProcessingInstruction)
+            }
+            let data_start = skip_space(raw_body, 0)
+            let data = slice_str(raw_body, data_start, raw_body.len)
+            return Ok(Some(ProcessingInstruction(PiEvent { target: target, data: data })))
+        }
+        // 2. Comment, CDATA, or forbidden DTD/ENTITY declaration: <! ... >
+        if next_b == 33 {
+            // Comment: <!-- ... -->
+            if starts_with_at(s, self.pos, "<!--") {
+                let body_start = self.pos + 4
+                let mut i = body_start
+                while i + 2 < s.len {
+                    if core::octet(s, i) == 45 && core::octet(s, i + 1) == 45 {
+                        if core::octet(s, i + 2) == 62 {
+                            let body = slice_str(s, body_start, i)
+                            let _ = validate_xml_chars(body)?
+                            self.pos = i + 3
+                            return Ok(Some(Comment(body)))
+                        }
+                        return Err(InvalidComment)
+                    }
+                    i += 1
+                }
+                return Err(UnexpectedEof)
+            }
+            // CDATA: <![CDATA[ ... ]]>
+            if starts_with_at(s, self.pos, "<![CDATA[") {
+                if self.depth == 0 {
+                    return Err(InvalidCData)
+                }
+                let body_start = self.pos + 9
+                let mut i = body_start
+                while i + 2 < s.len {
+                    if core::octet(s, i) == 93 && core::octet(s, i + 1) == 93 && core::octet(s, i + 2) == 62 {
+                        let body = slice_str(s, body_start, i)
+                        let _ = validate_xml_chars(body)?
+                        self.pos = i + 3
+                        return Ok(Some(CData(body)))
+                    }
+                    i += 1
+                }
+                return Err(UnexpectedEof)
+            }
+            return Err(DtdNotAllowed)
+        }
+        // 3. End tag: </Name S?>
+        if next_b == 47 {
+            if self.depth <= 0 {
+                return Err(UnexpectedEndTag)
+            }
+            let name_start = self.pos + 2
+            let name_end = scan_name(s, name_start)?
+            let name = slice_str(s, name_start, name_end)
+            let close = skip_space(s, name_end)
+            if close >= s.len || core::octet(s, close) != 62 {
+                return Err(InvalidSyntax)
+            }
+            self.pos = close + 1
+            self.depth -= 1
+            if self.depth == 0 {
+                self.root_closed = true
+            }
+            return Ok(Some(EndElement(name)))
+        }
+        // 4. Start or Empty tag: <Name ...> or <Name .../>
+        if self.depth == 0 && self.root_closed {
+            return Err(MultipleRoots)
+        }
+        if self.depth + 1 > self.max_depth {
+            return Err(MaxDepthExceeded)
+        }
+        let name_start = self.pos + 1
+        let name_end = scan_name(s, name_start)?
+        let name = slice_str(s, name_start, name_end)
+        // Scan until unquoted '>' or '/>'
+        let mut i = name_end
+        let mut in_quote = 0
+        while i < s.len {
+            let b = core::octet(s, i)
+            if in_quote != 0 {
+                if b == in_quote {
+                    in_quote = 0
+                } else if b == 60 {
+                    return Err(InvalidAttribute)
+                }
+                i += 1
+            } else {
+                if b == 34 || b == 39 {
+                    in_quote = b
+                    i += 1
+                } else if b == 62 {
+                    break
+                } else if b == 47 && i + 1 < s.len && core::octet(s, i + 1) == 62 {
+                    break
+                } else if b == 60 {
+                    return Err(InvalidSyntax)
+                } else {
+                    i += 1
+                }
+            }
+        }
+        if in_quote != 0 || i >= s.len {
+            return Err(UnexpectedEof)
+        }
+        let is_empty = core::octet(s, i) == 47
+        let raw_attrs_full = slice_str(s, name_end, i)
+        // If there are attributes, there must be leading whitespace after the tag name.
+        if raw_attrs_full.len > 0 && !is_xml_space(core::octet(raw_attrs_full, 0)) {
+            return Err(InvalidSyntax)
+        }
+        let attr_start = skip_space(raw_attrs_full, 0)
+        let raw_attrs = slice_str(raw_attrs_full, attr_start, raw_attrs_full.len)
+        let _ = validate_raw_attrs(raw_attrs, self.max_attributes)?
+        self.pos = if is_empty {
+            i + 2
+        } else {
+            i + 1
+        }
+        if self.depth == 0 {
+            self.saw_root = true
+            if is_empty {
+                self.root_closed = true
+            }
+        }
+        let tag = StartTag { name: name, raw_attrs: raw_attrs }
+        if is_empty {
+            Ok(Some(EmptyElement(tag)))
+        } else {
+            self.depth += 1
+            Ok(Some(StartElement(tag)))
+        }
+    }
+}
+
+// ============================================================================
+// Pool-backed Flat Arena XmlDocument Builder & Namespaces 1.0 Resolution
+// ============================================================================
+struct OpenElem {
+    node_idx: i64,
+    name: Str,
+    ns_mark: i64,
+}
+
+struct NsBinding {
+    prefix: Str,
+    uri: Str,
+}
+
+fn empty_node() -> XmlNode {
+    XmlNode { kind: Element, name: "", prefix: "", local_name: "", namespace_uri: "", text: "", parent: -1, first_child: -1, last_child: -1, next_sibling: -1, child_start: 0, child_len: 0, attr_start: 0, attr_len: 0 }
+}
+
+fn empty_attr() -> Attribute {
+    Attribute { name: "", prefix: "", local_name: "", namespace_uri: "", value: "" }
+}
+
+fn resolve_ns(ns_stack: Slice[NsBinding], ns_len: i64, prefix: Str, is_attr: bool) -> Result[Str, XmlError] {
+    if prefix.len == 0 {
+        if is_attr {
+            return Ok("")
+        }
+        let mut i = ns_len - 1
+        while i >= 0 {
+            match core::get(ns_stack, i) {
+                Some(b) => {
+                    if b.prefix.len == 0 {
+                        return Ok(b.uri)
+                    }
+                },
+                None => {
+                },
+            }
+            i -= 1
+        }
+        return Ok("")
+    }
+    if prefix.eq("xml") {
+        return Ok(XML_NS_URI)
+    }
+    if prefix.eq("xmlns") {
+        return Ok(XMLNS_NS_URI)
+    }
+    let mut i = ns_len - 1
+    while i >= 0 {
+        match core::get(ns_stack, i) {
+            Some(b) => {
+                if b.prefix.eq(prefix) {
+                    return Ok(b.uri)
+                }
+            },
+            None => {
+            },
+        }
+        i -= 1
+    }
+    Err(UnboundPrefix)
+}
+
+fn link_child(mut nodes: Slice[XmlNode], parent_idx: i64, child_idx: i64) {
+    if child_idx < 0 || child_idx >= nodes.len {
+        return
+    }
+    let mut c = nodes[child_idx]
+    c.parent = parent_idx
+    nodes[child_idx] = c
+    if parent_idx < 0 || parent_idx >= nodes.len {
+        return
+    }
+    let mut p = nodes[parent_idx]
+    if p.last_child < 0 {
+        p.first_child = child_idx
+    } else if p.last_child < nodes.len {
+        let mut prev = nodes[p.last_child]
+        prev.next_sibling = child_idx
+        nodes[p.last_child] = prev
+    }
+    p.last_child = child_idx
+    p.child_len += 1
+    nodes[parent_idx] = p
+}
+
+/// Parses an XML 1.0 + Namespaces 1.0 document into a caller-pool-backed flat arena.
+pub fn parse(mut p: @stack, input: Str) -> Result[XmlDocument, XmlError] @p ! Alloc(p) {
+    parse_with(mut p, input, options())
+}
+
+/// Parses an XML document with custom security/resource options into a flat arena.
+pub fn parse_with(mut p: @stack, input: Str, opts: XmlOptions) -> Result[XmlDocument, XmlError] @p ! Alloc(p) {
+    if input.len == 0 {
+        return Err(EmptyInput)
+    }
+    let max_nodes = if opts.max_nodes < 1 {
+        1
+    } else {
+        opts.max_nodes
+    }
+    // Pass 1: zero-allocation scan to validate syntax/limits and compute exact arena sizes.
+    let mut r1 = reader_with(input, opts)
+    let mut total_nodes = 0
+    let mut total_attrs = 0
+    let mut total_ns_decls = 0
+    let mut max_seen_depth = 0
+    let mut saw_root = false
+    while true {
+        let next_ev = match r1.next() {
+            Ok(v) => v,
+            Err(err) => {
+                match err {
+                    UnclosedTag => break,
+                    _ => return Err(err),
+                }
+            },
+        }
+        match next_ev {
+            None => break,
+            Some(ev) => {
+                match ev {
+                    Decl(_) => {
+                    },
+                    StartElement(tag) => {
+                        total_nodes += 1
+                        if total_nodes > max_nodes {
+                            return Err(MaxNodesExceeded)
+                        }
+                        if r1.depth() > max_seen_depth {
+                            max_seen_depth = r1.depth()
+                        }
+                        if r1.depth() == 1 {
+                            saw_root = true
+                        }
+                        let mut it = tag.attrs()
+                        while true {
+                            match it.next()? {
+                                Some(a) => {
+                                    total_attrs += 1
+                                    if a.name.eq("xmlns") || str::starts_with(a.name, "xmlns:") {
+                                        total_ns_decls += 1
+                                    }
+                                },
+                                None => break,
+                            }
+                        }
+                    },
+                    EmptyElement(tag) => {
+                        total_nodes += 1
+                        if total_nodes > max_nodes {
+                            return Err(MaxNodesExceeded)
+                        }
+                        if r1.depth() == 0 {
+                            saw_root = true
+                        }
+                        let mut it = tag.attrs()
+                        while true {
+                            match it.next()? {
+                                Some(a) => {
+                                    total_attrs += 1
+                                    if a.name.eq("xmlns") || str::starts_with(a.name, "xmlns:") {
+                                        total_ns_decls += 1
+                                    }
+                                },
+                                None => break,
+                            }
+                        }
+                    },
+                    EndElement(_) => {
+                    },
+                    Text(t) => {
+                        if opts.preserve_whitespace || !is_all_xml_space(t) {
+                            total_nodes += 1
+                            if total_nodes > max_nodes {
+                                return Err(MaxNodesExceeded)
+                            }
+                        }
+                    },
+                    CData(_) => {
+                        total_nodes += 1
+                        if total_nodes > max_nodes {
+                            return Err(MaxNodesExceeded)
+                        }
+                    },
+                    Comment(_) => {
+                        if r1.depth() > 0 {
+                            total_nodes += 1
+                            if total_nodes > max_nodes {
+                                return Err(MaxNodesExceeded)
+                            }
+                        }
+                    },
+                    ProcessingInstruction(_) => {
+                        if r1.depth() > 0 {
+                            total_nodes += 1
+                            if total_nodes > max_nodes {
+                                return Err(MaxNodesExceeded)
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if !saw_root {
+        return Err(MissingRoot)
+    }
+    // Allocate exact flat arena slices in caller pool.
+    let mut nodes = match p.try_alloc_slice[XmlNode](total_nodes, empty_node()) {
+        Ok(s) => s,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    let mut child_ids = match p.try_alloc_slice[NodeId](total_nodes, NodeId { index: -1 }) {
+        Ok(s) => s,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    let mut attributes = match p.try_alloc_slice[Attribute](total_attrs, empty_attr()) {
+        Ok(s) => s,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    let open_cap = if max_seen_depth < 1 {
+        1
+    } else {
+        max_seen_depth
+    }
+    let mut open_stack = match p.try_alloc_slice[OpenElem](open_cap, OpenElem { node_idx: -1, name: "", ns_mark: 0 }) {
+        Ok(s) => s,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    let ns_cap = total_ns_decls + 1
+    let mut ns_stack = match p.try_alloc_slice[NsBinding](ns_cap, NsBinding { prefix: "", uri: "" }) {
+        Ok(s) => s,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    // Pass 2: populate nodes, decode entities, match start/end tags, and resolve namespaces.
+    let mut r2 = reader_with(input, opts)
+    let mut node_used = 0
+    let mut attr_used = 0
+    let mut open_len = 0
+    let mut ns_len = 0
+    let mut root_idx = -1
+    let mut decl_val: Option[XmlDecl] = None
+    while true {
+        match r2.next()? {
+            None => break,
+            Some(ev) => {
+                match ev {
+                    Decl(d) => {
+                        let ver = copy_str(mut p, d.version)?
+                        let enc = match d.encoding {
+                            Some(e) => Some(copy_str(mut p, e)?),
+                            None => None,
+                        }
+                        decl_val = Some(XmlDecl { version: ver, encoding: enc, standalone: d.standalone })
+                    },
+                    StartElement(tag) => {
+                        let (next_attr_used, next_ns_len) = build_element(mut p, mut nodes, mut attributes, mut ns_stack, ns_len, tag, opts.namespaces, node_used, attr_used)?
+                        let elem_idx = node_used
+                        node_used += 1
+                        attr_used = next_attr_used
+                        let parent_idx = if open_len > 0 {
+                            open_stack[open_len - 1].node_idx
+                        } else {
+                            -1
+                        }
+                        if parent_idx < 0 {
+                            root_idx = elem_idx
+                        } else {
+                            link_child(mut nodes, parent_idx, elem_idx)
+                        }
+                        open_stack[open_len] = OpenElem { node_idx: elem_idx, name: nodes[elem_idx].name, ns_mark: ns_len }
+                        open_len += 1
+                        ns_len = next_ns_len
+                    },
+                    EmptyElement(tag) => {
+                        let (next_attr_used, _ns_len) = build_element(mut p, mut nodes, mut attributes, mut ns_stack, ns_len, tag, opts.namespaces, node_used, attr_used)?
+                        let elem_idx = node_used
+                        node_used += 1
+                        attr_used = next_attr_used
+                        // Empty element scope closes immediately, so ns_len stays unchanged.
+                        let parent_idx = if open_len > 0 {
+                            open_stack[open_len - 1].node_idx
+                        } else {
+                            -1
+                        }
+                        if parent_idx < 0 {
+                            root_idx = elem_idx
+                        } else {
+                            link_child(mut nodes, parent_idx, elem_idx)
+                        }
+                    },
+                    EndElement(end_name) => {
+                        if open_len <= 0 {
+                            return Err(UnexpectedEndTag)
+                        }
+                        let top = open_stack[open_len - 1]
+                        if !top.name.eq(end_name) {
+                            return Err(MismatchedTag)
+                        }
+                        open_len -= 1
+                        ns_len = top.ns_mark
+                    },
+                    Text(raw_t) => {
+                        if opts.preserve_whitespace || !is_all_xml_space(raw_t) {
+                            let decoded = decode_text_internal(mut p, raw_t, false)?
+                            let idx = node_used
+                            node_used += 1
+                            let mut n = empty_node()
+                            n.kind = TextNode
+                            n.text = decoded
+                            nodes[idx] = n
+                            let parent_idx = if open_len > 0 {
+                                open_stack[open_len - 1].node_idx
+                            } else {
+                                -1
+                            }
+                            link_child(mut nodes, parent_idx, idx)
+                        }
+                    },
+                    CData(raw_cd) => {
+                        let copied = normalize_newlines_copy(mut p, raw_cd)?
+                        let idx = node_used
+                        node_used += 1
+                        let mut n = empty_node()
+                        n.kind = CDataNode
+                        n.text = copied
+                        nodes[idx] = n
+                        let parent_idx = if open_len > 0 {
+                            open_stack[open_len - 1].node_idx
+                        } else {
+                            -1
+                        }
+                        link_child(mut nodes, parent_idx, idx)
+                    },
+                    Comment(raw_c) => {
+                        if open_len > 0 {
+                            let copied = normalize_newlines_copy(mut p, raw_c)?
+                            let idx = node_used
+                            node_used += 1
+                            let mut n = empty_node()
+                            n.kind = CommentNode
+                            n.text = copied
+                            nodes[idx] = n
+                            link_child(mut nodes, open_stack[open_len - 1].node_idx, idx)
+                        }
+                    },
+                    ProcessingInstruction(pi) => {
+                        if open_len > 0 {
+                            let target = copy_str(mut p, pi.target)?
+                            let data = normalize_newlines_copy(mut p, pi.data)?
+                            let idx = node_used
+                            node_used += 1
+                            let mut n = empty_node()
+                            n.kind = PiNode
+                            n.name = target
+                            n.text = data
+                            nodes[idx] = n
+                            link_child(mut nodes, open_stack[open_len - 1].node_idx, idx)
+                        }
+                    },
+                }
+            },
+        }
+    }
+    if open_len != 0 {
+        return Err(UnclosedTag)
+    }
+    // Flatten linked child lists into contiguous slices in `child_ids` for O(1) `children(id)`.
+    let mut cid_pos = 0
+    for i in 0..node_used {
+        let mut n = nodes[i]
+        n.child_start = cid_pos
+        let mut cur = n.first_child
+        while cur >= 0 {
+            child_ids[cid_pos] = NodeId { index: cur }
+            cid_pos += 1
+            cur = nodes[cur].next_sibling
+        }
+        nodes[i] = n
+    }
+    Ok(XmlDocument { decl_val: decl_val, root_index: root_idx, nodes: nodes, child_ids: child_ids, attributes: attributes })
+}
+
+fn set_at[T](mut s: Slice[T], idx: i64, val: T) -> bool {
+    if idx < 0 || idx >= s.len {
+        return false
+    }
+    s[idx] = val
+    true
+}
+
+fn resolve_elem_attrs(mut attributes: Slice[Attribute], ns_stack: Slice[NsBinding], ns_len: i64, attr_start: i64, attr_used: i64) -> Result[bool, XmlError] {
+    let mut i = attr_start
+    while i < attr_used {
+        let mut a = match core::get(attributes, i) {
+            Some(v) => v,
+            None => return Err(XmlPoolFull),
+        }
+        if a.name.eq("xmlns") || a.prefix.eq("xmlns") {
+            a.namespace_uri = XMLNS_NS_URI
+        } else {
+            a.namespace_uri = resolve_ns(ns_stack, ns_len, a.prefix, true)?
+        }
+        if !set_at[Attribute](mut attributes, i, a) {
+            return Err(XmlPoolFull)
+        }
+        let mut j = attr_start
+        while j < i {
+            match core::get(attributes, j) {
+                Some(prev) => {
+                    if prev.local_name.eq(a.local_name) && prev.namespace_uri.eq(a.namespace_uri) {
+                        return Err(DuplicateAttribute)
+                    }
+                },
+                None => {
+                },
+            }
+            j += 1
+        }
+        i += 1
+    }
+    Ok(true)
+}
+
+fn build_element(mut p: @stack, mut nodes: Slice[XmlNode], mut attributes: Slice[Attribute], mut ns_stack: Slice[NsBinding], ns_len_in: i64, tag: StartTag, use_ns: bool, elem_idx: i64, attr_start: i64) -> Result[(i64, i64), XmlError] ! Alloc(p) {
+    let mut ns_len = ns_len_in
+    let mut attr_used = attr_start
+    // First pass over element attributes: decode values and register xmlns declarations.
+    let mut it1 = tag.attrs()
+    while true {
+        let raw_a = match it1.next()? {
+            Some(v) => v,
+            None => break,
+        }
+        let a_name = copy_str(mut p, raw_a.name)?
+        let a_val = decode_text_internal(mut p, raw_a.raw_value, true)?
+        let mut a_prefix = ""
+        let mut a_local = a_name
+        if use_ns {
+            let (pr, lc) = validate_qname(a_name)?
+            a_prefix = pr
+            a_local = lc
+            if a_name.eq("xmlns") {
+                if a_val.eq(XML_NS_URI) || a_val.eq(XMLNS_NS_URI) {
+                    return Err(InvalidNamespace)
+                }
+                if !set_at[NsBinding](mut ns_stack, ns_len, NsBinding { prefix: "", uri: a_val }) {
+                    return Err(XmlPoolFull)
+                }
+                ns_len += 1
+            } else if a_prefix.eq("xmlns") {
+                // XML Namespaces 1.0 forbids empty URI for prefixed xmlns:p="" declarations.
+                if a_val.len == 0 {
+                    return Err(InvalidNamespace)
+                }
+                if a_local.eq("xmlns") {
+                    return Err(InvalidNamespace)
+                }
+                if a_local.eq("xml") && !a_val.eq(XML_NS_URI) {
+                    return Err(InvalidNamespace)
+                }
+                if !a_local.eq("xml") && a_val.eq(XML_NS_URI) {
+                    return Err(InvalidNamespace)
+                }
+                if a_val.eq(XMLNS_NS_URI) {
+                    return Err(InvalidNamespace)
+                }
+                if !set_at[NsBinding](mut ns_stack, ns_len, NsBinding { prefix: a_local, uri: a_val }) {
+                    return Err(XmlPoolFull)
+                }
+                ns_len += 1
+            }
+        }
+        if !set_at[Attribute](mut attributes, attr_used, Attribute { name: a_name, prefix: a_prefix, local_name: a_local, namespace_uri: "", value: a_val }) {
+            return Err(XmlPoolFull)
+        }
+        attr_used += 1
+    }
+    // Second pass over element attributes: resolve prefixes and reject duplicate expanded names.
+    if use_ns {
+        let _ = resolve_elem_attrs(mut attributes, ns_stack, ns_len, attr_start, attr_used)?
+    }
+    // Resolve element tag QName and namespace URI.
+    let e_name = copy_str(mut p, tag.name)?
+    let mut e_prefix = ""
+    let mut e_local = e_name
+    let mut e_ns = ""
+    if use_ns {
+        let (pr, lc) = validate_qname(e_name)?
+        if pr.eq("xmlns") {
+            return Err(InvalidNamespace)
+        }
+        e_prefix = pr
+        e_local = lc
+        e_ns = resolve_ns(ns_stack, ns_len, e_prefix, false)?
+    }
+    let mut n = empty_node()
+    n.kind = Element
+    n.name = e_name
+    n.prefix = e_prefix
+    n.local_name = e_local
+    n.namespace_uri = e_ns
+    n.attr_start = attr_start
+    n.attr_len = attr_used - attr_start
+    if !set_at[XmlNode](mut nodes, elem_idx, n) {
+        return Err(XmlPoolFull)
+    }
+    Ok((attr_used, ns_len))
+}
+
+// ============================================================================
+// XmlDocument Traversal API
+// ============================================================================
+impl XmlDocument {
+    /// Returns the parsed XML declaration if one was present.
+    pub fn decl(self) -> Option[XmlDecl] {
+        self.decl_val
+    }
+
+    /// Returns the `NodeId` of the document's root element.
+    pub fn root(self) -> NodeId {
+        NodeId { index: self.root_index }
+    }
+
+    /// Returns total number of nodes stored in the flat arena.
+    pub fn node_count(self) -> i64 {
+        self.nodes.len
+    }
+
+    /// Returns the `XmlNode` at `id`, or `None` if out of bounds.
+    pub fn node(self, id: NodeId) -> Option[XmlNode] {
+        core::get(self.nodes, id.index)
+    }
+
+    /// Returns the `NodeKind` of `id`.
+    pub fn kind(self, id: NodeId) -> Option[NodeKind] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => Some(n.kind),
+            None => None,
+        }
+    }
+
+    /// Returns the parent `NodeId` of `id`, or `None` for the root element.
+    pub fn parent(self, id: NodeId) -> Option[NodeId] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => {
+                if n.parent >= 0 {
+                    Some(NodeId { index: n.parent })
+                } else {
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    /// Returns the qualified tag name of an element node (or PI target).
+    pub fn tag_name(self, id: NodeId) -> Option[Str] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => Some(n.name),
+            None => None,
+        }
+    }
+
+    /// Returns the local name of an element node (without namespace prefix).
+    pub fn local_name(self, id: NodeId) -> Option[Str] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => Some(n.local_name),
+            None => None,
+        }
+    }
+
+    /// Returns the namespace prefix of an element node, or `""` if unprefixed.
+    pub fn prefix(self, id: NodeId) -> Option[Str] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => Some(n.prefix),
+            None => None,
+        }
+    }
+
+    /// Returns the resolved XML Namespace URI of an element node, or `""`.
+    pub fn namespace_uri(self, id: NodeId) -> Option[Str] {
+        match core::get(self.nodes, id.index) {
+            Some(n) => Some(n.namespace_uri),
+            None => None,
+        }
+    }
+
+    /// Returns a zero-allocation `Slice[NodeId]` of all direct child nodes of `id`.
+    pub fn children(self, id: NodeId) -> Slice[NodeId] {
+        let n = match core::get(self.nodes, id.index) {
+            Some(v) => v,
+            None => {
+                return match core::view(self.child_ids, 0, 0) {
+                    Some(e) => e,
+                    None => self.child_ids,
+                }
+            },
+        }
+        match core::view(self.child_ids, n.child_start, n.child_start + n.child_len) {
+            Some(v) => v,
+            None => {
+                match core::view(self.child_ids, 0, 0) {
+                    Some(e) => e,
+                    None => self.child_ids,
+                }
+            },
+        }
+    }
+
+    /// Returns the number of direct child nodes of `id`.
+    pub fn child_count(self, id: NodeId) -> i64 {
+        match core::get(self.nodes, id.index) {
+            Some(n) => n.child_len,
+            None => 0,
+        }
+    }
+
+    /// Returns the `index`-th direct child node of `id`.
+    pub fn child_at(self, id: NodeId, index: i64) -> Option[NodeId] {
+        let kids = self.children(id)
+        core::get(kids, index)
+    }
+
+    /// Returns a zero-allocation `Slice[Attribute]` of attributes on element `id`.
+    pub fn attrs(self, id: NodeId) -> Slice[Attribute] {
+        let n = match core::get(self.nodes, id.index) {
+            Some(v) => v,
+            None => {
+                return match core::view(self.attributes, 0, 0) {
+                    Some(e) => e,
+                    None => self.attributes,
+                }
+            },
+        }
+        match core::view(self.attributes, n.attr_start, n.attr_start + n.attr_len) {
+            Some(v) => v,
+            None => {
+                match core::view(self.attributes, 0, 0) {
+                    Some(e) => e,
+                    None => self.attributes,
+                }
+            },
+        }
+    }
+
+    /// Looks up a decoded attribute value by qualified name on element `id`.
+    pub fn attr(self, id: NodeId, name: Str) -> Option[Str] {
+        let list = self.attrs(id)
+        for i in 0..list.len {
+            let a = list[i]
+            if a.name.eq(name) {
+                return Some(a.value)
+            }
+        }
+        None
+    }
+
+    /// Looks up a decoded attribute value by `(namespace_uri, local_name)` on element `id`.
+    pub fn attr_ns(self, id: NodeId, ns_uri: Str, local: Str) -> Option[Str] {
+        let list = self.attrs(id)
+        for i in 0..list.len {
+            let a = list[i]
+            if a.namespace_uri.eq(ns_uri) && a.local_name.eq(local) {
+                return Some(a.value)
+            }
+        }
+        None
+    }
+
+    /// Finds the first direct child element of `id` matching qualified tag `name`.
+    pub fn find_child(self, id: NodeId, name: Str) -> Option[NodeId] {
+        let kids = self.children(id)
+        for i in 0..kids.len {
+            let cid = kids[i]
+            match core::get(self.nodes, cid.index) {
+                Some(n) => {
+                    match n.kind {
+                        Element => {
+                            if n.name.eq(name) {
+                                return Some(cid)
+                            }
+                        },
+                        _ => {
+                        },
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        None
+    }
+
+    /// Finds the first direct child element of `id` matching `(namespace_uri, local_name)`.
+    pub fn find_child_ns(self, id: NodeId, ns_uri: Str, local: Str) -> Option[NodeId] {
+        let kids = self.children(id)
+        for i in 0..kids.len {
+            let cid = kids[i]
+            match core::get(self.nodes, cid.index) {
+                Some(n) => {
+                    match n.kind {
+                        Element => {
+                            if n.namespace_uri.eq(ns_uri) && n.local_name.eq(local) {
+                                return Some(cid)
+                            }
+                        },
+                        _ => {
+                        },
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        None
+    }
+
+    /// Zero-allocation helper returning the node's own text (for Text/CData/Comment/PI)
+    /// or its sole Text/CData child's text if `id` is an element with one text child.
+    pub fn direct_text(self, id: NodeId) -> Option[Str] {
+        let n = match core::get(self.nodes, id.index) {
+            Some(v) => v,
+            None => return None,
+        }
+        match n.kind {
+            TextNode => Some(n.text),
+            CDataNode => Some(n.text),
+            CommentNode => Some(n.text),
+            PiNode => Some(n.text),
+            Element => {
+                if n.child_len == 0 {
+                    return Some("")
+                }
+                if n.child_len == 1 {
+                    let cid = self.child_ids[n.child_start]
+                    match core::get(self.nodes, cid.index) {
+                        Some(cn) => {
+                            match cn.kind {
+                                TextNode => Some(cn.text),
+                                CDataNode => Some(cn.text),
+                                _ => None,
+                            }
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            },
+        }
+    }
+
+    /// Collects and concatenates all descendant `TextNode` and `CDataNode` content
+    /// under `id` into a caller-pool-owned `Str` using iterative tree traversal.
+    pub fn text(self, mut p: @stack, id: NodeId) -> Result[Str, XmlError] @p ! Alloc(p) {
+        let root_n = match core::get(self.nodes, id.index) {
+            Some(v) => v,
+            None => return Ok(""),
+        }
+        match root_n.kind {
+            TextNode => return copy_str(mut p, root_n.text),
+            CDataNode => return copy_str(mut p, root_n.text),
+            CommentNode => return copy_str(mut p, root_n.text),
+            PiNode => return copy_str(mut p, root_n.text),
+            Element => {
+            },
+        }
+        // Pass 1: measure total byte length iteratively using parent/sibling links (O(1) stack).
+        let mut total = 0
+        let mut cur = root_n.first_child
+        while cur >= 0 {
+            let n = self.nodes[cur]
+            match n.kind {
+                TextNode => {
+                    total += n.text.len
+                },
+                CDataNode => {
+                    total += n.text.len
+                },
+                _ => {
+                },
+            }
+            if n.first_child >= 0 {
+                cur = n.first_child
+            } else {
+                while cur >= 0 && cur != id.index {
+                    let sib = self.nodes[cur].next_sibling
+                    if sib >= 0 {
+                        cur = sib
+                        break
+                    }
+                    cur = self.nodes[cur].parent
+                }
+                if cur == id.index {
+                    break
+                }
+            }
+        }
+        if total == 0 {
+            return Ok("")
+        }
+        let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(XmlPoolFull),
+        }
+        let mut out = 0
+        cur = root_n.first_child
+        while cur >= 0 {
+            let n = self.nodes[cur]
+            match n.kind {
+                TextNode => {
+                    for k in 0..n.text.len {
+                        buf[out] = core::octet(n.text, k) as u8
+                        out += 1
+                    }
+                },
+                CDataNode => {
+                    for k in 0..n.text.len {
+                        buf[out] = core::octet(n.text, k) as u8
+                        out += 1
+                    }
+                },
+                _ => {
+                },
+            }
+            if n.first_child >= 0 {
+                cur = n.first_child
+            } else {
+                while cur >= 0 && cur != id.index {
+                    let sib = self.nodes[cur].next_sibling
+                    if sib >= 0 {
+                        cur = sib
+                        break
+                    }
+                    cur = self.nodes[cur].parent
+                }
+                if cur == id.index {
+                    break
+                }
+            }
+        }
+        match Bytes::into_str_prefix(move buf, out) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidChar),
+        }
+    }
+}
+
+// ============================================================================
+// Tag-balanced XmlWriter & Document Serialization
+// ============================================================================
+/// Tag-balanced XML 1.0 writer with text/attribute escaping and optional indentation.
+pub struct XmlWriter @p {
+    buffer: Bytes,
+    used: i64,
+    tag_stack: Slice[Str],
+    inline_stack: Slice[bool],
+    depth: i64,
+    in_open_tag: bool,
+    indent: i64,
+    wrote_any: bool,
+    wrote_root: bool,
+    root_closed: bool,
+}
+
+/// Creates a compact tag-balanced `XmlWriter` with capacity `capacity` bytes.
+pub fn writer(mut p: @stack, capacity: i64) -> Result[XmlWriter, XmlError] @p ! Alloc(p) {
+    writer_with(mut p, capacity, 0, 128)
+}
+
+/// Creates a pretty-printing tag-balanced `XmlWriter` with `indent` spaces per level.
+pub fn writer_indented(mut p: @stack, capacity: i64, indent: i64) -> Result[XmlWriter, XmlError] @p ! Alloc(p) {
+    writer_with(mut p, capacity, indent, 128)
+}
+
+/// Creates a tag-balanced `XmlWriter` with custom indentation and max nesting depth.
+pub fn writer_with(mut p: @stack, capacity: i64, indent: i64, max_depth: i64) -> Result[XmlWriter, XmlError] @p ! Alloc(p) {
+    let cap = if capacity < 0 {
+        0
+    } else {
+        capacity
+    }
+    let md = if max_depth < 1 {
+        1
+    } else {
+        max_depth
+    }
+    let ind = if indent < 0 {
+        0
+    } else {
+        indent
+    }
+    let buf = match Bytes::try_alloc(mut p, cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    let tags = match p.try_alloc_slice[Str](md, "") {
+        Ok(s) => s,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    let inl = match p.try_alloc_slice[bool](md, false) {
+        Ok(s) => s,
+        Err(_) => return Err(XmlPoolFull),
+    }
+    Ok(XmlWriter { buffer: buf, used: 0, tag_stack: tags, inline_stack: inl, depth: 0, in_open_tag: false, indent: ind, wrote_any: false, wrote_root: false, root_closed: false })
+}
+
+impl XmlWriter {
+    pub fn written(self) -> i64
+      ens ret == self.used
+    {
+        self.used
+    }
+
+    pub fn remaining(self) -> i64 {
+        self.buffer.len - self.used
+    }
+
+    pub fn depth(self) -> i64 {
+        self.depth
+    }
+
+    fn push_byte(mut self, b: u8) -> bool {
+        if self.used >= self.buffer.len {
+            return false
+        }
+        let mut buf = self.buffer
+        buf[self.used] = b
+        self.used += 1
+        true
+    }
+
+    fn push_str(mut self, s: Str) -> bool {
+        if s.len > self.buffer.len - self.used {
+            return false
+        }
+        let mut buf = self.buffer
+        for i in 0..s.len {
+            buf[self.used + i] = core::octet(s, i) as u8
+        }
+        self.used += s.len
+        true
+    }
+
+    fn push_indent(mut self, level: i64) -> bool {
+        if self.indent <= 0 {
+            return true
+        }
+        if self.wrote_any {
+            if !self.push_byte(10 as u8) {
+                return false
+            }
+        }
+        let spaces = level * self.indent
+        if spaces > self.buffer.len - self.used {
+            return false
+        }
+        let mut buf = self.buffer
+        for i in 0..spaces {
+            buf[self.used + i] = 32 as u8
+        }
+        self.used += spaces
+        true
+    }
+
+    fn close_open_tag(mut self) -> bool {
+        if !self.in_open_tag {
+            return true
+        }
+        if !self.push_byte(62 as u8) {
+            return false
+        }
+        self.in_open_tag = false
+        true
+    }
+
+    fn push_escaped_text(mut self, s: Str) -> bool {
+        let mut i = 0
+        while i < s.len {
+            let b = core::octet(s, i)
+            if b == 38 {
+                if !self.push_str("&amp;") {
+                    return false
+                }
+            } else if b == 60 {
+                if !self.push_str("&lt;") {
+                    return false
+                }
+            } else if b == 62 {
+                if !self.push_str("&gt;") {
+                    return false
+                }
+            } else {
+                if !self.push_byte(b as u8) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        true
+    }
+
+    fn push_escaped_attr(mut self, s: Str) -> bool {
+        let mut i = 0
+        while i < s.len {
+            let b = core::octet(s, i)
+            if b == 38 {
+                if !self.push_str("&amp;") {
+                    return false
+                }
+            } else if b == 60 {
+                if !self.push_str("&lt;") {
+                    return false
+                }
+            } else if b == 62 {
+                if !self.push_str("&gt;") {
+                    return false
+                }
+            } else if b == 34 {
+                if !self.push_str("&quot;") {
+                    return false
+                }
+            } else if b == 9 {
+                if !self.push_str("&#x9;") {
+                    return false
+                }
+            } else if b == 10 {
+                if !self.push_str("&#xA;") {
+                    return false
+                }
+            } else if b == 13 {
+                if !self.push_str("&#xD;") {
+                    return false
+                }
+            } else {
+                if !self.push_byte(b as u8) {
+                    return false
+                }
+            }
+            i += 1
+        }
+        true
+    }
+
+    /// Writes an XML declaration (`<?xml version="1.0" ...?>`) at the start of the output.
+    pub fn write_decl(mut self, version: Str, encoding: Option[Str], standalone: Option[bool]) -> Result[bool, XmlError] {
+        if self.wrote_any || self.depth > 0 {
+            return Err(InvalidWriterState)
+        }
+        let saved = self.used
+        if !self.push_str("<?xml version=\"") || !self.push_str(version) || !self.push_byte(34 as u8) {
+            self.used = saved
+            return Ok(false)
+        }
+        match encoding {
+            Some(e) => {
+                if !is_valid_encoding_name(e) {
+                    self.used = saved
+                    return Err(InvalidDecl)
+                }
+                if !self.push_str(" encoding=\"") || !self.push_str(e) || !self.push_byte(34 as u8) {
+                    self.used = saved
+                    return Ok(false)
+                }
+            },
+            None => {
+            },
+        }
+        match standalone {
+            Some(st) => {
+                let sv = if st {
+                    "yes"
+                } else {
+                    "no"
+                }
+                if !self.push_str(" standalone=\"") || !self.push_str(sv) || !self.push_byte(34 as u8) {
+                    self.used = saved
+                    return Ok(false)
+                }
+            },
+            None => {
+            },
+        }
+        if !self.push_str("?>") {
+            self.used = saved
+            return Ok(false)
+        }
+        self.wrote_any = true
+        Ok(true)
+    }
+
+    /// Opens a new element start tag (`<name`). Subsequent `attr` calls attach attributes.
+    pub fn start_element(mut self, name: Str) -> Result[bool, XmlError] {
+        if !is_valid_xml_name(name) {
+            return Err(InvalidName)
+        }
+        if self.depth == 0 && self.root_closed {
+            return Err(MultipleRoots)
+        }
+        if self.depth >= self.tag_stack.len {
+            return Err(MaxDepthExceeded)
+        }
+        let saved = self.used
+        let saved_open = self.in_open_tag
+        if !self.close_open_tag() {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        let parent_inline = if self.depth > 0 {
+            self.inline_stack[self.depth - 1]
+        } else {
+            false
+        }
+        if !parent_inline {
+            if !self.push_indent(self.depth) {
+                self.used = saved
+                self.in_open_tag = saved_open
+                return Ok(false)
+            }
+        }
+        if !self.push_byte(60 as u8) || !self.push_str(name) {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        let mut tags = self.tag_stack
+        let mut inl = self.inline_stack
+        tags[self.depth] = name
+        inl[self.depth] = false
+        self.depth += 1
+        self.in_open_tag = true
+        self.wrote_any = true
+        self.wrote_root = true
+        Ok(true)
+    }
+
+    /// Writes an escaped attribute on the currently open start element.
+    pub fn attr(mut self, name: Str, value: Str) -> Result[bool, XmlError] {
+        if !self.in_open_tag {
+            return Err(InvalidWriterState)
+        }
+        if !is_valid_xml_name(name) {
+            return Err(InvalidName)
+        }
+        let _ = validate_xml_chars(value)?
+        let saved = self.used
+        if !self.push_byte(32 as u8) || !self.push_str(name) || !self.push_str("=\"") || !self.push_escaped_attr(value) || !self.push_byte(34 as u8) {
+            self.used = saved
+            return Ok(false)
+        }
+        Ok(true)
+    }
+
+    /// Closes the most recently opened element. Uses `/>` if still an open empty tag,
+    /// or `</name>` otherwise.
+    pub fn end_element(mut self) -> Result[bool, XmlError] {
+        if self.depth <= 0 {
+            return Err(InvalidWriterState)
+        }
+        let saved = self.used
+        if self.in_open_tag {
+            if !self.push_str("/>") {
+                self.used = saved
+                return Ok(false)
+            }
+            self.in_open_tag = false
+            self.depth -= 1
+            if self.depth == 0 {
+                self.root_closed = true
+            }
+            return Ok(true)
+        }
+        let name = self.tag_stack[self.depth - 1]
+        let was_inline = self.inline_stack[self.depth - 1]
+        if !was_inline {
+            if !self.push_indent(self.depth - 1) {
+                self.used = saved
+                return Ok(false)
+            }
+        }
+        if !self.push_str("</") || !self.push_str(name) || !self.push_byte(62 as u8) {
+            self.used = saved
+            return Ok(false)
+        }
+        self.depth -= 1
+        if self.depth == 0 {
+            self.root_closed = true
+        }
+        Ok(true)
+    }
+
+    /// Writes a self-closing empty element `<name/>` with no attributes.
+    pub fn empty_element(mut self, name: Str) -> Result[bool, XmlError] {
+        if !self.start_element(name)? {
+            return Ok(false)
+        }
+        self.end_element()
+    }
+
+    /// Writes escaped character data inside the current open element.
+    pub fn write_text(mut self, text: Str) -> Result[bool, XmlError] {
+        if self.depth <= 0 {
+            return Err(InvalidWriterState)
+        }
+        let _ = validate_xml_chars(text)?
+        let saved = self.used
+        let saved_open = self.in_open_tag
+        if !self.close_open_tag() || !self.push_escaped_text(text) {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        let mut inl = self.inline_stack
+        inl[self.depth - 1] = true
+        Ok(true)
+    }
+
+    /// Writes a `<![CDATA[...]]>` section inside the current element (rejects `]]>`).
+    pub fn write_cdata(mut self, text: Str) -> Result[bool, XmlError] {
+        if self.depth <= 0 {
+            return Err(InvalidWriterState)
+        }
+        let _ = validate_xml_chars(text)?
+        if str::find(text, "]]>") >= 0 {
+            return Err(InvalidCData)
+        }
+        let saved = self.used
+        let saved_open = self.in_open_tag
+        if !self.close_open_tag() || !self.push_str("<![CDATA[") || !self.push_str(text) || !self.push_str("]]>") {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        let mut inl = self.inline_stack
+        inl[self.depth - 1] = true
+        Ok(true)
+    }
+
+    /// Writes an XML comment `<!-- ... -->` (rejects `--` and trailing `-`).
+    pub fn write_comment(mut self, text: Str) -> Result[bool, XmlError] {
+        let _ = validate_xml_chars(text)?
+        if str::find(text, "--") >= 0 || (text.len > 0 && core::octet(text, text.len - 1) == 45) {
+            return Err(InvalidComment)
+        }
+        let saved = self.used
+        let saved_open = self.in_open_tag
+        if !self.close_open_tag() {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        let parent_inline = if self.depth > 0 {
+            self.inline_stack[self.depth - 1]
+        } else {
+            false
+        }
+        if !parent_inline {
+            if !self.push_indent(self.depth) {
+                self.used = saved
+                self.in_open_tag = saved_open
+                return Ok(false)
+            }
+        }
+        if !self.push_str("<!--") || !self.push_str(text) || !self.push_str("-->") {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        self.wrote_any = true
+        Ok(true)
+    }
+
+    /// Writes a processing instruction `<?target data?>`.
+    pub fn write_pi(mut self, target: Str, data: Str) -> Result[bool, XmlError] {
+        if !is_valid_xml_name(target) || is_xml_ci_3(target) {
+            return Err(InvalidProcessingInstruction)
+        }
+        let _ = validate_xml_chars(data)?
+        if str::find(data, "?>") >= 0 {
+            return Err(InvalidProcessingInstruction)
+        }
+        let saved = self.used
+        let saved_open = self.in_open_tag
+        if !self.close_open_tag() {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        let parent_inline = if self.depth > 0 {
+            self.inline_stack[self.depth - 1]
+        } else {
+            false
+        }
+        if !parent_inline {
+            if !self.push_indent(self.depth) {
+                self.used = saved
+                self.in_open_tag = saved_open
+                return Ok(false)
+            }
+        }
+        if !self.push_str("<?") || !self.push_str(target) {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        if data.len > 0 {
+            if !self.push_byte(32 as u8) || !self.push_str(data) {
+                self.used = saved
+                self.in_open_tag = saved_open
+                return Ok(false)
+            }
+        }
+        if !self.push_str("?>") {
+            self.used = saved
+            self.in_open_tag = saved_open
+            return Ok(false)
+        }
+        self.wrote_any = true
+        Ok(true)
+    }
+
+    /// Serializes an entire `XmlDocument` iteratively into this writer.
+    pub fn write_document(mut self, doc: XmlDocument) -> Result[bool, XmlError] {
+        match doc.decl() {
+            Some(d) => {
+                if !self.write_decl(d.version, d.encoding, d.standalone)? {
+                    return Ok(false)
+                }
+            },
+            None => {
+            },
+        }
+        let root_id = doc.root()
+        if !root_id.is_valid() {
+            return Err(MissingRoot)
+        }
+        // Iterative DFS using parent/next_sibling links stored in `doc.nodes`.
+        let mut cur = root_id.index
+        let mut entering = true
+        while cur >= 0 {
+            let n = doc.nodes[cur]
+            if entering {
+                match n.kind {
+                    Element => {
+                        if !self.start_element(n.name)? {
+                            return Ok(false)
+                        }
+                        let attrs = doc.attrs(NodeId { index: cur })
+                        for i in 0..attrs.len {
+                            let a = attrs[i]
+                            if !self.attr(a.name, a.value)? {
+                                return Ok(false)
+                            }
+                        }
+                        if n.first_child >= 0 {
+                            cur = n.first_child
+                            continue
+                        }
+                        if !self.end_element()? {
+                            return Ok(false)
+                        }
+                    },
+                    TextNode => {
+                        if self.indent == 0 || !is_all_xml_space(n.text) {
+                            if !self.write_text(n.text)? {
+                                return Ok(false)
+                            }
+                        }
+                    },
+                    CDataNode => {
+                        if !self.write_cdata(n.text)? {
+                            return Ok(false)
+                        }
+                    },
+                    CommentNode => {
+                        if !self.write_comment(n.text)? {
+                            return Ok(false)
+                        }
+                    },
+                    PiNode => {
+                        if !self.write_pi(n.name, n.text)? {
+                            return Ok(false)
+                        }
+                    },
+                }
+                if cur == root_id.index {
+                    break
+                }
+                if n.next_sibling >= 0 {
+                    cur = n.next_sibling
+                } else {
+                    cur = n.parent
+                    entering = false
+                }
+            } else {
+                if !self.end_element()? {
+                    return Ok(false)
+                }
+                if cur == root_id.index {
+                    break
+                }
+                if n.next_sibling >= 0 {
+                    cur = n.next_sibling
+                    entering = true
+                } else {
+                    cur = n.parent
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Copies the finalized, tag-balanced XML output into a caller-owned `Str`.
+    pub fn finish(self, mut p: @stack) -> Result[Str, XmlError] @p ! Alloc(p) {
+        if self.depth != 0 || self.in_open_tag || !self.wrote_root {
+            return Err(InvalidWriterState)
+        }
+        let view = match core::view(self.buffer, 0, self.used) {
+            Some(v) => v,
+            None => return Err(XmlPoolFull),
+        }
+        match Str::from_bytes(mut p, view) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(XmlPoolFull),
+        }
+    }
+
+    /// Consumes the writer and freezes its written UTF-8 prefix in place with zero extra allocation.
+    pub fn into_str(move self) -> Result[Str, XmlError] {
+        if self.depth != 0 || self.in_open_tag || !self.wrote_root {
+            return Err(InvalidWriterState)
+        }
+        let b = self.buffer
+        match Bytes::into_str_prefix(move b, self.used) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidChar),
+        }
+    }
+}
+
+fn measure_doc_bytes(doc: XmlDocument, indent: i64) -> i64 {
+    // Conservative upper bound for serialized XML output: 6x text/attr + tag overhead.
+    let mut est = 64
+    for i in 0..doc.nodes.len {
+        let n = doc.nodes[i]
+        est += n.name.len * 2 + n.text.len * 5 + 32 + indent * 16
+    }
+    for i in 0..doc.attributes.len {
+        let a = doc.attributes[i]
+        est += a.name.len + a.value.len * 6 + 8
+    }
+    est
+}
+
+/// Serializes an `XmlDocument` to compact XML 1.0 in caller pool `p`.
+pub fn serialize(mut p: @stack, doc: XmlDocument) -> Result[Str, XmlError] @p ! Alloc(p) {
+    serialize_pretty(mut p, doc, 0)
+}
+
+/// Serializes an `XmlDocument` to indented XML 1.0 in caller pool `p`.
+pub fn serialize_pretty(mut p: @stack, doc: XmlDocument, indent: i64) -> Result[Str, XmlError] @p ! Alloc(p) {
+    let cap = measure_doc_bytes(doc, indent)
+    let mut w = writer_with(mut p, cap, indent, 128)?
+    if !w.write_document(doc)? {
+        return Err(XmlPoolFull)
+    }
+    w.finish(mut p)
+}
+
+// ============================================================================
+// Built-in unit tests
+// ============================================================================
+fn next_event(mut r: XmlReader) -> Option[XmlEvent] {
+    match r.next() {
+        Ok(opt) => opt,
+        Err(_) => {
+            assert(false)
+            None
+        },
+    }
+}
+
+fn next_attr(mut it: AttrIter) -> Option[XmlAttr] {
+    match it.next() {
+        Ok(opt) => opt,
+        Err(_) => {
+            assert(false)
+            None
+        },
+    }
+}
+
+@test
+fn xml_reader_events_and_entities() {
+    pool p = StackPool::fixed(8192)
+    let src = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<!-- hi -->\n<root a=\"1 &amp; 2\" b='&#65;&#x42;'>hello &lt;world&gt;<![CDATA[<raw>]]><?pi data?><empty/></root>"
+    let mut r = reader(src)
+    let e0 = match next_event(mut r) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match e0 {
+        Decl(d) => d.version.eq("1.0") && match d.encoding {
+            Some(e) => e.eq("UTF-8"),
+            None => false,
+        } && match d.standalone {
+            Some(st) => st,
+            None => false,
+        },
+        _ => false,
+    })
+    let e1 = match next_event(mut r) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match e1 {
+        Comment(c) => c.eq(" hi "),
+        _ => false,
+    })
+    let e2 = match next_event(mut r) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    match e2 {
+        StartElement(tag) => {
+            assert(tag.name.eq("root"))
+            let mut it = tag.attrs()
+            let a1 = match next_attr(mut it) {
+                Some(a) => a,
+                None => {
+                    assert(false)
+                    return
+                },
+            }
+            assert(a1.name.eq("a"))
+            let dec1 = match unescape_attr(mut p, a1.raw_value) {
+                Ok(s) => s,
+                Err(_) => {
+                    assert(false)
+                    return
+                },
+            }
+            assert(dec1.eq("1 & 2"))
+            let a2 = match next_attr(mut it) {
+                Some(a) => a,
+                None => {
+                    assert(false)
+                    return
+                },
+            }
+            let dec2 = match unescape_attr(mut p, a2.raw_value) {
+                Ok(s) => s,
+                Err(_) => {
+                    assert(false)
+                    return
+                },
+            }
+            assert(dec2.eq("AB"))
+        },
+        _ => assert(false),
+    }
+    let e3 = match next_event(mut r) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    match e3 {
+        Text(t) => {
+            let decoded = match unescape(mut p, t) {
+                Ok(s) => s,
+                Err(_) => {
+                    assert(false)
+                    return
+                },
+            }
+            assert(decoded.eq("hello <world>"))
+        },
+        _ => assert(false),
+    }
+    assert(match next_event(mut r) {
+        Some(ev) => match ev {
+            CData(cd) => cd.eq("<raw>"),
+            _ => false,
+        },
+        None => false,
+    })
+    assert(match next_event(mut r) {
+        Some(ev) => match ev {
+            ProcessingInstruction(pi) => pi.target.eq("pi") && pi.data.eq("data"),
+            _ => false,
+        },
+        None => false,
+    })
+    assert(match next_event(mut r) {
+        Some(ev) => match ev {
+            EmptyElement(t) => t.name.eq("empty"),
+            _ => false,
+        },
+        None => false,
+    })
+    assert(match next_event(mut r) {
+        Some(ev) => match ev {
+            EndElement(name) => name.eq("root"),
+            _ => false,
+        },
+        None => false,
+    })
+    assert(match next_event(mut r) {
+        None => true,
+        Some(_) => false,
+    })
+}
+
+@test
+fn xml_dom_namespaces_and_round_trip() {
+    pool p = StackPool::fixed(32768)
+    let src = "<feed xmlns=\"http://example.org/atom\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xml:lang=\"en\"><title type=\"text\">Trout &amp; XML</title><dc:creator dc:role=\"author\" id=\"7\">Ada</dc:creator><plain xmlns=\"\">unscoped</plain></feed>"
+    let doc = match parse(mut p, src) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let root = doc.root()
+    assert(match doc.namespace_uri(root) {
+        Some(u) => u.eq("http://example.org/atom"),
+        None => false,
+    })
+    assert(match doc.attr_ns(root, XML_NS_URI, "lang") {
+        Some(v) => v.eq("en"),
+        None => false,
+    })
+    let title = match doc.find_child_ns(root, "http://example.org/atom", "title") {
+        Some(id) => id,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    // Unprefixed attributes do NOT inherit default namespace.
+    assert(match doc.attr_ns(title, "", "type") {
+        Some(v) => v.eq("text"),
+        None => false,
+    })
+    assert(match doc.attr_ns(title, "http://example.org/atom", "type") {
+        None => true,
+        Some(_) => false,
+    })
+    let title_txt = match doc.text(mut p, title) {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(title_txt.eq("Trout & XML"))
+    let creator = match doc.find_child_ns(root, "http://purl.org/dc/elements/1.1/", "creator") {
+        Some(id) => id,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match doc.attr_ns(creator, "http://purl.org/dc/elements/1.1/", "role") {
+        Some(v) => v.eq("author"),
+        None => false,
+    })
+    assert(match doc.attr(creator, "id") {
+        Some(v) => v.eq("7"),
+        None => false,
+    })
+    let plain = match doc.find_child(root, "plain") {
+        Some(id) => id,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match doc.namespace_uri(plain) {
+        Some(u) => u.eq(""),
+        None => false,
+    })
+    // Round-trip through XmlWriter and re-parse.
+    let out = match serialize(mut p, doc) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let doc2 = match parse(mut p, out) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let root2 = doc2.root()
+    let t2 = match doc2.find_child(root2, "title") {
+        Some(id) => id,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let txt2 = match doc2.text(mut p, t2) {
+        Ok(t) => t,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(txt2.eq("Trout & XML"))
+}
+
+@test
+fn xml_security_xxe_dtd_and_limits() {
+    pool p = StackPool::fixed(16384)
+    // Reject XXE / DOCTYPE / billion-laughs DTDs
+    let xxe = "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><foo>&xxe;</foo>"
+    assert(match parse(mut p, xxe) {
+        Err(DtdNotAllowed) => true,
+        _ => false,
+    })
+    let billion = "<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;\">]><lolz>&lol2;</lolz>"
+    assert(match parse(mut p, billion) {
+        Err(DtdNotAllowed) => true,
+        _ => false,
+    })
+    // Unknown entity reference rejected
+    assert(match parse(mut p, "<a b=\"&secret;\"/>") {
+        Err(InvalidEntity) => true,
+        _ => false,
+    })
+    // Max nesting depth cap
+    let mut opts = options()
+    opts.max_depth = 3
+    assert(match parse_with(mut p, "<a><b><c><d/></c></b></a>", opts) {
+        Err(MaxDepthExceeded) => true,
+        _ => false,
+    })
+    // Max attributes cap
+    let mut opts_a = options()
+    opts_a.max_attributes = 2
+    assert(match parse_with(mut p, "<a x=\"1\" y=\"2\" z=\"3\"/>", opts_a) {
+        Err(MaxAttributesExceeded) => true,
+        _ => false,
+    })
+    // Duplicate expanded attribute name via two prefixes bound to same URI
+    let dup_ns = "<a xmlns:p=\"urn:x\" xmlns:q=\"urn:x\" p:k=\"1\" q:k=\"2\"/>"
+    assert(match parse(mut p, dup_ns) {
+        Err(DuplicateAttribute) => true,
+        _ => false,
+    })
+    // Unbound prefix rejected
+    assert(match parse(mut p, "<p:a/>") {
+        Err(UnboundPrefix) => true,
+        _ => false,
+    })
+    // Mismatched tags rejected
+    assert(match parse(mut p, "<a></b>") {
+        Err(MismatchedTag) => true,
+        _ => false,
+    })
+    // PoolFull handled cleanly
+    pool tiny = StackPool::fixed(32)
+    assert(match parse(mut tiny, "<root><child>text content</child></root>") {
+        Err(XmlPoolFull) => true,
+        _ => false,
+    })
+}
