@@ -770,6 +770,26 @@ pub fn contract_call_mutant(a: bool, b: bool) -> bool
         "expected at least one Tier0 certificate"
     );
 
+    // `nonneg` has `req true`, so its call-site precondition is discharged by simplification
+    // alone: the obligation is proven and carries no certificate.
+    let caller = reports
+        .iter()
+        .find(|r| r.symbol == "call_non_equiv_int_callees")
+        .unwrap();
+    let call_obs: Vec<_> = caller
+        .obligations
+        .iter()
+        .filter(|o| o.kind == "call_precondition")
+        .collect();
+    assert_eq!(
+        call_obs.len(),
+        1,
+        "expected one call_precondition obligation"
+    );
+    assert_eq!(call_obs[0].code, "V0101");
+    assert!(call_obs[0].status.is_proven());
+    assert!(call_obs[0].status.cert().is_none());
+
     for sym in ["mut_bool_and_if_contract_mutant", "contract_call_mutant"] {
         let rep = reports.iter().find(|r| r.symbol == sym).unwrap();
         assert!(
