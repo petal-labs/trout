@@ -16,12 +16,12 @@ pub(super) fn header(out: &mut String, f: &MirFn, params: &str, bytes: u64, targ
             "define {linkage}{ret} @{name}({params}) local_unnamed_addr"
         );
         if target.is_freestanding_wasm() {
-            let export = name.strip_prefix("trout_").unwrap_or(name);
             // Keep optimized copies and fills inside linear memory without libc.
-            let _ = write!(
-                out,
-                r#" "wasm-export-name"="{export}" "target-features"="+bulk-memory""#
-            );
+            if f.exported {
+                let export = name.strip_prefix("trout_").unwrap_or(name);
+                let _ = write!(out, r#" "wasm-export-name"="{export}""#);
+            }
+            let _ = write!(out, r#" "target-features"="+bulk-memory""#);
         }
         let _ = writeln!(out, " {{");
         return;

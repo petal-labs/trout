@@ -177,6 +177,99 @@ fn freestanding_library_and_print_module_link_without_a_sysroot() {
 }
 
 #[test]
+fn freestanding_exports_only_pub_functions_and_main() {
+    if !wasm_support::available(FREE) {
+        return;
+    }
+    let dir = NativeScratch::create().unwrap();
+    fs::write(
+        dir.join("main.tr"),
+        "pub fn add(a: i64, b: i64) -> i64 { a +% b }\n\
+         fn helper(a: i64) -> i64 { a *% 3 }\n\
+         fn main() -> i64 { helper(add(1, 2)) }",
+    )
+    .unwrap();
+    for release in [false, true] {
+        let mut command = trout(&dir);
+        command.args(["build", "--bin", "--target", FREE.triple]);
+        if release {
+            command.arg("--release");
+        }
+        success(
+            command
+                .args(["-o", "exports.wasm", "main.tr"])
+                .output()
+                .unwrap(),
+        );
+        let check = r#"
+            const assert = require('node:assert/strict');
+            const m = new WebAssembly.Module(require('node:fs').readFileSync('exports.wasm'));
+            const names = WebAssembly.Module.exports(m).map(e => e.name).sort();
+            assert.ok(names.includes('add'), names.join());
+            assert.ok(names.includes('main'), names.join());
+            assert.ok(!names.includes('helper') && !names.includes('trout_helper'), names.join());
+        "#;
+        success(
+            Command::new("node")
+                .current_dir(&*dir)
+                .args(["-e", check])
+                .output()
+                .unwrap(),
+        );
+    }
+}
+
+#[test]
+fn freestanding_release_closed_form_sum_links_multi3() {
+    if !wasm_support::available(FREE) {
+        return;
+    }
+    let dir = NativeScratch::create().unwrap();
+    fs::write(
+        dir.join("main.tr"),
+        "pub fn sumsq(n: i64) -> i64 {\n\
+         \x20   let mut acc: i64 = 0\n\
+         \x20   for i in 0..n { acc = acc +% (i *% i) }\n\
+         \x20   acc\n\
+         }\n\
+         fn main() -> i64 { 0 }",
+    )
+    .unwrap();
+    success(
+        trout(&dir)
+            .args([
+                "build",
+                "--bin",
+                "--release",
+                "--target",
+                FREE.triple,
+                "-o",
+                "sumsq.wasm",
+                "main.tr",
+            ])
+            .output()
+            .unwrap(),
+    );
+    // Sum of i*i for i in 0..n is (n-1)n(2n-1)/6, which fits i64 for n = 3_000_000.
+    let check = r#"
+        const assert = require('node:assert/strict');
+        const m = new WebAssembly.Module(require('node:fs').readFileSync('sumsq.wasm'));
+        const { sumsq } = new WebAssembly.Instance(m).exports;
+        for (const n of [0n, 1n, 2n, 10n, 1000n, 65537n, 3000000n]) {
+            const expected = n === 0n ? 0n : (n - 1n) * n * (2n * n - 1n) / 6n;
+            assert.equal(sumsq(n), expected, `n=${n}`);
+        }
+    "#;
+    success(
+        Command::new("node")
+            .current_dir(&*dir)
+            .args(["-e", check])
+            .output()
+            .unwrap(),
+    );
+}
+
+#[test]
 fn freestanding_runtime_is_resolved_only_when_used() {
     let dir = NativeScratch::create().unwrap();
     fs::write(

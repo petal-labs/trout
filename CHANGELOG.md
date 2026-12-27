@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Freestanding `wasm32-unknown-unknown` modules now export only `main`, tests and root-file `pub fn`s instead of every lowered function; non-`pub` functions are no longer exported (they get internal linkage and are inlined or dropped), so a host that called a private function by name must make it `pub`. (#146)
+- Freestanding Wasm builds no longer fail with `undefined symbol: __multi3` when LLVM turns a loop (such as a sum of `i * i`) into a 128-bit closed form: the module now carries its own `__multi3`, which is not exported. (#173)
 - Functions that are not program entry points, tests or root-file `pub fn`s now get internal linkage (exported ones are `dso_local`), so LLVM inlines across them without LTO and `--release` builds approach `--lto=thin` speed (for example `matmul_f64`). `@trout_rt_trap` is declared `noreturn cold`, and ELF objects use per-function sections. C code linking against a Trout object must call `pub fn`s (or `trout_main`); private functions are no longer visible symbols. (#146)
 - 32-bit `rotate_left`/`rotate_right` now compile to native 32-bit rotates (`llvm.fshl.i32`/`fshr.i32`, Cranelift `rotl`/`rotr`) instead of 64-bit shift-and-mask sequences, speeding up SHA-256, XXH32 and similar hashing. (#168)
 - Index bounds checks now compile to a single unsigned comparison and trap branch, and pool allocation keeps pointer provenance (`getelementptr inbounds`) instead of integer round-trips; behaviour and trap codes are unchanged. (#151)

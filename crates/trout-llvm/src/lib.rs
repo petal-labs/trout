@@ -85,19 +85,22 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     let _ = writeln!(out, "target datalayout = \"{}\"", target.llvm_datalayout);
     let _ = writeln!(out, "%struct.TroutStackPool = type {{ ptr, i64, i64 }}");
     let _ = writeln!(out, "%struct.TroutSliceRes = type {{ i64, ptr, i64 }}");
-    if target.is_freestanding_wasm() && !mir.functions.is_empty() {
+    if target.is_freestanding_wasm() {
         // ThinLTO resolves symbol liveness before wasm-export-name is applied.
         let exports = mir
             .functions
             .iter()
+            .filter(|f| f.exported)
             .map(|f| format!("ptr @{}", f.export_name))
             .collect::<Vec<_>>();
-        let _ = writeln!(
-            out,
-            "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"",
-            exports.len(),
-            exports.join(", ")
-        );
+        if !exports.is_empty() {
+            let _ = writeln!(
+                out,
+                "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"",
+                exports.len(),
+                exports.join(", ")
+            );
+        }
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "declare void @llvm.assume(i1 noundef)");
@@ -243,9 +246,51 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
         );
         let _ = writeln!(out);
     }
+    if target.is_freestanding_wasm() {
+        out.push_str(WASM_MULTI3);
+    }
 
     out
 }
+
+/// Freestanding Wasm has no compiler-rt, but LLVM lowers 128-bit multiplies (such as the
+/// closed forms scalar evolution builds for `sum(i * i)`) to a `__multi3` libcall during
+/// code generation. The libcall passes `(sret, a_lo, a_hi, b_lo, b_hi)` as
+/// `(i32, i64, i64, i64, i64)`. `weak hidden` keeps the definition through optimization
+/// (libcalls appear after it, so internal or linkonce linkage would be discarded) and lets
+/// wasm-ld resolve it without exporting it. The body avoids `mul i128`, which would recurse.
+const WASM_MULTI3: &str = r#"define weak hidden void @__multi3(ptr %out, i64 %a_lo, i64 %a_hi, i64 %b_lo, i64 %b_hi) {
+entry:
+  %a0 = and i64 %a_lo, 4294967295
+  %a1 = lshr i64 %a_lo, 32
+  %b0 = and i64 %b_lo, 4294967295
+  %b1 = lshr i64 %b_lo, 32
+  %p00 = mul i64 %a0, %b0
+  %p01 = mul i64 %a0, %b1
+  %p10 = mul i64 %a1, %b0
+  %p11 = mul i64 %a1, %b1
+  %p00_hi = lshr i64 %p00, 32
+  %p01_lo = and i64 %p01, 4294967295
+  %p10_lo = and i64 %p10, 4294967295
+  %mid0 = add i64 %p00_hi, %p01_lo
+  %mid = add i64 %mid0, %p10_lo
+  %mid_hi = lshr i64 %mid, 32
+  %p01_hi = lshr i64 %p01, 32
+  %p10_hi = lshr i64 %p10, 32
+  %h0 = add i64 %p11, %p01_hi
+  %h1 = add i64 %h0, %p10_hi
+  %wide_hi = add i64 %h1, %mid_hi
+  %lo = mul i64 %a_lo, %b_lo
+  %cross0 = mul i64 %a_lo, %b_hi
+  %cross1 = mul i64 %a_hi, %b_lo
+  %cross = add i64 %cross0, %cross1
+  %hi = add i64 %wide_hi, %cross
+  store i64 %lo, ptr %out, align 8
+  %out_hi = getelementptr inbounds i8, ptr %out, i32 8
+  store i64 %hi, ptr %out_hi, align 8
+  ret void
+}
+"#;
 
 fn escape_llvm_bytes(bytes: &[u8]) -> String {
     let mut out = String::new();
