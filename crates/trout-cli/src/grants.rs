@@ -13,7 +13,7 @@ use trout_check::pkg::{
     upsert_dependency_in_toml,
 };
 use trout_check::{AMBIENT_EFFECTS, ManifestError, ResolveOptions};
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 
 use crate::registry_accept::manifest_override;
 use crate::registry_cmd::{json_terminal_safe, shown};

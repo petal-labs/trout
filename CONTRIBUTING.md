@@ -52,7 +52,7 @@ python3 ci/test_cli.py
 bash ci/spec-baseline.sh origin/main
 ```
 
-The coverage check enforces an 85% line minimum separately for the kernel, checker, verifier, MIR and registry crates. The [spec lock check](ci/spec-baseline.sh) compares the prefix sums sources and committed lock against the approved base revision.
+The coverage check enforces an 85% line minimum separately for the kernel, core, checker, verifier, MIR and registry crates. The [spec lock check](ci/spec-baseline.sh) compares the prefix sums sources and committed lock against the approved base revision.
 
 [Nightly verification](.github/workflows/nightly.yml) tests the parser, proof checker and native backends, replays simulations, and saves the `trout-bench` artifact. To replay a failing generated case, use the reported seed with `TROUT_FUZZ_SEED=<seed> TROUT_FUZZ_CASES=1 cargo test --workspace fuzz_`.
 
@@ -64,6 +64,7 @@ The coverage check enforces an 85% line minimum separately for the kernel, check
 | [trout-check](crates/trout-check/) | Check mutation, pools, effects and permissions. Resolve projects and compute spec locks. |
 | [trout-verify](crates/trout-verify/) | Turn contracts into proof obligations, find proofs and validate counterexamples. |
 | [trout-kernel](crates/trout-kernel/) | Check the Alethe proof steps the built-in prover emits, without external dependencies or unsafe code. |
+| [trout-core](crates/trout-core/) | Provide the SHA-256 and JSON value builder shared by the toolchain. |
 | [trout-db](crates/trout-db/) | Track proof and layout dependencies separately and cache proofs and object files. |
 | [trout-mir](crates/trout-mir/) | Lower source to a shared intermediate representation, build async frames and run the reference interpreter. |
 | [trout-lir](crates/trout-lir/) | Execute low-level instructions to validate counterexamples independently. |

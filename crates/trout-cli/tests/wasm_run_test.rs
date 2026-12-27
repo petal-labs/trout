@@ -6,7 +6,7 @@ use std::{
     process::{Command, Output},
 };
 use trout_check::TargetProfile;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_llvm::NativeScratch;
 use trout_lsp::json_rpc::{json_obj_get, parse_json};
 

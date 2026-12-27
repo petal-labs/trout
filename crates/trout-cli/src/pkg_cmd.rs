@@ -15,7 +15,7 @@ use trout_check::pkg::{
     remove_dependency_from_toml, resolve_workspace, upsert_dependency_in_toml, write_atomic,
 };
 use trout_check::{AMBIENT_EFFECTS, DependencySource, DependencySpec, TroutManifest};
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_registry::consume::FeedRelease;
 
 fn default_manifest(explicit: Option<PathBuf>) -> PathBuf {

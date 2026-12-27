@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
-use trout_kernel::{JsonVal, sha256_hex};
+use trout_core::{JsonVal, sha256_hex};
 use trout_registry::RegistryError;
 use trout_registry::admin;
 use trout_registry::archive::{ArchiveLimits, extract_tar};

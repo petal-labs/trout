@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use trout_check::TargetProfile;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::{json_bool, json_obj_get, json_str, parse_json};
 
 fn repo_root() -> PathBuf {

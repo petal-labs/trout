@@ -12,7 +12,8 @@ use crate::lsp::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::CheckOptions;
-use trout_kernel::{JsonVal, ProofStatus};
+use trout_core::JsonVal;
+use trout_kernel::ProofStatus;
 use trout_syntax::ast::*;
 use trout_syntax::lexer::{Keyword, TokenKind, lex};
 use trout_syntax::parser::is_primitive_type;

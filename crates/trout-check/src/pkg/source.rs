@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use trout_kernel::{Sha256, sha256_hex};
+use trout_core::{Sha256, sha256_hex};
 
 /// Forbidden compile-time build script files at any Trout package root.
 pub const FORBIDDEN_BUILD_SCRIPTS: &[&str] = &[

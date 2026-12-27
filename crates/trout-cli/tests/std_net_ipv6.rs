@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use trout_check::TargetProfile;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_llvm::emit_llvm_ir_for_target;
 use trout_lsp::json_rpc::parse_json;
 use trout_mir::lower_to_mir;

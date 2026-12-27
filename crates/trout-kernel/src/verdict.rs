@@ -1,6 +1,5 @@
-//! Three-valued verification verdicts, cache keying, and deterministic kernel metadata.
+//! Three-valued verification verdicts and deterministic kernel metadata.
 
-use crate::sha256::Sha256;
 use std::collections::BTreeMap;
 
 /// Monotonic version of the Trout deterministic proof checker kernel.
@@ -109,32 +108,6 @@ impl ProofStatus {
     }
 }
 
-/// Deterministic content-addressed proof cache key (Spec v0.1 §5.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProofCacheKeyInput<'a> {
-    pub regenerated_vc_sexpr: &'a str,
-    pub target_arith_profile: &'a str,
-    pub transitive_def_hashes: &'a [String],
-    pub verifier_policy: &'a str,
-}
-
-pub fn compute_proof_cache_key(input: &ProofCacheKeyInput<'_>) -> String {
-    let mut h = Sha256::new();
-    h.update(b"trout-vc-cache-v1\0");
-    h.update(KERNEL_VERSION.as_bytes());
-    h.update(b"\0");
-    h.update(input.target_arith_profile.as_bytes());
-    h.update(b"\0");
-    h.update(input.verifier_policy.as_bytes());
-    h.update(b"\0");
-    for d in input.transitive_def_hashes {
-        h.update(d.as_bytes());
-        h.update(b"\0");
-    }
-    h.update(input.regenerated_vc_sexpr.as_bytes());
-    format!("sha256:{}", h.finalize_hex())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,7 +122,7 @@ mod tests {
 
     #[test]
     fn proven_with_certificate_exposes_it() {
-        let s = ProofStatus::proven("sha256:x", ProofTier::Tier0Builtin, "sha256:k");
-        assert_eq!(s.cert().map(|c| c.hash.as_str()), Some("sha256:x"));
+        let s = ProofStatus::proven("cert-x", ProofTier::Tier0Builtin, "key-k");
+        assert_eq!(s.cert().map(|c| c.hash.as_str()), Some("cert-x"));
     }
 }

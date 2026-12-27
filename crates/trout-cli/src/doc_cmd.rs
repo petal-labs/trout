@@ -11,7 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use trout_check::ResolveOptions;
-use trout_kernel::{JsonVal, ProofStatus};
+use trout_core::JsonVal;
+use trout_kernel::ProofStatus;
 use trout_syntax::ast::*;
 use trout_verify::VerificationReport;
 

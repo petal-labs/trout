@@ -3,7 +3,7 @@
 
 use crate::pools::{PoolFull, StackPool, SubPool};
 use std::collections::BTreeMap;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 
 pub const SIM_SCHEDULER_VERSION: &str = "trout-sim-sched-0.1.0";
 

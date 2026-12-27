@@ -6,7 +6,6 @@
 //! side-conditions from previously proven steps or explicit assumptions, terminating in
 //! a refutation (`(cl)` / `false`) of the negated verification condition.
 
-use crate::sha256::sha256_prefixed;
 use crate::sorts::{
     Signature, Sort, check_arg_sorts, check_clause_sorts, check_signature, literal_sort,
     require_numeric,
@@ -54,7 +53,8 @@ pub struct KernelError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedCertificate {
-    pub cert_hash: String,
+    /// The canonical top-level expressions, joined by `\n`.
+    pub canonical: String,
     pub step_count: usize,
 }
 
@@ -755,13 +755,13 @@ pub fn check_alethe_proof(
         ));
     }
 
-    let canonical_all: String = exprs
+    let canonical: String = exprs
         .iter()
         .map(SExpr::canonical)
         .collect::<Vec<_>>()
         .join("\n");
     Ok(CheckedCertificate {
-        cert_hash: sha256_prefixed(canonical_all.as_bytes()),
+        canonical,
         step_count,
     })
 }

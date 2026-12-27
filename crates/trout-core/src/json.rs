@@ -1,4 +1,4 @@
-//! Minimal deterministic zero-dependency JSON builder for diagnostics & `trout query`.
+//! Minimal deterministic JSON builder for diagnostics & `trout query`.
 
 use std::collections::BTreeMap;
 

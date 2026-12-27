@@ -32,8 +32,9 @@ use trout_check::{
     CheckOptions, ResolveOptions, SpecLockManifest, compute_spec_lock,
     resolve_project_with_options, verify_against_baseline,
 };
+use trout_core::JsonVal;
 use trout_db::TroutDb;
-use trout_kernel::{JsonVal, ProofStatus};
+use trout_kernel::ProofStatus;
 use trout_runtime::run_canonical_planner_sim;
 use trout_syntax::ast::*;
 use trout_syntax::{SourceFileMap, format_file, parse_source};

@@ -15,7 +15,8 @@ use trout_check::{
     AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject,
     TARGET_ARITH_PROFILE, VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
 };
-use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier, Sha256, sha256_prefixed};
+use trout_core::{Sha256, sha256_prefixed};
+use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier};
 use trout_syntax::{SourceFile, format_file, parse_source};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

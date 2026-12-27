@@ -1,18 +1,15 @@
-//! Trout Trusted Computing Base (`trout-kernel`): zero external dependencies, zero `unsafe`.
+//! Zero-dependency Alethe proof checker, sort checker and 3-valued verdict types.
+//!
+//! This is the Trout Trusted Computing Base (`trout-kernel`): zero external dependencies, zero `unsafe`.
 
 pub mod alethe;
-pub mod json;
-pub mod sha256;
 pub mod sorts;
 pub mod verdict;
 
 pub use alethe::{CheckedCertificate, KernelError, SExpr, check_alethe_proof, parse_sexprs};
-pub use json::JsonVal;
-pub use sha256::{Sha256, sha256_hex, sha256_prefixed};
 pub use sorts::{FunSort, Signature, Sort};
 pub use verdict::{
-    KERNEL_VERSION, ProofCacheKeyInput, ProofCert, ProofStatus, ProofTier, UnknownReason,
-    ValidatedCounterexample, compute_proof_cache_key,
+    KERNEL_VERSION, ProofCert, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
 };
 
 #[cfg(test)]
@@ -32,22 +29,6 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
-
-    #[test]
     fn alethe_kernel_verifies_linear_arithmetic_farkas_proof() {
         // Prove: (x <= 10) /\ (x >= 11) => false
         let cert = r#"
@@ -57,7 +38,20 @@ mod tests {
         "#;
         let checked = check_alethe_proof(cert, &sig()).expect("valid Farkas proof must pass");
         assert_eq!(checked.step_count, 1);
-        assert!(checked.cert_hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn checked_certificate_returns_canonical_text() {
+        let cert = "(assume   h1 (<= x 10))\n(assume h2   (>= x 11))\n\
+                    (step t2 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+        let checked = check_alethe_proof(cert, &sig()).expect("valid certificate must pass");
+        let expected = [
+            "(assume h1 (<= x 10))",
+            "(assume h2 (>= x 11))",
+            "(step t2 (cl) :rule la_generic :premises (h1 h2) :args (1 1))",
+        ]
+        .join("\n");
+        assert_eq!(checked.canonical, expected);
     }
 
     #[test]

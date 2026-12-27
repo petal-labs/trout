@@ -45,7 +45,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn sha(bytes: &[u8]) -> String {
-    trout_kernel::sha256_hex(bytes)
+    trout_core::sha256_hex(bytes)
 }
 
 fn semver(v: &str) -> SemVer {

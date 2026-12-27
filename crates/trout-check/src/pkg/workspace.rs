@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use trout_kernel::Sha256;
+use trout_core::Sha256;
 use trout_syntax::ast::{ImplMemberKind, SourceFile, TopItem, TopItemKind};
 use trout_syntax::{format_file, parse_source};
 

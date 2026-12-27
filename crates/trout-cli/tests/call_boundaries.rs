@@ -1,7 +1,7 @@
 //! Run the same boundary cases through the CLI for different call forms.
 //! A blank obligation list must never count as a successful check of the caller.
 use std::process::Command;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::{json_bool, json_obj_get, json_str, parse_json};
 
 const SPEND: &str = "fn spend(left: i64) -> i64 req left >= 1 ens ret >= 0 { left - 1 }";

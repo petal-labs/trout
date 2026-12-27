@@ -1,5 +1,5 @@
 use std::{fs, path::Path, process::Command};
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 
 const CLIENT: &str = r#"
 use std::net

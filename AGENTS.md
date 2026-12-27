@@ -23,7 +23,7 @@ Do not violate any of the following constraints—CI (`ci/quality.py` and `cargo
    - The workspace forbids `unsafe` code (`[workspace.lints.rust] unsafe_code = "forbid"`).
    - Every crate must inherit `[lints] workspace = true` **except** `crates/trout-rt-abi`, which is capped at **350 lines** of native source (`.rs`, `.c`, `.h`, `.s`), may depend only on `trout-runtime`, and enforces `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`.
 3. **Core crate line coverage:**
-   - `trout-kernel`, `trout-check`, `trout-verify`, `trout-mir`, and `trout-registry` must each maintain **≥ 85%** measured line coverage (`ci/quality.py --coverage`).
+   - `trout-kernel`, `trout-core`, `trout-check`, `trout-verify`, `trout-mir`, and `trout-registry` must each maintain **≥ 85%** measured line coverage (`ci/quality.py --coverage`).
 4. **Dependency hygiene (`deny.toml`):**
    - `multiple-versions = "deny"` across the workspace; keep dependencies minimal (the workspace uses hand-rolled TOML/JSON parsers rather than `serde` or an async runtime).
    - Only approved licenses listed in [deny.toml](deny.toml) are allowed.
@@ -39,7 +39,8 @@ Do not violate any of the following constraints—CI (`ci/quality.py` and `cargo
 | Crate | Responsibility |
 | --- | --- |
 | `crates/trout-syntax` | Lexer, parser, AST, and canonical formatter (`trout fmt`) |
-| `crates/trout-kernel` | Zero-dependency Alethe proof checker, SHA-256, and 3-valued verdicts |
+| `crates/trout-kernel` | Zero-dependency Alethe proof checker, sort checker and 3-valued verdict types |
+| `crates/trout-core` | SHA-256 and JSON value builder shared by the toolchain |
 | `crates/trout-check` | Type, mutation, pool, effect, capability, manifest, MVS, and lockfile checker |
 | `crates/trout-verify` | Contract VC generation, built-in prover, and counterexample validation |
 | `crates/trout-db` | Incremental proof-vs-layout dependency graph and disk cache |

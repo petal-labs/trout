@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use trout_check::TargetProfile;
-use trout_kernel::{JsonVal, KERNEL_VERSION};
+use trout_core::JsonVal;
+use trout_kernel::KERNEL_VERSION;
 use trout_llvm::{NativeScratch, clang_binary, discover_lld_for_target};
 
 fn first_line(bytes: &[u8]) -> String {

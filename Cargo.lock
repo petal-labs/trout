@@ -1474,6 +1474,7 @@ dependencies = [
 name = "trout-check"
 version = "0.2.0"
 dependencies = [
+ "trout-core",
  "trout-kernel",
  "trout-syntax",
 ]
@@ -1486,6 +1487,7 @@ dependencies = [
  "rustls",
  "socket2",
  "trout-check",
+ "trout-core",
  "trout-cranelift",
  "trout-db",
  "trout-kernel",
@@ -1497,6 +1499,13 @@ dependencies = [
  "trout-runtime",
  "trout-syntax",
  "trout-verify",
+]
+
+[[package]]
+name = "trout-core"
+version = "0.2.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]
@@ -1516,6 +1525,7 @@ name = "trout-db"
 version = "0.2.0"
 dependencies = [
  "trout-check",
+ "trout-core",
  "trout-kernel",
  "trout-syntax",
 ]
@@ -1550,6 +1560,7 @@ name = "trout-lsp"
 version = "0.2.0"
 dependencies = [
  "trout-check",
+ "trout-core",
  "trout-db",
  "trout-kernel",
  "trout-runtime",
@@ -1576,8 +1587,8 @@ dependencies = [
  "p384",
  "sha2",
  "trout-check",
+ "trout-core",
  "trout-db",
- "trout-kernel",
  "trout-registry",
  "trout-syntax",
  "x509-cert",
@@ -1617,7 +1628,7 @@ dependencies = [
  "socket2",
  "subtle",
  "tempfile",
- "trout-kernel",
+ "trout-core",
  "x509-cert",
  "zeroize",
 ]
@@ -1634,6 +1645,7 @@ name = "trout-verify"
 version = "0.2.0"
 dependencies = [
  "trout-check",
+ "trout-core",
  "trout-kernel",
  "trout-lir",
  "trout-syntax",
