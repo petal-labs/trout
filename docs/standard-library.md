@@ -355,6 +355,15 @@ For servers, implement `http::Handler` and drive accepted connections with `serv
 
 [XML API](../std/xml.tr) · [YAML API](../std/yaml.tr) · [Markdown API](../std/markdown.tr) · [Cross-backend tests](../crates/trout-cli/tests/std_xml_yaml_markdown.rs)
 
+## UUIDs, ULIDs, and structured logging
+
+| Module | Operations and conventions |
+| --- | --- |
+| `std::uuid` | Pure-Trout RFC 9562 `Uuid` and Crockford Base32 `Ulid` value types implementing `slice::Ord`, `collections::Eq`, and `collections::Hash` for direct use as `HashMap` and `BTreeMap` keys. Provides `nil`, `max`, standard namespaces (`namespace_dns`, `namespace_url`, `namespace_oid`, `namespace_x500`), `from_bytes` / `to_bytes` / `write_bytes`, `from_u128` / `to_u128`, `version`, `variant`, `timestamp_ms`, `parse` (case-insensitive canonical hyphenated, 32-char simple hex, and `urn:uuid:...`), and `format` / `format_upper` / `format_simple` / `format_urn`. Generators cover replayable `new_v4() ! Rand` (via `std::rand`), OS CSPRNG `new_v4_secure() ! Rand` (via `std::crypto::secure_fill`, returning `EntropyUnavailable` in `@sim_test` and freestanding Wasm), time-ordered `new_v7() ! Clock, Rand` and deterministic `v7_from_parts`, streaming SHA-1 `new_v5` / `new_v5_bytes`, and SHA-256-based `new_v8_sha256` / `new_v8_sha256_bytes` plus custom `new_v8`. `Ulid` adds `ulid_new() ! Clock, Rand`, `ulid_from_parts`, `ulid_parse` (with Crockford `I`/`L` -> `1` and `O` -> `0` aliases and 128-bit overflow rejection), `ulid_format`, and lossless `Uuid` / `Bytes` / `u128` conversions. |
+| `std::log` | Pure-Trout structured leveled logging with zero ambient global mutable state. Defines `Level` (`Trace`, `Debug`, `Info`, `Warn`, `Error`, `Off` implementing `Ord` and `Eq`), `parse_level`, `level_from_env` / `level_from_env_or` (reading `TROUT_LOG` with `! Env`), typed structured `Field` values (`field_str`, `field_i64`, `field_u64`, `field_f64`, `field_bool`, `no_fields`), and bounded caller-pool formatters (`format_logfmt` with proper quoting/escaping and `format_json` emitting RFC 8259 JSON-lines via `std::json`). Explicit `Logger[W: io::Write]` (`logger`, `logger_with_limit`, `stderr_logger`, `log`, `log_at`, `log_plain`, `trace`/`debug`/`info`/`warn`/`error`, and `*_at` variants) short-circuits filtered levels before reading the clock or allocating, enforces `max_record_bytes` (`RecordTooLarge`), and propagates the concrete sink's static effects (`! IO` for `io::Stderr`, `! FS` for `fs::File`, or pure for `io::BytesCursor` with explicit timestamps and deterministic `@sim_test` capture). |
+
+[UUID API](../std/uuid.tr) · [Log API](../std/log.tr) · [Cross-backend tests](../crates/trout-cli/tests/std_uuid_log.rs)
+
 ## Verification
 
 Strict verification covers all shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
@@ -362,7 +371,7 @@ Strict verification covers all shipped modules. The regression test in `crates/t
 | Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
 | Symbols with proven obligations | 34 | 98 |
-| Symbols with zero obligations | 461 | 2255 |
+| Symbols with zero obligations | 461 | 2389 |
 | Proven obligations | 71 | 258 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |
 

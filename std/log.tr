@@ -1,0 +1,969 @@
+use std::bytes
+
+use std::clock
+
+use std::collections
+
+use std::env
+
+use std::fmt
+
+use std::io
+
+use std::json
+
+use std::slice
+
+use std::time
+
+/// Log severity levels, ordered from most verbose (`Trace`) to disabled (`Off`).
+pub enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Off,
+}
+
+/// Output wire format for structured log records.
+pub enum Format {
+    Logfmt,
+    Json,
+}
+
+/// Typed structured field value attached to a log record.
+pub enum FieldValue {
+    StrVal(Str),
+    I64Val(i64),
+    U64Val(u64),
+    F64Val(f64),
+    BoolVal(bool),
+}
+
+/// A single structured key-value field attached to a log record.
+pub struct Field {
+    pub key: Str,
+    pub value: FieldValue,
+}
+
+/// Errors produced by log configuration, formatting, or sink writes.
+pub enum LogError {
+    InvalidLevel,
+    RecordTooLarge,
+    ClockUnavailable,
+    WriteFailed(io::IoError),
+    LogPoolFull,
+}
+
+impl Level {
+    /// Numeric ordering rank (`Trace=0`, `Debug=1`, `Info=2`, `Warn=3`, `Error=4`, `Off=5`).
+    pub fn rank(self) -> i64 {
+        match self {
+            Trace => 0,
+            Debug => 1,
+            Info => 2,
+            Warn => 3,
+            Error => 4,
+            Off => 5,
+        }
+    }
+
+    /// Uppercase canonical label (`"TRACE"`, `"DEBUG"`, `"INFO"`, `"WARN"`, `"ERROR"`, `"OFF"`).
+    pub fn as_str(self) -> Str {
+        match self {
+            Trace => "TRACE",
+            Debug => "DEBUG",
+            Info => "INFO",
+            Warn => "WARN",
+            Error => "ERROR",
+            Off => "OFF",
+        }
+    }
+
+    /// Lowercase canonical label (`"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"`, `"off"`).
+    pub fn as_lower_str(self) -> Str {
+        match self {
+            Trace => "trace",
+            Debug => "debug",
+            Info => "info",
+            Warn => "warn",
+            Error => "error",
+            Off => "off",
+        }
+    }
+
+    /// Return `true` when a record at `msg_level` should be emitted under `self` as minimum level.
+    pub fn enabled(self, msg_level: Level) -> bool {
+        let min_r = self.rank()
+        let msg_r = msg_level.rank()
+        min_r < 5 && msg_r < 5 && msg_r >= min_r
+    }
+}
+
+impl collections::Eq for Level {
+    pub fn eq(self, other: Level) -> bool {
+        self.rank() == other.rank()
+    }
+}
+
+impl slice::Ord for Level {
+    pub fn cmp(self, other: Level) -> slice::Ordering {
+        let a = self.rank()
+        let b = other.rank()
+        if a < b {
+            slice::Less
+        } else if a > b {
+            slice::Greater
+        } else {
+            slice::Equal
+        }
+    }
+}
+
+/// Construct a string-valued structured field.
+pub fn field_str(key: Str, value: Str) -> Field {
+    Field { key: key, value: StrVal(value) }
+}
+
+/// Construct a signed 64-bit integer structured field.
+pub fn field_i64(key: Str, value: i64) -> Field {
+    Field { key: key, value: I64Val(value) }
+}
+
+/// Construct an unsigned 64-bit integer structured field.
+pub fn field_u64(key: Str, value: u64) -> Field {
+    Field { key: key, value: U64Val(value) }
+}
+
+/// Construct a 64-bit floating-point structured field.
+pub fn field_f64(key: Str, value: f64) -> Field {
+    Field { key: key, value: F64Val(value) }
+}
+
+/// Construct a boolean structured field.
+pub fn field_bool(key: Str, value: bool) -> Field {
+    Field { key: key, value: BoolVal(value) }
+}
+
+/// Return an empty `Slice[Field]` for log calls without extra structured fields.
+pub fn no_fields() -> Slice[Field] {
+    []
+}
+
+fn is_ascii_ws(c: i64) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn lower_ascii(c: i64) -> i64 {
+    if c >= 65 && c <= 90 {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn slice_eq_ascii_ci(s: Str, start: i64, end: i64, lit: Str) -> bool {
+    if end - start != lit.len {
+        return false
+    }
+    for i in 0..lit.len {
+        if lower_ascii(core::octet(s, start + i)) != core::octet(lit, i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse a log level name (case-insensitive, surrounding ASCII whitespace ignored).
+/// Recognizes `trace`, `debug`, `info`, `warn`, `warning`, `error`, `err`, and `off`.
+pub fn parse_level(s: Str) -> Result[Level, LogError] {
+    let mut start = 0
+    let mut end = s.len
+    while start < end && is_ascii_ws(core::octet(s, start)) {
+        start += 1
+    }
+    while end > start && is_ascii_ws(core::octet(s, end - 1)) {
+        end -= 1
+    }
+    if slice_eq_ascii_ci(s, start, end, "trace") {
+        Ok(Trace)
+    } else if slice_eq_ascii_ci(s, start, end, "debug") {
+        Ok(Debug)
+    } else if slice_eq_ascii_ci(s, start, end, "info") {
+        Ok(Info)
+    } else if slice_eq_ascii_ci(s, start, end, "warn") || slice_eq_ascii_ci(s, start, end, "warning") {
+        Ok(Warn)
+    } else if slice_eq_ascii_ci(s, start, end, "error") || slice_eq_ascii_ci(s, start, end, "err") {
+        Ok(Error)
+    } else if slice_eq_ascii_ci(s, start, end, "off") {
+        Ok(Off)
+    } else {
+        Err(InvalidLevel)
+    }
+}
+
+/// Read the log level from the `TROUT_LOG` environment variable.
+/// Returns `Ok(Info)` when `TROUT_LOG` is unset or empty, and `Err(InvalidLevel)`
+/// if it contains an unrecognized value.
+pub fn level_from_env() -> Result[Level, LogError] ! Env {
+    pool scratch = StackPool::fixed(128)
+    match env::var(mut scratch, "TROUT_LOG", 64) {
+        Ok(val) => {
+            let mut start = 0
+            let mut end = val.len
+            while start < end && is_ascii_ws(core::octet(val, start)) {
+                start += 1
+            }
+            while end > start && is_ascii_ws(core::octet(val, end - 1)) {
+                end -= 1
+            }
+            if start == end {
+                Ok(Info)
+            } else {
+                parse_level(val)
+            }
+        },
+        Err(e) => match e {
+            env::Unavailable => Ok(Info),
+            _ => Err(InvalidLevel),
+        },
+    }
+}
+
+/// Read the log level from `TROUT_LOG`, falling back to `default` when unset,
+/// empty, or unrecognized.
+pub fn level_from_env_or(default: Level) -> Level ! Env {
+    pool scratch = StackPool::fixed(128)
+    match env::var(mut scratch, "TROUT_LOG", 64) {
+        Ok(val) => match parse_level(val) {
+            Ok(lvl) => lvl,
+            Err(_) => default,
+        },
+        Err(_) => default,
+    }
+}
+
+// --- Logfmt formatting helpers ---
+fn is_finite_f64(n: f64) -> bool {
+    (n - n) == 0.0
+}
+
+fn logfmt_needs_quotes(s: Str) -> bool {
+    if s.len == 0 {
+        return true
+    }
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        if c <= 32 || c == 34 || c == 61 || c == 92 || c == 127 {
+            return true
+        }
+    }
+    false
+}
+
+fn hex_lower_byte(v: i64) -> u8 {
+    if v < 10 {
+        (48 + v) as u8
+    } else {
+        (87 + v) as u8
+    }
+}
+
+fn write_logfmt_quoted(mut w: fmt::Writer, s: Str) -> bool {
+    if !w.write_byte(34) {
+        return false
+    }
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        if c == 34 {
+            if !w.write_str("\\\"") {
+                return false
+            }
+        } else if c == 92 {
+            if !w.write_str("\\\\") {
+                return false
+            }
+        } else if c == 10 {
+            if !w.write_str("\\n") {
+                return false
+            }
+        } else if c == 13 {
+            if !w.write_str("\\r") {
+                return false
+            }
+        } else if c == 9 {
+            if !w.write_str("\\t") {
+                return false
+            }
+        } else if c < 32 || c == 127 {
+            if !w.write_str("\\u00") {
+                return false
+            }
+            if !w.write_byte(hex_lower_byte((c / 16) % 16)) {
+                return false
+            }
+            if !w.write_byte(hex_lower_byte(c % 16)) {
+                return false
+            }
+        } else {
+            if !w.write_byte(c as u8) {
+                return false
+            }
+        }
+    }
+    w.write_byte(34)
+}
+
+fn write_logfmt_str_val(mut w: fmt::Writer, s: Str) -> bool {
+    if logfmt_needs_quotes(s) {
+        write_logfmt_quoted(mut w, s)
+    } else {
+        w.write_str(s)
+    }
+}
+
+fn write_logfmt_key(mut w: fmt::Writer, key: Str) -> bool {
+    if key.len == 0 {
+        return w.write_str("_")
+    }
+    for i in 0..key.len {
+        let c = core::octet(key, i)
+        let out: u8 = if c <= 32 || c == 34 || c == 61 || c == 92 || c == 127 {
+            95
+        } else {
+            c as u8
+        }
+        if !w.write_byte(out) {
+            return false
+        }
+    }
+    true
+}
+
+fn write_timestamp_rfc3339(mut p: @stack, t: time::SystemTime) -> Result[Str, LogError] @p ! Alloc(p) {
+    let dt = match time::from_unix_utc(t) {
+        Some(d) => d,
+        None => return Err(ClockUnavailable),
+    }
+    match time::format_rfc3339(mut p, dt) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(LogPoolFull),
+    }
+}
+
+fn write_logfmt_into(mut p: @stack, mut w: fmt::Writer, ts: Option[time::SystemTime], level: Level, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+    match ts {
+        Some(t) => {
+            let ts_str = write_timestamp_rfc3339(mut p, t)?
+            if !w.write_str("ts=") || !w.write_str(ts_str) || !w.write_byte(32) {
+                return Err(RecordTooLarge)
+            }
+        },
+        None => {
+        },
+    }
+    if !w.write_str("level=") || !w.write_str(level.as_lower_str()) {
+        return Err(RecordTooLarge)
+    }
+    if target.len > 0 {
+        if !w.write_str(" target=") || !write_logfmt_str_val(mut w, target) {
+            return Err(RecordTooLarge)
+        }
+    }
+    if !w.write_str(" msg=") || !write_logfmt_str_val(mut w, msg) {
+        return Err(RecordTooLarge)
+    }
+    for i in 0..fields.len {
+        let f = match core::get(fields, i) {
+            Some(v) => v,
+            None => return Err(RecordTooLarge),
+        }
+        if !w.write_byte(32) || !write_logfmt_key(mut w, f.key) || !w.write_byte(61) {
+            return Err(RecordTooLarge)
+        }
+        let ok = match f.value {
+            StrVal(s) => write_logfmt_str_val(mut w, s),
+            I64Val(n) => w.write_i64(n),
+            U64Val(n) => w.write_u64(n),
+            F64Val(n) => w.write_f64(n),
+            BoolVal(b) => w.write_bool(b),
+        }
+        if !ok {
+            return Err(RecordTooLarge)
+        }
+    }
+    if !w.write_byte(10) {
+        return Err(RecordTooLarge)
+    }
+    Ok(true)
+}
+
+/// Format a structured log record as a newline-terminated logfmt line in `p`,
+/// bounded to at most `max_bytes`.
+pub fn format_logfmt(mut p: @stack, ts: Option[time::SystemTime], level: Level, target: Str, msg: Str, fields: Slice[Field], max_bytes: i64) -> Result[Str, LogError] @p ! Alloc(p) {
+    if max_bytes <= 0 {
+        return Err(RecordTooLarge)
+    }
+    let mut w = match fmt::writer(mut p, max_bytes) {
+        Ok(wr) => wr,
+        Err(_) => return Err(LogPoolFull),
+    }
+    let _ = write_logfmt_into(mut p, mut w, ts, level, target, msg, fields)?
+    match fmt::into_str(move w) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(RecordTooLarge),
+    }
+}
+
+// --- JSON-lines formatting helpers ---
+fn format_json_body(mut p: @stack, ts: Option[time::SystemTime], level: Level, target: Str, msg: Str, fields: Slice[Field], body_limit: i64) -> Result[Str, LogError] @p ! Alloc(p) {
+    if body_limit <= 2 {
+        return Err(RecordTooLarge)
+    }
+    let mut jw = match json::writer(mut p, body_limit) {
+        Ok(wr) => wr,
+        Err(_) => return Err(LogPoolFull),
+    }
+    if !jw.begin_object() {
+        return Err(RecordTooLarge)
+    }
+    match ts {
+        Some(t) => {
+            let ts_str = write_timestamp_rfc3339(mut p, t)?
+            if !jw.key("ts") || !jw.write_str(ts_str) {
+                return Err(RecordTooLarge)
+            }
+        },
+        None => {
+        },
+    }
+    if !jw.key("level") || !jw.write_str(level.as_lower_str()) {
+        return Err(RecordTooLarge)
+    }
+    if target.len > 0 {
+        if !jw.key("target") || !jw.write_str(target) {
+            return Err(RecordTooLarge)
+        }
+    }
+    if !jw.key("msg") || !jw.write_str(msg) {
+        return Err(RecordTooLarge)
+    }
+    for i in 0..fields.len {
+        let f = match core::get(fields, i) {
+            Some(v) => v,
+            None => return Err(RecordTooLarge),
+        }
+        if !jw.key(f.key) {
+            return Err(RecordTooLarge)
+        }
+        let ok = match f.value {
+            StrVal(s) => jw.write_str(s),
+            I64Val(n) => jw.write_i64(n),
+            U64Val(n) => jw.write_u64(n),
+            F64Val(n) => if is_finite_f64(n) {
+                jw.write_f64(n)
+            } else {
+                jw.write_null()
+            },
+            BoolVal(b) => jw.write_bool(b),
+        }
+        if !ok {
+            return Err(RecordTooLarge)
+        }
+    }
+    if !jw.end_object() {
+        return Err(RecordTooLarge)
+    }
+    match jw.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Err(RecordTooLarge),
+    }
+}
+
+fn format_json_bytes(mut p: @stack, ts: Option[time::SystemTime], level: Level, target: Str, msg: Str, fields: Slice[Field], max_bytes: i64) -> Result[Bytes, LogError] @p ! Alloc(p) {
+    if max_bytes <= 3 {
+        return Err(RecordTooLarge)
+    }
+    let body = format_json_body(mut p, ts, level, target, msg, fields, max_bytes - 1)?
+    let mut out = match Bytes::try_alloc(mut p, body.len + 1, 10) {
+        Ok(b) => b,
+        Err(_) => return Err(LogPoolFull),
+    }
+    for i in 0..body.len {
+        let _ = core::set(mut out, i, core::octet(body, i) as u8)
+    }
+    Ok(out)
+}
+
+/// Format a structured log record as a newline-terminated JSON object (JSON-lines) in `p`,
+/// bounded to at most `max_bytes`.
+pub fn format_json(mut p: @stack, ts: Option[time::SystemTime], level: Level, target: Str, msg: Str, fields: Slice[Field], max_bytes: i64) -> Result[Str, LogError] @p ! Alloc(p) {
+    if max_bytes <= 3 {
+        return Err(RecordTooLarge)
+    }
+    let body = format_json_body(mut p, ts, level, target, msg, fields, max_bytes - 1)?
+    let mut out = match Bytes::try_alloc(mut p, body.len + 1, 10) {
+        Ok(b) => b,
+        Err(_) => return Err(LogPoolFull),
+    }
+    for i in 0..body.len {
+        let _ = core::set(mut out, i, core::octet(body, i) as u8)
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(RecordTooLarge),
+    }
+}
+
+/// Explicit structured logger writing to a caller-supplied `io::Write` sink.
+/// Holds no ambient or global mutable state; effects propagate directly from `W`.
+pub struct Logger[W] {
+    sink: W,
+    min_level: Level,
+    fmt_mode: Format,
+    max_record_bytes: i64,
+}
+
+/// Create a logger with a default 4096-byte record formatting bound.
+pub fn logger[W](move sink: W, min_level: Level, format: Format) -> Logger[W] {
+    Logger { sink: sink, min_level: min_level, fmt_mode: format, max_record_bytes: 4096 }
+}
+
+/// Create a logger with an explicit per-record byte limit.
+pub fn logger_with_limit[W](move sink: W, min_level: Level, format: Format, max_record_bytes: i64) -> Logger[W] {
+    Logger { sink: sink, min_level: min_level, fmt_mode: format, max_record_bytes: max_record_bytes }
+}
+
+/// Create a logger writing to standard error (`io::Stderr`).
+pub fn stderr_logger(min_level: Level, format: Format) -> Logger[io::Stderr] {
+    logger(move io::stderr_stream(), min_level, format)
+}
+
+impl[W: io::Write] Logger[W] {
+    /// Return the current minimum log level.
+    pub fn level(self) -> Level {
+        self.min_level
+    }
+
+    /// Update the minimum log level.
+    pub fn set_level(mut self, level: Level) {
+        self.min_level = level
+    }
+
+    /// Return the current wire format (`Logfmt` or `Json`).
+    pub fn format(self) -> Format {
+        self.fmt_mode
+    }
+
+    /// Update the wire format (`Logfmt` or `Json`).
+    pub fn set_format(mut self, format: Format) {
+        self.fmt_mode = format
+    }
+
+    /// Return the per-record formatting byte limit.
+    pub fn max_record_bytes(self) -> i64 {
+        self.max_record_bytes
+    }
+
+    /// Return `true` if a record at `level` will be emitted by this logger.
+    pub fn enabled(self, level: Level) -> bool {
+        self.min_level.enabled(level)
+    }
+
+    /// Consume the logger and return the underlying sink.
+    pub fn into_inner(move self) -> W {
+        self.sink
+    }
+
+    /// Flush the underlying sink.
+    pub fn flush(mut self) -> Result[bool, LogError] {
+        match self.sink.flush() {
+            Ok(v) => Ok(v),
+            Err(e) => Err(WriteFailed(e)),
+        }
+    }
+
+    fn write_all_bytes(mut self, data: Bytes) -> Result[bool, LogError] {
+        let mut sent = 0
+        while sent < data.len {
+            let chunk = match core::view(data, sent, data.len) {
+                Some(v) => v,
+                None => return Err(RecordTooLarge),
+            }
+            let n = match self.sink.write(chunk) {
+                Ok(written) => written,
+                Err(e) => return Err(WriteFailed(e)),
+            }
+            if n <= 0 {
+                return Err(WriteFailed(io::Kind(io::UnexpectedEof)))
+            }
+            sent += n
+        }
+        Ok(true)
+    }
+
+    /// Emit a structured log record with an optional explicit timestamp.
+    /// Does not require `! Clock`; when `W` is an in-memory sink like `io::BytesCursor`,
+    /// this call is completely free of I/O and clock effects.
+    /// Returns `Ok(false)` when filtered out by level, or `Ok(true)` when written.
+    pub fn log_at(mut self, mut p: @stack, ts: Option[time::SystemTime], level: Level, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+        if !self.enabled(level) {
+            return Ok(false)
+        }
+        if self.max_record_bytes <= 0 {
+            return Err(RecordTooLarge)
+        }
+        match self.fmt_mode {
+            Logfmt => {
+                let mut w = match fmt::writer(mut p, self.max_record_bytes) {
+                    Ok(wr) => wr,
+                    Err(_) => return Err(LogPoolFull),
+                }
+                let _ = write_logfmt_into(mut p, mut w, ts, level, target, msg, fields)?
+                self.write_all_bytes(fmt::finish_view(w))
+            },
+            Json => {
+                let raw = format_json_bytes(mut p, ts, level, target, msg, fields, self.max_record_bytes)?
+                self.write_all_bytes(raw)
+            },
+        }
+    }
+
+    /// Emit a structured log record without a timestamp (no `! Clock` effect).
+    pub fn log_plain(mut self, mut p: @stack, level: Level, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+        self.log_at(mut p, None, level, target, msg, fields)
+    }
+
+    /// Emit a structured log record stamped with `time::system_now()`.
+    /// Short-circuits before reading the clock when `level` is filtered out.
+    pub fn log(mut self, mut p: @stack, level: Level, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Clock, Alloc(p) {
+        if !self.enabled(level) {
+            return Ok(false)
+        }
+        let now = match time::system_now() {
+            Ok(t) => t,
+            Err(_) => return Err(ClockUnavailable),
+        }
+        self.log_at(mut p, Some(now), level, target, msg, fields)
+    }
+
+    pub fn trace(mut self, mut p: @stack, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Clock, Alloc(p) {
+        self.log(mut p, Trace, target, msg, fields)
+    }
+
+    pub fn debug(mut self, mut p: @stack, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Clock, Alloc(p) {
+        self.log(mut p, Debug, target, msg, fields)
+    }
+
+    pub fn info(mut self, mut p: @stack, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Clock, Alloc(p) {
+        self.log(mut p, Info, target, msg, fields)
+    }
+
+    pub fn warn(mut self, mut p: @stack, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Clock, Alloc(p) {
+        self.log(mut p, Warn, target, msg, fields)
+    }
+
+    pub fn error(mut self, mut p: @stack, target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Clock, Alloc(p) {
+        self.log(mut p, Error, target, msg, fields)
+    }
+
+    pub fn trace_at(mut self, mut p: @stack, ts: Option[time::SystemTime], target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+        self.log_at(mut p, ts, Trace, target, msg, fields)
+    }
+
+    pub fn debug_at(mut self, mut p: @stack, ts: Option[time::SystemTime], target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+        self.log_at(mut p, ts, Debug, target, msg, fields)
+    }
+
+    pub fn info_at(mut self, mut p: @stack, ts: Option[time::SystemTime], target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+        self.log_at(mut p, ts, Info, target, msg, fields)
+    }
+
+    pub fn warn_at(mut self, mut p: @stack, ts: Option[time::SystemTime], target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+        self.log_at(mut p, ts, Warn, target, msg, fields)
+    }
+
+    pub fn error_at(mut self, mut p: @stack, ts: Option[time::SystemTime], target: Str, msg: Str, fields: Slice[Field]) -> Result[bool, LogError] ! Alloc(p) {
+        self.log_at(mut p, ts, Error, target, msg, fields)
+    }
+}
+
+// --- Tests ---
+@test
+fn levels_and_parsing() {
+    assert(Trace.cmp(Debug).is_less())
+    assert(Debug.cmp(Info).is_less())
+    assert(Info.cmp(Warn).is_less())
+    assert(Warn.cmp(Error).is_less())
+    assert(Error.cmp(Off).is_less())
+    assert_eq(Trace.as_str(), "TRACE")
+    assert_eq(Debug.as_str(), "DEBUG")
+    assert_eq(Info.as_str(), "INFO")
+    assert_eq(Warn.as_str(), "WARN")
+    assert_eq(Error.as_str(), "ERROR")
+    assert_eq(Off.as_str(), "OFF")
+    assert(Info.enabled(Info))
+    assert(Info.enabled(Warn))
+    assert(Info.enabled(Error))
+    assert(!Info.enabled(Debug))
+    assert(!Info.enabled(Trace))
+    assert(!Info.enabled(Off))
+    assert(!Off.enabled(Error))
+    assert(match parse_level("  TRACE\n") {
+        Ok(l) => l.eq(Trace),
+        Err(_) => false,
+    })
+    assert(match parse_level("Debug") {
+        Ok(l) => l.eq(Debug),
+        Err(_) => false,
+    })
+    assert(match parse_level("info") {
+        Ok(l) => l.eq(Info),
+        Err(_) => false,
+    })
+    assert(match parse_level("WARNING") {
+        Ok(l) => l.eq(Warn),
+        Err(_) => false,
+    })
+    assert(match parse_level("err") {
+        Ok(l) => l.eq(Error),
+        Err(_) => false,
+    })
+    assert(match parse_level("off") {
+        Ok(l) => l.eq(Off),
+        Err(_) => false,
+    })
+    assert(match parse_level("verbose") {
+        Err(e) => match e {
+            InvalidLevel => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+}
+
+@test
+fn logfmt_and_json_formatting_and_escaping() {
+    pool p = StackPool::fixed(8192)
+    let ts = Some(time::SystemTime { secs: 1700000000, nanos: 0 })
+    let fields: Slice[Field] = [field_str("user", "alice smith"), field_str("note", "a=\"b\"\n\\c"), field_i64("code", -42), field_u64("bytes", 1024), field_f64("latency_ms", 1.5), field_bool("ok", true)]
+    let lf = match format_logfmt(mut p, ts, Info, "http::server", "request handled", fields, 1024) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(lf, "ts=2023-11-14T22:13:20Z level=info target=http::server msg=\"request handled\" user=\"alice smith\" note=\"a=\\\"b\\\"\\n\\\\c\" code=-42 bytes=1024 latency_ms=1.5 ok=true\n")
+    // JSON-lines output must parse cleanly via std::json::parse
+    let jl = match format_json(mut p, ts, Warn, "db", "retry \"tx\"\nnow", fields, 1024) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(jl.len > 2)
+    assert_eq(core::octet(jl, jl.len - 1), 10)
+    let body = match core::view(jl, 0, jl.len - 1) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let doc = match json::parse(mut p, body) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match doc.field("ts") {
+        Some(v) => match v.as_str(mut p) {
+            Ok(opt) => match opt {
+                Some(s) => s,
+                None => "",
+            },
+            Err(_) => "",
+        },
+        None => "",
+    }, "2023-11-14T22:13:20Z")
+    assert_eq(match doc.field("level") {
+        Some(v) => match v.as_str(mut p) {
+            Ok(opt) => match opt {
+                Some(s) => s,
+                None => "",
+            },
+            Err(_) => "",
+        },
+        None => "",
+    }, "warn")
+    assert_eq(match doc.field("target") {
+        Some(v) => match v.as_str(mut p) {
+            Ok(opt) => match opt {
+                Some(s) => s,
+                None => "",
+            },
+            Err(_) => "",
+        },
+        None => "",
+    }, "db")
+    assert_eq(match doc.field("msg") {
+        Some(v) => match v.as_str(mut p) {
+            Ok(opt) => match opt {
+                Some(s) => s,
+                None => "",
+            },
+            Err(_) => "",
+        },
+        None => "",
+    }, "retry \"tx\"\nnow")
+    assert_eq(match doc.field("code") {
+        Some(v) => match v.as_i64() {
+            Some(n) => n,
+            None => 0,
+        },
+        None => 0,
+    }, -42)
+    assert(match doc.field("ok") {
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => false,
+        },
+        None => false,
+    })
+    // RecordTooLarge bound enforcement
+    assert(match format_logfmt(mut p, ts, Info, "t", "message too long for cap", fields, 16) {
+        Err(e) => match e {
+            RecordTooLarge => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    assert(match format_json(mut p, ts, Info, "t", "message too long for cap", fields, 16) {
+        Err(e) => match e {
+            RecordTooLarge => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    // Pool exhaustion returns LogPoolFull
+    pool tiny = StackPool::fixed(16)
+    assert(match format_logfmt(mut tiny, None, Info, "t", "hi", no_fields(), 256) {
+        Err(e) => match e {
+            LogPoolFull => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+}
+
+@test
+fn pure_in_memory_logger_without_clock_or_io() {
+    pool p = StackPool::fixed(16384)
+    let sink_buf = match Bytes::try_alloc(mut p, 512, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut log = logger_with_limit(move io::write_cursor(sink_buf), Info, Logfmt, 512)
+    // Debug is filtered out before allocating or writing.
+    let skipped = match log.debug_at(mut p, None, "app", "hidden", no_fields()) {
+        Ok(emitted) => emitted,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!skipped)
+    // Info is emitted cleanly without ! Clock or ! IO.
+    let f1: Slice[Field] = [field_i64("port", 8080)]
+    let wrote1 = match log.info_at(mut p, None, "app", "started", f1) {
+        Ok(emitted) => emitted,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(wrote1)
+    // Switch format at runtime to Json and log an Error.
+    log.set_format(Json)
+    let wrote2 = match log.error_at(mut p, None, "app", "boom", no_fields()) {
+        Ok(emitted) => emitted,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(wrote2)
+    let cursor = log.into_inner()
+    let captured = match Str::from_bytes(mut p, cursor.written()) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(captured, "level=info target=app msg=started port=8080\n{\"level\":\"error\",\"target\":\"app\",\"msg\":\"boom\"}\n")
+}
+
+@test
+fn env_level_lookup() ! Env {
+    let _ = env::set_var("TROUT_LOG", "warn")
+    assert(match level_from_env() {
+        Ok(l) => l.eq(Warn),
+        Err(_) => false,
+    })
+    assert(level_from_env_or(Debug).eq(Warn))
+    let _ = env::set_var("TROUT_LOG", "bogus")
+    assert(match level_from_env() {
+        Err(e) => match e {
+            InvalidLevel => true,
+            _ => false,
+        },
+        Ok(_) => false,
+    })
+    assert(level_from_env_or(Debug).eq(Debug))
+    let _ = env::remove_var("TROUT_LOG")
+    assert(match level_from_env() {
+        Ok(l) => l.eq(Info),
+        Err(_) => false,
+    })
+}
+
+@sim_test
+fn deterministic_sim_logging_with_virtual_clock() ! Clock, Async {
+    pool p = StackPool::fixed(16384)
+    let sink_buf = match Bytes::try_alloc(mut p, 1024, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut log = logger(move io::write_cursor(sink_buf), Info, Logfmt)
+    let f1: Slice[Field] = [field_u64("step", 1)]
+    assert(match log.info(mut p, "sim", "boot", f1) {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    assert(clock::sleep_ms(5000).await)
+    let f2: Slice[Field] = [field_u64("step", 2)]
+    assert(match log.warn(mut p, "sim", "tick", f2) {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    let cursor = log.into_inner()
+    let captured = match Str::from_bytes(mut p, cursor.written()) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(captured, "ts=1970-01-01T00:00:00Z level=info target=sim msg=boot step=1\nts=1970-01-01T00:00:05Z level=warn target=sim msg=tick step=2\n")
+}
