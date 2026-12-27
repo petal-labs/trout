@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Removed the 350-line native source cap on `crates/trout-rt-abi` in `ci/quality.py` to support slimming and splitting the compiled runtime ABI as Trout grows, while preserving its `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`, staticlib, and `trout-runtime`-only dependency gates.
 - `trout-kernel` now holds only the Alethe proof checker, sort checker and verdict types. SHA-256 and `JsonVal` moved to the new `trout-core` crate, and certificate hashing and the proof cache key moved to `trout-verify`. No digest, verdict or output changed, and `KERNEL_VERSION` is unchanged. (#143)
 - Added pure-Trout `std::uuid` (`std/uuid.tr`) and `std::log` (`std/log.tr`) modules: (#136)
   - `std::uuid` implements RFC 9562 `Uuid` and Crockford Base32 `Ulid` value types with `slice::Ord`, `collections::Eq`, and `collections::Hash` for direct `HashMap`/`BTreeMap` key use, `nil`/`max` and DNS/URL/OID/X.500 namespaces, canonical/simple/URN parsing and formatting, `from_bytes`/`to_bytes`/`from_u128`/`to_u128`, replayable `new_v4` (`! Rand`), CSPRNG `new_v4_secure` (`! Rand`), time-ordered `new_v7` (`! Clock, Rand`) and deterministic `v7_from_parts`, streaming SHA-1 `new_v5`/`new_v5_bytes`, SHA-256-based `new_v8_sha256`/`new_v8_sha256_bytes` and custom `new_v8`, and `Ulid` (`ulid_new`, `ulid_from_parts`, `ulid_parse`, `ulid_format`).

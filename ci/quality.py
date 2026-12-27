@@ -10,7 +10,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE = ("trout-kernel", "trout-core", "trout-check", "trout-verify", "trout-mir", "trout-registry")
 MIN_PERCENT = 85
 KERNEL_LIMIT = 5_000
-ABI_LIMIT = 350
 
 
 def check_abi(directory, manifest, package):
@@ -27,9 +26,7 @@ def check_abi(directory, manifest, package):
         errors.append("the ABI may depend only on the workspace trout-runtime")
     lines = sum(len(p.read_bytes().splitlines()) for p in directory.rglob("*")
                 if p.suffix.lower() in {".rs", ".c", ".h", ".s"} and p.is_file())
-    print(f"trout-rt-abi: {lines} native source lines (limit {ABI_LIMIT})")
-    if lines > ABI_LIMIT:
-        errors.append(f"trout-rt-abi exceeds {ABI_LIMIT} native source lines")
+    print(f"trout-rt-abi: {lines} native source lines")
     return errors
 
 

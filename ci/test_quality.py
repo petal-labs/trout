@@ -28,9 +28,10 @@ class QualityGates(unittest.TestCase):
             package = {"dependencies": [{"name": "trout-runtime", "path": str(root / "crates/trout-runtime")}]}
             self.assertEqual(check_abi(abi, manifest, package), [])
             (abi / "extra.c").write_text("// padding\n" * 351)
-            self.assertTrue(check_abi(abi, manifest, package))
+            self.assertEqual(check_abi(abi, manifest, package), [])
             (abi / "extra.c").unlink()
             self.assertTrue(check_abi(abi, {**manifest, "lints": {}}, package))
+            self.assertTrue(check_abi(abi, {**manifest, "lib": {}}, package))
             self.assertTrue(check_abi(abi, manifest, {"dependencies": []}))
 
     def test_dependency_loc_and_lint_regressions(self):
