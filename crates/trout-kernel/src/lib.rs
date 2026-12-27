@@ -1,4 +1,6 @@
-//! Trout Trusted Computing Base (`trout-kernel`): zero external dependencies, zero `unsafe`.
+//! Zero-dependency Alethe proof checker, sort checker and 3-valued verdict types.
+//!
+//! This is the Trout Trusted Computing Base (`trout-kernel`): zero external dependencies, zero `unsafe`.
 
 pub mod alethe;
 pub mod sorts;

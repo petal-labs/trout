@@ -1553,8 +1553,8 @@ mod tests {
     #[test]
     fn certificate_hash_matches_kernel_era_hash() {
         let sig = int_signature(["x".to_string()]);
-        let cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n\
-                    (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+        let cert = "(assume   h1 (<=  x 10))\n\n  (assume h2   (>= x   11))\n\
+                    (step t1 (cl)   :rule la_generic :premises (h1   h2) :args (1 1))";
         let checked = check_alethe_proof(cert, &sig).expect("valid Farkas proof must pass");
         assert_eq!(
             certificate_hash(&checked),

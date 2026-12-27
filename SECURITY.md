@@ -27,8 +27,9 @@ Include as much of the following as you can:
 
 We treat issues affecting the following trust boundaries as high priority:
 
-- **Proof-checking kernel (`crates/trout-kernel`):** Soundness bugs that accept an invalid or hole-containing Alethe proof, produce a false `proven` verdict, or bypass `trout.lock.spec` integrity checks.
-- **Capability, effect, and trust enforcement (`crates/trout-check`, `crates/trout-cli`):** Bypasses that let a dependency exercise ungranted ambient effects, invoke FFI or `@unverified` code without root `[trust]` approval, or silently widen capabilities.
+- **Proof-checking kernel (`crates/trout-kernel`):** Soundness bugs that accept an invalid or hole-containing Alethe proof, or produce a false `proven` verdict.
+- **Capability, effect, and trust enforcement (`crates/trout-check`, `crates/trout-cli`):** Bypasses that let a dependency exercise ungranted ambient effects, invoke FFI or `@unverified` code without root `[trust]` approval, silently widen capabilities, or bypass `trout.lock.spec` integrity checks.
+- **Toolchain digests (`crates/trout-core`):** Defects in the SHA-256 used for lock, registry, and proof-cache identities that let a wrong digest be accepted or two distinct inputs share an identity.
 - **Signed package registry (`crates/trout-registry`):** Signature, Sigstore/Rekor, or root-chain verification bypasses; rollback/equivocation acceptance; path traversal or unsafe archive extraction.
 - **Runtime, TLS, and cryptography (`crates/trout-runtime`, `crates/trout-rt-abi`):** Memory safety violations, FFI boundary guard bypasses, TLS 1.3 / SPIFFE authorization flaws, or cryptographic primitive defects.
 - **Toolchain & editor servers (`trout-cli`, `trout-lsp`):** Arbitrary code execution, command injection, or unintended file access when checking, verifying, formatting, or inspecting untrusted source files or manifests.
