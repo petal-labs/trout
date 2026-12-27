@@ -3335,7 +3335,11 @@ impl Process {
     }
 }
 thread_local! {static PROCESS:std::cell::RefCell<Process>=std::cell::RefCell::new(Process::Host(FileTable::default()));}
+fn release_owned(base: usize, extent: usize) {
+    PROCESS.with_borrow_mut(|p| p.files().release(base, extent));
+}
 pub fn process<T>(f: impl FnOnce(&mut FileTable) -> T) -> T {
+    crate::release_hook::register(release_owned);
     PROCESS.with_borrow_mut(|p| f(p.files()))
 }
 #[repr(C)]

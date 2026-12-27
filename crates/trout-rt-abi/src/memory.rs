@@ -77,7 +77,7 @@ pub unsafe extern "C" fn trout_rt_vm_drop(owner: *mut *mut Map) {
         while !(*owner).is_null() {
             let node = (*owner).read();
             *owner = node.previous;
-            super::trout_rt_release_files(node.base, node.total as i64);
+            trout_runtime::release_hook::release(node.base as usize, node.total);
             #[cfg(target_family = "wasm")]
             {
                 let layout = Layout::from_size_align(node.total, align_of::<Map>()).unwrap();
