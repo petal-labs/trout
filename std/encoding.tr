@@ -1,8 +1,15 @@
+use std::bytes
+
 pub enum EncodingError {
     InvalidHex,
     InvalidBase64,
     InvalidCsv,
     EncodingPoolFull,
+    InvalidBase32,
+    InvalidPem,
+    InvalidDer,
+    InvalidVarint,
+    VarintOverflow,
 }
 
 pub fn hex_encoded_len(n: i64) -> i64
@@ -433,6 +440,1611 @@ pub fn csv_format_row(mut p: @stack, fields: Slice[Str]) -> Result[Str, Encoding
         Ok(v) => Ok(v),
         Err(_) => Err(EncodingPoolFull),
     }
+}
+
+// ============================================================================
+// Base32 & Base32hex (RFC 4648 Sections 6 & 7)
+// ============================================================================
+/// Eight output octets per five input octets, rounding the last group up.
+pub fn base32_encoded_len(n: i64) -> i64
+  req n >= 0 && n <= 1152921504606846975
+  ens ret >= 0 && ret <= 9223372036854775800
+{
+    ((n + 4) / 5) * 8
+}
+
+fn base32_digit_count(rem: i64) -> i64
+  ens ret >= 0 && ret <= 7
+{
+    if rem == 1 {
+        2
+    } else if rem == 2 {
+        4
+    } else if rem == 3 {
+        5
+    } else if rem == 4 {
+        7
+    } else {
+        0
+    }
+}
+
+fn encode32(mut p: @stack, data: Bytes, alphabet: Str, padded: bool) -> Result[Str, EncodingError] @p ! Alloc(p) {
+    if data.len == 0 {
+        return Ok("")
+    }
+    if data.len > 1152921504606846975 {
+        return Err(EncodingPoolFull)
+    }
+    let full_groups = data.len / 5
+    let rem = data.len % 5
+    let digits = full_groups * 8 + base32_digit_count(rem)
+    let out_len = if padded {
+        ((data.len + 4) / 5) * 8
+    } else {
+        digits
+    }
+    let mut out = match Bytes::try_alloc(mut p, out_len, 61) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let mut in_pos = 0
+    let mut out_pos = 0
+    while in_pos < data.len {
+        let left = data.len - in_pos
+        let b0 = core::octet(data, in_pos)
+        let b1 = if left > 1 {
+            core::octet(data, in_pos + 1)
+        } else {
+            0
+        }
+        let b2 = if left > 2 {
+            core::octet(data, in_pos + 2)
+        } else {
+            0
+        }
+        let b3 = if left > 3 {
+            core::octet(data, in_pos + 3)
+        } else {
+            0
+        }
+        let b4 = if left > 4 {
+            core::octet(data, in_pos + 4)
+        } else {
+            0
+        }
+        let c0 = (b0 >> 3) & 31
+        let c1 = ((b0 & 7) << 2) | ((b1 >> 6) & 3)
+        let _ = core::set(mut out, out_pos, core::octet(alphabet, c0) as u8)
+        let _ = core::set(mut out, out_pos + 1, core::octet(alphabet, c1) as u8)
+        if left > 1 {
+            let c2 = (b1 >> 1) & 31
+            let c3 = ((b1 & 1) << 4) | ((b2 >> 4) & 15)
+            let _ = core::set(mut out, out_pos + 2, core::octet(alphabet, c2) as u8)
+            let _ = core::set(mut out, out_pos + 3, core::octet(alphabet, c3) as u8)
+        }
+        if left > 2 {
+            let c4 = ((b2 & 15) << 1) | ((b3 >> 7) & 1)
+            let _ = core::set(mut out, out_pos + 4, core::octet(alphabet, c4) as u8)
+        }
+        if left > 3 {
+            let c5 = (b3 >> 2) & 31
+            let c6 = ((b3 & 3) << 3) | ((b4 >> 5) & 7)
+            let _ = core::set(mut out, out_pos + 5, core::octet(alphabet, c5) as u8)
+            let _ = core::set(mut out, out_pos + 6, core::octet(alphabet, c6) as u8)
+        }
+        if left > 4 {
+            let c7 = b4 & 31
+            let _ = core::set(mut out, out_pos + 7, core::octet(alphabet, c7) as u8)
+        }
+        in_pos += 5
+        out_pos += 8
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(EncodingPoolFull),
+    }
+}
+
+fn quintet(c: i64, hex_alpha: bool) -> i64
+  ens ret >= -1 && ret <= 31
+{
+    if hex_alpha {
+        if c >= 48 && c <= 57 {
+            return c - 48
+        }
+        if c >= 65 && c <= 86 {
+            return c - 55
+        }
+        return -1
+    }
+    if c >= 65 && c <= 90 {
+        return c - 65
+    }
+    if c >= 50 && c <= 55 {
+        return c - 24
+    }
+    return -1
+}
+
+fn decode32(mut p: @stack, text: Str, hex_alpha: bool, padded: bool) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+    if text.len == 0 {
+        return match Bytes::try_alloc(mut p, 0, 0) {
+            Ok(b) => Ok(b),
+            Err(_) => Err(EncodingPoolFull),
+        }
+    }
+    let mut digits = text.len
+    if padded {
+        if digits % 8 != 0 {
+            return Err(InvalidBase32)
+        }
+        let mut pad = 0
+        while pad < 6 && digits > 0 && core::octet(text, digits - 1) == 61 {
+            digits -= 1
+            pad += 1
+        }
+        if pad > 0 {
+            let tail_check = digits % 8
+            if tail_check == 0 || tail_check == 1 || tail_check == 3 || tail_check == 6 {
+                return Err(InvalidBase32)
+            }
+        }
+    }
+    let tail = digits % 8
+    if tail == 1 || tail == 3 || tail == 6 {
+        return Err(InvalidBase32)
+    }
+    for i in 0..digits {
+        if quintet(core::octet(text, i), hex_alpha) < 0 {
+            return Err(InvalidBase32)
+        }
+    }
+    if tail > 0 {
+        let last = quintet(core::octet(text, digits - 1), hex_alpha)
+        if (tail == 2 && (last & 3) != 0) || (tail == 4 && (last & 15) != 0) || (tail == 5 && (last & 1) != 0) || (tail == 7 && (last & 7) != 0) {
+            return Err(InvalidBase32)
+        }
+    }
+    let tail_bytes = if tail == 0 {
+        0
+    } else if tail == 2 {
+        1
+    } else if tail == 4 {
+        2
+    } else if tail == 5 {
+        3
+    } else {
+        4
+    }
+    let n = (digits / 8) * 5 + tail_bytes
+    let mut out = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let mut in_pos = 0
+    let mut out_pos = 0
+    while in_pos < digits {
+        let left = digits - in_pos
+        let q0 = quintet(core::octet(text, in_pos), hex_alpha)
+        let q1 = quintet(core::octet(text, in_pos + 1), hex_alpha)
+        let _ = core::set(mut out, out_pos, ((q0 << 3) | (q1 >> 2)) as u8)
+        if left >= 4 {
+            let q2 = quintet(core::octet(text, in_pos + 2), hex_alpha)
+            let q3 = quintet(core::octet(text, in_pos + 3), hex_alpha)
+            let _ = core::set(mut out, out_pos + 1, (((q1 & 3) << 6) | (q2 << 1) | (q3 >> 4)) as u8)
+            if left >= 5 {
+                let q4 = quintet(core::octet(text, in_pos + 4), hex_alpha)
+                let _ = core::set(mut out, out_pos + 2, (((q3 & 15) << 4) | (q4 >> 1)) as u8)
+                if left >= 7 {
+                    let q5 = quintet(core::octet(text, in_pos + 5), hex_alpha)
+                    let q6 = quintet(core::octet(text, in_pos + 6), hex_alpha)
+                    let _ = core::set(mut out, out_pos + 3, (((q4 & 1) << 7) | (q5 << 2) | (q6 >> 3)) as u8)
+                    if left >= 8 {
+                        let q7 = quintet(core::octet(text, in_pos + 7), hex_alpha)
+                        let _ = core::set(mut out, out_pos + 4, (((q6 & 7) << 5) | q7) as u8)
+                    }
+                }
+            }
+        }
+        in_pos += 8
+        out_pos += 5
+    }
+    Ok(out)
+}
+
+/// Encode bytes with RFC 4648 standard Base32 (`A-Z`, `2-7`) with `=` padding.
+pub fn base32_encode(mut p: @stack, data: Bytes) -> Result[Str, EncodingError] @p ! Alloc(p) {
+    encode32(mut p, data, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", true)
+}
+
+/// Encode bytes with RFC 4648 standard Base32 (`A-Z`, `2-7`) without padding.
+pub fn base32_encode_nopad(mut p: @stack, data: Bytes) -> Result[Str, EncodingError] @p ! Alloc(p) {
+    encode32(mut p, data, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", false)
+}
+
+/// Decode padded RFC 4648 standard Base32, rejecting non-canonical trailing bits.
+pub fn base32_decode(mut p: @stack, text: Str) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+    decode32(mut p, text, false, true)
+}
+
+/// Decode unpadded RFC 4648 standard Base32, rejecting `=` padding and non-canonical trailing bits.
+pub fn base32_decode_nopad(mut p: @stack, text: Str) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+    decode32(mut p, text, false, false)
+}
+
+/// Encode bytes with RFC 4648 Base32hex (`0-9`, `A-V`) with `=` padding.
+pub fn base32hex_encode(mut p: @stack, data: Bytes) -> Result[Str, EncodingError] @p ! Alloc(p) {
+    encode32(mut p, data, "0123456789ABCDEFGHIJKLMNOPQRSTUV", true)
+}
+
+/// Encode bytes with RFC 4648 Base32hex (`0-9`, `A-V`) without padding.
+pub fn base32hex_encode_nopad(mut p: @stack, data: Bytes) -> Result[Str, EncodingError] @p ! Alloc(p) {
+    encode32(mut p, data, "0123456789ABCDEFGHIJKLMNOPQRSTUV", false)
+}
+
+/// Decode padded RFC 4648 Base32hex, rejecting non-canonical trailing bits.
+pub fn base32hex_decode(mut p: @stack, text: Str) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+    decode32(mut p, text, true, true)
+}
+
+/// Decode unpadded RFC 4648 Base32hex, rejecting `=` padding and non-canonical trailing bits.
+pub fn base32hex_decode_nopad(mut p: @stack, text: Str) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+    decode32(mut p, text, true, false)
+}
+
+// ============================================================================
+// PEM (RFC 7468)
+// ============================================================================
+/// A decoded RFC 7468 PEM block owning its label and DER payload in the caller's pool.
+pub struct PemBlock @p {
+    pub label: Str,
+    pub der: Bytes,
+}
+
+fn is_valid_pem_label(label: Str) -> bool {
+    if label.len == 0 {
+        return false
+    }
+    let first = core::octet(label, 0)
+    let last = core::octet(label, label.len - 1)
+    if first == 32 || last == 32 || first == 45 || last == 45 {
+        return false
+    }
+    let mut prev_sep = false
+    for i in 0..label.len {
+        let c = core::octet(label, i)
+        if c < 32 || c > 126 {
+            return false
+        }
+        let is_sep = c == 32 || c == 45
+        if is_sep && prev_sep {
+            return false
+        }
+        prev_sep = is_sep
+    }
+    true
+}
+
+fn str_matches_at(haystack: Str, at: i64, needle: Str) -> bool {
+    if at < 0 || needle.len > haystack.len - at {
+        return false
+    }
+    for i in 0..needle.len {
+        if core::octet(haystack, at + i) != core::octet(needle, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn line_end(text: Str, start: i64) -> (i64, i64) {
+    let mut i = start
+    while i < text.len {
+        let c = core::octet(text, i)
+        if c == 10 {
+            let content_end = if i > start && core::octet(text, i - 1) == 13 {
+                i - 1
+            } else {
+                i
+            }
+            return (content_end, i + 1)
+        }
+        i += 1
+    }
+    let content_end = if i > start && core::octet(text, i - 1) == 13 {
+        i - 1
+    } else {
+        i
+    }
+    (content_end, i)
+}
+
+fn trim_trailing_hws(text: Str, start: i64, end: i64) -> i64 {
+    let mut hi = end
+    while hi > start {
+        let c = core::octet(text, hi - 1)
+        if c == 32 || c == 9 {
+            hi -= 1
+        } else {
+            break
+        }
+    }
+    hi
+}
+
+struct PemSpan {
+    label_start: i64,
+    label_end: i64,
+    body_start: i64,
+    body_end: i64,
+    next_pos: i64,
+}
+
+fn find_next_pem(text: Str, from: i64) -> Result[Option[PemSpan], EncodingError] {
+    let mut pos = from
+    let mut found_begin = false
+    let mut label_start = 0
+    let mut label_end = 0
+    let mut body_start = 0
+    while pos < text.len {
+        let (raw_end, next) = line_end(text, pos)
+        let end = trim_trailing_hws(text, pos, raw_end)
+        let line_len = end - pos
+        if !found_begin {
+            if line_len > 16 && str_matches_at(text, pos, "-----BEGIN ") && str_matches_at(text, end - 5, "-----") {
+                label_start = pos + 11
+                label_end = end - 5
+                let label = match core::view(text, label_start, label_end) {
+                    Some(v) => v,
+                    None => return Err(InvalidPem),
+                }
+                if !is_valid_pem_label(label) {
+                    return Err(InvalidPem)
+                }
+                found_begin = true
+                body_start = next
+            }
+        } else {
+            if line_len > 14 && str_matches_at(text, pos, "-----END ") && str_matches_at(text, end - 5, "-----") {
+                let end_label = match core::view(text, pos + 9, end - 5) {
+                    Some(v) => v,
+                    None => return Err(InvalidPem),
+                }
+                let begin_label = match core::view(text, label_start, label_end) {
+                    Some(v) => v,
+                    None => return Err(InvalidPem),
+                }
+                if !end_label.eq(begin_label) {
+                    return Err(InvalidPem)
+                }
+                return Ok(Some(PemSpan { label_start: label_start, label_end: label_end, body_start: body_start, body_end: pos, next_pos: next }))
+            }
+        }
+        pos = next
+    }
+    if found_begin {
+        return Err(InvalidPem)
+    }
+    Ok(None)
+}
+
+fn decode_pem_span(mut p: @stack, text: Str, span: PemSpan) -> Result[PemBlock, EncodingError] @p ! Alloc(p) {
+    let label_view = match core::view(text, span.label_start, span.label_end) {
+        Some(v) => v,
+        None => return Err(InvalidPem),
+    }
+    let label = match Str::from_bytes(mut p, match Bytes::from_str(mut p, label_view) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }) {
+        Ok(s) => s,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let mut b64_len = 0
+    for i in span.body_start..span.body_end {
+        let c = core::octet(text, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            continue
+        }
+        b64_len += 1
+    }
+    let mut compact = match Bytes::try_alloc(mut p, b64_len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let mut at = 0
+    for i in span.body_start..span.body_end {
+        let c = core::octet(text, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            continue
+        }
+        let _ = core::set(mut compact, at, c as u8)
+        at += 1
+    }
+    let compact_str = match Bytes::into_str(move compact) {
+        Ok(s) => s,
+        Err(_) => return Err(InvalidPem),
+    }
+    let der = match base64_decode(mut p, compact_str) {
+        Ok(b) => b,
+        Err(EncodingPoolFull) => return Err(EncodingPoolFull),
+        Err(_) => return Err(InvalidPem),
+    }
+    Ok(PemBlock { label: label, der: der })
+}
+
+/// Decode the first RFC 7468 PEM block in `text`.
+pub fn pem_decode(mut p: @stack, text: Str) -> Result[PemBlock, EncodingError] @p ! Alloc(p) {
+    match find_next_pem(text, 0)? {
+        Some(span) => decode_pem_span(mut p, text, span),
+        None => Err(InvalidPem),
+    }
+}
+
+/// Decode every RFC 7468 PEM block in `text` (for example a certificate chain).
+pub fn pem_decode_all(mut p: @stack, text: Str) -> Result[Slice[PemBlock], EncodingError] @p ! Alloc(p) {
+    let mut count = 0
+    let mut pos = 0
+    while true {
+        match find_next_pem(text, pos)? {
+            Some(span) => {
+                count += 1
+                pos = span.next_pos
+            },
+            None => break,
+        }
+    }
+    if count == 0 {
+        return Err(InvalidPem)
+    }
+    let empty_bytes = match Bytes::try_alloc(mut p, 0, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let placeholder = PemBlock { label: "", der: empty_bytes }
+    let mut out = match p.try_alloc_slice[PemBlock](count, placeholder) {
+        Ok(s) => s,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    pos = 0
+    for idx in 0..count {
+        let span = match find_next_pem(text, pos)? {
+            Some(sp) => sp,
+            None => return Err(InvalidPem),
+        }
+        let block = decode_pem_span(mut p, text, span)?
+        let _ = core::set(mut out, idx, block)
+        pos = span.next_pos
+    }
+    Ok(out)
+}
+
+/// Encode `der` bytes as an RFC 7468 PEM block wrapped at 64 Base64 characters per line.
+pub fn pem_encode(mut p: @stack, label: Str, der: Bytes) -> Result[Str, EncodingError] @p ! Alloc(p) {
+    if !is_valid_pem_label(label) {
+        return Err(InvalidPem)
+    }
+    let b64 = base64_encode(mut p, der)?
+    let lines = if b64.len == 0 {
+        0
+    } else {
+        (b64.len + 63) / 64
+    }
+    // Header: "-----BEGIN " (11) + label + "-----\n" (6)
+    // Footer: "-----END " (9) + label + "-----\n" (6)
+    if label.len > i64::MAX / 4 || b64.len > i64::MAX / 2 {
+        return Err(EncodingPoolFull)
+    }
+    let total = 17 + label.len + b64.len + lines + 15 + label.len
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let mut pos = 0
+    let begin_pre = "-----BEGIN "
+    for i in 0..begin_pre.len {
+        let _ = core::set(mut out, pos, core::octet(begin_pre, i) as u8)
+        pos += 1
+    }
+    for i in 0..label.len {
+        let _ = core::set(mut out, pos, core::octet(label, i) as u8)
+        pos += 1
+    }
+    let dashes_nl = "-----\n"
+    for i in 0..dashes_nl.len {
+        let _ = core::set(mut out, pos, core::octet(dashes_nl, i) as u8)
+        pos += 1
+    }
+    let mut off = 0
+    while off < b64.len {
+        let chunk = if b64.len - off < 64 {
+            b64.len - off
+        } else {
+            64
+        }
+        for j in 0..chunk {
+            let _ = core::set(mut out, pos, core::octet(b64, off + j) as u8)
+            pos += 1
+        }
+        let _ = core::set(mut out, pos, 10 as u8)
+        pos += 1
+        off += chunk
+    }
+    let end_pre = "-----END "
+    for i in 0..end_pre.len {
+        let _ = core::set(mut out, pos, core::octet(end_pre, i) as u8)
+        pos += 1
+    }
+    for i in 0..label.len {
+        let _ = core::set(mut out, pos, core::octet(label, i) as u8)
+        pos += 1
+    }
+    for i in 0..dashes_nl.len {
+        let _ = core::set(mut out, pos, core::octet(dashes_nl, i) as u8)
+        pos += 1
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(EncodingPoolFull),
+    }
+}
+
+// ============================================================================
+// DER / ASN.1 TLV (ITU-T X.690 Distinguished Encoding Rules)
+// ============================================================================
+pub const DER_TAG_BOOLEAN: u8 = 1
+
+pub const DER_TAG_INTEGER: u8 = 2
+
+pub const DER_TAG_BIT_STRING: u8 = 3
+
+pub const DER_TAG_OCTET_STRING: u8 = 4
+
+pub const DER_TAG_NULL: u8 = 5
+
+pub const DER_TAG_OID: u8 = 6
+
+pub const DER_TAG_UTF8_STRING: u8 = 12
+
+pub const DER_TAG_PRINTABLE_STRING: u8 = 19
+
+pub const DER_TAG_IA5_STRING: u8 = 22
+
+pub const DER_TAG_UTC_TIME: u8 = 23
+
+pub const DER_TAG_GENERALIZED_TIME: u8 = 24
+
+pub const DER_TAG_SEQUENCE: u8 = 48
+
+pub const DER_TAG_SET: u8 = 49
+
+/// A zero-copy ASN.1 DER Tag-Length-Value element.
+pub struct DerTlv {
+    pub tag: u8,
+    pub value: Bytes,
+    pub raw: Bytes,
+}
+
+/// A validated ASN.1 DER BIT STRING payload.
+pub struct DerBitString {
+    pub unused_bits: u8,
+    pub bytes: Bytes,
+}
+
+/// Bounded zero-copy ASN.1 DER reader enforcing canonical DER lengths and value encodings.
+pub struct DerReader {
+    data: Bytes,
+    pos: i64,
+}
+
+/// Construct a zero-copy `DerReader` positioned at byte 0 of `data`.
+pub fn der_reader(data: Bytes) -> DerReader {
+    DerReader { data: data, pos: 0 }
+}
+
+fn append_decimal_u64(mut buf: Bytes, pos: i64, n: u64) -> i64 {
+    if n == 0 {
+        let _ = core::set(mut buf, pos, 48 as u8)
+        return pos + 1
+    }
+    let mut digits = 0
+    let mut tmp = n
+    while tmp > 0 {
+        digits += 1
+        tmp = tmp / (10 as u64)
+    }
+    let mut v = n
+    for i in 0..digits {
+        let d = (v % (10 as u64)) as i64
+        let _ = core::set(mut buf, pos + digits - 1 - i, (48 + d) as u8)
+        v = v / (10 as u64)
+    }
+    pos + digits
+}
+
+fn decimal_u64_len(n: u64) -> i64 {
+    if n == 0 {
+        return 1
+    }
+    let mut digits = 0
+    let mut tmp = n
+    while tmp > 0 {
+        digits += 1
+        tmp = tmp / (10 as u64)
+    }
+    digits
+}
+
+impl DerReader {
+    pub fn is_empty(self) -> bool {
+        self.pos >= self.data.len
+    }
+
+    pub fn remaining(self) -> i64 {
+        if self.pos < self.data.len {
+            self.data.len - self.pos
+        } else {
+            0
+        }
+    }
+
+    pub fn position(self) -> i64 {
+        self.pos
+    }
+
+    pub fn peek_tag(self) -> Option[u8] {
+        if self.pos < 0 || self.pos >= self.data.len {
+            return None
+        }
+        Some(core::octet(self.data, self.pos) as u8)
+    }
+
+    /// Read one canonical DER TLV, rejecting indefinite and non-minimal lengths.
+    pub fn read_tlv(mut self) -> Result[DerTlv, EncodingError] {
+        if self.pos < 0 || self.pos + 2 > self.data.len {
+            return Err(InvalidDer)
+        }
+        let start = self.pos
+        let tag = core::octet(self.data, start)
+        if (tag & 31) == 31 {
+            return Err(InvalidDer)
+        }
+        let len0 = core::octet(self.data, start + 1)
+        let mut value_start = start + 2
+        let mut length = 0
+        if len0 < 128 {
+            length = len0
+        } else {
+            if len0 == 128 || len0 == 255 {
+                return Err(InvalidDer)
+            }
+            let num_octets = len0 & 127
+            if num_octets > 7 || value_start + num_octets > self.data.len {
+                return Err(InvalidDer)
+            }
+            let first_len_byte = core::octet(self.data, value_start)
+            if first_len_byte == 0 {
+                return Err(InvalidDer)
+            }
+            for i in 0..num_octets {
+                length = (length << 8) | core::octet(self.data, value_start + i)
+            }
+            if length < 128 {
+                return Err(InvalidDer)
+            }
+            value_start += num_octets
+        }
+        if length < 0 || length > self.data.len - value_start {
+            return Err(InvalidDer)
+        }
+        let end = value_start + length
+        let value = match core::view(self.data, value_start, end) {
+            Some(v) => v,
+            None => return Err(InvalidDer),
+        }
+        let raw = match core::view(self.data, start, end) {
+            Some(v) => v,
+            None => return Err(InvalidDer),
+        }
+        self.pos = end
+        Ok(DerTlv { tag: tag as u8, value: value, raw: raw })
+    }
+
+    /// Read one TLV matching `expected_tag`, returning its content bytes.
+    pub fn read_tagged(mut self, expected_tag: u8) -> Result[Bytes, EncodingError] {
+        let saved = self.pos
+        let tlv = self.read_tlv()?
+        if tlv.tag != expected_tag {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        Ok(tlv.value)
+    }
+
+    /// Read a DER `SEQUENCE` (`0x30`) and return a bounded sub-reader over its elements.
+    pub fn read_sequence(mut self) -> Result[DerReader, EncodingError] {
+        let body = self.read_tagged(DER_TAG_SEQUENCE)?
+        Ok(DerReader { data: body, pos: 0 })
+    }
+
+    /// Read a canonical DER `INTEGER` (`0x02`) as raw big-endian two's-complement bytes.
+    pub fn read_integer(mut self) -> Result[Bytes, EncodingError] {
+        let saved = self.pos
+        let val = self.read_tagged(DER_TAG_INTEGER)?
+        if val.len == 0 {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        if val.len >= 2 {
+            let b0 = core::octet(val, 0)
+            let b1 = core::octet(val, 1)
+            if (b0 == 0 && (b1 & 128) == 0) || (b0 == 255 && (b1 & 128) != 0) {
+                self.pos = saved
+                return Err(InvalidDer)
+            }
+        }
+        Ok(val)
+    }
+
+    /// Read a canonical DER `INTEGER` that fits in a signed 64-bit integer.
+    pub fn read_integer_i64(mut self) -> Result[i64, EncodingError] {
+        let saved = self.pos
+        let raw = self.read_integer()?
+        if raw.len > 8 {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        let mut acc: u64 = if (core::octet(raw, 0) & 128) != 0 {
+            (-1) as u64
+        } else {
+            0 as u64
+        }
+        for i in 0..raw.len {
+            acc = (acc << 8) | (core::octet(raw, i) as u64)
+        }
+        Ok(acc as i64)
+    }
+
+    /// Read a DER `OCTET STRING` (`0x04`).
+    pub fn read_octet_string(mut self) -> Result[Bytes, EncodingError] {
+        self.read_tagged(DER_TAG_OCTET_STRING)
+    }
+
+    /// Read a canonical DER `BIT STRING` (`0x03`), verifying unused-bit count and zero padding.
+    pub fn read_bit_string(mut self) -> Result[DerBitString, EncodingError] {
+        let saved = self.pos
+        let raw = self.read_tagged(DER_TAG_BIT_STRING)?
+        if raw.len == 0 {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        let unused = core::octet(raw, 0)
+        if unused > 7 || (raw.len == 1 && unused != 0) {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        if unused > 0 {
+            let last = core::octet(raw, raw.len - 1)
+            let mask = (1 << unused) - 1
+            if (last & mask) != 0 {
+                self.pos = saved
+                return Err(InvalidDer)
+            }
+        }
+        let payload = match core::view(raw, 1, raw.len) {
+            Some(v) => v,
+            None => {
+                self.pos = saved
+                return Err(InvalidDer)
+            },
+        }
+        Ok(DerBitString { unused_bits: unused as u8, bytes: payload })
+    }
+
+    /// Read a canonical DER `OBJECT IDENTIFIER` (`0x06`) and format it in dotted-decimal form.
+    pub fn read_oid(mut self, mut p: @stack) -> Result[Str, EncodingError] @p ! Alloc(p) {
+        let saved = self.pos
+        let raw = self.read_tagged(DER_TAG_OID)?
+        if raw.len == 0 {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        // Pass 1: validate every base-128 subidentifier and compute exact string length.
+        let mut idx = 0
+        let mut first_sub = true
+        let mut out_len = 0
+        while idx < raw.len {
+            let lead = core::octet(raw, idx)
+            if lead == 128 {
+                self.pos = saved
+                return Err(InvalidDer)
+            }
+            let mut val: u64 = 0
+            let mut done = false
+            while idx < raw.len {
+                let b = core::octet(raw, idx)
+                if val > (144115188075855871 as u64) {
+                    self.pos = saved
+                    return Err(InvalidDer)
+                }
+                val = (val << 7) | ((b & 127) as u64)
+                idx += 1
+                if (b & 128) == 0 {
+                    done = true
+                    break
+                }
+            }
+            if !done {
+                self.pos = saved
+                return Err(InvalidDer)
+            }
+            if first_sub {
+                first_sub = false
+                let (a0, a1) = if val < (40 as u64) {
+                    (0 as u64, val)
+                } else if val < (80 as u64) {
+                    (1 as u64, val - (40 as u64))
+                } else {
+                    (2 as u64, val - (80 as u64))
+                }
+                out_len += decimal_u64_len(a0) + 1 + decimal_u64_len(a1)
+            } else {
+                out_len += 1 + decimal_u64_len(val)
+            }
+        }
+        let mut out = match Bytes::try_alloc(mut p, out_len, 0) {
+            Ok(b) => b,
+            Err(_) => {
+                self.pos = saved
+                return Err(EncodingPoolFull)
+            },
+        }
+        idx = 0
+        first_sub = true
+        let mut pos = 0
+        while idx < raw.len {
+            let mut val: u64 = 0
+            while idx < raw.len {
+                let b = core::octet(raw, idx)
+                val = (val << 7) | ((b & 127) as u64)
+                idx += 1
+                if (b & 128) == 0 {
+                    break
+                }
+            }
+            if first_sub {
+                first_sub = false
+                let (a0, a1) = if val < (40 as u64) {
+                    (0 as u64, val)
+                } else if val < (80 as u64) {
+                    (1 as u64, val - (40 as u64))
+                } else {
+                    (2 as u64, val - (80 as u64))
+                }
+                pos = append_decimal_u64(mut out, pos, a0)
+                let _ = core::set(mut out, pos, 46 as u8)
+                pos += 1
+                pos = append_decimal_u64(mut out, pos, a1)
+            } else {
+                let _ = core::set(mut out, pos, 46 as u8)
+                pos += 1
+                pos = append_decimal_u64(mut out, pos, val)
+            }
+        }
+        match Bytes::into_str(move out) {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                self.pos = saved
+                Err(EncodingPoolFull)
+            },
+        }
+    }
+
+    /// Read a DER `UTF8String` (`0x0C`), validating UTF-8 and copying into `p`.
+    pub fn read_utf8_string(mut self, mut p: @stack) -> Result[Str, EncodingError] @p ! Alloc(p) {
+        let saved = self.pos
+        let raw = self.read_tagged(DER_TAG_UTF8_STRING)?
+        if !bytes::is_utf8(raw) {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        match Str::from_bytes(mut p, raw) {
+            Ok(s) => Ok(s),
+            Err(_) => {
+                self.pos = saved
+                Err(EncodingPoolFull)
+            },
+        }
+    }
+
+    /// Read a DER `NULL` (`0x05 0x00`).
+    pub fn read_null(mut self) -> Result[bool, EncodingError] {
+        let saved = self.pos
+        let raw = self.read_tagged(DER_TAG_NULL)?
+        if raw.len != 0 {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        Ok(true)
+    }
+
+    /// Read a canonical DER `BOOLEAN` (`0x01`, accepting only `0x00` or `0xFF`).
+    pub fn read_bool(mut self) -> Result[bool, EncodingError] {
+        let saved = self.pos
+        let raw = self.read_tagged(DER_TAG_BOOLEAN)?
+        if raw.len != 1 {
+            self.pos = saved
+            return Err(InvalidDer)
+        }
+        let b = core::octet(raw, 0)
+        if b == 0 {
+            Ok(false)
+        } else if b == 255 {
+            Ok(true)
+        } else {
+            self.pos = saved
+            Err(InvalidDer)
+        }
+    }
+}
+
+/// Bounded pool-backed ASN.1 DER writer emitting canonical minimal lengths.
+pub struct DerWriter @p {
+    buf: Bytes,
+    pos: i64,
+}
+
+/// Allocate a bounded `DerWriter` with `capacity` bytes in `p`.
+pub fn der_writer(mut p: @stack, capacity: i64) -> Result[DerWriter, EncodingError] @p ! Alloc(p) {
+    if capacity < 0 {
+        return Err(EncodingPoolFull)
+    }
+    let buf = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    Ok(DerWriter { buf: buf, pos: 0 })
+}
+
+fn der_length_octets(len: i64) -> i64 {
+    if len < 128 {
+        1
+    } else if len < 256 {
+        2
+    } else if len < 65536 {
+        3
+    } else if len < 16777216 {
+        4
+    } else if len < 4294967296 {
+        5
+    } else {
+        9
+    }
+}
+
+fn write_der_header(mut buf: Bytes, start: i64, tag: u8, len: i64) -> i64 {
+    let _ = core::set(mut buf, start, tag)
+    let mut pos = start + 1
+    if len < 128 {
+        let _ = core::set(mut buf, pos, len as u8)
+        return pos + 1
+    }
+    let mut num_bytes = 0
+    let mut tmp = len
+    while tmp > 0 {
+        num_bytes += 1
+        tmp = tmp >> 8
+    }
+    let _ = core::set(mut buf, pos, (128 | num_bytes) as u8)
+    pos += 1
+    for i in 0..num_bytes {
+        let shift = (num_bytes - 1 - i) * 8
+        let _ = core::set(mut buf, pos, ((len >> shift) & 255) as u8)
+        pos += 1
+    }
+    pos
+}
+
+fn oid_subid_bytes(v: u64) -> i64 {
+    let mut count = 1
+    let mut tmp = v >> 7
+    while tmp > 0 {
+        count += 1
+        tmp = tmp >> 7
+    }
+    count
+}
+
+fn parse_oid_arc(s: Str, start: i64) -> Option[(u64, i64)] {
+    if start >= s.len {
+        return None
+    }
+    let c0 = core::octet(s, start)
+    if c0 < 48 || c0 > 57 {
+        return None
+    }
+    // Reject leading zeros on multi-digit arcs.
+    if c0 == 48 && start + 1 < s.len && core::octet(s, start + 1) != 46 {
+        return None
+    }
+    let mut val: u64 = 0
+    let mut i = start
+    while i < s.len {
+        let c = core::octet(s, i)
+        if c == 46 {
+            break
+        }
+        if c < 48 || c > 57 {
+            return None
+        }
+        let digit = (c - 48) as u64
+        if val > (1844674407370955161 as u64) || (val == (1844674407370955161 as u64) && digit > (5 as u64)) {
+            return None
+        }
+        val = val * (10 as u64) + digit
+        i += 1
+    }
+    Some((val, i))
+}
+
+impl DerWriter {
+    pub fn len(self) -> i64 {
+        self.pos
+    }
+
+    pub fn remaining(self) -> i64 {
+        self.buf.len - self.pos
+    }
+
+    pub fn clear(mut self) {
+        self.pos = 0
+    }
+
+    pub fn as_bytes(self) -> Bytes {
+        match core::view(self.buf, 0, self.pos) {
+            Some(v) => v,
+            None => self.buf,
+        }
+    }
+
+    pub fn finish(self, mut p: @stack) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+        let mut out = match Bytes::try_alloc(mut p, self.pos, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(EncodingPoolFull),
+        }
+        for i in 0..self.pos {
+            let _ = core::set(mut out, i, core::octet(self.buf, i) as u8)
+        }
+        Ok(out)
+    }
+
+    /// Write an arbitrary single-byte tag and content slice with minimal DER length.
+    pub fn write_tlv(mut self, tag: u8, value: Bytes) -> bool {
+        if ((tag as i64) & 31) == 31 || value.len < 0 {
+            return false
+        }
+        let hdr_len = 1 + der_length_octets(value.len)
+        if value.len > self.buf.len - self.pos || hdr_len > self.buf.len - self.pos - value.len {
+            return false
+        }
+        let mut dst = self.buf
+        let mut pos = write_der_header(mut dst, self.pos, tag, value.len)
+        for i in 0..value.len {
+            let _ = core::set(mut dst, pos, core::octet(value, i) as u8)
+            pos += 1
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Write a DER `SEQUENCE` (`0x30`) wrapping `content`.
+    pub fn write_sequence(mut self, content: Bytes) -> bool {
+        self.write_tlv(DER_TAG_SEQUENCE, content)
+    }
+
+    /// Write pre-encoded canonical DER `INTEGER` bytes (`0x02`).
+    pub fn write_integer_bytes(mut self, raw: Bytes) -> bool {
+        if raw.len == 0 {
+            return false
+        }
+        if raw.len >= 2 {
+            let b0 = core::octet(raw, 0)
+            let b1 = core::octet(raw, 1)
+            if (b0 == 0 && (b1 & 128) == 0) || (b0 == 255 && (b1 & 128) != 0) {
+                return false
+            }
+        }
+        self.write_tlv(DER_TAG_INTEGER, raw)
+    }
+
+    /// Write a signed 64-bit integer in canonical minimal DER `INTEGER` form (`0x02`).
+    pub fn write_integer_i64(mut self, val: i64) -> bool {
+        let u = val as u64
+        let mut start = 0
+        while start < 7 {
+            let b0 = ((u >> ((7 - start) * 8)) & (255 as u64)) as i64
+            let b1 = ((u >> ((6 - start) * 8)) & (255 as u64)) as i64
+            if (b0 == 0 && (b1 & 128) == 0) || (b0 == 255 && (b1 & 128) != 0) {
+                start += 1
+            } else {
+                break
+            }
+        }
+        let n = 8 - start
+        if self.buf.len - self.pos < 2 + n {
+            return false
+        }
+        let mut dst = self.buf
+        let mut pos = write_der_header(mut dst, self.pos, DER_TAG_INTEGER, n)
+        for i in start..8 {
+            let byte = ((u >> ((7 - i) * 8)) & (255 as u64)) as u8
+            let _ = core::set(mut dst, pos, byte)
+            pos += 1
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Write a DER `OCTET STRING` (`0x04`).
+    pub fn write_octet_string(mut self, data: Bytes) -> bool {
+        self.write_tlv(DER_TAG_OCTET_STRING, data)
+    }
+
+    /// Write a canonical DER `BIT STRING` (`0x03`).
+    pub fn write_bit_string(mut self, unused_bits: u8, data: Bytes) -> bool {
+        let unused = unused_bits as i64
+        if unused > 7 || (data.len == 0 && unused != 0) {
+            return false
+        }
+        if unused > 0 {
+            let last = core::octet(data, data.len - 1)
+            let mask = (1 << unused) - 1
+            if (last & mask) != 0 {
+                return false
+            }
+        }
+        if data.len > i64::MAX - 1 {
+            return false
+        }
+        let content_len = data.len + 1
+        let hdr_len = 1 + der_length_octets(content_len)
+        if content_len > self.buf.len - self.pos || hdr_len > self.buf.len - self.pos - content_len {
+            return false
+        }
+        let mut dst = self.buf
+        let mut pos = write_der_header(mut dst, self.pos, DER_TAG_BIT_STRING, content_len)
+        let _ = core::set(mut dst, pos, unused_bits)
+        pos += 1
+        for i in 0..data.len {
+            let _ = core::set(mut dst, pos, core::octet(data, i) as u8)
+            pos += 1
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Write a dotted-decimal OID string as a canonical DER `OBJECT IDENTIFIER` (`0x06`).
+    pub fn write_oid(mut self, oid: Str) -> bool {
+        let (arc0, end0) = match parse_oid_arc(oid, 0) {
+            Some(v) => v,
+            None => return false,
+        }
+        if arc0 > (2 as u64) || end0 >= oid.len || core::octet(oid, end0) != 46 {
+            return false
+        }
+        let (arc1, end1) = match parse_oid_arc(oid, end0 + 1) {
+            Some(v) => v,
+            None => return false,
+        }
+        if arc0 < (2 as u64) && arc1 >= (40 as u64) {
+            return false
+        }
+        let first_base = arc0 * (40 as u64)
+        if arc1 > (18446744073709551615 as u64) - first_base {
+            return false
+        }
+        let first_sub = first_base + arc1
+        let mut content_len = oid_subid_bytes(first_sub)
+        let mut cursor = end1
+        while cursor < oid.len {
+            if core::octet(oid, cursor) != 46 {
+                return false
+            }
+            let (arc, next_end) = match parse_oid_arc(oid, cursor + 1) {
+                Some(v) => v,
+                None => return false,
+            }
+            content_len += oid_subid_bytes(arc)
+            cursor = next_end
+        }
+        let hdr_len = 1 + der_length_octets(content_len)
+        if content_len > self.buf.len - self.pos || hdr_len > self.buf.len - self.pos - content_len {
+            return false
+        }
+        let mut dst = self.buf
+        let mut pos = write_der_header(mut dst, self.pos, DER_TAG_OID, content_len)
+        let first_n = oid_subid_bytes(first_sub)
+        for j in 0..first_n {
+            let shift = (first_n - 1 - j) * 7
+            let part = ((first_sub >> shift) & (127 as u64)) as i64
+            let byte = if j + 1 < first_n {
+                part | 128
+            } else {
+                part
+            }
+            let _ = core::set(mut dst, pos, byte as u8)
+            pos += 1
+        }
+        cursor = end1
+        while cursor < oid.len {
+            let (arc, next_end) = match parse_oid_arc(oid, cursor + 1) {
+                Some(v) => v,
+                None => return false,
+            }
+            let n = oid_subid_bytes(arc)
+            for j in 0..n {
+                let shift = (n - 1 - j) * 7
+                let part = ((arc >> shift) & (127 as u64)) as i64
+                let byte = if j + 1 < n {
+                    part | 128
+                } else {
+                    part
+                }
+                let _ = core::set(mut dst, pos, byte as u8)
+                pos += 1
+            }
+            cursor = next_end
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Write a DER `UTF8String` (`0x0C`).
+    pub fn write_utf8_string(mut self, text: Str) -> bool {
+        let hdr_len = 1 + der_length_octets(text.len)
+        if text.len > self.buf.len - self.pos || hdr_len > self.buf.len - self.pos - text.len {
+            return false
+        }
+        let mut dst = self.buf
+        let mut pos = write_der_header(mut dst, self.pos, DER_TAG_UTF8_STRING, text.len)
+        for i in 0..text.len {
+            let _ = core::set(mut dst, pos, core::octet(text, i) as u8)
+            pos += 1
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Write a DER `NULL` (`0x05 0x00`).
+    pub fn write_null(mut self) -> bool {
+        if self.buf.len - self.pos < 2 {
+            return false
+        }
+        let mut dst = self.buf
+        let _ = core::set(mut dst, self.pos, DER_TAG_NULL)
+        let _ = core::set(mut dst, self.pos + 1, 0 as u8)
+        self.pos += 2
+        true
+    }
+
+    /// Write a canonical DER `BOOLEAN` (`0x01 0x01 0x00` or `0x01 0x01 0xFF`).
+    pub fn write_bool(mut self, b: bool) -> bool {
+        if self.buf.len - self.pos < 3 {
+            return false
+        }
+        let mut dst = self.buf
+        let _ = core::set(mut dst, self.pos, DER_TAG_BOOLEAN)
+        let _ = core::set(mut dst, self.pos + 1, 1 as u8)
+        let _ = core::set(mut dst, self.pos + 2, (if b {
+            255
+        } else {
+            0
+        }) as u8)
+        self.pos += 3
+        true
+    }
+}
+
+// ============================================================================
+// Varint / LEB128 & ZigZag
+// ============================================================================
+/// Encode a signed 64-bit integer using ZigZag mapping (`0 -> 0`, `-1 -> 1`, `1 -> 2`, ...).
+pub fn zigzag_encode(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)) as u64
+}
+
+/// Decode a ZigZag-encoded unsigned 64-bit integer back to `i64`.
+pub fn zigzag_decode(n: u64) -> i64 {
+    let shifted = (n >> 1) as i64
+    let sign = if (n & (1 as u64)) != (0 as u64) {
+        -1
+    } else {
+        0
+    }
+    shifted ^ sign
+}
+
+fn uleb128_len(value: u64) -> i64 {
+    let mut v = value >> 7
+    let mut n = 1
+    while v != (0 as u64) && n < 10 {
+        n += 1
+        v = v >> 7
+    }
+    n
+}
+
+/// Write an unsigned 64-bit LEB128 varint into `dst` at `offset`, returning bytes written (`1..=10`).
+pub fn encode_uleb128_into(value: u64, mut dst: Bytes, offset: i64) -> Option[i64] {
+    let needed = uleb128_len(value)
+    if offset < 0 || offset > dst.len || dst.len - offset < needed {
+        return None
+    }
+    let mut v = value
+    for i in 0..needed {
+        let low = (v & (127 as u64)) as i64
+        v = v >> 7
+        let byte = if i + 1 < needed {
+            low | 128
+        } else {
+            low
+        }
+        let _ = core::set(mut dst, offset + i, byte as u8)
+    }
+    Some(needed)
+}
+
+/// Encode an unsigned 64-bit integer in LEB128 into `p` (`1..=10` bytes).
+pub fn encode_uleb128(mut p: @stack, value: u64) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+    let needed = uleb128_len(value)
+    let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let _ = encode_uleb128_into(value, mut out, 0)
+    Ok(out)
+}
+
+/// Decode an unsigned 64-bit LEB128 varint starting at `offset`, returning `(value, bytes_consumed)`.
+/// Rejects truncated sequences with `InvalidVarint` and >64-bit / >10-byte encodings with `VarintOverflow`.
+pub fn decode_uleb128(data: Bytes, offset: i64) -> Result[(u64, i64), EncodingError] {
+    if offset < 0 || offset >= data.len {
+        return Err(InvalidVarint)
+    }
+    let mut result: u64 = 0
+    let mut shift = 0
+    let mut count = 0
+    while offset + count < data.len {
+        let b = core::octet(data, offset + count)
+        count += 1
+        if count == 10 {
+            if (b & 128) != 0 || b > 1 {
+                return Err(VarintOverflow)
+            }
+            result = result | ((b as u64) << 63)
+            return Ok((result, count))
+        }
+        result = result | (((b & 127) as u64) << shift)
+        if (b & 128) == 0 {
+            return Ok((result, count))
+        }
+        shift += 7
+    }
+    Err(InvalidVarint)
+}
+
+fn sleb128_len(value: i64) -> i64 {
+    let mut v = value
+    let mut n = 0
+    while n < 10 {
+        let byte = v & 127
+        v = v >> 7
+        n += 1
+        let sign_bit = (byte & 64) != 0
+        if (v == 0 && !sign_bit) || (v == -1 && sign_bit) {
+            return n
+        }
+    }
+    10
+}
+
+/// Write a signed 64-bit LEB128 varint into `dst` at `offset`, returning bytes written (`1..=10`).
+pub fn encode_sleb128_into(value: i64, mut dst: Bytes, offset: i64) -> Option[i64] {
+    let needed = sleb128_len(value)
+    if offset < 0 || offset > dst.len || dst.len - offset < needed {
+        return None
+    }
+    let mut v = value
+    for i in 0..needed {
+        let low = v & 127
+        v = v >> 7
+        let byte = if i + 1 < needed {
+            low | 128
+        } else {
+            low
+        }
+        let _ = core::set(mut dst, offset + i, byte as u8)
+    }
+    Some(needed)
+}
+
+/// Encode a signed 64-bit integer in LEB128 into `p` (`1..=10` bytes).
+pub fn encode_sleb128(mut p: @stack, value: i64) -> Result[Bytes, EncodingError] @p ! Alloc(p) {
+    let needed = sleb128_len(value)
+    let mut out = match Bytes::try_alloc(mut p, needed, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(EncodingPoolFull),
+    }
+    let _ = encode_sleb128_into(value, mut out, 0)
+    Ok(out)
+}
+
+/// Decode a signed 64-bit LEB128 varint starting at `offset`, returning `(value, bytes_consumed)`.
+/// Rejects truncated sequences with `InvalidVarint` and >64-bit / >10-byte encodings with `VarintOverflow`.
+pub fn decode_sleb128(data: Bytes, offset: i64) -> Result[(i64, i64), EncodingError] {
+    if offset < 0 || offset >= data.len {
+        return Err(InvalidVarint)
+    }
+    let mut result: u64 = 0
+    let mut shift = 0
+    let mut count = 0
+    while offset + count < data.len {
+        let b = core::octet(data, offset + count)
+        count += 1
+        if count == 10 {
+            if (b & 128) != 0 || (b != 0 && b != 127) {
+                return Err(VarintOverflow)
+            }
+            result = result | (((b & 1) as u64) << 63)
+            return Ok((result as i64, count))
+        }
+        result = result | (((b & 127) as u64) << shift)
+        shift += 7
+        if (b & 128) == 0 {
+            if (b & 64) != 0 {
+                let mask = ((-1) as u64) << shift
+                result = result | mask
+            }
+            return Ok((result as i64, count))
+        }
+    }
+    Err(InvalidVarint)
+}
+
+@test
+fn base32_pem_der_and_leb128_unit_checks() {
+    pool p = StackPool::fixed(8192)
+    // RFC 4648 Base32 vectors
+    let foobar = match Bytes::from_str(mut p, "foobar") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match base32_encode(mut p, foobar) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "MZXW6YTBOI======")
+    assert_eq(match base32_encode_nopad(mut p, foobar) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "MZXW6YTBOI")
+    assert_eq(match base32hex_encode(mut p, foobar) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "CPNMUOJ1E8======")
+    assert(match base32_decode(mut p, "MZXW6YTBOI======") {
+        Ok(b) => b.eq(foobar),
+        Err(_) => false,
+    })
+    assert(match base32_decode_nopad(mut p, "MZXW6YTBOI") {
+        Ok(b) => b.eq(foobar),
+        Err(_) => false,
+    })
+    // Non-canonical trailing bits rejected
+    assert(match base32_decode(mut p, "MY======") {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+    assert(match base32_decode(mut p, "MZ======") {
+        Err(InvalidBase32) => true,
+        _ => false,
+    })
+    // PEM round-trip
+    let pem_txt = match pem_encode(mut p, "TEST DATA", foobar) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let decoded_pem = match pem_decode(mut p, pem_txt) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(decoded_pem.label.eq("TEST DATA") && decoded_pem.der.eq(foobar))
+    // DER write + read round-trip
+    let mut inner = match der_writer(mut p, 256) {
+        Ok(w) => w,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(inner.write_integer_i64(128))
+    assert(inner.write_integer_i64(-129))
+    assert(inner.write_oid("1.2.840.10045.2.1"))
+    assert(inner.write_utf8_string("Trout"))
+    assert(inner.write_null())
+    let mut outer = match der_writer(mut p, 256) {
+        Ok(w) => w,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(outer.write_sequence(inner.as_bytes()))
+    let mut r = der_reader(outer.as_bytes())
+    let mut seq = match r.read_sequence() {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match seq.read_integer_i64() {
+        Ok(v) => v,
+        Err(_) => 0,
+    }, 128)
+    assert_eq(match seq.read_integer_i64() {
+        Ok(v) => v,
+        Err(_) => 0,
+    }, -129)
+    assert_eq(match seq.read_oid(mut p) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "1.2.840.10045.2.1")
+    assert_eq(match seq.read_utf8_string(mut p) {
+        Ok(s) => s,
+        Err(_) => "",
+    }, "Trout")
+    assert(match seq.read_null() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(seq.is_empty() && r.is_empty())
+    // LEB128 + ZigZag boundaries
+    assert_eq(zigzag_decode(zigzag_encode(i64::MIN)), i64::MIN)
+    assert_eq(zigzag_decode(zigzag_encode(i64::MAX)), i64::MAX)
+    let umax_enc = match encode_uleb128(mut p, u64::MAX) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(umax_enc.len, 10)
+    assert(match decode_uleb128(umax_enc, 0) {
+        Ok((v, n)) => v == u64::MAX && n == 10,
+        Err(_) => false,
+    })
+    let smin_enc = match encode_sleb128(mut p, i64::MIN) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(smin_enc.len, 10)
+    assert(match decode_sleb128(smin_enc, 0) {
+        Ok((v, n)) => v == i64::MIN && n == 10,
+        Err(_) => false,
+    })
 }
 
 @test
