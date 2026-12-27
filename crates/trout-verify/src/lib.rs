@@ -801,15 +801,8 @@ fn verify_fn(
     } else if let Some(first) = obligations.first() {
         first.status.clone()
     } else {
-        // Pure trivial function with no failing obligations -> generate reflexivity cert via kernel
-        prove_via_alethe(
-            "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
-            &Signature::default(),
-            "(vc trivial)",
-            spec_hash,
-            policy,
-            ProofTier::Tier0Builtin,
-        )
+        // No obligations: nothing was proved, so there is no certificate to attach.
+        ProofStatus::proven_without_certificate()
     };
 
     VerificationReport {
@@ -1593,6 +1586,62 @@ mod tests {
             spec_gap: None,
             package: package.into(),
         }
+    }
+
+    #[test]
+    fn fallback_sites_do_not_build_a_certificate() {
+        // Built at runtime so this test does not match its own source.
+        let needle = format!("(= {} {})", 0, 0);
+        for (name, src) in [
+            ("lib.rs", include_str!("lib.rs")),
+            ("vc_gen.rs", include_str!("vc_gen.rs")),
+            ("vc_gen/structured.rs", include_str!("vc_gen/structured.rs")),
+        ] {
+            assert!(
+                !src.contains(&needle),
+                "{name} builds a reflexivity certificate"
+            );
+        }
+    }
+
+    #[test]
+    fn call_on_infeasible_path_is_proven_without_certificate() {
+        let file = parse_source(
+            "fn spend(n: i64) -> i64 req n > 0 { n - 1 }\n\
+             fn skipped() -> i64 { if false { spend(0) } else { 0 } }\n",
+        )
+        .unwrap();
+        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
+        let report = reports
+            .iter()
+            .find(|r| r.symbol == "skipped")
+            .expect("report for skipped");
+        assert!(report.overall.is_proven());
+        assert!(report.overall.cert().is_none());
+    }
+
+    #[test]
+    fn constant_postcondition_is_proven_without_certificate() {
+        let file = parse_source("pub fn f() -> bool ens ret == true ens ret { true }\n").unwrap();
+        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
+        let report = reports
+            .iter()
+            .find(|r| r.symbol == "f")
+            .expect("report for f");
+        assert!(report.overall.is_proven());
+        assert!(report.overall.cert().is_none());
+    }
+
+    #[test]
+    fn function_without_contracts_has_no_certificate() {
+        let file = parse_source("pub fn plain(x: i64) -> i64 { x }\n").unwrap();
+        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
+        let report = reports
+            .iter()
+            .find(|r| r.symbol.ends_with("plain"))
+            .expect("report for plain");
+        assert!(report.overall.is_proven());
+        assert!(report.overall.cert().is_none());
     }
 
     #[test]

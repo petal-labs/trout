@@ -45,6 +45,31 @@ fn cli_verifies_milestone1_prefix_sums_and_returns_proven_json() {
 }
 
 #[test]
+fn cli_reports_no_certificate_for_function_without_contracts() {
+    let root = repo_root();
+    let out = Command::new(trout_bin())
+        .args([
+            "verify",
+            root.join("examples/moving_avg/stats.tr").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("failed to execute trout");
+    assert!(out.status.success(), "expected verify success");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let start = stdout
+        .find("\"symbol\": \"math.stats::moving_avg\"")
+        .expect("moving_avg report present");
+    let block_start = stdout[..start].rfind('{').expect("report object start");
+    let block_end = start + stdout[start..].find('}').expect("report object end");
+    let report = &stdout[block_start..block_end];
+    assert!(report.contains("\"status\": \"proven\""));
+    assert!(report.contains("\"tier\": \"none\""));
+    assert!(!report.contains("\"cert_hash\""));
+    assert!(!report.contains("\"cache_key\""));
+}
+
+#[test]
 fn cli_refutes_prefix_sums_wrong_len_mutant_with_validated_counterexample() {
     let root = repo_root();
     let out = Command::new(trout_bin())

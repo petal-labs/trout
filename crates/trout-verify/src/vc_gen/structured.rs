@@ -210,10 +210,8 @@ impl Engine<'_> {
                 break;
             }
         }
-        let status=status.unwrap_or_else(||super::super::prove_via_alethe(
-            "(assume h1 (not (= 0 0)))\n(step t1 (= 0 0) :rule refl)\n(step t2 (cl) :rule resolution :premises (h1 t1))",
-            &trout_kernel::Signature::default(),
-            &format!("(vc {} {kind} {span:?} empty-disjunction)",self.qname),self.hash,self.policy,ProofTier::Tier0Builtin));
+        // No feasible path: nothing was checked, so the verdict is vacuously proven without a certificate.
+        let status = status.unwrap_or_else(ProofStatus::proven_without_certificate);
         let kind = if kind == "postcondition_proven" && !status.is_proven() {
             "postcondition_unknown"
         } else {

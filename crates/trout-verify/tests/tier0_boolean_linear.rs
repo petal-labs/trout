@@ -14,31 +14,52 @@ fn verify_tier0_only(src: &str) -> Vec<VerificationReport> {
     verify_workspace(&[ast], &[], &VerifierPolicy::default())
 }
 
+/// Checks the proven verdict of one report without naming symbols.
+///
+/// Every verdict and obligation must be proven, and every certificate that is present must be
+/// a Tier 0 one with a `sha256:` hash. A certificate-less verdict is allowed only where the
+/// verifier discharged the work by simplification alone: the overall verdict is the first
+/// obligation's status when obligations exist, so it has no certificate only when the first
+/// obligation has none (or there are no obligations).
 fn assert_proven_tier0(rep: &VerificationReport) {
-    match &rep.overall {
-        ProofStatus::Proven { cert: Some(cert) } if cert.tier == ProofTier::Tier0Builtin => {
+    assert!(
+        rep.overall.is_proven(),
+        "expected `{}` to be proven",
+        rep.symbol
+    );
+    let check_cert = |status: &ProofStatus, what: &str| {
+        if let Some(cert) = status.cert() {
+            assert_eq!(
+                cert.tier,
+                ProofTier::Tier0Builtin,
+                "{what} of `{}` is not Tier0Builtin",
+                rep.symbol
+            );
             assert!(
                 cert.hash.starts_with("sha256:"),
-                "invalid cert hash for `{}`: {}",
-                rep.symbol,
-                cert.hash
+                "{what} of `{}` has an invalid cert hash",
+                rep.symbol
             );
         }
-        other => panic!(
-            "expected `{}` to be Proven(Tier0Builtin), got: {other:?}\nreport={rep:#?}",
-            rep.symbol
-        ),
-    }
+    };
+    check_cert(&rep.overall, "overall verdict");
     for ob in &rep.obligations {
         assert!(
-            ob.status
-                .cert()
-                .is_some_and(|c| c.tier == ProofTier::Tier0Builtin),
-            "expected obligation `{}` ({}) of `{}` to be Proven(Tier0Builtin), got: {:?}",
+            ob.status.is_proven(),
+            "obligation `{}` ({}) of `{}` is not proven",
             ob.kind,
             ob.code,
-            rep.symbol,
-            ob.status
+            rep.symbol
+        );
+        check_cert(&ob.status, "obligation");
+    }
+    if rep.overall.cert().is_none() {
+        assert!(
+            rep.obligations
+                .first()
+                .is_none_or(|first| first.status.cert().is_none()),
+            "`{}` has no overall certificate but its first obligation has one",
+            rep.symbol
         );
     }
 }
@@ -61,6 +82,7 @@ fn all_std_modules_including_net_valid_count_and_rand_reduce_verify_strictly_on_
 
     let mut saw_valid_count = false;
     let mut saw_reduce = false;
+    let mut saw_cert = false;
 
     for path in entries {
         let src = std::fs::read_to_string(&path).expect("read std module");
@@ -74,9 +96,11 @@ fn all_std_modules_including_net_valid_count_and_rand_reduce_verify_strictly_on_
             if path.ends_with("rand.tr") && rep.symbol == "reduce" {
                 saw_reduce = true;
             }
+            saw_cert |= rep.overall.cert().is_some();
             assert_proven_tier0(rep);
         }
     }
+    assert!(saw_cert, "expected at least one Tier0 certificate");
 
     assert!(
         saw_valid_count,
@@ -147,6 +171,10 @@ pub fn constant_false() -> bool
 "#;
     let reports = verify_tier0_only(src);
     assert_eq!(reports.len(), 8);
+    assert!(
+        reports.iter().any(|r| r.overall.cert().is_some()),
+        "expected at least one Tier0 certificate"
+    );
     for rep in &reports {
         assert_proven_tier0(rep);
     }
@@ -230,6 +258,10 @@ pub fn nested_dead_branch(a: bool, n: i64) -> bool
 "#;
     let reports = verify_tier0_only(src);
     assert_eq!(reports.len(), 6);
+    assert!(
+        reports.iter().any(|r| r.overall.cert().is_some()),
+        "expected at least one Tier0 certificate"
+    );
     for rep in &reports {
         assert_proven_tier0(rep);
     }
@@ -326,6 +358,10 @@ pub fn short_circuit_or_call(n: i64, capacity: i64) -> bool
 "#;
     let reports = verify_tier0_only(src);
     assert_eq!(reports.len(), 11);
+    assert!(
+        reports.iter().any(|r| r.overall.cert().is_some()),
+        "expected at least one Tier0 certificate"
+    );
     for rep in &reports {
         assert_proven_tier0(rep);
     }
@@ -367,6 +403,10 @@ pub fn reduce_signed_pos_divisor(value: i64, limit: i64) -> i64
 "#;
     let reports = verify_tier0_only(src);
     assert_eq!(reports.len(), 2);
+    assert!(
+        reports.iter().any(|r| r.overall.cert().is_some()),
+        "expected at least one Tier0 certificate"
+    );
     for rep in &reports {
         assert_proven_tier0(rep);
     }
@@ -495,6 +535,10 @@ pub fn bad_caller_no_ens(n: i64, capacity: i64) -> i64 {
 }
 "#;
     let r = verify_tier0_only(mutant_caller);
+    assert!(
+        r[..2].iter().any(|x| x.overall.cert().is_some()),
+        "expected at least one Tier0 certificate"
+    );
     assert_proven_tier0(&r[0]);
     assert_proven_tier0(&r[1]);
     for sym in ["bad_caller_with_ens", "bad_caller_no_ens"] {
@@ -618,6 +662,10 @@ pub fn assumes_false_converse(n: i64, capacity: i64) -> bool
 }
 "#;
     let reports = verify_tier0_only(src);
+    assert!(
+        reports[0].overall.cert().is_some(),
+        "expected a Tier0 certificate"
+    );
     assert_proven_tier0(&reports[0]);
     assert!(
         matches!(
@@ -717,6 +765,10 @@ pub fn contract_call_mutant(a: bool, b: bool) -> bool
         let rep = reports.iter().find(|r| r.symbol == sym).unwrap();
         assert_proven_tier0(rep);
     }
+    assert!(
+        reports.iter().any(|r| r.overall.cert().is_some()),
+        "expected at least one Tier0 certificate"
+    );
 
     for sym in ["mut_bool_and_if_contract_mutant", "contract_call_mutant"] {
         let rep = reports.iter().find(|r| r.symbol == sym).unwrap();
@@ -782,6 +834,10 @@ pub fn total_cents_mutant(unit_price: i64, qty: i64) -> i64
 }
 "#;
     let reports = verify_tier0_only(src);
+    assert!(
+        reports.iter().any(|r| r.overall.cert().is_some()),
+        "expected at least one Tier0 certificate"
+    );
     for sym in ["total_cents", "nonpos_product", "mixed_sign_product"] {
         let rep = reports.iter().find(|r| r.symbol == sym).unwrap();
         assert_proven_tier0(rep);
