@@ -1,0 +1,276 @@
+// Compile shell wildcards to the anchored Thompson automaton in std::regex.
+// Its active-state dynamic program visits each instruction at most once per
+// input scalar. Reusing a Glob across a walk needs no per-path pool space.
+use std::regex
+
+use std::fmt
+
+use std::str as text
+
+use std::fs
+
+use std::path
+
+pub struct Glob @p {
+    program: regex::Regex,
+}
+
+pub enum GlobError {
+    BadPattern,
+    GlobPoolFull,
+    GlobCompile(regex::RegexError),
+    GlobFs(fs::FsError),
+}
+
+fn scalar(mut w: fmt::Writer, c: i64) -> bool {
+    w.write_str("\\u{") && w.write_hex(c as u64) && w.write_str("}")
+}
+
+fn interval(mut w: fmt::Writer, lo: i64, hi: i64) -> bool {
+    scalar(mut w, lo) && (lo == hi || (w.write_str("-") && scalar(mut w, hi)))
+}
+
+fn atom(pattern: Str, start: i64) -> Result[(i64, i64), GlobError] {
+    let i = if core::octet(pattern, start) == 92 {
+        start + 1
+    } else {
+        start
+    }
+    match text::next_codepoint(pattern, i) {
+        Some(v) => Ok(v),
+        None => Err(BadPattern),
+    }
+}
+
+fn bracket(mut w: fmt::Writer, pattern: Str, start: i64) -> Result[i64, GlobError] {
+    let negated = core::octet(pattern, start) == 33
+    let mut i = if negated {
+        start + 1
+    } else {
+        start
+    }
+    if i >= pattern.len || core::octet(pattern, i) == 93 {
+        return Err(BadPattern)
+    }
+    let _ = w.write_str(if negated {
+        "[^/"
+    } else {
+        "["
+    })
+    let mut any = false
+    while i < pattern.len && core::octet(pattern, i) != 93 {
+        let (lo, next) = atom(pattern, i)?
+        i = next
+        let mut hi = lo
+        if core::octet(pattern, i) == 45 && i + 1 < pattern.len && core::octet(pattern, i + 1) != 93 {
+            let (value, end) = atom(pattern, i + 1)?
+            hi = value
+            i = end
+        }
+        if hi < lo {
+            return Err(BadPattern)
+        }
+        if lo < 47 {
+            let last = if hi < 47 {
+                hi
+            } else {
+                46
+            }
+            let _ = interval(mut w, lo, last)
+            any = true
+        }
+        if hi > 47 {
+            let first = if lo > 47 {
+                lo
+            } else {
+                48
+            }
+            let _ = interval(mut w, first, hi)
+            any = true
+        }
+    }
+    if i == pattern.len {
+        return Err(BadPattern)
+    }
+    if !any && !negated {
+        let _ = w.write_str("^\\u{0}-\\u{10ffff}")
+    }
+    let _ = w.write_str("]")
+    Ok(i + 1)
+}
+
+pub fn compile(mut p: @stack, pattern: Str) -> Result[Glob, GlobError] @p ! Alloc(p) {
+    if pattern.len > (i64::MAX - 32) / 48 {
+        return Err(GlobPoolFull)
+    }
+    let mut w = match fmt::writer(mut p, 48 * pattern.len + 32) {
+        Ok(v) => v,
+        Err(_) => return Err(GlobPoolFull),
+    }
+    let _ = w.write_str("\\A")
+    let mut i = 0
+    while i < pattern.len {
+        let c = core::octet(pattern, i)
+        if c == 47 {
+            let mut end = i
+            while end + 3 <= pattern.len && core::octet(pattern, end) == 47 && core::octet(pattern, end + 1) == 42 && core::octet(pattern, end + 2) == 42 && (end + 3 == pattern.len || core::octet(pattern, end + 3) == 47) {
+                end += 3
+            }
+            if end > i && end == pattern.len {
+                let _ = w.write_str(if i == 0 {
+                    "/(?s:.*)"
+                } else {
+                    "(?:/(?s:.*))?"
+                })
+                i = end
+            } else {
+                let _ = w.write_str("/")
+                i = if end > i {
+                    end - 2
+                } else {
+                    i + 1
+                }
+            }
+        } else if c == 42 {
+            let start = i
+            while i < pattern.len && core::octet(pattern, i) == 42 {
+                i += 1
+            }
+            let recursive = i - start == 2 && (start == 0 || core::octet(pattern, start - 1) == 47) && (i == pattern.len || core::octet(pattern, i) == 47)
+            if recursive && i < pattern.len {
+                let _ = w.write_str("(?:[^/]+/)*")
+                i += 1
+            } else {
+                let _ = w.write_str(if recursive {
+                    "(?s:.*)"
+                } else {
+                    "[^/]*"
+                })
+            }
+        } else if c == 63 {
+            let _ = w.write_str("[^/]")
+            i += 1
+        } else if c == 91 {
+            i = bracket(mut w, pattern, i + 1)?
+        } else {
+            let (value, end) = atom(pattern, i)?
+            let _ = scalar(mut w, value)
+            i = end
+        }
+    }
+    let _ = w.write_str("\\z")
+    let source = match w.into_str() {
+        Ok(v) => v,
+        Err(_) => return Err(BadPattern),
+    }
+    match regex::compile(mut p, source) {
+        Ok(v) => Ok(Glob { program: v }),
+        Err(e) => Err(GlobCompile(e)),
+    }
+}
+
+impl Glob {
+    pub fn matches(self, name: Str) -> bool {
+        regex::is_match(self.program, name)
+    }
+}
+
+pub fn walk(mut p: @stack, root: Str, pattern: Glob, opts: fs::WalkOptions) -> Result[Slice[fs::WalkEntry], GlobError] @p ! FS, Alloc(p) {
+    let mut entries = match fs::walk_dir(mut p, root, opts) {
+        Ok(v) => v,
+        Err(e) => return Err(GlobFs(e)),
+    }
+    let mut n = 0
+    for i in 0..entries.len {
+        let e = match core::get(entries, i) {
+            Some(v) => v,
+            None => return Err(BadPattern),
+        }
+        match path::strip_prefix(e.path, root) {
+            Some(relative) => if pattern.matches(relative) {
+                let _ = core::set(mut entries, n, e)
+                n += 1
+            },
+            None => {
+            },
+        }
+    }
+    match core::view(entries, 0, n) {
+        Some(v) => Ok(v),
+        None => Err(BadPattern),
+    }
+}
+
+@test
+fn glob_segments_and_scalars() {
+    pool p = StackPool::fixed(100000)
+    let g = match compile(mut p, "src/**/[!a-c]?*.tr") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(g.matches("src/zé.tr") && g.matches("src/a/b/z12.tr"))
+    assert(!g.matches("src/bé.tr") && !g.matches("x/src/z1.tr"))
+    let all = match compile(mut p, "docs/**/**") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(all.matches("docs") && all.matches("docs/a/b"))
+    assert(match compile(mut p, "/**") {
+        Ok(rooted) => rooted.matches("/") && !rooted.matches(""),
+        Err(_) => false,
+    })
+    let many = match compile(mut p, "*a*a*a*a*a*a*a*a*a*a*b") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!many.matches("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac"))
+    assert(many.matches("aaaaaaaaaaaaaaaaab"))
+    assert(match compile(mut p, "[z-a]") {
+        Err(_) => true,
+        Ok(_) => false,
+    })
+}
+
+@sim_test
+fn walk_matches_relative_paths() ! FS {
+    pool p = StackPool::fixed(150000)
+    let _ = fs::create_dir_all("globroot/sub")
+    let _ = fs::write_str_file(mut p, "globroot/top.tr", "")
+    let _ = fs::write_str_file(mut p, "globroot/sub/nested.tr", "")
+    let _ = fs::write_str_file(mut p, "globroot/sub/skip.txt", "")
+    let g = match compile(mut p, "**/*.tr") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let opts = fs::WalkOptions { max_depth: 4, max_entries: 10, max_path_bytes: 128, symlinks: fs::NoFollow }
+    let found = match walk(mut p, "globroot", g, opts) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(found.len, 2)
+    for i in 0..found.len {
+        let e = match core::get(found, i) {
+            Some(v) => v,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        assert(e.path.eq("globroot/top.tr") || e.path.eq("globroot/sub/nested.tr"))
+    }
+}

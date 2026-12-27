@@ -1,5 +1,7 @@
 use std::bytes
 
+use std::hash::blake
+
 use std::hash::xx
 
 fn fnv[T](data: T) -> u64 {
@@ -241,4 +243,81 @@ fn compression_checksums() {
     }
     assert_eq(xxhash32(stripe, 12345), 236577158)
     assert_eq(xxhash64(stripe, 12345), 1553595315122408912)
+}
+
+struct SipState {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+impl SipState {
+    fn sip_round(mut self) {
+        self.a = self.a +% self.b
+        self.b = self.b.rotate_left(13) ^ self.a
+        self.a = self.a.rotate_left(32)
+        self.c = self.c +% self.d
+        self.d = self.d.rotate_left(16) ^ self.c
+        self.a = self.a +% self.d
+        self.d = self.d.rotate_left(21) ^ self.a
+        self.c = self.c +% self.b
+        self.b = self.b.rotate_left(17) ^ self.c
+        self.c = self.c.rotate_left(32)
+    }
+
+    fn absorb(mut self, m: u64) {
+        self.d = self.d ^ m
+        self.sip_round()
+        self.sip_round()
+        self.a = self.a ^ m
+    }
+}
+
+pub fn siphash24(key0: u64, key1: u64, data: Bytes) -> u64 {
+    let mut s = SipState { a: key0 ^ 0x736f6d6570736575, b: key1 ^ 0x646f72616e646f6d, c: key0 ^ 0x6c7967656e657261, d: key1 ^ 0x7465646279746573 }
+    let mut pos = 0
+    while data.len - pos >= 8 {
+        let m = match bytes::read_u64_le(data, pos) {
+            Some(v) => v,
+            None => return 0,
+        }
+        s.absorb(m)
+        pos += 8
+    }
+    let mut last = (data.len as u64) << 56
+    for i in 0..data.len - pos {
+        last = last | ((core::octet(data, pos + i) as u64) << (8 * i))
+    }
+    s.absorb(last)
+    s.c = s.c ^ 255
+    for r in 0..4 {
+        s.sip_round()
+    }
+    s.a ^ s.b ^ s.c ^ s.d
+}
+
+pub type Blake3 = blake::Blake3
+
+pub fn blake3_init(mut p: @stack) -> Result[Blake3, PoolFull] @p ! Alloc(p) {
+    blake::init(mut p)
+}
+
+pub fn blake3_init_keyed(mut p: @stack, key: Bytes) -> Result[Blake3, blake::KeyError] @p ! Alloc(p) {
+    blake::keyed(mut p, key)
+}
+
+pub fn blake3(mut p: @stack, data: Bytes) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut state = blake::init(mut p)?
+    let _ = state.update(data)
+    state.finish(mut p)
+}
+
+pub fn blake3_keyed(mut p: @stack, key: Bytes, data: Bytes) -> Result[Bytes, blake::KeyError] @p ! Alloc(p) {
+    let mut state = blake::keyed(mut p, key)?
+    let _ = state.update(data)
+    match state.finish(mut p) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(blake::KeyPoolFull),
+    }
 }
