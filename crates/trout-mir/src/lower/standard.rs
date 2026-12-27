@@ -37,6 +37,13 @@ impl FnLowerer<'_> {
                 args,
                 &[Op::HmacKey, Op::HkdfIkm, Op::HkdfInfo, Op::HkdfOutput],
             )?,
+            ("core::hmac_sha384", _) => {
+                self.crypto_buffers(args, &[Op::Hmac384Key, Op::Hmac384Message, Op::Hmac384Tag])?
+            }
+            ("core::hmac_sha384_verify", _) => self.crypto_buffers(
+                args,
+                &[Op::Hmac384Key, Op::Hmac384Message, Op::Hmac384Verify],
+            )?,
             ("core::hmac_sha512", _) => {
                 self.crypto_buffers(args, &[Op::Hmac512Key, Op::Hmac512Message, Op::Hmac512Tag])?
             }
@@ -78,6 +85,28 @@ impl FnLowerer<'_> {
                     Op::Ed25519VerifyKey,
                     Op::Ed25519VerifyMsg,
                     Op::Ed25519VerifySig,
+                ],
+            )?,
+            ("core::ecdsa_p256_sign", _) => {
+                self.handle_sign_buffers(args, Op::EcdsaP256SignMsg, Op::EcdsaP256SignOut)?
+            }
+            ("core::ecdsa_p256_verify", _) => self.crypto_buffers(
+                args,
+                &[
+                    Op::EcdsaP256VerifyKey,
+                    Op::EcdsaP256VerifyMsg,
+                    Op::EcdsaP256VerifySig,
+                ],
+            )?,
+            ("core::ecdsa_p384_sign", _) => {
+                self.handle_sign_buffers(args, Op::EcdsaP384SignMsg, Op::EcdsaP384SignOut)?
+            }
+            ("core::ecdsa_p384_verify", _) => self.crypto_buffers(
+                args,
+                &[
+                    Op::EcdsaP384VerifyKey,
+                    Op::EcdsaP384VerifyMsg,
+                    Op::EcdsaP384VerifySig,
                 ],
             )?,
             ("core::x25519_diffie_hellman", [p, handle, peer]) => {

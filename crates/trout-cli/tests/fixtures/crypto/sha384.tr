@@ -1,0 +1,145 @@
+use std::crypto
+
+use std::encoding
+
+fn sequence(mut p: @stack, start: i64, n: i64) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut out = Bytes::try_alloc(mut p, n, 0)?
+    for i in 0..out.len {
+        let _ = core::set(mut out, i, ((start + i) % 256) as u8)
+    }
+    Ok(out)
+}
+
+fn sha384_chunked(data: Bytes, split: i64, expected: Str) -> Result[bool, crypto::Sha384Error] {
+    pool p = StackPool::fixed(256)
+    let mut state = crypto::sha384_init(mut p)?
+    let head = match core::view(data, 0, split) {
+        Some(b) => b,
+        None => return Ok(false),
+    }
+    let tail = match core::view(data, split, data.len) {
+        Some(b) => b,
+        None => return Ok(false),
+    }
+    let _ = crypto::sha384_update(mut state, head)?
+    let _ = crypto::sha384_update(mut state, tail)?
+    let digest = crypto::sha384_finalize(move state)?
+    Ok(digest.len == 48 && match encoding::hex_encode(mut p, digest) {
+        Ok(hex) => hex.eq(expected),
+        Err(_) => false,
+    })
+}
+
+fn sha384_vectors() -> Result[bool, PoolFull] {
+    pool input = StackPool::fixed(512)
+    let empty = Bytes::try_alloc(mut input, 0, 0)?
+    assert(match sha384_chunked(empty, 0, "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    let abc = Bytes::from_str(mut input, "abc")?
+    assert(match sha384_chunked(abc, 1, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    let blocks = Bytes::from_str(mut input, "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")?
+    let expected_blocks = "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+    assert(match sha384_chunked(blocks, 63, expected_blocks) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match sha384_chunked(blocks, 112, expected_blocks) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    Ok(true)
+}
+
+@test
+fn fips180_4_sha384_streaming() {
+    assert(match sha384_vectors() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn hmac384_matches(key: Bytes, message: Bytes, expected_hex: Str) -> bool {
+    pool p = StackPool::fixed(512)
+    let expected = match encoding::hex_decode(mut p, expected_hex) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    let tag = match crypto::hmac_sha384(mut p, key, message) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    tag.len == 48 && tag.eq(expected) && crypto::hmac_sha384_verify(key, message, tag)
+}
+
+fn hmac384_vectors() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(2048)
+    assert(hmac384_matches(Bytes::try_alloc(mut p, 20, 11)?, Bytes::from_str(mut p, "Hi There")?, "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"))
+    assert(hmac384_matches(Bytes::from_str(mut p, "Jefe")?, Bytes::from_str(mut p, "what do ya want for nothing?")?, "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"))
+    assert(hmac384_matches(Bytes::try_alloc(mut p, 20, 170)?, Bytes::try_alloc(mut p, 50, 221)?, "88062608d3e6ad8a0aa2ace014c8a86f0aa635d947ac9febe83ef4e55966144b2a5ab39dc13814b94e3ab6e101a34f27"))
+    assert(hmac384_matches(sequence(mut p, 1, 25)?, Bytes::try_alloc(mut p, 50, 205)?, "3e8a69b7783c25851933ab6290af6ca77a9981480850009cc5577c6e1f573b4e6801dd23c4a7d679ccf8a386c674cffb"))
+    let long_key = Bytes::try_alloc(mut p, 131, 170)?
+    assert(hmac384_matches(long_key, Bytes::from_str(mut p, "Test Using Larger Than Block-Size Key - Hash Key First")?, "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c60c2ef6ab4030fe8296248df163f44952"))
+    assert(hmac384_matches(long_key, Bytes::from_str(mut p, "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.")?, "6617178e941f020d351e2f254e8fd32c602420feb0b8fb9adccebb82461e99c5a678cc31e799176d3860e6110c46523e"))
+    // Reject tampered tag and wrong length.
+    let key = Bytes::from_str(mut p, "key")?
+    let msg = Bytes::from_str(mut p, "msg")?
+    let mut tag = match crypto::hmac_sha384(mut p, key, msg) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    }
+    assert(!crypto::hmac_sha384_verify(key, msg, Bytes::try_alloc(mut p, 32, 0)?))
+    let b0 = core::octet(tag, 0)
+    let _ = core::set(mut tag, 0, ((b0 + 1) % 256) as u8)
+    assert(!crypto::hmac_sha384_verify(key, msg, tag))
+    Ok(true)
+}
+
+@test
+fn rfc4231_hmac_sha384() {
+    assert(match hmac384_vectors() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn copy_hmac384(mut out: @stack) -> Result[Bytes, crypto::KeyedCryptoError] @out ! Alloc(out) {
+    pool local = StackPool::fixed(128)
+    let key = match Bytes::from_str(mut local, "ephemeral-key") {
+        Ok(v) => v,
+        Err(_) => return Err(crypto::CryptoPoolFull),
+    }
+    let msg = match Bytes::from_str(mut local, "ephemeral-msg") {
+        Ok(v) => v,
+        Err(_) => return Err(crypto::CryptoPoolFull),
+    }
+    crypto::hmac_sha384(mut out, key, msg)
+}
+
+@test
+fn sha384_output_outlives_temporary_inputs() {
+    pool out = StackPool::fixed(128)
+    assert(match copy_hmac384(mut out) {
+        Ok(tag) => tag.len == 48,
+        Err(_) => false,
+    })
+}
+
+@test
+fn sha384_pool_full_and_unfinished_stream_cleanup() {
+    pool short = StackPool::fixed(40)
+    assert(match crypto::sha384_init(mut short) {
+        Err(crypto::Sha384PoolFull) => true,
+        _ => false,
+    })
+    // Leave a stream unfinalized so pool exit must release its handle.
+    pool p = StackPool::fixed(128)
+    assert(match crypto::sha384_init(mut p) {
+        Ok(_) => true,
+        Err(_) => false,
+    })
+}

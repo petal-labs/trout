@@ -573,9 +573,14 @@ impl FnLowerer<'_> {
                 | Op::NetListen
                 | Op::NetUdpBind
                 | Op::Sha256Init
+                | Op::Sha384Init
                 | Op::Sha512Init
                 | Op::Ed25519Generate
                 | Op::Ed25519FromSeed
+                | Op::EcdsaP256Generate
+                | Op::EcdsaP256FromBytes
+                | Op::EcdsaP384Generate
+                | Op::EcdsaP384FromBytes
                 | Op::X25519Generate
                 | Op::X25519FromBytes
                 | Op::MlDsa65Generate

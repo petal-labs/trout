@@ -39,10 +39,12 @@ fn crypto_vectors_and_boundaries_on_both_native_backends() {
             ("sha256.tr", 4),
             ("chacha20_poly1305.tr", 6),
             ("sha256_stream.tr", 5),
+            ("sha384.tr", 4),
             ("sha512.tr", 5),
             ("aes256_gcm.tr", 4),
             ("argon2id.tr", 3),
             ("ed25519.tr", 4),
+            ("ecdsa.tr", 5),
             ("x25519.tr", 4),
             ("ml_dsa.tr", 4),
             ("secret_bytes.tr", 4),
@@ -303,11 +305,23 @@ fn secure_apis_require_capabilities_and_keep_streams_linear() {
             "E0320",
         ),
         (
+            "use std::crypto\nfn f(move s:crypto::Sha384,b:Bytes){let _=crypto::sha384_finalize(move s) let _=crypto::sha384_update(mut s,b)}",
+            "E0320",
+        ),
+        (
             "use std::crypto\nfn f(move s:crypto::Sha512,b:Bytes){let _=crypto::sha512_finalize(move s) let _=crypto::sha512_update(mut s,b)}",
             "E0320",
         ),
         (
             "use std::crypto\nfn f(move k:crypto::Ed25519SigningKey,mut p:@stack) ! Alloc(p){crypto::ed25519_close(move k) let _=crypto::ed25519_public_key(mut p,k)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move k:crypto::EcdsaP256SigningKey,mut p:@stack) ! Alloc(p){crypto::ecdsa_p256_close(move k) let _=crypto::ecdsa_p256_public_key(mut p,k)}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(move k:crypto::EcdsaP384SigningKey,mut p:@stack) ! Alloc(p){crypto::ecdsa_p384_close(move k) let _=crypto::ecdsa_p384_public_key(mut p,k)}",
             "E0320",
         ),
         (
@@ -331,6 +345,14 @@ fn secure_apis_require_capabilities_and_keep_streams_linear() {
             "E0320",
         ),
         (
+            "use std::crypto\nfn f(k:crypto::EcdsaP256SigningKey)->i64{k.handle}",
+            "E0320",
+        ),
+        (
+            "use std::crypto\nfn f(k:crypto::EcdsaP384SigningKey)->i64{k.handle}",
+            "E0320",
+        ),
+        (
             "use std::crypto\nfn f(k:crypto::X25519SecretKey)->i64{k.handle}",
             "E0320",
         ),
@@ -346,14 +368,25 @@ fn secure_apis_require_capabilities_and_keep_streams_linear() {
             "use std::crypto\nfn f(s:crypto::SecretBytes)->i64{s.handle}",
             "E0320",
         ),
+        ("fn f(b:Bytes){let _=core::sha384_update(b,1)}", "E0320"),
         ("fn f(b:Bytes){let _=core::sha512_update(b,1)}", "E0320"),
         ("fn f(){let _=core::ed25519_close(\"\",1)}", "E0320"),
+        ("fn f(){let _=core::ecdsa_p256_close(\"\",1)}", "E0320"),
+        ("fn f(){let _=core::ecdsa_p384_close(\"\",1)}", "E0320"),
         ("fn f(){let _=core::x25519_close(\"\",1)}", "E0320"),
         ("fn f(){let _=core::ml_dsa65_close(\"\",1)}", "E0320"),
         ("fn f(){let _=core::ml_dsa87_close(\"\",1)}", "E0320"),
         ("fn f(){let _=core::secret_close(\"\",1)}", "E0320"),
         (
             "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::ed25519_generate(mut p)}",
+            "Rand",
+        ),
+        (
+            "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::ecdsa_p256_generate(mut p)}",
+            "Rand",
+        ),
+        (
+            "use std::crypto\nfn f(mut p:@stack) ! Alloc(p){let _=crypto::ecdsa_p384_generate(mut p)}",
             "Rand",
         ),
         (

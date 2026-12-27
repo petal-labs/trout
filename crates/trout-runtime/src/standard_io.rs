@@ -1525,6 +1525,32 @@ pub enum Op {
     CompressionClose,
     CompressionRead,
     CompressionFlush,
+    Sha384Init = 1300,
+    Sha384Update,
+    Sha384Finalize,
+    Sha384Discard,
+    Hmac384Key = 1310,
+    Hmac384Message,
+    Hmac384Tag,
+    Hmac384Verify,
+    EcdsaP256Generate = 1320,
+    EcdsaP256FromBytes,
+    EcdsaP256PublicKey,
+    EcdsaP256SignMsg,
+    EcdsaP256SignOut,
+    EcdsaP256Close,
+    EcdsaP256VerifyKey,
+    EcdsaP256VerifyMsg,
+    EcdsaP256VerifySig,
+    EcdsaP384Generate = 1330,
+    EcdsaP384FromBytes,
+    EcdsaP384PublicKey,
+    EcdsaP384SignMsg,
+    EcdsaP384SignOut,
+    EcdsaP384Close,
+    EcdsaP384VerifyKey,
+    EcdsaP384VerifyMsg,
+    EcdsaP384VerifySig,
 }
 impl Op {
     const TLS_OPS: &[(Self, &'static str)] = &[
@@ -1808,6 +1834,10 @@ impl Op {
             "core::sha256_update" => Self::Sha256Update,
             "core::sha256_finalize" => Self::Sha256Finalize,
             "core::sha256_discard" => Self::Sha256Discard,
+            "core::sha384_init" => Self::Sha384Init,
+            "core::sha384_update" => Self::Sha384Update,
+            "core::sha384_finalize" => Self::Sha384Finalize,
+            "core::sha384_discard" => Self::Sha384Discard,
             "core::sha512_init" => Self::Sha512Init,
             "core::sha512_update" => Self::Sha512Update,
             "core::sha512_finalize" => Self::Sha512Finalize,
@@ -1816,6 +1846,14 @@ impl Op {
             "core::ed25519_from_seed" => Self::Ed25519FromSeed,
             "core::ed25519_public_key" => Self::Ed25519PublicKey,
             "core::ed25519_close" => Self::Ed25519Close,
+            "core::ecdsa_p256_generate" => Self::EcdsaP256Generate,
+            "core::ecdsa_p256_from_bytes" => Self::EcdsaP256FromBytes,
+            "core::ecdsa_p256_public_key" => Self::EcdsaP256PublicKey,
+            "core::ecdsa_p256_close" => Self::EcdsaP256Close,
+            "core::ecdsa_p384_generate" => Self::EcdsaP384Generate,
+            "core::ecdsa_p384_from_bytes" => Self::EcdsaP384FromBytes,
+            "core::ecdsa_p384_public_key" => Self::EcdsaP384PublicKey,
+            "core::ecdsa_p384_close" => Self::EcdsaP384Close,
             "core::x25519_generate" => Self::X25519Generate,
             "core::x25519_from_bytes" => Self::X25519FromBytes,
             "core::x25519_public_key" => Self::X25519PublicKey,
@@ -1882,6 +1920,8 @@ impl Op {
                 | Self::HkdfOutput
                 | Self::AeadOutput
                 | Self::Sha256Finalize
+                | Self::Sha384Finalize
+                | Self::Hmac384Tag
                 | Self::Sha512Finalize
                 | Self::Hmac512Tag
                 | Self::Hkdf512Output
@@ -1889,6 +1929,10 @@ impl Op {
                 | Self::Argon2Output
                 | Self::Ed25519PublicKey
                 | Self::Ed25519SignOut
+                | Self::EcdsaP256PublicKey
+                | Self::EcdsaP256SignOut
+                | Self::EcdsaP384PublicKey
+                | Self::EcdsaP384SignOut
                 | Self::X25519PublicKey
                 | Self::X25519DhOut
                 | Self::MlDsa65PublicKey
@@ -2227,12 +2271,29 @@ impl FileTable {
     }
 
     fn crypto_handle_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> Option<i64> {
-        use crate::crypto::{self, CryptoHandle, Sha512Stream};
+        use crate::crypto::{self, CryptoHandle, Sha384Stream, Sha512Stream};
         use ml_dsa::{MlDsa65, MlDsa87};
         use subtle::ConstantTimeEq;
         use zeroize::Zeroizing;
 
         Some(match op {
+            x if x == Op::Sha384Init as i64 => self
+                .new_crypto_handle(owner, CryptoHandle::Sha384(Sha384Stream::default()))
+                .unwrap_or(-1),
+            x if x == Op::Sha384Update as i64 => {
+                let Some((_, CryptoHandle::Sha384(state))) = self.crypto_handles.get_mut(&arg)
+                else {
+                    return Some(-1);
+                };
+                if state.update(buf) { 0 } else { -2 }
+            }
+            x if x == Op::Sha384Discard as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Sha384(_))) {
+                    0
+                } else {
+                    -1
+                }
+            }
             x if x == Op::Sha512Init as i64 => self
                 .new_crypto_handle(owner, CryptoHandle::Sha512(Sha512Stream::default()))
                 .unwrap_or(-1),
@@ -2280,6 +2341,102 @@ impl FileTable {
             }
             x if x == Op::Ed25519Close as i64 => {
                 if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Ed25519(_))) {
+                    0
+                } else {
+                    -6
+                }
+            }
+            x if x == Op::EcdsaP256Generate as i64 => {
+                let mut scalar = Zeroizing::new([0u8; crypto::ECDSA_P256_SCALAR_LEN]);
+                let mut sk = None;
+                for _ in 0..64 {
+                    if self.services.secure_random(scalar.as_mut())
+                        != crypto::ECDSA_P256_SCALAR_LEN as i64
+                    {
+                        return Some(-2);
+                    }
+                    if let Some(key) = crypto::ecdsa_p256_from_bytes(&scalar) {
+                        sk = Some(key);
+                        break;
+                    }
+                }
+                let Some(sk) = sk else {
+                    return Some(-1);
+                };
+                self.new_crypto_handle(owner, CryptoHandle::EcdsaP256(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::EcdsaP256FromBytes as i64 => {
+                let Ok(secret) = <[u8; crypto::ECDSA_P256_SCALAR_LEN]>::try_from(buf) else {
+                    return Some(-3);
+                };
+                let secret = Zeroizing::new(secret);
+                let Some(sk) = crypto::ecdsa_p256_from_bytes(&secret) else {
+                    return Some(-7);
+                };
+                self.new_crypto_handle(owner, CryptoHandle::EcdsaP256(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::EcdsaP256SignMsg as i64 => {
+                self.crypto.clear();
+                let Some((_, CryptoHandle::EcdsaP256(sk))) = self.crypto_handles.get(&arg) else {
+                    self.crypto.set_key_error(-6);
+                    return Some(-6);
+                };
+                let sig = crypto::ecdsa_p256_sign(sk, buf);
+                self.crypto.set_output(sig.to_vec());
+                0
+            }
+            x if x == Op::EcdsaP256Close as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::EcdsaP256(_))) {
+                    0
+                } else {
+                    -6
+                }
+            }
+            x if x == Op::EcdsaP384Generate as i64 => {
+                let mut scalar = Zeroizing::new([0u8; crypto::ECDSA_P384_SCALAR_LEN]);
+                let mut sk = None;
+                for _ in 0..64 {
+                    if self.services.secure_random(scalar.as_mut())
+                        != crypto::ECDSA_P384_SCALAR_LEN as i64
+                    {
+                        return Some(-2);
+                    }
+                    if let Some(key) = crypto::ecdsa_p384_from_bytes(&scalar) {
+                        sk = Some(key);
+                        break;
+                    }
+                }
+                let Some(sk) = sk else {
+                    return Some(-1);
+                };
+                self.new_crypto_handle(owner, CryptoHandle::EcdsaP384(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::EcdsaP384FromBytes as i64 => {
+                let Ok(secret) = <[u8; crypto::ECDSA_P384_SCALAR_LEN]>::try_from(buf) else {
+                    return Some(-3);
+                };
+                let secret = Zeroizing::new(secret);
+                let Some(sk) = crypto::ecdsa_p384_from_bytes(&secret) else {
+                    return Some(-7);
+                };
+                self.new_crypto_handle(owner, CryptoHandle::EcdsaP384(sk))
+                    .unwrap_or(-1)
+            }
+            x if x == Op::EcdsaP384SignMsg as i64 => {
+                self.crypto.clear();
+                let Some((_, CryptoHandle::EcdsaP384(sk))) = self.crypto_handles.get(&arg) else {
+                    self.crypto.set_key_error(-6);
+                    return Some(-6);
+                };
+                let sig = crypto::ecdsa_p384_sign(sk, buf);
+                self.crypto.set_output(sig.to_vec());
+                0
+            }
+            x if x == Op::EcdsaP384Close as i64 => {
+                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::EcdsaP384(_))) {
                     0
                 } else {
                     -6
@@ -2460,6 +2617,23 @@ impl FileTable {
         use crate::crypto::{self, CryptoHandle};
 
         Some(match op {
+            x if x == Op::Sha384Finalize as i64 => {
+                if buf.len() != 48 {
+                    return Some(-1);
+                }
+                if !self
+                    .crypto_handles
+                    .get(&arg)
+                    .is_some_and(|(_, h)| matches!(h, CryptoHandle::Sha384(_)))
+                {
+                    return Some(-1);
+                }
+                let Some(CryptoHandle::Sha384(stream)) = self.take_crypto_handle(arg) else {
+                    return Some(-1);
+                };
+                buf.copy_from_slice(&stream.finalize());
+                48
+            }
             x if x == Op::Sha512Finalize as i64 => {
                 if buf.len() != 64 {
                     return Some(-1);
@@ -2486,6 +2660,26 @@ impl FileTable {
                 };
                 buf.copy_from_slice(&sk.verifying_key().to_bytes());
                 crypto::ED25519_KEY_LEN as i64
+            }
+            x if x == Op::EcdsaP256PublicKey as i64 => {
+                if buf.len() != crypto::ECDSA_P256_PK_LEN {
+                    return Some(-1);
+                }
+                let Some((_, CryptoHandle::EcdsaP256(sk))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                buf.copy_from_slice(&crypto::ecdsa_p256_public_key(sk));
+                crypto::ECDSA_P256_PK_LEN as i64
+            }
+            x if x == Op::EcdsaP384PublicKey as i64 => {
+                if buf.len() != crypto::ECDSA_P384_PK_LEN {
+                    return Some(-1);
+                }
+                let Some((_, CryptoHandle::EcdsaP384(sk))) = self.crypto_handles.get(&arg) else {
+                    return Some(-6);
+                };
+                buf.copy_from_slice(&crypto::ecdsa_p384_public_key(sk));
+                crypto::ECDSA_P384_PK_LEN as i64
             }
             x if x == Op::X25519PublicKey as i64 => {
                 if buf.len() != crypto::X25519_KEY_LEN {
@@ -3224,6 +3418,8 @@ mod tests {
         let mut table = FileTable::simulated();
         // Live entropy generators must fail in simulation and emit nothing to traces.
         assert_eq!(table.input(Op::Ed25519Generate as i64, &[], 0, 100), -2);
+        assert_eq!(table.input(Op::EcdsaP256Generate as i64, &[], 0, 100), -2);
+        assert_eq!(table.input(Op::EcdsaP384Generate as i64, &[], 0, 100), -2);
         assert_eq!(table.input(Op::X25519Generate as i64, &[], 0, 100), -2);
         assert_eq!(table.input(Op::MlDsa65Generate as i64, &[], 0, 100), -2);
         assert_eq!(table.input(Op::MlDsa87Generate as i64, &[], 0, 100), -2);
@@ -3231,34 +3427,56 @@ mod tests {
         assert_eq!(table.active(), 0);
 
         let seed = [0x42u8; 32];
+        let seed48 = [0x42u8; 48];
         let ed = table.input(Op::Ed25519FromSeed as i64, &seed, 0, 100);
+        let p256 = table.input(Op::EcdsaP256FromBytes as i64, &seed, 0, 100);
+        let p384 = table.input(Op::EcdsaP384FromBytes as i64, &seed48, 0, 120);
         let x25519 = table.input(Op::X25519FromBytes as i64, &seed, 0, 100);
         let dsa65 = table.input(Op::MlDsa65FromSeed as i64, &seed, 0, 120);
         let dsa87 = table.input(Op::MlDsa87FromSeed as i64, &seed, 0, 120);
+        let sha384 = table.input(Op::Sha384Init as i64, &[], 0, 120);
         let sha512 = table.input(Op::Sha512Init as i64, &[], 0, 120);
         let sec = table.input(Op::SecretFromBytes as i64, b"top-secret", 0, 120);
-        assert!(ed > 0 && x25519 > 0 && dsa65 > 0 && dsa87 > 0 && sha512 > 0 && sec > 0);
-        assert_eq!(table.active(), 6);
+        assert!(
+            ed > 0
+                && p256 > 0
+                && p384 > 0
+                && x25519 > 0
+                && dsa65 > 0
+                && dsa87 > 0
+                && sha384 > 0
+                && sha512 > 0
+                && sec > 0
+        );
+        assert_eq!(table.active(), 9);
 
         // Pool exit releases nested owner 120 handles.
         table.release(120, 8);
-        assert_eq!(table.active(), 2);
+        assert_eq!(table.active(), 3);
+        assert_eq!(table.input(Op::EcdsaP384Close as i64, &[], p384, 0), -6);
         assert_eq!(table.input(Op::MlDsa65Close as i64, &[], dsa65, 0), -6);
         assert_eq!(table.input(Op::MlDsa87Close as i64, &[], dsa87, 0), -6);
+        assert_eq!(table.input(Op::Sha384Update as i64, b"x", sha384, 0), -1);
         assert_eq!(table.input(Op::Sha512Update as i64, b"x", sha512, 0), -1);
         assert_eq!(table.input(Op::SecretClose as i64, &[], sec, 0), -6);
 
         // Scope cancellation releases child handles even when backed by parent pool 100.
         assert_eq!(table.input(Op::ScopeBegin as i64, &[], 2, 0), 0);
         let child_sec = table.input(Op::SecretFromBytes as i64, b"ephemeral", 0, 100);
-        assert!(child_sec > 0);
+        let child_p256 = table.input(Op::EcdsaP256FromBytes as i64, &seed, 0, 100);
+        assert!(child_sec > 0 && child_p256 > 0);
         assert_eq!(table.input(Op::ScopeCancel as i64, &[], 0, 0), 0);
         assert_eq!(table.input(Op::ScopeEnd as i64, &[], 0, 0), 0);
         assert_eq!(table.input(Op::SecretClose as i64, &[], child_sec, 0), -6);
-        assert_eq!(table.active(), 2);
+        assert_eq!(
+            table.input(Op::EcdsaP256Close as i64, &[], child_p256, 0),
+            -6
+        );
+        assert_eq!(table.active(), 3);
 
         // Explicit close releases remaining handles.
         assert_eq!(table.input(Op::Ed25519Close as i64, &[], ed, 0), 0);
+        assert_eq!(table.input(Op::EcdsaP256Close as i64, &[], p256, 0), 0);
         assert_eq!(table.input(Op::X25519Close as i64, &[], x25519, 0), 0);
         assert_eq!(table.active(), 0);
         // Zero key/secret material or crypto events in simulator traces.

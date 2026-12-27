@@ -160,20 +160,31 @@ Supply a 32-byte key and a 12-byte nonce. **Every seal under the same key needs 
 
 An incorrect key or nonce length returns `InvalidKeyLength` or `InvalidNonceLength`. A record shorter than its tag or a failed tag check returns `AuthenticationFailed`. Both operations reserve output space before calling the provider and return `AeadPoolFull` if the destination pool is too small. A provider resource failure returns `AeadProviderError`. [ChaCha20-Poly1305 vectors](../crates/trout-cli/tests/fixtures/crypto/chacha20_poly1305.tr) · [AES-256-GCM vectors](../crates/trout-cli/tests/fixtures/crypto/aes256_gcm.tr)
 
-## SHA-512, Argon2id, signatures, key agreement, and SecretBytes
+## SHA-384, SHA-512, Argon2id, signatures, key agreement, and SecretBytes
 
-`std::crypto` also provides streaming SHA-512, HMAC/HKDF-SHA-512, Argon2id password hashing, pool-owned linear signing and key-agreement handles, and auto-zeroizing secret buffers:
+`std::crypto` also provides streaming SHA-384 and SHA-512, HMAC-SHA-384/512, HKDF-SHA-512, Argon2id password hashing, pool-owned linear signing and key-agreement handles, and auto-zeroizing secret buffers:
 
 | Area | APIs |
 | --- | --- |
+| Streaming SHA-384 & MAC | `Sha384 @p` (`sha384_init`, `sha384_update`, `sha384_finalize`), `hmac_sha384`, constant-time `hmac_sha384_verify` (48-byte digest/tag). |
 | Streaming SHA-512 & MAC/KDF | `Sha512 @p` (`sha512_init`, `sha512_update`, `sha512_finalize`), `hmac_sha512`, `hmac_sha512_verify`, `hkdf_sha512_extract`, `hkdf_sha512_expand`, `hkdf_sha512` (output up to 16,320 bytes). |
 | Password hashing (RFC 9106) | `argon2id_hash(mut p, password, salt, memory_kib, iterations, parallelism, output_len)` with validated parameter minimums (`memory_kib >= 8 * parallelism`, `iterations >= 1`, `parallelism >= 1`, `salt.len >= 8`, `4 <= output_len <= 1024`). |
 | Ed25519 signatures (RFC 8032) | Linear `Ed25519SigningKey @p` (`ed25519_generate` requiring `! Rand`, `ed25519_from_seed`, `ed25519_public_key`, `ed25519_sign`, `ed25519_close`) and strict `ed25519_verify(public_key, message, signature)`. |
+| ECDSA P-256 & P-384 (FIPS 186-4 / RFC 6979) | Linear `EcdsaP256SigningKey @p` and `EcdsaP384SigningKey @p` (`ecdsa_p{256,384}_generate` requiring `! Rand`, `from_bytes`, `public_key` exporting uncompressed SEC1 `0x04 \|\| x \|\| y`, deterministic RFC 6979 `sign` in raw fixed-width `r \|\| s` JWS format, `close`) and `ecdsa_p{256,384}_verify` accepting uncompressed or compressed SEC1 public keys. |
 | Post-quantum ML-DSA (FIPS 204) | Linear `MlDsa65SigningKey @p` and `MlDsa87SigningKey @p` (`ml_dsa{65,87}_generate` requiring `! Rand`, `from_seed`, `public_key`, `sign`, `close`, and `verify`). |
 | X25519 key agreement (RFC 7748) | Linear `X25519SecretKey @p` (`x25519_generate` requiring `! Rand`, `x25519_from_bytes`, `x25519_public_key`, `x25519_diffie_hellman` rejecting low-order all-zero shared secrets with `LowOrderPoint`, `x25519_close`). |
 | Auto-zeroizing secrets | Linear `SecretBytes @p` (`secret_from_bytes`, `secret_take_bytes` which scrubs the source buffer via `bytes::zeroize`, `secret_generate` requiring `! Rand`, `secret_len`, constant-time `secret_eq`, `secret_expose`, `secret_close`). |
 
-All linear handles wipe their backing key or secret material on explicit close, lexical pool exit, or async scope cancellation. Live key and secret generators require `! Rand` and return `KeyEntropyUnavailable` / `SecretEntropyUnavailable` in `@sim_test` and freestanding Wasm; deterministic `from_seed` / `from_bytes` / signing / verification / AEAD / SHA-512 / Argon2id work identically across native and Wasm targets without recording key material into simulator traces.
+All linear handles wipe their backing key or secret material on explicit close, lexical pool exit, or async scope cancellation. Live key and secret generators require `! Rand` and return `KeyEntropyUnavailable` / `SecretEntropyUnavailable` in `@sim_test` and freestanding Wasm; deterministic `from_seed` / `from_bytes` / signing / verification / AEAD / SHA-384 / SHA-512 / Argon2id work identically across native and Wasm targets without recording key material into simulator traces.
+
+### Hardened JWT, JWS, and JWKS (`std::jwt`)
+
+`std::jwt` implements RFC 7519 JWT, RFC 7515 / RFC 8037 JWS, and RFC 7517 JWKS supporting **`HS256`**, **`HS384`**, **`HS512`**, **`EdDSA` (Ed25519)**, **`ES256` (P-256)**, and **`ES384` (P-384)** over caller-owned pools (`@p ! Alloc(p)`). [JWT API](../std/jwt.tr)
+
+- **Hardened by construction:** unconditionally rejects `alg: "none"` (case-insensitively), missing/unknown algorithms, duplicate header/registered claim keys, unsupported `crit` extensions, and non-canonical or padded base64url. Verification requires an explicit caller-pinned `VerifyingKey` enum (`Hs256`, `Hs384`, `Hs512`, `Ed25519`, `Es256`, `Es384`) so untrusted headers can never switch algorithms or confuse an asymmetric public key with an HMAC secret. Signatures are verified in constant time (HMAC) or strictly (asymmetric) before decoding payload claims.
+- **Signing & verification:** construct headers with `header(alg)` or `header_with_kid(alg, kid)` and sign with `sign_hs256/384/512`, `sign_eddsa`, `sign_es256`, or `sign_es384` (plus raw binary-payload `jws_sign_*` / `jws_verify`). Inspect headers prior to key lookup with `decode_header(mut p, token)`. Verify deterministically with `verify(mut p, token, key, validation, now_unix)` (pure for `@sim_test`) or read the UTC clock with `verify_now(mut p, token, key, validation)` (`! Clock, Alloc(p)`).
+- **Claims & validation:** `default_validation()` sets `require_exp: true`, `validate_nbf: true`, `leeway_secs: 0`, and `max_token_bytes: 16384`, with optional `expected_iss`, `expected_aud`, and `expected_sub`. `VerifiedToken` exposes registered claims (`iss`, `sub`, `aud`, `has_aud`, `exp`, `nbf`, `iat`, `jti`), `header()`, and raw `json::Value` access (`claims()`, `claim(name)`) for custom claims.
+- **JWKS (RFC 7517):** `parse_jwks(mut p, json_text)`, `parse_jwk(mut p, json_text)`, and `find_jwk_by_kid(jwks, kid)` decode `OKP` (Ed25519), `EC` (P-256 / P-384), and `oct` keys while skipping unsupported key types (such as RSA) and rejecting `alg: "none"`, `use: "enc"`, or mismatched key/algorithm combinations in `jwk_to_verifying_key` / `jwk_verifying_key`.
 
 ## Secure randomness and TLS
 
