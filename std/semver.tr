@@ -1,0 +1,417 @@
+use std::str as text
+
+use std::slice
+
+// Decimal components are borrowed canonical digit strings. SemVer has no
+// integer width limit, including for numeric prerelease identifiers.
+pub struct Version {
+    pub major: Str,
+    pub minor: Str,
+    pub patch: Str,
+    pub prerelease: Str,
+    pub build: Str,
+}
+
+pub enum VersionError {
+    InvalidVersion,
+    InvalidRequirement,
+}
+
+fn part(s: Str, a: i64, b: i64) -> Str {
+    match core::view(s, a, b) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn until(s: Str, start: i64, delim: i64) -> i64 {
+    let mut i = start
+    while i < s.len && core::octet(s, i) != delim {
+        i += 1
+    }
+    i
+}
+
+fn digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn digits(s: Str) -> bool {
+    if s.len == 0 {
+        return false
+    }
+    for i in 0..s.len {
+        if !digit(core::octet(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn canonical(s: Str) -> bool {
+    digits(s) && (s.len == 1 || core::octet(s, 0) != 48)
+}
+
+fn ids(s: Str, pre: bool) -> bool {
+    let mut start = 0
+    while start <= s.len {
+        let end = until(s, start, 46)
+        if end == start {
+            return false
+        }
+        for i in start..end {
+            let c = core::octet(s, i)
+            if !digit(c) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) && c != 45 {
+                return false
+            }
+        }
+        let id = part(s, start, end)
+        if pre && digits(id) && !canonical(id) {
+            return false
+        }
+        if end == s.len {
+            return true
+        }
+        start = end + 1
+    }
+    false
+}
+
+pub fn parse(s: Str) -> Result[Version, VersionError] {
+    let plus = until(s, 0, 43)
+    let before = part(s, 0, plus)
+    let dash = until(before, 0, 45)
+    let numbers = part(before, 0, dash)
+    let a = until(numbers, 0, 46)
+    if a == numbers.len {
+        return Err(InvalidVersion)
+    }
+    let b = until(numbers, a + 1, 46)
+    if b == numbers.len {
+        return Err(InvalidVersion)
+    }
+    let major = part(numbers, 0, a)
+    let minor = part(numbers, a + 1, b)
+    let patch = part(numbers, b + 1, numbers.len)
+    if !canonical(major) || !canonical(minor) || !canonical(patch) {
+        return Err(InvalidVersion)
+    }
+    let pre = if dash < before.len {
+        part(before, dash + 1, before.len)
+    } else {
+        ""
+    }
+    let build = if plus < s.len {
+        part(s, plus + 1, s.len)
+    } else {
+        ""
+    }
+    if (dash < before.len && !ids(pre, true)) || (plus < s.len && !ids(build, false)) {
+        return Err(InvalidVersion)
+    }
+    Ok(Version { major: major, minor: minor, patch: patch, prerelease: pre, build: build })
+}
+
+fn numeric_cmp(a: Str, b: Str) -> i64 {
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    text::compare(a, b)
+}
+
+fn core_cmp(a: Version, b: Version) -> i64 {
+    let major = numeric_cmp(a.major, b.major)
+    if major != 0 {
+        return major
+    }
+    let minor = numeric_cmp(a.minor, b.minor)
+    if minor != 0 {
+        return minor
+    }
+    numeric_cmp(a.patch, b.patch)
+}
+
+pub fn compare(a: Version, b: Version) -> i64 {
+    let core_order = core_cmp(a, b)
+    if core_order != 0 {
+        return core_order
+    }
+    let x = a.prerelease
+    let y = b.prerelease
+    if x.len == 0 {
+        return if y.len == 0 {
+            0
+        } else {
+            1
+        }
+    }
+    if y.len == 0 {
+        return -1
+    }
+    let mut i = 0
+    let mut j = 0
+    while i < x.len && j < y.len {
+        let xi = until(x, i, 46)
+        let yj = until(y, j, 46)
+        let left = part(x, i, xi)
+        let right = part(y, j, yj)
+        let ln = digits(left)
+        let rn = digits(right)
+        let order = if ln && rn {
+            numeric_cmp(left, right)
+        } else if ln {
+            -1
+        } else if rn {
+            1
+        } else {
+            text::compare(left, right)
+        }
+        if order != 0 {
+            return order
+        }
+        if xi == x.len {
+            return if yj == y.len {
+                0
+            } else {
+                -1
+            }
+        }
+        if yj == y.len {
+            return 1
+        }
+        i = xi + 1
+        j = yj + 1
+    }
+    0
+}
+
+impl slice::Ord for Version {
+    pub fn cmp(self, other: Version) -> slice::Ordering {
+        slice::ordering_from_i64(compare(self, other))
+    }
+}
+
+fn space(c: i64) -> bool {
+    c == 32 || c == 9
+}
+
+fn trim(s: Str) -> Str {
+    let mut a = 0
+    let mut b = s.len
+    while a < b && space(core::octet(s, a)) {
+        a += 1
+    }
+    while b > a && space(core::octet(s, b - 1)) {
+        b -= 1
+    }
+    part(s, a, b)
+}
+
+// Caret and tilde also accept a major or a major.minor lower bound.
+fn bound(target: Str, partial: bool) -> Result[(Version, i64), VersionError] {
+    match parse(target) {
+        Ok(v) => return Ok((v, 3)),
+        Err(_) => {
+        },
+    }
+    if !partial {
+        return Err(InvalidRequirement)
+    }
+    let dot = until(target, 0, 46)
+    let major = part(target, 0, dot)
+    if !canonical(major) {
+        return Err(InvalidRequirement)
+    }
+    let precision = if dot == target.len {
+        1
+    } else {
+        2
+    }
+    let minor = if precision == 1 {
+        "0"
+    } else {
+        part(target, dot + 1, target.len)
+    }
+    if !canonical(minor) {
+        return Err(InvalidRequirement)
+    }
+    Ok((Version { major: major, minor: minor, patch: "0", prerelease: "", build: "" }, precision))
+}
+
+pub fn matches(version: Version, requirement: Str) -> Result[bool, VersionError] {
+    let mut start = 0
+    let mut accepted = true
+    let mut pre = version.prerelease.len == 0
+    while start <= requirement.len {
+        let end = until(requirement, start, 44)
+        let clause = trim(part(requirement, start, end))
+        if clause.len == 0 {
+            return Err(InvalidRequirement)
+        }
+        let op = core::octet(clause, 0)
+        let explicit = op == 62 || op == 60 || op == 94 || op == 126 || op == 61
+        let inclusive = (op == 62 || op == 60) && core::octet(clause, 1) == 61
+        let pos = if inclusive {
+            2
+        } else if explicit {
+            1
+        } else {
+            0
+        }
+        let target = trim(part(clause, pos, clause.len))
+        let (base, precision) = bound(target, op == 94 || op == 126)?
+        if base.prerelease.len != 0 && core_cmp(version, base) == 0 {
+            pre = true
+        }
+        let order = compare(version, base)
+        let valid = if op == 62 {
+            order > 0 || (inclusive && order == 0)
+        } else if op == 60 {
+            order < 0 || (inclusive && order == 0)
+        } else if op == 94 || op == 126 {
+            let same_major = version.major.eq(base.major)
+            let same_minor = version.minor.eq(base.minor)
+            let same_patch = version.patch.eq(base.patch)
+            order >= 0 && same_major && (if precision == 1 {
+                true
+            } else if op == 126 {
+                same_minor
+            } else {
+                !base.major.eq("0") || (same_minor && (precision == 2 || !base.minor.eq("0") || same_patch))
+            })
+        } else {
+            order == 0
+        }
+        accepted = accepted && valid
+        if end == requirement.len {
+            break
+        }
+        start = end + 1
+    }
+    Ok(accepted && pre)
+}
+
+@test
+fn semver_specification_examples() {
+    let ordered: Slice[Str] = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0"]
+    for i in 1..ordered.len {
+        let x = match core::get(ordered, i - 1) {
+            Some(s) => s,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        let y = match core::get(ordered, i) {
+            Some(s) => s,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        let a = match parse(x) {
+            Ok(v) => v,
+            Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        let b = match parse(y) {
+            Ok(v) => v,
+            Err(_) => {
+                assert(false)
+                return
+            },
+        }
+        assert(compare(a, b) < 0)
+    }
+    let v = match parse("0.12.99+build.01") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match matches(v, "^0.12.0, >=0.12.99, <0.13.0") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match matches(v, "~0.11.0") {
+        Ok(ok) => !ok,
+        Err(_) => false,
+    })
+    assert(match matches(v, "0.12.99+different") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    let invalid: Slice[Str] = ["01.0.0", "1.2", "1.0.0-01", "1.0.0-", "1.2.3+.", "1.0.0-rc..1", "1.2.3+meta!"]
+    for i in 0..invalid.len {
+        let s = match core::get(invalid, i) {
+            Some(v) => v,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        assert(match parse(s) {
+            Err(_) => true,
+            Ok(_) => false,
+        })
+    }
+}
+
+@test
+fn range_boundaries_and_large_identifiers() {
+    let version = match parse("0.0.9") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match matches(version, "^0.0") {
+        Ok(v) => v,
+        _ => false,
+    })
+    assert(match matches(version, "^0.0.8") {
+        Ok(v) => !v,
+        _ => false,
+    })
+    assert(match matches(version, "~0") {
+        Ok(v) => v,
+        _ => false,
+    })
+    assert(match matches(version, ">1.0.0,") {
+        Err(_) => true,
+        _ => false,
+    })
+    let pre = match parse("12.2.5-beta.2") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match matches(pre, ">=12.0.0") {
+        Ok(v) => !v,
+        _ => false,
+    })
+    assert(match matches(pre, ">=12.2.5-beta.1, <13.0.0") {
+        Ok(v) => v,
+        _ => false,
+    })
+    let huge = match parse("100000000000000000000000000.0.0") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match matches(huge, ">99999999999999999999999999.9.9") {
+        Ok(v) => v,
+        _ => false,
+    })
+}

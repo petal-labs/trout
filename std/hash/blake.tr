@@ -1,0 +1,232 @@
+// BLAKE3's compression function, chunk state and binary tree reduction.
+use std::bytes
+
+const IV: Slice[u32] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+
+const PERM: Slice[i64] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+const CHUNK_START: u32 = 1
+
+const CHUNK_END: u32 = 2
+
+const PARENT: u32 = 4
+
+const ROOT: u32 = 8
+
+const KEYED_HASH: u32 = 16
+
+fn lane(v: Slice[u32], i: i64) -> u32 {
+    match core::get(v, i) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+fn mix(mut v: Slice[u32], a: i64, b: i64, c: i64, d: i64, x: u32, y: u32) {
+    let mut va = lane(v, a) +% lane(v, b) +% x
+    let mut vd = (lane(v, d) ^ va).rotate_right(16)
+    let mut vc = lane(v, c) +% vd
+    let mut vb = (lane(v, b) ^ vc).rotate_right(12)
+    va = va +% vb +% y
+    vd = (vd ^ va).rotate_right(8)
+    vc = vc +% vd
+    vb = (vb ^ vc).rotate_right(7)
+    let _ = core::set(mut v, a, va)
+    let _ = core::set(mut v, b, vb)
+    let _ = core::set(mut v, c, vc)
+    let _ = core::set(mut v, d, vd)
+}
+
+fn compress_block(mut cv: Slice[u32], block: Bytes, counter: u64, size: i64, flags: u32) {
+    let mut v: Slice[u32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut m: Slice[u32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut permuted: Slice[u32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8 {
+        let _ = core::set(mut v, i, lane(cv, i))
+    }
+    for i in 0..4 {
+        let _ = core::set(mut v, 8 + i, lane(IV, i))
+    }
+    let _ = core::set(mut v, 12, counter as u32)
+    let _ = core::set(mut v, 13, (counter >> 32) as u32)
+    let _ = core::set(mut v, 14, size as u32)
+    let _ = core::set(mut v, 15, flags)
+    for i in 0..16 {
+        let word = match bytes::read_u32_le(block, i * 4) {
+            Some(n) => n,
+            None => 0,
+        }
+        let _ = core::set(mut m, i, word)
+    }
+    for round in 0..7 {
+        for col in 0..4 {
+            mix(mut v, col, col + 4, col + 8, col + 12, lane(m, col * 2), lane(m, col * 2 + 1))
+        }
+        for col in 0..4 {
+            mix(mut v, col, 4 + (col + 1) % 4, 8 + (col + 2) % 4, 12 + (col + 3) % 4, lane(m, 8 + col * 2), lane(m, 9 + col * 2))
+        }
+        if round < 6 {
+            for i in 0..16 {
+                let pos = match core::get(PERM, i) {
+                    Some(n) => n,
+                    None => 0,
+                }
+                let _ = core::set(mut permuted, i, lane(m, pos))
+            }
+            let tmp = m
+            m = permuted
+            permuted = tmp
+        }
+    }
+    for i in 0..8 {
+        let _ = core::set(mut cv, i, lane(v, i) ^ lane(v, i + 8))
+    }
+}
+
+pub struct Blake3 @p {
+    key: Slice[u32],
+    cv: Slice[u32],
+    block: Bytes,
+    stack: Slice[u32],
+    depth: i64,
+    chunks: u64,
+    blocks: i64,
+    used: i64,
+    flags: u32,
+}
+
+pub fn init(mut p: @stack) -> Result[Blake3, PoolFull] @p ! Alloc(p) {
+    let mut key = p.try_alloc_slice[u32](8, 0)?
+    let mut cv = p.try_alloc_slice[u32](8, 0)?
+    for i in 0..8 {
+        let _ = core::set(mut key, i, lane(IV, i))
+        let _ = core::set(mut cv, i, lane(IV, i))
+    }
+    let block = Bytes::try_alloc(mut p, 64, 0)?
+    // At most 54 pending subtree roots for the 2^64-byte input domain.
+    let stack = p.try_alloc_slice[u32](54 * 8, 0)?
+    Ok(Blake3 { key: key, cv: cv, block: block, stack: stack, depth: 0, chunks: 0, blocks: 0, used: 0, flags: 0 })
+}
+
+pub enum KeyError {
+    InvalidKeyLength,
+    KeyPoolFull,
+}
+
+pub fn keyed(mut p: @stack, secret: Bytes) -> Result[Blake3, KeyError] @p ! Alloc(p) {
+    if secret.len != 32 {
+        return Err(InvalidKeyLength)
+    }
+    let mut state = match init(mut p) {
+        Ok(v) => v,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let mut key = state.key
+    let mut cv = state.cv
+    for i in 0..8 {
+        let w = match bytes::read_u32_le(secret, i * 4) {
+            Some(n) => n,
+            None => return Err(InvalidKeyLength),
+        }
+        let _ = core::set(mut key, i, w)
+        let _ = core::set(mut cv, i, w)
+    }
+    state.flags = KEYED_HASH
+    Ok(state)
+}
+
+impl Blake3 {
+    fn chunk_block(mut self, extra: u32) {
+        let start: u32 = if self.blocks == 0 {
+            CHUNK_START
+        } else {
+            0
+        }
+        let mut cv = self.cv
+        compress_block(mut cv, self.block, self.chunks, self.used, self.flags | start | extra)
+    }
+
+    fn parent(mut self, extra: u32) {
+        self.depth -= 1
+        let mut block = self.block
+        let mut cv = self.cv
+        for i in 0..8 {
+            let _ = bytes::write_u32_le(mut block, 4 * i, lane(self.stack, 8 * self.depth + i))
+            let _ = bytes::write_u32_le(mut block, 32 + 4 * i, lane(cv, i))
+            let _ = core::set(mut cv, i, lane(self.key, i))
+        }
+        compress_block(mut cv, block, 0, 64, self.flags | PARENT | extra)
+    }
+
+    // Retain the final block until more input arrives or ROOT is known.
+    pub fn update(mut self, data: Bytes) -> bool {
+        let consumed = self.chunks *% 1024 +% ((self.blocks * 64 + self.used) as u64)
+        if (data.len as u64) > u64::MAX - consumed {
+            return false
+        }
+        let mut at = 0
+        while at < data.len {
+            if self.used == 64 {
+                if self.blocks == 15 {
+                    self.chunk_block(CHUNK_END)
+                    self.chunks += 1
+                    let mut total = self.chunks
+                    while (total & 1) == 0 {
+                        self.parent(0)
+                        total = total >> 1
+                    }
+                    let mut stack = self.stack
+                    let mut cv = self.cv
+                    for i in 0..8 {
+                        let _ = core::set(mut stack, self.depth * 8 + i, lane(cv, i))
+                        let _ = core::set(mut cv, i, lane(self.key, i))
+                    }
+                    self.depth += 1
+                    self.blocks = 0
+                } else {
+                    self.chunk_block(0)
+                    self.blocks += 1
+                }
+                self.used = 0
+            }
+            let mut block = self.block
+            let remaining = data.len - at
+            let n = if remaining < 64 - self.used {
+                remaining
+            } else {
+                64 - self.used
+            }
+            for i in 0..n {
+                let _ = core::set(mut block, self.used + i, core::octet(data, at + i) as u8)
+            }
+            self.used += n
+            at += n
+        }
+        true
+    }
+
+    pub fn finish(move self, mut p: @stack) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+        let mut result = Bytes::try_alloc(mut p, 32, 0)?
+        let mut state = self
+        let mut block = state.block
+        for i in state.used..64 {
+            let _ = core::set(mut block, i, 0 as u8)
+        }
+        state.chunk_block(if state.depth == 0 {
+            CHUNK_END | ROOT
+        } else {
+            CHUNK_END
+        })
+        while state.depth > 0 {
+            state.parent(if state.depth == 1 {
+                ROOT
+            } else {
+                0 as u32
+            })
+        }
+        for i in 0..8 {
+            let _ = bytes::write_u32_le(mut result, 4 * i, lane(state.cv, i))
+        }
+        Ok(result)
+    }
+}
