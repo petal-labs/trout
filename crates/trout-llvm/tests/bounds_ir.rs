@@ -38,10 +38,11 @@ fn pool_alloc_keeps_provenance_and_byte_geps_are_inbounds() {
     pool p = StackPool::fixed(256)
     let mut xs = p.alloc_slice[i64](3, 1)
     xs[1] = xs[0] + 2
-    let b = match Bytes::from_str(mut p, "hi") {
+    let mut b = match Bytes::from_str(mut p, "hi") {
         Ok(b) => b,
         Err(_) => return 2,
     }
+    b[1] = 7
     xs[1] + b[0]
 }"#,
     );
@@ -51,19 +52,31 @@ fn pool_alloc_keeps_provenance_and_byte_geps_are_inbounds() {
     assert!(ir.contains("getelementptr inbounds i8, ptr %"), "{ir}");
     // Byte loads/stores (the bounds-checked accesses) use inbounds GEPs.
     let lines: Vec<_> = ir.lines().collect();
-    let mut seen = 0;
-    for pair in lines.windows(2) {
-        let access = pair[1].contains("load i8,") || pair[1].contains("store i8 ");
-        if access && pair[0].contains("getelementptr") {
-            seen += 1;
-            assert!(
-                pair[0].contains("getelementptr inbounds i8,"),
-                "{}",
-                pair[0]
-            );
+    let (mut loads, mut stores) = (0, 0);
+    for (n, line) in lines.iter().enumerate() {
+        let Some((reg, rest)) = line.trim().split_once(" = getelementptr ") else {
+            continue;
+        };
+        if !rest.contains(" i8, ptr ") {
+            continue;
+        }
+        let load = format!("load i8, ptr {reg},");
+        let store = format!(", ptr {reg},");
+        for later in &lines[n + 1..] {
+            if later.contains(&load) {
+                loads += 1;
+                assert!(rest.starts_with("inbounds i8,"), "{line}");
+                break;
+            }
+            if later.contains("store i8 ") && later.contains(&store) {
+                stores += 1;
+                assert!(rest.starts_with("inbounds i8,"), "{line}");
+                break;
+            }
         }
     }
-    assert!(seen >= 1, "expected a byte access GEP");
+    assert!(loads >= 1, "expected a checked byte load GEP");
+    assert!(stores >= 1, "expected a checked byte store GEP");
 }
 
 #[test]
