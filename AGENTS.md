@@ -21,7 +21,7 @@ Do not violate any of the following constraints—CI (`ci/quality.py` and `cargo
    - Strictly **fewer than 5,000 lines** of Rust source.
 2. **Memory safety (`unsafe_code`):**
    - The workspace forbids `unsafe` code (`[workspace.lints.rust] unsafe_code = "forbid"`).
-   - Every crate must inherit `[lints] workspace = true` **except** `crates/trout-rt-abi`, which is capped at **350 lines** of native source (`.rs`, `.c`, `.h`, `.s`), may depend only on `trout-runtime`, and enforces `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`.
+   - Every crate must inherit `[lints] workspace = true` **except** `crates/trout-rt-abi`, which may depend only on `trout-runtime`, must build `libtrout_rt.a` (`staticlib`), and enforces `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`.
 3. **Core crate line coverage:**
    - `trout-kernel`, `trout-core`, `trout-check`, `trout-verify`, `trout-mir`, and `trout-registry` must each maintain **≥ 85%** measured line coverage (`ci/quality.py --coverage`).
 4. **Dependency hygiene (`deny.toml`):**

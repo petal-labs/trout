@@ -75,7 +75,7 @@ The coverage check enforces an 85% line minimum separately for the kernel, core,
 | [trout-lsp](crates/trout-lsp/) | Serve the Language Server Protocol and Model Context Protocol over standard input and output. |
 | [trout-cli](crates/trout-cli/) | Implement the [command-line interface](docs/cli.md). |
 
-The workspace forbids unsafe Rust except in the reviewed `trout-rt-abi` crate. CI caps that crate at 350 lines of native source. See the [v0.1 conformance audit](docs/conformance-v0.1.md) and [v0.2 conformance audit](docs/conformance-v0.2.md) for implementation details.
+The workspace forbids unsafe Rust except in the reviewed `trout-rt-abi` crate, where CI enforces `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`, and `trout-runtime`-only dependency isolation. See the [v0.1 conformance audit](docs/conformance-v0.1.md) and [v0.2 conformance audit](docs/conformance-v0.2.md) for implementation details.
 
 ### Link a C host
 
