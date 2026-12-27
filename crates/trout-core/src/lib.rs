@@ -1,4 +1,4 @@
-//! Shared zero-dependency primitives: SHA-256 hashing and a minimal JSON value.
+//! Shared primitives: SHA-256 hashing and a minimal JSON value.
 
 pub mod json;
 pub mod sha256;
