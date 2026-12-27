@@ -146,6 +146,7 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     let (mut has_clz, mut has_ctz, mut has_popcnt, mut has_bswap, mut has_rotl, mut has_rotr) =
         (false, false, false, false, false, false);
     let (mut has_rotl32, mut has_rotr32) = (false, false);
+    let mut has_ptrmask = false;
     for mfn in &mir.functions {
         for blk in &mfn.blocks {
             for stmt in &blk.stmts {
@@ -156,6 +157,9 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
                         MirBitUnOp::Popcnt => has_popcnt = true,
                         MirBitUnOp::Bswap => has_bswap = true,
                     },
+                    MirStmt::PoolAllocI64 { .. } | MirStmt::PoolAllocF64 { .. } => {
+                        has_ptrmask = true
+                    }
                     MirStmt::BinOp {
                         op: MirBinOp::Rotl, ..
                     } => has_rotl = true,
@@ -198,6 +202,14 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     }
     if has_rotr32 {
         let _ = writeln!(out, "declare i32 @llvm.fshr.i32(i32, i32, i32)");
+    }
+    if has_ptrmask {
+        let idx = if target.pointer.size == 8 {
+            "i64"
+        } else {
+            "i32"
+        };
+        let _ = writeln!(out, "declare ptr @llvm.ptrmask.p0.{idx}(ptr, {idx})");
     }
     let _ = writeln!(out);
 
@@ -989,17 +1001,40 @@ fn emit_fn(
                     let _ = writeln!(out, "  br i1 {fits}, label %{ok_lbl}, label %{fail_lbl}");
 
                     let _ = writeln!(out, "{ok_lbl}:");
-                    let plus_mask = next_tmp();
-                    let aligned_off = next_tmp();
-                    let aligned_ptr = next_tmp();
+                    let raw_ptr = next_tmp();
+                    let aligned_ptr = if stride == 1 {
+                        let _ = writeln!(
+                            out,
+                            "  {raw_ptr} = getelementptr inbounds i8, ptr {base}, i64 {used}"
+                        );
+                        raw_ptr
+                    } else {
+                        // Round the absolute address up to `stride` (child pools from `try_split`
+                        // start at arbitrary offsets). `ptrmask` keeps provenance, unlike ptrtoint.
+                        let bump = next_tmp();
+                        let aligned = next_tmp();
+                        let idx = if target.pointer.size == 8 {
+                            "i64"
+                        } else {
+                            "i32"
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {raw_ptr} = getelementptr inbounds i8, ptr {base}, i64 {used}"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "  {bump} = getelementptr inbounds i8, ptr {raw_ptr}, i64 {}",
+                            stride - 1
+                        );
+                        let _ = writeln!(
+                            out,
+                            "  {aligned} = call ptr @llvm.ptrmask.p0.{idx}(ptr {bump}, {idx} {})",
+                            -stride
+                        );
+                        aligned
+                    };
                     let new_used = next_tmp();
-                    // The arena is 8-aligned, so aligning the offset aligns the address.
-                    let _ = writeln!(out, "  {plus_mask} = add i64 {used}, {}", stride - 1);
-                    let _ = writeln!(out, "  {aligned_off} = and i64 {plus_mask}, {}", -stride);
-                    let _ = writeln!(
-                        out,
-                        "  {aligned_ptr} = getelementptr inbounds i8, ptr {base}, i64 {aligned_off}"
-                    );
                     let _ = writeln!(out, "  {new_used} = add i64 {used}, {needed}");
                     let _ = writeln!(out, "  store i64 {new_used}, ptr {used_p}, align 8");
                     let _ = writeln!(out, "  store i64 1, ptr %{dst_ok}.slot, align 8");

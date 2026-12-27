@@ -91,3 +91,57 @@ fn index_bounds_match_across_interp_cranelift_and_llvm() {
         }
     }
 }
+
+/// Child pools from `try_split` start at arbitrary byte offsets; i64 slices allocated in them
+/// must still be aligned by absolute address and behave identically on every backend.
+#[test]
+fn unaligned_child_pool_slices_match_across_interp_cranelift_and_llvm() {
+    let src = r#"@unverified
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(1024)
+    let (mut a, mut b) = match p.try_split(5, 400) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let mut xs = b.alloc_slice[i64](4, 7)
+    let mut ys = b.alloc_slice[i64](3, 11)
+    xs[1] = 9
+    xs[3] = 0 - 4
+    ys[2] = 100
+    println(xs[0])
+    println(xs[1])
+    println(xs[3])
+    println(ys[0])
+    println(ys[2])
+    println(xs[0] + xs[1] + xs[3] + ys[0] + ys[2])
+    0
+}
+"#;
+    let expected = "7\n9\n-4\n11\n100\n123\n";
+    let mir = lower_to_mir("split", &[parse_source(src).unwrap()], &Default::default()).unwrap();
+    let out = run_mir_main(&mir, 1_000_000).unwrap_or_else(|e| panic!("interp: {e:?}"));
+    assert_eq!(
+        String::from_utf8(out.stdout_bytes).unwrap(),
+        expected,
+        "interp"
+    );
+    let scratch = NativeScratch::create().unwrap();
+    let file = scratch.join("split.tr");
+    fs::write(&file, src).unwrap();
+    for args in [
+        &["run", "--allow-unverified", "--backend", "cranelift"][..],
+        &["run", "--allow-unverified", "--release"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_trout"))
+            .args(args)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{args:?}");
+    }
+}

@@ -114,3 +114,60 @@ fn only_entry_and_pub_fns_are_dso_local_and_trap_is_noreturn_cold() {
         "{ir}"
     );
 }
+
+const SPLIT_PROGRAM: &str = r#"@unverified
+fn main() -> i64 {
+    pool p = StackPool::fixed(512)
+    let (mut a, mut b) = match p.try_split(5, 200) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let mut xs = b.alloc_slice[i64](4, 7)
+    xs[1] = 9
+    xs[0] + xs[1]
+}"#;
+
+#[test]
+fn pool_alloc_aligns_the_absolute_address_with_ptrmask() {
+    let mir = lower(SPLIT_PROGRAM);
+    let ir = emit_llvm_ir_for_target(&mir, TargetProfile::host().unwrap());
+    assert!(
+        ir.contains("declare ptr @llvm.ptrmask.p0.i64(ptr, i64)"),
+        "{ir}"
+    );
+    assert!(ir.contains("call ptr @llvm.ptrmask.p0.i64(ptr %"), "{ir}");
+    assert!(ir.contains(", i64 -8)"), "{ir}");
+    assert!(!ir.contains("ptrtoint"), "{ir}");
+    assert!(!ir.contains("inttoptr"), "{ir}");
+}
+
+#[test]
+fn wasm32_pool_alloc_uses_the_i32_ptrmask() {
+    let mir = lower(SPLIT_PROGRAM);
+    let ir = emit_llvm_ir_for_target(&mir, TargetProfile::WASM32_UNKNOWN);
+    assert!(
+        ir.contains("declare ptr @llvm.ptrmask.p0.i32(ptr, i32)"),
+        "{ir}"
+    );
+    assert!(ir.contains("call ptr @llvm.ptrmask.p0.i32(ptr %"), "{ir}");
+    assert!(ir.contains(", i32 -8)"), "{ir}");
+    assert!(!ir.contains("@llvm.ptrmask.p0.i64"), "{ir}");
+    assert!(!ir.contains("ptrtoint"), "{ir}");
+    assert!(!ir.contains("inttoptr"), "{ir}");
+}
+
+#[test]
+fn byte_pool_alloc_needs_no_ptrmask() {
+    let mir = lower(
+        r#"fn main() -> i64 {
+    pool p = StackPool::fixed(64)
+    let b = match Bytes::from_str(mut p, "hi") {
+        Ok(b) => b,
+        Err(_) => return 2,
+    }
+    b[0]
+}"#,
+    );
+    let ir = emit_llvm_ir_for_target(&mir, TargetProfile::host().unwrap());
+    assert!(!ir.contains("ptrmask"), "{ir}");
+}
