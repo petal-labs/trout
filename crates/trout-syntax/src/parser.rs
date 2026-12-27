@@ -17,16 +17,38 @@ pub fn parse_source(src: &str) -> Result<SourceFile, ParseError> {
         message: e.message,
         span: e.span,
     })?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser::new(tokens);
     parser.parse_file()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Nesting depth of enclosing `( ... )` or `[ ... ]` within the current block.
+    /// Reset to 0 inside `{ ... }` blocks so statements remain newline-terminated.
+    delim_depth: usize,
 }
 
 impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            delim_depth: 0,
+        }
+    }
+
+    fn with_delim_depth<T>(
+        &mut self,
+        depth: usize,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let prev = self.delim_depth;
+        self.delim_depth = depth;
+        let res = f(self);
+        self.delim_depth = prev;
+        res
+    }
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
@@ -893,6 +915,10 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Block, ParseError> {
+        self.with_delim_depth(0, Self::parse_block_inner)
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, ParseError> {
         let start = self.expect(&TokenKind::LBrace, "`{`")?.span;
         let mut stmts = Vec::new();
 
@@ -1088,8 +1114,12 @@ impl Parser {
         let mut lhs = self.parse_prefix(allow_struct_lit)?;
 
         loop {
-            // Stop at statement boundaries on newline unless next token continues an expression
-            if self.peek().newline_before && !self.is_newline_continuation_token() {
+            // Stop at statement boundaries on newline unless inside unclosed `(...)`/`[...]`
+            // or next token unambiguously continues an expression (Spec v0.1 §2.2).
+            if self.delim_depth == 0
+                && self.peek().newline_before
+                && !self.is_newline_continuation_token()
+            {
                 break;
             }
 
@@ -1135,13 +1165,15 @@ impl Parser {
     }
 
     fn is_newline_continuation_token(&self) -> bool {
+        // Note: `TokenKind::Minus` is intentionally excluded because unary `-` can
+        // begin a new statement or tail expression (e.g. `let b = a\n-1`); inside
+        // unclosed `(...)` or `[...]`, `delim_depth > 0` keeps newlines as continuations.
         matches!(
             self.peek().kind,
             TokenKind::Dot
                 | TokenKind::AndAnd
                 | TokenKind::OrOr
                 | TokenKind::Plus
-                | TokenKind::Minus
                 | TokenKind::Star
                 | TokenKind::Slash
                 | TokenKind::EqEq
@@ -1313,7 +1345,7 @@ impl Parser {
             TokenKind::Kw(Keyword::Old) => {
                 self.bump();
                 self.expect(&TokenKind::LParen, "`(`")?;
-                let inner = self.parse_expr(true)?;
+                let inner = self.with_delim_depth(self.delim_depth + 1, |p| p.parse_expr(true))?;
                 let end = self.expect(&TokenKind::RParen, "`)`")?.span;
                 Ok(Expr {
                     kind: ExprKind::Old(Box::new(inner)),
@@ -1387,41 +1419,45 @@ impl Parser {
                         span: start.merge(end),
                     });
                 }
-                let first = self.parse_expr(true)?;
-                if self.eat(&TokenKind::Comma) {
-                    let mut elems = vec![first];
-                    while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                        elems.push(self.parse_expr(true)?);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
+                self.with_delim_depth(self.delim_depth + 1, |p| {
+                    let first = p.parse_expr(true)?;
+                    if p.eat(&TokenKind::Comma) {
+                        let mut elems = vec![first];
+                        while !p.at(&TokenKind::RParen) && !p.at(&TokenKind::Eof) {
+                            elems.push(p.parse_expr(true)?);
+                            if !p.eat(&TokenKind::Comma) {
+                                break;
+                            }
                         }
+                        let end = p.expect(&TokenKind::RParen, "`)`")?.span;
+                        Ok(Expr {
+                            kind: ExprKind::Tuple(elems),
+                            span: start.merge(end),
+                        })
+                    } else {
+                        let end = p.expect(&TokenKind::RParen, "`)`")?.span;
+                        Ok(Expr {
+                            kind: ExprKind::Grouped(Box::new(first)),
+                            span: start.merge(end),
+                        })
                     }
-                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
-                    Ok(Expr {
-                        kind: ExprKind::Tuple(elems),
-                        span: start.merge(end),
-                    })
-                } else {
-                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
-                    Ok(Expr {
-                        kind: ExprKind::Grouped(Box::new(first)),
-                        span: start.merge(end),
-                    })
-                }
+                })
             }
             TokenKind::LBracket => {
                 self.bump();
-                let mut elems = Vec::new();
-                while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
-                    elems.push(self.parse_expr(true)?);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
+                self.with_delim_depth(self.delim_depth + 1, |p| {
+                    let mut elems = Vec::new();
+                    while !p.at(&TokenKind::RBracket) && !p.at(&TokenKind::Eof) {
+                        elems.push(p.parse_expr(true)?);
+                        if !p.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                }
-                let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
-                Ok(Expr {
-                    kind: ExprKind::ArrayLit(elems),
-                    span: start.merge(end),
+                    let end = p.expect(&TokenKind::RBracket, "`]`")?.span;
+                    Ok(Expr {
+                        kind: ExprKind::ArrayLit(elems),
+                        span: start.merge(end),
+                    })
                 })
             }
             TokenKind::Ident(name) => {
@@ -1543,28 +1579,31 @@ impl Parser {
                 };
             } else if self.at(&TokenKind::LParen) {
                 self.bump();
-                let mut args = Vec::new();
-                while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                    let a_start = self.peek().span;
-                    let mode = if self.eat_kw(Keyword::Mut) {
-                        ParamMode::Mut
-                    } else if self.eat_kw(Keyword::Move) {
-                        ParamMode::Move
-                    } else {
-                        ParamMode::In
-                    };
-                    let a_expr = self.parse_expr(true)?;
-                    let a_span = a_start.merge(a_expr.span);
-                    args.push(CallArg {
-                        mode,
-                        expr: a_expr,
-                        span: a_span,
-                    });
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
+                let (args, end) = self.with_delim_depth(self.delim_depth + 1, |p| {
+                    let mut args = Vec::new();
+                    while !p.at(&TokenKind::RParen) && !p.at(&TokenKind::Eof) {
+                        let a_start = p.peek().span;
+                        let mode = if p.eat_kw(Keyword::Mut) {
+                            ParamMode::Mut
+                        } else if p.eat_kw(Keyword::Move) {
+                            ParamMode::Move
+                        } else {
+                            ParamMode::In
+                        };
+                        let a_expr = p.parse_expr(true)?;
+                        let a_span = a_start.merge(a_expr.span);
+                        args.push(CallArg {
+                            mode,
+                            expr: a_expr,
+                            span: a_span,
+                        });
+                        if !p.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                }
-                let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    let end = p.expect(&TokenKind::RParen, "`)`")?.span;
+                    Ok((args, end))
+                })?;
                 let span = expr.span.merge(end);
                 expr = Expr {
                     kind: ExprKind::Call {
@@ -1576,32 +1615,35 @@ impl Parser {
             } else if self.at(&TokenKind::LBracket) {
                 let specialization = self.brackets_before_call();
                 self.bump();
-                let mut items = Vec::new();
-                while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
-                    if self.eat(&TokenKind::Bang) {
-                        let (ename, esp) = self.expect_ident()?;
-                        items.push(BracketItem::Effect(EffectSpec {
-                            name: ename,
-                            arg: None,
-                            span: esp,
-                        }));
-                    } else if self.looks_like_strict_type_arg()
-                        || (specialization
-                            && matches!(self.peek().kind, TokenKind::Ident(_))
-                            && matches!(
-                                self.peek_nth(1).kind,
-                                TokenKind::LBracket | TokenKind::ColonColon
-                            ))
-                    {
-                        items.push(BracketItem::Type(self.parse_type()?));
-                    } else {
-                        items.push(BracketItem::Expr(self.parse_expr(true)?));
+                let (items, end) = self.with_delim_depth(self.delim_depth + 1, |p| {
+                    let mut items = Vec::new();
+                    while !p.at(&TokenKind::RBracket) && !p.at(&TokenKind::Eof) {
+                        if p.eat(&TokenKind::Bang) {
+                            let (ename, esp) = p.expect_ident()?;
+                            items.push(BracketItem::Effect(EffectSpec {
+                                name: ename,
+                                arg: None,
+                                span: esp,
+                            }));
+                        } else if p.looks_like_strict_type_arg()
+                            || (specialization
+                                && matches!(p.peek().kind, TokenKind::Ident(_))
+                                && matches!(
+                                    p.peek_nth(1).kind,
+                                    TokenKind::LBracket | TokenKind::ColonColon
+                                ))
+                        {
+                            items.push(BracketItem::Type(p.parse_type()?));
+                        } else {
+                            items.push(BracketItem::Expr(p.parse_expr(true)?));
+                        }
+                        if !p.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-                let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+                    let end = p.expect(&TokenKind::RBracket, "`]`")?.span;
+                    Ok((items, end))
+                })?;
                 let span = expr.span.merge(end);
                 expr = Expr {
                     kind: ExprKind::Bracket {
