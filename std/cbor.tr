@@ -1,0 +1,2127 @@
+// Pure-Trout CBOR (RFC 8949) decoder, Core Deterministic Encoder, and JSON interop.
+// A CborValue owns one validated byte view in the caller's pool; container accessors
+// return zero-copy child views into that same backing buffer without extra allocations.
+use std::bytes
+
+use std::encoding
+
+use std::json
+
+use std::math
+
+pub const DEFAULT_MAX_DEPTH: i64 = 128
+
+const MAX_STACK_DEPTH: i64 = 256
+
+const FRAME_BYTES: i64 = 40
+
+const U64_MAX: u64 = 18446744073709551615
+
+const F16_CANONICAL_NAN: u16 = 32256
+
+const F64_CANONICAL_NAN_BITS: i64 = 9221120237041090560
+
+pub enum CborError {
+    UnexpectedEof,
+    TrailingBytes,
+    InvalidAdditionalInfo,
+    InvalidSimpleValue,
+    InvalidUtf8,
+    InvalidIndefiniteChunk,
+    OddIndefiniteMap,
+    DepthLimitExceeded,
+    NonDeterministic,
+    InvalidJson,
+    NotJsonRepresentable,
+    CborPoolFull,
+}
+
+pub enum CborKind {
+    Unsigned,
+    Negative,
+    ByteString,
+    TextString,
+    Array,
+    Map,
+    Tag,
+    Bool,
+    Null,
+    Undefined,
+    Simple,
+    Float,
+}
+
+pub struct DecodeOptions {
+    pub max_depth: i64,
+    pub strict_preferred: bool,
+    pub reject_indefinite: bool,
+    pub check_map_key_order: bool,
+}
+
+/// Default RFC 8949 well-formedness options (max depth 128, allows indefinite items).
+pub fn default_options() -> DecodeOptions {
+    DecodeOptions { max_depth: DEFAULT_MAX_DEPTH, strict_preferred: false, reject_indefinite: false, check_map_key_order: false }
+}
+
+/// RFC 8949 §4.2 Core Deterministic Encoding options (shortest arguments/floats,
+/// definite lengths only, strictly ascending bytewise lexicographic unique map keys).
+pub fn deterministic_options() -> DecodeOptions {
+    DecodeOptions { max_depth: DEFAULT_MAX_DEPTH, strict_preferred: true, reject_indefinite: true, check_map_key_order: true }
+}
+
+/// A validated CBOR data item backed by a byte slice in the caller's pool.
+pub struct CborValue @p {
+    source: Bytes,
+}
+
+// ============================================================================
+// IEEE-754 half/single/double exact conversions (RFC 8949 §4.2.1)
+// ============================================================================
+/// Decode IEEE-754 binary16 bits into an `f64`, canonicalizing any NaN.
+pub fn f16_to_f64(bits: u16) -> f64 {
+    let u = bits as u64
+    let sign = (u >> 15) & (1 as u64)
+    let exp = ((u >> 10) & (31 as u64)) as i64
+    let mant = u & (1023 as u64)
+    if exp == 0 {
+        if mant == (0 as u64) {
+            return core::from_bits((sign << 63) as i64)
+        }
+        let mut m = mant
+        let mut e = -24
+        let mut steps = 0
+        while (m & (1024 as u64)) == (0 as u64) && steps < 10 {
+            m = m << 1
+            e -= 1
+            steps += 1
+        }
+        let biased = ((e + 10 + 1023) as u64) << 52
+        let mant64 = (m & (1023 as u64)) << 42
+        return core::from_bits(((sign << 63) | biased | mant64) as i64)
+    }
+    if exp == 31 {
+        if mant == (0 as u64) {
+            return core::from_bits(((sign << 63) | ((2047 as u64) << 52)) as i64)
+        }
+        return core::from_bits(F64_CANONICAL_NAN_BITS)
+    }
+    let biased = ((exp - 15 + 1023) as u64) << 52
+    let mant64 = mant << 42
+    core::from_bits(((sign << 63) | biased | mant64) as i64)
+}
+
+/// Decode IEEE-754 binary32 bits into an `f64`, canonicalizing any NaN.
+pub fn f32_to_f64(bits: u32) -> f64 {
+    let u = bits as u64
+    let sign = (u >> 31) & (1 as u64)
+    let exp = ((u >> 23) & (255 as u64)) as i64
+    let mant = u & (8388607 as u64)
+    if exp == 0 {
+        if mant == (0 as u64) {
+            return core::from_bits((sign << 63) as i64)
+        }
+        let mut m = mant
+        let mut e = -149
+        let mut steps = 0
+        while (m & (8388608 as u64)) == (0 as u64) && steps < 23 {
+            m = m << 1
+            e -= 1
+            steps += 1
+        }
+        let biased = ((e + 23 + 1023) as u64) << 52
+        let mant64 = (m & (8388607 as u64)) << 29
+        return core::from_bits(((sign << 63) | biased | mant64) as i64)
+    }
+    if exp == 255 {
+        if mant == (0 as u64) {
+            return core::from_bits(((sign << 63) | ((2047 as u64) << 52)) as i64)
+        }
+        return core::from_bits(F64_CANONICAL_NAN_BITS)
+    }
+    let biased = ((exp - 127 + 1023) as u64) << 52
+    let mant64 = mant << 29
+    core::from_bits(((sign << 63) | biased | mant64) as i64)
+}
+
+fn f64_to_exact_f16(x: f64) -> Option[u16] {
+    if math::is_nan(x) {
+        return Some(F16_CANONICAL_NAN)
+    }
+    let bits = core::bits(x) as u64
+    let sign = (bits >> 63) & (1 as u64)
+    let exp = ((bits >> 52) & (2047 as u64)) as i64
+    let mant = bits & (4503599627370495 as u64)
+    if exp == 2047 {
+        return Some(((sign << 15) | ((31 as u64) << 10)) as u16)
+    }
+    if exp == 0 && mant == (0 as u64) {
+        return Some((sign << 15) as u16)
+    }
+    let unbiased = exp - 1023
+    if unbiased >= -14 && unbiased <= 15 {
+        if (mant & (4398046511103 as u64)) != (0 as u64) {
+            return None
+        }
+        let h_exp = (unbiased + 15) as u64
+        let h_mant = mant >> 42
+        return Some(((sign << 15) | (h_exp << 10) | h_mant) as u16)
+    }
+    if unbiased >= -24 && unbiased <= -15 {
+        let sig = ((1 as u64) << 52) | mant
+        let shift = (28 - unbiased) as u64
+        let mask = ((1 as u64) << shift) - (1 as u64)
+        if (sig & mask) != (0 as u64) {
+            return None
+        }
+        let h_mant = sig >> shift
+        return Some(((sign << 15) | h_mant) as u16)
+    }
+    None
+}
+
+fn f64_to_exact_f32(x: f64) -> Option[u32] {
+    if math::is_nan(x) {
+        return None
+    }
+    let bits = core::bits(x) as u64
+    let sign = (bits >> 63) & (1 as u64)
+    let exp = ((bits >> 52) & (2047 as u64)) as i64
+    let mant = bits & (4503599627370495 as u64)
+    if exp == 2047 {
+        return Some(((sign << 31) | ((255 as u64) << 23)) as u32)
+    }
+    if exp == 0 && mant == (0 as u64) {
+        return Some((sign << 31) as u32)
+    }
+    let unbiased = exp - 1023
+    if unbiased >= -126 && unbiased <= 127 {
+        if (mant & (536870911 as u64)) != (0 as u64) {
+            return None
+        }
+        let f_exp = (unbiased + 127) as u64
+        let f_mant = mant >> 29
+        return Some(((sign << 31) | (f_exp << 23) | f_mant) as u32)
+    }
+    if unbiased >= -149 && unbiased <= -127 {
+        let sig = ((1 as u64) << 52) | mant
+        let shift = (-97 - unbiased) as u64
+        let mask = ((1 as u64) << shift) - (1 as u64)
+        if (sig & mask) != (0 as u64) {
+            return None
+        }
+        let f_mant = sig >> shift
+        return Some(((sign << 31) | f_mant) as u32)
+    }
+    None
+}
+
+// ============================================================================
+// Header & iterative validation / scanning
+// ============================================================================
+struct CborHead {
+    major: i64,
+    ai: i64,
+    arg: u64,
+    next: i64,
+    indefinite: bool,
+}
+
+fn read_head(data: Bytes, pos: i64, strict_preferred: bool) -> Result[CborHead, CborError] {
+    if pos < 0 || pos >= data.len {
+        return Err(UnexpectedEof)
+    }
+    let ib = core::octet(data, pos)
+    let major = ib >> 5
+    let ai = ib & 31
+    if ai < 24 {
+        return Ok(CborHead { major: major, ai: ai, arg: ai as u64, next: pos + 1, indefinite: false })
+    }
+    if ai == 24 {
+        if data.len - pos < 2 {
+            return Err(UnexpectedEof)
+        }
+        let v = core::octet(data, pos + 1)
+        if major == 7 {
+            if v < 32 {
+                return Err(InvalidSimpleValue)
+            }
+        } else if strict_preferred && v < 24 {
+            return Err(NonDeterministic)
+        }
+        return Ok(CborHead { major: major, ai: ai, arg: v as u64, next: pos + 2, indefinite: false })
+    }
+    if ai == 25 {
+        if data.len - pos < 3 {
+            return Err(UnexpectedEof)
+        }
+        let v = match bytes::read_u16_be(data, pos + 1) {
+            Some(n) => n,
+            None => return Err(UnexpectedEof),
+        }
+        if major != 7 {
+            if strict_preferred && (v as i64) < 256 {
+                return Err(NonDeterministic)
+            }
+        } else if strict_preferred {
+            let vi = v as i64
+            if (vi & 31744) == 31744 && (vi & 1023) != 0 && v != F16_CANONICAL_NAN {
+                return Err(NonDeterministic)
+            }
+        }
+        return Ok(CborHead { major: major, ai: ai, arg: v as u64, next: pos + 3, indefinite: false })
+    }
+    if ai == 26 {
+        if data.len - pos < 5 {
+            return Err(UnexpectedEof)
+        }
+        let v = match bytes::read_u32_be(data, pos + 1) {
+            Some(n) => n,
+            None => return Err(UnexpectedEof),
+        }
+        if major != 7 {
+            if strict_preferred && (v as u64) < (65536 as u64) {
+                return Err(NonDeterministic)
+            }
+        } else if strict_preferred {
+            let fv = f32_to_f64(v)
+            match f64_to_exact_f16(fv) {
+                Some(_) => return Err(NonDeterministic),
+                None => (),
+            }
+        }
+        return Ok(CborHead { major: major, ai: ai, arg: v as u64, next: pos + 5, indefinite: false })
+    }
+    if ai == 27 {
+        if data.len - pos < 9 {
+            return Err(UnexpectedEof)
+        }
+        let v = match bytes::read_u64_be(data, pos + 1) {
+            Some(n) => n,
+            None => return Err(UnexpectedEof),
+        }
+        if major != 7 {
+            if strict_preferred && v < (4294967296 as u64) {
+                return Err(NonDeterministic)
+            }
+        } else if strict_preferred {
+            let dv = core::from_bits(v as i64)
+            match f64_to_exact_f16(dv) {
+                Some(_) => return Err(NonDeterministic),
+                None => (),
+            }
+            match f64_to_exact_f32(dv) {
+                Some(_) => return Err(NonDeterministic),
+                None => (),
+            }
+        }
+        return Ok(CborHead { major: major, ai: ai, arg: v, next: pos + 9, indefinite: false })
+    }
+    if ai == 31 {
+        if major == 2 || major == 3 || major == 4 || major == 5 {
+            return Ok(CborHead { major: major, ai: ai, arg: 0 as u64, next: pos + 1, indefinite: true })
+        }
+        return Err(InvalidAdditionalInfo)
+    }
+    Err(InvalidAdditionalInfo)
+}
+
+fn stack_get(buf: Bytes, depth: i64, field: i64) -> i64 {
+    match bytes::read_u64_le(buf, depth * FRAME_BYTES + field * 8) {
+        Some(v) => v as i64,
+        None => 0,
+    }
+}
+
+fn stack_set(mut buf: Bytes, depth: i64, field: i64, val: i64) {
+    let _ = bytes::write_u64_le(mut buf, depth * FRAME_BYTES + field * 8, val as u64)
+}
+
+fn compare_key_spans(data: Bytes, s1: i64, e1: i64, s2: i64, e2: i64) -> i64 {
+    let a = match core::view(data, s1, e1) {
+        Some(v) => v,
+        None => return 0,
+    }
+    let b = match core::view(data, s2, e2) {
+        Some(v) => v,
+        None => return 0,
+    }
+    bytes::compare(a, b)
+}
+
+// Frame layout in scratch (5 x i64 = 40 bytes per depth level):
+//   0: kind (1=def_array, 2=def_map, 3=indef_array, 4=indef_map, 5=tag)
+//   1: rem_or_phase (for def_array: items left; for def_map: 2*pairs left, even=key, odd=val;
+//                    for indef_map: 0=expect key/break, 1=expect val; for tag: 1)
+//   2: prev_key_start (-1 if none yet)
+//   3: prev_key_end
+//   4: cur_key_start
+fn validate_item(data: Bytes, start: i64, opts: DecodeOptions) -> Result[i64, CborError] {
+    let max_d = if opts.max_depth < 0 {
+        0
+    } else if opts.max_depth > MAX_STACK_DEPTH {
+        MAX_STACK_DEPTH
+    } else {
+        opts.max_depth
+    }
+    pool scratch = StackPool::fixed(12288)
+    let mut stack = match Bytes::try_alloc(mut scratch, MAX_STACK_DEPTH * FRAME_BYTES, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(CborPoolFull),
+    }
+    let mut depth = 0
+    let mut pos = start
+    while true {
+        let mut completed = false
+        if depth > 0 {
+            let top = depth - 1
+            let fk = stack_get(stack, top, 0)
+            if fk == 3 {
+                if pos >= data.len {
+                    return Err(UnexpectedEof)
+                }
+                if core::octet(data, pos) == 255 {
+                    pos += 1
+                    depth -= 1
+                    completed = true
+                }
+            } else if fk == 4 {
+                if pos >= data.len {
+                    return Err(UnexpectedEof)
+                }
+                let phase = stack_get(stack, top, 1)
+                if core::octet(data, pos) == 255 {
+                    if phase == 1 {
+                        return Err(OddIndefiniteMap)
+                    }
+                    pos += 1
+                    depth -= 1
+                    completed = true
+                } else if phase == 0 {
+                    stack_set(mut stack, top, 4, pos)
+                }
+            } else if fk == 2 {
+                let rem = stack_get(stack, top, 1)
+                if rem % 2 == 0 {
+                    stack_set(mut stack, top, 4, pos)
+                }
+            }
+        }
+        if !completed {
+            let h = read_head(data, pos, opts.strict_preferred)?
+            pos = h.next
+            if h.major == 0 || h.major == 1 || h.major == 7 {
+                completed = true
+            } else if h.major == 2 || h.major == 3 {
+                if h.indefinite {
+                    if opts.reject_indefinite {
+                        return Err(NonDeterministic)
+                    }
+                    let mut closed = false
+                    while pos < data.len {
+                        if core::octet(data, pos) == 255 {
+                            pos += 1
+                            closed = true
+                            break
+                        }
+                        let ch = read_head(data, pos, opts.strict_preferred)?
+                        if ch.major != h.major || ch.indefinite {
+                            return Err(InvalidIndefiniteChunk)
+                        }
+                        let avail = (data.len - ch.next) as u64
+                        if ch.arg > avail {
+                            return Err(UnexpectedEof)
+                        }
+                        let clen = ch.arg as i64
+                        if h.major == 3 {
+                            let chunk = match core::view(data, ch.next, ch.next + clen) {
+                                Some(v) => v,
+                                None => return Err(UnexpectedEof),
+                            }
+                            if !bytes::is_utf8(chunk) {
+                                return Err(InvalidUtf8)
+                            }
+                        }
+                        pos = ch.next + clen
+                    }
+                    if !closed {
+                        return Err(UnexpectedEof)
+                    }
+                    completed = true
+                } else {
+                    let avail = (data.len - pos) as u64
+                    if h.arg > avail {
+                        return Err(UnexpectedEof)
+                    }
+                    let slen = h.arg as i64
+                    if h.major == 3 {
+                        let slice = match core::view(data, pos, pos + slen) {
+                            Some(v) => v,
+                            None => return Err(UnexpectedEof),
+                        }
+                        if !bytes::is_utf8(slice) {
+                            return Err(InvalidUtf8)
+                        }
+                    }
+                    pos += slen
+                    completed = true
+                }
+            } else if h.major == 4 {
+                if h.indefinite {
+                    if opts.reject_indefinite {
+                        return Err(NonDeterministic)
+                    }
+                    if depth >= max_d {
+                        return Err(DepthLimitExceeded)
+                    }
+                    stack_set(mut stack, depth, 0, 3)
+                    stack_set(mut stack, depth, 1, 0)
+                    stack_set(mut stack, depth, 2, -1)
+                    stack_set(mut stack, depth, 3, -1)
+                    stack_set(mut stack, depth, 4, -1)
+                    depth += 1
+                    continue
+                }
+                if depth >= max_d {
+                    return Err(DepthLimitExceeded)
+                }
+                if h.arg == (0 as u64) {
+                    completed = true
+                } else {
+                    let avail = (data.len - pos) as u64
+                    if h.arg > avail {
+                        return Err(UnexpectedEof)
+                    }
+                    stack_set(mut stack, depth, 0, 1)
+                    stack_set(mut stack, depth, 1, h.arg as i64)
+                    stack_set(mut stack, depth, 2, -1)
+                    stack_set(mut stack, depth, 3, -1)
+                    stack_set(mut stack, depth, 4, -1)
+                    depth += 1
+                    continue
+                }
+            } else if h.major == 5 {
+                if h.indefinite {
+                    if opts.reject_indefinite {
+                        return Err(NonDeterministic)
+                    }
+                    if depth >= max_d {
+                        return Err(DepthLimitExceeded)
+                    }
+                    stack_set(mut stack, depth, 0, 4)
+                    stack_set(mut stack, depth, 1, 0)
+                    stack_set(mut stack, depth, 2, -1)
+                    stack_set(mut stack, depth, 3, -1)
+                    stack_set(mut stack, depth, 4, -1)
+                    depth += 1
+                    continue
+                }
+                if depth >= max_d {
+                    return Err(DepthLimitExceeded)
+                }
+                if h.arg == (0 as u64) {
+                    completed = true
+                } else {
+                    let max_pairs = ((data.len - pos) / 2) as u64
+                    if h.arg > max_pairs {
+                        return Err(UnexpectedEof)
+                    }
+                    stack_set(mut stack, depth, 0, 2)
+                    stack_set(mut stack, depth, 1, (h.arg as i64) * 2)
+                    stack_set(mut stack, depth, 2, -1)
+                    stack_set(mut stack, depth, 3, -1)
+                    stack_set(mut stack, depth, 4, -1)
+                    depth += 1
+                    continue
+                }
+            } else {
+                // major == 6: semantic tag
+                if depth >= max_d {
+                    return Err(DepthLimitExceeded)
+                }
+                stack_set(mut stack, depth, 0, 5)
+                stack_set(mut stack, depth, 1, 1)
+                stack_set(mut stack, depth, 2, -1)
+                stack_set(mut stack, depth, 3, -1)
+                stack_set(mut stack, depth, 4, -1)
+                depth += 1
+                continue
+            }
+        }
+        // Propagate completion up any finished container frames.
+        while depth > 0 {
+            let top = depth - 1
+            let fk = stack_get(stack, top, 0)
+            if fk == 5 {
+                depth -= 1
+            } else if fk == 1 {
+                let rem = stack_get(stack, top, 1) - 1
+                if rem == 0 {
+                    depth -= 1
+                } else {
+                    stack_set(mut stack, top, 1, rem)
+                    break
+                }
+            } else if fk == 2 {
+                let rem = stack_get(stack, top, 1)
+                if rem % 2 == 0 {
+                    let cur_s = stack_get(stack, top, 4)
+                    let prev_s = stack_get(stack, top, 2)
+                    if opts.check_map_key_order && prev_s >= 0 {
+                        let prev_e = stack_get(stack, top, 3)
+                        if compare_key_spans(data, prev_s, prev_e, cur_s, pos) >= 0 {
+                            return Err(NonDeterministic)
+                        }
+                    }
+                    stack_set(mut stack, top, 2, cur_s)
+                    stack_set(mut stack, top, 3, pos)
+                }
+                let next_rem = rem - 1
+                if next_rem == 0 {
+                    depth -= 1
+                } else {
+                    stack_set(mut stack, top, 1, next_rem)
+                    break
+                }
+            } else if fk == 3 {
+                break
+            } else {
+                // fk == 4: indefinite map
+                let phase = stack_get(stack, top, 1)
+                if phase == 0 {
+                    let cur_s = stack_get(stack, top, 4)
+                    let prev_s = stack_get(stack, top, 2)
+                    if opts.check_map_key_order && prev_s >= 0 {
+                        let prev_e = stack_get(stack, top, 3)
+                        if compare_key_spans(data, prev_s, prev_e, cur_s, pos) >= 0 {
+                            return Err(NonDeterministic)
+                        }
+                    }
+                    stack_set(mut stack, top, 2, cur_s)
+                    stack_set(mut stack, top, 3, pos)
+                    stack_set(mut stack, top, 1, 1)
+                } else {
+                    stack_set(mut stack, top, 1, 0)
+                }
+                break
+            }
+        }
+        if depth == 0 {
+            return Ok(pos)
+        }
+    }
+    Err(UnexpectedEof)
+}
+
+// Fast iterative item end scanner for already-validated CborValue slices.
+fn skip_validated_item(data: Bytes, start: i64) -> i64 {
+    let opts = DecodeOptions { max_depth: MAX_STACK_DEPTH, strict_preferred: false, reject_indefinite: false, check_map_key_order: false }
+    match validate_item(data, start, opts) {
+        Ok(end) => end,
+        Err(_) => -1,
+    }
+}
+
+// ============================================================================
+// Public decode entrypoints
+// ============================================================================
+/// Validate and decode a single CBOR data item into `p` using default RFC 8949 options.
+pub fn decode(mut p: @stack, data: Bytes) -> Result[CborValue, CborError] @p ! Alloc(p) {
+    decode_with_options(mut p, data, default_options())
+}
+
+/// Validate and decode a single CBOR data item enforcing RFC 8949 §4.2 Core Deterministic Encoding.
+pub fn decode_deterministic(mut p: @stack, data: Bytes) -> Result[CborValue, CborError] @p ! Alloc(p) {
+    decode_with_options(mut p, data, deterministic_options())
+}
+
+/// Validate and decode a single CBOR data item into `p` with custom `DecodeOptions`.
+pub fn decode_with_options(mut p: @stack, data: Bytes, opts: DecodeOptions) -> Result[CborValue, CborError] @p ! Alloc(p) {
+    let end = validate_item(data, 0, opts)?
+    if end != data.len {
+        return Err(TrailingBytes)
+    }
+    let mut copy = match Bytes::try_alloc(mut p, data.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(CborPoolFull),
+    }
+    let _ = bytes::copy_into(mut copy, 0, data)
+    Ok(CborValue { source: copy })
+}
+
+/// Validate a single CBOR data item at `offset` in `data` without copying, returning `(value, next_offset)`.
+pub fn decode_prefix(data: Bytes, offset: i64, opts: DecodeOptions) -> Result[(CborValue, i64), CborError] {
+    let end = validate_item(data, offset, opts)?
+    let slice = match core::view(data, offset, end) {
+        Some(v) => v,
+        None => return Err(UnexpectedEof),
+    }
+    Ok((CborValue { source: slice }, end))
+}
+
+// ============================================================================
+// CborValue accessors
+// ============================================================================
+fn collect_string_bytes(mut p: @stack, data: Bytes, expected_major: i64) -> Result[Option[Bytes], CborError] @p ! Alloc(p) {
+    let h = match read_head(data, 0, false) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    }
+    if h.major != expected_major {
+        return Ok(None)
+    }
+    if !h.indefinite {
+        let slen = h.arg as i64
+        let slice = match core::view(data, h.next, h.next + slen) {
+            Some(v) => v,
+            None => return Ok(None),
+        }
+        let mut out = match Bytes::try_alloc(mut p, slen, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(CborPoolFull),
+        }
+        let _ = bytes::copy_into(mut out, 0, slice)
+        return Ok(Some(out))
+    }
+    // Pass 1: total length of all chunks.
+    let mut pos = h.next
+    let mut total = 0
+    while pos < data.len && core::octet(data, pos) != 255 {
+        let ch = match read_head(data, pos, false) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        }
+        let clen = ch.arg as i64
+        total += clen
+        pos = ch.next + clen
+    }
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(CborPoolFull),
+    }
+    pos = h.next
+    let mut dst_pos = 0
+    while pos < data.len && core::octet(data, pos) != 255 {
+        let ch = match read_head(data, pos, false) {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        }
+        let clen = ch.arg as i64
+        for i in 0..clen {
+            let _ = core::set(mut out, dst_pos + i, core::octet(data, ch.next + i) as u8)
+        }
+        dst_pos += clen
+        pos = ch.next + clen
+    }
+    Ok(Some(out))
+}
+
+fn cbor_text_equals(item: Bytes, target: Str) -> bool {
+    let h = match read_head(item, 0, false) {
+        Ok(v) => v,
+        Err(_) => return false,
+    }
+    if h.major != 3 {
+        return false
+    }
+    if !h.indefinite {
+        let slen = h.arg as i64
+        if slen != target.len {
+            return false
+        }
+        for i in 0..slen {
+            if core::octet(item, h.next + i) != core::octet(target, i) {
+                return false
+            }
+        }
+        return true
+    }
+    let mut pos = h.next
+    let mut tpos = 0
+    while pos < item.len && core::octet(item, pos) != 255 {
+        let ch = match read_head(item, pos, false) {
+            Ok(v) => v,
+            Err(_) => return false,
+        }
+        let clen = ch.arg as i64
+        if clen > target.len - tpos {
+            return false
+        }
+        for i in 0..clen {
+            if core::octet(item, ch.next + i) != core::octet(target, tpos + i) {
+                return false
+            }
+        }
+        tpos += clen
+        pos = ch.next + clen
+    }
+    tpos == target.len
+}
+
+impl CborValue {
+    /// Return the underlying validated CBOR bytes for this item.
+    pub fn raw(self) -> Bytes {
+        self.source
+    }
+
+    /// Return the CBOR kind of this item.
+    pub fn kind(self) -> CborKind {
+        let ib = core::octet(self.source, 0)
+        let major = ib >> 5
+        let ai = ib & 31
+        if major == 0 {
+            return Unsigned
+        }
+        if major == 1 {
+            return Negative
+        }
+        if major == 2 {
+            return ByteString
+        }
+        if major == 3 {
+            return TextString
+        }
+        if major == 4 {
+            return Array
+        }
+        if major == 5 {
+            return Map
+        }
+        if major == 6 {
+            return Tag
+        }
+        if ai == 20 || ai == 21 {
+            return Bool
+        }
+        if ai == 22 {
+            return Null
+        }
+        if ai == 23 {
+            return Undefined
+        }
+        if ai == 25 || ai == 26 || ai == 27 {
+            return Float
+        }
+        Simple
+    }
+
+    pub fn is_null(self) -> bool {
+        core::octet(self.source, 0) == 246
+    }
+
+    pub fn is_undefined(self) -> bool {
+        core::octet(self.source, 0) == 247
+    }
+
+    pub fn as_bool(self) -> Option[bool] {
+        let ib = core::octet(self.source, 0)
+        if ib == 244 {
+            return Some(false)
+        }
+        if ib == 245 {
+            return Some(true)
+        }
+        None
+    }
+
+    /// Return the unsigned 64-bit value if this item is major type 0.
+    pub fn as_u64(self) -> Option[u64] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major == 0 {
+            Some(h.arg)
+        } else {
+            None
+        }
+    }
+
+    /// Return the raw CBOR argument `n` for major type 1 (which represents `-1 - n`).
+    pub fn as_neg_arg(self) -> Option[u64] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major == 1 {
+            Some(h.arg)
+        } else {
+            None
+        }
+    }
+
+    /// Return a signed 64-bit integer if this item is major type 0 (`<= i64::MAX`) or major type 1 (`>= i64::MIN`).
+    pub fn as_i64(self) -> Option[i64] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major == 0 {
+            if h.arg <= (i64::MAX as u64) {
+                return Some(h.arg as i64)
+            }
+            return None
+        }
+        if h.major == 1 {
+            if h.arg <= (i64::MAX as u64) {
+                return Some(-1 - (h.arg as i64))
+            }
+            return None
+        }
+        None
+    }
+
+    /// Return a signed 128-bit integer covering the entire CBOR integer range (`-2^64 ..= 2^64 - 1`).
+    pub fn as_i128(self) -> Option[i128] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major == 0 {
+            return Some(h.arg as i128)
+        }
+        if h.major == 1 {
+            return Some((-1 as i128) - (h.arg as i128))
+        }
+        None
+    }
+
+    /// Return the IEEE-754 float value (`f16`, `f32`, or `f64`) promoted to `f64`.
+    pub fn as_f64(self) -> Option[f64] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 7 {
+            return None
+        }
+        if h.ai == 25 {
+            return Some(f16_to_f64(h.arg as u16))
+        }
+        if h.ai == 26 {
+            return Some(f32_to_f64(h.arg as u32))
+        }
+        if h.ai == 27 {
+            let v = core::from_bits(h.arg as i64)
+            if math::is_nan(v) {
+                return Some(core::from_bits(F64_CANONICAL_NAN_BITS))
+            }
+            return Some(v)
+        }
+        None
+    }
+
+    /// Return the simple value code (`0..=255`) for major type 7 simple items (including `false`/`true`/`null`/`undefined`).
+    pub fn as_simple(self) -> Option[u8] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major == 7 && (h.ai <= 24) {
+            return Some(h.arg as u8)
+        }
+        None
+    }
+
+    /// Return a zero-copy view of a definite-length byte string (`None` if not a definite byte string).
+    pub fn bytes_view(self) -> Option[Bytes] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 2 || h.indefinite {
+            return None
+        }
+        core::view(self.source, h.next, h.next + (h.arg as i64))
+    }
+
+    /// Decode a byte string (definite or indefinite chunked) into `p`.
+    pub fn as_bytes(self, mut p: @stack) -> Result[Option[Bytes], CborError] @p ! Alloc(p) {
+        collect_string_bytes(mut p, self.source, 2)
+    }
+
+    /// Decode a UTF-8 text string (definite or indefinite chunked) into `p`.
+    pub fn as_str(self, mut p: @stack) -> Result[Option[Str], CborError] @p ! Alloc(p) {
+        let raw_opt = collect_string_bytes(mut p, self.source, 3)?
+        let raw = match raw_opt {
+            Some(b) => b,
+            None => return Ok(None),
+        }
+        match Str::from_bytes(mut p, raw) {
+            Ok(s) => Ok(Some(s)),
+            Err(_) => Err(CborPoolFull),
+        }
+    }
+
+    /// Return the number of elements in a definite or indefinite CBOR array.
+    pub fn array_len(self) -> Option[i64] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 4 {
+            return None
+        }
+        if !h.indefinite {
+            return Some(h.arg as i64)
+        }
+        let mut pos = h.next
+        let mut count = 0
+        while pos < self.source.len && core::octet(self.source, pos) != 255 {
+            let next = skip_validated_item(self.source, pos)
+            if next < 0 {
+                return None
+            }
+            pos = next
+            count += 1
+        }
+        Some(count)
+    }
+
+    /// Return the zero-copy element at `index` in a CBOR array.
+    pub fn array_get(self, index: i64) -> Option[CborValue] {
+        if index < 0 {
+            return None
+        }
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 4 {
+            return None
+        }
+        if !h.indefinite && (index as u64) >= h.arg {
+            return None
+        }
+        let mut pos = h.next
+        let mut i = 0
+        while pos < self.source.len {
+            if h.indefinite && core::octet(self.source, pos) == 255 {
+                return None
+            }
+            let next = skip_validated_item(self.source, pos)
+            if next < 0 {
+                return None
+            }
+            if i == index {
+                let slice = match core::view(self.source, pos, next) {
+                    Some(v) => v,
+                    None => return None,
+                }
+                return Some(CborValue { source: slice })
+            }
+            pos = next
+            i += 1
+        }
+        None
+    }
+
+    /// Return the number of key/value pairs in a definite or indefinite CBOR map.
+    pub fn map_len(self) -> Option[i64] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 5 {
+            return None
+        }
+        if !h.indefinite {
+            return Some(h.arg as i64)
+        }
+        let mut pos = h.next
+        let mut count = 0
+        while pos < self.source.len && core::octet(self.source, pos) != 255 {
+            let ke = skip_validated_item(self.source, pos)
+            if ke < 0 {
+                return None
+            }
+            let ve = skip_validated_item(self.source, ke)
+            if ve < 0 {
+                return None
+            }
+            pos = ve
+            count += 1
+        }
+        Some(count)
+    }
+
+    /// Return the `(key, value)` zero-copy pair at `index` in a CBOR map.
+    pub fn map_entry(self, index: i64) -> Option[(CborValue, CborValue)] {
+        if index < 0 {
+            return None
+        }
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 5 {
+            return None
+        }
+        if !h.indefinite && (index as u64) >= h.arg {
+            return None
+        }
+        let mut pos = h.next
+        let mut i = 0
+        while pos < self.source.len {
+            if h.indefinite && core::octet(self.source, pos) == 255 {
+                return None
+            }
+            let ke = skip_validated_item(self.source, pos)
+            if ke < 0 {
+                return None
+            }
+            let ve = skip_validated_item(self.source, ke)
+            if ve < 0 {
+                return None
+            }
+            if i == index {
+                let kslice = match core::view(self.source, pos, ke) {
+                    Some(v) => v,
+                    None => return None,
+                }
+                let vslice = match core::view(self.source, ke, ve) {
+                    Some(v) => v,
+                    None => return None,
+                }
+                return Some((CborValue { source: kslice }, CborValue { source: vslice }))
+            }
+            pos = ve
+            i += 1
+        }
+        None
+    }
+
+    /// Look up a value in a CBOR map by UTF-8 text string key.
+    pub fn map_get_str(self, key: Str) -> Option[CborValue] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 5 {
+            return None
+        }
+        let mut pos = h.next
+        let mut i: u64 = 0
+        while pos < self.source.len {
+            if h.indefinite {
+                if core::octet(self.source, pos) == 255 {
+                    return None
+                }
+            } else if i >= h.arg {
+                return None
+            }
+            let ke = skip_validated_item(self.source, pos)
+            if ke < 0 {
+                return None
+            }
+            let ve = skip_validated_item(self.source, ke)
+            if ve < 0 {
+                return None
+            }
+            let kslice = match core::view(self.source, pos, ke) {
+                Some(v) => v,
+                None => return None,
+            }
+            if cbor_text_equals(kslice, key) {
+                let vslice = match core::view(self.source, ke, ve) {
+                    Some(v) => v,
+                    None => return None,
+                }
+                return Some(CborValue { source: vslice })
+            }
+            pos = ve
+            i += 1
+        }
+        None
+    }
+
+    /// Look up a value in a CBOR map by unsigned 64-bit integer key.
+    pub fn map_get_u64(self, key: u64) -> Option[CborValue] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 5 {
+            return None
+        }
+        let mut pos = h.next
+        let mut i: u64 = 0
+        while pos < self.source.len {
+            if h.indefinite {
+                if core::octet(self.source, pos) == 255 {
+                    return None
+                }
+            } else if i >= h.arg {
+                return None
+            }
+            let ke = skip_validated_item(self.source, pos)
+            if ke < 0 {
+                return None
+            }
+            let ve = skip_validated_item(self.source, ke)
+            if ve < 0 {
+                return None
+            }
+            let kslice = match core::view(self.source, pos, ke) {
+                Some(v) => v,
+                None => return None,
+            }
+            let kv = CborValue { source: kslice }
+            match kv.as_u64() {
+                Some(n) => {
+                    if n == key {
+                        let vslice = match core::view(self.source, ke, ve) {
+                            Some(v) => v,
+                            None => return None,
+                        }
+                        return Some(CborValue { source: vslice })
+                    }
+                },
+                None => (),
+            }
+            pos = ve
+            i += 1
+        }
+        None
+    }
+
+    /// Look up a value in a CBOR map by signed 64-bit integer key.
+    pub fn map_get_i64(self, key: i64) -> Option[CborValue] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 5 {
+            return None
+        }
+        let mut pos = h.next
+        let mut i: u64 = 0
+        while pos < self.source.len {
+            if h.indefinite {
+                if core::octet(self.source, pos) == 255 {
+                    return None
+                }
+            } else if i >= h.arg {
+                return None
+            }
+            let ke = skip_validated_item(self.source, pos)
+            if ke < 0 {
+                return None
+            }
+            let ve = skip_validated_item(self.source, ke)
+            if ve < 0 {
+                return None
+            }
+            let kslice = match core::view(self.source, pos, ke) {
+                Some(v) => v,
+                None => return None,
+            }
+            let kv = CborValue { source: kslice }
+            match kv.as_i64() {
+                Some(n) => {
+                    if n == key {
+                        let vslice = match core::view(self.source, ke, ve) {
+                            Some(v) => v,
+                            None => return None,
+                        }
+                        return Some(CborValue { source: vslice })
+                    }
+                },
+                None => (),
+            }
+            pos = ve
+            i += 1
+        }
+        None
+    }
+
+    /// Return the semantic tag number if this item is major type 6.
+    pub fn tag_number(self) -> Option[u64] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major == 6 {
+            Some(h.arg)
+        } else {
+            None
+        }
+    }
+
+    /// Return the zero-copy tagged content item if this item is major type 6.
+    pub fn tag_value(self) -> Option[CborValue] {
+        let h = match read_head(self.source, 0, false) {
+            Ok(v) => v,
+            Err(_) => return None,
+        }
+        if h.major != 6 {
+            return None
+        }
+        let slice = match core::view(self.source, h.next, self.source.len) {
+            Some(v) => v,
+            None => return None,
+        }
+        Some(CborValue { source: slice })
+    }
+}
+
+// ============================================================================
+// CborWriter (RFC 8949 §4.2 Core Deterministic Encoding)
+// ============================================================================
+/// Bounded writer emitting RFC 8949 Core Deterministic CBOR (shortest arguments,
+/// definite lengths, shortest IEEE-754 floats, canonical NaN `0x7E00`).
+pub struct CborWriter @p {
+    buf: Bytes,
+    pos: i64,
+}
+
+/// Allocate a `CborWriter` with `capacity` bytes in `p`.
+pub fn writer(mut p: @stack, capacity: i64) -> Result[CborWriter, CborError] @p ! Alloc(p) {
+    if capacity < 0 {
+        return Err(CborPoolFull)
+    }
+    let buf = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(CborPoolFull),
+    }
+    Ok(CborWriter { buf: buf, pos: 0 })
+}
+
+fn head_len(arg: u64) -> i64 {
+    if arg < (24 as u64) {
+        1
+    } else if arg < (256 as u64) {
+        2
+    } else if arg < (65536 as u64) {
+        3
+    } else if arg < (4294967296 as u64) {
+        5
+    } else {
+        9
+    }
+}
+
+fn write_head_into(mut dst: Bytes, pos: i64, major: i64, arg: u64) -> i64 {
+    let prefix = (major & 7) << 5
+    if arg < (24 as u64) {
+        let _ = core::set(mut dst, pos, (prefix | (arg as i64)) as u8)
+        return pos + 1
+    }
+    if arg < (256 as u64) {
+        let _ = core::set(mut dst, pos, (prefix | 24) as u8)
+        let _ = core::set(mut dst, pos + 1, arg as u8)
+        return pos + 2
+    }
+    if arg < (65536 as u64) {
+        let _ = core::set(mut dst, pos, (prefix | 25) as u8)
+        let _ = bytes::write_u16_be(mut dst, pos + 1, arg as u16)
+        return pos + 3
+    }
+    if arg < (4294967296 as u64) {
+        let _ = core::set(mut dst, pos, (prefix | 26) as u8)
+        let _ = bytes::write_u32_be(mut dst, pos + 1, arg as u32)
+        return pos + 5
+    }
+    let _ = core::set(mut dst, pos, (prefix | 27) as u8)
+    let _ = bytes::write_u64_be(mut dst, pos + 1, arg)
+    pos + 9
+}
+
+impl CborWriter {
+    pub fn len(self) -> i64 {
+        self.pos
+    }
+
+    pub fn remaining(self) -> i64 {
+        self.buf.len - self.pos
+    }
+
+    pub fn clear(mut self) {
+        self.pos = 0
+    }
+
+    /// Borrow the written CBOR bytes without allocating.
+    pub fn as_bytes(self) -> Bytes {
+        match core::view(self.buf, 0, self.pos) {
+            Some(v) => v,
+            None => self.buf,
+        }
+    }
+
+    /// Copy the written CBOR bytes into a fresh `Bytes` buffer in `p`.
+    pub fn finish(self, mut p: @stack) -> Result[Bytes, CborError] @p ! Alloc(p) {
+        let view = self.as_bytes()
+        let mut out = match Bytes::try_alloc(mut p, view.len, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(CborPoolFull),
+        }
+        let _ = bytes::copy_into(mut out, 0, view)
+        Ok(out)
+    }
+
+    fn write_type_arg(mut self, major: i64, arg: u64) -> bool {
+        let need = head_len(arg)
+        if self.buf.len - self.pos < need {
+            return false
+        }
+        let mut dst = self.buf
+        self.pos = write_head_into(mut dst, self.pos, major, arg)
+        true
+    }
+
+    /// Write an unsigned 64-bit integer (major type 0) in shortest deterministic form.
+    pub fn write_u64(mut self, n: u64) -> bool {
+        self.write_type_arg(0, n)
+    }
+
+    /// Write a negative integer `-1 - arg` (major type 1) in shortest deterministic form.
+    pub fn write_neg_u64(mut self, arg: u64) -> bool {
+        self.write_type_arg(1, arg)
+    }
+
+    /// Write a signed 64-bit integer (major type 0 or 1) in shortest deterministic form.
+    pub fn write_i64(mut self, n: i64) -> bool {
+        if n >= 0 {
+            self.write_type_arg(0, n as u64)
+        } else {
+            let arg = (-1 - n) as u64
+            self.write_type_arg(1, arg)
+        }
+    }
+
+    /// Write a signed 128-bit integer if within the CBOR range `-2^64 ..= 2^64 - 1`.
+    pub fn write_i128(mut self, n: i128) -> bool {
+        let max_u: i128 = U64_MAX as i128
+        let min_neg: i128 = (-1 as i128) - max_u
+        if n >= (0 as i128) {
+            if n > max_u {
+                return false
+            }
+            return self.write_type_arg(0, n as u64)
+        }
+        if n < min_neg {
+            return false
+        }
+        let arg = ((-1 as i128) - n) as u64
+        self.write_type_arg(1, arg)
+    }
+
+    /// Write a definite-length byte string (major type 2).
+    pub fn write_bytes(mut self, data: Bytes) -> bool {
+        let hlen = head_len(data.len as u64)
+        if data.len > self.buf.len - self.pos || hlen > self.buf.len - self.pos - data.len {
+            return false
+        }
+        let mut dst = self.buf
+        let mut pos = write_head_into(mut dst, self.pos, 2, data.len as u64)
+        for i in 0..data.len {
+            let _ = core::set(mut dst, pos, core::octet(data, i) as u8)
+            pos += 1
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Write a definite-length UTF-8 text string (major type 3).
+    pub fn write_str(mut self, s: Str) -> bool {
+        let hlen = head_len(s.len as u64)
+        if s.len > self.buf.len - self.pos || hlen > self.buf.len - self.pos - s.len {
+            return false
+        }
+        let mut dst = self.buf
+        let mut pos = write_head_into(mut dst, self.pos, 3, s.len as u64)
+        for i in 0..s.len {
+            let _ = core::set(mut dst, pos, core::octet(s, i) as u8)
+            pos += 1
+        }
+        self.pos = pos
+        true
+    }
+
+    /// Write a definite-length array header (major type 4) for `len` elements.
+    pub fn write_array_header(mut self, len: u64) -> bool {
+        self.write_type_arg(4, len)
+    }
+
+    /// Write a definite-length map header (major type 5) for `pairs` key/value entries.
+    pub fn write_map_header(mut self, pairs: u64) -> bool {
+        self.write_type_arg(5, pairs)
+    }
+
+    /// Write a semantic tag header (major type 6).
+    pub fn write_tag(mut self, tag: u64) -> bool {
+        self.write_type_arg(6, tag)
+    }
+
+    pub fn write_bool(mut self, b: bool) -> bool {
+        if self.buf.len - self.pos < 1 {
+            return false
+        }
+        let mut dst = self.buf
+        let byte = if b {
+            245
+        } else {
+            244
+        }
+        let _ = core::set(mut dst, self.pos, byte as u8)
+        self.pos += 1
+        true
+    }
+
+    pub fn write_null(mut self) -> bool {
+        if self.buf.len - self.pos < 1 {
+            return false
+        }
+        let mut dst = self.buf
+        let _ = core::set(mut dst, self.pos, 246 as u8)
+        self.pos += 1
+        true
+    }
+
+    pub fn write_undefined(mut self) -> bool {
+        if self.buf.len - self.pos < 1 {
+            return false
+        }
+        let mut dst = self.buf
+        let _ = core::set(mut dst, self.pos, 247 as u8)
+        self.pos += 1
+        true
+    }
+
+    /// Write a well-formed CBOR simple value (`0..=23` or `32..=255`; rejects `24..=31`).
+    pub fn write_simple(mut self, code: u8) -> bool {
+        let c = code as i64
+        if c >= 24 && c <= 31 {
+            return false
+        }
+        if c < 24 {
+            if self.buf.len - self.pos < 1 {
+                return false
+            }
+            let mut dst = self.buf
+            let _ = core::set(mut dst, self.pos, (224 | c) as u8)
+            self.pos += 1
+            return true
+        }
+        if self.buf.len - self.pos < 2 {
+            return false
+        }
+        let mut dst = self.buf
+        let _ = core::set(mut dst, self.pos, 248 as u8)
+        let _ = core::set(mut dst, self.pos + 1, code)
+        self.pos += 2
+        true
+    }
+
+    /// Write an explicit IEEE-754 binary16 float from raw 16-bit representation.
+    pub fn write_f16_bits(mut self, bits: u16) -> bool {
+        if self.buf.len - self.pos < 3 {
+            return false
+        }
+        let mut dst = self.buf
+        let _ = core::set(mut dst, self.pos, 249 as u8)
+        let _ = bytes::write_u16_be(mut dst, self.pos + 1, bits)
+        self.pos += 3
+        true
+    }
+
+    /// Write an `f64` in RFC 8949 §4.2.1 shortest lossless IEEE-754 form (`f16`, `f32`, or `f64`).
+    pub fn write_f64(mut self, x: f64) -> bool {
+        match f64_to_exact_f16(x) {
+            Some(h) => return self.write_f16_bits(h),
+            None => (),
+        }
+        match f64_to_exact_f32(x) {
+            Some(f) => {
+                if self.buf.len - self.pos < 5 {
+                    return false
+                }
+                let mut dst = self.buf
+                let _ = core::set(mut dst, self.pos, 250 as u8)
+                let _ = bytes::write_u32_be(mut dst, self.pos + 1, f)
+                self.pos += 5
+                return true
+            },
+            None => (),
+        }
+        if self.buf.len - self.pos < 9 {
+            return false
+        }
+        let mut dst = self.buf
+        let _ = core::set(mut dst, self.pos, 251 as u8)
+        let _ = bytes::write_u64_be(mut dst, self.pos + 1, core::bits(x) as u64)
+        self.pos += 9
+        true
+    }
+
+    /// Write an `f32` in RFC 8949 §4.2.1 shortest lossless IEEE-754 form (`f16` or `f32`).
+    pub fn write_f32(mut self, x: f32) -> bool {
+        self.write_f64(f32_to_f64(core::bits_f32(x)))
+    }
+
+    /// Append pre-encoded raw CBOR bytes verbatim.
+    pub fn write_raw(mut self, raw: Bytes) -> bool {
+        if raw.len > self.buf.len - self.pos {
+            return false
+        }
+        let mut dst = self.buf
+        for i in 0..raw.len {
+            let _ = core::set(mut dst, self.pos + i, core::octet(raw, i) as u8)
+        }
+        self.pos += raw.len
+        true
+    }
+}
+
+// ============================================================================
+// JSON interop (RFC 8949 §6)
+// ============================================================================
+fn estimate_json_cap(v: CborValue, depth: i64) -> i64 {
+    if depth > DEFAULT_MAX_DEPTH {
+        return 64
+    }
+    match v.kind() {
+        Unsigned => 24,
+        Negative => 24,
+        Bool => 6,
+        Null => 5,
+        Float => 36,
+        Undefined => 0,
+        Simple => 0,
+        ByteString => v.source.len * 2 + 8,
+        TextString => v.source.len * 6 + 8,
+        Tag => {
+            match v.tag_value() {
+                Some(inner) => estimate_json_cap(inner, depth + 1),
+                None => 0,
+            }
+        },
+        Array => {
+            let n = match v.array_len() {
+                Some(k) => k,
+                None => 0,
+            }
+            let mut sum = 2 + n
+            for i in 0..n {
+                match v.array_get(i) {
+                    Some(elem) => {
+                        sum += estimate_json_cap(elem, depth + 1)
+                    },
+                    None => (),
+                }
+            }
+            sum
+        },
+        Map => {
+            let n = match v.map_len() {
+                Some(k) => k,
+                None => 0,
+            }
+            let mut sum = 2 + n * 2
+            for i in 0..n {
+                match v.map_entry(i) {
+                    Some((k, val)) => {
+                        sum += estimate_json_cap(k, depth + 1)
+                        sum += estimate_json_cap(val, depth + 1)
+                    },
+                    None => (),
+                }
+            }
+            sum
+        },
+    }
+}
+
+fn emit_cbor_to_json(mut p: @stack, mut w: json::JsonWriter, v: CborValue, tag_hint: i64, depth: i64) -> Result[bool, CborError] ! Alloc(p) {
+    if depth > DEFAULT_MAX_DEPTH {
+        return Err(DepthLimitExceeded)
+    }
+    match v.kind() {
+        Unsigned => {
+            let n = match v.as_u64() {
+                Some(x) => x,
+                None => return Err(NotJsonRepresentable),
+            }
+            if !w.write_u64(n) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        Negative => {
+            let n = match v.as_i128() {
+                Some(x) => x,
+                None => return Err(NotJsonRepresentable),
+            }
+            if !w.write_i128(n) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        Bool => {
+            let b = match v.as_bool() {
+                Some(x) => x,
+                None => return Err(NotJsonRepresentable),
+            }
+            if !w.write_bool(b) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        Null => {
+            if !w.write_null() {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        Float => {
+            let f = match v.as_f64() {
+                Some(x) => x,
+                None => return Err(NotJsonRepresentable),
+            }
+            if !math::is_finite(f) {
+                return Err(NotJsonRepresentable)
+            }
+            if !w.write_f64(f) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        Undefined => Err(NotJsonRepresentable),
+        Simple => Err(NotJsonRepresentable),
+        ByteString => {
+            let raw_opt = v.as_bytes(mut p)?
+            let raw = match raw_opt {
+                Some(b) => b,
+                None => return Err(NotJsonRepresentable),
+            }
+            let encoded = if tag_hint == 22 {
+                encoding::base64_encode(mut p, raw)
+            } else if tag_hint == 23 {
+                encoding::hex_encode(mut p, raw)
+            } else {
+                encoding::base64url_encode(mut p, raw)
+            }
+            let text = match encoded {
+                Ok(s) => s,
+                Err(_) => return Err(CborPoolFull),
+            }
+            if !w.write_str(text) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        TextString => {
+            let str_opt = v.as_str(mut p)?
+            let s = match str_opt {
+                Some(t) => t,
+                None => return Err(NotJsonRepresentable),
+            }
+            if !w.write_str(s) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        Tag => {
+            let tnum = match v.tag_number() {
+                Some(t) => t,
+                None => return Err(NotJsonRepresentable),
+            }
+            let inner = match v.tag_value() {
+                Some(x) => x,
+                None => return Err(NotJsonRepresentable),
+            }
+            let next_hint = if tnum == (21 as u64) {
+                21
+            } else if tnum == (22 as u64) {
+                22
+            } else if tnum == (23 as u64) {
+                23
+            } else {
+                0
+            }
+            emit_cbor_to_json(mut p, mut w, inner, next_hint, depth + 1)
+        },
+        Array => {
+            let n = match v.array_len() {
+                Some(k) => k,
+                None => return Err(NotJsonRepresentable),
+            }
+            if !w.begin_array() {
+                return Err(CborPoolFull)
+            }
+            for i in 0..n {
+                let elem = match v.array_get(i) {
+                    Some(x) => x,
+                    None => return Err(NotJsonRepresentable),
+                }
+                let _ = emit_cbor_to_json(mut p, mut w, elem, 0, depth + 1)?
+            }
+            if !w.end_array() {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        Map => {
+            let n = match v.map_len() {
+                Some(k) => k,
+                None => return Err(NotJsonRepresentable),
+            }
+            if !w.begin_object() {
+                return Err(CborPoolFull)
+            }
+            for i in 0..n {
+                let (k, val) = match v.map_entry(i) {
+                    Some(pair) => pair,
+                    None => return Err(NotJsonRepresentable),
+                }
+                let kstr = match k.as_str(mut p)? {
+                    Some(s) => s,
+                    None => return Err(NotJsonRepresentable),
+                }
+                if !w.key(kstr) {
+                    return Err(CborPoolFull)
+                }
+                let _ = emit_cbor_to_json(mut p, mut w, val, 0, depth + 1)?
+            }
+            if !w.end_object() {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+    }
+}
+
+/// Convert a CBOR value to JSON text per RFC 8949 §6.1.
+/// Returns `NotJsonRepresentable` for non-finite floats (`NaN`, `±Infinity`), `undefined`,
+/// unassigned simple values, or maps containing non-text keys. Byte strings encode as base64url
+/// (or standard base64 / lowercase hex when wrapped in semantic tags 22 / 23).
+pub fn to_json(mut p: @stack, v: CborValue) -> Result[Str, CborError] @p ! Alloc(p) {
+    let cap = estimate_json_cap(v, 0) + 64
+    let mut w = match json::writer(mut p, cap) {
+        Ok(jw) => jw,
+        Err(_) => return Err(CborPoolFull),
+    }
+    let _ = emit_cbor_to_json(mut p, mut w, v, 0, 0)?
+    match w.finish(mut p) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(CborPoolFull),
+    }
+}
+
+fn json_number_is_float_token(raw: Str) -> bool {
+    if raw.len == 2 && core::octet(raw, 0) == 45 && core::octet(raw, 1) == 48 {
+        return true
+    }
+    for i in 0..raw.len {
+        let c = core::octet(raw, i)
+        if c == 46 || c == 69 || c == 101 {
+            return true
+        }
+    }
+    false
+}
+
+fn cbor_str_key_cmp(a: Str, b: Str) -> i64 {
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    for i in 0..a.len {
+        let ca = core::octet(a, i)
+        let cb = core::octet(b, i)
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+    }
+    0
+}
+
+fn read_idx(buf: Bytes, i: i64) -> i64 {
+    match bytes::read_u64_le(buf, i * 8) {
+        Some(v) => v as i64,
+        None => 0,
+    }
+}
+
+fn write_idx(mut buf: Bytes, i: i64, val: i64) {
+    let _ = bytes::write_u64_le(mut buf, i * 8, val as u64)
+}
+
+fn emit_json_to_cbor(mut p: @stack, mut w: CborWriter, v: json::Value, depth: i64) -> Result[bool, CborError] ! Alloc(p) {
+    if depth > DEFAULT_MAX_DEPTH {
+        return Err(DepthLimitExceeded)
+    }
+    match v.kind() {
+        json::Null => {
+            if !w.write_null() {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        json::Bool => {
+            let b = match v.as_bool() {
+                Some(x) => x,
+                None => return Err(InvalidJson),
+            }
+            if !w.write_bool(b) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        json::Number => {
+            let raw = v.raw()
+            if !json_number_is_float_token(raw) {
+                match v.as_u64() {
+                    Some(u) => {
+                        if !w.write_u64(u) {
+                            return Err(CborPoolFull)
+                        }
+                        return Ok(true)
+                    },
+                    None => (),
+                }
+                match v.as_i128() {
+                    Some(n) => {
+                        let min_neg: i128 = (-1 as i128) - (U64_MAX as i128)
+                        if n >= min_neg && n < (0 as i128) {
+                            if !w.write_i128(n) {
+                                return Err(CborPoolFull)
+                            }
+                            return Ok(true)
+                        }
+                    },
+                    None => (),
+                }
+            }
+            let f = match v.as_f64() {
+                Some(x) => x,
+                None => return Err(InvalidJson),
+            }
+            if !w.write_f64(f) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        json::String => {
+            let s_opt = match v.as_str(mut p) {
+                Ok(x) => x,
+                Err(_) => return Err(CborPoolFull),
+            }
+            let s = match s_opt {
+                Some(t) => t,
+                None => return Err(InvalidJson),
+            }
+            if !w.write_str(s) {
+                return Err(CborPoolFull)
+            }
+            Ok(true)
+        },
+        json::Array => {
+            let n = match v.array_len() {
+                Some(k) => k,
+                None => return Err(InvalidJson),
+            }
+            if !w.write_array_header(n as u64) {
+                return Err(CborPoolFull)
+            }
+            for i in 0..n {
+                let child = match v.child(i) {
+                    Some(c) => c,
+                    None => return Err(InvalidJson),
+                }
+                let _ = emit_json_to_cbor(mut p, mut w, child, depth + 1)?
+            }
+            Ok(true)
+        },
+        json::Object => {
+            let n = match v.object_len() {
+                Some(k) => k,
+                None => return Err(InvalidJson),
+            }
+            if n == 0 {
+                if !w.write_map_header(0 as u64) {
+                    return Err(CborPoolFull)
+                }
+                return Ok(true)
+            }
+            // Collect deduplicated (last-wins) entry indices sorted in RFC 8949 §4.2.1 CBOR key order.
+            let mut order = match Bytes::try_alloc(mut p, n * 8, 0) {
+                Ok(b) => b,
+                Err(_) => return Err(CborPoolFull),
+            }
+            let mut count = 0
+            for i in 0..n {
+                let ki_pair = match v.field_at(mut p, i) {
+                    Ok(opt) => opt,
+                    Err(_) => return Err(CborPoolFull),
+                }
+                let (ki, _) = match ki_pair {
+                    Some(pair) => pair,
+                    None => return Err(InvalidJson),
+                }
+                let mut pos = count
+                let mut replaced = false
+                let mut j = 0
+                while j < count {
+                    let existing_idx = read_idx(order, j)
+                    let kj_pair = match v.field_at(mut p, existing_idx) {
+                        Ok(opt) => opt,
+                        Err(_) => return Err(CborPoolFull),
+                    }
+                    let (kj, _) = match kj_pair {
+                        Some(pair) => pair,
+                        None => return Err(InvalidJson),
+                    }
+                    let cmp = cbor_str_key_cmp(ki, kj)
+                    if cmp == 0 {
+                        write_idx(mut order, j, i)
+                        replaced = true
+                        break
+                    }
+                    if cmp < 0 {
+                        pos = j
+                        break
+                    }
+                    j += 1
+                }
+                if !replaced {
+                    let mut shift = count
+                    while shift > pos {
+                        let prev = read_idx(order, shift - 1)
+                        write_idx(mut order, shift, prev)
+                        shift -= 1
+                    }
+                    write_idx(mut order, pos, i)
+                    count += 1
+                }
+            }
+            if !w.write_map_header(count as u64) {
+                return Err(CborPoolFull)
+            }
+            for i in 0..count {
+                let idx = read_idx(order, i)
+                let pair_opt = match v.field_at(mut p, idx) {
+                    Ok(opt) => opt,
+                    Err(_) => return Err(CborPoolFull),
+                }
+                let (k, val) = match pair_opt {
+                    Some(pair) => pair,
+                    None => return Err(InvalidJson),
+                }
+                if !w.write_str(k) {
+                    return Err(CborPoolFull)
+                }
+                let _ = emit_json_to_cbor(mut p, mut w, val, depth + 1)?
+            }
+            Ok(true)
+        },
+    }
+}
+
+/// Parse JSON text and encode it as RFC 8949 Core Deterministic CBOR in `p`.
+pub fn from_json(mut p: @stack, text: Str) -> Result[CborValue, CborError] @p ! Alloc(p) {
+    let doc = match json::parse(mut p, text) {
+        Ok(v) => v,
+        Err(json::JsonPoolFull) => return Err(CborPoolFull),
+        Err(_) => return Err(InvalidJson),
+    }
+    let cap = text.len * 3 + 64
+    let mut w = writer(mut p, cap)?
+    let _ = emit_json_to_cbor(mut p, mut w, doc, 0)?
+    let encoded = w.finish(mut p)?
+    decode_deterministic(mut p, encoded)
+}
+
+@test
+fn cbor_core_unit_checks() {
+    pool p = StackPool::fixed(16384)
+    // Round-trip deterministic CBOR map with ints, negative ints, floats, strings, bytes, array, tag, simple
+    let mut w = match writer(mut p, 512) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(w.write_map_header(5 as u64))
+    assert(w.write_str("a"))
+    assert(w.write_u64(1000000 as u64))
+    assert(w.write_str("b"))
+    assert(w.write_i64(-1000))
+    assert(w.write_str("c"))
+    assert(w.write_f64(1.5))
+    assert(w.write_str("d"))
+    assert(w.write_tag(1 as u64))
+    assert(w.write_u64(1363896240 as u64))
+    assert(w.write_str("e"))
+    assert(w.write_array_header(3 as u64))
+    assert(w.write_bool(true))
+    assert(w.write_null())
+    assert(w.write_undefined())
+    let encoded = match w.finish(mut p) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let val = match decode_deterministic(mut p, encoded) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(match val.map_len() {
+        Some(n) => n,
+        None => -1,
+    }, 5)
+    assert_eq(match val.map_get_str("a") {
+        Some(v) => {
+            match v.as_u64() {
+                Some(n) => n as i64,
+                None => -1,
+            }
+        },
+        None => -1,
+    }, 1000000)
+    assert_eq(match val.map_get_str("b") {
+        Some(v) => {
+            match v.as_i64() {
+                Some(n) => n,
+                None => 0,
+            }
+        },
+        None => 0,
+    }, -1000)
+    // 1.5 encodes as f16 (0xf9 0x3e 0x00)
+    let c_val = match val.map_get_str("c") {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(c_val.raw().len, 3)
+    assert_eq(match c_val.as_f64() {
+        Some(x) => core::bits(x),
+        None => 0,
+    }, core::bits(1.5))
+    // JSON interop (sorted keys in deterministic CBOR)
+    let from_j = match from_json(mut p, "{\"bb\":2,\"a\":1,\"arr\":[true,null,-5,1.5]}") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let back_j = match to_json(mut p, from_j) {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    assert_eq(back_j, "{\"a\":1,\"bb\":2,\"arr\":[true,null,-5,1.5]}")
+}
