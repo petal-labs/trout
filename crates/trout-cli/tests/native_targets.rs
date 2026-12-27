@@ -6,6 +6,7 @@ use trout_mir::{interp::run_mir_main, lower_to_mir};
 use trout_syntax::parse_source;
 
 const LINUX: &str = "x86_64-unknown-linux-gnu";
+const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
 const MAC: &str = "aarch64-apple-darwin";
 
 fn trout() -> Command {
@@ -181,6 +182,36 @@ fn arm64_large_frame_objects_call_the_darwin_probe() {
             object.windows(symbol.len()).any(|w| w == symbol.as_bytes()),
             "{backend} omitted {symbol}"
         );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn aarch64_linux_objects_are_elf_aarch64() {
+    let dir = scratch("aarch64_linux_objects");
+    let src = dir.join("main.tr");
+    let obj = dir.join("out.o");
+    fs::write(&src, "fn main() -> i64 { 7 }\n").unwrap();
+    for backend in ["cranelift", "llvm"] {
+        success(
+            trout()
+                .args([
+                    "build",
+                    "--target",
+                    AARCH64_LINUX,
+                    "--backend",
+                    backend,
+                    "-o",
+                ])
+                .arg(&obj)
+                .arg(&src)
+                .output()
+                .unwrap(),
+        );
+        let bytes = fs::read(&obj).unwrap();
+        assert_eq!(&bytes[0..4], b"\x7fELF", "{backend} object is not ELF");
+        let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+        assert_eq!(machine, 183, "{backend} e_machine is not EM_AARCH64");
     }
     fs::remove_dir_all(dir).unwrap();
 }

@@ -30,6 +30,12 @@ case "$TARGET" in
         ;;
 esac
 
+HOST_ARCH="$(uname -m)"
+if [ "${TARGET%%-*}" != "$HOST_ARCH" ]; then
+    echo "error: $TARGET bundle must be packaged on a ${TARGET%%-*} Linux host (this host is $HOST_ARCH)" >&2
+    exit 1
+fi
+
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/lib" \
     "$OUT_DIR/sysroot/lib/$MULTIARCH" \
