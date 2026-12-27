@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added `std::archive` for bounded TAR/PAX and ZIP processing, gzip and Zstandard TAR wrappers, and extraction into a fresh directory. (#135)
+
 - Removed the 350-line native source cap on `crates/trout-rt-abi` in `ci/quality.py` to support slimming and splitting the compiled runtime ABI as Trout grows, while preserving its `unsafe_op_in_unsafe_fn = "deny"`, `clippy::undocumented_unsafe_blocks = "deny"`, staticlib, and `trout-runtime`-only dependency gates.
 - `trout-kernel` now holds only the Alethe proof checker, sort checker and verdict types. SHA-256 and `JsonVal` moved to the new `trout-core` crate, and certificate hashing and the proof cache key moved to `trout-verify`. No digest, verdict or output changed, and `KERNEL_VERSION` is unchanged. (#143)
 - Added pure-Trout `std::uuid` (`std/uuid.tr`) and `std::log` (`std/log.tr`) modules: (#136)

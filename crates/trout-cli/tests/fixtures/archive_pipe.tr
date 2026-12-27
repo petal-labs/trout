@@ -1,0 +1,121 @@
+use std::archive
+
+use std::io
+
+// Exercise short positive transfers, including splits inside a TAR block.
+struct ChunkStream {
+    cursor: io::BytesCursor,
+}
+
+impl io::Read for ChunkStream {
+    fn read(mut self, mut b: Bytes) -> Result[i64, io::IoError] {
+        let n = if b.len < 37 {
+            b.len
+        } else {
+            37
+        }
+        let mut part = match core::view(b, 0, n) {
+            Some(v) => v,
+            None => return Err(io::IoFailed),
+        }
+        self.cursor.read(mut part)
+    }
+}
+
+impl io::Write for ChunkStream {
+    fn write(mut self, b: Bytes) -> Result[i64, io::IoError] {
+        let n = if b.len < 53 {
+            b.len
+        } else {
+            53
+        }
+        let part = match core::view(b, 0, n) {
+            Some(v) => v,
+            None => return Err(io::IoFailed),
+        }
+        self.cursor.write(part)
+    }
+
+    fn flush(mut self) -> Result[bool, io::IoError] {
+        Ok(true)
+    }
+}
+
+fn exchange(mut p: @stack, op: i64, packet: Bytes) -> Result[Bytes, archive::ArchiveError] @p ! Alloc(p) {
+    let limits = archive::Limits { max_entry_bytes: 1024, max_total_bytes: 2048, max_entries: 4 }
+    let name = "reference/this-path-is-long-enough-to-require-a-pax-record-instead-of-the-fixed-width-name-field-of-the-ustar-header.txt"
+    if op == 0 || op == 1 {
+        let b = match Bytes::try_alloc(mut p, 8192, 0) {
+            Ok(v) => v,
+            Err(_) => return Err(archive::ArchivePoolFull),
+        }
+        if op == 0 {
+            let entry = archive::Entry { name: name, size: packet.len, entry_type: archive::ArchiveFile, mode: 420, mtime: 42, link_name: "", data: packet }
+            let sink = ChunkStream { cursor: io::write_cursor(b) }
+            let mut writer = archive::tar_writer(move sink)
+            let _ = writer.append(mut p, entry)?
+            let sink = writer.finish_tar(mut p)?
+            let cursor = sink.cursor
+            return match archive::compress_tar(mut p, archive::TarGzip, cursor.written()) {
+                Ok(v) => Ok(v),
+                Err(_) => Err(archive::InvalidArchive),
+            }
+        }
+        let mut writer = archive::zip_writer(move b)
+        let _ = writer.append_zip(mut p, name, packet, archive::Stored)?
+        let _ = writer.append_zip(mut p, "deflated", packet, archive::Deflated)?
+        return writer.finish_zip()
+    }
+    let mut source = io::cursor(packet)
+    if op == 2 {
+        let b = match archive::decompress_tar(mut p, archive::TarGzip, packet, 16384) {
+            Ok(v) => v,
+            Err(_) => return Err(archive::InvalidArchive),
+        }
+        let cursor = ChunkStream { cursor: io::cursor(b) }
+        let mut reader = archive::tar_reader(move cursor, limits)
+        let e = match reader.next_entry(mut p)? {
+            Some(v) => v,
+            None => return Err(archive::InvalidArchive),
+        }
+        if !e.name.eq(name) {
+            return Err(archive::InvalidArchive)
+        }
+        match reader.next_entry(mut p)? {
+            None => return Ok(e.data),
+            _ => return Err(archive::InvalidArchive),
+        }
+    }
+    let mut reader = archive::zip_from_seek(mut p, mut source, limits, 16384)?
+    let e = match reader.next_zip_entry(mut p)? {
+        Some(v) => v,
+        None => return Err(archive::InvalidArchive),
+    }
+    if !e.name.eq(name) {
+        return Err(archive::InvalidArchive)
+    }
+    match reader.next_zip_entry(mut p)? {
+        None => Ok(e.data),
+        _ => Err(archive::InvalidArchive),
+    }
+}
+
+fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(150000)
+    let packet = match io::stdin(mut p, 16385) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    let body = match core::view(packet, 1, packet.len) {
+        Some(v) => v,
+        None => return 1,
+    }
+    match exchange(mut p, core::octet(packet, 0), body) {
+        Ok(v) => if io::stdout(v) == v.len {
+            0
+        } else {
+            2
+        },
+        Err(_) => 3,
+    }
+}
