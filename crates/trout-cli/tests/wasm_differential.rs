@@ -120,7 +120,7 @@ fn node_calls_stripped_exports_and_shares_the_moving_average_layout() {
     let scratch = NativeScratch::create().unwrap();
     let path = scratch.join("math.wasm");
     let add = scratch.join("add.tr");
-    fs::write(&add, "fn add(x: i64, y: i64) -> i64 { x + y }\n").unwrap();
+    fs::write(&add, "pub fn add(x: i64, y: i64) -> i64 { x + y }\n").unwrap();
     success(
         trout("build", Some(FREE), &root())
             .args(["--bin", "-o"])

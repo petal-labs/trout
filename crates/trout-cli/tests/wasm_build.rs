@@ -117,7 +117,7 @@ fn freestanding_library_and_print_module_link_without_a_sysroot() {
     let dir = NativeScratch::create().unwrap();
     fs::write(
         dir.join("lib.tr"),
-        "fn add(a: i64, b: i64) -> i64 { a +% b }",
+        "pub fn add(a: i64, b: i64) -> i64 { a +% b }",
     )
     .unwrap();
     success(

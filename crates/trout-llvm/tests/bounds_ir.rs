@@ -99,3 +99,18 @@ fn wasm32_bounds_and_pool_ir_match_native_shape() {
     assert!(!ir.contains("ptrtoint"), "{ir}");
     assert!(!ir.contains("inttoptr"), "{ir}");
 }
+
+#[test]
+fn only_entry_and_pub_fns_are_dso_local_and_trap_is_noreturn_cold() {
+    let mir = lower(
+        "pub fn a(x: i64) -> i64 { x + 1 }\nfn b(xs: Slice[i64]) -> i64 { xs[0] }\nfn main() -> i64 { a(1) }\n",
+    );
+    let ir = emit_llvm_ir_for_target(&mir, TargetProfile::LINUX_X64);
+    assert!(ir.contains("define dso_local i64 @trout_main("), "{ir}");
+    assert!(ir.contains("define dso_local i64 @trout_a("), "{ir}");
+    assert!(ir.contains("define internal i64 @trout_b("), "{ir}");
+    assert!(
+        ir.contains("declare void @trout_rt_trap(i64) noreturn cold nounwind"),
+        "{ir}"
+    );
+}

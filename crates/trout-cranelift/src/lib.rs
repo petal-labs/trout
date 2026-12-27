@@ -117,7 +117,15 @@ pub fn compile_mir_to_object_for_target(
                 .push(AbiParam::new(mir_ty_to_clif(mfn.ret_ty, ptr_ty)));
         }
         let id = module
-            .declare_function(&mfn.export_name, Linkage::Export, &sig)
+            .declare_function(
+                &mfn.export_name,
+                if mfn.exported {
+                    Linkage::Export
+                } else {
+                    Linkage::Local
+                },
+                &sig,
+            )
             .map_err(|e| {
                 err(format!(
                     "declare_function `{}` failed: {e}",

@@ -1190,6 +1190,7 @@ impl MirBuilder {
             locals: self.locals,
             blocks: self.blocks,
             proven_verified: false,
+            exported: false,
         }
     }
 }

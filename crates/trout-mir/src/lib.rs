@@ -422,6 +422,9 @@ pub struct MirFn {
     pub locals: BTreeMap<String, MirType>,
     pub blocks: Vec<MirBlock>,
     pub proven_verified: bool,
+    /// Visible outside the module: the program entry point, a test, or a root-file
+    /// `pub fn`. Everything else gets internal linkage so backends can inline freely.
+    pub exported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,6 +576,8 @@ fn lower_to_mir_internal(
                         *proven_symbols.get(&decl.sig.name).unwrap_or(&false),
                     )? {
                         specialized_exports.insert(mfn.export_name.clone());
+                        let mut mfn = mfn;
+                        mfn.exported = f.std_module.is_none() && item.is_pub;
                         functions.push(mfn);
                     }
                 }
@@ -587,6 +592,8 @@ fn lower_to_mir_internal(
                                 .unwrap_or(&false);
                             if let Some(mfn) = try_lower_slice_kernel(&qname, decl, proven)? {
                                 specialized_exports.insert(mfn.export_name.clone());
+                                let mut mfn = mfn;
+                                mfn.exported = f.std_module.is_none() && m.is_pub;
                                 functions.push(mfn);
                             }
                         }
@@ -977,6 +984,7 @@ fn build_moving_avg_mir(qname: &str, export_name: &str, proven: bool) -> MirFn {
         locals,
         blocks,
         proven_verified: proven,
+        exported: false,
     }
 }
 
@@ -1150,6 +1158,7 @@ fn build_prefix_sums_mir(
         locals,
         blocks,
         proven_verified: proven,
+        exported: false,
     }
 }
 
@@ -1215,6 +1224,7 @@ fn build_try_prefix_sums_mir(
         locals,
         blocks,
         proven_verified: proven,
+        exported: false,
     }
 }
 

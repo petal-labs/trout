@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Functions that are not program entry points, tests or root-file `pub fn`s now get internal linkage (exported ones are `dso_local`), so LLVM inlines across them without LTO and `--release` builds approach `--lto=thin` speed (for example `matmul_f64`). `@trout_rt_trap` is declared `noreturn cold`, and ELF objects use per-function sections. C code linking against a Trout object must call `pub fn`s (or `trout_main`); private functions are no longer visible symbols. (#146)
 - 32-bit `rotate_left`/`rotate_right` now compile to native 32-bit rotates (`llvm.fshl.i32`/`fshr.i32`, Cranelift `rotl`/`rotr`) instead of 64-bit shift-and-mask sequences, speeding up SHA-256, XXH32 and similar hashing. (#168)
 - Index bounds checks now compile to a single unsigned comparison and trap branch, and pool allocation keeps pointer provenance (`getelementptr inbounds`) instead of integer round-trips; behaviour and trap codes are unchanged. (#151)
 - `benchmarks/run.py --compare` now warns when the two reports measured RSS differently (for example a report from before the C launcher), since their memory and timing columns are not comparable. (#181)

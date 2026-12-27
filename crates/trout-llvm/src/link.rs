@@ -99,7 +99,7 @@ fn linux_multiarch(target: TargetProfile) -> Option<&'static str> {
     }
 }
 
-fn section_compile_args_for_target(target: TargetProfile) -> &'static [&'static str] {
+pub(crate) fn section_compile_args_for_target(target: TargetProfile) -> &'static [&'static str] {
     if target != TargetProfile::MACOS_ARM64 {
         &["-ffunction-sections", "-fdata-sections"]
     } else {

@@ -129,7 +129,10 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
         if target.is_freestanding_wasm() {
             let _ = writeln!(out, "declare void @llvm.trap()");
         } else {
-            let _ = writeln!(out, "declare void @trout_rt_trap(i64)");
+            let _ = writeln!(
+                out,
+                "declare void @trout_rt_trap(i64) noreturn cold nounwind"
+            );
         }
     }
     for ext in &mir.extern_fns {
