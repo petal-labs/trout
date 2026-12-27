@@ -15,7 +15,7 @@ fn run_hashmap(n: i64) -> i64 ! Mem {
         let _ = collections::insert(mut m, (x >> 1) as i64, i * 3 + 1)
     }
     let mut replay: u64 = 11400714819323198485 as u64
-    let mut miss: u64 = 15111001344542650627 as u64
+    let mut miss: u64 = 15111065706836454659 as u64
     let mut acc: i64 = 0
     for q in 0..200000 {
         let mut x: u64 = 0 as u64
