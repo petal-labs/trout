@@ -1,0 +1,1138 @@
+use std::bytes
+
+use std::compress
+
+use std::fs
+
+use std::fmt
+
+use std::hash
+
+use std::io
+
+use std::path
+
+pub enum ArchiveError {
+    InvalidArchive,
+    UnsupportedEntry,
+    UnsafePath,
+    ArchiveLimit,
+    ArchivePoolFull,
+    ArchiveChecksum,
+    ArchiveIo,
+}
+
+pub struct Limits {
+    pub max_entry_bytes: i64,
+    pub max_total_bytes: i64,
+    pub max_entries: i64,
+}
+
+pub enum EntryType {
+    ArchiveFile,
+    ArchiveDirectory,
+    ArchiveSymlink,
+    ArchiveHardlink,
+}
+
+pub struct Entry @p {
+    pub name: Str,
+    pub size: i64,
+    pub mode: i64,
+    pub mtime: i64,
+    pub entry_type: EntryType,
+    pub link_name: Str,
+    pub data: Bytes,
+}
+
+fn alloc(mut p: @stack, n: i64) -> Result[Bytes, ArchiveError] @p ! Alloc(p) {
+    match Bytes::try_alloc(mut p, n, 0) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(ArchivePoolFull),
+    }
+}
+
+fn span(b: Bytes, at: i64, n: i64) -> Result[Bytes, ArchiveError] {
+    if at < 0 || at > b.len || n < 0 || n > b.len - at {
+        return Err(InvalidArchive)
+    }
+    match core::view(b, at, at + n) {
+        Some(v) => Ok(v),
+        None => Err(InvalidArchive),
+    }
+}
+
+fn text_field(mut p: @stack, b: Bytes, at: i64, n: i64) -> Result[Str, ArchiveError] @p ! Alloc(p) {
+    let src = span(b, at, n)?
+    if n == 0 {
+        return Ok("")
+    }
+    let mut dst = match Bytes::try_alloc(mut p, n, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(ArchivePoolFull),
+    }
+    for i in 0..n {
+        dst[i] = core::octet(src, i) as u8
+    }
+    match Bytes::into_str(move dst) {
+        Ok(v) => Ok(v),
+        Err(_) => Err(InvalidArchive),
+    }
+}
+
+// Archive names always use '/'. Reject alternate separators and drive/stream
+// prefixes even when inspecting a Windows archive on a POSIX host.
+pub fn validate_entry_path(name: Str) -> Result[bool, ArchiveError] {
+    if name.len == 0 || core::octet(name, 0) == 47 {
+        return Err(UnsafePath)
+    }
+    for i in 0..name.len {
+        let c = core::octet(name, i)
+        if c == 0 || c == 92 || c == 58 {
+            return Err(UnsafePath)
+        }
+    }
+    let mut pos = 0
+    while pos < name.len {
+        let (part, next) = match path::next_component(name, pos) {
+            Some(v) => v,
+            None => return Err(UnsafePath),
+        }
+        if part.eq("..") {
+            return Err(UnsafePath)
+        }
+        pos = next
+    }
+    Ok(true)
+}
+
+fn budget(l: Limits, used: i64, count: i64, size: i64) -> Result[bool, ArchiveError] {
+    if count >= l.max_entries || size < 0 || size > l.max_entry_bytes || used > l.max_total_bytes || size > l.max_total_bytes - used {
+        return Err(ArchiveLimit)
+    }
+    Ok(true)
+}
+
+fn read_exact[R: io::Read](mut r: R, mut buf: Bytes) -> Result[bool, ArchiveError] {
+    let mut pos = 0
+    while pos < buf.len {
+        let mut tail = span(buf, pos, buf.len - pos)?
+        let n = match r.read(mut tail) {
+            Ok(v) => v,
+            Err(_) => return Err(ArchiveIo),
+        }
+        if n <= 0 || n > buf.len - pos {
+            return Err(InvalidArchive)
+        }
+        pos += n
+    }
+    Ok(true)
+}
+
+fn write_all[W: io::Write](mut w: W, b: Bytes) -> Result[bool, ArchiveError] {
+    let mut pos = 0
+    while pos < b.len {
+        let tail = span(b, pos, b.len - pos)?
+        let n = match w.write(tail) {
+            Ok(v) => v,
+            Err(_) => return Err(ArchiveIo),
+        }
+        if n <= 0 || n > b.len - pos {
+            return Err(ArchiveIo)
+        }
+        pos += n
+    }
+    Ok(true)
+}
+
+fn number(b: Bytes, at: i64, end: i64, base: i64) -> Result[i64, ArchiveError] {
+    let mut n = 0
+    if at >= end {
+        return Err(InvalidArchive)
+    }
+    for i in at..end {
+        let digit = core::octet(b, i) - 48
+        if digit < 0 || digit >= base || n > (i64::MAX - digit) / base {
+            return Err(InvalidArchive)
+        }
+        n = n * base + digit
+    }
+    Ok(n)
+}
+
+fn octal(b: Bytes, at: i64, width: i64) -> Result[i64, ArchiveError] {
+    let mut start = at
+    let mut end = at + width
+    while start < end && core::octet(b, start) == 32 {
+        start += 1
+    }
+    while end > start && (core::octet(b, end - 1) == 0 || core::octet(b, end - 1) == 32) {
+        end -= 1
+    }
+    if start == end {
+        return Ok(0)
+    }
+    number(b, start, end, 8)
+}
+
+fn checksum(h: Bytes) -> i64 {
+    let mut sum = 0
+    for i in 0..512 {
+        sum += if i >= 148 && i < 156 {
+            32
+        } else {
+            core::octet(h, i)
+        }
+    }
+    sum
+}
+
+fn zero_block(b: Bytes) -> bool {
+    for i in 0..b.len {
+        if core::octet(b, i) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn tar_text(mut p: @stack, h: Bytes, at: i64, width: i64) -> Result[Str, ArchiveError] @p ! Alloc(p) {
+    let mut n = 0
+    while n < width && core::octet(h, at + n) != 0 {
+        n += 1
+    }
+    for i in n..width {
+        if core::octet(h, at + i) != 0 {
+            return Err(InvalidArchive)
+        }
+    }
+    text_field(mut p, h, at, n)
+}
+
+struct Pax {
+    name: Str,
+    link: Str,
+    size: i64,
+}
+
+fn parse_pax(mut p: @stack, b: Bytes) -> Result[Pax, ArchiveError] @p ! Alloc(p) {
+    let mut fields = Pax { name: "", link: "", size: -1 }
+    let mut pos = 0
+    while pos < b.len {
+        let mut space = pos
+        while space < b.len && core::octet(b, space) != 32 {
+            space += 1
+        }
+        let n = number(b, pos, space, 10)?
+        if n > b.len - pos || n <= space - pos + 3 {
+            return Err(InvalidArchive)
+        }
+        let end = pos + n - 1
+        if core::octet(b, end) != 10 {
+            return Err(InvalidArchive)
+        }
+        let mut eq = space + 1
+        while eq < end && core::octet(b, eq) != 61 {
+            eq += 1
+        }
+        if eq == end || eq == space + 1 {
+            return Err(InvalidArchive)
+        }
+        let key = text_field(mut p, b, space + 1, eq - space - 1)?
+        if key.eq("path") || key.eq("linkpath") {
+            let value = text_field(mut p, b, eq + 1, end - eq - 1)?
+            let _ = validate_entry_path(value)?
+            if key.eq("path") {
+                fields.name = value
+            } else {
+                fields.link = value
+            }
+        } else if key.eq("size") {
+            fields.size = number(b, eq + 1, end, 10)?
+        }
+        pos = end + 1
+    }
+    Ok(fields)
+}
+
+pub struct TarReader[R] @p {
+    source: R,
+    limits: Limits,
+    used: i64,
+    count: i64,
+    stopped: bool,
+}
+
+pub fn tar_reader[R: io::Read](move source: R, limits: Limits) -> TarReader[R] {
+    TarReader { source: source, limits: limits, used: 0, count: 0, stopped: false }
+}
+
+impl[R: io::Read] TarReader[R] {
+    fn read_exact(mut self, mut buf: Bytes) -> Result[bool, ArchiveError] {
+        let mut stream = self.source
+        let result = read_exact(mut stream, mut buf)
+        self.source = stream
+        result
+    }
+
+    pub fn next_entry(mut self, mut p: @stack) -> Result[Option[Entry], ArchiveError] @p ! Alloc(p) {
+        if self.stopped {
+            return Ok(None)
+        }
+        self.stopped = true
+        let mut h = alloc(mut p, 512)?
+        let mut pax = Pax { name: "", link: "", size: -1 }
+        let mut extended = false
+        while true {
+            let _ = self.read_exact(mut h)?
+            if zero_block(h) {
+                let _ = self.read_exact(mut h)?
+                if extended || !zero_block(h) {
+                    return Err(InvalidArchive)
+                }
+                return Ok(None)
+            }
+            if octal(h, 148, 8)? != checksum(h) {
+                return Err(ArchiveChecksum)
+            }
+            let magic = tar_text(mut p, h, 257, 6)?
+            if !magic.eq("ustar") {
+                return Err(InvalidArchive)
+            }
+            let flag = core::octet(h, 156)
+            let header_size = octal(h, 124, 12)?
+            let size = if flag != 120 && pax.size >= 0 {
+                pax.size
+            } else {
+                header_size
+            }
+            // Extended headers describe the following entry and are bounded separately.
+            if flag == 120 {
+                if extended || size > 1048576 {
+                    return Err(ArchiveLimit)
+                }
+                let _ = budget(self.limits, self.used, self.count, 0)?
+            } else {
+                let _ = budget(self.limits, self.used, self.count, size)?
+            }
+            let padding = (512 - size % 512) % 512
+            if flag == 120 {
+                extended = true
+                let mut records = alloc(mut p, size)?
+                let _ = self.read_exact(mut records)?
+                pax = parse_pax(mut p, records)?
+                let mut pad = span(h, 0, padding)?
+                let _ = self.read_exact(mut pad)?
+                continue
+            }
+            let kind = if flag == 48 || flag == 0 {
+                ArchiveFile
+            } else if flag == 53 {
+                ArchiveDirectory
+            } else if flag == 49 {
+                ArchiveHardlink
+            } else if flag == 50 {
+                ArchiveSymlink
+            } else {
+                return Err(UnsupportedEntry)
+            }
+            let mut name = pax.name
+            if name.len == 0 {
+                name = tar_text(mut p, h, 0, 100)?
+                let prefix = tar_text(mut p, h, 345, 155)?
+                if prefix.len > 0 {
+                    if core::octet(name, 0) == 47 {
+                        return Err(UnsafePath)
+                    }
+                    name = match path::join(mut p, prefix, name) {
+                        Ok(v) => v,
+                        Err(_) => return Err(ArchivePoolFull),
+                    }
+                }
+            }
+            let _ = validate_entry_path(name)?
+            let link = if pax.link.len > 0 {
+                pax.link
+            } else {
+                tar_text(mut p, h, 157, 100)?
+            }
+            if flag == 49 || flag == 50 {
+                let _ = validate_entry_path(link)?
+            }
+            if flag != 48 && flag != 0 && size != 0 {
+                return Err(InvalidArchive)
+            }
+            let mode = octal(h, 100, 8)?
+            let mtime = octal(h, 136, 12)?
+            let mut payload = alloc(mut p, size)?
+            let _ = self.read_exact(mut payload)?
+            let mut pad = span(h, 0, padding)?
+            let _ = self.read_exact(mut pad)?
+            self.count += 1
+            self.used += size
+            self.stopped = false
+            return Ok(Some(Entry { name: name, size: size, mode: mode, mtime: mtime, entry_type: kind, link_name: link, data: payload }))
+        }
+        Err(InvalidArchive)
+    }
+}
+
+fn put_text(mut dst: Bytes, offset: i64, value: Str) {
+    for i in 0..value.len {
+        let _ = core::set(mut dst, offset + i, core::octet(value, i) as u8)
+    }
+}
+
+fn put_octal(mut h: Bytes, at: i64, width: i64, value: i64) -> Result[bool, ArchiveError] {
+    if value < 0 {
+        return Err(InvalidArchive)
+    }
+    let mut n = value
+    for i in 1..width {
+        let _ = core::set(mut h, at + width - 1 - i, (48 + n % 8) as u8)
+        n = n / 8
+    }
+    if n != 0 {
+        return Err(UnsupportedEntry)
+    }
+    Ok(true)
+}
+
+fn tar_header(mut h: Bytes, name: Str, link: Str, flag: i64, size: i64, mode: i64, mtime: i64) -> Result[bool, ArchiveError] {
+    bytes::fill(mut h, 0 as u8)
+    put_text(mut h, 0, name)
+    put_text(mut h, 157, link)
+    let _ = put_octal(mut h, 100, 8, mode)?
+    let _ = put_octal(mut h, 108, 8, 0)?
+    let _ = put_octal(mut h, 116, 8, 0)?
+    let _ = put_octal(mut h, 124, 12, size)?
+    let _ = put_octal(mut h, 136, 12, mtime)?
+    let _ = core::set(mut h, 156, flag as u8)
+    put_text(mut h, 257, "ustar")
+    put_text(mut h, 263, "00")
+    let sum = checksum(h)
+    let _ = put_octal(mut h, 148, 7, sum)?
+    let _ = core::set(mut h, 155, 32 as u8)
+    Ok(true)
+}
+
+fn decimal_digits(value: i64) -> i64 {
+    let mut n = value
+    let mut digits = 1
+    while n >= 10 {
+        digits += 1
+        n = n / 10
+    }
+    digits
+}
+
+fn pax_length(key: Str, value: Str) -> i64 {
+    let body = key.len + value.len + 3
+    let first = body + decimal_digits(body)
+    body + decimal_digits(first)
+}
+
+fn put_pax(mut b: Bytes, pos: i64, key: Str, value: Str) -> i64 {
+    let length = pax_length(key, value)
+    let digits = decimal_digits(length)
+    let mut n = length
+    for i in 0..digits {
+        let _ = core::set(mut b, pos + digits - i - 1, (48 + n % 10) as u8)
+        n = n / 10
+    }
+    let _ = core::set(mut b, pos + digits, 32 as u8)
+    put_text(mut b, pos + digits + 1, key)
+    let eq = pos + digits + 1 + key.len
+    let _ = core::set(mut b, eq, 61 as u8)
+    put_text(mut b, eq + 1, value)
+    let _ = core::set(mut b, pos + length - 1, 10 as u8)
+    pos + length
+}
+
+pub struct TarWriter[W] @p {
+    sink: W,
+    stopped: bool,
+}
+
+pub fn tar_writer[W: io::Write](move sink: W) -> TarWriter[W] {
+    TarWriter { sink: sink, stopped: false }
+}
+
+impl[W: io::Write] TarWriter[W] {
+    fn write_all(mut self, b: Bytes) -> Result[bool, ArchiveError] {
+        let mut stream = self.sink
+        let result = write_all(mut stream, b)
+        self.sink = stream
+        result
+    }
+
+    pub fn append(mut self, mut p: @stack, member: Entry) -> Result[bool, ArchiveError] ! Alloc(p) {
+        if self.stopped || member.size != member.data.len {
+            return Err(InvalidArchive)
+        }
+        let _ = validate_entry_path(member.name)?
+        let flag = match member.entry_type {
+            ArchiveFile => 48,
+            ArchiveDirectory => 53,
+            ArchiveSymlink => 50,
+            ArchiveHardlink => 49,
+        }
+        if flag != 48 && member.size != 0 {
+            return Err(InvalidArchive)
+        }
+        if flag == 49 || flag == 50 {
+            let _ = validate_entry_path(member.link_name)?
+        }
+        let mut h = alloc(mut p, 512)?
+        let zeros = alloc(mut p, 512)?
+        let mut name = member.name
+        let mut link = member.link_name
+        let mut size = member.size
+        let mut n = 0
+        if name.len > 100 {
+            n += pax_length("path", name)
+        }
+        if link.len > 100 {
+            n += pax_length("linkpath", link)
+        }
+        let size_text = if size > 8589934591 {
+            match fmt::format_i64(mut p, size) {
+                Ok(v) => v,
+                Err(_) => return Err(ArchivePoolFull),
+            }
+        } else {
+            ""
+        }
+        if size_text.len > 0 {
+            n += pax_length("size", size_text)
+        }
+        if n > 1048576 {
+            return Err(ArchiveLimit)
+        }
+        self.stopped = true
+        if n > 0 {
+            let mut records = alloc(mut p, n)?
+            let mut pos = 0
+            if name.len > 100 {
+                pos = put_pax(mut records, pos, "path", name)
+                name = "PaxEntry"
+            }
+            if link.len > 100 {
+                pos = put_pax(mut records, pos, "linkpath", link)
+                link = ""
+            }
+            if size_text.len > 0 {
+                let _ = put_pax(mut records, pos, "size", size_text)
+                size = 0
+            }
+            let _ = tar_header(mut h, "PaxHeader", "", 120, n, 420, 0)?
+            let _ = self.write_all(h)?
+            let _ = self.write_all(records)?
+            let _ = self.write_all(span(zeros, 0, (512 - n % 512) % 512)?)?
+        }
+        let _ = tar_header(mut h, name, link, flag, size, member.mode, member.mtime)?
+        let _ = self.write_all(h)?
+        let _ = self.write_all(member.data)?
+        let _ = self.write_all(span(zeros, 0, (512 - member.size % 512) % 512)?)?
+        self.stopped = false
+        Ok(true)
+    }
+
+    pub fn finish_tar(move self, mut p: @stack) -> Result[W, ArchiveError] ! Alloc(p) {
+        if self.stopped {
+            return Err(InvalidArchive)
+        }
+        let zeros = alloc(mut p, 512)?
+        let mut sink = self.sink
+        let _ = write_all(mut sink, zeros)?
+        let _ = write_all(mut sink, zeros)?
+        Ok(sink)
+    }
+}
+
+pub enum TarCompression {
+    TarGzip,
+    TarZstd,
+}
+
+fn codec(format: TarCompression) -> compress::Format {
+    match format {
+        TarGzip => compress::Gzip,
+        TarZstd => compress::Zstd,
+    }
+}
+
+pub fn compress_tar(mut p: @stack, format: TarCompression, tar: Bytes) -> Result[Bytes, compress::CompressError] @p ! Alloc(p) {
+    compress::compress(mut p, codec(format), tar)
+}
+
+pub fn decompress_tar(mut p: @stack, format: TarCompression, packet: Bytes, max_tar_bytes: i64) -> Result[Bytes, compress::CompressError] @p ! Alloc(p) {
+    compress::decompress(mut p, codec(format), packet, max_tar_bytes)
+}
+
+// The classic ZIP fields fit in i64, including sums of offsets and lengths.
+fn le16(b: Bytes, at: i64) -> i64 {
+    match bytes::read_u16_le(b, at) {
+        Some(v) => v as i64,
+        None => -1,
+    }
+}
+
+fn le32(b: Bytes, at: i64) -> i64 {
+    match bytes::read_u32_le(b, at) {
+        Some(v) => v as i64,
+        None => -1,
+    }
+}
+
+pub enum ZipMethod {
+    Stored,
+    Deflated,
+}
+
+pub struct ZipReader @p {
+    archive: Bytes,
+    central: i64,
+    pos: i64,
+    end: i64,
+    remaining: i64,
+    used: i64,
+    limits: Limits,
+}
+
+pub fn zip_reader(b: Bytes, limits: Limits) -> Result[ZipReader, ArchiveError] {
+    let mut at = b.len - 22
+    while at >= 0 && b.len - at <= 65557 {
+        if le32(b, at) == 0x06054b50 && le16(b, at + 20) == b.len - at - 22 {
+            let entries = le16(b, at + 10)
+            let size = le32(b, at + 12)
+            let central = le32(b, at + 16)
+            if le32(b, at + 4) != 0 || le16(b, at + 8) != entries || central + size != at {
+                return Err(InvalidArchive)
+            }
+            if entries > limits.max_entries {
+                return Err(ArchiveLimit)
+            }
+            if entries * 46 > size || (entries == 0 && size != 0) {
+                return Err(InvalidArchive)
+            }
+            return Ok(ZipReader { archive: b, central: central, pos: central, end: at, remaining: entries, used: 0, limits: limits })
+        }
+        at -= 1
+    }
+    Err(InvalidArchive)
+}
+
+pub fn zip_from_seek[R: io::Read + io::Seek](mut p: @stack, mut source: R, limits: Limits, max_archive_bytes: i64) -> Result[ZipReader, ArchiveError] @p ! Alloc(p) {
+    let n = match source.seek(io::End(0)) {
+        Ok(v) => v,
+        Err(_) => return Err(ArchiveIo),
+    }
+    if n < 0 || n > max_archive_bytes {
+        return Err(ArchiveLimit)
+    }
+    match source.seek(io::Start(0)) {
+        Ok(v) => if v != 0 {
+            return Err(ArchiveIo)
+        },
+        Err(_) => return Err(ArchiveIo),
+    }
+    let mut b = alloc(mut p, n)?
+    let _ = read_exact(mut source, mut b)?
+    zip_reader(b, limits)
+}
+
+impl ZipReader {
+    pub fn next_zip_entry(mut self, mut p: @stack) -> Result[Option[Entry], ArchiveError] @p ! Alloc(p) {
+        if self.remaining == 0 {
+            return Ok(None)
+        }
+        let b = self.archive
+        let c = self.pos
+        if self.end - c < 46 || le32(b, c) != 0x02014b50 || le16(b, c + 34) != 0 {
+            return Err(InvalidArchive)
+        }
+        let flags = le16(b, c + 8)
+        let method = le16(b, c + 10)
+        if (flags & 0xf7f1) != 0 || (method != 0 && method != 8) {
+            return Err(UnsupportedEntry)
+        }
+        let crc = le32(b, c + 16)
+        let packed = le32(b, c + 20)
+        let size = le32(b, c + 24)
+        let namesize = le16(b, c + 28)
+        let next = c + 46 + namesize + le16(b, c + 30) + le16(b, c + 32)
+        if next > self.end || ((self.remaining == 1) != (next == self.end)) {
+            return Err(InvalidArchive)
+        }
+        let _ = budget(self.limits, self.used, 0, size)?
+        let local = le32(b, c + 42)
+        if local + 30 > self.central || le32(b, local) != 0x04034b50 || le16(b, local + 6) != flags || le16(b, local + 8) != method || le16(b, local + 26) != namesize {
+            return Err(InvalidArchive)
+        }
+        let data_at = local + 30 + namesize + le16(b, local + 28)
+        if data_at + packed > self.central {
+            return Err(InvalidArchive)
+        }
+        if (flags & 8) == 0 {
+            if le32(b, local + 14) != crc || le32(b, local + 18) != packed || le32(b, local + 22) != size {
+                return Err(InvalidArchive)
+            }
+        } else {
+            let mut dd = data_at + packed
+            if le32(b, dd) == 0x08074b50 {
+                dd += 4
+            }
+            if dd + 12 > self.central || le32(b, dd) != crc || le32(b, dd + 4) != packed || le32(b, dd + 8) != size {
+                return Err(InvalidArchive)
+            }
+        }
+        if !bytes::equal(span(b, local + 30, namesize)?, span(b, c + 46, namesize)?) {
+            return Err(InvalidArchive)
+        }
+        let name = text_field(mut p, b, c + 46, namesize)?
+        let _ = validate_entry_path(name)?
+        let attrs = le32(b, c + 38)
+        let mode = attrs >> 16
+        let file_type = mode & 0xf000
+        if file_type != 0 && file_type != 0x8000 && file_type != 0x4000 {
+            return Err(UnsupportedEntry)
+        }
+        let directory = file_type == 0x4000 || (attrs & 16) != 0 || core::octet(name, name.len - 1) == 47
+        if directory && size != 0 {
+            return Err(InvalidArchive)
+        }
+        let src = span(b, data_at, packed)?
+        let data = if method == 0 {
+            if packed != size {
+                return Err(InvalidArchive)
+            }
+            src
+        } else {
+            match compress::decompress(mut p, compress::Deflate, src, size) {
+                Ok(v) => v,
+                Err(compress::OutputLimitExceeded) => return Err(ArchiveLimit),
+                Err(compress::CompressPoolFull) => return Err(ArchivePoolFull),
+                Err(_) => return Err(InvalidArchive),
+            }
+        }
+        if data.len != size || hash::crc32(data) as i64 != crc {
+            return Err(ArchiveChecksum)
+        }
+        self.pos = next
+        self.remaining -= 1
+        self.used += size
+        let kind = if directory {
+            ArchiveDirectory
+        } else {
+            ArchiveFile
+        }
+        Ok(Some(Entry { name: name, size: size, mode: mode, mtime: 0, entry_type: kind, link_name: "", data: data }))
+    }
+}
+
+pub struct ZipWriter @p {
+    out: Bytes,
+    used: i64,
+    directory_bytes: i64,
+    count: i64,
+}
+
+pub fn zip_writer(move buffer: Bytes) -> ZipWriter {
+    ZipWriter { out: buffer, used: 0, directory_bytes: 0, count: 0 }
+}
+
+fn word16(mut b: Bytes, at: i64, v: i64) {
+    let _ = bytes::write_u16_le(mut b, at, v as u16)
+}
+
+fn word32(mut b: Bytes, at: i64, v: i64) {
+    let _ = bytes::write_u32_le(mut b, at, v as u32)
+}
+
+impl ZipWriter {
+    pub fn append_zip(mut self, mut p: @stack, name: Str, data: Bytes, method: ZipMethod) -> Result[bool, ArchiveError] ! Alloc(p) {
+        let _ = validate_entry_path(name)?
+        if core::octet(name, name.len - 1) == 47 && data.len != 0 {
+            return Err(InvalidArchive)
+        }
+        if data.len >= 4294967295 || name.len > 65535 || self.count >= 65534 {
+            return Err(ArchiveLimit)
+        }
+        let code = match method {
+            Stored => 0,
+            Deflated => 8,
+        }
+        let packed = if code == 0 {
+            data
+        } else {
+            match compress::compress(mut p, compress::Deflate, data) {
+                Ok(v) => v,
+                Err(_) => return Err(ArchivePoolFull),
+            }
+        }
+        let at = self.used
+        let next = at + 30 + name.len + packed.len
+        let directory = self.directory_bytes + 46 + name.len
+        if next + directory + 22 > self.out.len || next + directory >= 4294967295 {
+            return Err(ArchiveLimit)
+        }
+        let mut b = self.out
+        let mut h = span(b, at, 30)?
+        bytes::fill(mut h, 0 as u8)
+        word32(mut h, 0, 0x04034b50)
+        word16(mut h, 4, 20)
+        word16(mut h, 6, 2048)
+        word16(mut h, 8, code)
+        word16(mut h, 12, 33)
+        word32(mut h, 14, hash::crc32(data) as i64)
+        word32(mut h, 18, packed.len)
+        word32(mut h, 22, data.len)
+        word16(mut h, 26, name.len)
+        put_text(mut b, at + 30, name)
+        let _ = bytes::copy_into(mut b, at + 30 + name.len, packed)
+        self.used = next
+        self.count += 1
+        self.directory_bytes = directory
+        Ok(true)
+    }
+
+    pub fn finish_zip(move self) -> Result[Bytes, ArchiveError] {
+        let mut b = self.out
+        if b.len < 22 {
+            return Err(ArchiveLimit)
+        }
+        let mut local = 0
+        let mut pos = self.used
+        for i in 0..self.count {
+            let n = le16(b, local + 26)
+            let packed = le32(b, local + 18)
+            let mut h = span(b, pos, 46)?
+            bytes::fill(mut h, 0 as u8)
+            word32(mut h, 0, 0x02014b50)
+            word16(mut h, 4, 20)
+            // Version-needed through extra-length share the local header layout.
+            let _ = bytes::copy_into(mut h, 6, span(b, local + 4, 26)?)
+            word32(mut h, 42, local)
+            let name = span(b, local + 30, n)?
+            let _ = bytes::copy_into(mut b, pos + 46, name)
+            pos += 46 + n
+            local += 30 + n + packed
+        }
+        let mut end = span(b, pos, 22)?
+        bytes::fill(mut end, 0 as u8)
+        word32(mut end, 0, 0x06054b50)
+        word16(mut end, 8, self.count)
+        word16(mut end, 10, self.count)
+        word32(mut end, 12, self.directory_bytes)
+        word32(mut end, 16, self.used)
+        span(b, 0, pos + 22)
+    }
+}
+
+pub enum ArchiveFormat {
+    Tar,
+    Zip,
+}
+
+fn make_directory(dir: Str) -> Result[bool, ArchiveError] ! FS {
+    match fs::create_dir(dir) {
+        Ok(_) => Ok(true),
+        Err(fs::AlreadyExists) => match fs::symlink_metadata(dir) {
+            Ok(m) => match m.file_type {
+                fs::Directory => Ok(true),
+                _ => Err(UnsafePath),
+            },
+            Err(_) => Err(ArchiveIo),
+        },
+        Err(_) => Err(ArchiveIo),
+    }
+}
+
+fn extract_entry(mut p: @stack, root: Str, member: Entry) -> Result[bool, ArchiveError] ! FS, Alloc(p) {
+    let directory = match member.entry_type {
+        ArchiveDirectory => true,
+        ArchiveFile => false,
+        _ => return Err(UnsupportedEntry),
+    }
+    let mut dir = root
+    let mut pos = 0
+    while pos < member.name.len {
+        let (component, next) = match path::next_component(member.name, pos) {
+            Some(v) => v,
+            None => return Err(UnsafePath),
+        }
+        pos = next
+        if component.eq(".") {
+            if pos == member.name.len && !directory {
+                return Err(UnsafePath)
+            }
+            continue
+        }
+        dir = match path::join(mut p, dir, component) {
+            Ok(v) => v,
+            Err(_) => return Err(ArchivePoolFull),
+        }
+        if directory || pos < member.name.len {
+            let _ = make_directory(dir)?
+        }
+    }
+    if directory {
+        return Ok(true)
+    }
+    if core::octet(member.name, member.name.len - 1) == 47 {
+        return Err(UnsafePath)
+    }
+    let mut opts = fs::open_options()
+    opts.write = true
+    opts.create_new = true
+    let mut file = match fs::open_with(mut p, dir, opts) {
+        Ok(v) => v,
+        Err(_) => return Err(ArchiveIo),
+    }
+    let wrote = write_all(mut file, member.data)
+    let closed = fs::close(move file)
+    if !closed {
+        return Err(ArchiveIo)
+    }
+    wrote
+}
+
+fn unpack(mut p: @stack, format: ArchiveFormat, data: Bytes, root: Str, limits: Limits) -> Result[bool, ArchiveError] ! FS, Alloc(p) {
+    match format {
+        Tar => {
+            let stream = io::cursor(data)
+            let mut tar = tar_reader(move stream, limits)
+            while true {
+                match tar.next_entry(mut p)? {
+                    Some(entry) => {
+                        let _ = extract_entry(mut p, root, entry)?
+                    },
+                    None => return Ok(true),
+                }
+            }
+        },
+        Zip => {
+            let mut zip = zip_reader(data, limits)?
+            while true {
+                match zip.next_zip_entry(mut p)? {
+                    Some(entry) => {
+                        let _ = extract_entry(mut p, root, entry)?
+                    },
+                    None => return Ok(true),
+                }
+            }
+        },
+    }
+    Err(InvalidArchive)
+}
+
+// The caller owns the parent directory. Create a fresh destination so an
+// existing directory tree (or a link to one) cannot redirect extraction.
+pub fn extract_to_dir(mut p: @stack, format: ArchiveFormat, data: Bytes, root: Str, limits: Limits) -> Result[bool, ArchiveError] ! FS, Alloc(p) {
+    match fs::create_dir(root) {
+        Ok(_) => {
+        },
+        Err(_) => return Err(ArchiveIo),
+    }
+    match unpack(mut p, format, data, root, limits) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let _ = fs::remove_dir_all(root)
+            Err(e)
+        },
+    }
+}
+
+fn sample_limits() -> Limits {
+    Limits { max_entry_bytes: 1000, max_total_bytes: 1000, max_entries: 4 }
+}
+
+fn sample_zip(mut p: @stack) -> Result[Bytes, ArchiveError] @p ! Alloc(p) {
+    let buffer = alloc(mut p, 512)?
+    let data = match Bytes::from_str(mut p, "hello") {
+        Ok(v) => v,
+        Err(_) => return Err(ArchivePoolFull),
+    }
+    let mut w = zip_writer(move buffer)
+    let _ = w.append_zip(mut p, "sub/a", data, Stored)?
+    let _ = w.append_zip(mut p, "sub/b", data, Deflated)?
+    w.finish_zip()
+}
+
+fn zip_checks(mut p: @stack) -> Result[bool, ArchiveError] ! Alloc(p) {
+    let mut b = sample_zip(mut p)?
+    let mut entry_limit = sample_limits()
+    entry_limit.max_entry_bytes = 4
+    let mut too_large = zip_reader(b, entry_limit)?
+    assert(match too_large.next_zip_entry(mut p) {
+        Err(ArchiveLimit) => true,
+        _ => false,
+    })
+    let mut r = zip_reader(b, sample_limits())?
+    let a = match r.next_zip_entry(mut p)? {
+        Some(e) => e,
+        None => return Err(InvalidArchive),
+    }
+    let z = match r.next_zip_entry(mut p)? {
+        Some(e) => e,
+        None => return Err(InvalidArchive),
+    }
+    assert(a.name.eq("sub/a") && z.name.eq("sub/b") && a.size == 5 && bytes::equal(a.data, z.data))
+    assert(match r.next_zip_entry(mut p)? {
+        None => true,
+        _ => false,
+    })
+    let mut limits = sample_limits()
+    limits.max_total_bytes = 9
+    let mut limited = zip_reader(b, limits)?
+    let _ = limited.next_zip_entry(mut p)?
+    assert(match limited.next_zip_entry(mut p) {
+        Err(ArchiveLimit) => true,
+        _ => false,
+    })
+    limits.max_entries = 1
+    assert(match zip_reader(b, limits) {
+        Err(ArchiveLimit) => true,
+        _ => false,
+    })
+    let _ = core::set(mut b, 35, 0 as u8)
+    let mut damaged = zip_reader(b, sample_limits())?
+    assert(match damaged.next_zip_entry(mut p) {
+        Err(ArchiveChecksum) => true,
+        _ => false,
+    })
+    Ok(true)
+}
+
+@test
+fn zip_round_trip_and_limits() {
+    pool p = StackPool::fixed(16000)
+    assert(match zip_checks(mut p) {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+}
+
+fn tar_checks(mut p: @stack) -> Result[bool, ArchiveError] ! Alloc(p) {
+    let b = alloc(mut p, 4096)?
+    let data = match Bytes::from_str(mut p, "payload") {
+        Ok(v) => v,
+        Err(_) => return Err(ArchivePoolFull),
+    }
+    let name = "documents/a-very-long-path-component-in-a-portable-archive/archive-entry-with-a-name-long-enough-for-a-pax-header.txt"
+    let entry = Entry { name: name, link_name: "", mode: 420, mtime: 42, entry_type: ArchiveFile, size: 7, data: data }
+    let stream = io::write_cursor(b)
+    let mut writer = tar_writer(move stream)
+    let _ = writer.append(mut p, entry)?
+    let cursor = writer.finish_tar(mut p)?
+    let mut packet = cursor.written()
+    let compressed = match compress_tar(mut p, TarZstd, packet) {
+        Ok(v) => v,
+        Err(_) => return Err(InvalidArchive),
+    }
+    let plain = match decompress_tar(mut p, TarZstd, compressed, packet.len) {
+        Ok(v) => v,
+        Err(_) => return Err(InvalidArchive),
+    }
+    assert(bytes::equal(plain, packet))
+    let stream = io::cursor(packet)
+    let mut reader = tar_reader(move stream, sample_limits())
+    let e = match reader.next_entry(mut p)? {
+        Some(v) => v,
+        None => return Err(InvalidArchive),
+    }
+    assert(e.name.eq(name) && e.mtime == 42 && e.mode == 420 && bytes::equal(e.data, data))
+    assert(match reader.next_entry(mut p)? {
+        None => true,
+        _ => false,
+    })
+    let _ = core::set(mut packet, 0, 0 as u8)
+    let stream = io::cursor(packet)
+    let mut damaged = tar_reader(move stream, sample_limits())
+    assert(match damaged.next_entry(mut p) {
+        Err(ArchiveChecksum) => true,
+        _ => false,
+    })
+    Ok(true)
+}
+
+@test
+fn tar_round_trip_and_checksum() {
+    pool p = StackPool::fixed(16000)
+    assert(match tar_checks(mut p) {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+}
+
+@test
+fn reject_unsafe_paths() {
+    pool p = StackPool::fixed(64)
+    let nul = match core::build_text(mut p, 3, |i| if i == 1 {
+        0
+    } else {
+        97
+    }) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match validate_entry_path(nul) {
+        Err(UnsafePath) => true,
+        _ => false,
+    })
+    assert(match validate_entry_path("../escape") {
+        Err(UnsafePath) => true,
+        _ => false,
+    })
+    assert(match validate_entry_path("/abs/path") {
+        Err(UnsafePath) => true,
+        _ => false,
+    })
+    assert(match validate_entry_path("a/../b") {
+        Err(UnsafePath) => true,
+        _ => false,
+    })
+    assert(match validate_entry_path("C:/file") {
+        Err(UnsafePath) => true,
+        _ => false,
+    })
+    assert(match validate_entry_path("a\\b") {
+        Err(UnsafePath) => true,
+        _ => false,
+    })
+}
+
+@sim_test
+fn extract_zip_into_new_directory() ! FS {
+    pool p = StackPool::fixed(16000)
+    let b = match sample_zip(mut p) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match extract_to_dir(mut p, Zip, b, "archive-test", sample_limits()) {
+        Ok(v) => v,
+        Err(_) => false,
+    })
+    let mut limited = sample_limits()
+    limited.max_total_bytes = 9
+    assert(match extract_to_dir(mut p, Zip, b, "archive-limited", limited) {
+        Err(ArchiveLimit) => true,
+        _ => false,
+    })
+    assert(!fs::path_exists("archive-limited"))
+    assert(match fs::read_to_str(mut p, "archive-test/sub/b") {
+        Ok(s) => s.eq("hello"),
+        Err(_) => false,
+    })
+    assert(match extract_to_dir(mut p, Zip, b, "archive-test", sample_limits()) {
+        Err(_) => true,
+        _ => false,
+    })
+}
