@@ -1,0 +1,259 @@
+// Phase 0 Rendering Spike Kernel (Spikes 0A & 0B, #194)
+// Pure, zero-effect Trout kernel emitting a canonical flat culled draw-command buffer
+// over host-owned integer columns (ABI v1, 1/64 pt units).
+pub struct SpikeState {
+    abi_version: i64,
+    viewport_w_q64: i64,
+    viewport_h_q64: i64,
+    scroll_y_q64: i64,
+    scale_q64: i64,
+    selected_idx: i64,
+    rect_count: i64,
+    text_count: i64,
+    overflows: i64,
+    frame_no: i64,
+}
+
+// Rect command layout (12 words = 96 bytes per command in `rect_cmds`):
+//   0: x_q64, 1: y_q64, 2: w_q64, 3: h_q64
+//   4: radius_q64, 5: border_w_q64
+//   6: fill_rgba (0xRRGGBBAA), 7: border_rgba (0xRRGGBBAA)
+//   8: clip_x0_q64, 9: clip_y0_q64, 10: clip_x1_q64, 11: clip_y1_q64
+//
+// Text command layout (6 words = 48 bytes per command in `text_cmds`):
+//   0: x_q64, 1: y_q64, 2: font_q64, 3: color_rgba, 4: text_id, 5: clip_y1_q64
+pub fn abi_version() -> i64
+  ens ret == 1
+{
+    1
+}
+
+fn set_word(mut col: Slice[i64], idx: i64, val: i64) {
+    if idx >= 0 && idx < col.len {
+        col[idx] = val
+    }
+}
+
+fn write_rect_cmd(mut rects: Slice[i64], slot: i64, x: i64, y: i64, w: i64, h: i64, radius: i64, border_w: i64, fill: i64, border: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64) -> i64 {
+    if slot < 0 || slot > 1000000 {
+        return 0
+    }
+    let base = slot *% 12
+    if base < 0 || base > rects.len -% 12 || rects.len < 12 {
+        return 0
+    }
+    set_word(mut rects, base, x)
+    set_word(mut rects, base +% 1, y)
+    set_word(mut rects, base +% 2, w)
+    set_word(mut rects, base +% 3, h)
+    set_word(mut rects, base +% 4, radius)
+    set_word(mut rects, base +% 5, border_w)
+    set_word(mut rects, base +% 6, fill)
+    set_word(mut rects, base +% 7, border)
+    set_word(mut rects, base +% 8, cx0)
+    set_word(mut rects, base +% 9, cy0)
+    set_word(mut rects, base +% 10, cx1)
+    set_word(mut rects, base +% 11, cy1)
+    1
+}
+
+fn write_text_cmd(mut texts: Slice[i64], slot: i64, x: i64, y: i64, font_q64: i64, color: i64, text_id: i64, clip_y1: i64) -> i64 {
+    if slot < 0 || slot > 1000000 {
+        return 0
+    }
+    let base = slot *% 6
+    if base < 0 || base > texts.len -% 6 || texts.len < 6 {
+        return 0
+    }
+    set_word(mut texts, base, x)
+    set_word(mut texts, base +% 1, y)
+    set_word(mut texts, base +% 2, font_q64)
+    set_word(mut texts, base +% 3, color)
+    set_word(mut texts, base +% 4, text_id)
+    set_word(mut texts, base +% 5, clip_y1)
+    1
+}
+
+fn row_fill(i: i64, is_sel: bool) -> i64 {
+    if is_sel {
+        0x1f3a5fff
+    } else if (i & 1) == 0 {
+        0x161b22ff
+    } else {
+        0x1c2128ff
+    }
+}
+
+fn row_border(is_sel: bool) -> i64 {
+    if is_sel {
+        0x58a6ffff
+    } else {
+        0x30363dff
+    }
+}
+
+fn pill_fill(i: i64) -> i64 {
+    let k = i & 3
+    if k == 0 {
+        0x238636ff
+    } else if k == 1 {
+        0x1f6febff
+    } else if k == 2 {
+        0xd29922ff
+    } else {
+        0x8957e5ff
+    }
+}
+
+fn grid_fill(r: i64, c: i64, is_sel: bool) -> i64 {
+    if is_sel {
+        0x1f6febff
+    } else if ((r +% c) & 1) == 0 {
+        0x161b22ff
+    } else {
+        0x0d1117ff
+    }
+}
+
+fn grid_border(is_sel: bool) -> i64 {
+    if is_sel {
+        0x79c0ffff
+    } else {
+        0x21262dff
+    }
+}
+
+fn grid_text_color(is_sel: bool) -> i64 {
+    if is_sel {
+        0xffffffff
+    } else {
+        0xc9d1d9ff
+    }
+}
+
+fn label_id(i: i64) -> i64 {
+    (i & 31) +% 1
+}
+
+fn badge_id(i: i64) -> i64 {
+    (i & 7) +% 33
+}
+
+fn bar_fill_w(i: i64) -> i64 {
+    (((i *% 37) & 63) +% 16) *% 64
+}
+
+// Scenario 1 & 3: 10,000-node virtualized list (2,000 rows x 5 nodes/row = 10,000 nodes).
+// Sweeps every row's position, culls outside [clip_y0, clip_y1], and emits ~350-450 visible rects + texts.
+pub fn step_scroll_list(mut state: SpikeState, mut rects: Slice[i64], mut texts: Slice[i64], row_count: i64) -> i64 {
+    if state.abi_version != 1 {
+        return -1
+    }
+    let mut n = row_count
+    if n < 0 {
+        n = 0
+    }
+    if n > 100000 {
+        n = 100000
+    }
+    let pad_x = 16 * 64
+    let clip_x0 = pad_x
+    let clip_y0 = 48 * 64
+    let clip_x1 = state.viewport_w_q64 -% pad_x
+    let clip_y1 = state.viewport_h_q64 -% (16 * 64)
+    let mut row_w = clip_x1 -% clip_x0
+    if row_w < 240 * 64 {
+        row_w = 240 * 64
+    }
+    let row_h = 28 * 64
+    let row_step = 32 * 64
+    let mut rc: i64 = 0
+    let mut tc: i64 = 0
+    let mut dropped: i64 = 0
+    let ok_h = write_rect_cmd(mut rects, rc, 0, 0, state.viewport_w_q64, 40 * 64, 0, 64, 0x161b22ff, 0x30363dff, 0, 0, state.viewport_w_q64, 40 * 64)
+    rc = rc +% ok_h
+    dropped = dropped +% (1 -% ok_h)
+    let ok_ht = write_text_cmd(mut texts, tc, pad_x, 12 * 64, 14 * 64, 0xf0f6fcff, 0, 40 * 64)
+    tc = tc +% ok_ht
+    dropped = dropped +% (1 -% ok_ht)
+    for i in 0..n {
+        let y = clip_y0 +% (i *% row_step) -% state.scroll_y_q64
+        let y1 = y +% row_h
+        if y1 > clip_y0 && y < clip_y1 {
+            let is_sel = i == state.selected_idx
+            let r1 = write_rect_cmd(mut rects, rc, clip_x0, y, row_w, row_h, 6 * 64, 64, row_fill(i, is_sel), row_border(is_sel), clip_x0, clip_y0, clip_x1, clip_y1)
+            rc = rc +% r1
+            dropped = dropped +% (1 -% r1)
+            let r2 = write_rect_cmd(mut rects, rc, clip_x0 +% (10 * 64), y +% (6 * 64), 16 * 64, 16 * 64, 8 * 64, 0, pill_fill(i), 0, clip_x0, clip_y0, clip_x1, clip_y1)
+            rc = rc +% r2
+            dropped = dropped +% (1 -% r2)
+            let badge_x = clip_x0 +% row_w -% (180 * 64)
+            let r3 = write_rect_cmd(mut rects, rc, badge_x, y +% (5 * 64), 68 * 64, 18 * 64, 9 * 64, 64, 0x21262dff, 0x388bfd88, clip_x0, clip_y0, clip_x1, clip_y1)
+            rc = rc +% r3
+            dropped = dropped +% (1 -% r3)
+            let bar_x = clip_x0 +% row_w -% (100 * 64)
+            let bar_w = 84 * 64
+            let fill_w = bar_fill_w(i)
+            let r4 = write_rect_cmd(mut rects, rc, bar_x, y +% (10 * 64), bar_w, 8 * 64, 4 * 64, 0, 0x0d1117ff, 0, clip_x0, clip_y0, clip_x1, clip_y1)
+            rc = rc +% r4
+            dropped = dropped +% (1 -% r4)
+            let r5 = write_rect_cmd(mut rects, rc, bar_x, y +% (10 * 64), fill_w, 8 * 64, 4 * 64, 0, 0x3fb950ff, 0, clip_x0, clip_y0, clip_x1, clip_y1)
+            rc = rc +% r5
+            dropped = dropped +% (1 -% r5)
+            let t1 = write_text_cmd(mut texts, tc, clip_x0 +% (34 * 64), y +% (7 * 64), 12 * 64, 0xe6edf3ff, label_id(i), clip_y1)
+            tc = tc +% t1
+            dropped = dropped +% (1 -% t1)
+            let t2 = write_text_cmd(mut texts, tc, badge_x +% (10 * 64), y +% (7 * 64), 11 * 64, 0x79c0ffff, badge_id(i), clip_y1)
+            tc = tc +% t2
+            dropped = dropped +% (1 -% t2)
+        }
+    }
+    state.rect_count = rc
+    state.text_count = tc
+    state.overflows = dropped
+    state.frame_no = state.frame_no +% 1
+    rc +% tc
+}
+
+// Scenario 2: Dense grid (e.g. 50 rows x 40 cols = 2,000 simultaneously visible cells).
+pub fn step_dense_grid(mut state: SpikeState, mut rects: Slice[i64], mut texts: Slice[i64], rows: i64, cols: i64, cell_w_q64: i64, cell_h_q64: i64) -> i64 {
+    if state.abi_version != 1 {
+        return -1
+    }
+    let mut r_lim = rows
+    let mut c_lim = cols
+    if r_lim < 0 {
+        r_lim = 0
+    }
+    if r_lim > 200 {
+        r_lim = 200
+    }
+    if c_lim < 0 {
+        c_lim = 0
+    }
+    if c_lim > 200 {
+        c_lim = 200
+    }
+    let mut rc: i64 = 0
+    let mut tc: i64 = 0
+    let mut dropped: i64 = 0
+    for r in 0..r_lim {
+        let y = r *% cell_h_q64
+        for c in 0..c_lim {
+            let x = c *% cell_w_q64
+            let idx = (r *% c_lim) +% c
+            let is_sel = idx == state.selected_idx
+            let rk = write_rect_cmd(mut rects, rc, x +% 64, y +% 64, cell_w_q64 -% (2 * 64), cell_h_q64 -% (2 * 64), 2 * 64, 64, grid_fill(r, c, is_sel), grid_border(is_sel), 0, 0, state.viewport_w_q64, state.viewport_h_q64)
+            rc = rc +% rk
+            dropped = dropped +% (1 -% rk)
+            let tk = write_text_cmd(mut texts, tc, x +% (4 * 64), y +% (3 * 64), 10 * 64, grid_text_color(is_sel), label_id(idx), state.viewport_h_q64)
+            tc = tc +% tk
+            dropped = dropped +% (1 -% tk)
+        }
+    }
+    state.rect_count = rc
+    state.text_count = tc
+    state.overflows = dropped
+    state.frame_no = state.frame_no +% 1
+    rc +% tc
+}
