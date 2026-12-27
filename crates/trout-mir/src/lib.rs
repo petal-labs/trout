@@ -82,6 +82,9 @@ pub enum MirBinOp {
     BitXor,
     Rotl,
     Rotr,
+    /// 32-bit rotate of the low 32 bits of `lhs` by `rhs & 31`, zero-extended.
+    Rotl32,
+    Rotr32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

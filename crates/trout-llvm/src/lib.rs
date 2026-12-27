@@ -139,6 +139,7 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     }
     let (mut has_clz, mut has_ctz, mut has_popcnt, mut has_bswap, mut has_rotl, mut has_rotr) =
         (false, false, false, false, false, false);
+    let (mut has_rotl32, mut has_rotr32) = (false, false);
     for mfn in &mir.functions {
         for blk in &mfn.blocks {
             for stmt in &blk.stmts {
@@ -155,6 +156,14 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
                     MirStmt::BinOp {
                         op: MirBinOp::Rotr, ..
                     } => has_rotr = true,
+                    MirStmt::BinOp {
+                        op: MirBinOp::Rotl32,
+                        ..
+                    } => has_rotl32 = true,
+                    MirStmt::BinOp {
+                        op: MirBinOp::Rotr32,
+                        ..
+                    } => has_rotr32 = true,
                     _ => {}
                 }
             }
@@ -177,6 +186,12 @@ pub fn emit_llvm_ir_for_target(mir: &MirModule, target: TargetProfile) -> String
     }
     if has_rotr {
         let _ = writeln!(out, "declare i64 @llvm.fshr.i64(i64, i64, i64)");
+    }
+    if has_rotl32 {
+        let _ = writeln!(out, "declare i32 @llvm.fshl.i32(i32, i32, i32)");
+    }
+    if has_rotr32 {
+        let _ = writeln!(out, "declare i32 @llvm.fshr.i32(i32, i32, i32)");
     }
     let _ = writeln!(out);
 
@@ -407,6 +422,23 @@ fn emit_fn(
                                 "  {res} = call i64 @llvm.fshr.i64(i64 {l}, i64 {l}, i64 {r})"
                             );
                         }
+                        MirBinOp::Rotl32 | MirBinOp::Rotr32 => {
+                            let intrinsic = if matches!(op, MirBinOp::Rotl32) {
+                                "fshl"
+                            } else {
+                                "fshr"
+                            };
+                            let l32 = next_tmp();
+                            let r32 = next_tmp();
+                            let rot = next_tmp();
+                            let _ = writeln!(out, "  {l32} = trunc i64 {l} to i32");
+                            let _ = writeln!(out, "  {r32} = trunc i64 {r} to i32");
+                            let _ = writeln!(
+                                out,
+                                "  {rot} = call i32 @llvm.{intrinsic}.i32(i32 {l32}, i32 {l32}, i32 {r32})"
+                            );
+                            let _ = writeln!(out, "  {res} = zext i32 {rot} to i64");
+                        }
                         _ => {
                             let inst = match op {
                                 MirBinOp::Add => format!("add{nsw_flag}"),
@@ -422,7 +454,10 @@ fn emit_fn(
                                 MirBinOp::BitAnd => "and".to_string(),
                                 MirBinOp::BitOr => "or".to_string(),
                                 MirBinOp::BitXor => "xor".to_string(),
-                                MirBinOp::Rotl | MirBinOp::Rotr => unreachable!(),
+                                MirBinOp::Rotl
+                                | MirBinOp::Rotr
+                                | MirBinOp::Rotl32
+                                | MirBinOp::Rotr32 => unreachable!(),
                             };
                             let _ = writeln!(out, "  {res} = {inst} i64 {l}, {r}");
                         }

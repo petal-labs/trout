@@ -356,6 +356,16 @@ fn lower_fn_to_clif(
                         MirBinOp::BitXor => builder.ins().bxor(l, r),
                         MirBinOp::Rotl => builder.ins().rotl(l, r),
                         MirBinOp::Rotr => builder.ins().rotr(l, r),
+                        MirBinOp::Rotl32 | MirBinOp::Rotr32 => {
+                            let l32 = builder.ins().ireduce(types::I32, l);
+                            let r32 = builder.ins().ireduce(types::I32, r);
+                            let rot = if matches!(op, MirBinOp::Rotl32) {
+                                builder.ins().rotl(l32, r32)
+                            } else {
+                                builder.ins().rotr(l32, r32)
+                            };
+                            builder.ins().uextend(types::I64, rot)
+                        }
                     };
                     builder.def_var(vars[dst], res);
                 }

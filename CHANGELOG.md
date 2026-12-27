@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- 32-bit `rotate_left`/`rotate_right` now compile to native 32-bit rotates (`llvm.fshl.i32`/`fshr.i32`, Cranelift `rotl`/`rotr`) instead of 64-bit shift-and-mask sequences, speeding up SHA-256, XXH32 and similar hashing. (#168)
 - Index bounds checks now compile to a single unsigned comparison and trap branch, and pool allocation keeps pointer provenance (`getelementptr inbounds`) instead of integer round-trips; behaviour and trap codes are unchanged. (#151)
 - `benchmarks/run.py --compare` now warns when the two reports measured RSS differently (for example a report from before the C launcher), since their memory and timing columns are not comparable. (#181)
 - Added the native Linux ARM64 target (`aarch64-unknown-linux-gnu`): `trout build --bin`, `trout run` and `trout test` work on aarch64 Linux hosts with both backends, using the same LP64 / IEEE-754 arithmetic profile as the other 64-bit targets, and `ci/package-linux-sysroot.sh` now takes an optional target triple. (#182)

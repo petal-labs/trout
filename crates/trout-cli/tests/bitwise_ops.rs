@@ -356,6 +356,144 @@ fn main() -> i64 {
 }
 
 #[test]
+fn rotate_32_matches_rust_semantics_across_mir_cranelift_and_llvm() {
+    let src = r#"fn show_u(x: u32) -> i64 ! IO {
+    println(x.rotate_left(0) as i64)
+    println(x.rotate_right(0) as i64)
+    println(x.rotate_left(1) as i64)
+    println(x.rotate_right(1) as i64)
+    println(x.rotate_left(31) as i64)
+    println(x.rotate_right(31) as i64)
+    println(x.rotate_left(32) as i64)
+    println(x.rotate_right(32) as i64)
+    println(x.rotate_left(33) as i64)
+    println(x.rotate_right(33) as i64)
+    0
+}
+
+fn show_i(x: i32) -> i64 ! IO {
+    println(x.rotate_left(0) as i64)
+    println(x.rotate_right(0) as i64)
+    println(x.rotate_left(1) as i64)
+    println(x.rotate_right(1) as i64)
+    println(x.rotate_left(31) as i64)
+    println(x.rotate_right(31) as i64)
+    println(x.rotate_left(32) as i64)
+    println(x.rotate_right(32) as i64)
+    println(x.rotate_left(33) as i64)
+    println(x.rotate_right(33) as i64)
+    0
+}
+
+fn main() -> i64 ! IO {
+    show_u(2147483649)
+    show_u(3735928559)
+    show_i(0 - 2)
+    show_i(-2147483648)
+    show_i(305419896)
+    0
+}
+"#;
+    let expected: Vec<&str> = vec![
+        "2147483649",
+        "2147483649",
+        "3",
+        "3221225472",
+        "3221225472",
+        "3",
+        "2147483649",
+        "2147483649",
+        "3",
+        "3221225472",
+        "3735928559",
+        "3735928559",
+        "3176889823",
+        "4015447927",
+        "4015447927",
+        "3176889823",
+        "3735928559",
+        "3735928559",
+        "3176889823",
+        "4015447927",
+        "-2",
+        "-2",
+        "-3",
+        "2147483647",
+        "2147483647",
+        "-3",
+        "-2",
+        "-2",
+        "-3",
+        "2147483647",
+        "-2147483648",
+        "-2147483648",
+        "1",
+        "1073741824",
+        "1073741824",
+        "1",
+        "-2147483648",
+        "-2147483648",
+        "1",
+        "1073741824",
+        "305419896",
+        "305419896",
+        "610839792",
+        "152709948",
+        "152709948",
+        "610839792",
+        "305419896",
+        "305419896",
+        "610839792",
+        "152709948",
+    ];
+    let expected = expected.join("\n") + "\n";
+    let scratch = NativeScratch::create().unwrap();
+    let file = scratch.join("rotate32.tr");
+    fs::write(&file, src).unwrap();
+    for args in [
+        &["run", "--backend", "cranelift"][..],
+        &["run", "--release"][..],
+    ] {
+        let out = trout(args, &file);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            expected,
+            "mismatch on {args:?}"
+        );
+    }
+}
+
+#[test]
+fn rotate_32_emits_native_i32_funnel_shifts_in_llvm_ir() {
+    let src = r#"fn mix(a: u32, b: i32) -> i64 {
+    (a.rotate_left(7) as i64) + (a.rotate_right(11) as i64)
+        + (b.rotate_left(5) as i64) + (b.rotate_right(9) as i64)
+}
+
+fn main() -> i64 {
+    mix(12345, 67890)
+}
+"#;
+    let ast = parse_source(src).unwrap();
+    let checked = check_workspace(std::slice::from_ref(&ast), &[], CheckOptions::default());
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mir = lower_to_mir("rot32_ir", &[ast], &Default::default()).unwrap();
+    let ir = emit_llvm_ir_for_target(&mir, TargetProfile::WASM32_UNKNOWN);
+    for needle in ["@llvm.fshl.i32", "@llvm.fshr.i32"] {
+        assert!(ir.contains(needle), "missing `{needle}` in IR:\n{ir}");
+    }
+    assert!(
+        !ir.contains("@llvm.fshl.i64") && !ir.contains("@llvm.fshr.i64"),
+        "32-bit rotates must not use 64-bit funnel shifts:\n{ir}"
+    );
+}
+
+#[test]
 fn bitwise_ops_reject_non_integer_operands_and_bad_arities() {
     for bad in [
         "fn f() -> bool { ~true }",
