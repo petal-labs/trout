@@ -22,6 +22,7 @@ Reproducible performance, binary size, peak RSS, and compile-latency benchmarks 
 ### Idiomatic Standard Library Workloads
 - `sort_i64` — stdlib sort on `500,000` pseudo-random `i64` values × 3 rounds
 - `hashmap_i64` — stdlib HashMap `100,000` inserts + `200,000` lookups × 3 rounds
+- `hashmap_rand_i64` — stdlib HashMap `100,000` inserts of full-entropy keys + `200,000` random lookups alternating hits and misses × 3 rounds
 - `crc32_4mb` — stdlib CRC-32 IEEE over 4 MiB × 8 rounds (32 MiB)
 - `sha256_4mb` — stdlib SHA-256 over 2 MiB × 4 rounds (8 MiB), testing both pure-Trout `std::hash::sha256` and runtime-backed `std::crypto::sha256` (`sha256_rt_4mb.tr`)
 - `json_parse` — single-pass parsing of `40,000` structured NDJSON records

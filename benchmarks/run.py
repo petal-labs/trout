@@ -45,6 +45,7 @@ COMPUTE_BENCHMARKS = [
 STDLIB_BENCHMARKS = [
     "sort_i64",
     "hashmap_i64",
+    "hashmap_rand_i64",
     "crc32_4mb",
     "sha256_4mb",
     "json_parse",
