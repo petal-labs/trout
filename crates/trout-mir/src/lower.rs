@@ -1065,6 +1065,7 @@ pub fn lower_general_functions(
         )
         .map_err(|e| err(format!("{}: {}", tmpl.qname, e.message)))?;
         let mut mfn = mfn;
+        // Monomorphized instances are never exported: C callers cannot name them.
         mfn.exported = mfn.export_name == "trout_main"
             || (tmpl.exported && key.type_args.is_empty() && key.closure_bindings.is_empty());
         if tmpl.decl.sig.effects.iter().any(|e| {

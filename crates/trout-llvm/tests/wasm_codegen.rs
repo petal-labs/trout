@@ -216,10 +216,8 @@ define i64 @mul_hi(i64 %a_lo, i64 %a_hi, i64 %b_lo, i64 %b_hi) "wasm-export-name
             0x123456789ABCDEF0FEDCBA9876543210n];
         let seed = 0x9E3779B97F4A7C15n;
         const next = () => { seed = (seed * 6364136223846793005n + 1442695040888963407n) & M64; return seed; };
-        const values = edge.slice();
-        for (let i = 0; i < 200; i++) values.push((next() << 64n | next()) & M128);
         let checked = 0;
-        for (const a of values) for (const b of (i => values.filter((_, j) => j % 7 === i % 7))(checked % 7)) {
+        const check = (a, b) => {
             const want = (a * b) & M128;
             const args = [a & M64, a >> 64n, b & M64, b >> 64n].map(x => BigInt.asIntN(64, x));
             const lo = BigInt.asUintN(64, mul_lo(...args));
@@ -229,8 +227,18 @@ define i64 @mul_hi(i64 %a_lo, i64 %a_hi, i64 %b_lo, i64 %b_hi) "wasm-export-name
                 process.exit(1);
             }
             checked++;
-        }
-        if (checked < 1000) { console.error('too few cases'); process.exit(1); }
+        };
+        // Every pair of edge values, including 0xFFFFFFFFFFFFFFFF^2, (2^128-1)^2 and 2^127 * 2.
+        for (const a of edge) for (const b of edge) check(a, b);
+        const edgeCases = checked;
+        if (edgeCases !== edge.length * edge.length) { console.error('edge loop incomplete'); process.exit(1); }
+        // Pseudo-random sample: each `a` meets the values whose index is congruent to its own mod 7.
+        const values = edge.slice();
+        for (let i = 0; i < 200; i++) values.push((next() << 64n | next()) & M128);
+        values.forEach((a, ai) => {
+            for (let j = ai % 7; j < values.length; j += 7) check(a, values[j]);
+        });
+        if (checked < edgeCases + 1000) { console.error('too few cases'); process.exit(1); }
     "#;
     let out = Command::new("node")
         .current_dir(&*dir)
