@@ -1,0 +1,182 @@
+use std::clock
+
+pub struct TokenBucket {
+    limit: i64,
+    period_ms: i64,
+    tokens: i64,
+    anchor: i64,
+}
+
+// A full bucket at construction. One token is restored every period_ms.
+pub fn token_bucket(capacity: i64, period_ms: i64) -> Option[TokenBucket] ! Clock {
+    if capacity <= 0 || period_ms <= 0 {
+        return None
+    }
+    Some(TokenBucket { limit: capacity, period_ms: period_ms, tokens: capacity, anchor: clock::now_ms() })
+}
+
+impl TokenBucket {
+    fn refill(mut self, now: i64) {
+        if now < self.anchor || self.anchor < 0 {
+            self.anchor = now
+            return
+        }
+        if self.tokens == self.limit {
+            self.anchor = now
+            return
+        }
+        let elapsed = now - self.anchor
+        let n = elapsed / self.period_ms
+        if n >= self.limit - self.tokens {
+            self.tokens = self.limit
+            self.anchor = now
+        } else {
+            self.tokens += n
+            self.anchor += n * self.period_ms
+        }
+    }
+
+    pub fn tokens_available(mut self) -> i64 ! Clock {
+        self.refill(clock::now_ms())
+        self.tokens
+    }
+
+    pub fn allow(mut self) -> bool ! Clock {
+        if self.tokens_available() == 0 {
+            return false
+        }
+        self.tokens -= 1
+        true
+    }
+
+    pub fn acquire(mut self) -> bool ! Async, Clock {
+        while true {
+            if self.allow() {
+                return true
+            }
+            let now = clock::now_ms()
+            let elapsed = if now >= self.anchor && self.anchor >= 0 {
+                now - self.anchor
+            } else {
+                0
+            }
+            if elapsed < self.period_ms && !clock::sleep_ms(self.period_ms - elapsed).await {
+                return false
+            }
+        }
+        false
+    }
+}
+
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+pub struct CircuitBreaker {
+    threshold: i64,
+    cooldown_ms: i64,
+    failures: i64,
+    opened: i64,
+    state: CircuitState,
+}
+
+pub fn circuit_breaker(threshold: i64, cooldown_ms: i64) -> Option[CircuitBreaker] {
+    if threshold < 1 || cooldown_ms < 0 {
+        return None
+    }
+    Some(CircuitBreaker { threshold: threshold, cooldown_ms: cooldown_ms, failures: 0, opened: 0, state: Closed })
+}
+
+impl CircuitBreaker {
+    pub fn state(self) -> CircuitState {
+        self.state
+    }
+
+    pub fn allow(mut self) -> bool ! Clock {
+        match self.state {
+            Closed => true,
+            HalfOpen => false,
+            Open => {
+                let now = clock::now_ms()
+                if self.opened >= 0 && now >= self.opened && now - self.opened >= self.cooldown_ms {
+                    self.state = HalfOpen
+                    true
+                } else {
+                    false
+                }
+            },
+        }
+    }
+
+    pub fn success(mut self) {
+        match self.state {
+            Open => return,
+            _ => {
+            },
+        }
+        self.failures = 0
+        self.state = Closed
+    }
+
+    pub fn failure(mut self) ! Clock {
+        match self.state {
+            Open => return,
+            Closed => {
+                self.failures += 1
+                if self.failures < self.threshold {
+                    return
+                }
+            },
+            HalfOpen => {
+            },
+        }
+        self.opened = clock::now_ms()
+        self.state = Open
+    }
+}
+
+@sim_test
+fn refill_and_probe() ! Async, Clock {
+    let mut bucket = match token_bucket(2, 10) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(bucket.allow() && bucket.allow() && !bucket.allow())
+    assert(clock::sleep_ms(6).await)
+    let t = clock::now_ms()
+    assert(bucket.acquire().await)
+    assert_eq(clock::now_ms() - t, 4)
+    assert_eq(bucket.tokens_available(), 0)
+    assert(clock::sleep_ms(35).await)
+    assert_eq(bucket.tokens_available(), 2)
+    let mut b = match circuit_breaker(2, 8) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    b.failure()
+    assert(b.allow())
+    b.failure()
+    assert(!b.allow())
+    assert(clock::sleep_ms(8).await)
+    assert(b.allow() && !b.allow())
+    assert(match b.state() {
+        HalfOpen => true,
+        _ => false,
+    })
+    b.failure()
+    assert(!b.allow())
+    assert(clock::sleep_ms(8).await && b.allow())
+    b.success()
+    assert(match b.state() {
+        Closed => true,
+        _ => false,
+    })
+}
