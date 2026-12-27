@@ -56,9 +56,6 @@ pub struct KernelError {
 pub struct CheckedCertificate {
     pub cert_hash: String,
     pub step_count: usize,
-    pub assumption_count: usize,
-    /// Every `assume` formula, in certificate order.
-    pub assumptions: Vec<SExpr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -602,10 +599,16 @@ impl Rat {
 /// Every `assume` formula, `step` clause and `:args` term is first checked to be
 /// well-sorted under `sig` (see [`crate::sorts`]); only then does any rule checker run.
 ///
-/// The kernel accepts exactly what the built-in Tier 0 prover emits:
+/// The kernel accepts only these commands, rules and shapes:
 /// - Commands: `assume` and `step`.
-/// - Rules: `refl`, `resolution` (with or without `:args` pivots), `la_generic` (exact rational
-///   Farkas combination, in premise form and in Alethe clause tautology form) and `bounds_elim`.
+/// - Rules:
+///   - `refl`;
+///   - `resolution`: exactly two premises, an implicit complementary pivot and no non-empty
+///     `:args`; the conclusion must contain every unresolved literal;
+///   - `la_generic`: at least one premise and one exact rational weight per premise, deriving
+///     the empty clause; a premise with weight zero is ignored;
+///   - `bounds_elim`.
+/// - The empty clause may be written `(cl)`, `(cl false)` or `false`.
 ///
 /// Any `hole`, `trust`, `trust_f`, `oracle`, `sorry`, `admit`, or other rule is
 /// strictly rejected.
@@ -623,8 +626,6 @@ pub fn check_alethe_proof(
     }
 
     let mut env: BTreeMap<String, SExpr> = BTreeMap::new();
-    let mut assumption_count = 0usize;
-    let mut assumptions: Vec<SExpr> = Vec::new();
     let mut step_count = 0usize;
     let mut derived_false = false;
 
@@ -652,9 +653,7 @@ pub fn check_alethe_proof(
                     .to_string();
                 let formula = items[2].clone();
                 check_clause_sorts(&formula, sig)?;
-                assumptions.push(formula.clone());
                 env.insert(id, formula);
-                assumption_count += 1;
             }
             "step" => {
                 if items.len() < 5 {
@@ -764,8 +763,6 @@ pub fn check_alethe_proof(
     Ok(CheckedCertificate {
         cert_hash: sha256_prefixed(canonical_all.as_bytes()),
         step_count,
-        assumption_count,
-        assumptions,
     })
 }
 
@@ -799,10 +796,6 @@ pub(crate) fn clause_literals(expr: &SExpr) -> Vec<SExpr> {
         return xs[1..].to_vec();
     }
     vec![expr.clone()]
-}
-
-fn make_not(e: &SExpr) -> SExpr {
-    SExpr::List(vec![SExpr::Atom("not".into()), e.clone()])
 }
 
 fn is_negation_of(neg: &SExpr, pos: &SExpr) -> bool {
@@ -847,70 +840,42 @@ fn verify_rule(
     }
 }
 
-/// Multi-premise propositional resolution (`resolution`).
-/// Supports both explicit Alethe `:args (pivot polarity ...)` and implicit binary/chain pivoting.
+/// Binary propositional resolution (`resolution`): exactly two premises, no `:args`.
+/// The pivot is the first complementary literal pair found between the two premises.
+/// The conclusion may be a superset of the resolvent (weakening).
 fn verify_resolution(
     clause: &SExpr,
     premises: &[&SExpr],
     args: &[SExpr],
 ) -> Result<(), KernelError> {
-    if premises.len() < 2 {
-        return Err(invalid("`resolution` requires at least 2 premises"));
+    if premises.len() != 2 {
+        return Err(invalid("`resolution` requires exactly 2 premises"));
+    }
+    if !args.is_empty() {
+        return Err(invalid("`resolution` takes no `:args`"));
     }
 
     let mut acc = clause_literals(premises[0]);
-    let has_explicit_pivots = !args.is_empty() && args.len() == (premises.len() - 1) * 2;
-
-    for (step_idx, prem) in premises[1..].iter().enumerate() {
-        let p_lits = clause_literals(prem);
-        if has_explicit_pivots {
-            let pivot = &args[step_idx * 2];
-            let pol = args[step_idx * 2 + 1].as_atom().unwrap_or("");
-            let (in_acc, in_prem) = if pol == "true" {
-                (pivot.clone(), make_not(pivot))
-            } else if pol == "false" {
-                (make_not(pivot), pivot.clone())
-            } else {
-                return Err(invalid(
-                    "`resolution` pivot polarity must be `true` or `false`",
-                ));
-            };
-
-            let acc_pos = acc.iter().position(|l| l == &in_acc);
-            let prem_pos = p_lits.iter().position(|l| l == &in_prem);
-            if let (Some(_), Some(_)) = (acc_pos, prem_pos) {
-                acc.retain(|l| l != &in_acc);
-                for l in p_lits {
-                    if l != in_prem && !acc.contains(&l) {
-                        acc.push(l);
-                    }
-                }
-            } else {
-                return Err(invalid("`resolution` explicit pivot not found in clauses"));
+    let p_lits = clause_literals(premises[1]);
+    let mut found: Option<(SExpr, SExpr)> = None;
+    for a in &acc {
+        for b in &p_lits {
+            if is_complementary(a, b) {
+                found = Some((a.clone(), b.clone()));
+                break;
             }
-        } else {
-            // Implicit complementary literal pivot search
-            let mut found: Option<(SExpr, SExpr)> = None;
-            for a in &acc {
-                for b in &p_lits {
-                    if is_complementary(a, b) {
-                        found = Some((a.clone(), b.clone()));
-                        break;
-                    }
-                }
-                if found.is_some() {
-                    break;
-                }
-            }
-            let Some((la, lb)) = found else {
-                return Err(invalid("`resolution` premises have no complementary pivot"));
-            };
-            acc.retain(|l| l != &la);
-            for l in p_lits {
-                if l != lb && !acc.contains(&l) {
-                    acc.push(l);
-                }
-            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((la, lb)) = found else {
+        return Err(invalid("`resolution` premises have no complementary pivot"));
+    };
+    acc.retain(|l| l != &la);
+    for l in p_lits {
+        if l != lb && !acc.contains(&l) {
+            acc.push(l);
         }
     }
 
@@ -942,46 +907,28 @@ enum IneqKind {
     Eq,
 }
 
-/// Verifies an exact rational Farkas linear-arithmetic contradiction (`la_generic`):
-/// - Premise form (`!premises.is_empty()`): premises are contradictory inequalities, derives `(cl)`.
-/// - Alethe clause tautology form (`premises.is_empty()`): `(cl L1 ... Lk)` with `:args (w1 ... wk)`
-///   proves the disjunction by showing `(!L1) /\ ... /\ (!Lk)` has a sound Farkas contradiction.
+/// Verifies an exact rational Farkas linear-arithmetic contradiction (`la_generic`): the premises
+/// are contradictory inequalities, `:args` holds one exact rational weight per premise, and the
+/// step derives `(cl)`.
 fn verify_la_generic(
     clause: &SExpr,
     premises: &[&SExpr],
     args: &[SExpr],
     sig: &Signature,
 ) -> Result<(), KernelError> {
-    let target_ineqs: Vec<SExpr> = if !premises.is_empty() {
-        if !is_false_clause(clause) {
-            return Err(invalid(
-                "`la_generic` with premises must derive `false` / `(cl)`",
-            ));
-        }
-        premises.iter().map(|p| unwrap_cl(p).clone()).collect()
-    } else {
-        // Clause tautology form: negate every literal in `(cl L1 ... Lk)`
-        clause_literals(clause)
-            .into_iter()
-            .map(|lit| negate_for_farkas(&lit))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-
-    if target_ineqs.is_empty() {
-        return Err(invalid("`la_generic` requires at least one inequality"));
+    if premises.is_empty() {
+        return Err(invalid("`la_generic` requires at least one premise"));
     }
-
-    // If `:args` is omitted, default weights to 1;
-    // otherwise length must match exactly.
-    let weights: Vec<Rat> = if args.is_empty() {
-        vec![Rat::from_int(1); target_ineqs.len()]
-    } else if args.len() == target_ineqs.len() {
-        args.iter().map(parse_rat).collect::<Result<Vec<_>, _>>()?
-    } else {
+    if !is_false_clause(clause) {
+        return Err(invalid("`la_generic` must derive `false` / `(cl)`"));
+    }
+    if args.len() != premises.len() {
         return Err(invalid(
-            "`la_generic` weight count must match inequality count",
+            "`la_generic` requires one weight per premise in `:args`",
         ));
-    };
+    }
+    let target_ineqs: Vec<SExpr> = premises.iter().map(|p| unwrap_cl(p).clone()).collect();
+    let weights: Vec<Rat> = args.iter().map(parse_rat).collect::<Result<Vec<_>, _>>()?;
 
     // Check exact Farkas combination; try normal Eq sign first, then negated Eq sign (since `(-w)*0 == 0`).
     try_farkas_combination(&target_ineqs, &weights, false, sig)
@@ -1056,38 +1003,6 @@ fn try_farkas_combination(
             if strict { "<" } else { "<=" }
         )))
     }
-}
-
-/// Negates an Alethe clause literal `L` into its contradictory relation `!L`.
-fn negate_for_farkas(lit: &SExpr) -> Result<SExpr, KernelError> {
-    if let SExpr::List(xs) = lit
-        && xs.len() == 2
-        && xs[0].as_atom() == Some("not")
-    {
-        return Ok(xs[1].clone());
-    }
-    let SExpr::List(xs) = lit else {
-        return Err(invalid("`la_generic` literal must be a relation"));
-    };
-    if xs.len() != 3 {
-        return Err(invalid("`la_generic` literal must be `(op lhs rhs)`"));
-    }
-    let neg_op = match xs[0].as_atom() {
-        Some("<=") => ">",
-        Some("<") => ">=",
-        Some(">=") => "<",
-        Some(">") => "<=",
-        other => {
-            return Err(invalid(&format!(
-                "`la_generic` cannot negate operator `{other:?}`"
-            )));
-        }
-    };
-    Ok(SExpr::List(vec![
-        SExpr::Atom(neg_op.into()),
-        xs[1].clone(),
-        xs[2].clone(),
-    ]))
 }
 
 /// Parses `(op lhs rhs)` into `(IneqKind, vars, const_lhs)` where `lhs - rhs = vars + const_lhs`.

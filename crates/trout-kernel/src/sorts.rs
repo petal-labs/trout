@@ -146,16 +146,8 @@ pub(crate) fn check_clause_sorts(clause: &SExpr, sig: &Signature) -> Result<(), 
     Ok(())
 }
 
-/// Requires a step's `:args` entry to be a well-sorted term of any sort, or a string
-/// literal (no rule checker reads it).
+/// Requires a step's `:args` entry to be a well-sorted term of any sort.
 pub(crate) fn check_arg_sorts(arg: &SExpr, sig: &Signature) -> Result<(), KernelError> {
-    if let SExpr::Atom(s) = arg
-        && s.len() >= 2
-        && s.starts_with('"')
-        && s.ends_with('"')
-    {
-        return Ok(());
-    }
     sort_of(arg, sig).map(|_| ())
 }
 
