@@ -334,15 +334,26 @@ For individual offsets, `m.get(i)` returns `Option[u8]`. The reader callback is 
 
 `net::interfaces(mut p)` returns each interface's name, numeric index, and typed IP addresses. The index can serve as the scope ID for link-local IPv6. UDP sockets support IPv4 and IPv6 group membership, multicast loopback, outgoing interface selection, IPv4 TTL, and IPv6 hop limit. The virtual network supplies a loopback interface and delivers multicast to matching members.
 
+## URLs and HTTP/1.1
+
+| Module | Operations and conventions |
+| --- | --- |
+| `std::url` | Pure-Trout RFC 3986 URI parser, resolver, formatter, percent-codec, and `application/x-www-form-urlencoded` query helper using caller-owned pools (`@p ! Alloc(p)`). `parse(mut p, input)` and `parse_reference(mut p, input)` extract `scheme`, `userinfo`, typed `Host` (`Ipv4(net::Ipv4Addr)`, `Ipv6(net::Ipv6Addr)`, `RegName(Str)`), `port`, `path`, `query`, and `fragment`. `remove_dot_segments(mut p, path)`, `join(mut p, base, reference)`, and `format(mut p, u)` implement RFC 3986 §5.2–§5.4 resolution and recomposition. Strict `percent_encode` / `percent_encode_bytes` and `percent_decode` / `percent_decode_bytes` reject malformed `%` escapes (`InvalidPercentEncoding`) and invalid UTF-8 (`InvalidUtf8`). `query_pairs`, `query_get`, and `form_encode` parse and serialize `application/x-www-form-urlencoded` pairs. `Url` also exposes `default_port`, `effective_port`, `username`, `password`, `host_str`, `host_header`, `request_target`, `format`, `join`, `query_pairs`, `query_get`, and `eq`. |
+| `std::http` | Pure-Trout HTTP/1.1 client, server, and hardened RFC 9110 / RFC 9112 codec using caller-owned pools (`@p ! Alloc(p)`), explicit effects, and bounded `Limits` (`max_headers`, `max_header_bytes`, `max_line_bytes`, `max_body_bytes`). Provides typed `Method`, `StatusCode`, case-insensitive `Headers`, `Request`, `Response`, `BodyFraming`, reusable `ConnBuf @p`, and incremental `BodyReader`. The wire parser and serializer (`parse_request_head`, `parse_response_head`, `parse_request`, `parse_response`, `decode_chunked_body`, `serialize_chunked_body`, `serialize_request_head`, `serialize_request`, `serialize_response`) reject CRLF/NUL header injection (`HeaderInjection`), ambiguous `Content-Length` + `Transfer-Encoding` combinations and conflicting `Content-Length` values (`ConflictingFraming`), invalid chunked framing, and oversized headers or bodies. `decode_content_encoding` / `encode_content_encoding` and `Request`/`Response` `.decoded_body` / `.encode_body` integrate `std::compress` for `gzip`, `deflate`, `zstd`, and `br` with strict output bounds. |
+
+For HTTP/1.1 and HTTPS clients, `http::request`, `http::get`, `http::post`, and `http::Client` support `http://` over `std::net` and `https://` over `std::tls` (`SystemRoots`, `CustomRoot`, or `Mutual` mTLS), async DNS via `net::resolve`, configurable connect/request timeouts, bounded redirects (`max_redirects`, dropping body/content headers on 303 and POST 301/302, stripping `Authorization`/`Cookie` cross-origin), and optional automatic response decompression (`auto_decompress`). Minimal-effect helpers `request_plain` / `get_plain` / `post_plain` require only `! Async, Net, Clock, Alloc(p)` (ideal for deterministic `@sim_test` loopback with `net::sim_dns_set`), and `request_with_root` omits `! FS, Env` when using explicit DER/PEM trust roots. Persistent keep-alive and streaming request/response bodies use `write_request_head_{tcp,tls}`, `write_body_chunk_{tcp,tls}`, `finish_chunked_{tcp,tls}`, `read_response_head_{tcp,tls}`, `read_body_chunk_{tcp,tls}`, and `send_request_{tcp,tls}`.
+
+For servers, implement `http::Handler` and drive accepted connections with `serve_conn`, `serve_tls_conn`, or `http::Server` (`serve_tcp_once`, `serve_tcp`, `serve_tls_once`, `serve_tls`) over `net::TcpListener` or `tls::TlsListener`. The server supports persistent keep-alive connections (`max_requests_per_conn`, `keep_alive_timeout_ms`), per-request read/write deadlines, graceful shutdown via `channel::Channel[bool]`, and structured HTTP error responses (`400`, `408`, `413`, `431`, `501`). [URL API](../std/url.tr) · [HTTP API](../std/http.tr) · [Integration & simulation tests](../crates/trout-cli/tests/std_url_http.rs)
+
 ## Verification
 
-Strict verification covers all 40 shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
+Strict verification covers all shipped modules. The regression test in `crates/trout-verify/tests/stdlib.rs` links the same source tree and enforces minimum counts.
 
 | Measurement | Before the contract sweep | Current |
 | --- | ---: | ---: |
-| Symbols with proven obligations | 34 | 76 |
-| Symbols with zero obligations | 461 | 1588 |
-| Proven obligations | 71 | 229 |
+| Symbols with proven obligations | 34 | 86 |
+| Symbols with zero obligations | 461 | 1961 |
+| Proven obligations | 71 | 239 |
 | Unknown / refuted obligations | 0 / 0 | 0 / 0 |
 
 For example, `slice::find` proves that a successful index is in bounds and contains the key. `bytes::compare` proves its result is in `[-1, 1]` and a zero result implies equal lengths. `clock::difference` proves the nonnegative millisecond count stored by `saturating_sub`. The JSON container length accessors similarly wrap the proven scalar from `count_entries` in `Some`.

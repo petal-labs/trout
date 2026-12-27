@@ -1,0 +1,3977 @@
+use std::bytes
+
+use std::channel
+
+use std::clock
+
+use std::compress
+
+use std::fmt
+
+use std::net
+
+use std::str
+
+use std::tls
+
+use std::url
+
+/// Errors produced by HTTP/1.1 parsing, serialization, framing, client, and server operations.
+pub enum HttpError {
+    InvalidUrl(url::UrlError),
+    UnsupportedScheme,
+    InvalidMethod,
+    InvalidTarget,
+    InvalidVersion,
+    InvalidStatus,
+    InvalidHeaderName,
+    InvalidHeaderValue,
+    HeaderInjection,
+    MissingHostHeader,
+    MultipleHostHeaders,
+    ConflictingFraming,
+    InvalidContentLength,
+    InvalidChunkedEncoding,
+    UnsupportedTransferEncoding,
+    UnsupportedContentEncoding,
+    HeadersTooLarge,
+    TooManyHeaders,
+    LineTooLong,
+    BodyTooLarge,
+    UnexpectedEof,
+    TimedOut,
+    TooManyRedirects,
+    InvalidRedirect,
+    CompressionFailed,
+    NetworkError(net::NetError),
+    TlsFailed(tls::TlsError),
+    HttpPoolFull,
+    Closed,
+}
+
+/// Supported HTTP protocol versions.
+pub enum Version {
+    Http10,
+    Http11,
+}
+
+/// Typed HTTP request method (RFC 9110 Section 9).
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Connect,
+    Options,
+    Trace,
+    Patch,
+    Custom(Str),
+}
+
+/// Validated HTTP status code (100..=599).
+pub struct StatusCode {
+    pub code: u16,
+}
+
+/// Hardened resource bounds enforced during HTTP/1.1 parsing and framing.
+pub struct Limits {
+    pub max_headers: i64,
+    pub max_header_bytes: i64,
+    pub max_line_bytes: i64,
+    pub max_body_bytes: i64,
+}
+
+/// A single HTTP header field name and value pair.
+pub struct Header {
+    pub name: Str,
+    pub value: Str,
+}
+
+/// Bounded collection of HTTP headers with case-insensitive lookup.
+pub struct Headers @p {
+    entries: Slice[Header],
+    count: i64,
+    max_line_bytes: i64,
+}
+
+/// Determined message body framing (RFC 9112 Section 6.3).
+pub enum BodyFraming {
+    NoBody,
+    FixedLength(i64),
+    Chunked,
+    UntilEof,
+}
+
+/// Parsed HTTP/1.1 request head before body consumption.
+pub struct RequestHead @p {
+    pub method: Method,
+    pub target: Str,
+    pub version: Version,
+    pub headers: Headers,
+    pub framing: BodyFraming,
+}
+
+/// Complete HTTP/1.1 request with buffered body.
+pub struct Request @p {
+    pub method: Method,
+    pub target: Str,
+    pub version: Version,
+    pub headers: Headers,
+    pub body: Bytes,
+}
+
+/// Parsed HTTP/1.1 response head before body consumption.
+pub struct ResponseHead @p {
+    pub version: Version,
+    pub status: StatusCode,
+    pub reason: Str,
+    pub headers: Headers,
+    pub framing: BodyFraming,
+}
+
+/// Complete HTTP/1.1 response with buffered body.
+pub struct Response @p {
+    pub version: Version,
+    pub status: StatusCode,
+    pub reason: Str,
+    pub headers: Headers,
+    pub body: Bytes,
+}
+
+/// Reusable bounded read buffer for persistent HTTP/1.1 connections and streaming bodies.
+pub struct ConnBuf @p {
+    buf: Bytes,
+    pos: i64,
+    end: i64,
+    limits: Limits,
+}
+
+/// Incremental streaming body reader supporting fixed-length, chunked, and close-delimited framing.
+pub struct BodyReader {
+    mode: i64,
+    remaining: i64,
+    total_read: i64,
+    max_body_bytes: i64,
+}
+
+/// TLS configuration for `https://` client connections.
+pub enum TlsConfig {
+    SystemRoots(tls::HybridPolicy),
+    CustomRoot(Bytes, tls::HybridPolicy),
+    Mutual(Bytes, Bytes, Bytes, tls::HybridPolicy),
+}
+
+/// Client timeout, redirect, compression, and parser limits.
+pub struct ClientConfig {
+    pub connect_timeout_ms: i64,
+    pub request_timeout_ms: i64,
+    pub max_redirects: i64,
+    pub limits: Limits,
+    pub auto_decompress: bool,
+    pub user_agent: Str,
+}
+
+/// Configured HTTP/1.1 + HTTPS client.
+pub struct Client {
+    pub config: ClientConfig,
+    pub tls: TlsConfig,
+}
+
+/// Server timeouts, connection reuse limits, and parser bounds.
+pub struct ServerConfig {
+    pub limits: Limits,
+    pub read_timeout_ms: i64,
+    pub write_timeout_ms: i64,
+    pub keep_alive_timeout_ms: i64,
+    pub max_requests_per_conn: i64,
+    pub accept_poll_ms: i64,
+}
+
+/// HTTP/1.1 server driver for `TcpListener` and `TlsListener`.
+pub struct Server {
+    pub config: ServerConfig,
+}
+
+/// Request handler interface for `serve_conn`, `serve_tls_conn`, and `Server`.
+pub spec Handler {
+    fn handle(mut self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p)
+}
+
+/// Default parser and framing bounds (100 headers, 16 KiB header block, 8 KiB line, 1 MiB body).
+pub fn default_limits() -> Limits {
+    Limits { max_headers: 100, max_header_bytes: 16384, max_line_bytes: 8192, max_body_bytes: 1048576 }
+}
+
+/// Default client configuration (10s connect, 30s request, 5 redirects).
+pub fn default_client_config() -> ClientConfig {
+    ClientConfig { connect_timeout_ms: 10000, request_timeout_ms: 30000, max_redirects: 5, limits: default_limits(), auto_decompress: false, user_agent: "trout-http/0.3" }
+}
+
+/// Default server configuration (10s read/write deadlines, 30s keep-alive, 100 requests/conn).
+pub fn default_server_config() -> ServerConfig {
+    ServerConfig { limits: default_limits(), read_timeout_ms: 10000, write_timeout_ms: 10000, keep_alive_timeout_ms: 30000, max_requests_per_conn: 100, accept_poll_ms: 50 }
+}
+
+pub fn client(config: ClientConfig) -> Client {
+    Client { config: config, tls: SystemRoots(tls::PreferHybrid) }
+}
+
+pub fn client_with_tls(config: ClientConfig, tls_cfg: TlsConfig) -> Client {
+    Client { config: config, tls: tls_cfg }
+}
+
+pub fn default_client() -> Client {
+    client(default_client_config())
+}
+
+pub fn server(config: ServerConfig) -> Server {
+    Server { config: config }
+}
+
+pub fn default_server() -> Server {
+    server(default_server_config())
+}
+
+/// Construct a validated HTTP status code in 100..=599.
+pub fn status_code(code: u16) -> Result[StatusCode, HttpError] {
+    let n = code as i64
+    if n < 100 || n > 599 {
+        return Err(InvalidStatus)
+    }
+    Ok(StatusCode { code: code })
+}
+
+pub fn status_ok() -> StatusCode {
+    StatusCode { code: 200 as u16 }
+}
+
+pub fn status_created() -> StatusCode {
+    StatusCode { code: 201 as u16 }
+}
+
+pub fn status_no_content() -> StatusCode {
+    StatusCode { code: 204 as u16 }
+}
+
+pub fn status_moved_permanently() -> StatusCode {
+    StatusCode { code: 301 as u16 }
+}
+
+pub fn status_found() -> StatusCode {
+    StatusCode { code: 302 as u16 }
+}
+
+pub fn status_see_other() -> StatusCode {
+    StatusCode { code: 303 as u16 }
+}
+
+pub fn status_not_modified() -> StatusCode {
+    StatusCode { code: 304 as u16 }
+}
+
+pub fn status_temporary_redirect() -> StatusCode {
+    StatusCode { code: 307 as u16 }
+}
+
+pub fn status_permanent_redirect() -> StatusCode {
+    StatusCode { code: 308 as u16 }
+}
+
+pub fn status_bad_request() -> StatusCode {
+    StatusCode { code: 400 as u16 }
+}
+
+pub fn status_unauthorized() -> StatusCode {
+    StatusCode { code: 401 as u16 }
+}
+
+pub fn status_forbidden() -> StatusCode {
+    StatusCode { code: 403 as u16 }
+}
+
+pub fn status_not_found() -> StatusCode {
+    StatusCode { code: 404 as u16 }
+}
+
+pub fn status_method_not_allowed() -> StatusCode {
+    StatusCode { code: 405 as u16 }
+}
+
+pub fn status_request_timeout() -> StatusCode {
+    StatusCode { code: 408 as u16 }
+}
+
+pub fn status_payload_too_large() -> StatusCode {
+    StatusCode { code: 413 as u16 }
+}
+
+pub fn status_request_header_fields_too_large() -> StatusCode {
+    StatusCode { code: 431 as u16 }
+}
+
+pub fn status_internal_server_error() -> StatusCode {
+    StatusCode { code: 500 as u16 }
+}
+
+pub fn status_not_implemented() -> StatusCode {
+    StatusCode { code: 501 as u16 }
+}
+
+pub fn status_bad_gateway() -> StatusCode {
+    StatusCode { code: 502 as u16 }
+}
+
+pub fn status_service_unavailable() -> StatusCode {
+    StatusCode { code: 503 as u16 }
+}
+
+impl HttpError {
+    /// Map a server-side request parse/timeout/framing error to its HTTP status code.
+    pub fn status_code(self) -> Option[StatusCode] {
+        match self {
+            TimedOut => Some(status_request_timeout()),
+            BodyTooLarge => Some(status_payload_too_large()),
+            HeadersTooLarge => Some(status_request_header_fields_too_large()),
+            TooManyHeaders => Some(status_request_header_fields_too_large()),
+            LineTooLong => Some(status_request_header_fields_too_large()),
+            UnsupportedTransferEncoding => Some(status_not_implemented()),
+            InvalidMethod => Some(status_bad_request()),
+            InvalidTarget => Some(status_bad_request()),
+            InvalidVersion => Some(status_bad_request()),
+            InvalidHeaderName => Some(status_bad_request()),
+            InvalidHeaderValue => Some(status_bad_request()),
+            HeaderInjection => Some(status_bad_request()),
+            MissingHostHeader => Some(status_bad_request()),
+            MultipleHostHeaders => Some(status_bad_request()),
+            ConflictingFraming => Some(status_bad_request()),
+            InvalidContentLength => Some(status_bad_request()),
+            InvalidChunkedEncoding => Some(status_bad_request()),
+            _ => None,
+        }
+    }
+}
+
+impl Version {
+    pub fn as_str(self) -> Str {
+        match self {
+            Http10 => "HTTP/1.0",
+            Http11 => "HTTP/1.1",
+        }
+    }
+
+    pub fn eq(self, other: Version) -> bool {
+        match self {
+            Http10 => match other {
+                Http10 => true,
+                Http11 => false,
+            },
+            Http11 => match other {
+                Http10 => false,
+                Http11 => true,
+            },
+        }
+    }
+}
+
+impl StatusCode {
+    pub fn as_u16(self) -> u16 {
+        self.code
+    }
+
+    pub fn is_informational(self) -> bool {
+        let c = self.code as i64
+        c >= 100 && c < 200
+    }
+
+    pub fn is_success(self) -> bool {
+        let c = self.code as i64
+        c >= 200 && c < 300
+    }
+
+    pub fn is_redirection(self) -> bool {
+        let c = self.code as i64
+        c >= 300 && c < 400
+    }
+
+    pub fn is_client_error(self) -> bool {
+        let c = self.code as i64
+        c >= 400 && c < 500
+    }
+
+    pub fn is_server_error(self) -> bool {
+        let c = self.code as i64
+        c >= 500 && c < 600
+    }
+
+    /// True if responses with this status code may carry a message body (RFC 9112 Section 6.3).
+    pub fn allows_body(self) -> bool {
+        let c = self.code as i64
+        !(c >= 100 && c < 200) && c != 204 && c != 304
+    }
+
+    pub fn reason_phrase(self) -> Str {
+        match self.code as i64 {
+            100 => "Continue",
+            101 => "Switching Protocols",
+            200 => "OK",
+            201 => "Created",
+            202 => "Accepted",
+            204 => "No Content",
+            206 => "Partial Content",
+            301 => "Moved Permanently",
+            302 => "Found",
+            303 => "See Other",
+            304 => "Not Modified",
+            307 => "Temporary Redirect",
+            308 => "Permanent Redirect",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            408 => "Request Timeout",
+            409 => "Conflict",
+            411 => "Length Required",
+            413 => "Content Too Large",
+            414 => "URI Too Long",
+            415 => "Unsupported Media Type",
+            429 => "Too Many Requests",
+            431 => "Request Header Fields Too Large",
+            500 => "Internal Server Error",
+            501 => "Not Implemented",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            505 => "HTTP Version Not Supported",
+            _ => "",
+        }
+    }
+
+    pub fn eq(self, other: StatusCode) -> bool {
+        self.code == other.code
+    }
+}
+
+fn is_tchar(b: i64) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+}
+
+fn is_vchar(b: i64) -> bool
+  ens ret == (b >= 33 && b <= 126)
+{
+    b >= 33 && b <= 126
+}
+
+fn is_ows(b: i64) -> bool
+  ens ret == (b == 32 || b == 9)
+{
+    b == 32 || b == 9
+}
+
+fn hex_digit_val(b: i64) -> i64
+  ens ret >= -1 && ret <= 15
+  ens (ret >= 0) == ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+{
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+fn validate_token(s: Str) -> Result[bool, HttpError] {
+    if s.len == 0 {
+        return Err(InvalidHeaderName)
+    }
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 13 || b == 10 || b == 0 {
+            return Err(HeaderInjection)
+        }
+        if !is_tchar(b) {
+            return Err(InvalidHeaderName)
+        }
+    }
+    Ok(true)
+}
+
+fn validate_method_token(s: Str) -> Result[bool, HttpError] {
+    if s.len == 0 {
+        return Err(InvalidMethod)
+    }
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 13 || b == 10 || b == 0 {
+            return Err(HeaderInjection)
+        }
+        if !is_tchar(b) {
+            return Err(InvalidMethod)
+        }
+    }
+    Ok(true)
+}
+
+fn validate_target(s: Str) -> Result[bool, HttpError] {
+    if s.len == 0 {
+        return Err(InvalidTarget)
+    }
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 13 || b == 10 || b == 0 {
+            return Err(HeaderInjection)
+        }
+        if !is_vchar(b) {
+            return Err(InvalidTarget)
+        }
+    }
+    Ok(true)
+}
+
+fn validate_header_value(s: Str) -> Result[bool, HttpError] {
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 13 || b == 10 || b == 0 {
+            return Err(HeaderInjection)
+        }
+        if !(b == 9 || (b >= 32 && b <= 126) || b >= 128) {
+            return Err(InvalidHeaderValue)
+        }
+    }
+    Ok(true)
+}
+
+fn validate_reason_phrase(s: Str) -> Result[bool, HttpError] {
+    validate_header_value(s)
+}
+
+/// Parse and validate an HTTP request method token.
+pub fn parse_method(s: Str) -> Result[Method, HttpError] {
+    let _ = validate_method_token(s)?
+    if s.eq("GET") {
+        Ok(Get)
+    } else if s.eq("HEAD") {
+        Ok(Head)
+    } else if s.eq("POST") {
+        Ok(Post)
+    } else if s.eq("PUT") {
+        Ok(Put)
+    } else if s.eq("DELETE") {
+        Ok(Delete)
+    } else if s.eq("CONNECT") {
+        Ok(Connect)
+    } else if s.eq("OPTIONS") {
+        Ok(Options)
+    } else if s.eq("TRACE") {
+        Ok(Trace)
+    } else if s.eq("PATCH") {
+        Ok(Patch)
+    } else {
+        Ok(Custom(s))
+    }
+}
+
+impl Method {
+    pub fn as_str(self) -> Str {
+        match self {
+            Get => "GET",
+            Head => "HEAD",
+            Post => "POST",
+            Put => "PUT",
+            Delete => "DELETE",
+            Connect => "CONNECT",
+            Options => "OPTIONS",
+            Trace => "TRACE",
+            Patch => "PATCH",
+            Custom(s) => s,
+        }
+    }
+
+    pub fn eq(self, other: Method) -> bool {
+        let a = self.as_str()
+        a.eq(other.as_str())
+    }
+}
+
+/// Allocate a bounded `Headers` collection in pool `p`.
+pub fn headers(mut p: @stack, max_headers: i64) -> Result[Headers, HttpError] @p ! Alloc(p) {
+    if max_headers < 0 {
+        return Err(TooManyHeaders)
+    }
+    let slots = match p.try_alloc_slice[Header](max_headers, Header { name: "", value: "" }) {
+        Ok(s) => s,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    Ok(Headers { entries: slots, count: 0, max_line_bytes: 8192 })
+}
+
+/// Allocate a bounded `Headers` collection honoring `limits.max_headers` and `limits.max_line_bytes`.
+pub fn headers_with_limits(mut p: @stack, limits: Limits) -> Result[Headers, HttpError] @p ! Alloc(p) {
+    if limits.max_headers < 0 || limits.max_line_bytes < 0 {
+        return Err(TooManyHeaders)
+    }
+    let slots = match p.try_alloc_slice[Header](limits.max_headers, Header { name: "", value: "" }) {
+        Ok(s) => s,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    Ok(Headers { entries: slots, count: 0, max_line_bytes: limits.max_line_bytes })
+}
+
+impl Headers {
+    pub fn len(self) -> i64 {
+        self.count
+    }
+
+    pub fn capacity(self) -> i64 {
+        self.entries.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.count <= 0
+    }
+
+    pub fn at(self, index: i64) -> Option[Header] {
+        if index < 0 || index >= self.count {
+            return None
+        }
+        core::get(self.entries, index)
+    }
+
+    /// Case-insensitive lookup returning the first matching header value.
+    pub fn get(self, name: Str) -> Option[Str] {
+        for i in 0..self.count {
+            match core::get(self.entries, i) {
+                Some(h) => {
+                    if str::eq_ignore_ascii_case(h.name, name) {
+                        return Some(h.value)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        None
+    }
+
+    /// Case-insensitive membership check.
+    pub fn contains(self, name: Str) -> bool {
+        match self.get(name) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Return all values for `name` (case-insensitive) allocated in pool `p`.
+    pub fn get_all(self, mut p: @stack, name: Str) -> Result[Slice[Str], HttpError] @p ! Alloc(p) {
+        let mut hits = 0
+        for i in 0..self.count {
+            match core::get(self.entries, i) {
+                Some(h) => {
+                    if str::eq_ignore_ascii_case(h.name, name) {
+                        hits += 1
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        if hits == 0 {
+            let empty: Slice[Str] = []
+            return Ok(empty)
+        }
+        let mut out = match p.try_alloc_slice[Str](hits, "") {
+            Ok(s) => s,
+            Err(_) => return Err(HttpPoolFull),
+        }
+        let mut idx = 0
+        for i in 0..self.count {
+            match core::get(self.entries, i) {
+                Some(h) => {
+                    if str::eq_ignore_ascii_case(h.name, name) {
+                        let _ = core::set(mut out, idx, h.value)
+                        idx += 1
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    /// Append a validated header pair, rejecting CRLF injection, invalid tokens, and limit overflows.
+    pub fn append(mut self, name: Str, value: Str) -> Result[bool, HttpError] {
+        let _ = validate_token(name)?
+        let _ = validate_header_value(value)?
+        if self.max_line_bytes > 0 && name.len + 2 + value.len + 2 > self.max_line_bytes {
+            return Err(LineTooLong)
+        }
+        if self.count >= self.entries.len {
+            return Err(TooManyHeaders)
+        }
+        let mut slots = self.entries
+        let _ = core::set(mut slots, self.count, Header { name: name, value: value })
+        self.count += 1
+        Ok(true)
+    }
+
+    /// Remove all headers matching `name` (case-insensitive), returning how many were removed.
+    pub fn remove(mut self, name: Str) -> i64 {
+        let mut write_idx = 0
+        let mut removed = 0
+        let mut slots = self.entries
+        for i in 0..self.count {
+            match core::get(slots, i) {
+                Some(h) => {
+                    if str::eq_ignore_ascii_case(h.name, name) {
+                        removed += 1
+                    } else {
+                        if write_idx != i {
+                            let _ = core::set(mut slots, write_idx, h)
+                        }
+                        write_idx += 1
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        self.count = write_idx
+        removed
+    }
+
+    /// Replace all existing entries for `name` (case-insensitive) with a single validated header.
+    pub fn set(mut self, name: Str, value: Str) -> Result[bool, HttpError] {
+        let _ = validate_token(name)?
+        let _ = validate_header_value(value)?
+        if self.max_line_bytes > 0 && name.len + 2 + value.len + 2 > self.max_line_bytes {
+            return Err(LineTooLong)
+        }
+        let _ = self.remove(name)
+        self.append(name, value)
+    }
+
+    /// Copy active headers into a tight `Slice[Header]` in pool `p`.
+    pub fn as_slice(self, mut p: @stack) -> Result[Slice[Header], HttpError] @p ! Alloc(p) {
+        if self.count <= 0 {
+            let empty: Slice[Header] = []
+            return Ok(empty)
+        }
+        let mut out = match p.try_alloc_slice[Header](self.count, Header { name: "", value: "" }) {
+            Ok(s) => s,
+            Err(_) => return Err(HttpPoolFull),
+        }
+        for i in 0..self.count {
+            match core::get(self.entries, i) {
+                Some(h) => {
+                    let _ = core::set(mut out, i, h)
+                },
+                None => {
+                },
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn empty_bytes(mut p: @stack) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    match Bytes::try_alloc(mut p, 0, 0) {
+        Ok(b) => Ok(b),
+        Err(_) => Err(HttpPoolFull),
+    }
+}
+
+fn copy_bytes(mut p: @stack, src: Bytes) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    let mut dst = match Bytes::try_alloc(mut p, src.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    if src.len > 0 && !bytes::copy_into(mut dst, 0, src) {
+        return Err(HttpPoolFull)
+    }
+    Ok(dst)
+}
+
+fn copy_bytes_as_str(mut p: @stack, src: Bytes) -> Result[Str, HttpError] @p ! Alloc(p) {
+    if src.len == 0 {
+        return Ok("")
+    }
+    let mut dst = match Bytes::try_alloc(mut p, src.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    for i in 0..src.len {
+        dst[i] = core::octet(src, i) as u8
+    }
+    match Bytes::into_str(move dst) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidHeaderValue),
+    }
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, HttpError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut dst = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    for i in 0..s.len {
+        dst[i] = core::octet(s, i) as u8
+    }
+    match Bytes::into_str(move dst) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(InvalidHeaderValue),
+    }
+}
+
+/// Construct an empty HTTP/1.1 request in pool `p`.
+pub fn request_new(mut p: @stack, method: Method, target: Str) -> Result[Request, HttpError] @p ! Alloc(p) {
+    let _ = validate_method_token(method.as_str())?
+    let _ = validate_target(target)?
+    let hdrs = headers(mut p, 32)?
+    let body = empty_bytes(mut p)?
+    Ok(Request { method: method, target: target, version: Http11, headers: hdrs, body: body })
+}
+
+/// Construct an HTTP/1.1 request with body bytes in pool `p`.
+pub fn request_with_body(mut p: @stack, method: Method, target: Str, body: Bytes) -> Result[Request, HttpError] @p ! Alloc(p) {
+    let _ = validate_method_token(method.as_str())?
+    let _ = validate_target(target)?
+    let hdrs = headers(mut p, 32)?
+    Ok(Request { method: method, target: target, version: Http11, headers: hdrs, body: body })
+}
+
+/// Construct an empty HTTP/1.1 response with the given status code.
+pub fn response_new(mut p: @stack, status: StatusCode) -> Result[Response, HttpError] @p ! Alloc(p) {
+    let _ = status_code(status.code)?
+    let hdrs = headers(mut p, 32)?
+    let body = empty_bytes(mut p)?
+    Ok(Response { version: Http11, status: status, reason: status.reason_phrase(), headers: hdrs, body: body })
+}
+
+/// Construct an HTTP/1.1 response with UTF-8 plain text body and `Content-Type: text/plain; charset=utf-8`.
+pub fn response_text(mut p: @stack, status: StatusCode, text: Str) -> Result[Response, HttpError] @p ! Alloc(p) {
+    let mut resp = response_new(mut p, status)?
+    let mut body = match Bytes::from_str(mut p, text) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let _ = resp.headers.set("Content-Type", "text/plain; charset=utf-8")?
+    Ok(Response { version: resp.version, status: resp.status, reason: resp.reason, headers: resp.headers, body: body })
+}
+
+/// Construct an HTTP/1.1 response with explicit content type and binary body.
+pub fn response_bytes(mut p: @stack, status: StatusCode, content_type: Str, body: Bytes) -> Result[Response, HttpError] @p ! Alloc(p) {
+    let mut resp = response_new(mut p, status)?
+    if content_type.len > 0 {
+        let _ = resp.headers.set("Content-Type", content_type)?
+    }
+    Ok(Response { version: resp.version, status: resp.status, reason: resp.reason, headers: resp.headers, body: body })
+}
+
+/// Construct an HTTP/1.1 JSON response with `Content-Type: application/json`.
+pub fn response_json(mut p: @stack, status: StatusCode, json_text: Str) -> Result[Response, HttpError] @p ! Alloc(p) {
+    let body = match Bytes::from_str(mut p, json_text) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    response_bytes(mut p, status, "application/json", body)
+}
+
+fn header_contains_token(hdrs: Headers, name: Str, token: Str) -> bool {
+    for i in 0..hdrs.count {
+        match core::get(hdrs.entries, i) {
+            Some(h) => {
+                if str::eq_ignore_ascii_case(h.name, name) {
+                    let mut at = 0
+                    while at <= h.value.len {
+                        let mut comma = -1
+                        for j in at..h.value.len {
+                            if core::octet(h.value, j) == 44 {
+                                comma = j
+                                break
+                            }
+                        }
+                        let end = if comma >= 0 {
+                            comma
+                        } else {
+                            h.value.len
+                        }
+                        let mut lo = at
+                        let mut hi = end
+                        while lo < hi && is_ows(core::octet(h.value, lo)) {
+                            lo += 1
+                        }
+                        while hi > lo && is_ows(core::octet(h.value, hi - 1)) {
+                            hi -= 1
+                        }
+                        match str::slice(h.value, lo, hi) {
+                            Some(part) => {
+                                if str::eq_ignore_ascii_case(part, token) {
+                                    return true
+                                }
+                            },
+                            None => {
+                            },
+                        }
+                        if comma < 0 {
+                            break
+                        }
+                        at = comma + 1
+                    }
+                }
+            },
+            None => {
+            },
+        }
+    }
+    false
+}
+
+fn connection_is_keep_alive(version: Version, hdrs: Headers) -> bool {
+    if header_contains_token(hdrs, "Connection", "close") {
+        return false
+    }
+    match version {
+        Http11 => true,
+        Http10 => header_contains_token(hdrs, "Connection", "keep-alive"),
+    }
+}
+
+/// Decode a single or comma-separated `Content-Encoding` payload with a strict output bound.
+pub fn decode_content_encoding(mut p: @stack, encoding: Str, data: Bytes, max_output_bytes: i64) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    if max_output_bytes < 0 {
+        return Err(BodyTooLarge)
+    }
+    // Trim OWS
+    let mut lo = 0
+    let mut hi = encoding.len
+    while lo < hi && is_ows(core::octet(encoding, lo)) {
+        lo += 1
+    }
+    while hi > lo && is_ows(core::octet(encoding, hi - 1)) {
+        hi -= 1
+    }
+    if lo == hi {
+        if data.len > max_output_bytes {
+            return Err(BodyTooLarge)
+        }
+        return copy_bytes(mut p, data)
+    }
+    // Check if there is a comma (multi-layer encoding: decode rightmost/outermost first).
+    let mut last_comma = -1
+    let mut k = hi - 1
+    while k >= lo {
+        if core::octet(encoding, k) == 44 {
+            last_comma = k
+            break
+        }
+        k -= 1
+    }
+    if last_comma >= 0 {
+        let outer = match str::slice(encoding, last_comma + 1, hi) {
+            Some(s) => s,
+            None => return Err(UnsupportedContentEncoding),
+        }
+        let rest = match str::slice(encoding, lo, last_comma) {
+            Some(s) => s,
+            None => return Err(UnsupportedContentEncoding),
+        }
+        let mid = decode_content_encoding(mut p, outer, data, max_output_bytes)?
+        return decode_content_encoding(mut p, rest, mid, max_output_bytes)
+    }
+    let token = match str::slice(encoding, lo, hi) {
+        Some(s) => s,
+        None => return Err(UnsupportedContentEncoding),
+    }
+    if str::eq_ignore_ascii_case(token, "identity") {
+        if data.len > max_output_bytes {
+            return Err(BodyTooLarge)
+        }
+        return copy_bytes(mut p, data)
+    }
+    if str::eq_ignore_ascii_case(token, "gzip") || str::eq_ignore_ascii_case(token, "x-gzip") {
+        return map_compress_result(compress::decompress(mut p, compress::Gzip, data, max_output_bytes))
+    }
+    if str::eq_ignore_ascii_case(token, "deflate") {
+        // RFC 9110 Section 8.4.2 specifies zlib-wrapped deflate; fall back to raw deflate for interop.
+        match compress::decompress(mut p, compress::Zlib, data, max_output_bytes) {
+            Ok(out) => return Ok(out),
+            Err(compress::OutputLimitExceeded) => return Err(BodyTooLarge),
+            Err(compress::CompressPoolFull) => return Err(HttpPoolFull),
+            Err(_) => {
+            },
+        }
+        return map_compress_result(compress::decompress(mut p, compress::Deflate, data, max_output_bytes))
+    }
+    if str::eq_ignore_ascii_case(token, "zstd") {
+        return map_compress_result(compress::decompress(mut p, compress::Zstd, data, max_output_bytes))
+    }
+    if str::eq_ignore_ascii_case(token, "br") {
+        return map_compress_result(compress::decompress(mut p, compress::Brotli, data, max_output_bytes))
+    }
+    Err(UnsupportedContentEncoding)
+}
+
+fn map_compress_result(res: Result[Bytes, compress::CompressError]) -> Result[Bytes, HttpError] {
+    match res {
+        Ok(b) => Ok(b),
+        Err(compress::OutputLimitExceeded) => Err(BodyTooLarge),
+        Err(compress::CompressPoolFull) => Err(HttpPoolFull),
+        Err(compress::Unsupported) => Err(UnsupportedContentEncoding),
+        Err(_) => Err(CompressionFailed),
+    }
+}
+
+/// Compress `data` using the named HTTP `Content-Encoding` (`identity`, `gzip`, `deflate`, `zstd`, `br`).
+pub fn encode_content_encoding(mut p: @stack, encoding: Str, data: Bytes) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    if encoding.len == 0 || str::eq_ignore_ascii_case(encoding, "identity") {
+        return copy_bytes(mut p, data)
+    }
+    if str::eq_ignore_ascii_case(encoding, "gzip") || str::eq_ignore_ascii_case(encoding, "x-gzip") {
+        return map_compress_result(compress::compress(mut p, compress::Gzip, data))
+    }
+    if str::eq_ignore_ascii_case(encoding, "deflate") {
+        return map_compress_result(compress::compress(mut p, compress::Zlib, data))
+    }
+    if str::eq_ignore_ascii_case(encoding, "zstd") {
+        return map_compress_result(compress::compress(mut p, compress::Zstd, data))
+    }
+    if str::eq_ignore_ascii_case(encoding, "br") {
+        return map_compress_result(compress::compress(mut p, compress::Brotli, data))
+    }
+    Err(UnsupportedContentEncoding)
+}
+
+impl Request {
+    pub fn header(self, name: Str) -> Option[Str] {
+        self.headers.get(name)
+    }
+
+    pub fn is_keep_alive(self) -> bool {
+        connection_is_keep_alive(self.version, self.headers)
+    }
+
+    pub fn body_str(self, mut p: @stack) -> Result[Str, HttpError] @p ! Alloc(p) {
+        copy_bytes_as_str(mut p, self.body)
+    }
+
+    /// Return the request body decoded according to its `Content-Encoding` header (if present).
+    pub fn decoded_body(self, mut p: @stack, max_output_bytes: i64) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+        match self.headers.get("Content-Encoding") {
+            Some(enc) => decode_content_encoding(mut p, enc, self.body, max_output_bytes),
+            None => {
+                if self.body.len > max_output_bytes {
+                    return Err(BodyTooLarge)
+                }
+                copy_bytes(mut p, self.body)
+            },
+        }
+    }
+}
+
+impl Response {
+    pub fn header(self, name: Str) -> Option[Str] {
+        self.headers.get(name)
+    }
+
+    pub fn is_keep_alive(self) -> bool {
+        connection_is_keep_alive(self.version, self.headers)
+    }
+
+    pub fn body_str(self, mut p: @stack) -> Result[Str, HttpError] @p ! Alloc(p) {
+        copy_bytes_as_str(mut p, self.body)
+    }
+
+    /// Return the response body decoded according to its `Content-Encoding` header (if present).
+    pub fn decoded_body(self, mut p: @stack, max_output_bytes: i64) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+        match self.headers.get("Content-Encoding") {
+            Some(enc) => decode_content_encoding(mut p, enc, self.body, max_output_bytes),
+            None => {
+                if self.body.len > max_output_bytes {
+                    return Err(BodyTooLarge)
+                }
+                copy_bytes(mut p, self.body)
+            },
+        }
+    }
+
+    /// Return a new response whose body is compressed with `encoding` and `Content-Encoding` set.
+    pub fn encode_body(self, mut p: @stack, encoding: Str) -> Result[Response, HttpError] @p ! Alloc(p) {
+        let compressed = encode_content_encoding(mut p, encoding, self.body)?
+        let mut hdrs = headers(mut p, if self.headers.capacity() > 0 {
+            self.headers.capacity()
+        } else {
+            32
+        })?
+        for i in 0..self.headers.count {
+            match core::get(self.headers.entries, i) {
+                Some(h) => {
+                    if !str::eq_ignore_ascii_case(h.name, "Content-Length") && !str::eq_ignore_ascii_case(h.name, "Content-Encoding") {
+                        let _ = hdrs.append(h.name, h.value)?
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        if encoding.len > 0 && !str::eq_ignore_ascii_case(encoding, "identity") {
+            let enc_copy = copy_str(mut p, encoding)?
+            let _ = hdrs.set("Content-Encoding", enc_copy)?
+        }
+        Ok(Response { version: self.version, status: self.status, reason: self.reason, headers: hdrs, body: compressed })
+    }
+}
+
+// ============================================================================
+// Hardened HTTP/1.1 Wire Parser & Serializer (RFC 9110 / RFC 9112)
+// ============================================================================
+/// Find strict CRLF line ending starting at `start` within `data[start..end]`.
+/// Rejects bare LF, bare CR, NUL bytes, and lines exceeding `max_line_bytes`.
+/// Returns Ok(Some(cr_index)) if complete line found, Ok(None) if more bytes needed.
+fn find_strict_crlf(data: Bytes, start: i64, end: i64, max_line_bytes: i64) -> Result[Option[i64], HttpError] {
+    let mut i = start
+    while i < end {
+        let b = core::octet(data, i)
+        if b == 0 {
+            return Err(HeaderInjection)
+        }
+        if b == 10 {
+            return Err(HeaderInjection)
+        }
+        if b == 13 {
+            if i + 1 >= end {
+                // Need one more byte to confirm '\n'
+                if max_line_bytes > 0 && (i - start + 2) > max_line_bytes {
+                    return Err(LineTooLong)
+                }
+                return Ok(None)
+            }
+            if core::octet(data, i + 1) != 10 {
+                return Err(HeaderInjection)
+            }
+            if max_line_bytes > 0 && (i - start + 2) > max_line_bytes {
+                return Err(LineTooLong)
+            }
+            return Ok(Some(i))
+        }
+        if max_line_bytes > 0 && (i - start + 1) > max_line_bytes {
+            return Err(LineTooLong)
+        }
+        i += 1
+    }
+    Ok(None)
+}
+
+fn bytes_slice(data: Bytes, lo: i64, hi: i64) -> Result[Bytes, HttpError] {
+    match bytes::slice(data, lo, hi) {
+        Some(v) => Ok(v),
+        None => Err(UnexpectedEof),
+    }
+}
+
+fn parse_version_str(s: Str) -> Result[Version, HttpError] {
+    if s.eq("HTTP/1.1") {
+        Ok(Http11)
+    } else if s.eq("HTTP/1.0") {
+        Ok(Http10)
+    } else {
+        Err(InvalidVersion)
+    }
+}
+
+fn parse_decimal_nonneg(s: Str) -> Result[i64, HttpError] {
+    if s.len == 0 {
+        return Err(InvalidContentLength)
+    }
+    let mut val = 0
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b < 48 || b > 57 {
+            return Err(InvalidContentLength)
+        }
+        let d = b - 48
+        if val > (9223372036854775807 - d) / 10 {
+            return Err(InvalidContentLength)
+        }
+        val = val * 10 + d
+    }
+    Ok(val)
+}
+
+fn parse_content_length_value(raw: Str, prev: Option[i64]) -> Result[i64, HttpError] {
+    // Handle comma-separated Content-Length (RFC 9110 Section 8.6): every element must match.
+    let mut seen = prev
+    let mut at = 0
+    let mut found_any = false
+    while at <= raw.len {
+        let mut comma = -1
+        for i in at..raw.len {
+            if core::octet(raw, i) == 44 {
+                comma = i
+                break
+            }
+        }
+        let end = if comma >= 0 {
+            comma
+        } else {
+            raw.len
+        }
+        let mut lo = at
+        let mut hi = end
+        while lo < hi && is_ows(core::octet(raw, lo)) {
+            lo += 1
+        }
+        while hi > lo && is_ows(core::octet(raw, hi - 1)) {
+            hi -= 1
+        }
+        let part = match str::slice(raw, lo, hi) {
+            Some(s) => s,
+            None => return Err(InvalidContentLength),
+        }
+        let v = parse_decimal_nonneg(part)?
+        found_any = true
+        match seen {
+            Some(existing) => {
+                if existing != v {
+                    return Err(ConflictingFraming)
+                }
+            },
+            None => {
+                seen = Some(v)
+            },
+        }
+        if comma < 0 {
+            break
+        }
+        at = comma + 1
+    }
+    if !found_any {
+        return Err(InvalidContentLength)
+    }
+    match seen {
+        Some(v) => Ok(v),
+        None => Err(InvalidContentLength),
+    }
+}
+
+fn validate_transfer_encoding(hdrs: Headers, version: Version, is_request: bool) -> Result[bool, HttpError] {
+    let mut has_te = false
+    let mut seen_chunked = false
+    let mut coding_count = 0
+    for i in 0..hdrs.count {
+        match core::get(hdrs.entries, i) {
+            Some(h) => {
+                if str::eq_ignore_ascii_case(h.name, "Transfer-Encoding") {
+                    has_te = true
+                    if is_request && version.eq(Http10) {
+                        return Err(ConflictingFraming)
+                    }
+                    let mut at = 0
+                    while at <= h.value.len {
+                        let mut comma = -1
+                        for j in at..h.value.len {
+                            if core::octet(h.value, j) == 44 {
+                                comma = j
+                                break
+                            }
+                        }
+                        let end = if comma >= 0 {
+                            comma
+                        } else {
+                            h.value.len
+                        }
+                        let mut lo = at
+                        let mut hi = end
+                        while lo < hi && is_ows(core::octet(h.value, lo)) {
+                            lo += 1
+                        }
+                        while hi > lo && is_ows(core::octet(h.value, hi - 1)) {
+                            hi -= 1
+                        }
+                        if lo == hi {
+                            return Err(ConflictingFraming)
+                        }
+                        let coding = match str::slice(h.value, lo, hi) {
+                            Some(s) => s,
+                            None => return Err(ConflictingFraming),
+                        }
+                        coding_count += 1
+                        if seen_chunked {
+                            return Err(ConflictingFraming)
+                        }
+                        if str::eq_ignore_ascii_case(coding, "chunked") {
+                            seen_chunked = true
+                        } else {
+                            return Err(UnsupportedTransferEncoding)
+                        }
+                        if comma < 0 {
+                            break
+                        }
+                        at = comma + 1
+                    }
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if !has_te {
+        return Ok(false)
+    }
+    if coding_count == 0 || !seen_chunked {
+        return Err(ConflictingFraming)
+    }
+    Ok(true)
+}
+
+fn determine_framing(hdrs: Headers, version: Version, is_request: bool, head_or_no_body: bool, max_body_bytes: i64) -> Result[BodyFraming, HttpError] {
+    let is_chunked = validate_transfer_encoding(hdrs, version, is_request)?
+    let mut cl_opt: Option[i64] = None
+    let mut has_cl = false
+    let mut host_count = 0
+    for i in 0..hdrs.count {
+        match core::get(hdrs.entries, i) {
+            Some(h) => {
+                if str::eq_ignore_ascii_case(h.name, "Content-Length") {
+                    has_cl = true
+                    if is_chunked {
+                        return Err(ConflictingFraming)
+                    }
+                    let v = parse_content_length_value(h.value, cl_opt)?
+                    cl_opt = Some(v)
+                } else if is_request && str::eq_ignore_ascii_case(h.name, "Host") {
+                    host_count += 1
+                    if h.value.len == 0 {
+                        return Err(InvalidHeaderValue)
+                    }
+                    for j in 0..h.value.len {
+                        let b = core::octet(h.value, j)
+                        if b == 32 || b == 9 {
+                            return Err(InvalidHeaderValue)
+                        }
+                    }
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if is_request {
+        if host_count > 1 {
+            return Err(MultipleHostHeaders)
+        }
+        if version.eq(Http11) && host_count == 0 {
+            return Err(MissingHostHeader)
+        }
+    }
+    if is_chunked && has_cl {
+        return Err(ConflictingFraming)
+    }
+    if head_or_no_body {
+        return Ok(NoBody)
+    }
+    if is_chunked {
+        return Ok(Chunked)
+    }
+    match cl_opt {
+        Some(n) => {
+            if max_body_bytes >= 0 && n > max_body_bytes {
+                return Err(BodyTooLarge)
+            }
+            if n == 0 {
+                Ok(NoBody)
+            } else {
+                Ok(FixedLength(n))
+            }
+        },
+        None => {
+            if is_request {
+                Ok(NoBody)
+            } else {
+                Ok(UntilEof)
+            }
+        },
+    }
+}
+
+fn parse_header_lines(mut p: @stack, data: Bytes, start: i64, end: i64, header_start: i64, limits: Limits) -> Result[Option[(Headers, i64)], HttpError] @p ! Alloc(p) {
+    let mut hdrs = headers_with_limits(mut p, limits)?
+    let mut pos = start
+    while true {
+        let cr = match find_strict_crlf(data, pos, end, limits.max_line_bytes)? {
+            Some(idx) => idx,
+            None => {
+                if limits.max_header_bytes > 0 && (end - header_start) > limits.max_header_bytes {
+                    return Err(HeadersTooLarge)
+                }
+                return Ok(None)
+            },
+        }
+        let next = cr + 2
+        if limits.max_header_bytes > 0 && (next - header_start) > limits.max_header_bytes {
+            return Err(HeadersTooLarge)
+        }
+        if cr == pos {
+            return Ok(Some((hdrs, next)))
+        }
+        // Reject obs-fold (header line starting with SP or HTAB)
+        let first = core::octet(data, pos)
+        if is_ows(first) {
+            return Err(InvalidHeaderName)
+        }
+        // Find ':' separator
+        let mut colon = -1
+        for i in pos..cr {
+            if core::octet(data, i) == 58 {
+                colon = i
+                break
+            }
+        }
+        if colon <= pos {
+            return Err(InvalidHeaderName)
+        }
+        // Validate field name bytes (rejects whitespace before ':' per RFC 9112 Section 5.1)
+        let name_bytes = bytes_slice(data, pos, colon)?
+        let name = copy_bytes_as_str(mut p, name_bytes)?
+        let _ = validate_token(name)?
+        // Trim OWS from value
+        let mut v_lo = colon + 1
+        let mut v_hi = cr
+        while v_lo < v_hi && is_ows(core::octet(data, v_lo)) {
+            v_lo += 1
+        }
+        while v_hi > v_lo && is_ows(core::octet(data, v_hi - 1)) {
+            v_hi -= 1
+        }
+        let val_bytes = bytes_slice(data, v_lo, v_hi)?
+        let val = copy_bytes_as_str(mut p, val_bytes)?
+        let _ = validate_header_value(val)?
+        let _ = hdrs.append(name, val)?
+        pos = next
+    }
+    Ok(None)
+}
+
+/// Try to parse an HTTP/1.1 request head from `data[start..end]`.
+/// Returns `Ok(Some((head, body_start)))` if complete, `Ok(None)` if incomplete.
+pub fn parse_request_head(mut p: @stack, data: Bytes, start: i64, end: i64, limits: Limits) -> Result[Option[(RequestHead, i64)], HttpError] @p ! Alloc(p) {
+    let cr = match find_strict_crlf(data, start, end, limits.max_line_bytes)? {
+        Some(idx) => idx,
+        None => {
+            if limits.max_header_bytes > 0 && (end - start) > limits.max_header_bytes {
+                return Err(HeadersTooLarge)
+            }
+            return Ok(None)
+        },
+    }
+    if limits.max_header_bytes > 0 && (cr + 2 - start) > limits.max_header_bytes {
+        return Err(HeadersTooLarge)
+    }
+    // Parse request-line: METHOD SP target SP HTTP/1.x
+    let mut sp1 = -1
+    for i in start..cr {
+        if core::octet(data, i) == 32 {
+            sp1 = i
+            break
+        }
+    }
+    if sp1 <= start {
+        return Err(InvalidMethod)
+    }
+    let mut sp2 = -1
+    for i in (sp1 + 1)..cr {
+        if core::octet(data, i) == 32 {
+            sp2 = i
+            break
+        }
+    }
+    if sp2 <= sp1 + 1 || sp2 + 1 >= cr {
+        return Err(InvalidTarget)
+    }
+    // Reject extra spaces after sp2
+    for i in (sp2 + 1)..cr {
+        if core::octet(data, i) == 32 {
+            return Err(InvalidVersion)
+        }
+    }
+    let method_str = copy_bytes_as_str(mut p, bytes_slice(data, start, sp1)?)?
+    let method = parse_method(method_str)?
+    let target = copy_bytes_as_str(mut p, bytes_slice(data, sp1 + 1, sp2)?)?
+    let _ = validate_target(target)?
+    let ver_str = copy_bytes_as_str(mut p, bytes_slice(data, sp2 + 1, cr)?)?
+    let version = parse_version_str(ver_str)?
+    let (hdrs, body_start) = match parse_header_lines(mut p, data, cr + 2, end, start, limits)? {
+        Some(pair) => pair,
+        None => return Ok(None),
+    }
+    let framing = determine_framing(hdrs, version, true, false, limits.max_body_bytes)?
+    Ok(Some((RequestHead { method: method, target: target, version: version, headers: hdrs, framing: framing }, body_start)))
+}
+
+/// Try to parse an HTTP/1.1 response head from `data[start..end]`.
+/// `req_method` is used to recognize `HEAD` responses which never carry a body.
+pub fn parse_response_head(mut p: @stack, data: Bytes, start: i64, end: i64, req_method: Method, limits: Limits) -> Result[Option[(ResponseHead, i64)], HttpError] @p ! Alloc(p) {
+    let cr = match find_strict_crlf(data, start, end, limits.max_line_bytes)? {
+        Some(idx) => idx,
+        None => {
+            if limits.max_header_bytes > 0 && (end - start) > limits.max_header_bytes {
+                return Err(HeadersTooLarge)
+            }
+            return Ok(None)
+        },
+    }
+    if limits.max_header_bytes > 0 && (cr + 2 - start) > limits.max_header_bytes {
+        return Err(HeadersTooLarge)
+    }
+    // Parse status-line: HTTP/1.x SP 3DIGIT [ SP reason ]
+    if cr - start < 12 {
+        return Err(InvalidStatus)
+    }
+    if core::octet(data, start + 8) != 32 {
+        return Err(InvalidVersion)
+    }
+    let ver_str = copy_bytes_as_str(mut p, bytes_slice(data, start, start + 8)?)?
+    let version = parse_version_str(ver_str)?
+    let d0 = core::octet(data, start + 9)
+    let d1 = core::octet(data, start + 10)
+    let d2 = core::octet(data, start + 11)
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        return Err(InvalidStatus)
+    }
+    let code_num = (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)
+    let status = status_code(code_num as u16)?
+    let reason = if cr == start + 12 {
+        ""
+    } else if core::octet(data, start + 12) == 32 {
+        let r = copy_bytes_as_str(mut p, bytes_slice(data, start + 13, cr)?)?
+        let _ = validate_reason_phrase(r)?
+        r
+    } else {
+        return Err(InvalidStatus)
+    }
+    let (hdrs, body_start) = match parse_header_lines(mut p, data, cr + 2, end, start, limits)? {
+        Some(pair) => pair,
+        None => return Ok(None),
+    }
+    let no_body = req_method.eq(Head) || !status.allows_body()
+    let framing = determine_framing(hdrs, version, false, no_body, limits.max_body_bytes)?
+    Ok(Some((ResponseHead { version: version, status: status, reason: reason, headers: hdrs, framing: framing }, body_start)))
+}
+
+fn parse_chunk_size_line(data: Bytes, start: i64, cr: i64) -> Result[i64, HttpError] {
+    if cr <= start {
+        return Err(InvalidChunkedEncoding)
+    }
+    // Chunk size is 1*HEXDIG optionally followed by ";chunk-ext" (and optional OWS before ';')
+    let mut semi = cr
+    for i in start..cr {
+        if core::octet(data, i) == 59 {
+            semi = i
+            break
+        }
+    }
+    let mut num_end = semi
+    while num_end > start && is_ows(core::octet(data, num_end - 1)) {
+        num_end -= 1
+    }
+    if num_end <= start {
+        return Err(InvalidChunkedEncoding)
+    }
+    let mut size = 0
+    for i in start..num_end {
+        let d = hex_digit_val(core::octet(data, i))
+        if d < 0 {
+            return Err(InvalidChunkedEncoding)
+        }
+        if size > (9223372036854775807 - d) / 16 {
+            return Err(InvalidChunkedEncoding)
+        }
+        size = size * 16 + d
+    }
+    Ok(size)
+}
+
+/// Decode an RFC 9112 Section 7.1 chunked transfer-coding payload from `data`.
+/// Returns `(decoded_body, bytes_consumed)`.
+pub fn decode_chunked_body(mut p: @stack, data: Bytes, max_body_bytes: i64) -> Result[(Bytes, i64), HttpError] @p ! Alloc(p) {
+    // Pass 1: validate framing, trailers, and measure exact decoded length.
+    let mut pos = 0
+    let mut total = 0
+    while true {
+        let cr = match find_strict_crlf(data, pos, data.len, 8192)? {
+            Some(idx) => idx,
+            None => return Err(UnexpectedEof),
+        }
+        let chunk_len = parse_chunk_size_line(data, pos, cr)?
+        pos = cr + 2
+        if chunk_len == 0 {
+            break
+        }
+        if max_body_bytes >= 0 && chunk_len > max_body_bytes - total {
+            return Err(BodyTooLarge)
+        }
+        if chunk_len > data.len - pos - 2 {
+            return Err(UnexpectedEof)
+        }
+        if core::octet(data, pos + chunk_len) != 13 || core::octet(data, pos + chunk_len + 1) != 10 {
+            return Err(InvalidChunkedEncoding)
+        }
+        total += chunk_len
+        pos += chunk_len + 2
+    }
+    // Validate optional trailer section up to terminating empty CRLF.
+    while true {
+        let cr = match find_strict_crlf(data, pos, data.len, 8192)? {
+            Some(idx) => idx,
+            None => return Err(UnexpectedEof),
+        }
+        let next = cr + 2
+        if cr == pos {
+            pos = next
+            break
+        }
+        // Validate trailer header syntax
+        let mut colon = -1
+        for i in pos..cr {
+            if core::octet(data, i) == 58 {
+                colon = i
+                break
+            }
+        }
+        if colon <= pos {
+            return Err(InvalidChunkedEncoding)
+        }
+        for i in pos..colon {
+            if !is_tchar(core::octet(data, i)) {
+                return Err(InvalidChunkedEncoding)
+            }
+        }
+        pos = next
+    }
+    let consumed = pos
+    // Pass 2: copy decoded chunks into single exact pool allocation.
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let mut rpos = 0
+    let mut wpos = 0
+    while true {
+        let cr = match find_strict_crlf(data, rpos, data.len, 8192)? {
+            Some(idx) => idx,
+            None => return Err(UnexpectedEof),
+        }
+        let chunk_len = parse_chunk_size_line(data, rpos, cr)?
+        rpos = cr + 2
+        if chunk_len == 0 {
+            break
+        }
+        for i in 0..chunk_len {
+            out[wpos + i] = core::octet(data, rpos + i) as u8
+        }
+        wpos += chunk_len
+        rpos += chunk_len + 2
+    }
+    Ok((out, consumed))
+}
+
+/// Serialize a sequence of byte chunks into RFC 9112 chunked transfer-coding wire bytes.
+pub fn serialize_chunked_body(mut p: @stack, chunks: Slice[Bytes]) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    let mut cap = 5
+    for i in 0..chunks.len {
+        match core::get(chunks, i) {
+            Some(ch) => {
+                if ch.len > 0 {
+                    cap += 20 + ch.len + 2
+                }
+            },
+            None => {
+            },
+        }
+    }
+    let mut w = match fmt::writer(mut p, cap) {
+        Ok(wr) => wr,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    for i in 0..chunks.len {
+        match core::get(chunks, i) {
+            Some(ch) => {
+                if ch.len > 0 {
+                    if !w.write_hex(ch.len as u64) || !w.write_str("\r\n") || !w.write_bytes(ch) || !w.write_str("\r\n") {
+                        return Err(HttpPoolFull)
+                    }
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if !w.write_str("0\r\n\r\n") {
+        return Err(HttpPoolFull)
+    }
+    copy_bytes(mut p, w.finish_view())
+}
+
+/// Parse a complete HTTP/1.1 request from `data` enforcing `limits`.
+/// Returns `(Request, bytes_consumed)`.
+pub fn parse_request(mut p: @stack, data: Bytes, limits: Limits) -> Result[(Request, i64), HttpError] @p ! Alloc(p) {
+    let (head, body_start) = match parse_request_head(mut p, data, 0, data.len, limits)? {
+        Some(pair) => pair,
+        None => return Err(UnexpectedEof),
+    }
+    match head.framing {
+        NoBody => {
+            let body = empty_bytes(mut p)?
+            Ok((Request { method: head.method, target: head.target, version: head.version, headers: head.headers, body: body }, body_start))
+        },
+        FixedLength(n) => {
+            if n > data.len - body_start {
+                return Err(UnexpectedEof)
+            }
+            let body = copy_bytes(mut p, bytes_slice(data, body_start, body_start + n)?)?
+            Ok((Request { method: head.method, target: head.target, version: head.version, headers: head.headers, body: body }, body_start + n))
+        },
+        Chunked => {
+            let rest = bytes_slice(data, body_start, data.len)?
+            let (body, chunked_consumed) = decode_chunked_body(mut p, rest, limits.max_body_bytes)?
+            Ok((Request { method: head.method, target: head.target, version: head.version, headers: head.headers, body: body }, body_start + chunked_consumed))
+        },
+        UntilEof => Err(ConflictingFraming),
+    }
+}
+
+/// Parse a complete HTTP/1.1 response from `data` enforcing `limits`.
+/// Returns `(Response, bytes_consumed)`.
+pub fn parse_response(mut p: @stack, data: Bytes, req_method: Method, limits: Limits) -> Result[(Response, i64), HttpError] @p ! Alloc(p) {
+    let (head, body_start) = match parse_response_head(mut p, data, 0, data.len, req_method, limits)? {
+        Some(pair) => pair,
+        None => return Err(UnexpectedEof),
+    }
+    match head.framing {
+        NoBody => {
+            let body = empty_bytes(mut p)?
+            Ok((Response { version: head.version, status: head.status, reason: head.reason, headers: head.headers, body: body }, body_start))
+        },
+        FixedLength(n) => {
+            if n > data.len - body_start {
+                return Err(UnexpectedEof)
+            }
+            let body = copy_bytes(mut p, bytes_slice(data, body_start, body_start + n)?)?
+            Ok((Response { version: head.version, status: head.status, reason: head.reason, headers: head.headers, body: body }, body_start + n))
+        },
+        Chunked => {
+            let rest = bytes_slice(data, body_start, data.len)?
+            let (body, chunked_consumed) = decode_chunked_body(mut p, rest, limits.max_body_bytes)?
+            Ok((Response { version: head.version, status: head.status, reason: head.reason, headers: head.headers, body: body }, body_start + chunked_consumed))
+        },
+        UntilEof => {
+            let avail = data.len - body_start
+            if limits.max_body_bytes >= 0 && avail > limits.max_body_bytes {
+                return Err(BodyTooLarge)
+            }
+            let body = copy_bytes(mut p, bytes_slice(data, body_start, data.len)?)?
+            Ok((Response { version: head.version, status: head.status, reason: head.reason, headers: head.headers, body: body }, data.len))
+        },
+    }
+}
+
+fn validate_headers_for_serialize(hdrs: Headers, body_len: i64, allow_chunked: bool) -> Result[(bool, bool), HttpError] {
+    let mut has_cl = false
+    let mut has_te = false
+    for i in 0..hdrs.count {
+        match core::get(hdrs.entries, i) {
+            Some(h) => {
+                let _ = validate_token(h.name)?
+                let _ = validate_header_value(h.value)?
+                if str::eq_ignore_ascii_case(h.name, "Content-Length") {
+                    has_cl = true
+                    let parsed = parse_content_length_value(h.value, None)?
+                    if !allow_chunked && body_len >= 0 && parsed != body_len {
+                        return Err(ConflictingFraming)
+                    }
+                } else if str::eq_ignore_ascii_case(h.name, "Transfer-Encoding") {
+                    has_te = true
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if has_cl && has_te {
+        return Err(ConflictingFraming)
+    }
+    Ok((has_cl, has_te))
+}
+
+fn headers_wire_size(hdrs: Headers) -> i64 {
+    let mut n = 0
+    for i in 0..hdrs.count {
+        match core::get(hdrs.entries, i) {
+            Some(h) => {
+                n += h.name.len + 2 + h.value.len + 2
+            },
+            None => {
+            },
+        }
+    }
+    n
+}
+
+fn write_headers_to_writer(mut w: fmt::Writer, hdrs: Headers) -> bool {
+    for i in 0..hdrs.count {
+        match core::get(hdrs.entries, i) {
+            Some(h) => {
+                if !w.write_str(h.name) || !w.write_str(": ") || !w.write_str(h.value) || !w.write_str("\r\n") {
+                    return false
+                }
+            },
+            None => {
+            },
+        }
+    }
+    true
+}
+
+/// Serialize an HTTP/1.1 request head (without body) into wire bytes, validating against injection.
+pub fn serialize_request_head(mut p: @stack, method: Method, target: Str, version: Version, hdrs: Headers, body_len: i64, chunked: bool) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    let m = method.as_str()
+    let _ = validate_method_token(m)?
+    let _ = validate_target(target)?
+    let (has_cl, has_te) = validate_headers_for_serialize(hdrs, if chunked {
+        -1
+    } else {
+        body_len
+    }, chunked)?
+    let need_cl = !chunked && !has_cl && !has_te && (body_len > 0 || method.eq(Post) || method.eq(Put) || method.eq(Patch))
+    let need_te = chunked && !has_te
+    if chunked && has_cl {
+        return Err(ConflictingFraming)
+    }
+    let cap = m.len + 1 + target.len + 1 + 8 + 2 + headers_wire_size(hdrs) + 64 + 2
+    let mut w = match fmt::writer(mut p, cap) {
+        Ok(wr) => wr,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    if !w.write_str(m) || !w.write_byte(32 as u8) || !w.write_str(target) || !w.write_byte(32 as u8) || !w.write_str(version.as_str()) || !w.write_str("\r\n") {
+        return Err(HttpPoolFull)
+    }
+    if !write_headers_to_writer(mut w, hdrs) {
+        return Err(HttpPoolFull)
+    }
+    if need_cl {
+        if !w.write_str("Content-Length: ") || !w.write_i64(body_len) || !w.write_str("\r\n") {
+            return Err(HttpPoolFull)
+        }
+    }
+    if need_te {
+        if !w.write_str("Transfer-Encoding: chunked\r\n") {
+            return Err(HttpPoolFull)
+        }
+    }
+    if !w.write_str("\r\n") {
+        return Err(HttpPoolFull)
+    }
+    copy_bytes(mut p, w.finish_view())
+}
+
+/// Serialize a complete HTTP/1.1 request (head + body) into wire bytes, rejecting header injection.
+pub fn serialize_request(mut p: @stack, request_msg: Request) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    let head_bytes = serialize_request_head(mut p, request_msg.method, request_msg.target, request_msg.version, request_msg.headers, request_msg.body.len, false)?
+    if request_msg.body.len == 0 {
+        return Ok(head_bytes)
+    }
+    let mut out = match Bytes::try_alloc(mut p, head_bytes.len + request_msg.body.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let _ = bytes::copy_into(mut out, 0, head_bytes)
+    let _ = bytes::copy_into(mut out, head_bytes.len, request_msg.body)
+    Ok(out)
+}
+
+/// Serialize an HTTP/1.1 response into wire bytes, rejecting header injection and invalid status codes.
+pub fn serialize_response(mut p: @stack, resp: Response) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    serialize_response_for_method(mut p, resp, Get)
+}
+
+fn serialize_response_for_method(mut p: @stack, resp: Response, req_method: Method) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    let _ = status_code(resp.status.code)?
+    let reason = if resp.reason.len > 0 {
+        resp.reason
+    } else {
+        resp.status.reason_phrase()
+    }
+    let _ = validate_reason_phrase(reason)?
+    let suppress_body = req_method.eq(Head) || !resp.status.allows_body()
+    let (has_cl, has_te) = validate_headers_for_serialize(resp.headers, if suppress_body {
+        -1
+    } else {
+        resp.body.len
+    }, false)?
+    let need_cl = !has_cl && !has_te && resp.status.allows_body()
+    let body_to_write = if suppress_body {
+        0
+    } else {
+        resp.body.len
+    }
+    let extra_chunk = if !suppress_body && has_te {
+        32
+    } else {
+        0
+    }
+    let cap = 8 + 1 + 3 + 1 + reason.len + 2 + headers_wire_size(resp.headers) + 48 + 2 + body_to_write + extra_chunk
+    let mut w = match fmt::writer(mut p, cap) {
+        Ok(wr) => wr,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    if !w.write_str(resp.version.as_str()) || !w.write_byte(32 as u8) || !w.write_u64(resp.status.code as u64) || !w.write_byte(32 as u8) || !w.write_str(reason) || !w.write_str("\r\n") {
+        return Err(HttpPoolFull)
+    }
+    if !write_headers_to_writer(mut w, resp.headers) {
+        return Err(HttpPoolFull)
+    }
+    if need_cl {
+        if !w.write_str("Content-Length: ") || !w.write_i64(resp.body.len) || !w.write_str("\r\n") {
+            return Err(HttpPoolFull)
+        }
+    }
+    if !w.write_str("\r\n") {
+        return Err(HttpPoolFull)
+    }
+    if !suppress_body {
+        if has_te {
+            if resp.body.len > 0 {
+                if !w.write_hex(resp.body.len as u64) || !w.write_str("\r\n") || !w.write_bytes(resp.body) || !w.write_str("\r\n") {
+                    return Err(HttpPoolFull)
+                }
+            }
+            if !w.write_str("0\r\n\r\n") {
+                return Err(HttpPoolFull)
+            }
+        } else if body_to_write > 0 && !w.write_bytes(resp.body) {
+            return Err(HttpPoolFull)
+        }
+    }
+    copy_bytes(mut p, w.finish_view())
+}
+
+// ============================================================================
+// Buffered Connection & Streaming Body I/O (TCP and TLS)
+// ============================================================================
+/// Allocate a reusable connection read buffer in pool `p`.
+pub fn conn_buf(mut p: @stack, capacity: i64, limits: Limits) -> Result[ConnBuf, HttpError] @p ! Alloc(p) {
+    if capacity <= 0 {
+        return Err(HttpPoolFull)
+    }
+    let b = match Bytes::try_alloc(mut p, capacity, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    Ok(ConnBuf { buf: b, pos: 0, end: 0, limits: limits })
+}
+
+impl ConnBuf {
+    pub fn buffered_len(self) -> i64 {
+        self.end - self.pos
+    }
+
+    pub fn capacity(self) -> i64 {
+        self.buf.len
+    }
+
+    pub fn clear(mut self) {
+        self.pos = 0
+        self.end = 0
+    }
+
+    pub fn compact(mut self) {
+        if self.pos == 0 {
+            return
+        }
+        let avail = self.end - self.pos
+        if avail <= 0 {
+            self.pos = 0
+            self.end = 0
+            return
+        }
+        let mut b = self.buf
+        let _ = bytes::copy_within(mut b, self.pos, self.end, 0)
+        self.pos = 0
+        self.end = avail
+    }
+}
+
+/// Create a streaming `BodyReader` from parsed `BodyFraming` and a maximum body size bound.
+pub fn body_reader(framing: BodyFraming, max_body_bytes: i64) -> BodyReader {
+    match framing {
+        NoBody => BodyReader { mode: 0, remaining: 0, total_read: 0, max_body_bytes: max_body_bytes },
+        FixedLength(n) => {
+            if n <= 0 {
+                BodyReader { mode: 0, remaining: 0, total_read: 0, max_body_bytes: max_body_bytes }
+            } else {
+                BodyReader { mode: 1, remaining: n, total_read: 0, max_body_bytes: max_body_bytes }
+            }
+        },
+        Chunked => BodyReader { mode: 2, remaining: 0, total_read: 0, max_body_bytes: max_body_bytes },
+        UntilEof => BodyReader { mode: 6, remaining: 0, total_read: 0, max_body_bytes: max_body_bytes },
+    }
+}
+
+impl BodyReader {
+    pub fn is_done(self) -> bool {
+        self.mode == 0
+    }
+
+    pub fn bytes_read(self) -> i64 {
+        self.total_read
+    }
+}
+
+fn map_net_err(e: net::NetError) -> HttpError {
+    match e {
+        net::TimedOut => TimedOut,
+        net::NetPoolFull => HttpPoolFull,
+        other => NetworkError(other),
+    }
+}
+
+fn map_tls_err(e: tls::TlsError) -> HttpError {
+    match e {
+        tls::TimedOut => TimedOut,
+        tls::TlsPoolFull => HttpPoolFull,
+        other => TlsFailed(other),
+    }
+}
+
+fn deadline_from_timeout(timeout_ms: i64) -> i64 ! Clock {
+    if timeout_ms <= 0 {
+        return 0
+    }
+    let now = clock::now_ms()
+    if now < 0 || timeout_ms > 9223372036854775807 - now {
+        9223372036854775807
+    } else {
+        now + timeout_ms
+    }
+}
+
+fn remaining_timeout(deadline_ms: i64) -> Result[i64, HttpError] ! Clock {
+    if deadline_ms <= 0 {
+        return Ok(0)
+    }
+    let now = clock::now_ms()
+    if now >= deadline_ms {
+        return Err(TimedOut)
+    }
+    Ok(deadline_ms - now)
+}
+
+fn fill_buf_tcp(mut stream: net::TcpStream, mut conn: ConnBuf, deadline_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    if conn.end == conn.buf.len {
+        conn.compact()
+    }
+    if conn.end >= conn.buf.len {
+        return Err(HeadersTooLarge)
+    }
+    let rem = remaining_timeout(deadline_ms)?
+    let mut tail = bytes_slice(conn.buf, conn.end, conn.buf.len)?
+    let n = match stream.receive(mut tail, rem).await {
+        Ok(v) => v,
+        Err(e) => return Err(map_net_err(e)),
+    }
+    conn.end += n
+    Ok(n)
+}
+
+fn fill_buf_tls(mut stream: tls::TlsStream, mut conn: ConnBuf, deadline_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    if conn.end == conn.buf.len {
+        conn.compact()
+    }
+    if conn.end >= conn.buf.len {
+        return Err(HeadersTooLarge)
+    }
+    let rem = remaining_timeout(deadline_ms)?
+    let mut tail = bytes_slice(conn.buf, conn.end, conn.buf.len)?
+    let n = match tls::receive(mut stream, mut tail, rem).await {
+        Ok(v) => v,
+        Err(e) => return Err(map_tls_err(e)),
+    }
+    conn.end += n
+    Ok(n)
+}
+
+fn send_raw_tcp(mut stream: net::TcpStream, data: Bytes, deadline_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    if data.len == 0 {
+        return Ok(0)
+    }
+    let mut sent = 0
+    while sent < data.len {
+        let rem = remaining_timeout(deadline_ms)?
+        let tail = bytes_slice(data, sent, data.len)?
+        let n = match stream.send(tail, rem).await {
+            Ok(v) => v,
+            Err(e) => return Err(map_net_err(e)),
+        }
+        if n <= 0 {
+            return Err(UnexpectedEof)
+        }
+        sent += n
+    }
+    Ok(sent)
+}
+
+fn send_raw_tls(mut stream: tls::TlsStream, data: Bytes, deadline_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    if data.len == 0 {
+        return Ok(0)
+    }
+    let mut sent = 0
+    while sent < data.len {
+        let rem = remaining_timeout(deadline_ms)?
+        let tail = bytes_slice(data, sent, data.len)?
+        let n = match tls::send(mut stream, tail, rem).await {
+            Ok(v) => v,
+            Err(e) => return Err(map_tls_err(e)),
+        }
+        if n <= 0 {
+            return Err(UnexpectedEof)
+        }
+        sent += n
+    }
+    Ok(sent)
+}
+
+/// Write HTTP/1.1 request headers to a TCP stream (optionally starting a chunked body).
+pub fn write_request_head_tcp(mut stream: net::TcpStream, method: Method, target: Str, hdrs: Headers, body_len: i64, chunked: bool, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(32768)
+    let wire = serialize_request_head(mut scratch, method, target, Http11, hdrs, body_len, chunked)?
+    send_raw_tcp(mut stream, wire, deadline).await
+}
+
+/// Write HTTP/1.1 request headers to a TLS stream (optionally starting a chunked body).
+pub fn write_request_head_tls(mut stream: tls::TlsStream, method: Method, target: Str, hdrs: Headers, body_len: i64, chunked: bool, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(32768)
+    let wire = serialize_request_head(mut scratch, method, target, Http11, hdrs, body_len, chunked)?
+    send_raw_tls(mut stream, wire, deadline).await
+}
+
+/// Write a single HTTP/1.1 chunked-encoded body chunk to a TCP stream.
+pub fn write_body_chunk_tcp(mut stream: net::TcpStream, chunk: Bytes, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    if chunk.len == 0 {
+        return Ok(0)
+    }
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(256)
+    let mut w = match fmt::writer(mut scratch, 32) {
+        Ok(wr) => wr,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let _ = w.write_hex(chunk.len as u64)
+    let _ = w.write_str("\r\n")
+    let crlf = match Bytes::from_str(mut scratch, "\r\n") {
+        Ok(v) => v,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let hdr_view = w.finish_view()
+    let mut total = 0
+    for i in 0..3 {
+        let part = if i == 0 {
+            hdr_view
+        } else if i == 1 {
+            chunk
+        } else {
+            crlf
+        }
+        total += send_raw_tcp(mut stream, part, deadline).await?
+    }
+    Ok(total)
+}
+
+/// Write a single HTTP/1.1 chunked-encoded body chunk to a TLS stream.
+pub fn write_body_chunk_tls(mut stream: tls::TlsStream, chunk: Bytes, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    if chunk.len == 0 {
+        return Ok(0)
+    }
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(256)
+    let mut w = match fmt::writer(mut scratch, 32) {
+        Ok(wr) => wr,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let _ = w.write_hex(chunk.len as u64)
+    let _ = w.write_str("\r\n")
+    let crlf = match Bytes::from_str(mut scratch, "\r\n") {
+        Ok(v) => v,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let hdr_view = w.finish_view()
+    let mut total = 0
+    for i in 0..3 {
+        let part = if i == 0 {
+            hdr_view
+        } else if i == 1 {
+            chunk
+        } else {
+            crlf
+        }
+        total += send_raw_tls(mut stream, part, deadline).await?
+    }
+    Ok(total)
+}
+
+/// Terminate an HTTP/1.1 chunked request or response body on a TCP stream.
+pub fn finish_chunked_tcp(mut stream: net::TcpStream, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(128)
+    let end_chunk = match Bytes::from_str(mut scratch, "0\r\n\r\n") {
+        Ok(v) => v,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    send_raw_tcp(mut stream, end_chunk, deadline).await
+}
+
+/// Terminate an HTTP/1.1 chunked request or response body on a TLS stream.
+pub fn finish_chunked_tls(mut stream: tls::TlsStream, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(128)
+    let end_chunk = match Bytes::from_str(mut scratch, "0\r\n\r\n") {
+        Ok(v) => v,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    send_raw_tls(mut stream, end_chunk, deadline).await
+}
+
+/// Read an HTTP/1.1 response head from a TCP stream into pool `p`.
+pub fn read_response_head_tcp(mut p: @stack, mut stream: net::TcpStream, mut conn: ConnBuf, req_method: Method, timeout_ms: i64) -> Result[ResponseHead, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    while true {
+        if conn.end > conn.pos {
+            match parse_response_head(mut p, conn.buf, conn.pos, conn.end, req_method, conn.limits)? {
+                Some((head, next_pos)) => {
+                    conn.pos = next_pos
+                    return Ok(head)
+                },
+                None => {
+                },
+            }
+        }
+        let n = fill_buf_tcp(mut stream, mut conn, deadline).await?
+        if n == 0 {
+            return Err(UnexpectedEof)
+        }
+    }
+    Err(UnexpectedEof)
+}
+
+/// Read an HTTP/1.1 response head from a TLS stream into pool `p`.
+pub fn read_response_head_tls(mut p: @stack, mut stream: tls::TlsStream, mut conn: ConnBuf, req_method: Method, timeout_ms: i64) -> Result[ResponseHead, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    while true {
+        if conn.end > conn.pos {
+            match parse_response_head(mut p, conn.buf, conn.pos, conn.end, req_method, conn.limits)? {
+                Some((head, next_pos)) => {
+                    conn.pos = next_pos
+                    return Ok(head)
+                },
+                None => {
+                },
+            }
+        }
+        let n = fill_buf_tls(mut stream, mut conn, deadline).await?
+        if n == 0 {
+            return Err(UnexpectedEof)
+        }
+    }
+    Err(UnexpectedEof)
+}
+
+fn step_body_from_buf(mut conn: ConnBuf, mut reader: BodyReader, mut dst: Bytes) -> Result[i64, HttpError] {
+    // Returns: >0 bytes copied to dst, 0 if reader.is_done(), -1 if more wire bytes are needed.
+    if reader.mode == 0 || dst.len <= 0 {
+        return Ok(0)
+    }
+    while true {
+        if reader.mode == 0 {
+            return Ok(0)
+        }
+        if reader.mode == 1 {
+            // Fixed-length
+            let avail = conn.end - conn.pos
+            if avail <= 0 {
+                return Ok(-1)
+            }
+            let mut take = if avail < reader.remaining {
+                avail
+            } else {
+                reader.remaining
+            }
+            if take > dst.len {
+                take = dst.len
+            }
+            if reader.max_body_bytes >= 0 && take > reader.max_body_bytes - reader.total_read {
+                return Err(BodyTooLarge)
+            }
+            let src = bytes_slice(conn.buf, conn.pos, conn.pos + take)?
+            let _ = bytes::copy_into(mut dst, 0, src)
+            conn.pos += take
+            reader.remaining -= take
+            reader.total_read += take
+            if reader.remaining == 0 {
+                reader.mode = 0
+            }
+            return Ok(take)
+        }
+        if reader.mode == 2 {
+            // Chunked: need chunk-size line
+            let cr = match find_strict_crlf(conn.buf, conn.pos, conn.end, conn.limits.max_line_bytes)? {
+                Some(idx) => idx,
+                None => return Ok(-1),
+            }
+            let chunk_len = parse_chunk_size_line(conn.buf, conn.pos, cr)?
+            conn.pos = cr + 2
+            if chunk_len == 0 {
+                reader.mode = 5
+            } else {
+                if reader.max_body_bytes >= 0 && chunk_len > reader.max_body_bytes - reader.total_read {
+                    return Err(BodyTooLarge)
+                }
+                reader.remaining = chunk_len
+                reader.mode = 3
+            }
+            continue
+        }
+        if reader.mode == 3 {
+            // Chunked: read chunk data
+            let avail = conn.end - conn.pos
+            if avail <= 0 {
+                return Ok(-1)
+            }
+            let mut take = if avail < reader.remaining {
+                avail
+            } else {
+                reader.remaining
+            }
+            if take > dst.len {
+                take = dst.len
+            }
+            let src = bytes_slice(conn.buf, conn.pos, conn.pos + take)?
+            let _ = bytes::copy_into(mut dst, 0, src)
+            conn.pos += take
+            reader.remaining -= take
+            reader.total_read += take
+            if reader.remaining == 0 {
+                reader.mode = 4
+            }
+            return Ok(take)
+        }
+        if reader.mode == 4 {
+            // Chunked: expect trailing CRLF after chunk payload
+            let avail = conn.end - conn.pos
+            if avail < 2 {
+                return Ok(-1)
+            }
+            if core::octet(conn.buf, conn.pos) != 13 || core::octet(conn.buf, conn.pos + 1) != 10 {
+                return Err(InvalidChunkedEncoding)
+            }
+            conn.pos += 2
+            reader.mode = 2
+            continue
+        }
+        if reader.mode == 5 {
+            // Chunked: drain trailers until empty CRLF
+            let cr = match find_strict_crlf(conn.buf, conn.pos, conn.end, conn.limits.max_line_bytes)? {
+                Some(idx) => idx,
+                None => return Ok(-1),
+            }
+            if cr == conn.pos {
+                conn.pos = cr + 2
+                reader.mode = 0
+                return Ok(0)
+            }
+            let mut colon = -1
+            for i in conn.pos..cr {
+                if core::octet(conn.buf, i) == 58 {
+                    colon = i
+                    break
+                }
+            }
+            if colon <= conn.pos {
+                return Err(InvalidChunkedEncoding)
+            }
+            for i in conn.pos..colon {
+                if !is_tchar(core::octet(conn.buf, i)) {
+                    return Err(InvalidChunkedEncoding)
+                }
+            }
+            conn.pos = cr + 2
+            continue
+        }
+        if reader.mode == 6 {
+            // UntilEof
+            let avail = conn.end - conn.pos
+            if avail <= 0 {
+                return Ok(-1)
+            }
+            let take = if avail < dst.len {
+                avail
+            } else {
+                dst.len
+            }
+            if reader.max_body_bytes >= 0 && take > reader.max_body_bytes - reader.total_read {
+                return Err(BodyTooLarge)
+            }
+            let src = bytes_slice(conn.buf, conn.pos, conn.pos + take)?
+            let _ = bytes::copy_into(mut dst, 0, src)
+            conn.pos += take
+            reader.total_read += take
+            return Ok(take)
+        }
+        return Err(ConflictingFraming)
+    }
+    Ok(0)
+}
+
+/// Read the next chunk of a streaming HTTP/1.1 body from a TCP stream into `dst`.
+/// Returns `Ok(0)` once the body is completely consumed (`reader.is_done()`).
+pub fn read_body_chunk_tcp(mut stream: net::TcpStream, mut conn: ConnBuf, mut reader: BodyReader, mut dst: Bytes, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    while true {
+        let step = step_body_from_buf(mut conn, mut reader, mut dst)?
+        if step >= 0 {
+            return Ok(step)
+        }
+        let n = fill_buf_tcp(mut stream, mut conn, deadline).await?
+        if n == 0 {
+            if reader.mode == 6 {
+                reader.mode = 0
+                return Ok(0)
+            }
+            return Err(UnexpectedEof)
+        }
+    }
+    Ok(0)
+}
+
+/// Read the next chunk of a streaming HTTP/1.1 body from a TLS stream into `dst`.
+/// Returns `Ok(0)` once the body is completely consumed (`reader.is_done()`).
+pub fn read_body_chunk_tls(mut stream: tls::TlsStream, mut conn: ConnBuf, mut reader: BodyReader, mut dst: Bytes, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    while true {
+        let step = step_body_from_buf(mut conn, mut reader, mut dst)?
+        if step >= 0 {
+            return Ok(step)
+        }
+        let n = fill_buf_tls(mut stream, mut conn, deadline).await?
+        if n == 0 {
+            if reader.mode == 6 {
+                reader.mode = 0
+                return Ok(0)
+            }
+            return Err(UnexpectedEof)
+        }
+    }
+    Ok(0)
+}
+
+fn initial_body_capacity(framing: BodyFraming, max_body_bytes: i64) -> Result[(i64, i64), HttpError] {
+    let max_b = if max_body_bytes >= 0 {
+        max_body_bytes
+    } else {
+        1048576
+    }
+    match framing {
+        NoBody => Ok((0, max_b)),
+        FixedLength(n) => {
+            if max_body_bytes >= 0 && n > max_body_bytes {
+                return Err(BodyTooLarge)
+            }
+            Ok((n, max_b))
+        },
+        _ => {
+            let max_cap = max_b + 1
+            let mut cap = if max_cap < 4096 {
+                max_cap
+            } else {
+                4096
+            }
+            if cap < 64 {
+                cap = 64
+            }
+            if cap > max_cap {
+                cap = max_cap
+            }
+            Ok((cap, max_b))
+        },
+    }
+}
+
+fn grow_body_buf(mut p: @stack, acc: Bytes, total: i64, max_b: i64) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    if total > max_b {
+        return Err(BodyTooLarge)
+    }
+    let max_cap = max_b + 1
+    let mut new_cap = acc.len * 2
+    if new_cap <= total {
+        new_cap = total + 64
+    }
+    if new_cap > max_cap {
+        new_cap = max_cap
+    }
+    let mut grown = match Bytes::try_alloc(mut p, new_cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    if total > 0 {
+        let _ = bytes::copy_into(mut grown, 0, bytes_slice(acc, 0, total)?)
+    }
+    Ok(grown)
+}
+
+fn read_body_all_tcp(mut p: @stack, mut stream: net::TcpStream, mut conn: ConnBuf, framing: BodyFraming, deadline_ms: i64) -> Result[Bytes, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let (init_cap, max_b) = initial_body_capacity(framing, conn.limits.max_body_bytes)?
+    let mut reader = body_reader(framing, max_b)
+    if reader.is_done() {
+        return empty_bytes(mut p)
+    }
+    let mut acc = match Bytes::try_alloc(mut p, init_cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let mut total = 0
+    while !reader.is_done() {
+        if total >= acc.len {
+            acc = grow_body_buf(mut p, acc, total, max_b)?
+        }
+        let rem = remaining_timeout(deadline_ms)?
+        let mut dst = bytes_slice(acc, total, acc.len)?
+        let k = read_body_chunk_tcp(mut stream, mut conn, mut reader, mut dst, rem).await?
+        if k == 0 {
+            if !reader.is_done() {
+                return Err(UnexpectedEof)
+            }
+            break
+        }
+        total += k
+        if total > max_b {
+            return Err(BodyTooLarge)
+        }
+    }
+    bytes_slice(acc, 0, total)
+}
+
+fn read_body_all_tls(mut p: @stack, mut stream: tls::TlsStream, mut conn: ConnBuf, framing: BodyFraming, deadline_ms: i64) -> Result[Bytes, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let (init_cap, max_b) = initial_body_capacity(framing, conn.limits.max_body_bytes)?
+    let mut reader = body_reader(framing, max_b)
+    if reader.is_done() {
+        return empty_bytes(mut p)
+    }
+    let mut acc = match Bytes::try_alloc(mut p, init_cap, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let mut total = 0
+    while !reader.is_done() {
+        if total >= acc.len {
+            acc = grow_body_buf(mut p, acc, total, max_b)?
+        }
+        let rem = remaining_timeout(deadline_ms)?
+        let mut dst = bytes_slice(acc, total, acc.len)?
+        let k = read_body_chunk_tls(mut stream, mut conn, mut reader, mut dst, rem).await?
+        if k == 0 {
+            if !reader.is_done() {
+                return Err(UnexpectedEof)
+            }
+            break
+        }
+        total += k
+        if total > max_b {
+            return Err(BodyTooLarge)
+        }
+    }
+    bytes_slice(acc, 0, total)
+}
+
+/// Read a complete HTTP/1.1 response from a TCP stream into pool `p`.
+pub fn read_response_tcp(mut p: @stack, mut stream: net::TcpStream, mut conn: ConnBuf, req_method: Method, timeout_ms: i64) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    let head = read_response_head_tcp(mut p, mut stream, mut conn, req_method, remaining_timeout(deadline)?).await?
+    let body = read_body_all_tcp(mut p, mut stream, mut conn, head.framing, deadline).await?
+    Ok(Response { version: head.version, status: head.status, reason: head.reason, headers: head.headers, body: body })
+}
+
+/// Read a complete HTTP/1.1 response from a TLS stream into pool `p`.
+pub fn read_response_tls(mut p: @stack, mut stream: tls::TlsStream, mut conn: ConnBuf, req_method: Method, timeout_ms: i64) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    let head = read_response_head_tls(mut p, mut stream, mut conn, req_method, remaining_timeout(deadline)?).await?
+    let body = read_body_all_tls(mut p, mut stream, mut conn, head.framing, deadline).await?
+    Ok(Response { version: head.version, status: head.status, reason: head.reason, headers: head.headers, body: body })
+}
+
+/// Send an HTTP/1.1 request and read its response over an existing persistent TCP connection.
+pub fn send_request_tcp(mut p: @stack, mut stream: net::TcpStream, mut conn: ConnBuf, request_msg: Request, timeout_ms: i64) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(32768)
+    let head_wire = serialize_request_head(mut scratch, request_msg.method, request_msg.target, Http11, request_msg.headers, request_msg.body.len, false)?
+    for i in 0..2 {
+        let part = if i == 0 {
+            head_wire
+        } else {
+            request_msg.body
+        }
+        if part.len > 0 {
+            let _ = send_raw_tcp(mut stream, part, deadline).await?
+        }
+    }
+    read_response_tcp(mut p, mut stream, mut conn, request_msg.method, remaining_timeout(deadline)?).await
+}
+
+/// Send an HTTP/1.1 request and read its response over an existing persistent TLS connection.
+pub fn send_request_tls(mut p: @stack, mut stream: tls::TlsStream, mut conn: ConnBuf, request_msg: Request, timeout_ms: i64) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(32768)
+    let head_wire = serialize_request_head(mut scratch, request_msg.method, request_msg.target, Http11, request_msg.headers, request_msg.body.len, false)?
+    for i in 0..2 {
+        let part = if i == 0 {
+            head_wire
+        } else {
+            request_msg.body
+        }
+        if part.len > 0 {
+            let _ = send_raw_tls(mut stream, part, deadline).await?
+        }
+    }
+    read_response_tls(mut p, mut stream, mut conn, request_msg.method, remaining_timeout(deadline)?).await
+}
+
+/// Read an HTTP/1.1 request head from a TCP stream into pool `p`.
+/// Returns `Ok(None)` on clean EOF before any request bytes arrive.
+pub fn read_request_head_tcp(mut p: @stack, mut stream: net::TcpStream, mut conn: ConnBuf, timeout_ms: i64) -> Result[Option[RequestHead], HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    let mut saw_bytes = conn.end > conn.pos
+    while true {
+        if conn.end > conn.pos {
+            match parse_request_head(mut p, conn.buf, conn.pos, conn.end, conn.limits)? {
+                Some((head, next_pos)) => {
+                    conn.pos = next_pos
+                    return Ok(Some(head))
+                },
+                None => {
+                },
+            }
+        }
+        let n = fill_buf_tcp(mut stream, mut conn, deadline).await?
+        if n == 0 {
+            if !saw_bytes {
+                return Ok(None)
+            }
+            return Err(UnexpectedEof)
+        }
+        saw_bytes = true
+    }
+    Ok(None)
+}
+
+/// Read an HTTP/1.1 request head from a TLS stream into pool `p`.
+/// Returns `Ok(None)` on clean EOF before any request bytes arrive.
+pub fn read_request_head_tls(mut p: @stack, mut stream: tls::TlsStream, mut conn: ConnBuf, timeout_ms: i64) -> Result[Option[RequestHead], HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    let mut saw_bytes = conn.end > conn.pos
+    while true {
+        if conn.end > conn.pos {
+            match parse_request_head(mut p, conn.buf, conn.pos, conn.end, conn.limits)? {
+                Some((head, next_pos)) => {
+                    conn.pos = next_pos
+                    return Ok(Some(head))
+                },
+                None => {
+                },
+            }
+        }
+        let n = fill_buf_tls(mut stream, mut conn, deadline).await?
+        if n == 0 {
+            if !saw_bytes {
+                return Ok(None)
+            }
+            return Err(UnexpectedEof)
+        }
+        saw_bytes = true
+    }
+    Ok(None)
+}
+
+/// Read a complete HTTP/1.1 request from a TCP stream into pool `p`.
+/// Returns `Ok(None)` on clean EOF at a request boundary.
+pub fn read_request_tcp(mut p: @stack, mut stream: net::TcpStream, mut conn: ConnBuf, timeout_ms: i64) -> Result[Option[Request], HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    let head = match read_request_head_tcp(mut p, mut stream, mut conn, remaining_timeout(deadline)?).await? {
+        Some(h) => h,
+        None => return Ok(None),
+    }
+    let body = read_body_all_tcp(mut p, mut stream, mut conn, head.framing, deadline).await?
+    Ok(Some(Request { method: head.method, target: head.target, version: head.version, headers: head.headers, body: body }))
+}
+
+/// Read a complete HTTP/1.1 request from a TLS stream into pool `p`.
+/// Returns `Ok(None)` on clean EOF at a request boundary.
+pub fn read_request_tls(mut p: @stack, mut stream: tls::TlsStream, mut conn: ConnBuf, timeout_ms: i64) -> Result[Option[Request], HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let deadline = deadline_from_timeout(timeout_ms)
+    let head = match read_request_head_tls(mut p, mut stream, mut conn, remaining_timeout(deadline)?).await? {
+        Some(h) => h,
+        None => return Ok(None),
+    }
+    let body = read_body_all_tls(mut p, mut stream, mut conn, head.framing, deadline).await?
+    Ok(Some(Request { method: head.method, target: head.target, version: head.version, headers: head.headers, body: body }))
+}
+
+fn build_response_wire_parts(mut p: @stack, resp: Response, req_method: Method) -> Result[(Bytes, Bytes, Bytes), HttpError] @p ! Alloc(p) {
+    let suppress_body = req_method.eq(Head) || !resp.status.allows_body()
+    let _ = status_code(resp.status.code)?
+    let reason = if resp.reason.len > 0 {
+        resp.reason
+    } else {
+        resp.status.reason_phrase()
+    }
+    let _ = validate_reason_phrase(reason)?
+    let (has_cl, has_te) = validate_headers_for_serialize(resp.headers, if suppress_body {
+        -1
+    } else {
+        resp.body.len
+    }, false)?
+    let need_cl = !has_cl && !has_te && resp.status.allows_body()
+    let cap = 8 + 1 + 3 + 1 + reason.len + 2 + headers_wire_size(resp.headers) + 80 + 2
+    let mut w = match fmt::writer(mut p, cap) {
+        Ok(wr) => wr,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    if !w.write_str(resp.version.as_str()) || !w.write_byte(32 as u8) || !w.write_u64(resp.status.code as u64) || !w.write_byte(32 as u8) || !w.write_str(reason) || !w.write_str("\r\n") {
+        return Err(HttpPoolFull)
+    }
+    if !write_headers_to_writer(mut w, resp.headers) {
+        return Err(HttpPoolFull)
+    }
+    if need_cl {
+        if !w.write_str("Content-Length: ") || !w.write_i64(resp.body.len) || !w.write_str("\r\n") {
+            return Err(HttpPoolFull)
+        }
+    }
+    if !w.write_str("\r\n") {
+        return Err(HttpPoolFull)
+    }
+    let empty_b = empty_bytes(mut p)?
+    if suppress_body {
+        return Ok((w.finish_view(), empty_b, empty_b))
+    }
+    if has_te {
+        if resp.body.len > 0 {
+            if !w.write_hex(resp.body.len as u64) || !w.write_str("\r\n") {
+                return Err(HttpPoolFull)
+            }
+            let trailer = match Bytes::from_str(mut p, "\r\n0\r\n\r\n") {
+                Ok(v) => v,
+                Err(_) => return Err(HttpPoolFull),
+            }
+            return Ok((w.finish_view(), resp.body, trailer))
+        }
+        if !w.write_str("0\r\n\r\n") {
+            return Err(HttpPoolFull)
+        }
+        return Ok((w.finish_view(), empty_b, empty_b))
+    }
+    Ok((w.finish_view(), resp.body, empty_b))
+}
+
+/// Write an HTTP/1.1 response to a TCP stream.
+pub fn write_response_tcp(mut stream: net::TcpStream, resp: Response, req_method: Method, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(32768)
+    let (p0, p1, p2) = build_response_wire_parts(mut scratch, resp, req_method)?
+    let mut sent = 0
+    for i in 0..3 {
+        let part = if i == 0 {
+            p0
+        } else if i == 1 {
+            p1
+        } else {
+            p2
+        }
+        if part.len > 0 {
+            sent += send_raw_tcp(mut stream, part, deadline).await?
+        }
+    }
+    Ok(sent)
+}
+
+/// Write an HTTP/1.1 response to a TLS stream.
+pub fn write_response_tls(mut stream: tls::TlsStream, resp: Response, req_method: Method, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool scratch = StackPool::fixed(32768)
+    let (p0, p1, p2) = build_response_wire_parts(mut scratch, resp, req_method)?
+    let mut sent = 0
+    for i in 0..3 {
+        let part = if i == 0 {
+            p0
+        } else if i == 1 {
+            p1
+        } else {
+            p2
+        }
+        if part.len > 0 {
+            sent += send_raw_tls(mut stream, part, deadline).await?
+        }
+    }
+    Ok(sent)
+}
+
+fn serialize_error_response_bytes(mut p: @stack, status: StatusCode) -> Result[Bytes, HttpError] @p ! Alloc(p) {
+    let mut resp = response_text(mut p, status, status.reason_phrase())?
+    let _ = resp.headers.set("Connection", "close")?
+    serialize_response(mut p, resp)
+}
+
+/// Write a structured HTTP error response (`400`, `408`, `413`, `431`, `500`, `501`) with `Connection: close`.
+pub fn write_error_response_tcp(mut stream: net::TcpStream, status: StatusCode, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool err_pool = StackPool::fixed(4096)
+    let wire = serialize_error_response_bytes(mut err_pool, status)?
+    send_raw_tcp(mut stream, wire, deadline).await
+}
+
+/// Write a structured HTTP error response over a TLS stream with `Connection: close`.
+pub fn write_error_response_tls(mut stream: tls::TlsStream, status: StatusCode, timeout_ms: i64) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let deadline = deadline_from_timeout(timeout_ms)
+    pool err_pool = StackPool::fixed(4096)
+    let wire = serialize_error_response_bytes(mut err_pool, status)?
+    send_raw_tls(mut stream, wire, deadline).await
+}
+
+// ============================================================================
+// High-Level HTTP/1.1 + HTTPS Client (DNS, Timeouts, Redirects, Compression)
+// ============================================================================
+fn build_client_headers(mut p: @stack, u: url::Url, extra: Option[Headers], config: ClientConfig, cross_origin: bool, dropped_body: bool) -> Result[Headers, HttpError] @p ! Alloc(p) {
+    let mut hdrs = headers_with_limits(mut p, config.limits)?
+    match extra {
+        Some(ex) => {
+            for i in 0..ex.count {
+                match core::get(ex.entries, i) {
+                    Some(h) => {
+                        if cross_origin && (str::eq_ignore_ascii_case(h.name, "Authorization") || str::eq_ignore_ascii_case(h.name, "Cookie")) {
+                            continue
+                        }
+                        if dropped_body && (str::eq_ignore_ascii_case(h.name, "Content-Type") || str::eq_ignore_ascii_case(h.name, "Content-Length")) {
+                            continue
+                        }
+                        if str::eq_ignore_ascii_case(h.name, "Host") {
+                            continue
+                        }
+                        let _ = hdrs.append(h.name, h.value)?
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        None => {
+        },
+    }
+    let host_hdr = match u.host_header(mut p) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Err(InvalidUrl(url::InvalidHost)),
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    let _ = hdrs.set("Host", host_hdr)?
+    if !hdrs.contains("User-Agent") && config.user_agent.len > 0 {
+        let _ = hdrs.set("User-Agent", config.user_agent)?
+    }
+    if !hdrs.contains("Connection") {
+        let _ = hdrs.set("Connection", "close")?
+    }
+    if config.auto_decompress && !hdrs.contains("Accept-Encoding") {
+        let _ = hdrs.set("Accept-Encoding", "gzip, deflate, zstd, br")?
+    }
+    Ok(hdrs)
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    let c = status.code as i64
+    c == 301 || c == 302 || c == 303 || c == 307 || c == 308
+}
+
+fn same_origin(a: url::Url, b: url::Url) -> bool {
+    if !a.scheme.eq(b.scheme) {
+        return false
+    }
+    let pa = match a.effective_port() {
+        Some(v) => v as i64,
+        None => -1,
+    }
+    let pb = match b.effective_port() {
+        Some(v) => v as i64,
+        None => -1,
+    }
+    if pa != pb {
+        return false
+    }
+    match a.host {
+        Some(ha) => match b.host {
+            Some(hb) => ha.eq(hb),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn finish_client_response(mut p: @stack, resp: Response, config: ClientConfig) -> Result[Response, HttpError] @p ! Alloc(p) {
+    if !config.auto_decompress || !resp.headers.contains("Content-Encoding") {
+        return Ok(resp)
+    }
+    let decoded = resp.decoded_body(mut p, config.limits.max_body_bytes)?
+    let mut hdrs = resp.headers
+    let _ = hdrs.remove("Content-Encoding")
+    let _ = hdrs.remove("Content-Length")
+    Ok(Response { version: resp.version, status: resp.status, reason: resp.reason, headers: hdrs, body: decoded })
+}
+
+fn exchange_plain_once(mut p: @stack, u: url::Url, method: Method, hdrs: Headers, body: Bytes, config: ClientConfig) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let host_plain = match u.host_str(mut p) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Err(InvalidUrl(url::InvalidHost)),
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    let port = match u.effective_port() {
+        Some(port_v) => port_v,
+        None => return Err(UnsupportedScheme),
+    }
+    let target = match u.request_target(mut p) {
+        Ok(t) => t,
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    pool net_pool = StackPool::fixed(32768)
+    let addrs = match net::resolve(mut net_pool, host_plain, port, config.connect_timeout_ms).await {
+        Ok(a) => a,
+        Err(e) => return Err(map_net_err(e)),
+    }
+    if addrs.len == 0 {
+        return Err(NetworkError(net::AddrNotAvailable))
+    }
+    let mut conn_err = NetworkError(net::Failed)
+    for i in 0..addrs.len {
+        let sa = match core::get(addrs, i) {
+            Some(v) => v,
+            None => continue,
+        }
+        match net::connect_addr(mut p, sa, config.connect_timeout_ms).await {
+            Ok(mut stream) => {
+                let mut cbuf = conn_buf(mut p, 8192, config.limits)?
+                let request_msg = Request { method: method, target: target, version: Http11, headers: hdrs, body: body }
+                let res = send_request_tcp(mut p, mut stream, mut cbuf, request_msg, config.request_timeout_ms).await
+                let _ = stream.close()
+                return res
+            },
+            Err(e) => {
+                conn_err = map_net_err(e)
+            },
+        }
+    }
+    Err(conn_err)
+}
+
+fn exchange_tls_root_once(mut p: @stack, u: url::Url, method: Method, hdrs: Headers, body: Bytes, config: ClientConfig, tls_cfg: TlsConfig) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, Alloc(p) {
+    let host_plain = match u.host_str(mut p) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Err(InvalidUrl(url::InvalidHost)),
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    let port = match u.effective_port() {
+        Some(port_v) => port_v,
+        None => return Err(UnsupportedScheme),
+    }
+    let target = match u.request_target(mut p) {
+        Ok(t) => t,
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    pool net_pool = StackPool::fixed(4096)
+    let addrs = match net::resolve(mut net_pool, host_plain, port, config.connect_timeout_ms).await {
+        Ok(a) => a,
+        Err(e) => return Err(map_net_err(e)),
+    }
+    if addrs.len == 0 {
+        return Err(NetworkError(net::AddrNotAvailable))
+    }
+    let mut conn_err = TlsFailed(tls::Failed)
+    for i in 0..addrs.len {
+        let sa = match core::get(addrs, i) {
+            Some(v) => v,
+            None => continue,
+        }
+        let addr_str = match sa.format(mut p) {
+            Ok(s) => s,
+            Err(_) => return Err(HttpPoolFull),
+        }
+        let opened = match tls_cfg {
+            CustomRoot(root_der, policy) => tls::connect_with_root(mut p, addr_str, host_plain, root_der, policy, config.connect_timeout_ms).await,
+            Mutual(server_ca, client_chain, client_key, policy) => tls::connect_mutual(mut p, addr_str, host_plain, server_ca, client_chain, client_key, policy, config.connect_timeout_ms).await,
+            SystemRoots(_) => Err(tls::InvalidConfiguration),
+        }
+        match opened {
+            Ok(mut stream) => {
+                let mut cbuf = conn_buf(mut p, 8192, config.limits)?
+                let request_msg = Request { method: method, target: target, version: Http11, headers: hdrs, body: body }
+                let res = send_request_tls(mut p, mut stream, mut cbuf, request_msg, config.request_timeout_ms).await
+                let _ = tls::close(move stream, 2000).await
+                return res
+            },
+            Err(e) => {
+                conn_err = map_tls_err(e)
+            },
+        }
+    }
+    Err(conn_err)
+}
+
+fn exchange_tls_system_once(mut p: @stack, u: url::Url, method: Method, hdrs: Headers, body: Bytes, config: ClientConfig, policy: tls::HybridPolicy) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+    let host_plain = match u.host_str(mut p) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Err(InvalidUrl(url::InvalidHost)),
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    let port = match u.effective_port() {
+        Some(port_v) => port_v,
+        None => return Err(UnsupportedScheme),
+    }
+    let target = match u.request_target(mut p) {
+        Ok(t) => t,
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    pool net_pool = StackPool::fixed(4096)
+    let addrs = match net::resolve(mut net_pool, host_plain, port, config.connect_timeout_ms).await {
+        Ok(a) => a,
+        Err(e) => return Err(map_net_err(e)),
+    }
+    if addrs.len == 0 {
+        return Err(NetworkError(net::AddrNotAvailable))
+    }
+    let mut conn_err = TlsFailed(tls::Failed)
+    for i in 0..addrs.len {
+        let sa = match core::get(addrs, i) {
+            Some(v) => v,
+            None => continue,
+        }
+        let addr_str = match sa.format(mut p) {
+            Ok(s) => s,
+            Err(_) => return Err(HttpPoolFull),
+        }
+        match tls::connect_with_policy(mut p, addr_str, host_plain, policy, config.connect_timeout_ms).await {
+            Ok(mut stream) => {
+                let mut cbuf = conn_buf(mut p, 8192, config.limits)?
+                let request_msg = Request { method: method, target: target, version: Http11, headers: hdrs, body: body }
+                let res = send_request_tls(mut p, mut stream, mut cbuf, request_msg, config.request_timeout_ms).await
+                let _ = tls::close(move stream, 2000).await
+                return res
+            },
+            Err(e) => {
+                conn_err = map_tls_err(e)
+            },
+        }
+    }
+    Err(conn_err)
+}
+
+/// Execute a plain `http://` request with minimal effects (`! Async, Net, Clock, Alloc(p)`),
+/// supporting DNS resolution, configurable timeouts, bounded redirects, and optional decompression.
+pub fn request_plain(mut p: @stack, config: ClientConfig, method: Method, url_str: Str, extra_headers: Option[Headers], body: Bytes) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let mut cur_url = match url::parse(mut p, url_str) {
+        Ok(u) => u,
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    let mut cur_method = method
+    let mut cur_body = body
+    let mut cross_origin = false
+    let mut dropped_body = false
+    let mut hops = 0
+    while true {
+        if !cur_url.scheme.eq("http") {
+            return Err(UnsupportedScheme)
+        }
+        let hdrs = build_client_headers(mut p, cur_url, extra_headers, config, cross_origin, dropped_body)?
+        let resp = exchange_plain_once(mut p, cur_url, cur_method, hdrs, cur_body, config).await?
+        if is_redirect_status(resp.status) {
+            if hops >= config.max_redirects {
+                return Err(TooManyRedirects)
+            }
+            let loc = match resp.headers.get("Location") {
+                Some(v) => v,
+                None => return Err(InvalidRedirect),
+            }
+            let next_url = match cur_url.join(mut p, loc) {
+                Ok(u) => u,
+                Err(_) => return Err(InvalidRedirect),
+            }
+            if !same_origin(cur_url, next_url) {
+                cross_origin = true
+            }
+            let code = resp.status.code as i64
+            if code == 303 || ((code == 301 || code == 302) && cur_method.eq(Post)) {
+                cur_method = Get
+                cur_body = empty_bytes(mut p)?
+                dropped_body = true
+            }
+            cur_url = next_url
+            hops += 1
+            continue
+        }
+        return finish_client_response(mut p, resp, config)
+    }
+    Err(TooManyRedirects)
+}
+
+/// Convenience `GET` over plain `http://` (`! Async, Net, Clock, Alloc(p)`).
+pub fn get_plain(mut p: @stack, url_str: Str) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let body = empty_bytes(mut p)?
+    request_plain(mut p, default_client_config(), Get, url_str, None, body).await
+}
+
+/// Convenience `POST` over plain `http://` (`! Async, Net, Clock, Alloc(p)`).
+pub fn post_plain(mut p: @stack, url_str: Str, content_type: Str, body: Bytes) -> Result[Response, HttpError] @p ! Async, Net, Clock, Alloc(p) {
+    let mut hdrs = headers(mut p, 8)?
+    if content_type.len > 0 {
+        let _ = hdrs.set("Content-Type", content_type)?
+    }
+    request_plain(mut p, default_client_config(), Post, url_str, Some(hdrs), body).await
+}
+
+/// Execute an `http://` or `https://` request using an explicit CA root or mTLS credentials
+/// without requiring `FS` or `Env` effects (`! Async, Net, Rand, Clock, Alloc(p)`).
+pub fn request_with_root(mut p: @stack, config: ClientConfig, tls_cfg: TlsConfig, method: Method, url_str: Str, extra_headers: Option[Headers], body: Bytes) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, Alloc(p) {
+    let mut cur_url = match url::parse(mut p, url_str) {
+        Ok(u) => u,
+        Err(e) => return Err(InvalidUrl(e)),
+    }
+    let mut cur_method = method
+    let mut cur_body = body
+    let mut cross_origin = false
+    let mut dropped_body = false
+    let mut hops = 0
+    while true {
+        let hdrs = build_client_headers(mut p, cur_url, extra_headers, config, cross_origin, dropped_body)?
+        let resp = if cur_url.scheme.eq("http") {
+            exchange_plain_once(mut p, cur_url, cur_method, hdrs, cur_body, config).await?
+        } else if cur_url.scheme.eq("https") {
+            exchange_tls_root_once(mut p, cur_url, cur_method, hdrs, cur_body, config, tls_cfg).await?
+        } else {
+            return Err(UnsupportedScheme)
+        }
+        if is_redirect_status(resp.status) {
+            if hops >= config.max_redirects {
+                return Err(TooManyRedirects)
+            }
+            let loc = match resp.headers.get("Location") {
+                Some(v) => v,
+                None => return Err(InvalidRedirect),
+            }
+            let next_url = match cur_url.join(mut p, loc) {
+                Ok(u) => u,
+                Err(_) => return Err(InvalidRedirect),
+            }
+            if !same_origin(cur_url, next_url) {
+                cross_origin = true
+            }
+            let code = resp.status.code as i64
+            if code == 303 || ((code == 301 || code == 302) && cur_method.eq(Post)) {
+                cur_method = Get
+                cur_body = empty_bytes(mut p)?
+                dropped_body = true
+            }
+            cur_url = next_url
+            hops += 1
+            continue
+        }
+        return finish_client_response(mut p, resp, config)
+    }
+    Err(TooManyRedirects)
+}
+
+impl Client {
+    /// Execute an `http://` or `https://` request according to this client's configuration and TLS policy.
+    pub fn request(self, mut p: @stack, method: Method, url_str: Str, extra_headers: Option[Headers], body: Bytes) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+        let mut cur_url = match url::parse(mut p, url_str) {
+            Ok(u) => u,
+            Err(e) => return Err(InvalidUrl(e)),
+        }
+        let mut cur_method = method
+        let mut cur_body = body
+        let mut cross_origin = false
+        let mut dropped_body = false
+        let mut hops = 0
+        while true {
+            let hdrs = build_client_headers(mut p, cur_url, extra_headers, self.config, cross_origin, dropped_body)?
+            let resp = if cur_url.scheme.eq("http") {
+                exchange_plain_once(mut p, cur_url, cur_method, hdrs, cur_body, self.config).await?
+            } else if cur_url.scheme.eq("https") {
+                match self.tls {
+                    SystemRoots(policy) => exchange_tls_system_once(mut p, cur_url, cur_method, hdrs, cur_body, self.config, policy).await?,
+                    _ => exchange_tls_root_once(mut p, cur_url, cur_method, hdrs, cur_body, self.config, self.tls).await?,
+                }
+            } else {
+                return Err(UnsupportedScheme)
+            }
+            if is_redirect_status(resp.status) {
+                if hops >= self.config.max_redirects {
+                    return Err(TooManyRedirects)
+                }
+                let loc = match resp.headers.get("Location") {
+                    Some(v) => v,
+                    None => return Err(InvalidRedirect),
+                }
+                let next_url = match cur_url.join(mut p, loc) {
+                    Ok(u) => u,
+                    Err(_) => return Err(InvalidRedirect),
+                }
+                if !same_origin(cur_url, next_url) {
+                    cross_origin = true
+                }
+                let code = resp.status.code as i64
+                if code == 303 || ((code == 301 || code == 302) && cur_method.eq(Post)) {
+                    cur_method = Get
+                    cur_body = empty_bytes(mut p)?
+                    dropped_body = true
+                }
+                cur_url = next_url
+                hops += 1
+                continue
+            }
+            return finish_client_response(mut p, resp, self.config)
+        }
+        Err(TooManyRedirects)
+    }
+
+    pub fn get(self, mut p: @stack, url_str: Str) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+        let body = empty_bytes(mut p)?
+        self.request(mut p, Get, url_str, None, body).await
+    }
+
+    pub fn post(self, mut p: @stack, url_str: Str, content_type: Str, body: Bytes) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+        let mut hdrs = headers(mut p, 8)?
+        if content_type.len > 0 {
+            let _ = hdrs.set("Content-Type", content_type)?
+        }
+        self.request(mut p, Post, url_str, Some(hdrs), body).await
+    }
+}
+
+/// Perform an `http://` or `https://` request using the default client configuration.
+pub fn request(mut p: @stack, method: Method, url_str: Str, extra_headers: Option[Headers], body: Bytes) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+    let c = default_client()
+    c.request(mut p, method, url_str, extra_headers, body).await
+}
+
+/// Perform an HTTP/1.1 or HTTPS `GET` request using the default client configuration.
+pub fn get(mut p: @stack, url_str: Str) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+    let c = default_client()
+    c.get(mut p, url_str).await
+}
+
+/// Perform an HTTP/1.1 or HTTPS `POST` request using the default client configuration.
+pub fn post(mut p: @stack, url_str: Str, content_type: Str, body: Bytes) -> Result[Response, HttpError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
+    let c = default_client()
+    c.post(mut p, url_str, content_type, body).await
+}
+
+// ============================================================================
+// HTTP/1.1 Server (`serve_conn`, `serve_tls_conn`, `Server`)
+// ============================================================================
+fn build_error_response(mut p: @stack, status: StatusCode) -> Result[Response, HttpError] @p ! Alloc(p) {
+    let mut resp = response_text(mut p, status, status.reason_phrase())?
+    let _ = resp.headers.set("Connection", "close")?
+    Ok(resp)
+}
+
+// Returns: Ok((1, pos, end)) served & keep-alive, Ok((0, pos, end)) served & close, Ok((-1, pos, end)) clean idle EOF/close.
+fn serve_one_tcp[H: Handler](mut stream: net::TcpStream, conn_in: ConnBuf, config: ServerConfig, is_first: bool, is_last: bool, mut handler: H) -> Result[(i64, i64, i64), HttpError] ! Async, Net, Clock {
+    pool req_pool = StackPool::fixed(65536)
+    let mut conn = conn_in
+    let read_timeout = if is_first {
+        config.read_timeout_ms
+    } else {
+        config.keep_alive_timeout_ms
+    }
+    let mut return_err: Option[HttpError] = None
+    let mut keep_alive = false
+    let mut req_method = Get
+    let resp_opt: Option[Response] = match read_request_tcp(mut req_pool, mut stream, mut conn, read_timeout).await {
+        Ok(Some(request_msg)) => {
+            let client_keep_alive = request_msg.is_keep_alive()
+            req_method = request_msg.method
+            match handler.handle(mut req_pool, request_msg) {
+                Ok(mut r) => {
+                    let handler_closes = header_contains_token(r.headers, "Connection", "close")
+                    keep_alive = client_keep_alive && !handler_closes && !is_last
+                    if keep_alive {
+                        if !r.headers.contains("Connection") {
+                            let _ = r.headers.set("Connection", "keep-alive")?
+                        }
+                    } else {
+                        let _ = r.headers.set("Connection", "close")?
+                    }
+                    Some(r)
+                },
+                Err(e) => {
+                    let code = match e.status_code() {
+                        Some(c) => c,
+                        None => status_internal_server_error(),
+                    }
+                    match build_error_response(mut req_pool, code) {
+                        Ok(er) => Some(er),
+                        Err(_) => None,
+                    }
+                },
+            }
+        },
+        Ok(None) => return Ok((-1, conn.pos, conn.end)),
+        Err(TimedOut) => {
+            if !is_first && conn.buffered_len() == 0 {
+                return Ok((-1, conn.pos, conn.end))
+            }
+            return_err = Some(TimedOut)
+            match build_error_response(mut req_pool, status_request_timeout()) {
+                Ok(er) => Some(er),
+                Err(_) => None,
+            }
+        },
+        Err(e) => {
+            return_err = Some(e)
+            match e.status_code() {
+                Some(code) => match build_error_response(mut req_pool, code) {
+                    Ok(er) => Some(er),
+                    Err(_) => None,
+                },
+                None => None,
+            }
+        },
+    }
+    match resp_opt {
+        Some(resp) => {
+            let write_res = write_response_tcp(mut stream, resp, req_method, config.write_timeout_ms).await
+            match return_err {
+                Some(e) => return Err(e),
+                None => {
+                    let _ = write_res?
+                },
+            }
+        },
+        None => match return_err {
+            Some(e) => return Err(e),
+            None => {
+            },
+        },
+    }
+    if keep_alive {
+        Ok((1, conn.pos, conn.end))
+    } else {
+        Ok((0, conn.pos, conn.end))
+    }
+}
+
+fn serve_one_tls[H: Handler](mut stream: tls::TlsStream, conn_in: ConnBuf, config: ServerConfig, is_first: bool, is_last: bool, mut handler: H) -> Result[(i64, i64, i64), HttpError] ! Async, Net, Clock {
+    pool req_pool = StackPool::fixed(65536)
+    let mut conn = conn_in
+    let read_timeout = if is_first {
+        config.read_timeout_ms
+    } else {
+        config.keep_alive_timeout_ms
+    }
+    let mut return_err: Option[HttpError] = None
+    let mut keep_alive = false
+    let mut req_method = Get
+    let resp_opt: Option[Response] = match read_request_tls(mut req_pool, mut stream, mut conn, read_timeout).await {
+        Ok(Some(request_msg)) => {
+            let client_keep_alive = request_msg.is_keep_alive()
+            req_method = request_msg.method
+            match handler.handle(mut req_pool, request_msg) {
+                Ok(mut r) => {
+                    let handler_closes = header_contains_token(r.headers, "Connection", "close")
+                    keep_alive = client_keep_alive && !handler_closes && !is_last
+                    if keep_alive {
+                        if !r.headers.contains("Connection") {
+                            let _ = r.headers.set("Connection", "keep-alive")?
+                        }
+                    } else {
+                        let _ = r.headers.set("Connection", "close")?
+                    }
+                    Some(r)
+                },
+                Err(e) => {
+                    let code = match e.status_code() {
+                        Some(c) => c,
+                        None => status_internal_server_error(),
+                    }
+                    match build_error_response(mut req_pool, code) {
+                        Ok(er) => Some(er),
+                        Err(_) => None,
+                    }
+                },
+            }
+        },
+        Ok(None) => return Ok((-1, conn.pos, conn.end)),
+        Err(TimedOut) => {
+            if !is_first && conn.buffered_len() == 0 {
+                return Ok((-1, conn.pos, conn.end))
+            }
+            return_err = Some(TimedOut)
+            match build_error_response(mut req_pool, status_request_timeout()) {
+                Ok(er) => Some(er),
+                Err(_) => None,
+            }
+        },
+        Err(e) => {
+            return_err = Some(e)
+            match e.status_code() {
+                Some(code) => match build_error_response(mut req_pool, code) {
+                    Ok(er) => Some(er),
+                    Err(_) => None,
+                },
+                None => None,
+            }
+        },
+    }
+    match resp_opt {
+        Some(resp) => {
+            let write_res = write_response_tls(mut stream, resp, req_method, config.write_timeout_ms).await
+            match return_err {
+                Some(e) => return Err(e),
+                None => {
+                    let _ = write_res?
+                },
+            }
+        },
+        None => match return_err {
+            Some(e) => return Err(e),
+            None => {
+            },
+        },
+    }
+    if keep_alive {
+        Ok((1, conn.pos, conn.end))
+    } else {
+        Ok((0, conn.pos, conn.end))
+    }
+}
+
+/// Serve HTTP/1.1 requests (including persistent keep-alive) on an accepted `TcpStream`.
+/// Sends structured error responses (`400`, `408`, `413`, `431`, `501`) on malformed/oversized/timed-out requests.
+/// Returns the number of requests handled on this connection.
+pub fn serve_conn[H: Handler](mut stream: net::TcpStream, config: ServerConfig, handler: H) -> Result[i64, HttpError] ! Async, Net, Clock {
+    pool buf_pool = StackPool::fixed(16512)
+    let mut conn = conn_buf(mut buf_pool, 16384, config.limits)?
+    let mut h = handler
+    let max_reqs = if config.max_requests_per_conn > 0 {
+        config.max_requests_per_conn
+    } else {
+        1
+    }
+    let mut served = 0
+    while served < max_reqs {
+        let is_first = served == 0
+        let is_last = served + 1 >= max_reqs
+        match serve_one_tcp[H](mut stream, conn, config, is_first, is_last, mut h).await {
+            Ok((status, new_pos, new_end)) => {
+                conn.pos = new_pos
+                conn.end = new_end
+                if status == 1 {
+                    served += 1
+                } else if status == 0 {
+                    served += 1
+                    break
+                } else {
+                    break
+                }
+            },
+            Err(e) => {
+                if served > 0 {
+                    return Ok(served)
+                }
+                return Err(e)
+            },
+        }
+    }
+    Ok(served)
+}
+
+/// Serve HTTP/1.1 requests (including persistent keep-alive) on an accepted `TlsStream`.
+pub fn serve_tls_conn[H: Handler](mut stream: tls::TlsStream, config: ServerConfig, handler: H) -> Result[i64, HttpError] ! Async, Net, Clock {
+    pool buf_pool = StackPool::fixed(16512)
+    let mut conn = conn_buf(mut buf_pool, 16384, config.limits)?
+    let mut h = handler
+    let max_reqs = if config.max_requests_per_conn > 0 {
+        config.max_requests_per_conn
+    } else {
+        1
+    }
+    let mut served = 0
+    while served < max_reqs {
+        let is_first = served == 0
+        let is_last = served + 1 >= max_reqs
+        match serve_one_tls[H](mut stream, conn, config, is_first, is_last, mut h).await {
+            Ok((status, new_pos, new_end)) => {
+                conn.pos = new_pos
+                conn.end = new_end
+                if status == 1 {
+                    served += 1
+                } else if status == 0 {
+                    served += 1
+                    break
+                } else {
+                    break
+                }
+            },
+            Err(e) => {
+                if served > 0 {
+                    return Ok(served)
+                }
+                return Err(e)
+            },
+        }
+    }
+    Ok(served)
+}
+
+fn shutdown_requested(shutdown: channel::Channel[bool]) -> bool {
+    let mut stop = shutdown
+    match stop.try_recv() {
+        Ok(_) => true,
+        Err(channel::Empty) => false,
+        Err(_) => true,
+    }
+}
+
+impl Server {
+    /// Accept and serve a single TCP connection, closing the stream afterward.
+    pub fn serve_tcp_once[H: Handler](self, mut listener: net::TcpListener, accept_timeout_ms: i64, handler: H) -> Result[i64, HttpError] ! Async, Net, Clock {
+        pool conn_pool = StackPool::fixed(256)
+        let mut stream = match listener.accept(mut conn_pool, accept_timeout_ms).await {
+            Ok(s) => s,
+            Err(e) => return Err(map_net_err(e)),
+        }
+        let res = serve_conn[H](mut stream, self.config, handler).await
+        let _ = stream.close()
+        res
+    }
+
+    /// Accept and serve TCP connections until `shutdown` receives a value or closes, then close the listener.
+    pub fn serve_tcp[H: Handler](self, move listener: net::TcpListener, shutdown: channel::Channel[bool], handler: H) -> Result[i64, HttpError] ! Async, Net, Clock {
+        let poll_ms = if self.config.accept_poll_ms > 0 {
+            self.config.accept_poll_ms
+        } else {
+            50
+        }
+        let mut l = listener
+        let mut total = 0
+        while !shutdown_requested(shutdown) {
+            match self.serve_tcp_once[H](mut l, poll_ms, handler).await {
+                Ok(n) => {
+                    total += n
+                },
+                Err(TimedOut) => {
+                },
+                Err(_) => {
+                },
+            }
+        }
+        let _ = l.close()
+        Ok(total)
+    }
+
+    /// Accept and serve a single TLS connection, closing the stream afterward.
+    pub fn serve_tls_once[H: Handler](self, mut listener: tls::TlsListener, accept_timeout_ms: i64, handler: H) -> Result[i64, HttpError] ! Async, Net, Rand, Clock {
+        pool conn_pool = StackPool::fixed(256)
+        let mut stream = match tls::accept(mut conn_pool, mut listener, accept_timeout_ms).await {
+            Ok(s) => s,
+            Err(e) => return Err(map_tls_err(e)),
+        }
+        let res = serve_tls_conn[H](mut stream, self.config, handler).await
+        let _ = tls::close(move stream, 2000).await
+        res
+    }
+
+    /// Accept and serve TLS connections until `shutdown` receives a value or closes, then close the listener.
+    pub fn serve_tls[H: Handler](self, move listener: tls::TlsListener, shutdown: channel::Channel[bool], handler: H) -> Result[i64, HttpError] ! Async, Net, Rand, Clock {
+        let poll_ms = if self.config.accept_poll_ms > 0 {
+            self.config.accept_poll_ms
+        } else {
+            50
+        }
+        let mut l = listener
+        let mut total = 0
+        while !shutdown_requested(shutdown) {
+            match self.serve_tls_once[H](mut l, poll_ms, handler).await {
+                Ok(n) => {
+                    total += n
+                },
+                Err(TimedOut) => {
+                },
+                Err(_) => {
+                },
+            }
+        }
+        let _ = tls::close_listener(move l)
+        Ok(total)
+    }
+}
+
+// ============================================================================
+// Unit & Deterministic Simulation Tests (`@test` and `@sim_test`)
+// ============================================================================
+@test
+fn http_parser_serializer_chunked_and_smuggling_defenses() {
+    pool p = StackPool::fixed(65536)
+    let lim = default_limits()
+    // 1. Valid HTTP/1.1 request round-trip & case-insensitive headers
+    let raw_req = match Bytes::from_str(mut p, "POST /items?a=1 HTTP/1.1\r\nHost: example.com\r\nContent-Type: text/plain\r\nX-Custom:   hello world  \r\nContent-Length: 5\r\n\r\nhello") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let (request_msg, consumed) = match parse_request(mut p, raw_req, lim) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(consumed, raw_req.len)
+    assert(request_msg.method.eq(Post))
+    assert(request_msg.target.eq("/items?a=1"))
+    assert(request_msg.version.eq(Http11))
+    assert(match request_msg.header("x-custom") {
+        Some(v) => v.eq("hello world"),
+        None => false,
+    })
+    assert(match request_msg.body_str(mut p) {
+        Ok(s) => s.eq("hello"),
+        Err(_) => false,
+    })
+    // Re-serialize and re-parse
+    let wire = match serialize_request(mut p, request_msg) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let (req2, c2) = match parse_request(mut p, wire, lim) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(c2, wire.len)
+    assert(req2.method.eq(Post) && req2.target.eq("/items?a=1"))
+    assert(match req2.body_str(mut p) {
+        Ok(s) => s.eq("hello"),
+        Err(_) => false,
+    })
+    // 2. Chunked transfer-encoding decode + serialize + trailer validation
+    let raw_chunked = match Bytes::from_str(mut p, "POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: ok\r\n\r\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let (creq, c_used) = match parse_request(mut p, raw_chunked, lim) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(c_used, raw_chunked.len)
+    assert(match creq.body_str(mut p) {
+        Ok(s) => s.eq("Wikipedia"),
+        Err(_) => false,
+    })
+    // 3. Request smuggling & CRLF injection rejections
+    // Ambiguous Content-Length + Transfer-Encoding
+    let smuggle_cl_te = match Bytes::from_str(mut p, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_request(mut p, smuggle_cl_te, lim) {
+        Err(ConflictingFraming) => true,
+        _ => false,
+    })
+    // Duplicate conflicting Content-Length
+    let dup_cl = match Bytes::from_str(mut p, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nhello") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_request(mut p, dup_cl, lim) {
+        Err(ConflictingFraming) => true,
+        _ => false,
+    })
+    // Bare LF smuggling
+    let bare_lf = match Bytes::from_str(mut p, "GET / HTTP/1.1\nHost: a\n\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_request(mut p, bare_lf, lim) {
+        Err(HeaderInjection) => true,
+        _ => false,
+    })
+    // Whitespace before colon
+    let ws_colon = match Bytes::from_str(mut p, "GET / HTTP/1.1\r\nHost : a\r\n\r\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_request(mut p, ws_colon, lim) {
+        Err(InvalidHeaderName) => true,
+        _ => false,
+    })
+    // Missing Host in HTTP/1.1
+    let no_host = match Bytes::from_str(mut p, "GET / HTTP/1.1\r\n\r\n") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match parse_request(mut p, no_host, lim) {
+        Err(MissingHostHeader) => true,
+        _ => false,
+    })
+    // CRLF header injection via Headers::append
+    let mut h = match headers(mut p, 8) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match h.append("X-Test", "ok\r\nInjected: evil") {
+        Err(HeaderInjection) => true,
+        _ => false,
+    })
+    // Oversized header block & oversized body bounds
+    let tight = Limits { max_headers: 2, max_header_bytes: 32, max_line_bytes: 24, max_body_bytes: 4 }
+    assert(match parse_request(mut p, raw_req, tight) {
+        Err(HeadersTooLarge) => true,
+        Err(LineTooLong) => true,
+        _ => false,
+    })
+    let big_body = match Bytes::from_str(mut p, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let body_lim = Limits { max_headers: 10, max_header_bytes: 1024, max_line_bytes: 256, max_body_bytes: 4 }
+    assert(match parse_request(mut p, big_body, body_lim) {
+        Err(BodyTooLarge) => true,
+        _ => false,
+    })
+    // 4. Content-Encoding round-trip with gzip & deflate
+    let payload = match Bytes::from_str(mut p, "Trout HTTP compression round-trip payload. Trout HTTP compression round-trip payload.") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let gz = match encode_content_encoding(mut p, "gzip", payload) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let gz_out = match decode_content_encoding(mut p, "gzip", gz, 1024) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(bytes::equal(gz_out, payload))
+    assert(match decode_content_encoding(mut p, "gzip", gz, 8) {
+        Err(BodyTooLarge) => true,
+        _ => false,
+    })
+}
+
+struct SimDemoHandler {
+    hits: i64,
+}
+
+impl Handler for SimDemoHandler {
+    pub fn handle(mut self, mut p: @stack, request_msg: Request) -> Result[Response, HttpError] @p ! Alloc(p) {
+        self.hits += 1
+        if request_msg.target.eq("/redirect") {
+            let mut r = response_new(mut p, status_found())?
+            let _ = r.headers.set("Location", "/hello")?
+            return Ok(r)
+        }
+        if request_msg.target.eq("/echo") {
+            return response_bytes(mut p, status_ok(), "application/octet-stream", request_msg.body)
+        }
+        let mut r = response_text(mut p, status_ok(), "hello from trout sim")?
+        let _ = r.headers.set("X-Server", "trout")?
+        Ok(r)
+    }
+}
+
+fn sim_server_task(move listener: net::TcpListener, stop: channel::Channel[bool]) -> Result[i64, HttpError] ! Async, Net, Clock {
+    let app = SimDemoHandler { hits: 0 }
+    let mut cfg = default_server_config()
+    cfg.accept_poll_ms = 5
+    let srv = server(cfg)
+    srv.serve_tcp[SimDemoHandler](move listener, stop, app).await
+}
+
+fn sim_client_task(addr: Str, stop_in: channel::Channel[bool]) -> Result[bool, HttpError] ! Async, Net, Clock {
+    let mut stop = stop_in
+    pool p = StackPool::fixed(65536)
+    // 1. GET with redirect via DNS mock
+    let _ = match net::sim_dns_set("app.sim.test", net::IpV4(net::ipv4_localhost())) {
+        Ok(_) => true,
+        Err(e) => return Err(map_net_err(e)),
+    }
+    let url_redir = match fmt::concat(mut p, "http://", addr) {
+        Ok(s) => s,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let full_redir = match fmt::concat(mut p, url_redir, "/redirect") {
+        Ok(s) => s,
+        Err(_) => return Err(HttpPoolFull),
+    }
+    let r1 = get_plain(mut p, full_redir).await?
+    if r1.status.code != (200 as u16) {
+        let _ = stop.close()
+        return Ok(false)
+    }
+    let body1 = r1.body_str(mut p)?
+    if !body1.eq("hello from trout sim") {
+        let _ = stop.close()
+        return Ok(false)
+    }
+    // 2. Persistent keep-alive connection: two requests on one TCP stream
+    let mut stream = match net::connect(mut p, addr, 1000).await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = stop.close()
+            return Err(map_net_err(e))
+        },
+    }
+    let mut cbuf = conn_buf(mut p, 8192, default_limits())?
+    let payload_b = match Bytes::from_str(mut p, "keep-alive-echo") {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = stream.close()
+            let _ = stop.close()
+            return Err(HttpPoolFull)
+        },
+    }
+    let mut ok_keep = true
+    for i in 0..2 {
+        let mut r = if i == 0 {
+            request_new(mut p, Get, "/hello")?
+        } else {
+            request_with_body(mut p, Post, "/echo", payload_b)?
+        }
+        let _ = r.headers.set("Host", addr)?
+        if i == 1 {
+            let _ = r.headers.set("Connection", "close")?
+        }
+        let resp = send_request_tcp(mut p, mut stream, mut cbuf, r, 1000).await?
+        if resp.status.code != (200 as u16) {
+            ok_keep = false
+        }
+        if i == 1 && !bytes::equal(resp.body, payload_b) {
+            ok_keep = false
+        }
+    }
+    let _ = stream.close()
+    // Signal server graceful shutdown
+    let _ = stop.try_send(true)
+    Ok(ok_keep)
+}
+
+@sim_test
+fn sim_http_client_server_loopback_and_keep_alive() ! Async, Net, Clock {
+    pool p = StackPool::fixed(4096)
+    let listener = match net::listen(mut p, "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut abuf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let alen = match listener.local_addr(mut abuf) {
+        Ok(n) => n,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let addr_bytes = match bytes::slice(abuf, 0, alen) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    let addr = match Str::from_bytes(mut p, addr_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let stop_srv = match channel::bounded[bool](mut p, 1) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let stop_cli = stop_srv
+    let mut tasks = TaskPool::fixed(2)
+    let joined = async scope(mut tasks) |s| {
+        let srv = s.spawn(sim_server_task(move listener, stop_srv))
+        let cli = s.spawn(sim_client_task(addr, stop_cli))
+        s.try_join(srv, cli).await
+    }
+    assert(match joined {
+        Ok((served, ok)) => served >= 4 && ok,
+        Err(_) => false,
+    })
+}
