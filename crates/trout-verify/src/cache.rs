@@ -7,7 +7,7 @@
 use crate::ObligationResult;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use trout_kernel::{ProofStatus, ProofTier};
+use trout_kernel::{ProofCert, ProofStatus, ProofTier};
 use trout_syntax::span::Span;
 
 /// Encodes the obligations of a proven report for the proof disk cache: one line per
@@ -16,14 +16,11 @@ use trout_syntax::span::Span;
 pub fn encode_obligations(obligations: &[ObligationResult]) -> Option<String> {
     let mut lines = Vec::with_capacity(obligations.len());
     for ob in obligations {
-        let ProofStatus::Proven {
-            cert_hash,
+        let ProofCert {
+            hash: cert_hash,
             tier,
             cache_key,
-        } = &ob.status
-        else {
-            return None;
-        };
+        } = ob.status.cert()?;
         if *tier != ProofTier::Tier0Builtin
             || !is_code(ob.code)
             || !is_kind(ob.kind)
@@ -93,11 +90,11 @@ fn decode_obligation(line: &str) -> Option<ObligationResult> {
         message: unescape(message)?,
         span: parse_span(span)?,
         contract_span,
-        status: ProofStatus::Proven {
-            cert_hash: (*cert_hash).to_string(),
-            tier: ProofTier::Tier0Builtin,
-            cache_key: (*cache_key).to_string(),
-        },
+        status: ProofStatus::proven(
+            (*cert_hash).to_string(),
+            ProofTier::Tier0Builtin,
+            (*cache_key).to_string(),
+        ),
     })
 }
 
@@ -180,11 +177,7 @@ mod tests {
             message: message.to_string(),
             span: Span::new(3, 17),
             contract_span: Some(Span::new(5, 9)),
-            status: ProofStatus::Proven {
-                cert_hash: "sha256:cert".into(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: "sha256:key".into(),
-            },
+            status: ProofStatus::proven("sha256:cert", ProofTier::Tier0Builtin, "sha256:key"),
         }
     }
 
@@ -194,16 +187,19 @@ mod tests {
         overflow.code = "V0108";
         overflow.kind = "overflow_proven";
         overflow.contract_span = None;
-        overflow.status = ProofStatus::Proven {
-            cert_hash: "sha256:c2".into(),
-            tier: ProofTier::Tier0Builtin,
-            cache_key: "sha256:k2".into(),
-        };
+        overflow.status = ProofStatus::proven("sha256:c2", ProofTier::Tier0Builtin, "sha256:k2");
         let obs = vec![proven("ret `a\tb`\nline \\ two\r"), overflow, proven("")];
         let text = encode_obligations(&obs).unwrap();
         assert_eq!(decode_obligations(&text), Some(obs));
         assert_eq!(decode_obligations(""), Some(Vec::new()));
         assert_eq!(encode_obligations(&[]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn encode_refuses_certless_obligation() {
+        let mut ob = proven("x");
+        ob.status = ProofStatus::proven_without_certificate();
+        assert_eq!(encode_obligations(&[ob]), None);
     }
 
     #[test]

@@ -531,15 +531,16 @@ fn proof_fields_for(
         let has_obs = rep.has_obligations();
         let detail = match &rep.overall {
             ProofStatus::Proven { .. } if !has_obs => Some("0 obligations (no contracts)".into()),
-            ProofStatus::Proven {
-                tier, cert_hash, ..
-            } => {
+            ProofStatus::Proven { cert } => {
                 let noun = if count == 1 {
                     "obligation"
                 } else {
                     "obligations"
                 };
-                Some(format!("{count} {noun}, {} ({cert_hash})", tier.as_str()))
+                Some(match cert {
+                    Some(c) => format!("{count} {noun}, {} ({})", c.tier.as_str(), c.hash),
+                    None => format!("{count} {noun}"),
+                })
             }
             ProofStatus::Refuted { .. } => rep
                 .obligations

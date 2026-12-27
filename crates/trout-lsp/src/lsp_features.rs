@@ -988,16 +988,16 @@ fn proof_badge_for_report(rep: &VerificationReport) -> (String, String) {
             "○ no obligations".into(),
             format!("Checked (0 obligations, closure {})", rep.spec_closure_hash),
         ),
-        ProofStatus::Proven {
-            tier, cert_hash, ..
-        } => {
+        ProofStatus::Proven { cert } => {
             let noun = if n == 1 { "obligation" } else { "obligations" };
+            let how = match cert {
+                Some(c) => format!("{}, cert {}, ", c.tier.as_str(), c.hash),
+                None => String::new(),
+            };
             (
                 format!("✓ proven ({n})"),
                 format!(
-                    "Verified {n} {noun} ({}, cert {}, closure {})",
-                    tier.as_str(),
-                    cert_hash,
+                    "Verified {n} {noun} ({how}closure {})",
                     rep.spec_closure_hash
                 ),
             )
@@ -1172,13 +1172,7 @@ pub fn build_proof_status(state: &LspState, uri: &str) -> JsonVal {
                     JsonVal::Int(end.col.saturating_sub(1) as i128),
                 );
                 o.insert("detail".into(), JsonVal::Str(detail));
-                if let ProofStatus::Proven {
-                    tier, cert_hash, ..
-                } = &rep.overall
-                {
-                    o.insert("tier".into(), JsonVal::Str(tier.as_str().into()));
-                    o.insert("certHash".into(), JsonVal::Str(cert_hash.clone()));
-                }
+                insert_cert_fields(&mut o, &rep.overall);
                 entries.push(JsonVal::Object(o));
             }
         };
@@ -1742,4 +1736,36 @@ pub fn build_code_actions(
     }
 
     JsonVal::Array(actions)
+}
+
+/// Adds `tier` and `certHash` for a verdict that carries a certificate; a verdict without
+/// one leaves both out.
+fn insert_cert_fields(o: &mut BTreeMap<String, JsonVal>, overall: &ProofStatus) {
+    if let Some(cert) = overall.cert() {
+        o.insert("tier".into(), JsonVal::Str(cert.tier.as_str().into()));
+        o.insert("certHash".into(), JsonVal::Str(cert.hash.clone()));
+    }
+}
+
+#[cfg(test)]
+mod cert_tests {
+    use super::*;
+    use trout_kernel::ProofTier;
+
+    #[test]
+    fn certless_proven_status_entry_has_no_cert_keys() {
+        let mut o = BTreeMap::new();
+        insert_cert_fields(&mut o, &ProofStatus::proven_without_certificate());
+        assert!(!o.contains_key("certHash"));
+        assert!(!o.contains_key("tier"));
+    }
+
+    #[test]
+    fn certified_proven_status_entry_keeps_cert_keys() {
+        let mut o = BTreeMap::new();
+        let s = ProofStatus::proven("sha256:x", ProofTier::Tier0Builtin, "sha256:k");
+        insert_cert_fields(&mut o, &s);
+        assert!(o.contains_key("certHash"));
+        assert!(o.contains_key("tier"));
+    }
 }

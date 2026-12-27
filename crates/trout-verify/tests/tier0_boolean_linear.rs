@@ -16,15 +16,12 @@ fn verify_tier0_only(src: &str) -> Vec<VerificationReport> {
 
 fn assert_proven_tier0(rep: &VerificationReport) {
     match &rep.overall {
-        ProofStatus::Proven {
-            tier: ProofTier::Tier0Builtin,
-            cert_hash,
-            ..
-        } => {
+        ProofStatus::Proven { cert: Some(cert) } if cert.tier == ProofTier::Tier0Builtin => {
             assert!(
-                cert_hash.starts_with("sha256:"),
-                "invalid cert hash for `{}`: {cert_hash}",
-                rep.symbol
+                cert.hash.starts_with("sha256:"),
+                "invalid cert hash for `{}`: {}",
+                rep.symbol,
+                cert.hash
             );
         }
         other => panic!(
@@ -34,13 +31,9 @@ fn assert_proven_tier0(rep: &VerificationReport) {
     }
     for ob in &rep.obligations {
         assert!(
-            matches!(
-                ob.status,
-                ProofStatus::Proven {
-                    tier: ProofTier::Tier0Builtin,
-                    ..
-                }
-            ),
+            ob.status
+                .cert()
+                .is_some_and(|c| c.tier == ProofTier::Tier0Builtin),
             "expected obligation `{}` ({}) of `{}` to be Proven(Tier0Builtin), got: {:?}",
             ob.kind,
             ob.code,

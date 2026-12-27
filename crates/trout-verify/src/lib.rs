@@ -1402,11 +1402,7 @@ fn prove_via_alethe(
         verifier_policy: &policy.canonical_str(),
     });
     match check_alethe_proof(cert_src, sig) {
-        Ok(checked) => ProofStatus::Proven {
-            cert_hash: checked.cert_hash,
-            tier,
-            cache_key,
-        },
+        Ok(checked) => ProofStatus::proven(checked.cert_hash, tier, cache_key),
         Err(err) => ProofStatus::Unknown {
             reason: err.reason,
             detail: err.message,
@@ -1570,11 +1566,7 @@ mod tests {
             message: String::new(),
             span: Span::default(),
             contract_span: None,
-            status: ProofStatus::Proven {
-                cert_hash: String::new(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: String::new(),
-            },
+            status: ProofStatus::proven("", ProofTier::Tier0Builtin, ""),
         }
     }
 
@@ -1596,11 +1588,7 @@ mod tests {
         VerificationReport {
             symbol: symbol.into(),
             spec_closure_hash: String::new(),
-            overall: ProofStatus::Proven {
-                cert_hash: String::new(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: String::new(),
-            },
+            overall: ProofStatus::proven("", ProofTier::Tier0Builtin, ""),
             obligations,
             spec_gap: None,
             package: package.into(),
