@@ -49,14 +49,14 @@ Each `@sim_test` runs twice with the same seed. Trout compares event order and c
 
 ### Cross-compilation
 
-Both backends can produce objects for Linux x86-64 and macOS Apple Silicon.
+Both backends can produce objects for Linux x86-64, Linux ARM64 and macOS Apple Silicon (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`).
 
 ```sh
 trout build --target aarch64-apple-darwin -o app.o
 trout build --release --target x86_64-unknown-linux-gnu --emit-ir > app.ll
 ```
 
-To link an executable for the other native platform, install `lld` and use `trout setup sysroot` to supply the target libraries and runtime. You can also pass `--sysroot` and `--runtime-archive` to `trout build --bin --target TRIPLE`. See the [cross-linking guide](spec-v0.3.md).
+To link an executable for another native platform, install `lld` and use `trout setup sysroot` to supply the target libraries and runtime. On a Linux host of the target architecture, `bash ci/package-linux-sysroot.sh OUT_DIR [TRIPLE]` packages that bundle; `TRIPLE` defaults to `x86_64-unknown-linux-gnu`. You can also pass `--sysroot` and `--runtime-archive` to `trout build --bin --target TRIPLE`. See the [cross-linking guide](spec-v0.3.md).
 
 ### WebAssembly
 

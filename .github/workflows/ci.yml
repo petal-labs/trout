@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +36,7 @@ jobs:
 
       - name: Verify native host and standalone runtime archive
         env:
-          EXPECTED_ARCH: ${{ runner.os == 'macOS' && 'arm64' || 'x86_64' }}
+          EXPECTED_ARCH: ${{ runner.os == 'macOS' && 'arm64' || runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}
         run: |
           test "$(uname -m)" = "$EXPECTED_ARCH"
           cargo build --locked -p trout-rt-abi -p trout-cli

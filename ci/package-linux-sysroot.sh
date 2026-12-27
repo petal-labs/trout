@@ -1,22 +1,40 @@
 #!/usr/bin/env bash
-# Package a minimal, self-contained x86_64-unknown-linux-gnu sysroot + libtrout_rt.a
-# bundle on a Linux x86_64 host for cross-OS linking (e.g. macOS ARM64 -> Linux x86_64).
+# Package a minimal, self-contained Linux glibc sysroot + libtrout_rt.a bundle on a
+# native Linux host of the same architecture, for cross-OS linking
+# (e.g. macOS ARM64 -> Linux x86_64 or Linux ARM64).
+# The target triple defaults to x86_64-unknown-linux-gnu.
 set -euo pipefail
 
-if [ "$#" -lt 1 ]; then
-    echo "usage: $0 <output-bundle-dir>" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    echo "usage: $0 <output-bundle-dir> [target-triple]" >&2
     exit 1
 fi
 
 OUT_DIR="$1"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-TARGET="x86_64-unknown-linux-gnu"
+TARGET="${2:-x86_64-unknown-linux-gnu}"
+case "$TARGET" in
+    x86_64-unknown-linux-gnu)
+        MULTIARCH="x86_64-linux-gnu"
+        DYNAMIC_LOADER="ld-linux-x86-64.so.2"
+        LOADER_DIR="lib64"
+        ;;
+    aarch64-unknown-linux-gnu)
+        MULTIARCH="aarch64-linux-gnu"
+        DYNAMIC_LOADER="ld-linux-aarch64.so.1"
+        LOADER_DIR="lib"
+        ;;
+    *)
+        echo "unsupported Linux target triple: $TARGET" >&2
+        exit 1
+        ;;
+esac
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/lib" \
-    "$OUT_DIR/sysroot/lib/x86_64-linux-gnu" \
-    "$OUT_DIR/sysroot/lib64" \
-    "$OUT_DIR/sysroot/usr/lib/x86_64-linux-gnu"
+    "$OUT_DIR/sysroot/lib/$MULTIARCH" \
+    "$OUT_DIR/sysroot/$LOADER_DIR" \
+    "$OUT_DIR/sysroot/usr/lib/$MULTIARCH"
 
 # 1. Build target libtrout_rt.a and capture exact native-static-libs flags
 RT_TARGET_DIR="$OUT_DIR/.rt-build"
@@ -53,41 +71,41 @@ copy_if_exists() {
     done
 }
 
-# Linker scripts (keep text intact) & static archives / CRT objects in /usr/lib/x86_64-linux-gnu
-copy_if_exists "$OUT_DIR/sysroot/usr/lib/x86_64-linux-gnu" \
-    /usr/lib/x86_64-linux-gnu/crt1.o \
-    /usr/lib/x86_64-linux-gnu/Scrt1.o \
-    /usr/lib/x86_64-linux-gnu/crti.o \
-    /usr/lib/x86_64-linux-gnu/crtn.o \
-    /usr/lib/x86_64-linux-gnu/libc.so \
-    /usr/lib/x86_64-linux-gnu/libc_nonshared.a \
-    /usr/lib/x86_64-linux-gnu/libm.so \
-    /usr/lib/x86_64-linux-gnu/libmvec.a \
-    /usr/lib/x86_64-linux-gnu/libpthread.a \
-    /usr/lib/x86_64-linux-gnu/libdl.a \
-    /usr/lib/x86_64-linux-gnu/librt.a \
-    /usr/lib/x86_64-linux-gnu/libutil.a \
-    /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 \
-    /usr/lib/x86_64-linux-gnu/libc.so.6 \
-    /usr/lib/x86_64-linux-gnu/libm.so.6 \
-    /usr/lib/x86_64-linux-gnu/libmvec.so.1
+# Linker scripts (keep text intact) & static archives / CRT objects in /usr/lib/$MULTIARCH
+copy_if_exists "$OUT_DIR/sysroot/usr/lib/$MULTIARCH" \
+    /usr/lib/$MULTIARCH/crt1.o \
+    /usr/lib/$MULTIARCH/Scrt1.o \
+    /usr/lib/$MULTIARCH/crti.o \
+    /usr/lib/$MULTIARCH/crtn.o \
+    /usr/lib/$MULTIARCH/libc.so \
+    /usr/lib/$MULTIARCH/libc_nonshared.a \
+    /usr/lib/$MULTIARCH/libm.so \
+    /usr/lib/$MULTIARCH/libmvec.a \
+    /usr/lib/$MULTIARCH/libpthread.a \
+    /usr/lib/$MULTIARCH/libdl.a \
+    /usr/lib/$MULTIARCH/librt.a \
+    /usr/lib/$MULTIARCH/libutil.a \
+    /usr/lib/$MULTIARCH/libgcc_s.so.1 \
+    /usr/lib/$MULTIARCH/libc.so.6 \
+    /usr/lib/$MULTIARCH/libm.so.6 \
+    /usr/lib/$MULTIARCH/libmvec.so.1
 
-# Runtime shared objects referenced by /usr/lib/x86_64-linux-gnu/libc.so & libm.so scripts
-copy_if_exists "$OUT_DIR/sysroot/lib/x86_64-linux-gnu" \
-    /lib/x86_64-linux-gnu/libc.so.6 \
-    /lib/x86_64-linux-gnu/libm.so.6 \
-    /lib/x86_64-linux-gnu/libmvec.so.1 \
-    /lib/x86_64-linux-gnu/libgcc_s.so.1 \
-    /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+# Runtime shared objects referenced by /usr/lib/$MULTIARCH/libc.so & libm.so scripts
+copy_if_exists "$OUT_DIR/sysroot/lib/$MULTIARCH" \
+    /lib/$MULTIARCH/libc.so.6 \
+    /lib/$MULTIARCH/libm.so.6 \
+    /lib/$MULTIARCH/libmvec.so.1 \
+    /lib/$MULTIARCH/libgcc_s.so.1 \
+    "/lib/$MULTIARCH/$DYNAMIC_LOADER"
 
-copy_if_exists "$OUT_DIR/sysroot/lib64" \
-    /lib64/ld-linux-x86-64.so.2
+copy_if_exists "$OUT_DIR/sysroot/$LOADER_DIR" \
+    "/$LOADER_DIR/$DYNAMIC_LOADER"
 
 # Copy GCC runtime directory (`crtbeginS.o`, `crtendS.o`, `libgcc.a`, `libgcc_eh.a`, `libgcc_s.so`)
 GCC_LIB_DIR="$(dirname "$(gcc -print-libgcc-file-name)")"
 GCC_VER="$(basename "$GCC_LIB_DIR")"
-mkdir -p "$OUT_DIR/sysroot/usr/lib/gcc/x86_64-linux-gnu/$GCC_VER"
-copy_if_exists "$OUT_DIR/sysroot/usr/lib/gcc/x86_64-linux-gnu/$GCC_VER" \
+mkdir -p "$OUT_DIR/sysroot/usr/lib/gcc/$MULTIARCH/$GCC_VER"
+copy_if_exists "$OUT_DIR/sysroot/usr/lib/gcc/$MULTIARCH/$GCC_VER" \
     "$GCC_LIB_DIR"/crtbegin*.o \
     "$GCC_LIB_DIR"/crtend*.o \
     "$GCC_LIB_DIR"/libgcc.a \
@@ -95,5 +113,5 @@ copy_if_exists "$OUT_DIR/sysroot/usr/lib/gcc/x86_64-linux-gnu/$GCC_VER" \
     "$GCC_LIB_DIR"/libgcc_s.so \
     "$GCC_LIB_DIR"/libgcc_s.so.1
 
-echo "Packaged x86_64-unknown-linux-gnu sysroot bundle at $OUT_DIR (GCC $GCC_VER)"
+echo "Packaged $TARGET sysroot bundle at $OUT_DIR (GCC $GCC_VER)"
 echo "link-libs: $(cat "$LIBS_FILE")"
