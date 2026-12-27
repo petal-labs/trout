@@ -1,0 +1,181 @@
+pub struct FloatProbe {
+    flag: bool,
+    ratio: f32,
+    tag: i64,
+}
+
+pub struct FrameState {
+    abi_version: i64,
+    frame_no: i64,
+    scale_q64: i64,
+    overflows: i64,
+    label_off: i64,
+    label_len: i64,
+}
+
+pub struct FrameSummary {
+    written: i64,
+    overflows: i64,
+    checksum: i64,
+}
+
+pub fn abi_version() -> i64
+  ens ret == 1
+{
+    1
+}
+
+pub fn probe_float_struct(mut p: FloatProbe) -> i64 {
+    if !p.flag {
+        return -1
+    }
+    if p.ratio < 1.24 as f32 || p.ratio > 1.26 as f32 {
+        return -2
+    }
+    if p.tag != 42 {
+        return -3
+    }
+    p.flag = false
+    p.ratio = 2.5 as f32
+    p.tag = 99
+    0
+}
+
+fn sum_bytes(text: Bytes, off: i64, len: i64) -> i64
+  req off >= 0
+  req len >= 0
+  req off + len <= text.len
+{
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < len
+      inv i >= 0 && i <= len
+      dec len - i
+    {
+        acc = acc +% (text[off + i] as i64)
+        i = i + 1
+    }
+    acc
+}
+
+fn write_parents(mut parent_col: Slice[i64], count: i64) -> i64 {
+    let mut n = count
+    if n < 0 {
+        n = 0
+    }
+    if n > parent_col.len {
+        n = parent_col.len
+    }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n
+      inv i >= 0 && i <= n && n <= parent_col.len
+      dec n - i
+    {
+        let p = i - 1
+        parent_col[i] = p
+        acc = acc +% p
+        i = i + 1
+    }
+    acc
+}
+
+fn write_widths(mut width_col: Slice[i64], count: i64, scale_q64: i64) -> i64 {
+    let mut n = count
+    if n < 0 {
+        n = 0
+    }
+    if n > width_col.len {
+        n = width_col.len
+    }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n
+      inv i >= 0 && i <= n && n <= width_col.len
+      dec n - i
+    {
+        let w = scale_q64 *% (i + 1)
+        width_col[i] = w
+        acc = acc +% w
+        i = i + 1
+    }
+    acc
+}
+
+pub fn abi_handshake(mut state: FrameState, mut col: Slice[i64], text: Bytes) -> i64 {
+    if state.abi_version != 1 {
+        return -1
+    }
+    if state.frame_no != 7 || state.scale_q64 != 96 {
+        return -2
+    }
+    if col.len < 2 {
+        return -3
+    }
+    if col[0] != 1234567890123 {
+        return -4
+    }
+    if state.label_off < 0 || state.label_len <= 0 || state.label_off > text.len || state.label_len > text.len - state.label_off {
+        return -5
+    }
+    let byte_sum = sum_bytes(text, state.label_off, state.label_len)
+    state.frame_no = 8
+    col[0] = byte_sum
+    col[1] = text.len
+    0
+}
+
+pub fn make_summary(written: i64, overflows: i64, checksum: i64) -> FrameSummary {
+    FrameSummary { written: written, overflows: overflows, checksum: checksum }
+}
+
+fn first_label_byte(text: Bytes, off: i64) -> i64 {
+    if off >= 0 && off < text.len {
+        text[off] as i64
+    } else {
+        0
+    }
+}
+
+pub fn step_frame(mut state: FrameState, mut summary: FrameSummary, mut parent_col: Slice[i64], mut width_col: Slice[i64], text: Bytes, requested: i64) -> i64 {
+    if requested < 0 {
+        state.frame_no = state.frame_no +% 1
+        state.overflows = 0
+        summary.written = 0
+        summary.overflows = 0
+        summary.checksum = 0
+        return 0
+    }
+    let mut to_write = requested
+    if to_write > parent_col.len {
+        to_write = parent_col.len
+    }
+    if to_write > width_col.len {
+        to_write = width_col.len
+    }
+    let dropped = requested -% to_write
+    let p_sum = write_parents(mut parent_col, to_write)
+    let w_sum = write_widths(mut width_col, to_write, state.scale_q64)
+    let checksum = p_sum +% w_sum +% first_label_byte(text, state.label_off)
+    state.frame_no = state.frame_no +% 1
+    state.overflows = dropped
+    summary.written = to_write
+    summary.overflows = dropped
+    summary.checksum = checksum
+    checksum
+}
+
+pub fn c1_regression(a: i64) -> i64
+  ens ret == a
+{
+    let b = a
+    -1
+    b
+}
+
+pub fn c1_tail(a: i64) -> i64
+  ens ret == -1
+{
+    let b = a
+    -1
+}

@@ -44,7 +44,7 @@ instance.exports.main();
 
 The complete host also shows how to print floats, read a NUL-terminated string, and copy a byte slice by length so embedded zeros survive. It reads the exported `memory` inside each callback so the view follows memory growth. Each host chooses how to display numbers. Trout's built-in Node runner uses six significant digits for floats. A freestanding library containing only `add` can omit `main` and instantiate with an empty import object. [Complete Node.js host](https://github.com/petal-labs/trout/blob/main/examples/wasm/host.mjs)
 
-You can call the same exports in a browser. Open the example page and select the `target/numbers.wasm` you just built. The page uses `File.arrayBuffer()` to read the module and displays the return value and printed output. [Run the browser example](https://github.com/petal-labs/trout/tree/main/examples/wasm#call-trout-from-nodejs-or-a-browser)
+You can call the same exports in a browser. Open the example page and select the `target/numbers.wasm` you just built. The page uses `File.arrayBuffer()` to read the module and displays the return value and printed output. [Run the browser example](https://github.com/petal-labs/trout/tree/main/examples/wasm#call-trout-from-nodejs-or-a-browser) · [Freestanding WebAssembly Host ABI](https://github.com/petal-labs/trout/blob/main/docs/design/wasm-host-abi.md)
 
 ## Run the same source with WASI
 
