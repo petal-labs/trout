@@ -771,10 +771,7 @@ fn emit_fn(
                     let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
                     let i = load_operand(out, bytes, &mfn.locals, &mut next_tmp);
                     let addr = next_tmp();
-                    let _ = writeln!(
-                        out,
-                        "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
-                    );
+                    let _ = writeln!(out, "  {addr} = getelementptr i8, ptr {p}, i64 {i}");
                     let _ = writeln!(out, "  store ptr {addr}, ptr %{dst}.slot, align 8");
                 }
                 MirStmt::PtrNonNull { dst, ptr } => {
@@ -940,6 +937,7 @@ fn emit_fn(
                     let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
                     let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
                     let (addr, byte, ext) = (next_tmp(), next_tmp(), next_tmp());
+                    // `inbounds` is safe here: the address is dereferenced immediately, so an out-of-range one is already UB.
                     let _ = writeln!(
                         out,
                         "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
@@ -953,6 +951,7 @@ fn emit_fn(
                     let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
                     let v = load_operand(out, val, &mfn.locals, &mut next_tmp);
                     let (addr, byte) = (next_tmp(), next_tmp());
+                    // `inbounds` is safe here: the address is dereferenced immediately, so an out-of-range one is already UB.
                     let _ = writeln!(
                         out,
                         "  {addr} = getelementptr inbounds i8, ptr {p}, i64 {i}"
