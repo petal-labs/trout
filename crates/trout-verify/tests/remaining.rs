@@ -25,8 +25,8 @@ fn verify(sources: &[&str], limit: u64) -> VerificationReport {
         .find(|r| r.symbol.contains("::"))
         .unwrap();
     for ob in &report.obligations {
-        if let ProofStatus::Proven { tier, .. } = &ob.status {
-            assert_eq!(*tier, ProofTier::Tier0Builtin);
+        if let Some(cert) = ob.status.cert() {
+            assert_eq!(cert.tier, ProofTier::Tier0Builtin);
         }
     }
     report

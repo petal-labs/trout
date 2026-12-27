@@ -415,8 +415,28 @@ impl TroutDb {
         cache_key: &str,
         obligations_hex: &str,
     ) -> String {
+        Self::proof_entry_mac_tagged(
+            b"trout-proof-entry-mac-v3\0",
+            key,
+            tier,
+            cert_hash,
+            cache_key,
+            obligations_hex,
+        )
+    }
+
+    // v3: an entry may carry no certificate (`tier=none`, `cert_hash=-`, `cache_key=-`);
+    // v2 entries could only hold a certificate, so they are never accepted.
+    fn proof_entry_mac_tagged(
+        tag: &[u8],
+        key: &str,
+        tier: &str,
+        cert_hash: &str,
+        cache_key: &str,
+        obligations_hex: &str,
+    ) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-proof-entry-mac-v2\0");
+        h.update(tag);
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(key.as_bytes());
@@ -469,31 +489,26 @@ impl TroutDb {
             return None;
         }
         let obligations = String::from_utf8(decode_hex(&obligations_hex)?).ok()?;
-        let tier = match tier_s.as_str() {
-            "tier0_builtin" => ProofTier::Tier0Builtin,
+        let status = match (tier_s.as_str(), cert_h.as_str(), ck.as_str()) {
+            ("none", "-", "-") => ProofStatus::proven_without_certificate(),
+            ("tier0_builtin", h, k) if h != "-" && k != "-" => {
+                ProofStatus::proven(h, ProofTier::Tier0Builtin, k)
+            }
             _ => return None,
         };
-        Some((
-            ProofStatus::Proven {
-                cert_hash: cert_h,
-                tier,
-                cache_key: ck,
-            },
-            obligations,
-        ))
+        Some((status, obligations))
     }
 
     fn store_disk_proof(&self, key: &str, status: &ProofStatus, obligations: &str) -> bool {
         let Some(dir) = self.disk_cache_dir.as_ref() else {
             return false;
         };
-        let ProofStatus::Proven {
-            cert_hash,
-            tier,
-            cache_key,
-        } = status
-        else {
+        let ProofStatus::Proven { cert } = status else {
             return false;
+        };
+        let (tier, cert_hash, cache_key) = match cert {
+            Some(c) => (c.tier.as_str(), c.hash.as_str(), c.cache_key.as_str()),
+            None => ("none", "-", "-"),
         };
         let proofs_dir = dir.join("proofs");
         if fs::create_dir_all(&proofs_dir).is_err() {
@@ -501,15 +516,14 @@ impl TroutDb {
         }
         let hex = key.strip_prefix("sha256:").unwrap_or(key);
         let obligations_hex = encode_hex(obligations.as_bytes());
-        let mac = Self::proof_entry_mac(key, tier.as_str(), cert_hash, cache_key, &obligations_hex);
+        let mac = Self::proof_entry_mac(key, tier, cert_hash, cache_key, &obligations_hex);
         let body = format!(
             "kernel_version={KERNEL_VERSION}\n\
-             tier={}\n\
+             tier={tier}\n\
              cert_hash={cert_hash}\n\
              cache_key={cache_key}\n\
              obligations={obligations_hex}\n\
              entry_mac={mac}\n",
-            tier.as_str()
         );
         let final_path = proofs_dir.join(format!("{hex}.proof"));
         atomic::replace(&final_path, body.as_bytes()).is_ok()
@@ -692,11 +706,7 @@ mod tests {
 
         // Initial proof & layout queries for parent_op
         let p1 = db.query_proof("parent_op", caller_src, &["net.svc".into()], || {
-            ProofStatus::Proven {
-                cert_hash: "sha256:initial".into(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: "sha256:k1".into(),
-            }
+            ProofStatus::proven("sha256:initial", ProofTier::Tier0Builtin, "sha256:k1")
         });
         assert!(p1.is_proven());
         let l1 = db.query_async_frame_layout("parent_op").unwrap();
@@ -790,11 +800,7 @@ mod tests {
         assert!(db.query_async_frame_layout("sync_caller").is_none());
 
         let p1 = db.query_proof("async_caller", caller_src, &["net.svc".into()], || {
-            ProofStatus::Proven {
-                cert_hash: "sha256:poly_initial".into(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: "sha256:pk1".into(),
-            }
+            ProofStatus::proven("sha256:poly_initial", ProofTier::Tier0Builtin, "sha256:pk1")
         });
         assert!(p1.is_proven());
         let comb_l1 = db.query_async_frame_layout("retry_twice[!Async]").unwrap();
@@ -881,10 +887,8 @@ mod tests {
         let proof_v1 = {
             let mut db1 = TroutDb::new().with_disk_cache(&cache_dir);
             db1.set_file("clamp.tr", src).unwrap();
-            let p = db1.query_proof("clamp", src, &[], || ProofStatus::Proven {
-                cert_hash: "sha256:abc123".into(),
-                tier: ProofTier::Tier0Builtin,
-                cache_key: "sha256:ck1".into(),
+            let p = db1.query_proof("clamp", src, &[], || {
+                ProofStatus::proven("sha256:abc123", ProofTier::Tier0Builtin, "sha256:ck1")
             });
             assert_eq!(db1.metrics.proof_cache_misses, 1);
             assert_eq!(db1.metrics.disk_proof_writes, 1);
@@ -942,11 +946,7 @@ mod tests {
             let mut recomputed_proof = false;
             let p3 = db3.query_proof("clamp", src, &[], || {
                 recomputed_proof = true;
-                ProofStatus::Proven {
-                    cert_hash: "sha256:fresh".into(),
-                    tier: ProofTier::Tier0Builtin,
-                    cache_key: "sha256:ck2".into(),
-                }
+                ProofStatus::proven("sha256:fresh", ProofTier::Tier0Builtin, "sha256:ck2")
             });
             assert!(recomputed_proof, "tampered proof cache MUST be rejected!");
             assert_eq!(db3.metrics.disk_proof_hits, 0);
@@ -971,11 +971,7 @@ mod tests {
         let cache_dir =
             std::env::temp_dir().join(format!("trout_db_sym_cache_{}", std::process::id()));
         let _ = fs::remove_dir_all(&cache_dir);
-        let status = ProofStatus::Proven {
-            cert_hash: "sha256:abc".into(),
-            tier: ProofTier::Tier0Builtin,
-            cache_key: "sha256:ck".into(),
-        };
+        let status = ProofStatus::proven("sha256:abc", ProofTier::Tier0Builtin, "sha256:ck");
         let obligations = "V0104\tpostcondition_proven\t1..2\t-\ttier0_builtin\tsha256:c\tsha256:k\ttier0\tmsg=1\nV0108\toverflow_proven\t3..4\t-\ttier0_builtin\tsha256:c\tsha256:k\ttier0\tm";
         TroutDb::new()
             .with_disk_cache(&cache_dir)
@@ -1006,6 +1002,113 @@ mod tests {
             tampered.load_cached_verified_symbol("f", "sha256:spec", "ws"),
             None
         );
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Writes the single `.proof` file of a fresh cache dir as an entry with the given
+    /// fields, MAC'd under `tag`.
+    fn write_proof_entry(cache_dir: &Path, tag: &[u8], tier: &str, cert: &str, ck: &str) {
+        let proofs = cache_dir.join("proofs");
+        let entry = fs::read_dir(&proofs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("proof"))
+            .unwrap();
+        let text = fs::read_to_string(&entry).unwrap();
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}=")))
+                .unwrap()
+                .to_string()
+        };
+        let obligations = field("obligations");
+        let hex = entry.file_stem().unwrap().to_str().unwrap();
+        let key = format!("sha256:{hex}");
+        let mac = TroutDb::proof_entry_mac_tagged(tag, &key, tier, cert, ck, &obligations);
+        let body = format!(
+            "kernel_version={KERNEL_VERSION}\ntier={tier}\ncert_hash={cert}\ncache_key={ck}\nobligations={obligations}\nentry_mac={mac}\n"
+        );
+        fs::write(&entry, body).unwrap();
+    }
+
+    const CLAMP_SRC: &str = "pub fn clamp(x: i64) -> i64 { x }";
+    const V3_TAG: &[u8] = b"trout-proof-entry-mac-v3\0";
+
+    fn seed_disk_proof(cache_dir: &Path, status: ProofStatus) {
+        let _ = fs::remove_dir_all(cache_dir);
+        let mut db = TroutDb::new().with_disk_cache(cache_dir);
+        db.set_file("clamp.tr", CLAMP_SRC).unwrap();
+        db.query_proof("clamp", CLAMP_SRC, &[], || status);
+        assert_eq!(db.metrics.disk_proof_writes, 1);
+    }
+
+    fn disk_proof_is_hit(cache_dir: &Path) -> Option<ProofStatus> {
+        let mut db = TroutDb::new().with_disk_cache(cache_dir);
+        db.set_file("clamp.tr", CLAMP_SRC).unwrap();
+        let mut recomputed = false;
+        let got = db.query_proof("clamp", CLAMP_SRC, &[], || {
+            recomputed = true;
+            ProofStatus::Unknown {
+                reason: trout_kernel::UnknownReason::RlimitExceeded,
+                detail: String::new(),
+            }
+        });
+        if recomputed {
+            assert_eq!(db.metrics.disk_proof_hits, 0);
+            None
+        } else {
+            assert_eq!(db.metrics.disk_proof_hits, 1);
+            Some(got)
+        }
+    }
+
+    #[test]
+    fn disk_proof_round_trips_without_certificate() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("trout_db_nocert_{}", std::process::id()));
+        seed_disk_proof(&cache_dir, ProofStatus::proven_without_certificate());
+        assert_eq!(
+            disk_proof_is_hit(&cache_dir),
+            Some(ProofStatus::proven_without_certificate())
+        );
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn disk_proof_rejects_v2_entry() {
+        let cache_dir = std::env::temp_dir().join(format!("trout_db_v2_{}", std::process::id()));
+        seed_disk_proof(
+            &cache_dir,
+            ProofStatus::proven("sha256:c", ProofTier::Tier0Builtin, "sha256:k"),
+        );
+        write_proof_entry(
+            &cache_dir,
+            b"trout-proof-entry-mac-v2\0",
+            "tier0_builtin",
+            "sha256:c",
+            "sha256:k",
+        );
+        assert_eq!(disk_proof_is_hit(&cache_dir), None);
+        // The same fields under the v3 tag load, so the miss above is the tag alone.
+        write_proof_entry(&cache_dir, V3_TAG, "tier0_builtin", "sha256:c", "sha256:k");
+        assert!(disk_proof_is_hit(&cache_dir).is_some());
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn disk_proof_rejects_cross_shaped_entry() {
+        let cache_dir = std::env::temp_dir().join(format!("trout_db_cross_{}", std::process::id()));
+        // A cert-less entry relabelled as a Tier 0 entry with placeholder fields.
+        seed_disk_proof(&cache_dir, ProofStatus::proven_without_certificate());
+        write_proof_entry(&cache_dir, V3_TAG, "tier0_builtin", "-", "-");
+        assert_eq!(disk_proof_is_hit(&cache_dir), None);
+        // A certificate-bearing entry relabelled as cert-less.
+        seed_disk_proof(
+            &cache_dir,
+            ProofStatus::proven("sha256:c", ProofTier::Tier0Builtin, "sha256:k"),
+        );
+        write_proof_entry(&cache_dir, V3_TAG, "none", "sha256:c", "sha256:k");
+        assert_eq!(disk_proof_is_hit(&cache_dir), None);
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }
