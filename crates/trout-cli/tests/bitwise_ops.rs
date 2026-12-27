@@ -447,6 +447,19 @@ fn main() -> i64 ! IO {
         "152709948",
     ];
     let expected = expected.join("\n") + "\n";
+
+    // MIR reference interpreter pins the Rotl32/Rotr32 arms directly.
+    let ast = parse_source(src).unwrap();
+    let checked = check_workspace(std::slice::from_ref(&ast), &[], CheckOptions::default());
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let mir = lower_to_mir("rotate32", &[ast], &Default::default()).unwrap();
+    let reference = run_mir_main(&mir, 1_000_000).unwrap();
+    assert_eq!(reference.ret_i64, 0);
+    assert_eq!(
+        String::from_utf8(reference.stdout_bytes.clone()).unwrap(),
+        expected
+    );
+
     let scratch = NativeScratch::create().unwrap();
     let file = scratch.join("rotate32.tr");
     fs::write(&file, src).unwrap();
@@ -483,14 +496,19 @@ fn main() -> i64 {
     let checked = check_workspace(std::slice::from_ref(&ast), &[], CheckOptions::default());
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     let mir = lower_to_mir("rot32_ir", &[ast], &Default::default()).unwrap();
-    let ir = emit_llvm_ir_for_target(&mir, TargetProfile::WASM32_UNKNOWN);
-    for needle in ["@llvm.fshl.i32", "@llvm.fshr.i32"] {
-        assert!(ir.contains(needle), "missing `{needle}` in IR:\n{ir}");
+    for target in [
+        TargetProfile::WASM32_UNKNOWN,
+        TargetProfile::host().unwrap(),
+    ] {
+        let ir = emit_llvm_ir_for_target(&mir, target);
+        for needle in ["@llvm.fshl.i32", "@llvm.fshr.i32"] {
+            assert!(ir.contains(needle), "missing `{needle}` in IR:\n{ir}");
+        }
+        assert!(
+            !ir.contains("@llvm.fshl.i64") && !ir.contains("@llvm.fshr.i64"),
+            "32-bit rotates must not use 64-bit funnel shifts:\n{ir}"
+        );
     }
-    assert!(
-        !ir.contains("@llvm.fshl.i64") && !ir.contains("@llvm.fshr.i64"),
-        "32-bit rotates must not use 64-bit funnel shifts:\n{ir}"
-    );
 }
 
 #[test]
