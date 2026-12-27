@@ -1,0 +1,315 @@
+use std::crypto
+
+use std::encoding
+
+fn check_p256_rfc6979(d_hex: Str, expected_pk_hex: Str, msg_text: Str, expected_sig_hex: Str) -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(1024)
+    let d = encoding::hex_decode(mut p, d_hex)?
+    let expected_pk = encoding::hex_decode(mut p, expected_pk_hex)?
+    let expected_sig = encoding::hex_decode(mut p, expected_sig_hex)?
+    let msg = match Bytes::from_str(mut p, msg_text) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    let key = match crypto::ecdsa_p256_from_bytes(mut p, d) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let pk = match crypto::ecdsa_p256_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move key)
+            return Ok(false)
+        },
+    }
+    let sig = match crypto::ecdsa_p256_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move key)
+            return Ok(false)
+        },
+    }
+    crypto::ecdsa_p256_close(move key)
+    Ok(pk.eq(expected_pk) && sig.eq(expected_sig) && crypto::ecdsa_p256_verify(pk, msg, sig))
+}
+
+fn check_p384_rfc6979(d_hex: Str, expected_pk_hex: Str, msg_text: Str, expected_sig_hex: Str) -> Result[bool, encoding::EncodingError] {
+    pool p = StackPool::fixed(1024)
+    let d = encoding::hex_decode(mut p, d_hex)?
+    let expected_pk = encoding::hex_decode(mut p, expected_pk_hex)?
+    let expected_sig = encoding::hex_decode(mut p, expected_sig_hex)?
+    let msg = match Bytes::from_str(mut p, msg_text) {
+        Ok(b) => b,
+        Err(_) => return Ok(false),
+    }
+    let key = match crypto::ecdsa_p384_from_bytes(mut p, d) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let pk = match crypto::ecdsa_p384_public_key(mut p, key) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p384_close(move key)
+            return Ok(false)
+        },
+    }
+    let sig = match crypto::ecdsa_p384_sign(mut p, key, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p384_close(move key)
+            return Ok(false)
+        },
+    }
+    crypto::ecdsa_p384_close(move key)
+    Ok(pk.eq(expected_pk) && sig.eq(expected_sig) && crypto::ecdsa_p384_verify(pk, msg, sig))
+}
+
+@test
+fn rfc6979_p256_and_p384_deterministic_vectors() {
+    // RFC 6979 Appendix A.2.5 (ECDSA, 256 Bits / P-256, SHA-256)
+    let p256_d = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
+    let p256_pk = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+    assert(match check_p256_rfc6979(p256_d, p256_pk, "sample", "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match check_p256_rfc6979(p256_d, p256_pk, "test", "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    // RFC 6979 Appendix A.2.6 (ECDSA, 384 Bits / P-384, SHA-384)
+    let p384_d = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+    let p384_pk = "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720"
+    assert(match check_p384_rfc6979(p384_d, p384_pk, "sample", "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+    assert(match check_p384_rfc6979(p384_d, p384_pk, "test", "8203b63d3c853e8d77227fb377bcf7b7b772e97892a80f36ab775d509d7a5feb0542a7f0812998da8f1dd3ca3cf023dbddd0760448d42d8a43af45af836fce4de8be06b485e9b61b827c2f13173923e06a739f040649a667bf3b828246baa5a5") {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+fn check_ecdsa_tampering() -> Result[bool, PoolFull] {
+    pool p = StackPool::fixed(1024)
+    let zero32 = Bytes::try_alloc(mut p, 32, 0)?
+    let zero48 = Bytes::try_alloc(mut p, 48, 0)?
+    assert(match crypto::ecdsa_p256_from_bytes(mut p, zero32) {
+        Err(crypto::InvalidPrivateKey) => true,
+        _ => false,
+    })
+    assert(match crypto::ecdsa_p384_from_bytes(mut p, zero48) {
+        Err(crypto::InvalidPrivateKey) => true,
+        _ => false,
+    })
+    assert(match crypto::ecdsa_p256_from_bytes(mut p, Bytes::try_alloc(mut p, 31, 1)?) {
+        Err(crypto::InvalidSeedLength) => true,
+        _ => false,
+    })
+    assert(match crypto::ecdsa_p384_from_bytes(mut p, Bytes::try_alloc(mut p, 47, 1)?) {
+        Err(crypto::InvalidSeedLength) => true,
+        _ => false,
+    })
+    let sk256 = match crypto::ecdsa_p256_from_bytes(mut p, Bytes::try_alloc(mut p, 32, 7)?) {
+        Ok(k) => k,
+        Err(_) => return Ok(false),
+    }
+    let mut pk256 = match crypto::ecdsa_p256_public_key(mut p, sk256) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move sk256)
+            return Ok(false)
+        },
+    }
+    let mut msg = Bytes::from_str(mut p, "authentic ecdsa message")?
+    let mut sig256 = match crypto::ecdsa_p256_sign(mut p, sk256, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move sk256)
+            return Ok(false)
+        },
+    }
+    crypto::ecdsa_p256_close(move sk256)
+    assert(crypto::ecdsa_p256_verify(pk256, msg, sig256))
+    // Flip signature byte
+    let s0 = core::octet(sig256, 0)
+    let _ = core::set(mut sig256, 0, ((s0 + 1) % 256) as u8)
+    assert(!crypto::ecdsa_p256_verify(pk256, msg, sig256))
+    let _ = core::set(mut sig256, 0, s0 as u8)
+    // Flip message byte
+    let m0 = core::octet(msg, 0)
+    let _ = core::set(mut msg, 0, ((m0 + 1) % 256) as u8)
+    assert(!crypto::ecdsa_p256_verify(pk256, msg, sig256))
+    let _ = core::set(mut msg, 0, m0 as u8)
+    // Flip public key byte
+    let k1 = core::octet(pk256, 1)
+    let _ = core::set(mut pk256, 1, ((k1 + 1) % 256) as u8)
+    assert(!crypto::ecdsa_p256_verify(pk256, msg, sig256))
+    let _ = core::set(mut pk256, 1, k1 as u8)
+    // Reject wrong lengths
+    assert(!crypto::ecdsa_p256_verify(Bytes::try_alloc(mut p, 64, 4)?, msg, sig256))
+    assert(!crypto::ecdsa_p256_verify(pk256, msg, Bytes::try_alloc(mut p, 63, 0)?))
+    assert(crypto::ecdsa_p256_verify(pk256, msg, sig256))
+    Ok(true)
+}
+
+@test
+fn rejects_tampered_ecdsa_and_invalid_scalars() {
+    assert(match check_ecdsa_tampering() {
+        Ok(ok) => ok,
+        Err(_) => false,
+    })
+}
+
+@test
+fn live_generate_p256_and_p384_sign_verify() ! Rand {
+    pool p = StackPool::fixed(1024)
+    let msg = match Bytes::from_str(mut p, "live ecdsa test") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let sk256 = match crypto::ecdsa_p256_generate(mut p) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk256 = match crypto::ecdsa_p256_public_key(mut p, sk256) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move sk256)
+            assert(false)
+            return
+        },
+    }
+    let sig256 = match crypto::ecdsa_p256_sign(mut p, sk256, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move sk256)
+            assert(false)
+            return
+        },
+    }
+    pool tiny = StackPool::fixed(16)
+    assert(match crypto::ecdsa_p256_sign(mut tiny, sk256, msg) {
+        Err(crypto::KeyPoolFull) => true,
+        _ => false,
+    })
+    crypto::ecdsa_p256_close(move sk256)
+    assert(pk256.len == 65 && sig256.len == 64 && crypto::ecdsa_p256_verify(pk256, msg, sig256))
+    let sk384 = match crypto::ecdsa_p384_generate(mut p) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk384 = match crypto::ecdsa_p384_public_key(mut p, sk384) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p384_close(move sk384)
+            assert(false)
+            return
+        },
+    }
+    let sig384 = match crypto::ecdsa_p384_sign(mut p, sk384, msg) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p384_close(move sk384)
+            assert(false)
+            return
+        },
+    }
+    assert(match crypto::ecdsa_p384_sign(mut tiny, sk384, msg) {
+        Err(crypto::KeyPoolFull) => true,
+        _ => false,
+    })
+    crypto::ecdsa_p384_close(move sk384)
+    assert(pk384.len == 97 && sig384.len == 96 && crypto::ecdsa_p384_verify(pk384, msg, sig384))
+}
+
+@sim_test
+fn sim_rejects_live_ecdsa_generate_and_cleans_up_handles() ! Rand {
+    pool p = StackPool::fixed(512)
+    assert(match crypto::ecdsa_p256_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match crypto::ecdsa_p384_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    let s256 = match Bytes::try_alloc(mut p, 32, 3) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let s384 = match Bytes::try_alloc(mut p, 48, 5) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Leave keys unclosed so pool exit must release and zeroize both handles.
+    let k256 = match crypto::ecdsa_p256_from_bytes(mut p, s256) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let k384 = match crypto::ecdsa_p384_from_bytes(mut p, s384) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk256 = match crypto::ecdsa_p256_public_key(mut p, k256) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk384 = match crypto::ecdsa_p384_public_key(mut p, k384) {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(pk256.len == 65 && pk384.len == 97)
+}
+
+fn sign_outlives_inputs(mut out: @stack) -> Result[Bytes, crypto::CryptoKeyError] @out ! Alloc(out) {
+    pool local = StackPool::fixed(256)
+    let d = match Bytes::try_alloc(mut local, 32, 11) {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::KeyPoolFull),
+    }
+    let msg = match Bytes::from_str(mut local, "temp-message") {
+        Ok(b) => b,
+        Err(_) => return Err(crypto::KeyPoolFull),
+    }
+    let sk = crypto::ecdsa_p256_from_bytes(mut local, d)?
+    let sig = crypto::ecdsa_p256_sign(mut out, sk, msg)?
+    crypto::ecdsa_p256_close(move sk)
+    Ok(sig)
+}
+
+@test
+fn ecdsa_signature_outlives_temporary_inputs() {
+    pool out = StackPool::fixed(256)
+    assert(match sign_outlives_inputs(mut out) {
+        Ok(sig) => sig.len == 64,
+        Err(_) => false,
+    })
+}

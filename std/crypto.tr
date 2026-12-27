@@ -86,6 +86,53 @@ pub fn sha256_finalize(move state: Sha256) -> Result[Bytes, Sha256Error] {
     Ok(digest)
 }
 
+pub struct Sha384 @p {
+    handle: i64,
+    digest: Bytes,
+}
+
+pub enum Sha384Error {
+    Sha384PoolFull,
+    Sha384InputTooLong,
+    Sha384StateError,
+}
+
+/// Start an empty SHA-384 stream and reserve its 48-byte digest in p.
+pub fn sha384_init(mut p: @stack) -> Result[Sha384, Sha384Error] @p ! Alloc(p) {
+    let id = core::sha384_init(mut p, "")
+    if id < 0 {
+        return Err(Sha384StateError)
+    }
+    match Bytes::try_alloc(mut p, 48, 0) {
+        Ok(b) => Ok(Sha384 { handle: id, digest: b }),
+        Err(_) => {
+            let _ = core::sha384_discard("", id)
+            Err(Sha384PoolFull)
+        },
+    }
+}
+
+/// Absorb a binary chunk into a SHA-384 stream. The caller can reuse the input immediately.
+pub fn sha384_update(mut state: Sha384, data: Bytes) -> Result[bool, Sha384Error] {
+    let status = core::sha384_update(data, state.handle)
+    if status == -2 {
+        return Err(Sha384InputTooLong)
+    }
+    if status != 0 {
+        return Err(Sha384StateError)
+    }
+    Ok(true)
+}
+
+/// Consume the SHA-384 stream and return its 48-byte digest in the pool supplied to sha384_init.
+pub fn sha384_finalize(move state: Sha384) -> Result[Bytes, Sha384Error] {
+    let mut digest = state.digest
+    if core::sha384_finalize(mut digest, state.handle) != 48 {
+        return Err(Sha384StateError)
+    }
+    Ok(digest)
+}
+
 pub struct Sha512 @p {
     handle: i64,
     digest: Bytes,
@@ -188,6 +235,20 @@ pub fn hkdf_sha256(mut p: @stack, salt: Bytes, ikm: Bytes, info: Bytes, length: 
         return Err(CryptoProviderError)
     }
     Ok(out)
+}
+
+/// Return the full 48-byte HMAC-SHA-384 tag for the binary message.
+pub fn hmac_sha384(mut p: @stack, key: Bytes, message: Bytes) -> Result[Bytes, KeyedCryptoError] @p ! Alloc(p) {
+    let mut tag = output_buffer_max(mut p, 48, 12240)?
+    if core::hmac_sha384(key, message, mut tag) != 48 {
+        return Err(CryptoProviderError)
+    }
+    Ok(tag)
+}
+
+/// Verify a full 48-byte HMAC-SHA-384 tag using the provider's constant-time comparison.
+pub fn hmac_sha384_verify(key: Bytes, message: Bytes, tag: Bytes) -> bool {
+    tag.len == 48 && core::hmac_sha384_verify(key, message, tag) == 1
 }
 
 /// Return the full 64-byte HMAC-SHA-512 tag for the binary message.
@@ -354,6 +415,7 @@ pub enum CryptoKeyError {
     LowOrderPoint,
     KeyPoolFull,
     KeyHandleInvalid,
+    InvalidPrivateKey,
     KeyProviderError,
 }
 
@@ -372,6 +434,9 @@ fn key_error(code: i64) -> CryptoKeyError {
     }
     if code == -6 {
         return KeyHandleInvalid
+    }
+    if code == -7 {
+        return InvalidPrivateKey
     }
     KeyProviderError
 }
@@ -444,6 +509,134 @@ pub fn ed25519_close(move key: Ed25519SigningKey) {
 /// Strictly verify an Ed25519 signature, rejecting malleable and low-order keys or signatures.
 pub fn ed25519_verify(public_key: Bytes, message: Bytes, signature: Bytes) -> bool {
     public_key.len == 32 && signature.len == 64 && core::ed25519_verify(public_key, message, signature) == 1
+}
+
+/// An opaque pool-owned ECDSA P-256 signing key. Erased on close, pool exit, or cancellation.
+pub struct EcdsaP256SigningKey @p {
+    handle: i64,
+}
+
+/// Generate a fresh ECDSA P-256 signing key from live OS entropy.
+/// Always returns KeyEntropyUnavailable in simulation and freestanding Wasm.
+pub fn ecdsa_p256_generate(mut p: @stack) -> Result[EcdsaP256SigningKey, CryptoKeyError] @p ! Alloc(p), Rand {
+    let id = core::ecdsa_p256_generate(mut p, "")
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(EcdsaP256SigningKey { handle: id })
+}
+
+/// Load a 32-byte big-endian ECDSA P-256 private scalar (1 <= d < n) into a zeroizing handle.
+pub fn ecdsa_p256_from_bytes(mut p: @stack, secret: Bytes) -> Result[EcdsaP256SigningKey, CryptoKeyError] @p ! Alloc(p) {
+    if secret.len != 32 {
+        return Err(InvalidSeedLength)
+    }
+    let id = core::ecdsa_p256_from_bytes(mut p, secret)
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(EcdsaP256SigningKey { handle: id })
+}
+
+/// Export the 65-byte uncompressed SEC1 P-256 public key (0x04 || x || y) into p.
+pub fn ecdsa_p256_public_key(mut p: @stack, key: EcdsaP256SigningKey) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 65, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ecdsa_p256_public_key(mut out, key.handle)
+    if written != 65 {
+        return Err(key_error(written))
+    }
+    Ok(out)
+}
+
+/// Compute a deterministic RFC 6979 64-byte raw (r || s) ECDSA P-256 / SHA-256 signature into p.
+pub fn ecdsa_p256_sign(mut p: @stack, key: EcdsaP256SigningKey, message: Bytes) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut sig = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ecdsa_p256_sign(key.handle, message, mut sig)
+    if written != 64 {
+        return Err(key_error(written))
+    }
+    Ok(sig)
+}
+
+/// Erase and release the ECDSA P-256 signing key handle before its owning pool exits.
+pub fn ecdsa_p256_close(move key: EcdsaP256SigningKey) {
+    let _ = core::ecdsa_p256_close("", key.handle)
+}
+
+/// Verify an ECDSA P-256 / SHA-256 signature in raw 64-byte (r || s) format against a 65-byte
+/// uncompressed or 33-byte compressed SEC1 public key.
+pub fn ecdsa_p256_verify(public_key: Bytes, message: Bytes, signature: Bytes) -> bool {
+    (public_key.len == 65 || public_key.len == 33) && signature.len == 64 && core::ecdsa_p256_verify(public_key, message, signature) == 1
+}
+
+/// An opaque pool-owned ECDSA P-384 signing key. Erased on close, pool exit, or cancellation.
+pub struct EcdsaP384SigningKey @p {
+    handle: i64,
+}
+
+/// Generate a fresh ECDSA P-384 signing key from live OS entropy.
+/// Always returns KeyEntropyUnavailable in simulation and freestanding Wasm.
+pub fn ecdsa_p384_generate(mut p: @stack) -> Result[EcdsaP384SigningKey, CryptoKeyError] @p ! Alloc(p), Rand {
+    let id = core::ecdsa_p384_generate(mut p, "")
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(EcdsaP384SigningKey { handle: id })
+}
+
+/// Load a 48-byte big-endian ECDSA P-384 private scalar (1 <= d < n) into a zeroizing handle.
+pub fn ecdsa_p384_from_bytes(mut p: @stack, secret: Bytes) -> Result[EcdsaP384SigningKey, CryptoKeyError] @p ! Alloc(p) {
+    if secret.len != 48 {
+        return Err(InvalidSeedLength)
+    }
+    let id = core::ecdsa_p384_from_bytes(mut p, secret)
+    if id < 0 {
+        return Err(key_error(id))
+    }
+    Ok(EcdsaP384SigningKey { handle: id })
+}
+
+/// Export the 97-byte uncompressed SEC1 P-384 public key (0x04 || x || y) into p.
+pub fn ecdsa_p384_public_key(mut p: @stack, key: EcdsaP384SigningKey) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut out = match Bytes::try_alloc(mut p, 97, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ecdsa_p384_public_key(mut out, key.handle)
+    if written != 97 {
+        return Err(key_error(written))
+    }
+    Ok(out)
+}
+
+/// Compute a deterministic RFC 6979 96-byte raw (r || s) ECDSA P-384 / SHA-384 signature into p.
+pub fn ecdsa_p384_sign(mut p: @stack, key: EcdsaP384SigningKey, message: Bytes) -> Result[Bytes, CryptoKeyError] @p ! Alloc(p) {
+    let mut sig = match Bytes::try_alloc(mut p, 96, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(KeyPoolFull),
+    }
+    let written = core::ecdsa_p384_sign(key.handle, message, mut sig)
+    if written != 96 {
+        return Err(key_error(written))
+    }
+    Ok(sig)
+}
+
+/// Erase and release the ECDSA P-384 signing key handle before its owning pool exits.
+pub fn ecdsa_p384_close(move key: EcdsaP384SigningKey) {
+    let _ = core::ecdsa_p384_close("", key.handle)
+}
+
+/// Verify an ECDSA P-384 / SHA-384 signature in raw 96-byte (r || s) format against a 97-byte
+/// uncompressed or 49-byte compressed SEC1 public key.
+pub fn ecdsa_p384_verify(public_key: Bytes, message: Bytes, signature: Bytes) -> bool {
+    (public_key.len == 97 || public_key.len == 49) && signature.len == 96 && core::ecdsa_p384_verify(public_key, message, signature) == 1
 }
 
 /// An opaque pool-owned X25519 secret key. Erased on close, pool exit, or cancellation.
@@ -747,6 +940,14 @@ fn live_entropy_is_unavailable_in_replay() ! Rand {
         assert_eq(dest[i], 0)
     }
     assert(match ed25519_generate(mut p) {
+        Err(KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match ecdsa_p256_generate(mut p) {
+        Err(KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match ecdsa_p384_generate(mut p) {
         Err(KeyEntropyUnavailable) => true,
         _ => false,
     })

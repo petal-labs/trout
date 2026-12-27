@@ -59,6 +59,8 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         | "core::net_peek"
         | "core::net_resolve" => &["Async", "Net"],
         "core::ed25519_generate"
+        | "core::ecdsa_p256_generate"
+        | "core::ecdsa_p384_generate"
         | "core::x25519_generate"
         | "core::ml_dsa65_generate"
         | "core::ml_dsa87_generate"

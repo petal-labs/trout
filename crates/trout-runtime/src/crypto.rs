@@ -14,13 +14,28 @@ use ml_dsa::{
     EncodedVerifyingKey, MlDsa65, MlDsa87, MlDsaParams, Seed as MlDsaSeed,
     Signature as MlDsaSignature, SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
-use sha2::{Sha256, Sha512};
+use p256::ecdsa::{
+    Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
+    signature::Verifier as _,
+};
+use p384::ecdsa::{
+    Signature as P384Signature, SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey,
+};
+use sha2::{Sha256, Sha384, Sha512};
 use std::{fmt, mem};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 pub(crate) const ED25519_KEY_LEN: usize = 32;
 pub(crate) const ED25519_SIG_LEN: usize = 64;
+pub(crate) const ECDSA_P256_SCALAR_LEN: usize = 32;
+pub(crate) const ECDSA_P256_PK_LEN: usize = 65;
+pub(crate) const ECDSA_P256_COMPRESSED_PK_LEN: usize = 33;
+pub(crate) const ECDSA_P256_SIG_LEN: usize = 64;
+pub(crate) const ECDSA_P384_SCALAR_LEN: usize = 48;
+pub(crate) const ECDSA_P384_PK_LEN: usize = 97;
+pub(crate) const ECDSA_P384_COMPRESSED_PK_LEN: usize = 49;
+pub(crate) const ECDSA_P384_SIG_LEN: usize = 96;
 pub(crate) const X25519_KEY_LEN: usize = 32;
 pub(crate) const ML_DSA_SEED_LEN: usize = 32;
 pub(crate) const ML_DSA_65_PK_LEN: usize = 1952;
@@ -89,11 +104,43 @@ impl Sha512Stream {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Sha384Stream {
+    digest: Sha384,
+    bytes: u128,
+}
+
+impl fmt::Debug for Sha384Stream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sha384Stream { .. }")
+    }
+}
+
+impl Sha384Stream {
+    pub(crate) fn update(&mut self, chunk: &[u8]) -> bool {
+        // FIPS 180-4 encodes the total message length in bits in a u128.
+        let n = chunk.len() as u128;
+        if n > u128::MAX / 8 - self.bytes {
+            return false;
+        }
+        sha2::Digest::update(&mut self.digest, chunk);
+        self.bytes += n;
+        true
+    }
+
+    pub(crate) fn finalize(self) -> [u8; 48] {
+        sha2::Digest::finalize(self.digest).into()
+    }
+}
+
 /// Pool-owned cryptographic handle stored in `FileTable`. Every secret-bearing
 /// variant zeroizes its key material on drop.
 pub(crate) enum CryptoHandle {
+    Sha384(Sha384Stream),
     Sha512(Sha512Stream),
     Ed25519(SigningKey),
+    EcdsaP256(Box<P256SigningKey>),
+    EcdsaP384(Box<P384SigningKey>),
     X25519(Zeroizing<[u8; 32]>),
     MlDsa65(Box<MlDsaSigningKey<MlDsa65>>),
     MlDsa87(Box<MlDsaSigningKey<MlDsa87>>),
@@ -103,8 +150,11 @@ pub(crate) enum CryptoHandle {
 impl fmt::Debug for CryptoHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
+            Self::Sha384(_) => "Sha384",
             Self::Sha512(_) => "Sha512",
             Self::Ed25519(_) => "Ed25519",
+            Self::EcdsaP256(_) => "EcdsaP256",
+            Self::EcdsaP384(_) => "EcdsaP384",
             Self::X25519(_) => "X25519",
             Self::MlDsa65(_) => "MlDsa65",
             Self::MlDsa87(_) => "MlDsa87",
@@ -133,6 +183,68 @@ pub(crate) fn ed25519_verify(public_key: &[u8], message: &[u8], signature: &[u8]
         return false;
     };
     vk.verify_strict(message, &sig).is_ok()
+}
+
+pub(crate) fn ecdsa_p256_from_bytes(
+    secret: &[u8; ECDSA_P256_SCALAR_LEN],
+) -> Option<Box<P256SigningKey>> {
+    P256SigningKey::from_slice(secret).ok().map(Box::new)
+}
+
+pub(crate) fn ecdsa_p256_public_key(sk: &P256SigningKey) -> [u8; ECDSA_P256_PK_LEN] {
+    let point = sk.verifying_key().to_sec1_point(false);
+    let mut out = [0u8; ECDSA_P256_PK_LEN];
+    out.copy_from_slice(point.as_bytes());
+    out
+}
+
+pub(crate) fn ecdsa_p256_sign(sk: &P256SigningKey, message: &[u8]) -> [u8; ECDSA_P256_SIG_LEN] {
+    let sig: P256Signature = sk.sign(message);
+    sig.to_bytes().into()
+}
+
+pub(crate) fn ecdsa_p256_verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if public_key.len() != ECDSA_P256_PK_LEN && public_key.len() != ECDSA_P256_COMPRESSED_PK_LEN {
+        return false;
+    }
+    let Ok(vk) = P256VerifyingKey::from_sec1_bytes(public_key) else {
+        return false;
+    };
+    let Ok(sig) = P256Signature::from_slice(signature) else {
+        return false;
+    };
+    vk.verify(message, &sig).is_ok()
+}
+
+pub(crate) fn ecdsa_p384_from_bytes(
+    secret: &[u8; ECDSA_P384_SCALAR_LEN],
+) -> Option<Box<P384SigningKey>> {
+    P384SigningKey::from_slice(secret).ok().map(Box::new)
+}
+
+pub(crate) fn ecdsa_p384_public_key(sk: &P384SigningKey) -> [u8; ECDSA_P384_PK_LEN] {
+    let point = sk.verifying_key().to_sec1_point(false);
+    let mut out = [0u8; ECDSA_P384_PK_LEN];
+    out.copy_from_slice(point.as_bytes());
+    out
+}
+
+pub(crate) fn ecdsa_p384_sign(sk: &P384SigningKey, message: &[u8]) -> [u8; ECDSA_P384_SIG_LEN] {
+    let sig: P384Signature = sk.sign(message);
+    sig.to_bytes().into()
+}
+
+pub(crate) fn ecdsa_p384_verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if public_key.len() != ECDSA_P384_PK_LEN && public_key.len() != ECDSA_P384_COMPRESSED_PK_LEN {
+        return false;
+    }
+    let Ok(vk) = P384VerifyingKey::from_sec1_bytes(public_key) else {
+        return false;
+    };
+    let Ok(sig) = P384Signature::from_slice(signature) else {
+        return false;
+    };
+    vk.verify(message, &sig).is_ok()
 }
 
 pub(crate) fn x25519_public_key(secret: &[u8; X25519_KEY_LEN]) -> [u8; X25519_KEY_LEN] {
@@ -255,10 +367,22 @@ pub(crate) fn operation(code: i64) -> Option<Op> {
         return Some(op);
     }
     match code {
+        x if x == Op::Hmac384Key as i64 => Some(Op::Hmac384Key),
+        x if x == Op::Hmac384Message as i64 => Some(Op::Hmac384Message),
+        x if x == Op::Hmac384Tag as i64 => Some(Op::Hmac384Tag),
+        x if x == Op::Hmac384Verify as i64 => Some(Op::Hmac384Verify),
         x if x == Op::Ed25519SignOut as i64 => Some(Op::Ed25519SignOut),
         x if x == Op::Ed25519VerifyKey as i64 => Some(Op::Ed25519VerifyKey),
         x if x == Op::Ed25519VerifyMsg as i64 => Some(Op::Ed25519VerifyMsg),
         x if x == Op::Ed25519VerifySig as i64 => Some(Op::Ed25519VerifySig),
+        x if x == Op::EcdsaP256SignOut as i64 => Some(Op::EcdsaP256SignOut),
+        x if x == Op::EcdsaP256VerifyKey as i64 => Some(Op::EcdsaP256VerifyKey),
+        x if x == Op::EcdsaP256VerifyMsg as i64 => Some(Op::EcdsaP256VerifyMsg),
+        x if x == Op::EcdsaP256VerifySig as i64 => Some(Op::EcdsaP256VerifySig),
+        x if x == Op::EcdsaP384SignOut as i64 => Some(Op::EcdsaP384SignOut),
+        x if x == Op::EcdsaP384VerifyKey as i64 => Some(Op::EcdsaP384VerifyKey),
+        x if x == Op::EcdsaP384VerifyMsg as i64 => Some(Op::EcdsaP384VerifyMsg),
+        x if x == Op::EcdsaP384VerifySig as i64 => Some(Op::EcdsaP384VerifySig),
         x if x == Op::X25519DhOut as i64 => Some(Op::X25519DhOut),
         x if x == Op::MlDsa65SignOut as i64 => Some(Op::MlDsa65SignOut),
         x if x == Op::MlDsa65VerifyKey as i64 => Some(Op::MlDsa65VerifyKey),
@@ -276,16 +400,20 @@ pub(crate) fn operation(code: i64) -> Option<Op> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VerifyScheme {
     Ed25519,
+    EcdsaP256,
+    EcdsaP384,
     MlDsa65,
     MlDsa87,
 }
 
 impl VerifyScheme {
-    fn public_key_len(self) -> usize {
+    fn valid_public_key_len(self, len: usize) -> bool {
         match self {
-            Self::Ed25519 => ED25519_KEY_LEN,
-            Self::MlDsa65 => ML_DSA_65_PK_LEN,
-            Self::MlDsa87 => ML_DSA_87_PK_LEN,
+            Self::Ed25519 => len == ED25519_KEY_LEN,
+            Self::EcdsaP256 => len == ECDSA_P256_PK_LEN || len == ECDSA_P256_COMPRESSED_PK_LEN,
+            Self::EcdsaP384 => len == ECDSA_P384_PK_LEN || len == ECDSA_P384_COMPRESSED_PK_LEN,
+            Self::MlDsa65 => len == ML_DSA_65_PK_LEN,
+            Self::MlDsa87 => len == ML_DSA_87_PK_LEN,
         }
     }
 }
@@ -296,6 +424,7 @@ pub(crate) enum Pending {
     Empty,
     Mac(Hmac<Sha256>),
     Kdf(Hkdf<Sha256>),
+    Mac384(Hmac<Sha384>),
     Mac512(Hmac<Sha512>),
     Kdf512(Hkdf<Sha512>),
     Output(Zeroizing<Vec<u8>>),
@@ -414,6 +543,17 @@ impl Pending {
                     return -1;
                 }
                 Self::Output(output)
+            }
+            (Op::Hmac384Key, _) => match Hmac::<Sha384>::new_from_slice(bytes) {
+                Ok(mac) => Self::Mac384(mac),
+                Err(_) => return -1,
+            },
+            (Op::Hmac384Message, Self::Mac384(mut mac)) => {
+                mac.update(bytes);
+                Self::Mac384(mac)
+            }
+            (Op::Hmac384Verify, Self::Mac384(mac)) => {
+                return mac.verify_slice(bytes).is_ok().into();
             }
             (Op::Hmac512Key, _) => match Hmac::<Sha512>::new_from_slice(bytes) {
                 Ok(mac) => Self::Mac512(mac),
@@ -606,13 +746,22 @@ impl Pending {
                 }
                 Self::Output(output)
             }
-            (Op::Ed25519VerifyKey | Op::MlDsa65VerifyKey | Op::MlDsa87VerifyKey, _) => {
+            (
+                Op::Ed25519VerifyKey
+                | Op::EcdsaP256VerifyKey
+                | Op::EcdsaP384VerifyKey
+                | Op::MlDsa65VerifyKey
+                | Op::MlDsa87VerifyKey,
+                _,
+            ) => {
                 let scheme = match op {
                     Op::Ed25519VerifyKey => VerifyScheme::Ed25519,
+                    Op::EcdsaP256VerifyKey => VerifyScheme::EcdsaP256,
+                    Op::EcdsaP384VerifyKey => VerifyScheme::EcdsaP384,
                     Op::MlDsa65VerifyKey => VerifyScheme::MlDsa65,
                     _ => VerifyScheme::MlDsa87,
                 };
-                if bytes.len() != scheme.public_key_len() {
+                if !scheme.valid_public_key_len(bytes.len()) {
                     return 0;
                 }
                 let Some(key) = copy_public(bytes) else {
@@ -621,11 +770,17 @@ impl Pending {
                 Self::VerifyKey { scheme, key }
             }
             (
-                Op::Ed25519VerifyMsg | Op::MlDsa65VerifyMsg | Op::MlDsa87VerifyMsg,
+                Op::Ed25519VerifyMsg
+                | Op::EcdsaP256VerifyMsg
+                | Op::EcdsaP384VerifyMsg
+                | Op::MlDsa65VerifyMsg
+                | Op::MlDsa87VerifyMsg,
                 Self::VerifyKey { scheme, key },
             ) => {
                 let expected = match op {
                     Op::Ed25519VerifyMsg => VerifyScheme::Ed25519,
+                    Op::EcdsaP256VerifyMsg => VerifyScheme::EcdsaP256,
+                    Op::EcdsaP384VerifyMsg => VerifyScheme::EcdsaP384,
                     Op::MlDsa65VerifyMsg => VerifyScheme::MlDsa65,
                     _ => VerifyScheme::MlDsa87,
                 };
@@ -642,7 +797,11 @@ impl Pending {
                 }
             }
             (
-                Op::Ed25519VerifySig | Op::MlDsa65VerifySig | Op::MlDsa87VerifySig,
+                Op::Ed25519VerifySig
+                | Op::EcdsaP256VerifySig
+                | Op::EcdsaP384VerifySig
+                | Op::MlDsa65VerifySig
+                | Op::MlDsa87VerifySig,
                 Self::VerifyMessage {
                     scheme,
                     key,
@@ -652,6 +811,12 @@ impl Pending {
                 let ok = match (op, scheme) {
                     (Op::Ed25519VerifySig, VerifyScheme::Ed25519) => {
                         ed25519_verify(&key, &message, bytes)
+                    }
+                    (Op::EcdsaP256VerifySig, VerifyScheme::EcdsaP256) => {
+                        ecdsa_p256_verify(&key, &message, bytes)
+                    }
+                    (Op::EcdsaP384VerifySig, VerifyScheme::EcdsaP384) => {
+                        ecdsa_p384_verify(&key, &message, bytes)
                     }
                     (Op::MlDsa65VerifySig, VerifyScheme::MlDsa65) => {
                         ml_dsa_verify::<MlDsa65>(&key, &message, bytes)
@@ -663,7 +828,14 @@ impl Pending {
                 };
                 return i64::from(ok);
             }
-            (Op::Ed25519VerifySig | Op::MlDsa65VerifySig | Op::MlDsa87VerifySig, _) => return 0,
+            (
+                Op::Ed25519VerifySig
+                | Op::EcdsaP256VerifySig
+                | Op::EcdsaP384VerifySig
+                | Op::MlDsa65VerifySig
+                | Op::MlDsa87VerifySig,
+                _,
+            ) => return 0,
             _ => return -1,
         };
         0
@@ -674,6 +846,9 @@ impl Pending {
             (Op::HmacTag, Self::Mac(mac)) if dest.len() == 32 => {
                 dest.copy_from_slice(mac.finalize().as_bytes());
             }
+            (Op::Hmac384Tag, Self::Mac384(mac)) if dest.len() == 48 => {
+                dest.copy_from_slice(mac.finalize().as_bytes());
+            }
             (Op::Hmac512Tag, Self::Mac512(mac)) if dest.len() == 64 => {
                 dest.copy_from_slice(mac.finalize().as_bytes());
             }
@@ -682,6 +857,8 @@ impl Pending {
                 | Op::Hkdf512Output
                 | Op::Argon2Output
                 | Op::Ed25519SignOut
+                | Op::EcdsaP256SignOut
+                | Op::EcdsaP384SignOut
                 | Op::X25519DhOut
                 | Op::MlDsa65SignOut
                 | Op::MlDsa87SignOut,
@@ -695,7 +872,12 @@ impl Pending {
             (Op::AeadOutput | Op::AesGcmOutput, Self::AuthenticationFailed) => return -2,
             (Op::Argon2Output, Self::Argon2InvalidParams) => return -2,
             (
-                Op::Ed25519SignOut | Op::X25519DhOut | Op::MlDsa65SignOut | Op::MlDsa87SignOut,
+                Op::Ed25519SignOut
+                | Op::EcdsaP256SignOut
+                | Op::EcdsaP384SignOut
+                | Op::X25519DhOut
+                | Op::MlDsa65SignOut
+                | Op::MlDsa87SignOut,
                 Self::KeyError(code),
             ) => return code,
             _ => return -1,
@@ -946,5 +1128,89 @@ mod tests {
         assert_eq!(state.input(Op::Argon2Params, &params, 32), -2);
         assert_eq!(state.output(Op::Argon2Output, &mut untouched), -2);
         assert_eq!(untouched, [0xa5; 32]);
+    }
+
+    #[test]
+    fn sha384_rejects_a_length_overflow_before_absorbing_any_bytes() {
+        let mut stream = Sha384Stream {
+            bytes: u128::MAX / 8 - 1,
+            ..Sha384Stream::default()
+        };
+        assert!(!stream.update(b"ab"));
+        assert!(stream.update(b"a"));
+        assert!(stream.update(b""));
+        assert!(!stream.update(b"b"));
+        let expected = <Sha384 as sha2::Digest>::digest(b"a");
+        assert_eq!(stream.finalize().as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn hmac_sha384_and_ecdsa_p256_p384_round_trip_and_tamper_rejection() {
+        let mut state = Pending::default();
+        let mut dest48 = [0xa5; 48];
+        assert_eq!(state.input(Op::Hmac384Key, b"Jefe", 0), 0);
+        assert_eq!(
+            state.input(Op::Hmac384Message, b"what do ya want for nothing?", 0),
+            0
+        );
+        assert_eq!(state.output(Op::Hmac384Tag, &mut dest48), 48);
+        assert_eq!(
+            hex_encode(&dest48),
+            "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+        );
+        assert_eq!(state.input(Op::Hmac384Key, b"Jefe", 0), 0);
+        assert_eq!(
+            state.input(Op::Hmac384Message, b"what do ya want for nothing?", 0),
+            0
+        );
+        assert_eq!(state.input(Op::Hmac384Verify, &dest48, 0), 1);
+        assert_eq!(state.output(Op::Hmac384Tag, &mut dest48), -1);
+
+        // Zero scalars are invalid for P-256 and P-384.
+        assert!(ecdsa_p256_from_bytes(&[0u8; ECDSA_P256_SCALAR_LEN]).is_none());
+        assert!(ecdsa_p384_from_bytes(&[0u8; ECDSA_P384_SCALAR_LEN]).is_none());
+
+        // P-256 sign/verify with uncompressed & compressed SEC1 keys + tamper checks.
+        let p256_d: [u8; 32] =
+            hex_decode("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+                .try_into()
+                .unwrap();
+        let sk256 = ecdsa_p256_from_bytes(&p256_d).unwrap();
+        let pk256 = ecdsa_p256_public_key(&sk256);
+        assert_eq!(pk256[0], 0x04);
+        let compressed256 = sk256.verifying_key().to_sec1_point(true);
+        let mut sig256 = ecdsa_p256_sign(&sk256, b"sample");
+        assert!(ecdsa_p256_verify(&pk256, b"sample", &sig256));
+        assert!(ecdsa_p256_verify(
+            compressed256.as_bytes(),
+            b"sample",
+            &sig256
+        ));
+        assert!(!ecdsa_p256_verify(&pk256, b"tampered", &sig256));
+        sig256[0] ^= 1;
+        assert!(!ecdsa_p256_verify(&pk256, b"sample", &sig256));
+        assert!(!ecdsa_p256_verify(&[0u8; 65], b"sample", &sig256));
+
+        // P-384 sign/verify with uncompressed & compressed SEC1 keys + tamper checks.
+        let p384_d: [u8; 48] = hex_decode(
+            "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5",
+        )
+        .try_into()
+        .unwrap();
+        let sk384 = ecdsa_p384_from_bytes(&p384_d).unwrap();
+        let pk384 = ecdsa_p384_public_key(&sk384);
+        assert_eq!(pk384[0], 0x04);
+        let compressed384 = sk384.verifying_key().to_sec1_point(true);
+        let mut sig384 = ecdsa_p384_sign(&sk384, b"sample");
+        assert!(ecdsa_p384_verify(&pk384, b"sample", &sig384));
+        assert!(ecdsa_p384_verify(
+            compressed384.as_bytes(),
+            b"sample",
+            &sig384
+        ));
+        assert!(!ecdsa_p384_verify(&pk384, b"tampered", &sig384));
+        sig384[0] ^= 1;
+        assert!(!ecdsa_p384_verify(&pk384, b"sample", &sig384));
+        assert!(!ecdsa_p384_verify(&[0u8; 97], b"sample", &sig384));
     }
 }

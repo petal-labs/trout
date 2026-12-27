@@ -1,0 +1,1501 @@
+// Hardened JWT (RFC 7519), JWS (RFC 7515 / RFC 8037), and JWKS (RFC 7517).
+//
+// Security invariants enforced by construction:
+// - Unconditionally rejects `alg: "none"` (case-insensitively) and missing/unknown algorithms.
+// - Verification requires an explicit typed `VerifyingKey` enum pinned by the caller so the
+//   untrusted header can never switch algorithms or confuse an asymmetric key with an HMAC secret.
+// - Rejects duplicate protected header keys, critical (`crit`) extensions, and duplicate
+//   registered claim keys.
+// - Enforces strict unpadded base64url decoding (no `=`, `+`, `/`, whitespace, or non-zero
+//   trailing bits) and constant-time MAC verification.
+// - Verifies the signature before decoding or trusting any payload claims.
+use std::bytes
+
+use std::crypto
+
+use std::encoding
+
+use std::json
+
+use std::str
+
+use std::time
+
+/// Supported JWS / JWT signing algorithms.
+pub enum Algorithm {
+    HS256,
+    HS384,
+    HS512,
+    EdDSA,
+    ES256,
+    ES384,
+}
+
+/// Errors produced by JWT/JWS signing, verification, and JWKS parsing.
+pub enum JwtError {
+    TokenTooLarge,
+    MalformedToken,
+    InvalidBase64Url,
+    InvalidUtf8,
+    InvalidHeader,
+    InvalidPayload,
+    AlgorithmNoneRejected,
+    UnsupportedAlgorithm,
+    AlgorithmMismatch,
+    InvalidKey,
+    InvalidSignature,
+    MissingExp,
+    TokenExpired,
+    TokenNotYetValid,
+    InvalidIssuer,
+    InvalidAudience,
+    InvalidSubject,
+    InvalidClaimType,
+    InvalidJwks,
+    KeyNotFound,
+    ClockUnavailable,
+    CryptoFailed,
+    JwtPoolFull,
+}
+
+/// Caller-pinned verification key. The variant fixes the only accepted algorithm,
+/// preventing algorithm-confusion attacks.
+pub enum VerifyingKey {
+    Hs256(Bytes),
+    Hs384(Bytes),
+    Hs512(Bytes),
+    Ed25519(Bytes),
+    Es256(Bytes),
+    Es384(Bytes),
+}
+
+/// Decoded or constructed JWS / JWT protected header.
+pub struct Header @p {
+    pub alg: Algorithm,
+    pub typ: Option[Str],
+    pub kid: Option[Str],
+    pub cty: Option[Str],
+}
+
+/// Policy enforced during `verify` and `verify_now`.
+pub struct Validation {
+    pub require_exp: bool,
+    pub validate_nbf: bool,
+    pub leeway_secs: i64,
+    pub expected_iss: Option[Str],
+    pub expected_aud: Option[Str],
+    pub expected_sub: Option[Str],
+    pub max_token_bytes: i64,
+}
+
+/// A cryptographically verified and policy-checked JWT.
+pub struct VerifiedToken @p {
+    pub header: Header,
+    pub claims: json::Value,
+    pub iss: Option[Str],
+    pub sub: Option[Str],
+    pub aud: Slice[Str],
+    pub exp: Option[i64],
+    pub nbf: Option[i64],
+    pub iat: Option[i64],
+    pub jti: Option[Str],
+}
+
+/// A cryptographically verified JWS with arbitrary binary payload bytes.
+pub struct VerifiedJws @p {
+    pub header: Header,
+    pub payload: Bytes,
+}
+
+/// Decoded key material from an RFC 7517 JSON Web Key.
+pub enum JwkKey {
+    OkpEd25519(Bytes),
+    EcP256(Bytes),
+    EcP384(Bytes),
+    Oct(Bytes),
+}
+
+/// A parsed RFC 7517 JSON Web Key.
+pub struct Jwk @p {
+    pub kid: Option[Str],
+    pub key_use: Option[Str],
+    pub alg: Option[Algorithm],
+    pub key: JwkKey,
+}
+
+/// A parsed RFC 7517 JSON Web Key Set.
+pub struct JwkSet @p {
+    pub keys: Slice[Jwk],
+}
+
+/// Return the canonical RFC 7518 / RFC 8037 JWS algorithm name.
+pub fn algorithm_name(alg: Algorithm) -> Str {
+    match alg {
+        HS256 => "HS256",
+        HS384 => "HS384",
+        HS512 => "HS512",
+        EdDSA => "EdDSA",
+        ES256 => "ES256",
+        ES384 => "ES384",
+    }
+}
+
+fn algorithm_code(alg: Algorithm) -> i64 {
+    match alg {
+        HS256 => 1,
+        HS384 => 2,
+        HS512 => 3,
+        EdDSA => 4,
+        ES256 => 5,
+        ES384 => 6,
+    }
+}
+
+/// Compare two algorithms for equality.
+pub fn algorithm_eq(a: Algorithm, b: Algorithm) -> bool {
+    algorithm_code(a) == algorithm_code(b)
+}
+
+/// Parse an RFC 7518 / RFC 8037 `alg` string. Unconditionally rejects `"none"`.
+pub fn parse_algorithm(name: Str) -> Result[Algorithm, JwtError] {
+    if str::eq_ignore_ascii_case(name, "none") {
+        return Err(AlgorithmNoneRejected)
+    }
+    if name.eq("HS256") {
+        return Ok(HS256)
+    }
+    if name.eq("HS384") {
+        return Ok(HS384)
+    }
+    if name.eq("HS512") {
+        return Ok(HS512)
+    }
+    if name.eq("EdDSA") {
+        return Ok(EdDSA)
+    }
+    if name.eq("ES256") {
+        return Ok(ES256)
+    }
+    if name.eq("ES384") {
+        return Ok(ES384)
+    }
+    Err(UnsupportedAlgorithm)
+}
+
+/// Return the single algorithm permitted by a pinned `VerifyingKey`.
+pub fn verifying_key_algorithm(key: VerifyingKey) -> Algorithm {
+    match key {
+        Hs256(_) => HS256,
+        Hs384(_) => HS384,
+        Hs512(_) => HS512,
+        Ed25519(_) => EdDSA,
+        Es256(_) => ES256,
+        Es384(_) => ES384,
+    }
+}
+
+/// Construct a JWT header with `typ: "JWT"`.
+pub fn header(alg: Algorithm) -> Header {
+    Header { alg: alg, typ: Some("JWT"), kid: None, cty: None }
+}
+
+/// Construct a JWT header with `typ: "JWT"` and a `kid` key identifier.
+pub fn header_with_kid(alg: Algorithm, kid: Str) -> Header {
+    Header { alg: alg, typ: Some("JWT"), kid: Some(kid), cty: None }
+}
+
+/// Construct hardened default validation options (`require_exp = true`,
+/// `validate_nbf = true`, `leeway_secs = 0`, `max_token_bytes = 16384`).
+pub fn default_validation() -> Validation {
+    Validation { require_exp: true, validate_nbf: true, leeway_secs: 0, expected_iss: None, expected_aud: None, expected_sub: None, max_token_bytes: 16384 }
+}
+
+impl VerifiedToken {
+    pub fn iss(self) -> Option[Str] {
+        self.iss
+    }
+
+    pub fn sub(self) -> Option[Str] {
+        self.sub
+    }
+
+    pub fn aud(self) -> Slice[Str] {
+        self.aud
+    }
+
+    pub fn has_aud(self, expected: Str) -> bool {
+        for i in 0..self.aud.len {
+            match core::get(self.aud, i) {
+                Some(v) => {
+                    if v.eq(expected) {
+                        return true
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        false
+    }
+
+    pub fn exp(self) -> Option[i64] {
+        self.exp
+    }
+
+    pub fn nbf(self) -> Option[i64] {
+        self.nbf
+    }
+
+    pub fn iat(self) -> Option[i64] {
+        self.iat
+    }
+
+    pub fn jti(self) -> Option[Str] {
+        self.jti
+    }
+
+    pub fn claims(self) -> json::Value {
+        self.claims
+    }
+
+    pub fn claim(self, name: Str) -> Option[json::Value] {
+        self.claims.field(name)
+    }
+
+    pub fn header(self) -> Header {
+        self.header
+    }
+}
+
+struct CompactParts {
+    header_b64: Str,
+    payload_b64: Str,
+    sig_b64: Str,
+    signing_input: Str,
+}
+
+fn split_compact(token: Str) -> Result[CompactParts, JwtError] {
+    let mut dot1 = -1
+    let mut dot2 = -1
+    for i in 0..token.len {
+        if core::octet(token, i) == 46 {
+            if dot1 < 0 {
+                dot1 = i
+            } else if dot2 < 0 {
+                dot2 = i
+            } else {
+                return Err(MalformedToken)
+            }
+        }
+    }
+    if dot1 <= 0 || dot2 <= dot1 {
+        return Err(MalformedToken)
+    }
+    let header_b64 = match core::view(token, 0, dot1) {
+        Some(v) => v,
+        None => return Err(MalformedToken),
+    }
+    let payload_b64 = match core::view(token, dot1 + 1, dot2) {
+        Some(v) => v,
+        None => return Err(MalformedToken),
+    }
+    let sig_b64 = match core::view(token, dot2 + 1, token.len) {
+        Some(v) => v,
+        None => return Err(MalformedToken),
+    }
+    let signing_input = match core::view(token, 0, dot2) {
+        Some(v) => v,
+        None => return Err(MalformedToken),
+    }
+    Ok(CompactParts { header_b64: header_b64, payload_b64: payload_b64, sig_b64: sig_b64, signing_input: signing_input })
+}
+
+fn map_enc_err(e: encoding::EncodingError) -> JwtError {
+    match e {
+        encoding::EncodingPoolFull => JwtPoolFull,
+        _ => InvalidBase64Url,
+    }
+}
+
+fn map_json_err(e: json::JsonError, invalid: JwtError) -> JwtError {
+    match e {
+        json::JsonPoolFull => JwtPoolFull,
+        _ => invalid,
+    }
+}
+
+fn bytes_to_str(mut p: @stack, raw: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    if !bytes::is_utf8(raw) {
+        return Err(InvalidUtf8)
+    }
+    match Str::from_bytes(mut p, raw) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(JwtPoolFull),
+    }
+}
+
+fn decode_b64url_str(mut p: @stack, encoded: Str) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let raw = match encoding::base64url_decode(mut p, encoded) {
+        Ok(b) => b,
+        Err(e) => return Err(map_enc_err(e)),
+    }
+    bytes_to_str(mut p, raw)
+}
+
+fn is_object(v: json::Value) -> bool {
+    match v.kind() {
+        json::Object => true,
+        _ => false,
+    }
+}
+
+fn is_string(v: json::Value) -> bool {
+    match v.kind() {
+        json::String => true,
+        _ => false,
+    }
+}
+
+fn is_array(v: json::Value) -> bool {
+    match v.kind() {
+        json::Array => true,
+        _ => false,
+    }
+}
+
+fn is_number(v: json::Value) -> bool {
+    match v.kind() {
+        json::Number => true,
+        _ => false,
+    }
+}
+
+fn decode_json_string(mut p: @stack, v: json::Value, invalid: JwtError) -> Result[Str, JwtError] @p ! Alloc(p) {
+    if !is_string(v) {
+        return Err(invalid)
+    }
+    match v.as_str(mut p) {
+        Ok(Some(s)) => Ok(s),
+        Ok(None) => Err(invalid),
+        Err(e) => Err(map_json_err(e, invalid)),
+    }
+}
+
+fn parse_header_json(mut p: @stack, text: Str) -> Result[Header, JwtError] @p ! Alloc(p) {
+    let doc = match json::parse(mut p, text) {
+        Ok(v) => v,
+        Err(e) => return Err(map_json_err(e, InvalidHeader)),
+    }
+    if !is_object(doc) {
+        return Err(InvalidHeader)
+    }
+    let count = match doc.object_len() {
+        Some(n) => n,
+        None => return Err(InvalidHeader),
+    }
+    let mut seen_alg = false
+    let mut seen_typ = false
+    let mut seen_kid = false
+    let mut seen_cty = false
+    let mut alg_val = HS256
+    let mut typ_val: Option[Str] = None
+    let mut kid_val: Option[Str] = None
+    let mut cty_val: Option[Str] = None
+    for i in 0..count {
+        let entry = match doc.field_at(mut p, i) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Err(InvalidHeader),
+            Err(e) => return Err(map_json_err(e, InvalidHeader)),
+        }
+        let (k, v) = entry
+        if k.eq("crit") {
+            return Err(InvalidHeader)
+        } else if k.eq("alg") {
+            if seen_alg {
+                return Err(InvalidHeader)
+            }
+            seen_alg = true
+            let s = decode_json_string(mut p, v, InvalidHeader)?
+            alg_val = parse_algorithm(s)?
+        } else if k.eq("typ") {
+            if seen_typ {
+                return Err(InvalidHeader)
+            }
+            seen_typ = true
+            typ_val = Some(decode_json_string(mut p, v, InvalidHeader)?)
+        } else if k.eq("kid") {
+            if seen_kid {
+                return Err(InvalidHeader)
+            }
+            seen_kid = true
+            kid_val = Some(decode_json_string(mut p, v, InvalidHeader)?)
+        } else if k.eq("cty") {
+            if seen_cty {
+                return Err(InvalidHeader)
+            }
+            seen_cty = true
+            cty_val = Some(decode_json_string(mut p, v, InvalidHeader)?)
+        }
+    }
+    if !seen_alg {
+        return Err(InvalidHeader)
+    }
+    Ok(Header { alg: alg_val, typ: typ_val, kid: kid_val, cty: cty_val })
+}
+
+/// Inspect a compact JWS/JWT protected header before verification (e.g. to look up `kid`).
+/// Rejects malformed tokens, non-canonical base64url, `alg: "none"`, unknown algorithms,
+/// duplicate header keys, and unsupported `crit` extensions.
+pub fn decode_header(mut p: @stack, token: Str) -> Result[Header, JwtError] @p ! Alloc(p) {
+    let parts = split_compact(token)?
+    let header_text = decode_b64url_str(mut p, parts.header_b64)?
+    parse_header_json(mut p, header_text)
+}
+
+fn check_verifying_key(key: VerifyingKey) -> Result[bool, JwtError] {
+    match key {
+        Hs256(secret) => {
+            if secret.len == 0 {
+                return Err(InvalidKey)
+            }
+            Ok(true)
+        },
+        Hs384(secret) => {
+            if secret.len == 0 {
+                return Err(InvalidKey)
+            }
+            Ok(true)
+        },
+        Hs512(secret) => {
+            if secret.len == 0 {
+                return Err(InvalidKey)
+            }
+            Ok(true)
+        },
+        Ed25519(pk) => {
+            if pk.len != 32 {
+                return Err(InvalidKey)
+            }
+            Ok(true)
+        },
+        Es256(pk) => {
+            if pk.len != 65 && pk.len != 33 {
+                return Err(InvalidKey)
+            }
+            Ok(true)
+        },
+        Es384(pk) => {
+            if pk.len != 97 && pk.len != 49 {
+                return Err(InvalidKey)
+            }
+            Ok(true)
+        },
+    }
+}
+
+fn verify_signature_bytes(key: VerifyingKey, signing_input: Bytes, sig: Bytes) -> bool {
+    match key {
+        Hs256(secret) => crypto::hmac_sha256_verify(secret, signing_input, sig),
+        Hs384(secret) => crypto::hmac_sha384_verify(secret, signing_input, sig),
+        Hs512(secret) => crypto::hmac_sha512_verify(secret, signing_input, sig),
+        Ed25519(pk) => crypto::ed25519_verify(pk, signing_input, sig),
+        Es256(pk) => crypto::ecdsa_p256_verify(pk, signing_input, sig),
+        Es384(pk) => crypto::ecdsa_p384_verify(pk, signing_input, sig),
+    }
+}
+
+/// Verify a compact JWS with an arbitrary binary payload against a caller-pinned key.
+pub fn jws_verify(mut p: @stack, token: Str, key: VerifyingKey, max_token_bytes: i64) -> Result[VerifiedJws, JwtError] @p ! Alloc(p) {
+    let limit = if max_token_bytes > 0 {
+        max_token_bytes
+    } else {
+        16384
+    }
+    if token.len > limit {
+        return Err(TokenTooLarge)
+    }
+    let _ = check_verifying_key(key)?
+    let parts = split_compact(token)?
+    let header_text = decode_b64url_str(mut p, parts.header_b64)?
+    let hdr = parse_header_json(mut p, header_text)?
+    if !algorithm_eq(hdr.alg, verifying_key_algorithm(key)) {
+        return Err(AlgorithmMismatch)
+    }
+    if parts.sig_b64.len == 0 {
+        return Err(InvalidSignature)
+    }
+    let sig_bytes = match encoding::base64url_decode(mut p, parts.sig_b64) {
+        Ok(b) => b,
+        Err(e) => return Err(map_enc_err(e)),
+    }
+    let signing_bytes = match Bytes::from_str(mut p, parts.signing_input) {
+        Ok(b) => b,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    if !verify_signature_bytes(key, signing_bytes, sig_bytes) {
+        return Err(InvalidSignature)
+    }
+    let payload = match encoding::base64url_decode(mut p, parts.payload_b64) {
+        Ok(b) => b,
+        Err(e) => return Err(map_enc_err(e)),
+    }
+    Ok(VerifiedJws { header: hdr, payload: payload })
+}
+
+fn parse_numeric_date(v: json::Value) -> Result[i64, JwtError] {
+    if !is_number(v) {
+        return Err(InvalidClaimType)
+    }
+    match v.as_i64() {
+        Some(n) => Ok(n),
+        None => match v.as_f64() {
+            Some(f) => {
+                if f >= -9007199254740992.0 && f <= 9007199254740992.0 {
+                    let t = f as i64
+                    if (t as f64) > f {
+                        Ok(t - 1)
+                    } else {
+                        Ok(t)
+                    }
+                } else {
+                    Err(InvalidClaimType)
+                }
+            },
+            None => Err(InvalidClaimType),
+        },
+    }
+}
+
+fn is_expired(exp: i64, now_unix: i64, leeway: i64) -> bool {
+    let l = if leeway > 0 {
+        leeway
+    } else {
+        0
+    }
+    if exp <= i64::MAX - l {
+        now_unix >= exp + l
+    } else {
+        false
+    }
+}
+
+fn is_not_yet_valid(nbf: i64, now_unix: i64, leeway: i64) -> bool {
+    let l = if leeway > 0 {
+        leeway
+    } else {
+        0
+    }
+    if nbf >= i64::MIN + l {
+        now_unix < nbf - l
+    } else {
+        false
+    }
+}
+
+fn parse_aud_claim(mut p: @stack, v: json::Value) -> Result[Slice[Str], JwtError] @p ! Alloc(p) {
+    if is_string(v) {
+        let single = decode_json_string(mut p, v, InvalidClaimType)?
+        let mut out = match p.try_alloc_slice[Str](1, "") {
+            Ok(s) => s,
+            Err(_) => return Err(JwtPoolFull),
+        }
+        let _ = core::set(mut out, 0, single)
+        return Ok(out)
+    }
+    if !is_array(v) {
+        return Err(InvalidClaimType)
+    }
+    let n = match v.array_len() {
+        Some(len) => len,
+        None => return Err(InvalidClaimType),
+    }
+    let mut out = match p.try_alloc_slice[Str](n, "") {
+        Ok(s) => s,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    for i in 0..n {
+        let elem = match v.child(i) {
+            Some(c) => c,
+            None => return Err(InvalidClaimType),
+        }
+        let s = decode_json_string(mut p, elem, InvalidClaimType)?
+        let _ = core::set(mut out, i, s)
+    }
+    Ok(out)
+}
+
+/// Verify a compact JWT against a caller-pinned `VerifyingKey`, enforcing signature validity,
+/// registered claim types, and `Validation` policy at an explicit `now_unix` timestamp.
+/// Pure and deterministic for `@sim_test`.
+pub fn verify(mut p: @stack, token: Str, key: VerifyingKey, validation: Validation, now_unix: i64) -> Result[VerifiedToken, JwtError] @p ! Alloc(p) {
+    let limit = if validation.max_token_bytes > 0 {
+        validation.max_token_bytes
+    } else {
+        16384
+    }
+    let verified = jws_verify(mut p, token, key, limit)?
+    let payload_str = bytes_to_str(mut p, verified.payload)?
+    let claims = match json::parse(mut p, payload_str) {
+        Ok(v) => v,
+        Err(e) => return Err(map_json_err(e, InvalidPayload)),
+    }
+    if !is_object(claims) {
+        return Err(InvalidPayload)
+    }
+    let count = match claims.object_len() {
+        Some(n) => n,
+        None => return Err(InvalidPayload),
+    }
+    let mut seen_iss = false
+    let mut seen_sub = false
+    let mut seen_aud = false
+    let mut seen_exp = false
+    let mut seen_nbf = false
+    let mut seen_iat = false
+    let mut seen_jti = false
+    let mut iss_val: Option[Str] = None
+    let mut sub_val: Option[Str] = None
+    let mut aud_val = match p.try_alloc_slice[Str](0, "") {
+        Ok(s) => s,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    let mut exp_val: Option[i64] = None
+    let mut nbf_val: Option[i64] = None
+    let mut iat_val: Option[i64] = None
+    let mut jti_val: Option[Str] = None
+    for i in 0..count {
+        let entry = match claims.field_at(mut p, i) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Err(InvalidPayload),
+            Err(e) => return Err(map_json_err(e, InvalidPayload)),
+        }
+        let (k, v) = entry
+        if k.eq("iss") {
+            if seen_iss {
+                return Err(InvalidPayload)
+            }
+            seen_iss = true
+            iss_val = Some(decode_json_string(mut p, v, InvalidClaimType)?)
+        } else if k.eq("sub") {
+            if seen_sub {
+                return Err(InvalidPayload)
+            }
+            seen_sub = true
+            sub_val = Some(decode_json_string(mut p, v, InvalidClaimType)?)
+        } else if k.eq("aud") {
+            if seen_aud {
+                return Err(InvalidPayload)
+            }
+            seen_aud = true
+            aud_val = parse_aud_claim(mut p, v)?
+        } else if k.eq("exp") {
+            if seen_exp {
+                return Err(InvalidPayload)
+            }
+            seen_exp = true
+            exp_val = Some(parse_numeric_date(v)?)
+        } else if k.eq("nbf") {
+            if seen_nbf {
+                return Err(InvalidPayload)
+            }
+            seen_nbf = true
+            nbf_val = Some(parse_numeric_date(v)?)
+        } else if k.eq("iat") {
+            if seen_iat {
+                return Err(InvalidPayload)
+            }
+            seen_iat = true
+            iat_val = Some(parse_numeric_date(v)?)
+        } else if k.eq("jti") {
+            if seen_jti {
+                return Err(InvalidPayload)
+            }
+            seen_jti = true
+            jti_val = Some(decode_json_string(mut p, v, InvalidClaimType)?)
+        }
+    }
+    let leeway = if validation.leeway_secs > 0 {
+        validation.leeway_secs
+    } else {
+        0
+    }
+    match exp_val {
+        Some(exp) => {
+            if is_expired(exp, now_unix, leeway) {
+                return Err(TokenExpired)
+            }
+        },
+        None => {
+            if validation.require_exp {
+                return Err(MissingExp)
+            }
+        },
+    }
+    if validation.validate_nbf {
+        match nbf_val {
+            Some(nbf) => {
+                if is_not_yet_valid(nbf, now_unix, leeway) {
+                    return Err(TokenNotYetValid)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    match validation.expected_iss {
+        Some(expected) => match iss_val {
+            Some(actual) => {
+                if !actual.eq(expected) {
+                    return Err(InvalidIssuer)
+                }
+            },
+            None => return Err(InvalidIssuer),
+        },
+        None => {
+        },
+    }
+    match validation.expected_sub {
+        Some(expected) => match sub_val {
+            Some(actual) => {
+                if !actual.eq(expected) {
+                    return Err(InvalidSubject)
+                }
+            },
+            None => return Err(InvalidSubject),
+        },
+        None => {
+        },
+    }
+    let result = VerifiedToken { header: verified.header, claims: claims, iss: iss_val, sub: sub_val, aud: aud_val, exp: exp_val, nbf: nbf_val, iat: iat_val, jti: jti_val }
+    match validation.expected_aud {
+        Some(expected) => {
+            if !result.has_aud(expected) {
+                return Err(InvalidAudience)
+            }
+        },
+        None => {
+        },
+    }
+    Ok(result)
+}
+
+/// Convenience wrapper around `verify` that reads the current UTC Unix timestamp via `time::system_now()`.
+pub fn verify_now(mut p: @stack, token: Str, key: VerifyingKey, validation: Validation) -> Result[VerifiedToken, JwtError] @p ! Clock, Alloc(p) {
+    let now = match time::system_now() {
+        Ok(t) => t,
+        Err(_) => return Err(ClockUnavailable),
+    }
+    verify(mut p, token, key, validation, now.secs)
+}
+
+fn opt_str_escaped_bound(s: Option[Str]) -> i64 {
+    match s {
+        Some(v) => {
+            if v.len > 1073741824 {
+                1073741824
+            } else {
+                v.len * 6 + 16
+            }
+        },
+        None => 0,
+    }
+}
+
+fn serialize_header(mut p: @stack, hdr: Header) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let cap = 64 + opt_str_escaped_bound(hdr.typ) + opt_str_escaped_bound(hdr.kid) + opt_str_escaped_bound(hdr.cty)
+    let mut w = match json::writer(mut p, cap) {
+        Ok(jw) => jw,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    if !w.begin_object() || !w.key("alg") || !w.write_str(algorithm_name(hdr.alg)) {
+        return Err(JwtPoolFull)
+    }
+    match hdr.typ {
+        Some(t) => {
+            if !w.key("typ") || !w.write_str(t) {
+                return Err(JwtPoolFull)
+            }
+        },
+        None => {
+        },
+    }
+    match hdr.kid {
+        Some(k) => {
+            if !w.key("kid") || !w.write_str(k) {
+                return Err(JwtPoolFull)
+            }
+        },
+        None => {
+        },
+    }
+    match hdr.cty {
+        Some(c) => {
+            if !w.key("cty") || !w.write_str(c) {
+                return Err(JwtPoolFull)
+            }
+        },
+        None => {
+        },
+    }
+    if !w.end_object() {
+        return Err(JwtPoolFull)
+    }
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Err(JwtPoolFull),
+    }
+}
+
+fn build_signing_input(mut p: @stack, header_bytes: Bytes, payload_bytes: Bytes) -> Result[Bytes, JwtError] @p ! Alloc(p) {
+    let header_b64 = match encoding::base64url_encode(mut p, header_bytes) {
+        Ok(s) => s,
+        Err(e) => return Err(map_enc_err(e)),
+    }
+    let payload_b64 = match encoding::base64url_encode(mut p, payload_bytes) {
+        Ok(s) => s,
+        Err(e) => return Err(map_enc_err(e)),
+    }
+    if header_b64.len > i64::MAX - 1 || payload_b64.len > i64::MAX - 1 - header_b64.len {
+        return Err(JwtPoolFull)
+    }
+    let total = header_b64.len + 1 + payload_b64.len
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    for i in 0..header_b64.len {
+        let _ = core::set(mut out, i, core::octet(header_b64, i) as u8)
+    }
+    let _ = core::set(mut out, header_b64.len, 46 as u8)
+    for i in 0..payload_b64.len {
+        let _ = core::set(mut out, header_b64.len + 1 + i, core::octet(payload_b64, i) as u8)
+    }
+    Ok(out)
+}
+
+fn finish_compact_jws(mut p: @stack, signing_input: Bytes, sig: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let sig_b64 = match encoding::base64url_encode(mut p, sig) {
+        Ok(s) => s,
+        Err(e) => return Err(map_enc_err(e)),
+    }
+    if signing_input.len > i64::MAX - 1 || sig_b64.len > i64::MAX - 1 - signing_input.len {
+        return Err(JwtPoolFull)
+    }
+    let total = signing_input.len + 1 + sig_b64.len
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    for i in 0..signing_input.len {
+        let _ = core::set(mut out, i, core::octet(signing_input, i) as u8)
+    }
+    let _ = core::set(mut out, signing_input.len, 46 as u8)
+    for i in 0..sig_b64.len {
+        let _ = core::set(mut out, signing_input.len + 1 + i, core::octet(sig_b64, i) as u8)
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(JwtPoolFull),
+    }
+}
+
+fn validate_claims_object(mut p: @stack, claims_json: Str) -> Result[Bytes, JwtError] @p ! Alloc(p) {
+    let doc = match json::parse(mut p, claims_json) {
+        Ok(v) => v,
+        Err(e) => return Err(map_json_err(e, InvalidPayload)),
+    }
+    if !is_object(doc) {
+        return Err(InvalidPayload)
+    }
+    match Bytes::from_str(mut p, claims_json) {
+        Ok(b) => Ok(b),
+        Err(_) => Err(JwtPoolFull),
+    }
+}
+
+fn prepare_jws_signing_input(mut p: @stack, hdr: Header, expected_alg: Algorithm, payload: Bytes) -> Result[Bytes, JwtError] @p ! Alloc(p) {
+    if !algorithm_eq(hdr.alg, expected_alg) {
+        return Err(AlgorithmMismatch)
+    }
+    let header_json = serialize_header(mut p, hdr)?
+    let header_bytes = match Bytes::from_str(mut p, header_json) {
+        Ok(b) => b,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    build_signing_input(mut p, header_bytes, payload)
+}
+
+fn map_keyed_crypto_err(e: crypto::KeyedCryptoError) -> JwtError {
+    match e {
+        crypto::CryptoPoolFull => JwtPoolFull,
+        _ => CryptoFailed,
+    }
+}
+
+fn map_crypto_key_err(e: crypto::CryptoKeyError) -> JwtError {
+    match e {
+        crypto::KeyPoolFull => JwtPoolFull,
+        _ => CryptoFailed,
+    }
+}
+
+/// Sign an arbitrary binary payload as a compact JWS using HMAC-SHA-256 (`HS256`).
+pub fn jws_sign_hs256(mut p: @stack, hdr: Header, payload: Bytes, secret: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    if secret.len == 0 {
+        return Err(InvalidKey)
+    }
+    let signing_input = prepare_jws_signing_input(mut p, hdr, HS256, payload)?
+    let sig = match crypto::hmac_sha256(mut p, secret, signing_input) {
+        Ok(b) => b,
+        Err(e) => return Err(map_keyed_crypto_err(e)),
+    }
+    finish_compact_jws(mut p, signing_input, sig)
+}
+
+/// Sign an arbitrary binary payload as a compact JWS using HMAC-SHA-384 (`HS384`).
+pub fn jws_sign_hs384(mut p: @stack, hdr: Header, payload: Bytes, secret: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    if secret.len == 0 {
+        return Err(InvalidKey)
+    }
+    let signing_input = prepare_jws_signing_input(mut p, hdr, HS384, payload)?
+    let sig = match crypto::hmac_sha384(mut p, secret, signing_input) {
+        Ok(b) => b,
+        Err(e) => return Err(map_keyed_crypto_err(e)),
+    }
+    finish_compact_jws(mut p, signing_input, sig)
+}
+
+/// Sign an arbitrary binary payload as a compact JWS using HMAC-SHA-512 (`HS512`).
+pub fn jws_sign_hs512(mut p: @stack, hdr: Header, payload: Bytes, secret: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    if secret.len == 0 {
+        return Err(InvalidKey)
+    }
+    let signing_input = prepare_jws_signing_input(mut p, hdr, HS512, payload)?
+    let sig = match crypto::hmac_sha512(mut p, secret, signing_input) {
+        Ok(b) => b,
+        Err(e) => return Err(map_keyed_crypto_err(e)),
+    }
+    finish_compact_jws(mut p, signing_input, sig)
+}
+
+/// Sign an arbitrary binary payload as a compact JWS using Ed25519 (`EdDSA`).
+pub fn jws_sign_eddsa(mut p: @stack, hdr: Header, payload: Bytes, key: crypto::Ed25519SigningKey) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let signing_input = prepare_jws_signing_input(mut p, hdr, EdDSA, payload)?
+    let sig = match crypto::ed25519_sign(mut p, key, signing_input) {
+        Ok(b) => b,
+        Err(e) => return Err(map_crypto_key_err(e)),
+    }
+    finish_compact_jws(mut p, signing_input, sig)
+}
+
+/// Sign an arbitrary binary payload as a compact JWS using ECDSA P-256 (`ES256`).
+pub fn jws_sign_es256(mut p: @stack, hdr: Header, payload: Bytes, key: crypto::EcdsaP256SigningKey) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let signing_input = prepare_jws_signing_input(mut p, hdr, ES256, payload)?
+    let sig = match crypto::ecdsa_p256_sign(mut p, key, signing_input) {
+        Ok(b) => b,
+        Err(e) => return Err(map_crypto_key_err(e)),
+    }
+    finish_compact_jws(mut p, signing_input, sig)
+}
+
+/// Sign an arbitrary binary payload as a compact JWS using ECDSA P-384 (`ES384`).
+pub fn jws_sign_es384(mut p: @stack, hdr: Header, payload: Bytes, key: crypto::EcdsaP384SigningKey) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let signing_input = prepare_jws_signing_input(mut p, hdr, ES384, payload)?
+    let sig = match crypto::ecdsa_p384_sign(mut p, key, signing_input) {
+        Ok(b) => b,
+        Err(e) => return Err(map_crypto_key_err(e)),
+    }
+    finish_compact_jws(mut p, signing_input, sig)
+}
+
+/// Sign a JSON object claims set as a compact JWT using HMAC-SHA-256 (`HS256`).
+pub fn sign_hs256(mut p: @stack, hdr: Header, claims_json: Str, secret: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let payload = validate_claims_object(mut p, claims_json)?
+    jws_sign_hs256(mut p, hdr, payload, secret)
+}
+
+/// Sign a JSON object claims set as a compact JWT using HMAC-SHA-384 (`HS384`).
+pub fn sign_hs384(mut p: @stack, hdr: Header, claims_json: Str, secret: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let payload = validate_claims_object(mut p, claims_json)?
+    jws_sign_hs384(mut p, hdr, payload, secret)
+}
+
+/// Sign a JSON object claims set as a compact JWT using HMAC-SHA-512 (`HS512`).
+pub fn sign_hs512(mut p: @stack, hdr: Header, claims_json: Str, secret: Bytes) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let payload = validate_claims_object(mut p, claims_json)?
+    jws_sign_hs512(mut p, hdr, payload, secret)
+}
+
+/// Sign a JSON object claims set as a compact JWT using Ed25519 (`EdDSA`).
+pub fn sign_eddsa(mut p: @stack, hdr: Header, claims_json: Str, key: crypto::Ed25519SigningKey) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let payload = validate_claims_object(mut p, claims_json)?
+    jws_sign_eddsa(mut p, hdr, payload, key)
+}
+
+/// Sign a JSON object claims set as a compact JWT using ECDSA P-256 (`ES256`).
+pub fn sign_es256(mut p: @stack, hdr: Header, claims_json: Str, key: crypto::EcdsaP256SigningKey) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let payload = validate_claims_object(mut p, claims_json)?
+    jws_sign_es256(mut p, hdr, payload, key)
+}
+
+/// Sign a JSON object claims set as a compact JWT using ECDSA P-384 (`ES384`).
+pub fn sign_es384(mut p: @stack, hdr: Header, claims_json: Str, key: crypto::EcdsaP384SigningKey) -> Result[Str, JwtError] @p ! Alloc(p) {
+    let payload = validate_claims_object(mut p, claims_json)?
+    jws_sign_es384(mut p, hdr, payload, key)
+}
+
+fn assemble_sec1_uncompressed(mut p: @stack, x: Bytes, y: Bytes, coord_len: i64) -> Result[Bytes, JwtError] @p ! Alloc(p) {
+    if x.len != coord_len || y.len != coord_len {
+        return Err(InvalidJwks)
+    }
+    let total = 1 + coord_len + coord_len
+    let mut out = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    let _ = core::set(mut out, 0, 4 as u8)
+    for i in 0..coord_len {
+        let _ = core::set(mut out, 1 + i, core::octet(x, i) as u8)
+        let _ = core::set(mut out, 1 + coord_len + i, core::octet(y, i) as u8)
+    }
+    Ok(out)
+}
+
+fn parse_jwk_value(mut p: @stack, obj: json::Value) -> Result[Option[Jwk], JwtError] @p ! Alloc(p) {
+    if !is_object(obj) {
+        return Err(InvalidJwks)
+    }
+    let kty_v = match obj.field("kty") {
+        Some(v) => v,
+        None => return Err(InvalidJwks),
+    }
+    let kty = decode_json_string(mut p, kty_v, InvalidJwks)?
+    let kid = match obj.field("kid") {
+        Some(v) => Some(decode_json_string(mut p, v, InvalidJwks)?),
+        None => None,
+    }
+    let key_use = match obj.field("use") {
+        Some(v) => Some(decode_json_string(mut p, v, InvalidJwks)?),
+        None => None,
+    }
+    let alg = match obj.field("alg") {
+        Some(v) => {
+            let s = decode_json_string(mut p, v, InvalidJwks)?
+            if str::eq_ignore_ascii_case(s, "none") {
+                return Err(AlgorithmNoneRejected)
+            }
+            match parse_algorithm(s) {
+                Ok(a) => Some(a),
+                Err(_) => {
+                    if kty.eq("OKP") || kty.eq("EC") || kty.eq("oct") {
+                        return Err(InvalidJwks)
+                    }
+                    return Ok(None)
+                },
+            }
+        },
+        None => None,
+    }
+    if kty.eq("OKP") {
+        let crv_v = match obj.field("crv") {
+            Some(v) => v,
+            None => return Err(InvalidJwks),
+        }
+        let crv = decode_json_string(mut p, crv_v, InvalidJwks)?
+        if !crv.eq("Ed25519") {
+            return Ok(None)
+        }
+        match alg {
+            Some(a) => {
+                if !algorithm_eq(a, EdDSA) {
+                    return Err(InvalidJwks)
+                }
+            },
+            None => {
+            },
+        }
+        let x_v = match obj.field("x") {
+            Some(v) => v,
+            None => return Err(InvalidJwks),
+        }
+        let x_str = decode_json_string(mut p, x_v, InvalidJwks)?
+        let x_bytes = match encoding::base64url_decode(mut p, x_str) {
+            Ok(b) => b,
+            Err(encoding::EncodingPoolFull) => return Err(JwtPoolFull),
+            Err(_) => return Err(InvalidJwks),
+        }
+        if x_bytes.len != 32 {
+            return Err(InvalidJwks)
+        }
+        return Ok(Some(Jwk { kid: kid, key_use: key_use, alg: alg, key: OkpEd25519(x_bytes) }))
+    }
+    if kty.eq("EC") {
+        let crv_v = match obj.field("crv") {
+            Some(v) => v,
+            None => return Err(InvalidJwks),
+        }
+        let crv = decode_json_string(mut p, crv_v, InvalidJwks)?
+        let is_p256 = crv.eq("P-256")
+        let is_p384 = crv.eq("P-384")
+        if !is_p256 && !is_p384 {
+            return Ok(None)
+        }
+        let coord_len = if is_p256 {
+            32
+        } else {
+            48
+        }
+        match alg {
+            Some(a) => {
+                if (is_p256 && !algorithm_eq(a, ES256)) || (is_p384 && !algorithm_eq(a, ES384)) {
+                    return Err(InvalidJwks)
+                }
+            },
+            None => {
+            },
+        }
+        let x_v = match obj.field("x") {
+            Some(v) => v,
+            None => return Err(InvalidJwks),
+        }
+        let y_v = match obj.field("y") {
+            Some(v) => v,
+            None => return Err(InvalidJwks),
+        }
+        let x_str = decode_json_string(mut p, x_v, InvalidJwks)?
+        let y_str = decode_json_string(mut p, y_v, InvalidJwks)?
+        let x_bytes = match encoding::base64url_decode(mut p, x_str) {
+            Ok(b) => b,
+            Err(encoding::EncodingPoolFull) => return Err(JwtPoolFull),
+            Err(_) => return Err(InvalidJwks),
+        }
+        let y_bytes = match encoding::base64url_decode(mut p, y_str) {
+            Ok(b) => b,
+            Err(encoding::EncodingPoolFull) => return Err(JwtPoolFull),
+            Err(_) => return Err(InvalidJwks),
+        }
+        let sec1 = assemble_sec1_uncompressed(mut p, x_bytes, y_bytes, coord_len)?
+        let jwk_key = if is_p256 {
+            EcP256(sec1)
+        } else {
+            EcP384(sec1)
+        }
+        return Ok(Some(Jwk { kid: kid, key_use: key_use, alg: alg, key: jwk_key }))
+    }
+    if kty.eq("oct") {
+        match alg {
+            Some(HS256) => {
+            },
+            Some(HS384) => {
+            },
+            Some(HS512) => {
+            },
+            Some(_) => return Err(InvalidJwks),
+            None => {
+            },
+        }
+        let k_v = match obj.field("k") {
+            Some(v) => v,
+            None => return Err(InvalidJwks),
+        }
+        let k_str = decode_json_string(mut p, k_v, InvalidJwks)?
+        let k_bytes = match encoding::base64url_decode(mut p, k_str) {
+            Ok(b) => b,
+            Err(encoding::EncodingPoolFull) => return Err(JwtPoolFull),
+            Err(_) => return Err(InvalidJwks),
+        }
+        if k_bytes.len == 0 {
+            return Err(InvalidJwks)
+        }
+        return Ok(Some(Jwk { kid: kid, key_use: key_use, alg: alg, key: Oct(k_bytes) }))
+    }
+    Ok(None)
+}
+
+/// Parse a single RFC 7517 JSON Web Key (`OKP` Ed25519, `EC` P-256/P-384, or `oct`).
+pub fn parse_jwk(mut p: @stack, json_text: Str) -> Result[Jwk, JwtError] @p ! Alloc(p) {
+    let doc = match json::parse(mut p, json_text) {
+        Ok(v) => v,
+        Err(e) => return Err(map_json_err(e, InvalidJwks)),
+    }
+    match parse_jwk_value(mut p, doc)? {
+        Some(k) => Ok(k),
+        None => Err(InvalidJwks),
+    }
+}
+
+/// Parse an RFC 7517 JSON Web Key Set (`{"keys":[...]}`) supporting `OKP` (Ed25519),
+/// `EC` (P-256 / P-384), and `oct` keys. Unsupported key types (e.g. RSA) are skipped;
+/// malformed supported keys and `alg: "none"` are rejected.
+pub fn parse_jwks(mut p: @stack, json_text: Str) -> Result[JwkSet, JwtError] @p ! Alloc(p) {
+    let doc = match json::parse(mut p, json_text) {
+        Ok(v) => v,
+        Err(e) => return Err(map_json_err(e, InvalidJwks)),
+    }
+    if !is_object(doc) {
+        return Err(InvalidJwks)
+    }
+    let keys_val = match doc.field("keys") {
+        Some(v) => v,
+        None => return Err(InvalidJwks),
+    }
+    if !is_array(keys_val) {
+        return Err(InvalidJwks)
+    }
+    let total = match keys_val.array_len() {
+        Some(n) => n,
+        None => return Err(InvalidJwks),
+    }
+    let empty_bytes = match Bytes::try_alloc(mut p, 0, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    let placeholder = Jwk { kid: None, key_use: None, alg: None, key: Oct(empty_bytes) }
+    let mut parsed = match p.try_alloc_slice[Jwk](total, placeholder) {
+        Ok(s) => s,
+        Err(_) => return Err(JwtPoolFull),
+    }
+    let mut kept = 0
+    for i in 0..total {
+        let elem = match keys_val.child(i) {
+            Some(v) => v,
+            None => return Err(InvalidJwks),
+        }
+        match parse_jwk_value(mut p, elem)? {
+            Some(k) => {
+                let _ = core::set(mut parsed, kept, k)
+                kept += 1
+            },
+            None => {
+            },
+        }
+    }
+    let keys_slice = match core::view(parsed, 0, kept) {
+        Some(v) => v,
+        None => return Err(InvalidJwks),
+    }
+    Ok(JwkSet { keys: keys_slice })
+}
+
+/// Look up a key by its exact `kid` in a parsed `JwkSet`.
+pub fn find_jwk_by_kid(jwks: JwkSet, kid: Str) -> Option[Jwk] {
+    for i in 0..jwks.keys.len {
+        match core::get(jwks.keys, i) {
+            Some(jwk) => match jwk.kid {
+                Some(k) => {
+                    if k.eq(kid) {
+                        return Some(jwk)
+                    }
+                },
+                None => {
+                },
+            },
+            None => {
+            },
+        }
+    }
+    None
+}
+
+/// Convert a `Jwk` into a caller-pinned `VerifyingKey` for `expected_alg`.
+/// Rejects encryption-only (`use: "enc"`) keys and any key/algorithm mismatch.
+pub fn jwk_to_verifying_key(jwk: Jwk, expected_alg: Algorithm) -> Result[VerifyingKey, JwtError] {
+    match jwk.key_use {
+        Some(u) => {
+            if !u.eq("sig") {
+                return Err(InvalidKey)
+            }
+        },
+        None => {
+        },
+    }
+    match jwk.alg {
+        Some(a) => {
+            if !algorithm_eq(a, expected_alg) {
+                return Err(AlgorithmMismatch)
+            }
+        },
+        None => {
+        },
+    }
+    match jwk.key {
+        OkpEd25519(pk) => match expected_alg {
+            EdDSA => Ok(Ed25519(pk)),
+            _ => Err(AlgorithmMismatch),
+        },
+        EcP256(pk) => match expected_alg {
+            ES256 => Ok(Es256(pk)),
+            _ => Err(AlgorithmMismatch),
+        },
+        EcP384(pk) => match expected_alg {
+            ES384 => Ok(Es384(pk)),
+            _ => Err(AlgorithmMismatch),
+        },
+        Oct(secret) => match expected_alg {
+            HS256 => Ok(Hs256(secret)),
+            HS384 => Ok(Hs384(secret)),
+            HS512 => Ok(Hs512(secret)),
+            _ => Err(AlgorithmMismatch),
+        },
+    }
+}
+
+/// Convert a `Jwk` into a typed `VerifyingKey` using its intrinsic curve or explicit `alg`.
+/// Symmetric `oct` keys without an explicit `alg` are rejected to prevent algorithm confusion.
+pub fn jwk_verifying_key(jwk: Jwk) -> Result[VerifyingKey, JwtError] {
+    match jwk.key {
+        OkpEd25519(_) => jwk_to_verifying_key(jwk, EdDSA),
+        EcP256(_) => jwk_to_verifying_key(jwk, ES256),
+        EcP384(_) => jwk_to_verifying_key(jwk, ES384),
+        Oct(_) => match jwk.alg {
+            Some(a) => jwk_to_verifying_key(jwk, a),
+            None => Err(InvalidKey),
+        },
+    }
+}
+
+@test
+fn jwt_sign_verify_and_security_invariants() {
+    pool p = StackPool::fixed(16384)
+    let secret = match Bytes::from_str(mut p, "super-secret-hmac-key-for-hs256-tests") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let hdr = header_with_kid(HS256, "k1")
+    let claims = "{\"iss\":\"auth.example\",\"sub\":\"user-42\",\"aud\":[\"api\",\"web\"],\"exp\":2000,\"nbf\":1000,\"iat\":900,\"jti\":\"id-1\",\"role\":\"admin\"}"
+    let tok = match sign_hs256(mut p, hdr, claims, secret) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let decoded = match decode_header(mut p, tok) {
+        Ok(h) => h,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(algorithm_eq(decoded.alg, HS256))
+    assert(match decoded.kid {
+        Some(k) => k.eq("k1"),
+        None => false,
+    })
+    let mut val = default_validation()
+    val.expected_iss = Some("auth.example")
+    val.expected_aud = Some("api")
+    val.expected_sub = Some("user-42")
+    let verified = match verify(mut p, tok, Hs256(secret), val, 1500) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match verified.iss() {
+        Some(s) => s.eq("auth.example"),
+        None => false,
+    })
+    assert(match verified.exp() {
+        Some(e) => e == 2000,
+        None => false,
+    })
+    assert(verified.has_aud("web"))
+    assert(match verified.claim("role") {
+        Some(rv) => match rv.as_str(mut p) {
+            Ok(Some(r)) => r.eq("admin"),
+            _ => false,
+        },
+        None => false,
+    })
+    // Reject alg: none unconditionally.
+    let none_tok = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJleHAiOjIwMDB9."
+    assert(match decode_header(mut p, none_tok) {
+        Err(AlgorithmNoneRejected) => true,
+        _ => false,
+    })
+    assert(match verify(mut p, none_tok, Hs256(secret), default_validation(), 1500) {
+        Err(InvalidSignature) => true,
+        Err(AlgorithmNoneRejected) => true,
+        _ => false,
+    })
+    // Reject expired and not-yet-valid tokens.
+    assert(match verify(mut p, tok, Hs256(secret), val, 2000) {
+        Err(TokenExpired) => true,
+        _ => false,
+    })
+    assert(match verify(mut p, tok, Hs256(secret), val, 999) {
+        Err(TokenNotYetValid) => true,
+        _ => false,
+    })
+    assert(match verify(mut p, tok, Hs384(secret), val, 1500) {
+        Err(AlgorithmMismatch) => true,
+        _ => false,
+    })
+}
+
+@sim_test
+fn sim_deterministic_jwt_validation_and_ecdsa_keygen_rejection() ! Rand {
+    pool p = StackPool::fixed(16384)
+    // Live ECDSA key generation must fail deterministically in simulation.
+    assert(match crypto::ecdsa_p256_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    assert(match crypto::ecdsa_p384_generate(mut p) {
+        Err(crypto::KeyEntropyUnavailable) => true,
+        _ => false,
+    })
+    // Deterministic ECDSA P-256 signing & pure verify(now_unix) succeed in simulation.
+    let d_bytes = match encoding::hex_decode(mut p, "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721") {
+        Ok(b) => b,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let sk = match crypto::ecdsa_p256_from_bytes(mut p, d_bytes) {
+        Ok(k) => k,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let pk = match crypto::ecdsa_p256_public_key(mut p, sk) {
+        Ok(b) => b,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move sk)
+            assert(false)
+            return
+        },
+    }
+    let tok = match sign_es256(mut p, header(ES256), "{\"sub\":\"sim\",\"exp\":5000,\"nbf\":1000}", sk) {
+        Ok(s) => s,
+        Err(_) => {
+            crypto::ecdsa_p256_close(move sk)
+            assert(false)
+            return
+        },
+    }
+    crypto::ecdsa_p256_close(move sk)
+    let val = default_validation()
+    assert(match verify(mut p, tok, Es256(pk), val, 1000) {
+        Ok(vt) => match vt.sub() {
+            Some(s) => s.eq("sim"),
+            None => false,
+        },
+        Err(_) => false,
+    })
+    assert(match verify(mut p, tok, Es256(pk), val, 5000) {
+        Err(TokenExpired) => true,
+        _ => false,
+    })
+    assert(match verify(mut p, tok, Es256(pk), val, 999) {
+        Err(TokenNotYetValid) => true,
+        _ => false,
+    })
+}
