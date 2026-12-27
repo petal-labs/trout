@@ -1,0 +1,1709 @@
+use std::bytes
+
+use std::fmt
+
+use std::net
+
+use std::str
+
+/// Errors returned by URL parsing, normalization, resolution, and percent/form codecs.
+pub enum UrlError {
+    EmptyInput,
+    InvalidScheme,
+    MissingScheme,
+    InvalidUserinfo,
+    InvalidHost,
+    InvalidIpv6,
+    InvalidPort,
+    InvalidPath,
+    InvalidQuery,
+    InvalidFragment,
+    InvalidPercentEncoding,
+    InvalidUtf8,
+    RelativeBaseUrl,
+    UrlPoolFull,
+}
+
+/// Parsed RFC 3986 host component.
+pub enum Host {
+    Ipv4(net::Ipv4Addr),
+    Ipv6(net::Ipv6Addr),
+    RegName(Str),
+}
+
+/// A parsed RFC 3986 URI or URI-reference owned by a caller-supplied pool.
+pub struct Url @p {
+    pub scheme: Str,
+    pub has_authority: bool,
+    pub userinfo: Option[Str],
+    pub host: Option[Host],
+    pub port: Option[u16],
+    pub path: Str,
+    pub query: Option[Str],
+    pub fragment: Option[Str],
+}
+
+/// A decoded key-value pair from an `application/x-www-form-urlencoded` query string.
+pub struct QueryPair {
+    pub key: Str,
+    pub value: Str,
+}
+
+fn is_alpha(b: i64) -> bool
+  ens ret == ((b >= 65 && b <= 90) || (b >= 97 && b <= 122))
+{
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_digit(b: i64) -> bool
+  ens ret == (b >= 48 && b <= 57)
+{
+    b >= 48 && b <= 57
+}
+
+fn hex_value(b: i64) -> i64
+  ens ret >= -1 && ret <= 15
+  ens (ret >= 0) == ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))
+{
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        -1
+    }
+}
+
+fn hex_upper(n: i64) -> u8 {
+    if n < 10 {
+        (48 + n) as u8
+    } else {
+        (55 + n) as u8
+    }
+}
+
+fn is_unreserved(b: i64) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+fn is_sub_delim(b: i64) -> bool {
+    b == 33 || b == 36 || b == 38 || b == 39 || b == 40 || b == 41 || b == 42 || b == 43 || b == 44 || b == 59 || b == 61
+}
+
+fn is_scheme_char(b: i64) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+fn is_userinfo_char(b: i64) -> bool {
+    is_unreserved(b) || is_sub_delim(b) || b == 58
+}
+
+fn is_reg_name_char(b: i64) -> bool {
+    is_unreserved(b) || is_sub_delim(b)
+}
+
+fn is_pchar(b: i64) -> bool {
+    is_unreserved(b) || is_sub_delim(b) || b == 58 || b == 64
+}
+
+fn is_query_or_fragment_char(b: i64) -> bool {
+    is_pchar(b) || b == 47 || b == 63
+}
+
+fn ascii_lower_byte(b: i64) -> u8 {
+    if b >= 65 && b <= 90 {
+        (b + 32) as u8
+    } else {
+        b as u8
+    }
+}
+
+fn copy_str(mut p: @stack, s: Str) -> Result[Str, UrlError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut b = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    for i in 0..s.len {
+        b[i] = core::octet(s, i) as u8
+    }
+    match Bytes::into_str(move b) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+fn copy_str_lower(mut p: @stack, s: Str) -> Result[Str, UrlError] @p ! Alloc(p) {
+    if s.len == 0 {
+        return Ok("")
+    }
+    let mut b = match Bytes::try_alloc(mut p, s.len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    let mut i = 0
+    while i < s.len {
+        let c = core::octet(s, i)
+        if c == 37 && i + 2 < s.len {
+            // Preserve percent-escape octets as uppercase hex per RFC 3986 Section 6.2.2.1.
+            let hi = hex_value(core::octet(s, i + 1))
+            let lo = hex_value(core::octet(s, i + 2))
+            if hi >= 0 && lo >= 0 {
+                b[i] = 37 as u8
+                b[i + 1] = hex_upper(hi)
+                b[i + 2] = hex_upper(lo)
+                i += 3
+                continue
+            }
+        }
+        b[i] = ascii_lower_byte(c)
+        i += 1
+    }
+    match Bytes::into_str(move b) {
+        Ok(out) => Ok(out),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+fn copy_opt_str(mut p: @stack, opt: Option[Str]) -> Result[Option[Str], UrlError] @p ! Alloc(p) {
+    match opt {
+        Some(s) => Ok(Some(copy_str(mut p, s)?)),
+        None => Ok(None),
+    }
+}
+
+fn copy_opt_host(mut p: @stack, opt: Option[Host]) -> Result[Option[Host], UrlError] @p ! Alloc(p) {
+    match opt {
+        Some(Ipv4(v4)) => Ok(Some(Ipv4(v4))),
+        Some(Ipv6(v6)) => Ok(Some(Ipv6(v6))),
+        Some(RegName(name)) => Ok(Some(RegName(copy_str(mut p, name)?))),
+        None => Ok(None),
+    }
+}
+
+fn str_slice(s: Str, lo: i64, hi: i64) -> Str {
+    match str::slice(s, lo, hi) {
+        Some(v) => v,
+        None => "",
+    }
+}
+
+fn validate_pct_seq(s: Str, at: i64) -> bool {
+    if at + 2 >= s.len {
+        return false
+    }
+    hex_value(core::octet(s, at + 1)) >= 0 && hex_value(core::octet(s, at + 2)) >= 0
+}
+
+fn validate_component(s: Str, kind: i64) -> Result[bool, UrlError] {
+    // kind: 0 = userinfo, 1 = reg-name, 2 = path, 3 = query, 4 = fragment
+    let mut i = 0
+    while i < s.len {
+        let b = core::octet(s, i)
+        if b == 37 {
+            if !validate_pct_seq(s, i) {
+                return Err(InvalidPercentEncoding)
+            }
+            i += 3
+            continue
+        }
+        let ok = if kind == 0 {
+            is_userinfo_char(b)
+        } else if kind == 1 {
+            is_reg_name_char(b)
+        } else if kind == 2 {
+            is_pchar(b) || b == 47
+        } else {
+            is_query_or_fragment_char(b)
+        }
+        if !ok {
+            return if kind == 0 {
+                Err(InvalidUserinfo)
+            } else if kind == 1 {
+                Err(InvalidHost)
+            } else if kind == 2 {
+                Err(InvalidPath)
+            } else if kind == 3 {
+                Err(InvalidQuery)
+            } else {
+                Err(InvalidFragment)
+            }
+        }
+        i += 1
+    }
+    Ok(true)
+}
+
+fn validate_scheme(s: Str) -> bool {
+    if s.len == 0 || !is_alpha(core::octet(s, 0)) {
+        return false
+    }
+    for i in 1..s.len {
+        if !is_scheme_char(core::octet(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_port_str(s: Str) -> Result[Option[u16], UrlError] {
+    if s.len == 0 {
+        return Ok(None)
+    }
+    let mut val = 0
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if !is_digit(b) {
+            return Err(InvalidPort)
+        }
+        val = val * 10 + (b - 48)
+        if val > 65535 {
+            return Err(InvalidPort)
+        }
+    }
+    Ok(Some(val as u16))
+}
+
+fn parse_host_and_port(mut p: @stack, hostport: Str) -> Result[(Host, Option[u16]), UrlError] @p ! Alloc(p) {
+    if hostport.len == 0 {
+        return Ok((RegName(""), None))
+    }
+    if core::octet(hostport, 0) == 91 {
+        // Bracketed IPv6 literal: [IPv6address][:port]
+        let mut close = -1
+        for i in 1..hostport.len {
+            if core::octet(hostport, i) == 93 {
+                close = i
+                break
+            }
+        }
+        if close < 0 {
+            return Err(InvalidIpv6)
+        }
+        let lit = str_slice(hostport, 1, close)
+        let addr = match net::parse_ipv6(lit) {
+            Some(v) => v,
+            None => return Err(InvalidIpv6),
+        }
+        let after = close + 1
+        if after == hostport.len {
+            return Ok((Ipv6(addr), None))
+        }
+        if core::octet(hostport, after) != 58 {
+            return Err(InvalidHost)
+        }
+        let port = parse_port_str(str_slice(hostport, after + 1, hostport.len))?
+        return Ok((Ipv6(addr), port))
+    }
+    let mut colon = -1
+    for i in 0..hostport.len {
+        let b = core::octet(hostport, i)
+        if b == 58 {
+            colon = i
+            break
+        }
+        if b == 91 || b == 93 {
+            return Err(InvalidHost)
+        }
+    }
+    let host_raw = if colon >= 0 {
+        str_slice(hostport, 0, colon)
+    } else {
+        hostport
+    }
+    let port = if colon >= 0 {
+        parse_port_str(str_slice(hostport, colon + 1, hostport.len))?
+    } else {
+        None
+    }
+    let _ = validate_component(host_raw, 1)?
+    match net::parse_ipv4(host_raw) {
+        Some(v4) => Ok((Ipv4(v4), port)),
+        None => {
+            let lowered = copy_str_lower(mut p, host_raw)?
+            Ok((RegName(lowered), port))
+        },
+    }
+}
+
+fn find_byte(s: Str, target: i64, start: i64) -> i64 {
+    let mut i = start
+    while i < s.len {
+        if core::octet(s, i) == target {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn rfind_byte(s: Str, target: i64) -> i64 {
+    let mut i = s.len - 1
+    while i >= 0 {
+        if core::octet(s, i) == target {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn parse_internal(mut p: @stack, input: Str, require_scheme: bool) -> Result[Url, UrlError] @p ! Alloc(p) {
+    if require_scheme && input.len == 0 {
+        return Err(EmptyInput)
+    }
+    // 1. Split fragment (#)
+    let hash_pos = find_byte(input, 35, 0)
+    let before_frag = if hash_pos >= 0 {
+        str_slice(input, 0, hash_pos)
+    } else {
+        input
+    }
+    let frag_opt = if hash_pos >= 0 {
+        let raw_frag = str_slice(input, hash_pos + 1, input.len)
+        let _ = validate_component(raw_frag, 4)?
+        Some(copy_str(mut p, raw_frag)?)
+    } else {
+        None
+    }
+    // 2. Split query (?)
+    let q_pos = find_byte(before_frag, 63, 0)
+    let before_query = if q_pos >= 0 {
+        str_slice(before_frag, 0, q_pos)
+    } else {
+        before_frag
+    }
+    let query_opt = if q_pos >= 0 {
+        let raw_q = str_slice(before_frag, q_pos + 1, before_frag.len)
+        let _ = validate_component(raw_q, 3)?
+        Some(copy_str(mut p, raw_q)?)
+    } else {
+        None
+    }
+    // 3. Detect scheme (before any '/')
+    let mut colon_pos = -1
+    for i in 0..before_query.len {
+        let b = core::octet(before_query, i)
+        if b == 58 {
+            colon_pos = i
+            break
+        }
+        if b == 47 {
+            break
+        }
+    }
+    let mut scheme = ""
+    let mut hier = before_query
+    if colon_pos == 0 {
+        return Err(InvalidScheme)
+    }
+    if colon_pos > 0 {
+        let raw_scheme = str_slice(before_query, 0, colon_pos)
+        if !validate_scheme(raw_scheme) {
+            return Err(InvalidScheme)
+        }
+        scheme = copy_str_lower(mut p, raw_scheme)?
+        hier = str_slice(before_query, colon_pos + 1, before_query.len)
+    } else if require_scheme {
+        return Err(MissingScheme)
+    }
+    // 4. Parse authority (if hier starts with "//") and path
+    let mut has_authority = false
+    let mut userinfo: Option[Str] = None
+    let mut host: Option[Host] = None
+    let mut port: Option[u16] = None
+    let mut raw_path = hier
+    if hier.len >= 2 && core::octet(hier, 0) == 47 && core::octet(hier, 1) == 47 {
+        has_authority = true
+        let rest = str_slice(hier, 2, hier.len)
+        let slash = find_byte(rest, 47, 0)
+        let auth = if slash >= 0 {
+            str_slice(rest, 0, slash)
+        } else {
+            rest
+        }
+        raw_path = if slash >= 0 {
+            str_slice(rest, slash, rest.len)
+        } else {
+            ""
+        }
+        let at_pos = find_byte(auth, 64, 0)
+        let hostport = if at_pos >= 0 {
+            let raw_ui = str_slice(auth, 0, at_pos)
+            let _ = validate_component(raw_ui, 0)?
+            userinfo = Some(copy_str(mut p, raw_ui)?)
+            str_slice(auth, at_pos + 1, auth.len)
+        } else {
+            auth
+        }
+        let (parsed_host, parsed_port) = parse_host_and_port(mut p, hostport)?
+        host = Some(parsed_host)
+        port = parsed_port
+    }
+    let _ = validate_component(raw_path, 2)?
+    let path = copy_str(mut p, raw_path)?
+    Ok(Url { scheme: scheme, has_authority: has_authority, userinfo: userinfo, host: host, port: port, path: path, query: query_opt, fragment: frag_opt })
+}
+
+/// Parse an absolute RFC 3986 URI (requiring a scheme) into caller-owned pool `p`.
+pub fn parse(mut p: @stack, input: Str) -> Result[Url, UrlError] @p ! Alloc(p) {
+    parse_internal(mut p, input, true)
+}
+
+/// Parse an RFC 3986 URI-reference (scheme optional) into caller-owned pool `p`.
+pub fn parse_reference(mut p: @stack, input: Str) -> Result[Url, UrlError] @p ! Alloc(p) {
+    parse_internal(mut p, input, false)
+}
+
+fn pop_last_segment(out: Bytes, out_len: i64) -> i64 {
+    let mut len = if out_len > out.len {
+        out.len
+    } else {
+        out_len
+    }
+    while len > 0 {
+        len -= 1
+        if core::octet(out, len) == 47 {
+            return len
+        }
+    }
+    0
+}
+
+fn starts_with_at(s: Str, pos: i64, prefix: Str) -> bool {
+    if pos < 0 || prefix.len > s.len - pos {
+        return false
+    }
+    for i in 0..prefix.len {
+        if core::octet(s, pos + i) != core::octet(prefix, i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalize dot-segments in a URI path using the exact RFC 3986 Section 5.2.4 algorithm.
+pub fn remove_dot_segments(mut p: @stack, path: Str) -> Result[Str, UrlError] @p ! Alloc(p) {
+    if path.len == 0 {
+        return Ok("")
+    }
+    let mut out = match Bytes::try_alloc(mut p, path.len, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    let mut out_len = 0
+    let mut pos = 0
+    // When rule B or C replaces a leading "/./", "/.", "/../", or "/.." with "/",
+    // pending_slash represents that synthesized leading '/' in the virtual input buffer.
+    let mut pending_slash = false
+    while pending_slash || pos < path.len {
+        if !pending_slash {
+            // Rule A: prefix "../" or "./"
+            if starts_with_at(path, pos, "../") {
+                pos += 3
+                continue
+            }
+            if starts_with_at(path, pos, "./") {
+                pos += 2
+                continue
+            }
+            // Rule B: prefix "/./" or exact "/."
+            if starts_with_at(path, pos, "/./") {
+                pos += 3
+                pending_slash = true
+                continue
+            }
+            if pos + 2 == path.len && starts_with_at(path, pos, "/.") {
+                pos += 2
+                pending_slash = true
+                continue
+            }
+            // Rule C: prefix "/../" or exact "/.."
+            if starts_with_at(path, pos, "/../") {
+                pos += 4
+                pending_slash = true
+                out_len = pop_last_segment(out, out_len)
+                continue
+            }
+            if pos + 3 == path.len && starts_with_at(path, pos, "/..") {
+                pos += 3
+                pending_slash = true
+                out_len = pop_last_segment(out, out_len)
+                continue
+            }
+            // Rule D: exact "." or ".."
+            if (pos + 1 == path.len && core::octet(path, pos) == 46) || (pos + 2 == path.len && starts_with_at(path, pos, "..")) {
+                pos = path.len
+                continue
+            }
+            // Rule E: move first path segment (including initial '/' if any) to output.
+            if core::octet(path, pos) == 47 {
+                out[out_len] = 47 as u8
+                out_len += 1
+                pos += 1
+            }
+            while pos < path.len && core::octet(path, pos) != 47 {
+                out[out_len] = core::octet(path, pos) as u8
+                out_len += 1
+                pos += 1
+            }
+        } else {
+            // Virtual input starts with '/' followed by path[pos..].
+            // Rule B: virtual "/./" or "/."
+            if starts_with_at(path, pos, "./") {
+                pos += 2
+                pending_slash = true
+                continue
+            }
+            if pos + 1 == path.len && core::octet(path, pos) == 46 {
+                pos += 1
+                pending_slash = true
+                continue
+            }
+            // Rule C: virtual "/../" or "/.."
+            if starts_with_at(path, pos, "../") {
+                pos += 3
+                pending_slash = true
+                out_len = pop_last_segment(out, out_len)
+                continue
+            }
+            if pos + 2 == path.len && starts_with_at(path, pos, "..") {
+                pos += 2
+                pending_slash = true
+                out_len = pop_last_segment(out, out_len)
+                continue
+            }
+            // Rule E: emit the pending '/' plus characters up to next '/'.
+            out[out_len] = 47 as u8
+            out_len += 1
+            pending_slash = false
+            while pos < path.len && core::octet(path, pos) != 47 {
+                out[out_len] = core::octet(path, pos) as u8
+                out_len += 1
+                pos += 1
+            }
+        }
+    }
+    match Bytes::into_str_prefix(move out, out_len) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+fn merge_paths(mut p: @stack, base_has_authority: bool, base_path: Str, rel_path: Str) -> Result[Str, UrlError] @p ! Alloc(p) {
+    if base_has_authority && base_path.len == 0 {
+        let total = 1 + rel_path.len
+        let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+            Ok(b) => b,
+            Err(_) => return Err(UrlPoolFull),
+        }
+        buf[0] = 47 as u8
+        for i in 0..rel_path.len {
+            buf[1 + i] = core::octet(rel_path, i) as u8
+        }
+        return match Bytes::into_str(move buf) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidUtf8),
+        }
+    }
+    let last_slash = rfind_byte(base_path, 47)
+    let prefix_len = if last_slash >= 0 {
+        last_slash + 1
+    } else {
+        0
+    }
+    let total = prefix_len + rel_path.len
+    if total == 0 {
+        return Ok("")
+    }
+    let mut buf = match Bytes::try_alloc(mut p, total, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    for i in 0..prefix_len {
+        buf[i] = core::octet(base_path, i) as u8
+    }
+    for i in 0..rel_path.len {
+        buf[prefix_len + i] = core::octet(rel_path, i) as u8
+    }
+    match Bytes::into_str(move buf) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+/// Resolve an RFC 3986 URI reference against a base URL (Section 5.2).
+pub fn join(mut p: @stack, base: Url, reference: Str) -> Result[Url, UrlError] @p ! Alloc(p) {
+    if base.scheme.len == 0 {
+        return Err(RelativeBaseUrl)
+    }
+    let r = parse_reference(mut p, reference)?
+    if r.scheme.len > 0 {
+        let norm_path = remove_dot_segments(mut p, r.path)?
+        return Ok(Url { scheme: r.scheme, has_authority: r.has_authority, userinfo: r.userinfo, host: r.host, port: r.port, path: norm_path, query: r.query, fragment: r.fragment })
+    }
+    let scheme = copy_str(mut p, base.scheme)?
+    if r.has_authority {
+        let norm_path = remove_dot_segments(mut p, r.path)?
+        return Ok(Url { scheme: scheme, has_authority: true, userinfo: r.userinfo, host: r.host, port: r.port, path: norm_path, query: r.query, fragment: r.fragment })
+    }
+    let userinfo = copy_opt_str(mut p, base.userinfo)?
+    let host = copy_opt_host(mut p, base.host)?
+    if r.path.len == 0 {
+        let path = copy_str(mut p, base.path)?
+        let query = match r.query {
+            Some(q) => Some(q),
+            None => copy_opt_str(mut p, base.query)?,
+        }
+        return Ok(Url { scheme: scheme, has_authority: base.has_authority, userinfo: userinfo, host: host, port: base.port, path: path, query: query, fragment: r.fragment })
+    }
+    let norm_path = if core::octet(r.path, 0) == 47 {
+        remove_dot_segments(mut p, r.path)?
+    } else {
+        let merged = merge_paths(mut p, base.has_authority, base.path, r.path)?
+        remove_dot_segments(mut p, merged)?
+    }
+    Ok(Url { scheme: scheme, has_authority: base.has_authority, userinfo: userinfo, host: host, port: base.port, path: norm_path, query: r.query, fragment: r.fragment })
+}
+
+fn formatted_host_max_len(host: Option[Host]) -> i64 {
+    match host {
+        Some(Ipv4(_)) => 15,
+        Some(Ipv6(_)) => 48,
+        Some(RegName(name)) => name.len,
+        None => 0,
+    }
+}
+
+/// Recompose a URL into its RFC 3986 string representation (Section 5.3).
+pub fn format(mut p: @stack, url: Url) -> Result[Str, UrlError] @p ! Alloc(p) {
+    let mut cap = url.scheme.len + 1 + 2 + formatted_host_max_len(url.host) + 6 + url.path.len + 2
+    cap += match url.userinfo {
+        Some(u) => u.len + 1,
+        None => 0,
+    }
+    cap += match url.query {
+        Some(q) => q.len + 1,
+        None => 0,
+    }
+    cap += match url.fragment {
+        Some(f) => f.len + 1,
+        None => 0,
+    }
+    let mut w = match fmt::writer(mut p, cap) {
+        Ok(wr) => wr,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    if url.scheme.len > 0 {
+        if !w.write_str(url.scheme) || !w.write_byte(58 as u8) {
+            return Err(UrlPoolFull)
+        }
+    }
+    if url.has_authority {
+        if !w.write_str("//") {
+            return Err(UrlPoolFull)
+        }
+        match url.userinfo {
+            Some(u) => {
+                if !w.write_str(u) || !w.write_byte(64 as u8) {
+                    return Err(UrlPoolFull)
+                }
+            },
+            None => {
+            },
+        }
+        match url.host {
+            Some(h) => {
+                if !h.write_uri_host(mut w) {
+                    return Err(UrlPoolFull)
+                }
+            },
+            None => {
+            },
+        }
+        match url.port {
+            Some(port) => {
+                if !w.write_byte(58 as u8) || !w.write_u64(port as u64) {
+                    return Err(UrlPoolFull)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    if !w.write_str(url.path) {
+        return Err(UrlPoolFull)
+    }
+    match url.query {
+        Some(q) => {
+            if !w.write_byte(63 as u8) || !w.write_str(q) {
+                return Err(UrlPoolFull)
+            }
+        },
+        None => {
+        },
+    }
+    match url.fragment {
+        Some(f) => {
+            if !w.write_byte(35 as u8) || !w.write_str(f) {
+                return Err(UrlPoolFull)
+            }
+        },
+        None => {
+        },
+    }
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+/// Percent-encode raw bytes, leaving only RFC 3986 unreserved bytes unescaped.
+pub fn percent_encode_bytes(mut p: @stack, input: Bytes) -> Result[Str, UrlError] @p ! Alloc(p) {
+    if input.len == 0 {
+        return Ok("")
+    }
+    let mut out_len = 0
+    for i in 0..input.len {
+        let b = core::octet(input, i)
+        if is_unreserved(b) {
+            out_len += 1
+        } else {
+            out_len += 3
+        }
+    }
+    let mut out = match Bytes::try_alloc(mut p, out_len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    let mut pos = 0
+    for i in 0..input.len {
+        let b = core::octet(input, i)
+        if is_unreserved(b) {
+            out[pos] = b as u8
+            pos += 1
+        } else {
+            out[pos] = 37 as u8
+            out[pos + 1] = hex_upper(b / 16)
+            out[pos + 2] = hex_upper(b % 16)
+            pos += 3
+        }
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+/// Percent-encode UTF-8 text per RFC 3986 (leaving only `A-Z a-z 0-9 - . _ ~` unescaped).
+pub fn percent_encode(mut p: @stack, input: Str) -> Result[Str, UrlError] @p ! Alloc(p) {
+    if input.len == 0 {
+        return Ok("")
+    }
+    let mut out_len = 0
+    for i in 0..input.len {
+        let b = core::octet(input, i)
+        if is_unreserved(b) {
+            out_len += 1
+        } else {
+            out_len += 3
+        }
+    }
+    let mut out = match Bytes::try_alloc(mut p, out_len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    let mut pos = 0
+    for i in 0..input.len {
+        let b = core::octet(input, i)
+        if is_unreserved(b) {
+            out[pos] = b as u8
+            pos += 1
+        } else {
+            out[pos] = 37 as u8
+            out[pos + 1] = hex_upper(b / 16)
+            out[pos + 2] = hex_upper(b % 16)
+            pos += 3
+        }
+    }
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+fn measure_pct_decoded(input: Str) -> Result[i64, UrlError] {
+    let mut out_len = 0
+    let mut i = 0
+    while i < input.len {
+        let b = core::octet(input, i)
+        if b == 37 {
+            if !validate_pct_seq(input, i) {
+                return Err(InvalidPercentEncoding)
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+        out_len += 1
+    }
+    Ok(out_len)
+}
+
+fn write_pct_decoded(input: Str, mut out: Bytes, plus_as_space: bool) {
+    let mut pos = 0
+    let mut i = 0
+    while i < input.len {
+        let b = core::octet(input, i)
+        if b == 37 {
+            let hi = hex_value(core::octet(input, i + 1))
+            let lo = hex_value(core::octet(input, i + 2))
+            out[pos] = (hi * 16 + lo) as u8
+            i += 3
+        } else if plus_as_space && b == 43 {
+            out[pos] = 32 as u8
+            i += 1
+        } else {
+            out[pos] = b as u8
+            i += 1
+        }
+        pos += 1
+    }
+}
+
+fn decode_pct_str_internal(mut p: @stack, input: Str, plus_as_space: bool) -> Result[Str, UrlError] @p ! Alloc(p) {
+    let out_len = measure_pct_decoded(input)?
+    if out_len == 0 {
+        return Ok("")
+    }
+    let mut out = match Bytes::try_alloc(mut p, out_len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    write_pct_decoded(input, mut out, plus_as_space)
+    match Bytes::into_str(move out) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+/// Strictly percent-decode `input` into raw `Bytes`, rejecting any malformed `%` escape.
+pub fn percent_decode_bytes(mut p: @stack, input: Str) -> Result[Bytes, UrlError] @p ! Alloc(p) {
+    let out_len = measure_pct_decoded(input)?
+    let mut out = match Bytes::try_alloc(mut p, out_len, 0) {
+        Ok(v) => v,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    write_pct_decoded(input, mut out, false)
+    Ok(out)
+}
+
+/// Strictly percent-decode `input` into valid UTF-8 `Str`, rejecting malformed `%` escapes or invalid UTF-8.
+pub fn percent_decode(mut p: @stack, input: Str) -> Result[Str, UrlError] @p ! Alloc(p) {
+    decode_pct_str_internal(mut p, input, false)
+}
+
+fn form_decode(mut p: @stack, input: Str) -> Result[Str, UrlError] @p ! Alloc(p) {
+    decode_pct_str_internal(mut p, input, true)
+}
+
+fn is_form_unencoded(b: i64) -> bool {
+    is_alpha(b) || is_digit(b) || b == 42 || b == 45 || b == 46 || b == 95
+}
+
+fn write_form_component(mut w: fmt::Writer, s: Str) -> bool {
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 32 {
+            if !w.write_byte(43 as u8) {
+                return false
+            }
+        } else if is_form_unencoded(b) {
+            if !w.write_byte(b as u8) {
+                return false
+            }
+        } else {
+            if !w.write_byte(37 as u8) || !w.write_byte(hex_upper(b / 16)) || !w.write_byte(hex_upper(b % 16)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn form_encoded_component_len(s: Str) -> i64 {
+    let mut n = 0
+    for i in 0..s.len {
+        let b = core::octet(s, i)
+        if b == 32 || is_form_unencoded(b) {
+            n += 1
+        } else {
+            n += 3
+        }
+    }
+    n
+}
+
+/// Parse an `application/x-www-form-urlencoded` query string into decoded `(key, value)` pairs.
+/// Rejects malformed `%` escapes and non-UTF-8 decoded bytes.
+pub fn query_pairs(mut p: @stack, query: Str) -> Result[Slice[QueryPair], UrlError] @p ! Alloc(p) {
+    if query.len == 0 {
+        let empty: Slice[QueryPair] = []
+        return Ok(empty)
+    }
+    // Count non-empty pairs separated by '&'.
+    let mut count = 0
+    let mut at = 0
+    while at <= query.len {
+        let amp = find_byte(query, 38, at)
+        let end = if amp >= 0 {
+            amp
+        } else {
+            query.len
+        }
+        if end > at {
+            count += 1
+        }
+        if amp < 0 {
+            break
+        }
+        at = amp + 1
+    }
+    if count == 0 {
+        let empty: Slice[QueryPair] = []
+        return Ok(empty)
+    }
+    let mut out = match p.try_alloc_slice[QueryPair](count, QueryPair { key: "", value: "" }) {
+        Ok(s) => s,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    let mut idx = 0
+    at = 0
+    while at <= query.len {
+        let amp = find_byte(query, 38, at)
+        let end = if amp >= 0 {
+            amp
+        } else {
+            query.len
+        }
+        if end > at {
+            let item = str_slice(query, at, end)
+            let eq = find_byte(item, 61, 0)
+            let raw_k = if eq >= 0 {
+                str_slice(item, 0, eq)
+            } else {
+                item
+            }
+            let raw_v = if eq >= 0 {
+                str_slice(item, eq + 1, item.len)
+            } else {
+                ""
+            }
+            let k = form_decode(mut p, raw_k)?
+            let v = form_decode(mut p, raw_v)?
+            let _ = core::set(mut out, idx, QueryPair { key: k, value: v })
+            idx += 1
+        }
+        if amp < 0 {
+            break
+        }
+        at = amp + 1
+    }
+    Ok(out)
+}
+
+/// Return the decoded value of the first query parameter matching `name`, or `None`.
+pub fn query_get(mut p: @stack, query: Str, name: Str) -> Result[Option[Str], UrlError] @p ! Alloc(p) {
+    if query.len == 0 {
+        return Ok(None)
+    }
+    let mut at = 0
+    while at <= query.len {
+        let amp = find_byte(query, 38, at)
+        let end = if amp >= 0 {
+            amp
+        } else {
+            query.len
+        }
+        if end > at {
+            let item = str_slice(query, at, end)
+            let eq = find_byte(item, 61, 0)
+            let raw_k = if eq >= 0 {
+                str_slice(item, 0, eq)
+            } else {
+                item
+            }
+            let raw_v = if eq >= 0 {
+                str_slice(item, eq + 1, item.len)
+            } else {
+                ""
+            }
+            pool scratch = StackPool::fixed(4096)
+            let k = if raw_k.len <= 3072 {
+                form_decode(mut scratch, raw_k)?
+            } else {
+                form_decode(mut p, raw_k)?
+            }
+            if k.eq(name) {
+                let v = form_decode(mut p, raw_v)?
+                return Ok(Some(v))
+            }
+        }
+        if amp < 0 {
+            break
+        }
+        at = amp + 1
+    }
+    Ok(None)
+}
+
+/// Serialize key-value pairs in `application/x-www-form-urlencoded` format.
+pub fn form_encode(mut p: @stack, pairs: Slice[QueryPair]) -> Result[Str, UrlError] @p ! Alloc(p) {
+    if pairs.len == 0 {
+        return Ok("")
+    }
+    let mut total = 0
+    for i in 0..pairs.len {
+        if i > 0 {
+            total += 1
+        }
+        match core::get(pairs, i) {
+            Some(pair) => {
+                total += form_encoded_component_len(pair.key) + 1 + form_encoded_component_len(pair.value)
+            },
+            None => {
+            },
+        }
+    }
+    let mut w = match fmt::writer(mut p, total) {
+        Ok(wr) => wr,
+        Err(_) => return Err(UrlPoolFull),
+    }
+    for i in 0..pairs.len {
+        if i > 0 {
+            if !w.write_byte(38 as u8) {
+                return Err(UrlPoolFull)
+            }
+        }
+        match core::get(pairs, i) {
+            Some(pair) => {
+                if !write_form_component(mut w, pair.key) || !w.write_byte(61 as u8) || !write_form_component(mut w, pair.value) {
+                    return Err(UrlPoolFull)
+                }
+            },
+            None => {
+            },
+        }
+    }
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Err(InvalidUtf8),
+    }
+}
+
+impl Host {
+    pub fn is_ipv4(self) -> bool {
+        match self {
+            Ipv4(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_ipv6(self) -> bool {
+        match self {
+            Ipv6(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_reg_name(self) -> bool {
+        match self {
+            RegName(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn eq(self, other: Host) -> bool {
+        match self {
+            Ipv4(a) => match other {
+                Ipv4(b) => a.eq(b),
+                _ => false,
+            },
+            Ipv6(a) => match other {
+                Ipv6(b) => a.eq(b),
+                _ => false,
+            },
+            RegName(a) => match other {
+                RegName(b) => a.eq(b),
+                _ => false,
+            },
+        }
+    }
+
+    /// Write the host in URI authority format (bracketed for IPv6).
+    pub fn write_uri_host(self, mut w: fmt::Writer) -> bool {
+        match self {
+            Ipv4(v4) => v4.write_to(mut w),
+            Ipv6(v6) => w.write_byte(91 as u8) && v6.write_to(mut w) && w.write_byte(93 as u8),
+            RegName(name) => w.write_str(name),
+        }
+    }
+
+    /// Write the host without IPv6 brackets (suitable for DNS resolution and TLS SNI).
+    pub fn write_plain_host(self, mut w: fmt::Writer) -> bool {
+        match self {
+            Ipv4(v4) => v4.write_to(mut w),
+            Ipv6(v6) => v6.write_to(mut w),
+            RegName(name) => w.write_str(name),
+        }
+    }
+
+    /// Format the host in URI authority format (bracketed for IPv6).
+    pub fn format(self, mut p: @stack) -> Result[Str, UrlError] @p ! Alloc(p) {
+        let cap = match self {
+            Ipv4(_) => 15,
+            Ipv6(_) => 48,
+            RegName(name) => name.len,
+        }
+        let mut w = match fmt::writer(mut p, cap) {
+            Ok(wr) => wr,
+            Err(_) => return Err(UrlPoolFull),
+        }
+        if !self.write_uri_host(mut w) {
+            return Err(UrlPoolFull)
+        }
+        match w.into_str() {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidUtf8),
+        }
+    }
+
+    /// Format the host without IPv6 brackets (for DNS resolution or TLS SNI).
+    pub fn format_plain(self, mut p: @stack) -> Result[Str, UrlError] @p ! Alloc(p) {
+        let cap = match self {
+            Ipv4(_) => 15,
+            Ipv6(_) => 46,
+            RegName(name) => name.len,
+        }
+        let mut w = match fmt::writer(mut p, cap) {
+            Ok(wr) => wr,
+            Err(_) => return Err(UrlPoolFull),
+        }
+        if !self.write_plain_host(mut w) {
+            return Err(UrlPoolFull)
+        }
+        match w.into_str() {
+            Ok(s) => Ok(s),
+            Err(_) => Err(InvalidUtf8),
+        }
+    }
+}
+
+fn opt_str_eq(a: Option[Str], b: Option[Str]) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x.eq(y),
+            None => false,
+        },
+        None => match b {
+            None => true,
+            Some(_) => false,
+        },
+    }
+}
+
+fn opt_host_eq(a: Option[Host], b: Option[Host]) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x.eq(y),
+            None => false,
+        },
+        None => match b {
+            None => true,
+            Some(_) => false,
+        },
+    }
+}
+
+fn opt_u16_eq(a: Option[u16], b: Option[u16]) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x == y,
+            None => false,
+        },
+        None => match b {
+            None => true,
+            Some(_) => false,
+        },
+    }
+}
+
+impl Url {
+    /// Return the well-known default port for `http`, `https`, `ws`, `wss`, or `ftp`.
+    pub fn default_port(self) -> Option[u16] {
+        if self.scheme.eq("http") || self.scheme.eq("ws") {
+            Some(80 as u16)
+        } else if self.scheme.eq("https") || self.scheme.eq("wss") {
+            Some(443 as u16)
+        } else if self.scheme.eq("ftp") {
+            Some(21 as u16)
+        } else {
+            None
+        }
+    }
+
+    /// Return the explicit port if present, otherwise the scheme's well-known default port.
+    pub fn effective_port(self) -> Option[u16] {
+        match self.port {
+            Some(port) => Some(port),
+            None => self.default_port(),
+        }
+    }
+
+    /// Return the username portion of `userinfo` (before the first `:`), if any.
+    pub fn username(self) -> Option[Str] {
+        match self.userinfo {
+            Some(ui) => {
+                let colon = find_byte(ui, 58, 0)
+                if colon >= 0 {
+                    Some(str_slice(ui, 0, colon))
+                } else {
+                    Some(ui)
+                }
+            },
+            None => None,
+        }
+    }
+
+    /// Return the password portion of `userinfo` (after the first `:`), if any.
+    pub fn password(self) -> Option[Str] {
+        match self.userinfo {
+            Some(ui) => {
+                let colon = find_byte(ui, 58, 0)
+                if colon >= 0 {
+                    Some(str_slice(ui, colon + 1, ui.len))
+                } else {
+                    None
+                }
+            },
+            None => None,
+        }
+    }
+
+    /// Format the host without brackets (suitable for DNS lookup or TLS SNI).
+    pub fn host_str(self, mut p: @stack) -> Result[Option[Str], UrlError] @p ! Alloc(p) {
+        match self.host {
+            Some(h) => Ok(Some(h.format_plain(mut p)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Format the HTTP `Host` header value (brackets IPv6 and omits default port).
+    pub fn host_header(self, mut p: @stack) -> Result[Option[Str], UrlError] @p ! Alloc(p) {
+        let h = match self.host {
+            Some(v) => v,
+            None => return Ok(None),
+        }
+        let include_port = match self.port {
+            Some(port) => match self.default_port() {
+                Some(def) => port != def,
+                None => true,
+            },
+            None => false,
+        }
+        let cap = formatted_host_max_len(Some(h)) + 6
+        let mut w = match fmt::writer(mut p, cap) {
+            Ok(wr) => wr,
+            Err(_) => return Err(UrlPoolFull),
+        }
+        if !h.write_uri_host(mut w) {
+            return Err(UrlPoolFull)
+        }
+        if include_port {
+            match self.port {
+                Some(port) => {
+                    if !w.write_byte(58 as u8) || !w.write_u64(port as u64) {
+                        return Err(UrlPoolFull)
+                    }
+                },
+                None => {
+                },
+            }
+        }
+        match w.into_str() {
+            Ok(s) => Ok(Some(s)),
+            Err(_) => Err(InvalidUtf8),
+        }
+    }
+
+    /// Format the HTTP/1.1 origin-form request target (`path` or `"/"`, plus `?query` if present).
+    pub fn request_target(self, mut p: @stack) -> Result[Str, UrlError] @p ! Alloc(p) {
+        let path_part = if self.path.len == 0 {
+            "/"
+        } else {
+            self.path
+        }
+        match self.query {
+            None => copy_str(mut p, path_part),
+            Some(q) => {
+                let mut w = match fmt::writer(mut p, path_part.len + 1 + q.len) {
+                    Ok(wr) => wr,
+                    Err(_) => return Err(UrlPoolFull),
+                }
+                if !w.write_str(path_part) || !w.write_byte(63 as u8) || !w.write_str(q) {
+                    return Err(UrlPoolFull)
+                }
+                match w.into_str() {
+                    Ok(s) => Ok(s),
+                    Err(_) => Err(InvalidUtf8),
+                }
+            },
+        }
+    }
+
+    /// Recompose this URL into its RFC 3986 string representation.
+    pub fn format(self, mut p: @stack) -> Result[Str, UrlError] @p ! Alloc(p) {
+        format(mut p, self)
+    }
+
+    /// Resolve a relative or absolute RFC 3986 URI reference against this base URL.
+    pub fn join(self, mut p: @stack, reference: Str) -> Result[Url, UrlError] @p ! Alloc(p) {
+        join(mut p, self, reference)
+    }
+
+    /// Parse this URL's query component as `application/x-www-form-urlencoded` pairs.
+    pub fn query_pairs(self, mut p: @stack) -> Result[Slice[QueryPair], UrlError] @p ! Alloc(p) {
+        match self.query {
+            Some(q) => query_pairs(mut p, q),
+            None => {
+                let empty: Slice[QueryPair] = []
+                Ok(empty)
+            },
+        }
+    }
+
+    /// Look up the first query parameter matching `name` in this URL's query string.
+    pub fn query_get(self, mut p: @stack, name: Str) -> Result[Option[Str], UrlError] @p ! Alloc(p) {
+        match self.query {
+            Some(q) => query_get(mut p, q, name),
+            None => Ok(None),
+        }
+    }
+
+    pub fn eq(self, other: Url) -> bool {
+        self.scheme.eq(other.scheme) && self.has_authority == other.has_authority && opt_str_eq(self.userinfo, other.userinfo) && opt_host_eq(self.host, other.host) && opt_u16_eq(self.port, other.port) && self.path.eq(other.path) && opt_str_eq(self.query, other.query) && opt_str_eq(self.fragment, other.fragment)
+    }
+}
+
+fn check_join(base: Url, reference: Str, expected: Str) -> bool {
+    pool p = StackPool::fixed(4096)
+    let resolved = match base.join(mut p, reference) {
+        Ok(u) => u,
+        Err(_) => return false,
+    }
+    let formatted = match resolved.format(mut p) {
+        Ok(s) => s,
+        Err(_) => return false,
+    }
+    formatted.eq(expected)
+}
+
+@test
+fn rfc3986_parse_components_and_hosts() {
+    pool p = StackPool::fixed(8192)
+    let u = match parse(mut p, "HTTPS://alice:s3cr3t@Example.COM:8443/api/v1/items?tag=a%20b&k=1#top") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(u.scheme.eq("https"))
+    assert(u.has_authority)
+    assert(match u.userinfo {
+        Some(ui) => ui.eq("alice:s3cr3t"),
+        None => false,
+    })
+    assert(match u.username() {
+        Some(n) => n.eq("alice"),
+        None => false,
+    })
+    assert(match u.password() {
+        Some(pw) => pw.eq("s3cr3t"),
+        None => false,
+    })
+    assert(match u.host {
+        Some(RegName(h)) => h.eq("example.com"),
+        _ => false,
+    })
+    assert(match u.port {
+        Some(port) => port == (8443 as u16),
+        None => false,
+    })
+    assert(u.path.eq("/api/v1/items"))
+    assert(match u.query {
+        Some(q) => q.eq("tag=a%20b&k=1"),
+        None => false,
+    })
+    assert(match u.fragment {
+        Some(f) => f.eq("top"),
+        None => false,
+    })
+    let formatted = match u.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(formatted.eq("https://alice:s3cr3t@example.com:8443/api/v1/items?tag=a%20b&k=1#top"))
+    let hh = match u.host_header(mut p) {
+        Ok(Some(s)) => s,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    assert(hh.eq("example.com:8443"))
+    // IPv4 and bracketed IPv6 hosts
+    let v4 = match parse(mut p, "http://127.0.0.1:80/health") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match v4.host {
+        Some(Ipv4(ip)) => ip.eq(net::ipv4_localhost()),
+        _ => false,
+    })
+    let v4_hh = match v4.host_header(mut p) {
+        Ok(Some(s)) => s,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    assert(v4_hh.eq("127.0.0.1"))
+    let v6 = match parse(mut p, "http://[2001:0DB8::1]:8080/status?ok=1") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(match v6.host {
+        Some(Ipv6(_)) => true,
+        _ => false,
+    })
+    let v6_plain = match v6.host_str(mut p) {
+        Ok(Some(s)) => s,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_plain.eq("2001:db8::1"))
+    let v6_fmt = match v6.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_fmt.eq("http://[2001:db8::1]:8080/status?ok=1"))
+    let v6_hh = match v6.host_header(mut p) {
+        Ok(Some(s)) => s,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    assert(v6_hh.eq("[2001:db8::1]:8080"))
+    // Non-authority URI and empty-authority file URI
+    let mail = match parse(mut p, "mailto:dev@example.org") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(!mail.has_authority)
+    assert(mail.path.eq("dev@example.org"))
+    let file_u = match parse(mut p, "file:///etc/hosts") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(file_u.has_authority)
+    assert(file_u.path.eq("/etc/hosts"))
+    let file_s = match file_u.format(mut p) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(file_s.eq("file:///etc/hosts"))
+    // Invalid inputs
+    assert(match parse(mut p, "") {
+        Err(EmptyInput) => true,
+        _ => false,
+    })
+    assert(match parse(mut p, "/relative/path") {
+        Err(MissingScheme) => true,
+        _ => false,
+    })
+    assert(match parse(mut p, "1http://example.com") {
+        Err(InvalidScheme) => true,
+        _ => false,
+    })
+    assert(match parse(mut p, "http://example.com:99999/") {
+        Err(InvalidPort) => true,
+        _ => false,
+    })
+    assert(match parse(mut p, "http://[::1/") {
+        Err(InvalidIpv6) => true,
+        _ => false,
+    })
+    assert(match parse(mut p, "http://example.com/bad%2Gpath") {
+        Err(InvalidPercentEncoding) => true,
+        _ => false,
+    })
+    assert(match parse(mut p, "http://example.com/has space") {
+        Err(InvalidPath) => true,
+        _ => false,
+    })
+}
+
+@test
+fn rfc3986_section_5_4_resolution_vectors() {
+    pool p = StackPool::fixed(4096)
+    let base = match parse(mut p, "http://a/b/c/d;p?q") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // RFC 3986 Section 5.4.1 Normal Examples
+    assert(check_join(base, "g:h", "g:h"))
+    assert(check_join(base, "g", "http://a/b/c/g"))
+    assert(check_join(base, "./g", "http://a/b/c/g"))
+    assert(check_join(base, "g/", "http://a/b/c/g/"))
+    assert(check_join(base, "/g", "http://a/g"))
+    assert(check_join(base, "//g", "http://g"))
+    assert(check_join(base, "?y", "http://a/b/c/d;p?y"))
+    assert(check_join(base, "g?y", "http://a/b/c/g?y"))
+    assert(check_join(base, "#s", "http://a/b/c/d;p?q#s"))
+    assert(check_join(base, "g#s", "http://a/b/c/g#s"))
+    assert(check_join(base, "g?y#s", "http://a/b/c/g?y#s"))
+    assert(check_join(base, ";x", "http://a/b/c/;x"))
+    assert(check_join(base, "g;x", "http://a/b/c/g;x"))
+    assert(check_join(base, "g;x?y#s", "http://a/b/c/g;x?y#s"))
+    assert(check_join(base, "", "http://a/b/c/d;p?q"))
+    assert(check_join(base, ".", "http://a/b/c/"))
+    assert(check_join(base, "./", "http://a/b/c/"))
+    assert(check_join(base, "..", "http://a/b/"))
+    assert(check_join(base, "../", "http://a/b/"))
+    assert(check_join(base, "../g", "http://a/b/g"))
+    assert(check_join(base, "../..", "http://a/"))
+    assert(check_join(base, "../../", "http://a/"))
+    assert(check_join(base, "../../g", "http://a/g"))
+    // RFC 3986 Section 5.4.2 Abnormal Examples
+    assert(check_join(base, "../../../g", "http://a/g"))
+    assert(check_join(base, "../../../../g", "http://a/g"))
+    assert(check_join(base, "/./g", "http://a/g"))
+    assert(check_join(base, "/../g", "http://a/g"))
+    assert(check_join(base, "g.", "http://a/b/c/g."))
+    assert(check_join(base, ".g", "http://a/b/c/.g"))
+    assert(check_join(base, "g..", "http://a/b/c/g.."))
+    assert(check_join(base, "..g", "http://a/b/c/..g"))
+    assert(check_join(base, "./../g", "http://a/b/g"))
+    assert(check_join(base, "./g/.", "http://a/b/c/g/"))
+    assert(check_join(base, "g/./h", "http://a/b/c/g/h"))
+    assert(check_join(base, "g/../h", "http://a/b/c/h"))
+    assert(check_join(base, "g;x=1/./y", "http://a/b/c/g;x=1/y"))
+    assert(check_join(base, "g;x=1/../y", "http://a/b/c/y"))
+    assert(check_join(base, "g?y/./x", "http://a/b/c/g?y/./x"))
+    assert(check_join(base, "g?y/../x", "http://a/b/c/g?y/../x"))
+    assert(check_join(base, "g#s/./x", "http://a/b/c/g#s/./x"))
+    assert(check_join(base, "g#s/../x", "http://a/b/c/g#s/../x"))
+    assert(check_join(base, "http:g", "http:g"))
+}
+
+@test
+fn percent_encoding_and_form_query_vectors() {
+    pool p = StackPool::fixed(8192)
+    let enc = match percent_encode(mut p, "hello world/a~b-c_d.e!猫") {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(enc.eq("hello%20world%2Fa~b-c_d.e%21%E7%8C%AB"))
+    let decoded = match percent_decode(mut p, enc) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(decoded.eq("hello world/a~b-c_d.e!猫"))
+    assert(match percent_decode(mut p, "%") {
+        Err(InvalidPercentEncoding) => true,
+        _ => false,
+    })
+    assert(match percent_decode(mut p, "%2") {
+        Err(InvalidPercentEncoding) => true,
+        _ => false,
+    })
+    assert(match percent_decode(mut p, "%ZZ") {
+        Err(InvalidPercentEncoding) => true,
+        _ => false,
+    })
+    assert(match percent_decode(mut p, "%FF") {
+        Err(InvalidUtf8) => true,
+        _ => false,
+    })
+    // Query pairs & form encoding
+    let pairs = match query_pairs(mut p, "a=hello+world&b=1%262&flag&empty=") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(pairs.len, 4)
+    let p0 = pairs[0]
+    let p1 = pairs[1]
+    let p2 = pairs[2]
+    let p3 = pairs[3]
+    assert(p0.key.eq("a") && p0.value.eq("hello world"))
+    assert(p1.key.eq("b") && p1.value.eq("1&2"))
+    assert(p2.key.eq("flag") && p2.value.eq(""))
+    assert(p3.key.eq("empty") && p3.value.eq(""))
+    assert(match query_get(mut p, "a=hello+world&b=1%262", "b") {
+        Ok(Some(v)) => v.eq("1&2"),
+        _ => false,
+    })
+    assert(match query_get(mut p, "a=hello+world&b=1%262", "missing") {
+        Ok(None) => true,
+        _ => false,
+    })
+    let encoded_form = match form_encode(mut p, pairs) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(encoded_form.eq("a=hello+world&b=1%262&flag=&empty="))
+}
