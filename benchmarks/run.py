@@ -23,6 +23,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable
@@ -44,6 +45,7 @@ COMPUTE_BENCHMARKS = [
 STDLIB_BENCHMARKS = [
     "sort_i64",
     "hashmap_i64",
+    "hashmap_rand_i64",
     "crc32_4mb",
     "sha256_4mb",
     "json_parse",
@@ -101,12 +103,56 @@ def discover_rustc() -> Path | None:
     return Path(found) if found else None
 
 
+_LAUNCHER: Path | None = None
+_LAUNCHER_TRIED = False
+
+
+def ensure_launcher() -> Path | None:
+    """Compile benchmarks/measure_rss.c once per run; None if that is not possible."""
+    global _LAUNCHER, _LAUNCHER_TRIED
+    if _LAUNCHER_TRIED:
+        return _LAUNCHER
+    _LAUNCHER_TRIED = True
+    src = ROOT / "measure_rss.c"
+    exe = OUT / f"measure_rss-{sys.platform}-{platform.machine()}"
+    if exe.exists() and exe.stat().st_mtime >= src.stat().st_mtime:
+        _LAUNCHER = exe
+        return exe
+    cc = next((c for c in (shutil.which(n) for n in ("cc", "clang", "gcc")) if c), None)
+    if cc is None:
+        print("warning: no C compiler found; falling back to Python wait4 for RSS (inflated on Linux)", file=sys.stderr)
+        return None
+    flags = ["-O2"] if sys.platform == "darwin" else ["-O2", "-std=c99", "-D_GNU_SOURCE"]
+    OUT.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run([cc, *flags, "-o", str(exe), str(src)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(f"warning: failed to compile measure_rss.c; falling back to Python wait4 for RSS: {proc.stderr.strip()}", file=sys.stderr)
+        return None
+    _LAUNCHER = exe
+    return exe
+
+
 def run_timed_child(
     cmd: list[str],
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, float, int]:
     """Run a child process and return (returncode, stdout, elapsed_s, maxrss_kib)."""
+    launcher = ensure_launcher()
+    if launcher is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_path = Path(tmp) / "stats"
+            proc = subprocess.run(
+                [str(launcher), str(stats_path), *cmd],
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Command failed ({proc.returncode}): {' '.join(cmd)}\nstderr: {proc.stderr}")
+            rc_s, ns_s, rss_s = stats_path.read_text().split()
+        return int(rc_s), proc.stdout.strip(), int(ns_s) / 1e9, int(rss_s)
     t0 = time.perf_counter()
     proc = subprocess.Popen(
         cmd,
@@ -311,6 +357,7 @@ def main() -> None:
         "clang_version": subprocess.check_output([clang_bin, "--version"], text=True).splitlines()[0],
         "runs": args.runs,
         "warmup": args.warmup,
+        "rss_source": "launcher" if ensure_launcher() else "python-wait4",
     }
     if trout_bin:
         meta["trout_version"] = subprocess.check_output([str(trout_bin), "--version"], text=True).strip()

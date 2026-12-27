@@ -1,0 +1,52 @@
+namespace bench.hashmap_rand_i64
+
+@overflow(wrap)
+priv fn next(mut s: u64) -> (u64, u64) {
+    s = s ^ (s >> 12)
+    s = s ^ (s << 25)
+    s = s ^ (s >> 27)
+    (s, s * 0x2545F4914F6CDD1D)
+}
+
+priv fn key(x: u64) -> i64 {
+    (x >> 1).to_i64()
+}
+
+priv fn run_hashmap(n: u64) -> i64 {
+    let m: Map<i64, i64> = Map.new()
+    let a: u64 = 0x9E3779B97F4A7C15
+    for i in 0..n {
+        let pair = next(mut a)
+        a = pair.0
+        m.insert(key(pair.1), i.to_i64() * 3 + 1)
+    }
+    let replay: u64 = 0x9E3779B97F4A7C15
+    let miss: u64 = 0xD1B54A32D192ED03
+    let acc: i64 = 0
+    for q in 0..200000 {
+        let x: u64 = 0
+        if q % 2 == 0 {
+            let pair = next(mut replay)
+            replay = pair.0
+            x = pair.1
+        } else {
+            let pair = next(mut miss)
+            miss = pair.0
+            x = pair.1
+        }
+        if m.lookup(key(x)) is .Some(v) {
+            acc += v
+        } else {
+            acc += 1
+        }
+    }
+    acc
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: i64 = 0
+    for _r in 0..3 {
+        total += run_hashmap(100000)
+    }
+    std.sys.Stdio.write_out("$total\n")?
+}
