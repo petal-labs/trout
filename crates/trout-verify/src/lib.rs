@@ -1604,31 +1604,44 @@ mod tests {
         }
     }
 
+    /// Verifies `src` and returns the report for `symbol`.
+    fn report_for(src: &str, symbol: &str) -> VerificationReport {
+        let file = parse_source(src).unwrap();
+        verify_workspace(&[file], &[], &VerifierPolicy::default())
+            .into_iter()
+            .find(|r| r.symbol == symbol)
+            .unwrap_or_else(|| panic!("report for {symbol}"))
+    }
+
+    /// Asserts the report is proven and carries the obligation `code`/`kind`, itself proven
+    /// with no certificate.
+    fn assert_cert_less_obligation(report: &VerificationReport, code: &str, kind: &str) {
+        assert!(report.overall.is_proven());
+        assert!(!report.obligations.is_empty(), "expected an obligation");
+        let ob = report
+            .obligations
+            .iter()
+            .find(|o| o.code == code && o.kind == kind)
+            .unwrap_or_else(|| panic!("expected obligation {code} {kind}"));
+        assert!(ob.status.is_proven());
+        assert!(ob.status.cert().is_none());
+    }
+
     #[test]
     fn call_on_infeasible_path_is_proven_without_certificate() {
-        let file = parse_source(
+        let report = report_for(
             "fn spend(n: i64) -> i64 req n > 0 { n - 1 }\n\
              fn skipped() -> i64 { if false { spend(0) } else { 0 } }\n",
-        )
-        .unwrap();
-        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
-        let report = reports
-            .iter()
-            .find(|r| r.symbol == "skipped")
-            .expect("report for skipped");
-        assert!(report.overall.is_proven());
+            "skipped",
+        );
+        assert_cert_less_obligation(&report, "V0101", "call_precondition");
         assert!(report.overall.cert().is_none());
     }
 
     #[test]
     fn constant_postcondition_is_proven_without_certificate() {
-        let file = parse_source("pub fn f() -> bool ens ret == true ens ret { true }\n").unwrap();
-        let reports = verify_workspace(&[file], &[], &VerifierPolicy::default());
-        let report = reports
-            .iter()
-            .find(|r| r.symbol == "f")
-            .expect("report for f");
-        assert!(report.overall.is_proven());
+        let report = report_for("pub fn f() -> bool ens ret == true ens ret { true }\n", "f");
+        assert_cert_less_obligation(&report, "V0104", "postcondition_proven");
         assert!(report.overall.cert().is_none());
     }
 
