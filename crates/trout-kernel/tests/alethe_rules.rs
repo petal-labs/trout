@@ -195,3 +195,81 @@ fn only_the_tier0_rule_set_is_accepted() {
         (step done (cl) :rule resolution :premises (h r))";
     check_alethe_proof(refl, &sig).expect("refl + resolution certificate");
 }
+
+fn removed_form_signature() -> Signature {
+    signature(
+        &[("x", Sort::Int), ("p", Sort::Bool), ("q", Sort::Bool)],
+        &[],
+    )
+}
+
+fn assert_certificate_invalid(cert: &str) {
+    let err = check_alethe_proof(cert, &removed_form_signature())
+        .expect_err("a form the Tier 0 prover never writes must be rejected");
+    assert_eq!(err.reason, trout_kernel::UnknownReason::CertificateInvalid);
+}
+
+#[test]
+fn string_step_arg_is_rejected() {
+    assert_certificate_invalid(
+        r#"(assume a (<= x 0)) (assume b (>= x 1))
+        (step s (cl) :rule la_generic :premises (a b) :args ("w" 1))"#,
+    );
+}
+
+#[test]
+fn clause_form_la_generic_is_rejected() {
+    assert_certificate_invalid("(step s (cl (<= x 0) (> x 0)) :rule la_generic :args (1 1))");
+}
+
+#[test]
+fn la_generic_without_weights_is_rejected() {
+    assert_certificate_invalid(
+        "(assume a (<= x 0)) (assume b (>= x 1))
+        (step s (cl) :rule la_generic :premises (a b))",
+    );
+}
+
+#[test]
+fn la_generic_weight_count_mismatch_is_rejected() {
+    assert_certificate_invalid(
+        "(assume a (<= x 0)) (assume b (>= x 1))
+        (step s (cl) :rule la_generic :premises (a b) :args (1))",
+    );
+}
+
+#[test]
+fn resolution_with_explicit_pivot_is_rejected() {
+    assert_certificate_invalid(
+        "(assume a p) (assume b (not p))
+        (step s (cl) :rule resolution :premises (a b) :args (p true))",
+    );
+}
+
+#[test]
+fn resolution_with_three_premises_is_rejected() {
+    assert_certificate_invalid(
+        "(assume c (cl (not p) q)) (assume a p) (assume b (not q))
+        (step s (cl) :rule resolution :premises (c a b))",
+    );
+}
+
+#[test]
+fn resolution_with_one_premise_is_rejected() {
+    assert_certificate_invalid("(assume a p) (step s (cl p) :rule resolution :premises (a))");
+}
+
+#[test]
+fn tier0_shapes_still_accepted() {
+    let sig = removed_form_signature();
+    for cert in [
+        "(assume h (not (= x x))) (step r (= x x) :rule refl)
+        (step done (cl) :rule resolution :premises (h r))",
+        "(assume a (<= x 0)) (assume b (>= x 1))
+        (step s (cl) :rule la_generic :premises (a b) :args (1 1))",
+        "(assume h1 (not (in_range 0 1 0 5)))
+        (step t1 (cl) :rule bounds_elim :premises (h1) :args (0 1 0 5))",
+    ] {
+        check_alethe_proof(cert, &sig).expect("Tier 0 shape must stay accepted");
+    }
+}

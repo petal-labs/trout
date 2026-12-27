@@ -57,21 +57,7 @@ mod tests {
         "#;
         let checked = check_alethe_proof(cert, &sig()).expect("valid Farkas proof must pass");
         assert_eq!(checked.step_count, 1);
-        assert_eq!(checked.assumption_count, 2);
         assert!(checked.cert_hash.starts_with("sha256:"));
-    }
-
-    #[test]
-    fn checked_certificate_lists_top_level_assumptions() {
-        let cert = r#"
-            (assume h1 (<= x 10))
-            (assume h2 (>= x 11))
-            (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))
-        "#;
-        let checked = check_alethe_proof(cert, &sig()).expect("valid Farkas proof must pass");
-        let expected = parse_sexprs("(<= x 10) (>= x 11)").expect("formulas parse");
-        assert_eq!(checked.assumptions, expected);
-        assert_eq!(checked.assumptions.len(), checked.assumption_count);
     }
 
     #[test]
@@ -130,26 +116,27 @@ mod tests {
     }
 
     #[test]
-    fn alethe_kernel_verifies_clause_form_farkas_with_pivoted_resolution() {
-        // Clause tautology form of `la_generic` with rational weights, closed by
-        // explicit-pivot `resolution`.
-        let clause_form = r#"
+    fn alethe_kernel_verifies_rational_farkas_and_binary_resolution_chain() {
+        // Rational weights on a weighted `la_generic`, then a chain of binary implicit-pivot
+        // resolution steps that derive `(cl)`.
+        let cert = r#"
           (assume a0 (>= p_rem (+ (* n 8) 23)))
           (assume a1 (< p_rem (+ (* n 8) 23)))
-          (step t1 (cl (not (>= p_rem (+ (* n 8) 23))) (not (< p_rem (+ (* n 8) 23)))) :rule la_generic :args ((- (/ 1 2)) (/ 1 2)))
-          (step t2 (cl) :rule resolution :premises (t1 a0 a1) :args ((>= p_rem (+ (* n 8) 23)) false (< p_rem (+ (* n 8) 23)) false))
+          (assume c (cl (not p) q))
+          (assume a p)
+          (assume b (not q))
+          (step t1 (cl) :rule la_generic :premises (a0 a1) :args ((/ 1 2) (/ 1 2)))
+          (step r1 (cl q) :rule resolution :premises (c a))
+          (step t2 (cl) :rule resolution :premises (r1 b))
         "#;
-        let checked =
-            check_alethe_proof(clause_form, &sig()).expect("clause-form proof must verify");
-        assert_eq!(checked.assumption_count, 2);
-        assert_eq!(checked.step_count, 2);
+        let checked = check_alethe_proof(cert, &sig()).expect("weighted proof must verify");
+        assert_eq!(checked.step_count, 3);
 
-        // Invalid rational Farkas weights in clause form MUST be rejected.
+        // Invalid rational Farkas weights MUST be rejected.
         let bad_farkas = r#"
           (assume a0 (<= x 10))
           (assume a1 (>= x 5))
-          (step t1 (cl (not (<= x 10)) (not (>= x 5))) :rule la_generic :args ((/ 1 2) (- (/ 1 2))))
-          (step t2 (cl) :rule resolution :premises (t1 a0 a1))
+          (step t1 (cl) :rule la_generic :premises (a0 a1) :args ((/ 1 2) (- (/ 1 2))))
         "#;
         assert_eq!(
             check_alethe_proof(bad_farkas, &sig()).unwrap_err().reason,

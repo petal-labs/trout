@@ -90,12 +90,12 @@ fn undeclared_symbol_is_rejected() {
     "#;
     assert_invalid(cert, &sig(&[("x", Sort::Int)]), "y");
     // `:args` terms are sort-checked too.
-    let pivot = r#"
-        (assume h1 p)
-        (assume h2 (not p))
-        (step t1 (cl) :rule resolution :premises (h1 h2) :args (q true))
+    let weights = r#"
+        (assume h1 (<= x 10))
+        (assume h2 (>= x 11))
+        (step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 q))
     "#;
-    assert_invalid(pivot, &sig(&[("p", Sort::Bool)]), "q");
+    assert_invalid(weights, &sig(&[("x", Sort::Int)]), "q");
 }
 
 #[test]
