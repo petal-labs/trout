@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 trout-check = { path = "../trout-check" }
+trout-core = { path = "../trout-core" }
 trout-kernel = { path = "../trout-kernel" }
 trout-lir = { path = "../trout-lir" }
 trout-syntax = { path = "../trout-syntax" }

@@ -30,7 +30,7 @@ fn trace(backend: &str, seed: &str, name: &str) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    use trout_kernel::JsonVal;
+    use trout_core::JsonVal;
     let JsonVal::Object(report) =
         trout_lsp::json_rpc::parse_json(std::str::from_utf8(&output.stdout).unwrap()).unwrap()
     else {

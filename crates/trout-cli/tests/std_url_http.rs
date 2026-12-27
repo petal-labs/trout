@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::parse_json;
 
 const CA_PEM: &[u8] = include_bytes!("fixtures/tls/ca.pem");

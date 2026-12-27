@@ -1,5 +1,5 @@
 use std::io::Cursor;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::{json_int, json_obj_get, json_str, read_lsp_message};
 use trout_lsp::run_lsp;
 

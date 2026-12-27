@@ -233,7 +233,7 @@ fn freestanding_runtime_is_resolved_only_when_used() {
     );
     assert!(json_obj_get(cross, "wasm_ld_path").is_some());
     assert!(json_obj_get(cross, "wasm_runners").is_some());
-    let trout_kernel::JsonVal::Array(roots) = json_obj_get(cross, "sysroots").unwrap() else {
+    let trout_core::JsonVal::Array(roots) = json_obj_get(cross, "sysroots").unwrap() else {
         panic!("expected sysroots array")
     };
     assert_eq!(roots.len(), 1);

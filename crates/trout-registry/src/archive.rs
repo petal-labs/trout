@@ -523,7 +523,7 @@ pub fn extract_tar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trout_kernel::sha256_hex;
+    use trout_core::sha256_hex;
 
     const ROOT: &str = "demo-1.0.0";
 

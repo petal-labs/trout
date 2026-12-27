@@ -271,7 +271,7 @@ impl<C: Clock + Send> RegistryConsumer<C> {
             signed.push(name.index_path());
             let record_path = name.release_path(&rel.version);
             let bytes = self.verified(&record_path)?;
-            if trout_kernel::sha256_hex(&bytes) != rel.pin.record_sha256 {
+            if trout_core::sha256_hex(&bytes) != rel.pin.record_sha256 {
                 return Err(RegistryError::new(
                     ErrorKind::Digest,
                     format!(
@@ -593,7 +593,7 @@ fn parse_version(name: &str, text: &str) -> std::result::Result<SemVer, Manifest
 }
 
 fn blob_matches(blob: &Blob, bytes: &[u8]) -> bool {
-    bytes.len() as u64 == blob.size && trout_kernel::sha256_hex(bytes) == blob.sha256
+    bytes.len() as u64 == blob.size && trout_core::sha256_hex(bytes) == blob.sha256
 }
 
 pub(crate) enum ManifestCheck {

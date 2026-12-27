@@ -17,7 +17,7 @@ use trout_check::pkg::RegistryBackend;
 use trout_check::pkg::qualified_pkg_symbol;
 use trout_check::pkg::source::compute_tree_merkle_hash;
 use trout_check::{ResolveOptions, resolve_workspace};
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::{json_bool, json_obj_get, json_str, parse_json};
 use trout_registry::archive::{ArchiveEntry, ArchiveLimits, extract_tar, write_tar};
 use trout_registry::consume::{ConsumeConfig, RegistryConsumer};

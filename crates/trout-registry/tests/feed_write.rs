@@ -1155,11 +1155,11 @@ fn feed_digest_encoding_is_documented() {
     paths.sort();
     for p in paths {
         let bytes = fs::read(env.feed.join(&p)).unwrap();
-        text.push_str(&format!("{p}\n{}\n", trout_kernel::sha256_hex(&bytes)));
+        text.push_str(&format!("{p}\n{}\n", trout_core::sha256_hex(&bytes)));
     }
     assert_eq!(
         feed_digest(&env.feed).unwrap(),
-        format!("sha256:{}", trout_kernel::sha256_hex(text.as_bytes()))
+        format!("sha256:{}", trout_core::sha256_hex(text.as_bytes()))
     );
 }
 

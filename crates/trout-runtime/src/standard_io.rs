@@ -2151,7 +2151,7 @@ impl FileTable {
             format!(
                 "fs.read_dir {:?} {}",
                 bytes.as_ref().ok().map(Vec::len),
-                trout_kernel::sha256_prefixed(bytes.as_deref().unwrap_or_default())
+                trout_core::sha256_prefixed(bytes.as_deref().unwrap_or_default())
             )
         });
         bytes
@@ -2641,7 +2641,7 @@ impl FileTable {
             self.services.record(|| {
                 format!(
                     "fs.temp_create {result} {}",
-                    trout_kernel::sha256_prefixed(buf)
+                    trout_core::sha256_prefixed(buf)
                 )
             });
             return result;
@@ -2653,7 +2653,7 @@ impl FileTable {
             self.services.record(|| {
                 format!(
                     "fs.temp_persist {arg} {result} {}",
-                    trout_kernel::sha256_prefixed(buf)
+                    trout_core::sha256_prefixed(buf)
                 )
             });
             return result;
@@ -2678,7 +2678,7 @@ impl FileTable {
                 Err(e) => io_error_code(e.kind()),
             };
             self.services
-                .record(|| format!("fs.{name} {result} {}", trout_kernel::sha256_prefixed(buf)));
+                .record(|| format!("fs.{name} {result} {}", trout_core::sha256_prefixed(buf)));
             return result;
         }
         if (Op::ChannelNew as i64..=Op::ScopeResume as i64).contains(&op) {
@@ -2780,7 +2780,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.open {create} {result} {}",
-                        trout_kernel::sha256_prefixed(buf)
+                        trout_core::sha256_prefixed(buf)
                     )
                 });
                 return result;
@@ -2793,7 +2793,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.open_with {arg} {result} {}",
-                        trout_kernel::sha256_prefixed(buf)
+                        trout_core::sha256_prefixed(buf)
                     )
                 });
                 return result;
@@ -2804,7 +2804,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.write {arg} {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(buf)
+                        trout_core::sha256_prefixed(buf)
                     )
                 });
                 return match res {
@@ -2821,7 +2821,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.write_at {arg} {offset} {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(buf)
+                        trout_core::sha256_prefixed(buf)
                     )
                 });
                 return match res {
@@ -2866,10 +2866,7 @@ impl FileTable {
                     Err(e) => io_error_code(e.kind()),
                 };
                 self.services.record(|| {
-                    format!(
-                        "fs.open_dir {result} {}",
-                        trout_kernel::sha256_prefixed(buf)
-                    )
+                    format!("fs.open_dir {result} {}", trout_core::sha256_prefixed(buf))
                 });
                 return result;
             }
@@ -3005,7 +3002,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.read {arg} {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
                     )
                 });
                 return match res {
@@ -3022,7 +3019,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.read_at {arg} {offset} {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
                     )
                 });
                 return match res {
@@ -3042,7 +3039,7 @@ impl FileTable {
                         } else {
                             "fs.symlink_metadata"
                         },
-                        trout_kernel::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
                     )
                 });
                 return match res {
@@ -3056,7 +3053,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.file_metadata {arg} {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
                     )
                 });
                 return match res {
@@ -3070,7 +3067,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.read_link {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
                     )
                 });
                 return match res {
@@ -3084,7 +3081,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.canonicalize {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
                     )
                 });
                 return match res {
@@ -3098,7 +3095,7 @@ impl FileTable {
                 self.services.record(|| {
                     format!(
                         "fs.dir_next {arg} {ok_len:?} {}",
-                        trout_kernel::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
                     )
                 });
                 return match res {

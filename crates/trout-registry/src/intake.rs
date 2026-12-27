@@ -22,7 +22,7 @@ use std::path::Path;
 
 use trout_check::manifest::{DependencySource, TroutManifest};
 use trout_check::pkg::semver::SemVer;
-use trout_kernel::sha256_hex;
+use trout_core::sha256_hex;
 
 use crate::encoding::{UnixTime, format_time};
 use crate::error::{ErrorKind, RegistryError, Result, err};

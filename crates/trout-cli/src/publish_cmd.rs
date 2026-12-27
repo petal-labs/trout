@@ -19,7 +19,7 @@ use trout_check::pkg::mvs::RegistryPin;
 use trout_check::pkg::registry::RegistryBackend;
 use trout_check::pkg::semver::SemVer;
 use trout_check::pkg::source::compute_tree_merkle_hash;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::{json_obj_get, json_str, parse_json};
 use trout_registry::ErrorKind;
 use trout_registry::archive::{ArchiveLimits, extract_tar};

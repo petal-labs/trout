@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 
-/// Parses a JSON document into `trout_kernel::JsonVal`.
+/// Parses a JSON document into `trout_core::JsonVal`.
 pub fn parse_json(src: &str) -> Result<JsonVal, String> {
     let mut p = JsonParser {
         bytes: src.as_bytes(),
@@ -31,7 +31,7 @@ fn write_compact(val: &JsonVal, out: &mut String) {
         JsonVal::Null => out.push_str("null"),
         JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         JsonVal::Int(n) => out.push_str(&n.to_string()),
-        JsonVal::Str(s) => trout_kernel::json::write_escaped(out, s),
+        JsonVal::Str(s) => trout_core::json::write_escaped(out, s),
         JsonVal::Array(arr) => {
             out.push('[');
             for (i, it) in arr.iter().enumerate() {
@@ -48,7 +48,7 @@ fn write_compact(val: &JsonVal, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                trout_kernel::json::write_escaped(out, k);
+                trout_core::json::write_escaped(out, k);
                 out.push(':');
                 write_compact(v, out);
             }

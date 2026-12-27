@@ -414,7 +414,7 @@ pub(crate) fn stage_with_limit(pkg_dir: &Path, max_archive_bytes: u64) -> Result
              {max_archive_bytes} bytes (headers and padding included)"
         ));
     }
-    let archive_sha256 = trout_kernel::sha256_hex(&archive);
+    let archive_sha256 = trout_core::sha256_hex(&archive);
 
     let mut dependencies: Vec<Dependency> = manifest
         .dependencies
@@ -596,7 +596,7 @@ mod tests {
         let sb = stage(&b).unwrap();
         assert_eq!(sa.archive_sha256, sb.archive_sha256);
         assert_eq!(sa.archive, sb.archive);
-        assert_eq!(sa.archive_sha256, trout_kernel::sha256_hex(&sa.archive));
+        assert_eq!(sa.archive_sha256, trout_core::sha256_hex(&sa.archive));
         assert_eq!(sa.name, "app");
         assert_eq!(sa.version, "0.1.0");
         fs::remove_dir_all(&a).unwrap();

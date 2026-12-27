@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::{json_bool, json_obj_get, json_str, parse_json};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -231,7 +231,7 @@ fn dry_run_out_dir_is_reproducible() {
     assert!(rb.status.success(), "{}", stderr(&rb));
     let rec_a = fs::read(out_a.join(record)).unwrap();
     assert_eq!(rec_a, fs::read(out_b.join(record)).unwrap());
-    let digest = trout_kernel::sha256_hex(&ta);
+    let digest = trout_core::sha256_hex(&ta);
     assert!(
         String::from_utf8(rec_a).unwrap().contains(&digest),
         "record names the archive digest"
@@ -1893,7 +1893,7 @@ mod admission {
         assert_eq!(verdict_str(&out, "status"), "error");
         assert_eq!(
             verdict_str(&out, "record_sha256"),
-            trout_kernel::sha256_hex(&record)
+            trout_core::sha256_hex(&record)
         );
 
         // A feed without a root cannot be read: not the release's fault either.
@@ -1948,7 +1948,7 @@ mod admission {
         assert_eq!(verdict_str(&out, "version"), "0.1.0");
         assert_eq!(
             verdict_str(&out, "record_sha256"),
-            trout_kernel::sha256_hex(&record)
+            trout_core::sha256_hex(&record)
         );
         let signer = json_obj_get(&json_of(&out), "signer").unwrap().clone();
         assert_eq!(
@@ -2353,7 +2353,7 @@ mod admission {
             assert_eq!(verdict_str(&out, "status"), "admitted");
             assert_eq!(
                 verdict_str(&out, "record_sha256"),
-                trout_kernel::sha256_hex(&record)
+                trout_core::sha256_hex(&record)
             );
         }
 
@@ -2382,10 +2382,10 @@ mod admission {
             .collect();
         assert_eq!(versions, vec!["0.1.0"]);
         let release = client.release("pub-demo", "0.1.0").unwrap();
-        assert_eq!(release.record_sha256, trout_kernel::sha256_hex(&record));
+        assert_eq!(release.record_sha256, trout_core::sha256_hex(&record));
         assert_eq!(release.evidence.identity, workflow_identity(REPO, "v0.1.0"));
         let blob = client.fetch_blob(&release.record.archive).unwrap();
-        assert_eq!(trout_kernel::sha256_hex(&blob), dry_sha);
+        assert_eq!(trout_core::sha256_hex(&blob), dry_sha);
         assert_eq!(blob, fs::read(dist.join("pub-demo-0.1.0.tar")).unwrap());
         fs::remove_dir_all(&s.base).unwrap();
     }
@@ -2991,7 +2991,7 @@ mod admission {
         let archive = write_tar(&root, &entries).unwrap();
         let mut record = ReleaseRecord::parse(record).unwrap();
         record.archive = Blob {
-            sha256: trout_kernel::sha256_hex(&archive),
+            sha256: trout_core::sha256_hex(&archive),
             size: archive.len() as u64,
         };
         (record.to_bytes(), archive)

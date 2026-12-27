@@ -75,7 +75,7 @@ impl DirTransport {
     fn read(&self, file: &Path) -> Result<Fetched> {
         match std::fs::read(file) {
             Ok(bytes) => {
-                let etag = format!("\"{}\"", trout_kernel::sha256_hex(&bytes));
+                let etag = format!("\"{}\"", trout_core::sha256_hex(&bytes));
                 Ok(Fetched::Body {
                     bytes,
                     validators: Validators {
@@ -137,7 +137,7 @@ impl PrivateDir {
         for _ in 0..16 {
             let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let seed = format!("{}-{n}-{nanos}", std::process::id());
-            let tag = &trout_kernel::sha256_hex(seed.as_bytes())[..20];
+            let tag = &trout_core::sha256_hex(seed.as_bytes())[..20];
             let path = base.join(format!("trout-registry-{tag}"));
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]

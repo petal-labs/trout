@@ -1,0 +1,12 @@
+[package]
+name = "trout-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Shared zero-dependency primitives (SHA-256, JSON value). Not part of the
+# trusted computing base: `trout-kernel` must not depend on this crate.
+[dependencies]
+
+[lints]
+workspace = true

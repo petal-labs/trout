@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 
 struct GuideTopic {
     name: &'static str,

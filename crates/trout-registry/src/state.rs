@@ -249,7 +249,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn origin_key(origin: &str) -> String {
-    trout_kernel::sha256_hex(origin.as_bytes())[..16].to_string()
+    trout_core::sha256_hex(origin.as_bytes())[..16].to_string()
 }
 
 impl StateDir {

@@ -7,7 +7,7 @@
 use crate::manifest::ManifestError;
 use crate::pkg::mvs::RegistryPin;
 use std::path::Path;
-use trout_kernel::Sha256;
+use trout_core::Sha256;
 
 pub const LOCKFILE_VERSION: u64 = 2;
 pub const LOCKFILE_RESOLVER: &str = "mvs-v1";

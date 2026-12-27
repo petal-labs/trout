@@ -10,7 +10,8 @@
 
 use crate::layout::TARGET_ARITH_PROFILE;
 use std::collections::{BTreeMap, BTreeSet};
-use trout_kernel::{KERNEL_VERSION, Sha256};
+use trout_core::Sha256;
+use trout_kernel::KERNEL_VERSION;
 use trout_syntax::ast::*;
 use trout_syntax::format_file;
 

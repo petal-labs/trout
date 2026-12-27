@@ -1,14 +1,10 @@
 //! Trout Trusted Computing Base (`trout-kernel`): zero external dependencies, zero `unsafe`.
 
 pub mod alethe;
-pub mod json;
-pub mod sha256;
 pub mod sorts;
 pub mod verdict;
 
 pub use alethe::{CheckedCertificate, KernelError, SExpr, check_alethe_proof, parse_sexprs};
-pub use json::JsonVal;
-pub use sha256::{Sha256, sha256_hex, sha256_prefixed};
 pub use sorts::{FunSort, Signature, Sort};
 pub use verdict::{
     KERNEL_VERSION, ProofCert, ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample,
@@ -28,22 +24,6 @@ mod tests {
             sig.consts.insert(x.into(), Sort::Int);
         }
         sig
-    }
-
-    #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
     }
 
     #[test]

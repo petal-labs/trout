@@ -4,7 +4,7 @@
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 use trout_lsp::json_rpc::{
     json_bool, json_int, json_obj_get, json_str, parse_json, read_lsp_message, read_mcp_message,
 };

@@ -1,4 +1,4 @@
-//! Three-valued verification verdicts, cache keying, and deterministic kernel metadata.
+//! Three-valued verification verdicts and deterministic kernel metadata.
 
 use std::collections::BTreeMap;
 
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn proven_with_certificate_exposes_it() {
-        let s = ProofStatus::proven("sha256:x", ProofTier::Tier0Builtin, "sha256:k");
-        assert_eq!(s.cert().map(|c| c.hash.as_str()), Some("sha256:x"));
+        let s = ProofStatus::proven("cert-x", ProofTier::Tier0Builtin, "key-k");
+        assert_eq!(s.cert().map(|c| c.hash.as_str()), Some("cert-x"));
     }
 }

@@ -435,10 +435,10 @@ fn digest_of(docs: &BTreeMap<String, Vec<u8>>) -> String {
     for (path, bytes) in docs {
         text.extend_from_slice(path.as_bytes());
         text.push(b'\n');
-        text.extend_from_slice(trout_kernel::sha256_hex(bytes).as_bytes());
+        text.extend_from_slice(trout_core::sha256_hex(bytes).as_bytes());
         text.push(b'\n');
     }
-    format!("sha256:{}", trout_kernel::sha256_hex(&text))
+    format!("sha256:{}", trout_core::sha256_hex(&text))
 }
 
 /// The feed digest: [`digest_of`] over `registry.json` and every version list under
@@ -811,7 +811,7 @@ fn apply_hooked(
                 let idx = idx.as_mut().expect("set above");
                 idx.versions.push(crate::model::VersionEntry {
                     version: version.clone(),
-                    record_sha256: trout_kernel::sha256_hex(&candidate.record),
+                    record_sha256: trout_core::sha256_hex(&candidate.record),
                     yanked: false,
                     yank_reason: None,
                 });
@@ -1282,7 +1282,7 @@ fn verify_staged(
                 let rel = format!("blobs/{}", blob_rel_path(&archive.sha256));
                 let bytes = require_feed_file(tree, &rel)?;
                 if bytes.len() as u64 != archive.size
-                    || trout_kernel::sha256_hex(&bytes) != archive.sha256
+                    || trout_core::sha256_hex(&bytes) != archive.sha256
                 {
                     return staged_check(format!("`{rel}` (routed to `{url}`) does not match"));
                 }

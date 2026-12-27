@@ -310,7 +310,7 @@ fn rejects_revoked_release() {
     let mut f = Fixture::new();
     let reg = registration("trout-new", REPO, t("2026-05-15T00:00:00Z"));
     let c = candidate(&mut f, "trout-new", "0.1.0", REPO);
-    let sha = trout_kernel::sha256_hex(&c.record);
+    let sha = trout_core::sha256_hex(&c.record);
     f.revoke("trout-new", "0.1.0", &sha, "malware");
     let e = admit_signed(&f.root, None, Some(&reg), &c, t(NOW)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Revoked, "{e}");

@@ -12,6 +12,7 @@ path = "src/main.rs"
 trout-check = { path = "../trout-check" }
 trout-cranelift = { path = "../trout-cranelift" }
 trout-db = { path = "../trout-db" }
+trout-core = { path = "../trout-core" }
 trout-kernel = { path = "../trout-kernel" }
 trout-lir = { path = "../trout-lir" }
 trout-llvm = { path = "../trout-llvm" }

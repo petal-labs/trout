@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use trout_kernel::JsonVal;
+use trout_core::JsonVal;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

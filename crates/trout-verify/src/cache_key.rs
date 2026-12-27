@@ -1,4 +1,7 @@
-use trout_kernel::{KERNEL_VERSION, Sha256};
+//! Content-addressed proof cache key computation.
+
+use trout_core::Sha256;
+use trout_kernel::KERNEL_VERSION;
 
 /// Deterministic content-addressed proof cache key (Spec v0.1 §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -220,7 +220,7 @@ impl Services {
                 format!(
                     "rand.fill {} {}",
                     buf.len(),
-                    trout_kernel::sha256_prefixed(buf)
+                    trout_core::sha256_prefixed(buf)
                 )
             });
         } else {
@@ -316,7 +316,7 @@ impl Services {
             self.record(|| {
                 format!(
                     "net.input {op:?} {arg} {}",
-                    trout_kernel::sha256_prefixed(buf)
+                    trout_core::sha256_prefixed(buf)
                 )
             });
         }
@@ -485,7 +485,7 @@ impl Services {
             self.record(|| {
                 format!(
                     "net.recv {arg} {result} {}",
-                    trout_kernel::sha256_prefixed(&buf[..result as usize])
+                    trout_core::sha256_prefixed(&buf[..result as usize])
                 )
             });
         }

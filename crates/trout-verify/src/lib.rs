@@ -10,9 +10,10 @@ pub mod vc_gen;
 use crate::cache_key::{ProofCacheKeyInput, compute_proof_cache_key};
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
+use trout_core::sha256_prefixed;
 use trout_kernel::{
     CheckedCertificate, FunSort, ProofStatus, ProofTier, Signature, Sort, UnknownReason,
-    ValidatedCounterexample, check_alethe_proof, sha256_prefixed,
+    ValidatedCounterexample, check_alethe_proof,
 };
 use trout_lir::{ExecContext, RuntimeTrap, StackPoolRuntime, Val};
 use trout_syntax::ast::*;

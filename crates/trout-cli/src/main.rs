@@ -25,9 +25,10 @@ use trout_check::{
     CheckOptions, ResolveOptions, TargetProfile, compute_spec_lock, resolve_project_with_options,
     verify_against_baseline,
 };
+use trout_core::{JsonVal, sha256_prefixed};
 use trout_cranelift::{compile_mir_to_object, compile_mir_to_object_for_target};
 use trout_db::TroutDb;
-use trout_kernel::{JsonVal, ProofStatus, sha256_prefixed};
+use trout_kernel::ProofStatus;
 use trout_llvm::{
     LtoMode, NativeEntry, compile_mir_to_o3_object,
     compile_mir_to_object_for_target as compile_llvm_for_target, emit_llvm_ir_for_target,
