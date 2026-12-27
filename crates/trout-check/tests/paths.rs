@@ -62,7 +62,11 @@ fn manifest_resolves_portable_entry_separators_and_canonical_module_identity() {
 #[test]
 fn target_layouts_keep_the_frozen_lp64_policy_and_reserve_windows() {
     use trout_check::{TARGET_ARITH_PROFILE, TargetProfile, layout::primitive_layout_for_target};
-    for profile in [TargetProfile::LINUX_X64, TargetProfile::MACOS_ARM64] {
+    for profile in [
+        TargetProfile::LINUX_X64,
+        TargetProfile::LINUX_ARM64,
+        TargetProfile::MACOS_ARM64,
+    ] {
         assert!(!profile.is_wasm());
         assert!(!profile.is_wasi());
         assert!(!profile.is_freestanding_wasm());

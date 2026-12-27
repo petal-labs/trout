@@ -88,6 +88,17 @@ fn rust_wasm_lld() -> Option<PathBuf> {
     lld.is_file().then_some(lld)
 }
 
+/// Debian-style multiarch library directory name for a Linux target.
+fn linux_multiarch(target: TargetProfile) -> Option<&'static str> {
+    if target == TargetProfile::LINUX_X64 {
+        Some("x86_64-linux-gnu")
+    } else if target == TargetProfile::LINUX_ARM64 {
+        Some("aarch64-linux-gnu")
+    } else {
+        None
+    }
+}
+
 fn section_compile_args_for_target(target: TargetProfile) -> &'static [&'static str] {
     if target != TargetProfile::MACOS_ARM64 {
         &["-ffunction-sections", "-fdata-sections"]
@@ -138,7 +149,7 @@ pub fn compile_entry_object_for_target(
 
     let mut cmd = Command::new(clang_binary());
     cmd.args(["-target", target.triple, "-ffreestanding"]);
-    if target == TargetProfile::LINUX_X64 {
+    if target.is_linux() {
         cmd.arg("-fPIC");
     }
     cmd.args(section_compile_args_for_target(target));
@@ -373,12 +384,12 @@ pub fn link_native_for_target(
                 if gcc_root.join("lib/gcc").is_dir() {
                     cmd.arg(format!("--gcc-toolchain={}", gcc_root.display()));
                 }
-                for rel in [
-                    "usr/lib/x86_64-linux-gnu",
-                    "lib/x86_64-linux-gnu",
-                    "usr/lib",
-                    "lib",
-                ] {
+                let multiarch = linux_multiarch(target);
+                let libdirs = multiarch
+                    .into_iter()
+                    .flat_map(|ma| [format!("usr/lib/{ma}"), format!("lib/{ma}")])
+                    .chain(["usr/lib".to_string(), "lib".to_string()]);
+                for rel in libdirs {
                     let cand = sysroot.join(rel);
                     if cand.is_dir() {
                         cmd.arg("-L").arg(cand);
@@ -413,7 +424,7 @@ pub fn link_native_for_target(
     let lowered = work.join("lowered.o");
     let mut lower_cmd = Command::new(&cc);
     lower_cmd.args(["-O3", "-target", target.triple]);
-    if target == TargetProfile::LINUX_X64 {
+    if target.is_linux() {
         lower_cmd.arg("-fPIC");
     }
     lower_cmd.args(section_compile_args_for_target(target));
@@ -522,6 +533,14 @@ mod tests {
             &["-Wl,-dead_strip"]
         );
         assert!(section_compile_args_for_target(TargetProfile::MACOS_ARM64).is_empty());
+        assert_eq!(
+            dead_strip_linker_args_for_target(TargetProfile::LINUX_ARM64),
+            &["-Wl,--gc-sections"]
+        );
+        assert_eq!(
+            section_compile_args_for_target(TargetProfile::LINUX_ARM64),
+            &["-ffunction-sections", "-fdata-sections"]
+        );
         for target in [TargetProfile::WASM32_UNKNOWN, TargetProfile::WASM32_WASIP1] {
             assert_eq!(
                 dead_strip_linker_args_for_target(target),
@@ -545,13 +564,14 @@ mod tests {
 
         for (target, linker_name, expected_flag) in [
             (TargetProfile::LINUX_X64, "ld.lld", "--gc-sections"),
+            (TargetProfile::LINUX_ARM64, "ld.lld", "--gc-sections"),
             (TargetProfile::MACOS_ARM64, "ld64.lld", "-dead_strip"),
         ] {
             let case_dir = work.join(target.triple);
             fs::create_dir_all(&case_dir).unwrap();
             let entry_obj =
                 compile_entry_object_for_target(entry_c, false, target, &case_dir).unwrap();
-            if target == TargetProfile::LINUX_X64 {
+            if target.is_linux() {
                 assert!(
                     entry_obj
                         .windows(b".text.main".len())
@@ -607,5 +627,19 @@ mod tests {
                 target.triple
             );
         }
+    }
+
+    #[test]
+    fn linux_multiarch_names_the_gnu_library_directory() {
+        assert_eq!(
+            linux_multiarch(TargetProfile::LINUX_X64),
+            Some("x86_64-linux-gnu")
+        );
+        assert_eq!(
+            linux_multiarch(TargetProfile::LINUX_ARM64),
+            Some("aarch64-linux-gnu")
+        );
+        assert_eq!(linux_multiarch(TargetProfile::MACOS_ARM64), None);
+        assert_eq!(linux_multiarch(TargetProfile::WASM32_WASIP1), None);
     }
 }

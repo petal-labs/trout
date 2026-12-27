@@ -36,6 +36,11 @@ impl TargetProfile {
         executable_extension: "",
         arithmetic: TARGET_ARITH_PROFILE,
     });
+    pub const LINUX_ARM64: Self = Self(&TargetLayout {
+        triple: "aarch64-unknown-linux-gnu",
+        llvm_datalayout: "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+        ..*Self::LINUX_X64.0
+    });
     pub const MACOS_ARM64: Self = Self(&TargetLayout {
         triple: "aarch64-apple-darwin",
         llvm_datalayout: "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32",
@@ -65,6 +70,7 @@ impl TargetProfile {
     pub fn for_triple(triple: &str) -> Result<Self, String> {
         let supported = [
             Self::LINUX_X64,
+            Self::LINUX_ARM64,
             Self::MACOS_ARM64,
             Self::WASM32_WASIP1,
             Self::WASM32_UNKNOWN,
@@ -90,11 +96,80 @@ impl TargetProfile {
         self == Self::WASM32_UNKNOWN
     }
 
+    pub fn is_linux(self) -> bool {
+        self == Self::LINUX_X64 || self == Self::LINUX_ARM64
+    }
+
     pub fn host() -> Result<Self, String> {
-        match (std::env::consts::ARCH, std::env::consts::OS) {
-            ("x86_64", "linux") if cfg!(target_env = "gnu") => Ok(Self::LINUX_X64),
+        Self::host_for(
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            cfg!(target_env = "gnu"),
+        )
+    }
+
+    fn host_for(arch: &str, os: &str, gnu: bool) -> Result<Self, String> {
+        match (arch, os) {
+            ("x86_64", "linux") if gnu => Ok(Self::LINUX_X64),
+            ("aarch64", "linux") if gnu => Ok(Self::LINUX_ARM64),
             ("aarch64", "macos") => Ok(Self::MACOS_ARM64),
             (arch, os) => Err(format!("unsupported native host `{arch}-{os}`")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_arm64_triple_resolves() {
+        assert_eq!(
+            TargetProfile::for_triple("aarch64-unknown-linux-gnu"),
+            Ok(TargetProfile::LINUX_ARM64)
+        );
+    }
+
+    #[test]
+    fn host_mapping_covers_supported_native_hosts() {
+        assert_eq!(
+            TargetProfile::host_for("aarch64", "linux", true),
+            Ok(TargetProfile::LINUX_ARM64)
+        );
+        assert_eq!(
+            TargetProfile::host_for("x86_64", "linux", true),
+            Ok(TargetProfile::LINUX_X64)
+        );
+        assert_eq!(
+            TargetProfile::host_for("aarch64", "macos", false),
+            Ok(TargetProfile::MACOS_ARM64)
+        );
+    }
+
+    #[test]
+    fn unsupported_host_message_is_unchanged() {
+        let err = TargetProfile::host_for("riscv64", "linux", true).unwrap_err();
+        assert!(
+            err.contains("unsupported native host `riscv64-linux`"),
+            "{err}"
+        );
+        assert!(TargetProfile::host_for("aarch64", "linux", false).is_err());
+    }
+
+    #[test]
+    fn linux_arm64_shares_the_lp64_arithmetic_profile() {
+        let (a, m) = (TargetProfile::LINUX_ARM64, TargetProfile::MACOS_ARM64);
+        assert_eq!(a.pointer, m.pointer);
+        assert_eq!(a.stack_align, m.stack_align);
+        assert_eq!(a.arithmetic, m.arithmetic);
+    }
+
+    #[test]
+    fn is_linux_only_for_linux_profiles() {
+        assert!(TargetProfile::LINUX_X64.is_linux());
+        assert!(TargetProfile::LINUX_ARM64.is_linux());
+        assert!(!TargetProfile::MACOS_ARM64.is_linux());
+        assert!(!TargetProfile::WASM32_WASIP1.is_linux());
+        assert!(!TargetProfile::WASM32_UNKNOWN.is_linux());
     }
 }

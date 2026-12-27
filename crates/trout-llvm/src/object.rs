@@ -41,7 +41,7 @@ pub fn compile_mir_to_object_for_target(
 
     let mut clang = Command::new(super::clang_binary());
     clang.args(["-O3", "-target", target.triple]);
-    if target == TargetProfile::LINUX_X64 {
+    if target.is_linux() {
         clang.arg("-fPIC");
     }
     if target.is_wasi() {
