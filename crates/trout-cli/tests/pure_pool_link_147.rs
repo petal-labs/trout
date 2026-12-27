@@ -14,6 +14,10 @@ fn repo_root() -> PathBuf {
 #[test]
 fn pure_pool_binary_links_no_io_runtime() {
     if Command::new("nm").arg("--version").output().is_err() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "nm is required in CI to check the linked symbols"
+        );
         eprintln!("skipping: nm is not installed");
         return;
     }
