@@ -17,10 +17,8 @@ fn verify_tier0_only(src: &str) -> Vec<VerificationReport> {
 /// Checks the proven verdict of one report without naming symbols.
 ///
 /// Every verdict and obligation must be proven, and every certificate that is present must be
-/// a Tier 0 one with a `sha256:` hash. A certificate-less verdict is allowed only where the
-/// verifier discharged the work by simplification alone: the overall verdict is the first
-/// obligation's status when obligations exist, so it has no certificate only when the first
-/// obligation has none (or there are no obligations).
+/// a Tier 0 one with a `sha256:` hash. The overall verdict carries a certificate exactly when
+/// there are obligations and every one of them carries one.
 fn assert_proven_tier0(rep: &VerificationReport) {
     assert!(
         rep.overall.is_proven(),
@@ -53,15 +51,15 @@ fn assert_proven_tier0(rep: &VerificationReport) {
         );
         check_cert(&ob.status, "obligation");
     }
-    if rep.overall.cert().is_none() {
-        assert!(
-            rep.obligations
-                .first()
-                .is_none_or(|first| first.status.cert().is_none()),
-            "`{}` has no overall certificate but its first obligation has one",
-            rep.symbol
-        );
-    }
+    // The report carries a certificate exactly when every obligation does.
+    let all_certified =
+        !rep.obligations.is_empty() && rep.obligations.iter().all(|o| o.status.cert().is_some());
+    assert_eq!(
+        rep.overall.cert().is_some(),
+        all_certified,
+        "certificate presence of `{}` disagrees with its obligations",
+        rep.symbol
+    );
 }
 
 #[test]

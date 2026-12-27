@@ -798,10 +798,13 @@ fn verify_fn(
         .find(|o| matches!(o.status, ProofStatus::Unknown { .. }))
     {
         unk.status.clone()
+    } else if obligations.iter().any(|o| o.status.cert().is_none()) {
+        // Every obligation is proven, but at least one carries no certificate (discharged by
+        // simplification alone, or there are none): the report claims no certificate either.
+        ProofStatus::proven_without_certificate()
     } else if let Some(first) = obligations.first() {
         first.status.clone()
     } else {
-        // No obligations: nothing was proved, so there is no certificate to attach.
         ProofStatus::proven_without_certificate()
     };
 
@@ -1627,6 +1630,8 @@ mod tests {
         assert!(ob.status.cert().is_none());
     }
 
+    /// Covers both fallbacks on an infeasible path: the `call_precondition` obligation is the
+    /// `call_req` site, and the `arithmetic_range` obligation is the `empty-disjunction` site.
     #[test]
     fn call_on_infeasible_path_is_proven_without_certificate() {
         let report = report_for(
@@ -1635,6 +1640,7 @@ mod tests {
             "skipped",
         );
         assert_cert_less_obligation(&report, "V0101", "call_precondition");
+        assert_cert_less_obligation(&report, "V0104", "arithmetic_range");
         assert!(report.overall.cert().is_none());
     }
 
@@ -1643,6 +1649,39 @@ mod tests {
         let report = report_for("pub fn f() -> bool ens ret == true ens ret { true }\n", "f");
         assert_cert_less_obligation(&report, "V0104", "postcondition_proven");
         assert!(report.overall.cert().is_none());
+        let ob = report
+            .obligations
+            .iter()
+            .find(|o| o.kind == "postcondition_proven")
+            .unwrap();
+        assert!(!ob.message.contains("Farkas"));
+        assert!(ob.message.contains("no certificate was produced"));
+    }
+
+    #[test]
+    fn report_without_certificate_when_any_obligation_is_cert_less() {
+        let report = report_for(
+            "fn spend(n: i64) -> i64 req n > 0 { n - 1 }\n\
+             fn g(a: i64) -> i64 req a >= 1 && a <= 100 { let x = a - 1\n\
+             if false { spend(0) } else { x } }\n",
+            "g",
+        );
+        assert!(report.overall.is_proven());
+        assert!(report.obligations.iter().any(|o| o.status.cert().is_none()));
+        assert!(report.obligations.iter().any(|o| o.status.cert().is_some()));
+        assert!(report.overall.cert().is_none());
+    }
+
+    #[test]
+    fn fully_certified_report_keeps_a_certificate() {
+        let report = report_for(
+            "fn nonneg(x: i64) -> i64 req true ens ret >= 0 { if x < 0 { -x } else { x } }\n",
+            "nonneg",
+        );
+        assert!(report.overall.is_proven());
+        assert!(!report.obligations.is_empty());
+        assert!(report.obligations.iter().all(|o| o.status.cert().is_some()));
+        assert!(report.overall.cert().is_some());
     }
 
     #[test]

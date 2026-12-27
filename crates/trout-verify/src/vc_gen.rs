@@ -3002,11 +3002,18 @@ pub(crate) fn verify_general_fn_with_callees(
     obligations.push(ObligationResult {
         code: "V0104",
         kind: "postcondition_proven",
-        message: format!(
-            "All {} postcondition clause(s) ({} path VC(s)) for `{qname}` proved via exact Farkas certificates checked by trout-kernel.",
-            ens_clauses.len(),
-            ctx.proven_count
-        ),
+        message: if st.cert().is_some() {
+            format!(
+                "All {} postcondition clause(s) ({} path VC(s)) for `{qname}` proved via exact Farkas certificates checked by trout-kernel.",
+                ens_clauses.len(),
+                ctx.proven_count
+            )
+        } else {
+            format!(
+                "All {} postcondition clause(s) for `{qname}` discharged by simplification; no certificate was produced.",
+                ens_clauses.len()
+            )
+        },
         span: impl_decl.sig.span,
         contract_span: Some(ens_clauses[0].span),
         status: st,
