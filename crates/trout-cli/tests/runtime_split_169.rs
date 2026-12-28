@@ -224,7 +224,7 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.tr"))
 }
 
-/// The families a program without TLS, compression, signatures or password hashing must not
+/// The families a program without TLS, compression, AEAD, signatures or password hashing must not
 /// link. On Linux this is the full list, with aws-lc checked by size.
 #[cfg(target_os = "linux")]
 const FORBIDDEN: &[&str] = &[
@@ -239,10 +239,12 @@ const FORBIDDEN: &[&str] = &[
     "curve25519",
     "argon2",
     "chacha20",
+    "aes_gcm",
 ];
 
 /// On macOS, ld64 loads every archive member that a loaded member names, even from dead code,
-/// so aws-lc's static constructors and assembly objects stay in every program; see the #169
+/// so aws-lc's static constructors and assembly objects stay in every program that loads the
+/// runtime members naming them, which is any program that calls a host-op pair; see the #169
 /// follow-up, #216: "macOS ld64 keeps aws-lc via dead-atom member loading". The Rust crates are
 /// still checked, and the aws-lc residue is printed instead of asserted.
 #[cfg(target_os = "macos")]
@@ -325,6 +327,9 @@ fn sha256_program_links_no_tls_compression_or_pq() {
             .any(|s| s.name.ends_with("trout_rt_crypto_hash_input")),
         "sha256_rt_4mb must call the CryptoHash entry point"
     );
+    // A hash-only program must not reach AEAD, signature or password-hashing code either, so
+    // it gets the full list; the explicit five also apply on OSes without a list.
+    linked.assert_absent(FORBIDDEN);
     linked.assert_absent(&["brotli", "ruzstd", "ml_dsa", "rustls", "webpki"]);
     assert_aws_lc(&linked);
 }

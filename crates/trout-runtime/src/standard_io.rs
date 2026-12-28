@@ -102,20 +102,22 @@ struct VirtualFs {
 type Handles = BTreeMap<i64, (usize, OpenFile)>;
 type DirHandles = BTreeMap<i64, (usize, OpenDir)>;
 
-/// Whether `a == b`, in time that depends only on the lengths. As in `subtle`, the folded
-/// difference passes through an `#[inline(never)]` optimization barrier before the one
-/// branch, so the compiler cannot turn the loop into an early exit. Core keeps its own copy
-/// because `subtle`'s shared `black_box::<u8>` instance would link curve25519-dalek's code.
+/// Whether `a == b`, in time that depends only on the lengths. Serves the Core `ct_eq_word`
+/// op and the CryptoHash `secret_eq` op. As in `subtle`'s slice compare, each byte's
+/// difference passes through `std::hint::black_box` before it is folded in, so the compiler
+/// must compute every byte's difference and cannot stop the loop at the first one that
+/// differs. The only branches are on the public lengths and on the final result.
+/// Core keeps its own copy because `subtle`'s shared `black_box::<u8>` instance would link
+/// curve25519-dalek's code.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    #[inline(never)]
-    fn barrier(x: u8) -> u8 {
-        std::hint::black_box(x)
-    }
     if a.len() != b.len() {
         return false;
     }
-    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
-    barrier(diff) == 0
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    diff == 0
 }
 
 fn last_owned<T>(handles: &BTreeMap<i64, (usize, T)>, start: usize, extent: usize) -> Option<i64> {
