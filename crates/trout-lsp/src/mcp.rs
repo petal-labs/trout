@@ -864,6 +864,7 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                 db.policy.rlimit = rl as u64;
             }
             let files = db.files();
+            let spans = db.symbol_span_index();
             let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
             let summary = VerificationSummary::from_reports(&reports);
             let verified = reports.iter().all(|r| r.overall.is_proven());
@@ -889,11 +890,25 @@ fn dispatch_tool(name: &str, args: Option<&JsonVal>) -> Result<JsonVal, String> 
                             r.obligations
                                 .iter()
                                 .map(|ob| {
+                                    let loc = spans.resolve_obligation(
+                                        &r.package,
+                                        &r.symbol,
+                                        ob.kind,
+                                        ob.span,
+                                        r.spec_gap.as_deref(),
+                                    );
+                                    let mut sp = BTreeMap::new();
+                                    sp.insert("start".into(), JsonVal::Int(loc.start as i128));
+                                    sp.insert("end".into(), JsonVal::Int(loc.end as i128));
                                     let mut m = BTreeMap::new();
                                     m.insert("code".into(), JsonVal::Str(ob.code.into()));
                                     m.insert("kind".into(), JsonVal::Str(ob.kind.into()));
                                     m.insert("status".into(), JsonVal::Str(ob.status.tag().into()));
                                     m.insert("message".into(), JsonVal::Str(ob.message.clone()));
+                                    m.insert("file".into(), JsonVal::Str(loc.file));
+                                    m.insert("line".into(), JsonVal::Int(loc.line as i128));
+                                    m.insert("column".into(), JsonVal::Int(loc.column as i128));
+                                    m.insert("span".into(), JsonVal::Object(sp));
                                     JsonVal::Object(m)
                                 })
                                 .collect(),

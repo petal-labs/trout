@@ -139,8 +139,18 @@ class CliContracts(unittest.TestCase):
             with self.subTest(code=code):
                 report = invoke("verify", *args, status=1)
                 self.assertFalse(report["verified"])
-                self.assertIn(code, {o["code"] for r in report["reports"] for o in r["obligations"]
-                                     if o["status"] in ("unknown", "refuted")})
+                failed = [
+                    o
+                    for r in report["reports"]
+                    for o in r["obligations"]
+                    if o["status"] in ("unknown", "refuted")
+                ]
+                self.assertIn(code, {o["code"] for o in failed})
+                for ob in failed:
+                    self.assertTrue(ob["file"], f"expected file on obligation {ob}")
+                    self.assertGreaterEqual(ob["line"], 1, f"expected 1-based line on {ob}")
+                    self.assertGreaterEqual(ob["column"], 1, f"expected 1-based column on {ob}")
+                    self.assertLessEqual(ob["span"]["start"], ob["span"]["end"])
         diag = invoke("verify", self.taint, status=1)["check_diagnostics"]
         self.assertEqual({d["code"] for d in diag}, {"V0301", "V0302"})
 

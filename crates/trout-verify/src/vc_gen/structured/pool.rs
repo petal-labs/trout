@@ -30,11 +30,16 @@ pub(super) fn layout(items: &[BracketItem], len: &LinExpr) -> Option<LinExpr> {
 }
 
 /// A layout cannot represent a negative length or overflow the byte count.
-pub(super) fn valid_layout(items: &[BracketItem], bytes: &LinExpr) -> Option<Formula> {
+pub(super) fn valid_layout(
+    items: &[BracketItem],
+    bytes: &LinExpr,
+    max_clauses: usize,
+) -> Option<Formula> {
     let base = layout(items, &LinExpr::from_const(0))?;
     dnf_and(
         &le(&base, bytes)?,
         &le(bytes, &LinExpr::from_const(u64::MAX.into()))?,
+        max_clauses,
     )
 }
 
@@ -88,9 +93,14 @@ impl Engine<'_> {
         len: &LinExpr,
         span: Span,
     ) -> Option<()> {
+        let max_dnf = self.budget.max_dnf_clauses;
         let available = s.pools.get(pool)?;
         let needed = layout(items, len)?;
-        let goal = dnf_and(&valid_layout(items, &needed)?, &le(&needed, available)?)?;
+        let goal = dnf_and(
+            &valid_layout(items, &needed, max_dnf)?,
+            &le(&needed, available)?,
+            max_dnf,
+        )?;
         self.prove(s, &goal, "pool_capacity", span)?;
         let ob = self.obligations.last_mut()?;
         if ob.status.is_proven() {
@@ -151,7 +161,7 @@ impl Engine<'_> {
             };
         }
         let remaining = available.sub(&needed)?;
-        assume(s, &goal)?;
+        self.assume_guarded(s, &goal, span)?;
         s.pools.insert(pool.into(), remaining);
         Some(())
     }

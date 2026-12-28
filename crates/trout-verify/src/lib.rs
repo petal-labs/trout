@@ -441,6 +441,7 @@ pub fn verify_workspace(
                                     "spec_signature_missing",
                                     format!("spec `{sp_name}` is in the spec lock but declares no signature for `{qname}`"),
                                     package,
+                                    decl.sig.span,
                                 ));
                                 continue;
                             }
@@ -475,6 +476,7 @@ pub fn verify_workspace(
             "spec_member_missing",
             gap.detail,
             &gap.package,
+            gap.span,
         )
     }));
 
@@ -490,6 +492,8 @@ pub struct SpecGap {
     pub detail: String,
     /// The package of the impl that omits the function (of the spec when no non-test impl exists).
     pub package: String,
+    /// Source span of the missing spec function declaration.
+    pub span: Span,
 }
 
 /// Every spec function that a non-test impl does not implement: one that an impl of its
@@ -500,7 +504,7 @@ pub struct SpecGap {
 /// symbol is reported once. Used by the verifier and by every cached verification path,
 /// so a warm cache can never hide a gap.
 pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
-    let mut spec_fns: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut spec_fns: BTreeMap<String, Vec<(String, Span)>> = BTreeMap::new();
     let mut spec_package: BTreeMap<String, String> = BTreeMap::new();
     for (file, item) in files
         .iter()
@@ -515,7 +519,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                     spec_fns
                         .entry(sp.path.display_str())
                         .or_default()
-                        .push(sig.name.clone());
+                        .push((sig.name.clone(), sig.span));
                 }
             }
         }
@@ -542,7 +546,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                 _ => None,
             })
             .collect();
-        for name in spec_fns.get(&spec).into_iter().flatten() {
+        for (name, sig_span) in spec_fns.get(&spec).into_iter().flatten() {
             let symbol = trout_check::callable_keys::member_symbol(imp, name);
             if !members.contains(&name.as_str()) && reported.insert(symbol.clone()) {
                 gaps.push(SpecGap {
@@ -552,6 +556,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                         "spec `{spec}` declares `{name}`, but this impl of it does not implement it"
                     ),
                     package: file.package_id.clone().unwrap_or_default(),
+                    span: *sig_span,
                 });
             }
         }
@@ -569,7 +574,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
         })
         .collect();
     for (spec, names) in spec_fns.iter().filter(|(s, _)| impl_specs.contains(*s)) {
-        for name in names {
+        for (name, sig_span) in names {
             let symbol = format!("{spec}::{name}");
             if !implemented.contains(&(spec.clone(), name.clone()))
                 && reported.insert(symbol.clone())
@@ -581,6 +586,7 @@ pub fn spec_gaps(files: &[SourceFile]) -> Vec<SpecGap> {
                         "spec `{spec}` declares `{name}`, but no non-test impl implements it"
                     ),
                     package: spec_package.get(spec).cloned().unwrap_or_default(),
+                    span: *sig_span,
                 });
             }
         }
@@ -598,6 +604,7 @@ fn spec_gap_report(
     kind: &'static str,
     detail: String,
     package: &str,
+    span: Span,
 ) -> VerificationReport {
     let status = ProofStatus::Unknown {
         reason: UnknownReason::UnsupportedTheory,
@@ -610,7 +617,7 @@ fn spec_gap_report(
             code: "V0403",
             kind,
             message: format!("Verification inconclusive for `{qname}`: {detail}."),
-            span: Span::default(),
+            span,
             contract_span: None,
             status: status.clone(),
         }],
@@ -733,7 +740,7 @@ fn verify_fn(
             package: String::new(),
         };
     }
-    if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig) {
+    if let Some((detail, sp)) = vc_gen::check_relational_vacuity_for_sig(spec_sig, policy) {
         let mut ce_in = BTreeMap::new();
         ce_in.insert("precondition".into(), "relational".into());
         let mut obs = BTreeMap::new();
@@ -1105,7 +1112,9 @@ fn check_postcondition_obligations(
             policy,
             specialized,
         ) {
-            let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+            let structured_unsupported = obs
+                .iter()
+                .any(|o| matches!(o.kind, "unsupported_obligation" | "solver_budget_exhausted"))
                 && !obs
                     .iter()
                     .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
@@ -1330,7 +1339,9 @@ fn check_postcondition_obligations(
         qname, spec_sig, impl_decl, callees, spec_hash, policy, false,
     );
     if let Some(obs) = &structured_obs {
-        let structured_unsupported = obs.iter().any(|o| o.kind == "unsupported_obligation")
+        let structured_unsupported = obs
+            .iter()
+            .any(|o| matches!(o.kind, "unsupported_obligation" | "solver_budget_exhausted"))
             && !obs
                 .iter()
                 .any(|o| matches!(o.status, ProofStatus::Refuted { .. }));
@@ -1356,17 +1367,45 @@ fn check_postcondition_obligations(
         return;
     }
 
+    let float_param = spec_sig.params.iter().find_map(|p| {
+        if let Param::Named {
+            name,
+            ty: ParamType::Type(t),
+            span,
+            ..
+        } = p
+            && let TypeKind::Named { path, .. } = &t.kind
+            && matches!(path.last_ident(), "f32" | "f64" | "real")
+        {
+            Some((name.as_str(), path.last_ident(), *span))
+        } else {
+            None
+        }
+    });
+    let (span, detail) = if let Some((name, ty, sp)) = float_param {
+        (
+            sp,
+            format!(
+                "floating-point `{ty}` parameter `{name}` is outside the Tier 0 integer verifier fragment; use fixed-point integers or isolate under `@unverified`"
+            ),
+        )
+    } else {
+        (
+            impl_decl.sig.span,
+            "nonlinear or unsupported predicate outside Tier 0 fragment".into(),
+        )
+    };
     obligations.push(ObligationResult {
         code: "V0402",
         kind: "unsupported_theory_tier0",
         message: format!(
-            "Verification inconclusive for `{qname}`: predicate falls outside the supported Tier 0 fragment (no counterexample fabricated)."
+            "Verification inconclusive for `{qname}`: {detail} (no counterexample fabricated)."
         ),
-        span: impl_decl.sig.span,
+        span,
         contract_span: Some(ens_clauses[0].span),
         status: ProofStatus::Unknown {
             reason: UnknownReason::UnsupportedTheory,
-            detail: "nonlinear or unsupported predicate outside Tier 0 fragment".into(),
+            detail,
         },
     });
 }

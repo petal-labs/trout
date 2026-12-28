@@ -27,7 +27,7 @@ use trout_check::{
 };
 use trout_core::{JsonVal, sha256_prefixed};
 use trout_cranelift::{compile_mir_to_object, compile_mir_to_object_for_target};
-use trout_db::TroutDb;
+use trout_db::{SymbolSpanIndex, TroutDb};
 use trout_kernel::ProofStatus;
 use trout_llvm::{
     LtoMode, NativeEntry, compile_mir_to_o3_object,
@@ -1301,9 +1301,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                     .collect(),
             ),
         );
+        let spans = db.symbol_span_index();
         root.insert(
             "reports".into(),
-            JsonVal::Array(reports.iter().map(report_to_json).collect()),
+            JsonVal::Array(reports.iter().map(|r| report_to_json(r, &spans)).collect()),
         );
         root.insert(
             "package_counts".into(),
@@ -1311,6 +1312,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         );
         println!("{}", JsonVal::Object(root).to_pretty_string());
     } else {
+        let spans = db.symbol_span_index();
         for v in &lock_violations {
             eprintln!("error [{}]: {}", v.code, v.message);
         }
@@ -1326,7 +1328,21 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             );
             for ob in &r.obligations {
                 if !ob.status.is_proven() {
-                    eprintln!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
+                    let loc = spans.resolve_obligation(
+                        &r.package,
+                        &r.symbol,
+                        ob.kind,
+                        ob.span,
+                        r.spec_gap.as_deref(),
+                    );
+                    if !loc.file.is_empty() && loc.line > 0 {
+                        eprintln!(
+                            "  [{}] {} ({}:{}:{}): {}",
+                            ob.code, ob.kind, loc.file, loc.line, loc.column, ob.message
+                        );
+                    } else {
+                        eprintln!("  [{}] {}: {}", ob.code, ob.kind, ob.message);
+                    }
                 }
             }
         }
@@ -2787,9 +2803,10 @@ fn cmd_query(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "proof" => {
+            let spans = db.symbol_span_index();
             let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
             if json {
-                let arr: Vec<JsonVal> = reports.iter().map(report_to_json).collect();
+                let arr: Vec<JsonVal> = reports.iter().map(|r| report_to_json(r, &spans)).collect();
                 println!("{}", JsonVal::Array(arr).to_pretty_string());
             } else {
                 for r in &reports {
@@ -2958,7 +2975,7 @@ fn format_verify_summary(summary: &VerificationSummary) -> String {
     )
 }
 
-fn report_to_json(r: &VerificationReport) -> JsonVal {
+fn report_to_json(r: &VerificationReport, spans: &SymbolSpanIndex) -> JsonVal {
     let mut obj = BTreeMap::new();
     obj.insert("symbol".into(), JsonVal::Str(r.symbol.clone()));
     obj.insert("status".into(), JsonVal::Str(r.overall.tag().into()));
@@ -3026,11 +3043,25 @@ fn report_to_json(r: &VerificationReport) -> JsonVal {
             r.obligations
                 .iter()
                 .map(|o| {
+                    let loc = spans.resolve_obligation(
+                        &r.package,
+                        &r.symbol,
+                        o.kind,
+                        o.span,
+                        r.spec_gap.as_deref(),
+                    );
+                    let mut sp = BTreeMap::new();
+                    sp.insert("start".into(), JsonVal::Int(loc.start as i128));
+                    sp.insert("end".into(), JsonVal::Int(loc.end as i128));
                     let mut ob = BTreeMap::new();
                     ob.insert("code".into(), JsonVal::Str(o.code.into()));
                     ob.insert("kind".into(), JsonVal::Str(o.kind.into()));
                     ob.insert("status".into(), JsonVal::Str(o.status.tag().into()));
                     ob.insert("message".into(), JsonVal::Str(o.message.clone()));
+                    ob.insert("file".into(), JsonVal::Str(loc.file));
+                    ob.insert("line".into(), JsonVal::Int(loc.line as i128));
+                    ob.insert("column".into(), JsonVal::Int(loc.column as i128));
+                    ob.insert("span".into(), JsonVal::Object(sp));
                     JsonVal::Object(ob)
                 })
                 .collect(),

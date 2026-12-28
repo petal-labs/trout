@@ -167,9 +167,7 @@ impl Engine<'_> {
             let actual = self.operand_type(s, &arg.expr)?;
             let selected = map.entry(formal.into()).or_insert_with(|| actual.clone());
             let literal = matches!(arg.expr.kind, ExprKind::IntLit(_));
-            if (!literal && *selected != actual)
-                || integer_range(&LinExpr::from_const(0), selected).is_none()
-            {
+            if (!literal && *selected != actual) || integer_limits(selected).is_none() {
                 return None;
             }
         }

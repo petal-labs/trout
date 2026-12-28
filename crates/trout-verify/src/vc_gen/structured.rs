@@ -55,6 +55,8 @@ struct Engine<'a> {
     qname: &'a str,
     hash: &'a str,
     policy: &'a VerifierPolicy,
+    budget: SolverBudget,
+    abort: Option<(UnknownReason, String, Span)>,
     callees: &'a Callees<'a>,
     obligations: Vec<ObligationResult>,
     selects: Vec<(usize, LinExpr, LinExpr)>,
@@ -76,26 +78,26 @@ fn le(a: &LinExpr, b: &LinExpr) -> Option<Formula> {
 fn lt(a: &LinExpr, b: &LinExpr) -> Option<Formula> {
     le(&a.add(&LinExpr::from_const(1))?, b)
 }
-fn either(mut a: Formula, b: Formula) -> Option<Formula> {
+fn either(mut a: Formula, b: Formula, max_clauses: usize) -> Option<Formula> {
     a.extend(b);
-    (a.len() <= MAX_PATHS).then_some(a)
+    (a.len() <= max_clauses).then_some(a)
 }
-fn negate(f: &Formula) -> Option<Formula> {
+fn negate(f: &Formula, max_clauses: usize) -> Option<Formula> {
     let mut d = truth();
     for row in f {
         let mut inverse = Vec::new();
         for atom in row {
             inverse.extend(lt(&LinExpr::from_const(0), &atom.lhs)?);
         }
-        d = dnf_and(&d, &inverse)?;
+        d = dnf_and(&d, &inverse, max_clauses)?;
     }
     Some(d)
 }
-fn range(lo: &LinExpr, v: &LinExpr, hi: &LinExpr) -> Option<Formula> {
-    dnf_and(&le(lo, v)?, &lt(v, hi)?)
+fn range(lo: &LinExpr, v: &LinExpr, hi: &LinExpr, max_clauses: usize) -> Option<Formula> {
+    dnf_and(&le(lo, v)?, &lt(v, hi)?, max_clauses)
 }
-fn assume(s: &mut State, f: &Formula) -> Option<()> {
-    s.guards = dnf_and(&s.guards, f)?;
+fn assume(s: &mut State, f: &Formula, max_clauses: usize) -> Option<()> {
+    s.guards = dnf_and(&s.guards, f, max_clauses)?;
     Some(())
 }
 
@@ -163,11 +165,12 @@ pub(super) fn int_const_path(path: &Path) -> Option<I256> {
     None
 }
 
-fn integer_range(n: &LinExpr, ty: &str) -> Option<Formula> {
+fn integer_range(n: &LinExpr, ty: &str, max_clauses: usize) -> Option<Formula> {
     let (lo, hi) = integer_limits(ty)?;
     dnf_and(
         &le(&LinExpr::from_i256(lo), n)?,
         &le(n, &LinExpr::from_i256(hi))?,
+        max_clauses,
     )
 }
 
@@ -184,9 +187,47 @@ impl Engine<'_> {
         LinExpr::from_var(format!("@ssa{}", self.serial))
     }
 
+    pub(super) fn record_abort(
+        &mut self,
+        reason: UnknownReason,
+        detail: impl Into<String>,
+        span: Span,
+    ) {
+        if self.abort.is_none() {
+            self.abort = Some((reason, detail.into(), span));
+        }
+    }
+
+    pub(super) fn record_path_budget(&mut self, span: Span) {
+        self.record_abort(
+            UnknownReason::RlimitExceeded,
+            format!(
+                "symbolic path/DNF budget exhausted under rlimit {} (max_paths={}, max_dnf_clauses={}); raise `@rlimit(...)` or reduce branching",
+                self.policy.rlimit, self.budget.max_paths, self.budget.max_dnf_clauses
+            ),
+            span,
+        );
+    }
+
+    pub(super) fn assume_guarded(&mut self, s: &mut State, f: &Formula, span: Span) -> Option<()> {
+        if assume(s, f, self.budget.max_dnf_clauses).is_none() {
+            self.record_path_budget(span);
+            return None;
+        }
+        Some(())
+    }
+
     fn prove(&mut self, s: &State, goal: &Formula, kind: &'static str, span: Span) -> Option<()> {
         self.model = None;
-        let paths = dnf_and(&s.guards, &negate(goal)?)?;
+        let max_dnf = self.budget.max_dnf_clauses;
+        let Some(neg_goal) = negate(goal, max_dnf) else {
+            self.record_path_budget(span);
+            return None;
+        };
+        let Some(paths) = dnf_and(&s.guards, &neg_goal, max_dnf) else {
+            self.record_path_budget(span);
+            return None;
+        };
         let mut status = None;
         for atoms in paths {
             let vc = format!(
@@ -194,7 +235,7 @@ impl Engine<'_> {
                 self.qname,
                 self.obligations.len()
             );
-            let proof = match solve_fourier_motzkin(&atoms) {
+            let proof = match solve_fourier_motzkin(&atoms, self.budget) {
                 FmResult::Unsat(w) => {
                     emit_and_check_farkas_cert(&atoms, &w, &vc, self.hash, self.policy)
                 }
@@ -202,7 +243,13 @@ impl Engine<'_> {
                     self.model = Some(model);
                     unknown("the path assumptions do not establish the obligation")
                 }
-                FmResult::Inconclusive => unknown("linear solver budget exhausted"),
+                FmResult::Inconclusive => ProofStatus::Unknown {
+                    reason: UnknownReason::RlimitExceeded,
+                    detail: format!(
+                        "linear solver budget exhausted under rlimit {} (max_fm_vars={}, max_fm_rows={}); raise `@rlimit(...)` or simplify the expression",
+                        self.policy.rlimit, self.budget.max_fm_vars, self.budget.max_fm_rows
+                    ),
+                },
             };
             let proven = proof.is_proven();
             status = Some(proof);
@@ -212,13 +259,29 @@ impl Engine<'_> {
         }
         // No feasible path: nothing was checked, so the verdict is vacuously proven without a certificate.
         let status = status.unwrap_or_else(ProofStatus::proven_without_certificate);
-        let kind = if kind == "postcondition_proven" && !status.is_proven() {
+        let is_budget = matches!(
+            &status,
+            ProofStatus::Unknown {
+                reason: UnknownReason::RlimitExceeded,
+                ..
+            }
+        );
+        let kind = if is_budget {
+            "solver_budget_exhausted"
+        } else if kind == "postcondition_proven" && !status.is_proven() {
             "postcondition_unknown"
         } else {
             kind
         };
+        let code = if status.is_proven() {
+            "V0104"
+        } else if is_budget {
+            "V0401"
+        } else {
+            "V0402"
+        };
         self.obligations.push(ObligationResult {
-            code: if status.is_proven() { "V0104" } else { "V0402" },
+            code,
             kind,
             message: format!("{}: {}", self.qname, kind.replace('_', " ")),
             span,
@@ -239,7 +302,8 @@ impl Engine<'_> {
             let (lo, hi) = self.range(s, domain)?;
             let witness = self.fresh();
             let mut bound = s.clone();
-            assume(&mut bound, &range(&lo, &witness, &hi)?)?;
+            let r = range(&lo, &witness, &hi, self.budget.max_dnf_clauses)?;
+            self.assume_guarded(&mut bound, &r, e.span)?;
             bound.env.insert(var.clone(), witness);
             return self.check_clause(&mut bound, body, kind);
         }
@@ -259,7 +323,8 @@ impl Engine<'_> {
             // A quantified premise itself must be well-defined throughout its range.
             let mut witness = s.clone();
             let i = self.fresh();
-            assume(&mut witness, &range(&lo, &i, &hi)?)?;
+            let r = range(&lo, &i, &hi, self.budget.max_dnf_clauses)?;
+            self.assume_guarded(&mut witness, &r, e.span)?;
             witness.env.insert(var.clone(), i);
             self.formula(&mut witness, body)?;
             s.facts.push(Universal {
@@ -273,12 +338,13 @@ impl Engine<'_> {
             });
         } else {
             let formula = self.formula(s, e)?;
-            assume(s, &formula)?;
+            self.assume_guarded(s, &formula, e.span)?;
         }
         Some(())
     }
 
     fn start(&mut self, sig: &FnSig, stmts: &[Stmt], tail: Option<&Expr>) -> Option<()> {
+        let max_dnf = self.budget.max_dnf_clauses;
         let mut s = State {
             guards: truth(),
             ..State::default()
@@ -287,16 +353,19 @@ impl Engine<'_> {
             if let Param::Named {
                 name,
                 ty: ParamType::StackPool,
+                span,
                 ..
             } = p
             {
                 let rem = LinExpr::from_var(format!("{name}.remaining"));
-                assume(&mut s, &integer_range(&rem, "usize")?)?;
+                let r = integer_range(&rem, "usize", max_dnf)?;
+                self.assume_guarded(&mut s, &r, *span)?;
                 s.pools.insert(name.clone(), rem);
             }
             if let Param::Named {
                 name,
                 ty: ParamType::Type(t),
+                span,
                 ..
             } = p
             {
@@ -309,21 +378,25 @@ impl Engine<'_> {
                     TypeKind::Named { path, .. } => {
                         let ty = path.last_ident();
                         s.types.insert(name.clone(), ty.into());
-                        if let Some(range) = integer_range(&n, ty) {
-                            assume(&mut s, &range)?;
+                        if let Some(r) = integer_range(&n, ty, max_dnf) {
+                            self.assume_guarded(&mut s, &r, *span)?;
                         } else if ty == "bool" {
-                            assume(
-                                &mut s,
-                                &range(&LinExpr::from_const(0), &n, &LinExpr::from_const(2))?,
+                            let r = range(
+                                &LinExpr::from_const(0),
+                                &n,
+                                &LinExpr::from_const(2),
+                                max_dnf,
                             )?;
+                            self.assume_guarded(&mut s, &r, *span)?;
                         } else if let Some(record) = self.callees.records.get(ty) {
                             for field in &record.fields {
                                 let key = format!("{name}.{}", field.name);
                                 let value = LinExpr::from_var(&key);
                                 if let TypeKind::Named { path, .. } = &field.ty.kind
-                                    && let Some(bounds) = integer_range(&value, path.last_ident())
+                                    && let Some(bounds) =
+                                        integer_range(&value, path.last_ident(), max_dnf)
                                 {
-                                    assume(&mut s, &bounds)?;
+                                    self.assume_guarded(&mut s, &bounds, *span)?;
                                     s.types.insert(key.clone(), path.last_ident().into());
                                     s.env.insert(key, value);
                                 }
@@ -331,7 +404,16 @@ impl Engine<'_> {
                         }
                         match ty {
                             "Slice" | "MutSlice" | "Str" | "Bytes" => Some(self.fresh()),
-                            "f64" | "f32" | "real" => return None,
+                            "f64" | "f32" | "real" => {
+                                self.record_abort(
+                                    UnknownReason::UnsupportedTheory,
+                                    format!(
+                                        "floating-point `{ty}` parameter `{name}` is outside the Tier 0 integer verifier fragment; use fixed-point integers or isolate under `@unverified`"
+                                    ),
+                                    *span,
+                                );
+                                return None;
+                            }
                             _ => None,
                         }
                     }
@@ -343,7 +425,8 @@ impl Engine<'_> {
                     _ => None,
                 };
                 if let Some(len) = len {
-                    assume(&mut s, &integer_range(&len, "len")?)?;
+                    let r = integer_range(&len, "len", max_dnf)?;
+                    self.assume_guarded(&mut s, &r, *span)?;
                     s.env.insert(format!("{name}.len"), len);
                     self.serial += 1;
                     s.arrays.insert(name.clone(), self.serial);
@@ -403,6 +486,7 @@ pub(crate) fn verify<'a>(
             checked_arithmetic |= !contracts.is_empty();
         }
     });
+    let budget = SolverBudget::from_rlimit(policy.rlimit);
     let mut engine = Engine {
         entry: sig,
         decl,
@@ -413,23 +497,36 @@ pub(crate) fn verify<'a>(
         qname,
         hash,
         policy,
+        budget,
+        abort: None,
         callees,
         obligations: vec![],
         selects: vec![],
         serial: 0,
-        iterations_left: MAX_PATHS,
+        iterations_left: budget.max_paths,
         depth: 0,
         checking_fact: false,
         has_ens,
     };
     if engine.start(sig, stmts, tail).is_none() {
+        let (reason, detail, span) = engine.abort.unwrap_or_else(|| {
+            (
+                UnknownReason::UnsupportedTheory,
+                "expression falls outside the Tier 0 integer verifier fragment (e.g. non-linear arithmetic, floats, or struct-element slices)".into(),
+                decl.sig.span,
+            )
+        });
+        let (code, kind) = match reason {
+            UnknownReason::RlimitExceeded => ("V0401", "solver_budget_exhausted"),
+            _ => ("V0402", "unsupported_obligation"),
+        };
         engine.obligations.push(ObligationResult {
-            code: "V0402",
-            kind: "unsupported_obligation",
-            message: format!("Could not extract a bounded integer VC for {qname}"),
-            span: decl.sig.span,
+            code,
+            kind,
+            message: format!("Could not extract a bounded integer VC for {qname}: {detail}"),
+            span,
             contract_span: None,
-            status: unknown("unsupported expression or symbolic path budget exhausted"),
+            status: ProofStatus::Unknown { reason, detail },
         });
     }
     Some(engine.obligations)

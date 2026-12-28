@@ -245,6 +245,31 @@ def strip_timing_fields(value: Any) -> Any:
     return value
 
 
+def strip_tmp_prefixes(value: Any, tmp: Path) -> Any:
+    """Recursively normalize temporary directory prefixes to relative demo filenames."""
+    prefixes: list[str] = []
+    for candidate in (str(tmp), str(tmp.resolve())):
+        with_sep = candidate.rstrip("/") + "/"
+        if with_sep not in prefixes:
+            prefixes.append(with_sep)
+        if candidate not in prefixes:
+            prefixes.append(candidate)
+
+    def _clean(obj: Any) -> Any:
+        if isinstance(obj, str):
+            out = obj
+            for prefix in prefixes:
+                out = out.replace(prefix, "")
+            return out
+        if isinstance(obj, dict):
+            return {k: _clean(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_clean(item) for item in obj]
+        return obj
+
+    return _clean(value)
+
+
 def parse_json_output(proc: subprocess.CompletedProcess[str], label: str) -> dict[str, Any]:
     try:
         data = json.loads(proc.stdout)
@@ -455,7 +480,7 @@ def generate_bundle(trout: Path) -> tuple[dict[str, Any], str]:
                 },
             },
         }
-        return bundle, tmp_dir
+        return strip_tmp_prefixes(bundle, tmp), tmp_dir
 
 
 def _assert(cond: bool, msg: str) -> None:

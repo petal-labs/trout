@@ -124,8 +124,15 @@
       "obligations": [
         {
           "code": "string",
+          "column": "integer",
+          "file": "string",
           "kind": "string",
+          "line": "integer",
           "message": "string",
+          "span": {
+            "end": "integer",
+            "start": "integer"
+          },
           "status": "string"
         }
       ],
@@ -258,8 +265,15 @@
         "obligations": [
           {
             "code": "string",
+            "column": "integer",
+            "file": "string",
             "kind": "string",
+            "line": "integer",
             "message": "string",
+            "span": {
+              "end": "integer",
+              "start": "integer"
+            },
             "status": "string"
           }
         ],
@@ -310,8 +324,15 @@
         "obligations": [
           {
             "code": "string",
+            "column": "integer",
+            "file": "string",
             "kind": "string",
+            "line": "integer",
             "message": "string",
+            "span": {
+              "end": "integer",
+              "start": "integer"
+            },
             "status": "string"
           }
         ],
@@ -326,8 +347,15 @@
         "obligations": [
           {
             "code": "string",
+            "column": "integer",
+            "file": "string",
             "kind": "string",
+            "line": "integer",
             "message": "string",
+            "span": {
+              "end": "integer",
+              "start": "integer"
+            },
             "status": "string"
           }
         ],
@@ -365,8 +393,15 @@
         "obligations": [
           {
             "code": "string",
+            "column": "integer",
+            "file": "string",
             "kind": "string",
+            "line": "integer",
             "message": "string",
+            "span": {
+              "end": "integer",
+              "start": "integer"
+            },
             "status": "string"
           }
         ],

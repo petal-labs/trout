@@ -399,8 +399,19 @@ impl Engine<'_> {
                     }
                     StmtKind::Assign { target, op, value } => {
                         let rhs = self.eval(&mut s, value)?;
-                        if let ExprKind::Bracket { target: array, .. } = &target.kind {
-                            self.linear(&mut s, target)?;
+                        if let ExprKind::Bracket {
+                            target: array,
+                            items,
+                        } = &target.kind
+                        {
+                            if *op == AssignOp::Eq {
+                                let [BracketItem::Expr(index)] = items.as_slice() else {
+                                    return None;
+                                };
+                                self.check_index_bounds(&mut s, array, index, target.span)?;
+                            } else {
+                                self.linear(&mut s, target)?;
+                            }
                             let _ = expr_place_key(array)?;
                             self.havoc_arrays(&mut s);
                         } else {
@@ -426,7 +437,8 @@ impl Engine<'_> {
                     }
                 }
             }
-            if out.len() > MAX_PATHS {
+            if out.len() > self.budget.max_paths {
+                self.record_path_budget(st.span);
                 return None;
             }
             paths = out;
@@ -518,7 +530,7 @@ impl Engine<'_> {
                 if matches!(value.kind, ExprKind::Try(_)) && self.has_ens {
                     return None;
                 }
-                assume(s, &le(&LinExpr::from_const(0), &len)?)?;
+                self.assume_guarded(s, &le(&LinExpr::from_const(0), &len)?, inner.span)?;
                 s.env.insert(format!("{name}.len"), len);
                 self.serial += 1;
                 s.arrays.insert(name.into(), self.serial);
@@ -541,6 +553,7 @@ impl Engine<'_> {
         if !matches!(s.control, Control::Next) {
             return Some(vec![s]);
         }
+        let max_dnf = self.budget.max_dnf_clauses;
         match &e.kind {
             ExprKind::While {
                 cond,
@@ -571,16 +584,16 @@ impl Engine<'_> {
                     && count <= self.iterations_left
                 {
                     self.iterations_left -= count;
-                    return self.fixed_range(s, var, a_i..b_i, body);
+                    return self.fixed_range(s, var, a_i..b_i, body, e.span);
                 }
                 s.env.insert(var.clone(), lo.clone());
                 s.types.insert(var.clone(), "i64".into());
                 let mut empty = s.clone();
-                assume(&mut empty, &le(&hi, &lo)?)?;
+                self.assume_guarded(&mut empty, &le(&hi, &lo)?, e.span)?;
                 for inv in contracts.iter().filter(|c| c.kind == ContractKind::Inv) {
                     self.check_clause(&mut empty, &inv.expr, "loop_initiation")?;
                 }
-                assume(&mut s, &lt(&lo, &hi)?)?;
+                self.assume_guarded(&mut s, &lt(&lo, &hi)?, e.span)?;
                 let mut paths =
                     self.induct(s, None, Some((var, lo, hi)), contracts, body, e.span)?;
                 paths.push(empty);
@@ -600,19 +613,29 @@ impl Engine<'_> {
                         Pattern::BoolLit(b, _) => i128::from(*b),
                         Pattern::Wildcard(_) => {
                             out.extend(self.step(s, &arm.body, returns)?);
-                            return (out.len() <= MAX_PATHS).then_some(out);
+                            if out.len() > self.budget.max_paths {
+                                self.record_path_budget(e.span);
+                                return None;
+                            }
+                            return Some(out);
                         }
                         _ => return None,
                     };
                     let lit = LinExpr::from_const(n);
                     let mut hit = s.clone();
-                    assume(&mut hit, &dnf_and(&le(&value, &lit)?, &le(&lit, &value)?)?)?;
+                    let eq_f = dnf_and(&le(&value, &lit)?, &le(&lit, &value)?, max_dnf)?;
+                    self.assume_guarded(&mut hit, &eq_f, arm.body.span)?;
                     out.extend(self.step(hit, &arm.body, returns)?);
-                    if out.len() > MAX_PATHS {
+                    if out.len() > self.budget.max_paths {
+                        self.record_path_budget(e.span);
                         return None;
                     }
                     // Only paths missed by earlier arms reach the next pattern.
-                    assume(&mut s, &either(lt(&value, &lit)?, lt(&lit, &value)?)?)?;
+                    let Some(ne_f) = either(lt(&value, &lit)?, lt(&lit, &value)?, max_dnf) else {
+                        self.record_path_budget(e.span);
+                        return None;
+                    };
+                    self.assume_guarded(&mut s, &ne_f, e.span)?;
                 }
                 // An uncovered case must never silently disappear.
                 self.prove(&s, &vec![], "match_exhaustive", e.span)?;
@@ -625,9 +648,13 @@ impl Engine<'_> {
             } => {
                 let f = self.condition(&mut s, cond)?;
                 let mut yes = s.clone();
-                assume(&mut yes, &f)?;
+                self.assume_guarded(&mut yes, &f, cond.span)?;
                 let mut out = self.block(then_branch, vec![yes], returns)?;
-                assume(&mut s, &negate(&f)?)?;
+                let Some(neg_f) = negate(&f, max_dnf) else {
+                    self.record_path_budget(cond.span);
+                    return None;
+                };
+                self.assume_guarded(&mut s, &neg_f, cond.span)?;
                 if let Some(b) = else_branch {
                     out.extend(self.step(s, b, returns)?);
                 } else {
@@ -668,6 +695,7 @@ impl Engine<'_> {
         var: &str,
         range: std::ops::Range<i128>,
         body: &Block,
+        span: Span,
     ) -> Option<Vec<State>> {
         s.types.insert(var.into(), "i64".into());
         let mut active = vec![s];
@@ -705,7 +733,8 @@ impl Engine<'_> {
                     }
                 }
             }
-            if active.len() + exits.len() > MAX_PATHS {
+            if active.len() + exits.len() > self.budget.max_paths {
+                self.record_path_budget(span);
                 return None;
             }
         }
@@ -733,6 +762,7 @@ impl Engine<'_> {
         body: &Block,
         span: Span,
     ) -> Option<Vec<State>> {
+        let max_dnf = self.budget.max_dnf_clauses;
         let inv: Vec<_> = contracts
             .iter()
             .filter(|c| c.kind == ContractKind::Inv)
@@ -788,15 +818,20 @@ impl Engine<'_> {
                 !p.starts_with(&prefix) || (s.arrays.contains_key(&k) && p == &format!("{k}.len"))
             });
             let fresh = self.fresh();
-            if let Some(r) = s.types.get(&k).and_then(|ty| integer_range(&fresh, ty)) {
-                assume(&mut s, &r)?;
+            if let Some(r) = s
+                .types
+                .get(&k)
+                .and_then(|ty| integer_range(&fresh, ty, max_dnf))
+            {
+                self.assume_guarded(&mut s, &r, span)?;
             }
             s.env.insert(k, fresh);
         }
         if let Some((var, lo, hi)) = &interval {
             let i = self.fresh();
             s.env.insert((*var).clone(), i.clone());
-            assume(&mut s, &dnf_and(&le(lo, &i)?, &le(&i, hi)?)?)?;
+            let bounds = dnf_and(&le(lo, &i)?, &le(&i, hi)?, max_dnf)?;
+            self.assume_guarded(&mut s, &bounds, span)?;
         }
         for c in &inv {
             self.premise(&mut s, &c.expr)?;
@@ -808,8 +843,12 @@ impl Engine<'_> {
             lt(s.env.get(*v)?, hi)?
         };
         let mut exit = s.clone();
-        assume(&mut exit, &negate(&test)?)?;
-        assume(&mut s, &test)?;
+        let Some(neg_test) = negate(&test, max_dnf) else {
+            self.record_path_budget(span);
+            return None;
+        };
+        self.assume_guarded(&mut exit, &neg_test, span)?;
+        self.assume_guarded(&mut s, &test, span)?;
         // A call inside an unannotated while loop must hold on an arbitrary
         // iteration. Modified places were forgotten above. No termination
         // claim is needed to check just the preconditions.

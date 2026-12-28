@@ -17,7 +17,136 @@ use trout_check::{
 };
 use trout_core::{Sha256, sha256_prefixed};
 use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier};
-use trout_syntax::{SourceFile, format_file, parse_source};
+use trout_syntax::ast::{ImplMemberKind, SpecMemberKind, TopItemKind};
+use trout_syntax::{SourceFile, SourceFileMap, Span, format_file, parse_source};
+
+/// Resolved source location for a verification obligation or diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSpan {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Maps verified `(package, symbol)` pairs to their defining source file maps so byte spans on
+/// `ObligationResult` resolve cleanly to `(file, line, column, start, end)`.
+#[derive(Debug, Clone, Default)]
+pub struct SymbolSpanIndex {
+    files: Vec<SourceFileMap>,
+    impl_files: BTreeMap<(String, String), usize>,
+    spec_files: BTreeMap<(String, String), usize>,
+    spec_block_files: BTreeMap<(String, String), usize>,
+}
+
+impl SymbolSpanIndex {
+    pub fn from_entries<'a>(
+        entries: impl IntoIterator<Item = (&'a str, &'a str, &'a SourceFile)>,
+    ) -> Self {
+        let mut index = Self::default();
+        for (path, src, ast) in entries {
+            let file_idx = index.files.len();
+            index.files.push(SourceFileMap::new(path, src));
+            let pkg = ast.package_id.clone().unwrap_or_default();
+            for item in &ast.items {
+                match &item.kind {
+                    TopItemKind::Fn(decl) => {
+                        index
+                            .impl_files
+                            .insert((pkg.clone(), decl.sig.name.clone()), file_idx);
+                    }
+                    TopItemKind::Impl(imp) => {
+                        for m in &imp.members {
+                            if let ImplMemberKind::Fn(decl) = &m.kind {
+                                let qname =
+                                    trout_check::callable_keys::member_symbol(imp, &decl.sig.name);
+                                index.impl_files.insert((pkg.clone(), qname), file_idx);
+                            }
+                        }
+                    }
+                    TopItemKind::Spec(sp) => {
+                        let sname = sp.path.display_str();
+                        index
+                            .spec_block_files
+                            .insert((pkg.clone(), sname.clone()), file_idx);
+                        for m in &sp.members {
+                            if let SpecMemberKind::FnSig(sig) = &m.kind {
+                                index.spec_files.insert(
+                                    (pkg.clone(), format!("{sname}::{}", sig.name)),
+                                    file_idx,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        index
+    }
+
+    fn lookup_in(
+        map: &BTreeMap<(String, String), usize>,
+        package: &str,
+        key: &str,
+    ) -> Option<usize> {
+        map.get(&(package.to_string(), key.to_string()))
+            .copied()
+            .or_else(|| {
+                map.iter()
+                    .find(|((_, sym), _)| sym == key)
+                    .map(|(_, &idx)| idx)
+            })
+    }
+
+    pub fn resolve_obligation(
+        &self,
+        package: &str,
+        symbol: &str,
+        kind: &str,
+        span: Span,
+        spec_gap: Option<&str>,
+    ) -> ResolvedSpan {
+        let file_idx = if kind == "vacuous_precondition" {
+            Self::lookup_in(&self.spec_files, package, symbol)
+                .or_else(|| Self::lookup_in(&self.impl_files, package, symbol))
+        } else if let Some(spec) = spec_gap {
+            if kind == "spec_signature_missing" {
+                Self::lookup_in(&self.impl_files, package, symbol)
+                    .or_else(|| Self::lookup_in(&self.spec_files, package, symbol))
+                    .or_else(|| Self::lookup_in(&self.spec_block_files, package, spec))
+            } else {
+                Self::lookup_in(&self.spec_files, package, symbol)
+                    .or_else(|| Self::lookup_in(&self.spec_block_files, package, spec))
+                    .or_else(|| Self::lookup_in(&self.impl_files, package, symbol))
+            }
+        } else {
+            Self::lookup_in(&self.impl_files, package, symbol)
+                .or_else(|| Self::lookup_in(&self.spec_files, package, symbol))
+        };
+
+        if let Some(idx) = file_idx {
+            let map = &self.files[idx];
+            let lc = map.line_col(span.start);
+            ResolvedSpan {
+                file: map.path.clone(),
+                line: lc.line,
+                column: lc.col,
+                start: span.start,
+                end: span.end,
+            }
+        } else {
+            ResolvedSpan {
+                file: String::new(),
+                line: 0,
+                column: 0,
+                start: span.start,
+                end: span.end,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DbMetrics {
@@ -162,6 +291,12 @@ impl TroutDb {
                 Some((k.as_str(), src, ast))
             })
             .collect()
+    }
+
+    /// Builds an index mapping verified symbols to their defining source files and line/column
+    /// tables so obligation byte spans resolve cleanly to `file`, `line`, and `column`.
+    pub fn symbol_span_index(&self) -> SymbolSpanIndex {
+        SymbolSpanIndex::from_entries(self.parsed_entries())
     }
 
     pub fn check(&self, opts: CheckOptions) -> CheckOutput {
@@ -1111,5 +1246,64 @@ mod tests {
         write_proof_entry(&cache_dir, V3_TAG, "none", "sha256:c", "sha256:k");
         assert_eq!(disk_proof_is_hit(&cache_dir), None);
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn symbol_span_index_resolves_impl_spec_and_missing_locations() {
+        let mut db = TroutDb::new();
+        let spec_src = "spec demo.math {\n    pub fn f(x: i64) -> i64\n      req x > 5 && x < 3\n      ens ret == 0\n}\n";
+        let impl_src = "impl demo.math {\n    pub fn f(x: i64) -> i64 {\n        0\n    }\n}\n";
+        db.set_files([
+            ("demo.spec.tr".to_string(), spec_src.to_string()),
+            ("demo.tr".to_string(), impl_src.to_string()),
+        ])
+        .expect("load spec and impl");
+        let idx = db.symbol_span_index();
+
+        // Impl obligation resolves into demo.tr.
+        let impl_off = impl_src.find("pub fn f").unwrap();
+        let loc_impl = idx.resolve_obligation(
+            "",
+            "demo.math::f",
+            "postcondition_proven",
+            Span::new(impl_off, impl_off + 8),
+            None,
+        );
+        assert_eq!(loc_impl.file, "demo.tr");
+        assert_eq!(loc_impl.line, 2);
+        assert_eq!(loc_impl.column, 5);
+
+        // Vacuous precondition resolves into demo.spec.tr.
+        let req_off = spec_src.find("x > 5").unwrap();
+        let loc_vac = idx.resolve_obligation(
+            "",
+            "demo.math::f",
+            "vacuous_precondition",
+            Span::new(req_off, req_off + 14),
+            None,
+        );
+        assert_eq!(loc_vac.file, "demo.spec.tr");
+        assert_eq!(loc_vac.line, 3);
+        assert_eq!(loc_vac.column, 11);
+
+        // Spec gap resolves into demo.spec.tr.
+        let spec_off = spec_src.find("pub fn f").unwrap();
+        let loc_gap = idx.resolve_obligation(
+            "",
+            "demo.math::missing",
+            "spec_member_missing",
+            Span::new(spec_off, spec_off + 8),
+            Some("demo.math"),
+        );
+        assert_eq!(loc_gap.file, "demo.spec.tr");
+        assert_eq!(loc_gap.line, 2);
+
+        // Unknown symbol falls back cleanly without panicking.
+        let loc_none = idx.resolve_obligation("", "nonexistent", "other", Span::new(1, 4), None);
+        assert_eq!(loc_none.file, "");
+        assert_eq!(loc_none.line, 0);
+        assert_eq!(loc_none.column, 0);
+        assert_eq!(loc_none.start, 1);
+        assert_eq!(loc_none.end, 4);
     }
 }

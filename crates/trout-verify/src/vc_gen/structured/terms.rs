@@ -29,7 +29,8 @@ impl Engine<'_> {
             .as_ref()
             .and_then(|k| s.types.get(k))
             .map_or("i64", String::as_str);
-        self.prove(s, &integer_range(n, ty)?, "arithmetic_range", span)?;
+        let max_dnf = self.budget.max_dnf_clauses;
+        self.prove(s, &integer_range(n, ty, max_dnf)?, "arithmetic_range", span)?;
         self.replay_arithmetic(ty, span)
     }
 
@@ -54,6 +55,7 @@ impl Engine<'_> {
     }
 
     pub(super) fn formula(&mut self, s: &mut State, e: &Expr) -> Option<Formula> {
+        let max_dnf = self.budget.max_dnf_clauses;
         match &e.kind {
             ExprKind::Grouped(x) => self.formula(s, x),
             ExprKind::BoolLit(true) => Some(truth()),
@@ -61,7 +63,14 @@ impl Engine<'_> {
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 expr,
-            } => negate(&self.formula(s, expr)?),
+            } => {
+                let inner = self.formula(s, expr)?;
+                let Some(n) = negate(&inner, max_dnf) else {
+                    self.record_path_budget(e.span);
+                    return None;
+                };
+                Some(n)
+            }
             ExprKind::Binary {
                 op: op @ (BinOp::And | BinOp::Or),
                 lhs,
@@ -71,15 +80,27 @@ impl Engine<'_> {
                 let left = self.formula(s, lhs)?;
                 let before = s.guards.clone();
                 let and = *op == BinOp::And;
-                let guard = if and { left.clone() } else { negate(&left)? };
-                assume(s, &guard)?;
+                let guard = if and {
+                    left.clone()
+                } else {
+                    let Some(n) = negate(&left, max_dnf) else {
+                        self.record_path_budget(e.span);
+                        return None;
+                    };
+                    n
+                };
+                self.assume_guarded(s, &guard, e.span)?;
                 let right = self.formula(s, rhs)?;
                 s.guards = before;
-                if and {
-                    dnf_and(&left, &right)
+                let combined = if and {
+                    dnf_and(&left, &right, max_dnf)
                 } else {
-                    either(left, right)
+                    either(left, right, max_dnf)
+                };
+                if combined.is_none() {
+                    self.record_path_budget(e.span);
                 }
+                combined
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let a = self.linear(s, lhs)?;
@@ -89,15 +110,19 @@ impl Engine<'_> {
                     BinOp::Lt => lt(&a, &b),
                     BinOp::Ge => le(&b, &a),
                     BinOp::Gt => lt(&b, &a),
-                    BinOp::Eq => dnf_and(&le(&a, &b)?, &le(&b, &a)?),
-                    BinOp::Ne => either(lt(&a, &b)?, lt(&b, &a)?),
+                    BinOp::Eq => dnf_and(&le(&a, &b)?, &le(&b, &a)?, max_dnf),
+                    BinOp::Ne => either(lt(&a, &b)?, lt(&b, &a)?, max_dnf),
                     _ => None,
                 }?;
                 if let ExprKind::Call { callee, .. } = &unwrap_grouped(rhs).kind
                     && let ExprKind::Bracket { target, items } = &callee.kind
                     && matches!(&target.kind, ExprKind::Ident(n) if n == "layout_of")
                 {
-                    return dnf_and(&comparison, &super::pool::valid_layout(items, &b)?);
+                    return dnf_and(
+                        &comparison,
+                        &super::pool::valid_layout(items, &b, max_dnf)?,
+                        max_dnf,
+                    );
                 }
                 Some(comparison)
             }
@@ -105,12 +130,78 @@ impl Engine<'_> {
         }
     }
 
+    pub(super) fn check_index_bounds(
+        &mut self,
+        s: &mut State,
+        target: &Expr,
+        index: &Expr,
+        span: Span,
+    ) -> Option<(String, usize, LinExpr)> {
+        let max_dnf = self.budget.max_dnf_clauses;
+        let name = expr_place_key(target)?;
+        let id = *s.arrays.get(&name)?;
+        if let Some(elem_ty) = s.types.get(&format!("{name}[]")).cloned()
+            && matches!(elem_ty.as_str(), "f64" | "f32" | "real")
+        {
+            self.record_abort(
+                UnknownReason::UnsupportedTheory,
+                format!(
+                    "floating-point slice `{name}` (`{elem_ty}`) is outside the Tier 0 integer verifier fragment; use fixed-point integer columns or isolate under `@unverified`"
+                ),
+                span,
+            );
+            return None;
+        }
+        let i = self.linear(s, index)?;
+        if !self.checking_fact {
+            let len = s.env.get(&format!("{name}.len"))?.clone();
+            let bounds = range(&LinExpr::from_const(0), &i, &len, max_dnf)?;
+            self.prove(s, &bounds, "index_bounds", span)?;
+            if self.model.is_some()
+                && s.concrete_path()
+                && let (Some(index), Some(size)) = (i.as_const(), len.as_const())
+                && index.den == 1
+                && size.den == 1
+                && size.num >= 0
+                && !(I256::ZERO..size.num).contains(&index.num)
+            {
+                let ob = self.obligations.last_mut()?;
+                ob.code = "V0101";
+                ob.message = format!(
+                    "Index {} is outside a sequence of length {}.",
+                    index.num, size.num
+                );
+                ob.status = ProofStatus::Refuted {
+                    counterexample: ValidatedCounterexample {
+                        validated: true,
+                        inputs: BTreeMap::from([(format!("{name}.len"), size.num.to_string())]),
+                        observed: BTreeMap::from([("index".into(), index.num.to_string())]),
+                        expected: BTreeMap::from([("index".into(), format!("0..{}", size.num))]),
+                    },
+                };
+            }
+            self.instantiate(s, &i, span)?;
+        }
+        Some((name, id, i))
+    }
+
     pub(super) fn linear(&mut self, s: &mut State, e: &Expr) -> Option<LinExpr> {
+        let max_dnf = self.budget.max_dnf_clauses;
         match &e.kind {
             ExprKind::BoolLit(b) => Some(LinExpr::from_const(i128::from(*b))),
             ExprKind::IntLit(n) => Some(LinExpr::from_i256(I256::parse_trout_int(n)?)),
             ExprKind::Path(p) => Some(LinExpr::from_i256(int_const_path(p)?)),
             ExprKind::Ident(_) | ExprKind::SelfRef | ExprKind::Field { .. } => {
+                if let ExprKind::Field { target, .. } = &e.kind
+                    && matches!(unwrap_grouped(target).kind, ExprKind::Bracket { .. })
+                {
+                    self.record_abort(
+                        UnknownReason::UnsupportedTheory,
+                        "struct-element slice field access (`slice[i].field`) is outside the Tier 0 integer verifier fragment; prefer Structure-of-Arrays integer slices (`Slice[i64]`/`Slice[i32]`)",
+                        e.span,
+                    );
+                    return None;
+                }
                 let key = expr_place_key(e)?;
                 Some(s.env.entry(key).or_insert_with(|| self.fresh()).clone())
             }
@@ -126,7 +217,8 @@ impl Engine<'_> {
                 self.linear(s, x)?;
                 // Continuing requires success. An opaque Result cannot by
                 // itself witness reachability of a failing call later on.
-                assume(s, &le(&LinExpr::from_const(1), &self.fresh())?)?;
+                let fresh = self.fresh();
+                self.assume_guarded(s, &le(&LinExpr::from_const(1), &fresh)?, e.span)?;
                 Some(self.fresh())
             }
             ExprKind::Unary {
@@ -162,8 +254,8 @@ impl Engine<'_> {
                         return Some(LinExpr::from_i256(m.checked_sub(c.num)?));
                     }
                     let res = self.fresh();
-                    assume(s, &le(&LinExpr::from_const(0), &res)?)?;
-                    assume(s, &le(&res, &LinExpr::from_i256(m))?)?;
+                    self.assume_guarded(s, &le(&LinExpr::from_const(0), &res)?, e.span)?;
+                    self.assume_guarded(s, &le(&res, &LinExpr::from_i256(m))?, e.span)?;
                     return Some(res);
                 }
                 if matches!(
@@ -193,7 +285,7 @@ impl Engine<'_> {
                             self.zero_divisor(s, e.span)?;
                             return Some(self.fresh());
                         }
-                        self.divide(s, &a, divisor.num, *op)
+                        self.divide(s, &a, divisor.num, *op, e.span)
                     }
                     BinOp::Rem if self.calls_only => Some(self.fresh()),
                     BinOp::BitAnd => {
@@ -217,8 +309,16 @@ impl Engine<'_> {
                             let max_u128 = I256::from_u128(u128::MAX);
                             for c in [a.as_const(), b.as_const()].into_iter().flatten() {
                                 if c.den == 1 && !c.num.is_neg() && c.num <= max_u128 {
-                                    assume(s, &le(&LinExpr::from_const(0), &res)?)?;
-                                    assume(s, &le(&res, &LinExpr::from_i256(c.num))?)?;
+                                    self.assume_guarded(
+                                        s,
+                                        &le(&LinExpr::from_const(0), &res)?,
+                                        e.span,
+                                    )?;
+                                    self.assume_guarded(
+                                        s,
+                                        &le(&res, &LinExpr::from_i256(c.num))?,
+                                        e.span,
+                                    )?;
                                 }
                             }
                             Some(res)
@@ -274,54 +374,7 @@ impl Engine<'_> {
                 let [BracketItem::Expr(index)] = items.as_slice() else {
                     return None;
                 };
-                let name = expr_place_key(target)?;
-                let id = *s.arrays.get(&name)?;
-                if s.types
-                    .get(&format!("{name}[]"))
-                    .is_some_and(|t| matches!(t.as_str(), "f64" | "f32" | "real"))
-                {
-                    return None;
-                }
-                let i = self.linear(s, index)?;
-                if !self.checking_fact {
-                    let len = s.env.get(&format!("{name}.len"))?.clone();
-                    self.prove(
-                        s,
-                        &range(&LinExpr::from_const(0), &i, &len)?,
-                        "index_bounds",
-                        e.span,
-                    )?;
-                    if self.model.is_some()
-                        && s.concrete_path()
-                        && let (Some(index), Some(size)) = (i.as_const(), len.as_const())
-                        && index.den == 1
-                        && size.den == 1
-                        && size.num >= 0
-                        && !(I256::ZERO..size.num).contains(&index.num)
-                    {
-                        let ob = self.obligations.last_mut()?;
-                        ob.code = "V0101";
-                        ob.message = format!(
-                            "Index {} is outside a sequence of length {}.",
-                            index.num, size.num
-                        );
-                        ob.status = ProofStatus::Refuted {
-                            counterexample: ValidatedCounterexample {
-                                validated: true,
-                                inputs: BTreeMap::from([(
-                                    format!("{name}.len"),
-                                    size.num.to_string(),
-                                )]),
-                                observed: BTreeMap::from([("index".into(), index.num.to_string())]),
-                                expected: BTreeMap::from([(
-                                    "index".into(),
-                                    format!("0..{}", size.num),
-                                )]),
-                            },
-                        };
-                    }
-                    self.instantiate(s, &i)?;
-                }
+                let (name, id, i) = self.check_index_bounds(s, target, index, e.span)?;
                 if let Some((_, _, v)) = self.selects.iter().find(|(a, k, _)| *a == id && k == &i) {
                     return Some(v.clone());
                 }
@@ -329,9 +382,9 @@ impl Engine<'_> {
                 if let Some(limits) = s
                     .types
                     .get(&format!("{name}[]"))
-                    .and_then(|ty| integer_range(&v, ty))
+                    .and_then(|ty| integer_range(&v, ty, max_dnf))
                 {
-                    assume(s, &limits)?;
+                    self.assume_guarded(s, &limits, e.span)?;
                 }
                 self.selects.push((id, i, v.clone()));
                 Some(v)
@@ -362,7 +415,15 @@ impl Engine<'_> {
 
     /// Integer division truncates toward zero. For a positive divisor d,
     /// x = d*q + r and the remainder has the sign of x, with |r| < d.
-    fn divide(&mut self, s: &mut State, x: &LinExpr, divisor: I256, op: BinOp) -> Option<LinExpr> {
+    fn divide(
+        &mut self,
+        s: &mut State,
+        x: &LinExpr,
+        divisor: I256,
+        op: BinOp,
+        span: Span,
+    ) -> Option<LinExpr> {
+        let max_dnf = self.budget.max_dnf_clauses;
         if let Some(v) = x.as_const() {
             if v.den != 1 {
                 return None;
@@ -379,9 +440,17 @@ impl Engine<'_> {
         let r = x.sub(&q.scale(Rat::from_i256(d))?)?;
         let zero = LinExpr::from_const(0);
         let bound = LinExpr::from_i256(d);
-        let positive = dnf_and(&le(&zero, x)?, &range(&zero, &r, &bound)?)?;
-        let negative = dnf_and(&lt(x, &zero)?, &range(&zero, &r.neg()?, &bound)?)?;
-        assume(s, &either(positive, negative)?)?;
+        let positive = dnf_and(&le(&zero, x)?, &range(&zero, &r, &bound, max_dnf)?, max_dnf)?;
+        let negative = dnf_and(
+            &lt(x, &zero)?,
+            &range(&zero, &r.neg()?, &bound, max_dnf)?,
+            max_dnf,
+        )?;
+        let Some(combined) = either(positive, negative, max_dnf) else {
+            self.record_path_budget(span);
+            return None;
+        };
+        self.assume_guarded(s, &combined, span)?;
         if op == BinOp::Rem {
             Some(r)
         } else if divisor.is_neg() {
@@ -391,9 +460,10 @@ impl Engine<'_> {
         }
     }
 
-    fn instantiate(&mut self, s: &mut State, i: &LinExpr) -> Option<()> {
+    fn instantiate(&mut self, s: &mut State, i: &LinExpr, span: Span) -> Option<()> {
+        let max_dnf = self.budget.max_dnf_clauses;
         for f in s.facts.clone() {
-            let inside = range(&f.lo, i, &f.hi)?;
+            let inside = range(&f.lo, i, &f.hi, max_dnf)?;
             let mut snapshot = State {
                 guards: truth(),
                 env: f.env,
@@ -407,7 +477,15 @@ impl Engine<'_> {
             let body = self.formula(&mut snapshot, &f.body);
             self.executable = executing;
             self.checking_fact = false;
-            assume(s, &either(negate(&inside)?, body?)?)?;
+            let Some(neg_inside) = negate(&inside, max_dnf) else {
+                self.record_path_budget(span);
+                return None;
+            };
+            let Some(imp) = either(neg_inside, body?, max_dnf) else {
+                self.record_path_budget(span);
+                return None;
+            };
+            self.assume_guarded(s, &imp, span)?;
         }
         Some(())
     }
@@ -646,11 +724,16 @@ impl Engine<'_> {
         }
         // The callee body executes with machine-typed parameters, including
         // when the caller supplied an otherwise unconstrained struct field.
+        let max_dnf = self.budget.max_dnf_clauses;
         for (arg, ty) in &inner.types {
             if let Some(value) = inner.env.get(arg)
-                && let Some(range) = integer_range(value, ty)
+                && let Some(r) = integer_range(value, ty, max_dnf)
             {
-                inner.guards = dnf_and(&inner.guards, &range)?;
+                let Some(next_g) = dnf_and(&inner.guards, &r, max_dnf) else {
+                    self.record_path_budget(span);
+                    return None;
+                };
+                inner.guards = next_g;
             }
         }
         self.depth += 1;
@@ -701,8 +784,13 @@ impl Engine<'_> {
                 s.guards = path.guards;
                 return Some(v);
             }
-            assume(&mut path, &dnf_and(&le(&result, &v)?, &le(&v, &result)?)?)?;
-            alternatives = either(alternatives, path.guards)?;
+            let eq_f = dnf_and(&le(&result, &v)?, &le(&v, &result)?, max_dnf)?;
+            self.assume_guarded(&mut path, &eq_f, span)?;
+            let Some(next_alt) = either(alternatives, path.guards, max_dnf) else {
+                self.record_path_budget(span);
+                return None;
+            };
+            alternatives = next_alt;
         }
         self.executable = outer_exec;
         s.guards = alternatives;

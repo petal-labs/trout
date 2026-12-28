@@ -24,10 +24,36 @@ use trout_kernel::{
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
 
-const MAX_PATHS: usize = 64;
-const MAX_DNF_CLAUSES: usize = 64;
-const MAX_FM_VARS: usize = 12;
-const MAX_FM_ROWS: usize = 256;
+/// Solver exploration and linear-elimination budgets scaled cleanly from `VerifierPolicy::rlimit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SolverBudget {
+    pub(crate) max_paths: usize,
+    pub(crate) max_dnf_clauses: usize,
+    pub(crate) max_fm_vars: usize,
+    pub(crate) max_fm_rows: usize,
+}
+
+impl SolverBudget {
+    /// Baseline `rlimit` matching `VerifierPolicy::default().rlimit`.
+    pub(crate) const DEFAULT_RLIMIT: u64 = 100_000;
+
+    pub(crate) fn from_rlimit(rlimit: u64) -> Self {
+        let scale = |base: u128, min_v: u128, max_v: u128| -> usize {
+            let scaled = (u128::from(rlimit) * base) / u128::from(Self::DEFAULT_RLIMIT);
+            scaled.clamp(min_v, max_v) as usize
+        };
+        Self {
+            max_paths: scale(128, 4, 1024),
+            max_dnf_clauses: scale(128, 4, 1024),
+            max_fm_vars: scale(32, 4, 128),
+            max_fm_rows: scale(512, 16, 4096),
+        }
+    }
+
+    pub(crate) fn default_budget() -> Self {
+        Self::from_rlimit(Self::DEFAULT_RLIMIT)
+    }
+}
 
 /// Exact reduced rational (`den > 0`) using overflow-checked `I256` arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +159,16 @@ impl Rat {
     }
     fn is_neg(self) -> bool {
         self.num.is_neg()
+    }
+    fn abs(self) -> Self {
+        Self {
+            num: if self.num.is_neg() {
+                self.num.neg()
+            } else {
+                self.num
+            },
+            den: self.den,
+        }
     }
 
     fn cmp_rat(self, other: Self) -> Option<Ordering> {
@@ -357,10 +393,64 @@ struct FmRow {
     weights: Vec<Rat>,
 }
 
-fn solve_fourier_motzkin(ineqs: &[LinIneq]) -> FmResult {
+fn normalize_fm_row(row: &mut FmRow) {
+    let Some(lead) = row.coeffs.values().next().copied().map(Rat::abs) else {
+        return;
+    };
+    if lead == Rat::ONE || lead.is_zero() {
+        return;
+    }
+    let mut norm_coeffs = BTreeMap::new();
+    for (k, &v) in &row.coeffs {
+        let Some(nv) = v.div(lead) else {
+            return;
+        };
+        norm_coeffs.insert(k.clone(), nv);
+    }
+    let Some(norm_const) = row.const_lhs.div(lead) else {
+        return;
+    };
+    let mut norm_weights = Vec::with_capacity(row.weights.len());
+    for &w in &row.weights {
+        let Some(nw) = w.div(lead) else {
+            return;
+        };
+        norm_weights.push(nw);
+    }
+    row.coeffs = norm_coeffs;
+    row.const_lhs = norm_const;
+    row.weights = norm_weights;
+}
+
+/// Inserts `row` into `rows` while keeping only the tightest bound for identical coefficient
+/// vectors. Returns `false` if inserting a genuinely new row would exceed `max_rows`.
+fn push_dedup_fm_row(rows: &mut Vec<FmRow>, mut row: FmRow, max_rows: usize) -> bool {
+    normalize_fm_row(&mut row);
+    for existing in rows.iter_mut() {
+        if existing.coeffs == row.coeffs
+            && let Some(ord) = existing.const_lhs.cmp_rat(row.const_lhs)
+        {
+            match ord {
+                Ordering::Greater => return true,
+                Ordering::Equal if existing.strict || !row.strict => return true,
+                Ordering::Equal | Ordering::Less => {
+                    *existing = row;
+                    return true;
+                }
+            }
+        }
+    }
+    if rows.len() >= max_rows {
+        return false;
+    }
+    rows.push(row);
+    true
+}
+
+fn solve_fourier_motzkin(ineqs: &[LinIneq], budget: SolverBudget) -> FmResult {
     let m = ineqs.len();
     let mut rows: Vec<FmRow> = Vec::with_capacity(m);
-    let mut all_vars: BTreeSet<String> = BTreeSet::new();
+    let mut remaining_vars: BTreeSet<String> = BTreeSet::new();
 
     for (idx, ineq) in ineqs.iter().enumerate() {
         let mut weights = vec![Rat::ZERO; m];
@@ -373,31 +463,67 @@ fn solve_fourier_motzkin(ineqs: &[LinIneq]) -> FmResult {
             continue; // tautology `k <= 0` or `k < 0`
         }
         for v in ineq.lhs.terms.keys() {
-            all_vars.insert(v.clone());
+            remaining_vars.insert(v.clone());
         }
-        rows.push(FmRow {
+        let row = FmRow {
             coeffs: ineq.lhs.terms.clone(),
             const_lhs: ineq.lhs.constant,
             strict: ineq.strict,
             weights,
-        });
+        };
+        // Deduplicate identical input rows while retaining initial budget headroom.
+        if !push_dedup_fm_row(&mut rows, row, budget.max_fm_rows.max(m)) {
+            return FmResult::Inconclusive;
+        }
     }
 
-    if all_vars.len() > MAX_FM_VARS {
-        return FmResult::Inconclusive;
-    }
+    let mut history: Vec<(String, Vec<FmRow>)> = Vec::with_capacity(remaining_vars.len());
 
-    let var_order: Vec<String> = all_vars.into_iter().collect();
-    let mut history: Vec<(String, Vec<FmRow>)> = Vec::with_capacity(var_order.len());
+    while !remaining_vars.is_empty() {
+        // Pick the variable with the smallest fill-in `pos * neg` (tiebreak: `pos + neg`,
+        // then lexicographic via `BTreeSet` iteration order for complete determinism).
+        let mut best_var: Option<String> = None;
+        let mut best_prod = usize::MAX;
+        let mut best_deg = usize::MAX;
+        for v in &remaining_vars {
+            let mut pos_c = 0usize;
+            let mut neg_c = 0usize;
+            for r in &rows {
+                match r.coeffs.get(v).copied() {
+                    Some(c) if c.is_pos() => pos_c += 1,
+                    Some(c) if c.is_neg() => neg_c += 1,
+                    _ => {}
+                }
+            }
+            let prod = pos_c.saturating_mul(neg_c);
+            let deg = pos_c + neg_c;
+            if prod < best_prod || (prod == best_prod && deg < best_deg) {
+                best_prod = prod;
+                best_deg = deg;
+                best_var = Some(v.clone());
+                if prod == 0 && deg <= 1 {
+                    break;
+                }
+            }
+        }
+        let Some(var) = best_var else {
+            break;
+        };
+        // Non-expanding eliminations (`pos * neg <= 1`) strictly shrink the system and peel
+        // off irrelevant parameters/slice lengths (e.g. unused columns in UI loops) for free.
+        // Only enforce `max_fm_vars` once every remaining variable would expand the system.
+        if best_prod > 1 && remaining_vars.len() > budget.max_fm_vars {
+            return FmResult::Inconclusive;
+        }
+        remaining_vars.remove(&var);
 
-    for var in &var_order {
         history.push((var.clone(), rows.clone()));
         let mut pos = Vec::new();
         let mut neg = Vec::new();
         let mut zero = Vec::new();
 
         for r in rows {
-            match r.coeffs.get(var).copied() {
+            match r.coeffs.get(&var).copied() {
                 Some(c) if c.is_pos() => pos.push(r),
                 Some(c) if c.is_neg() => neg.push(r),
                 _ => zero.push(r),
@@ -406,15 +532,15 @@ fn solve_fourier_motzkin(ineqs: &[LinIneq]) -> FmResult {
 
         let mut next_rows = zero;
         for p in &pos {
-            let cp = p.coeffs[var];
+            let cp = p.coeffs[&var];
             for n in &neg {
-                let Some(cn) = n.coeffs[var].neg() else {
+                let Some(cn) = n.coeffs[&var].neg() else {
                     return FmResult::Inconclusive;
                 };
                 // Combine: cn * p + cp * n (eliminates `var` with positive multipliers!)
                 let mut coeffs = BTreeMap::new();
                 for (k, v) in &p.coeffs {
-                    if k == var {
+                    if k == &var {
                         continue;
                     }
                     let Some(sv) = v.mul(cn) else {
@@ -425,7 +551,7 @@ fn solve_fourier_motzkin(ineqs: &[LinIneq]) -> FmResult {
                     }
                 }
                 for (k, v) in &n.coeffs {
-                    if k == var {
+                    if k == &var {
                         continue;
                     }
                     let Some(sv) = v.mul(cp) else {
@@ -473,19 +599,24 @@ fn solve_fourier_motzkin(ineqs: &[LinIneq]) -> FmResult {
                     continue; // redundant tautology
                 }
 
-                // Normalize row by dividing by leading coeff's magnitude to keep fractions small
-                if next_rows.len() >= MAX_FM_ROWS {
-                    return FmResult::Inconclusive;
-                }
-                next_rows.push(FmRow {
+                let row = FmRow {
                     coeffs,
                     const_lhs,
                     strict,
                     weights,
-                });
+                };
+                if !push_dedup_fm_row(&mut next_rows, row, budget.max_fm_rows) {
+                    return FmResult::Inconclusive;
+                }
             }
         }
         rows = next_rows;
+        remaining_vars.clear();
+        for r in &rows {
+            for v in r.coeffs.keys() {
+                remaining_vars.insert(v.clone());
+            }
+        }
     }
 
     // All variables eliminated without contradiction -> SAT! Back-substitute a concrete point.
@@ -614,19 +745,33 @@ fn pick_witness_in_interval(lo: Option<(Rat, bool)>, hi: Option<(Rat, bool)>) ->
 
 /// Checks relational anti-vacuity across all `req` clauses (e.g., `req a > b && b > c && c > a`).
 pub fn check_relational_vacuity(contracts: &[ContractClause]) -> Option<(String, Span)> {
-    check_relational_vacuity_with_env(contracts, &BTreeMap::new(), &[])
+    check_relational_vacuity_with_env(
+        contracts,
+        &BTreeMap::new(),
+        &[],
+        SolverBudget::default_budget(),
+    )
 }
 
 /// Checks relational anti-vacuity across all `req` clauses using parameter types from `sig`.
-pub(crate) fn check_relational_vacuity_for_sig(sig: &FnSig) -> Option<(String, Span)> {
+pub(crate) fn check_relational_vacuity_for_sig(
+    sig: &FnSig,
+    policy: &VerifierPolicy,
+) -> Option<(String, Span)> {
     let sig_env = seed_sig_env(sig)?;
-    check_relational_vacuity_with_env(&sig.contracts, &sig_env.init_env, &sig_env.type_guards)
+    check_relational_vacuity_with_env(
+        &sig.contracts,
+        &sig_env.init_env,
+        &sig_env.type_guards,
+        SolverBudget::from_rlimit(policy.rlimit),
+    )
 }
 
 fn check_relational_vacuity_with_env(
     contracts: &[ContractClause],
     init_env: &BTreeMap<String, SymVal>,
     type_guards: &[LinIneq],
+    budget: SolverBudget,
 ) -> Option<(String, Span)> {
     let reqs: Vec<&ContractClause> = contracts
         .iter()
@@ -638,15 +783,15 @@ fn check_relational_vacuity_with_env(
     let no_callees = Callees::default();
     let mut dnf: Vec<Vec<LinIneq>> = vec![type_guards.to_vec()];
     for r in &reqs {
-        let bf = lower_bool_form(&r.expr, init_env, init_env, None, &no_callees, 0)?;
-        dnf = dnf_and(&dnf, &bf.pos)?;
+        let bf = lower_bool_form(&r.expr, init_env, init_env, None, &no_callees, 0, budget)?;
+        dnf = dnf_and(&dnf, &bf.pos, budget.max_dnf_clauses)?;
     }
     if dnf.is_empty() {
         return Some(("precondition simplifies to false".into(), reqs[0].span));
     }
     let all_unsat = dnf
         .iter()
-        .all(|conj| matches!(solve_fourier_motzkin(conj), FmResult::Unsat(_)));
+        .all(|conj| matches!(solve_fourier_motzkin(conj, budget), FmResult::Unsat(_)));
     if all_unsat {
         Some((
             "conjunction of `req` preconditions is unsatisfiable (vacuous contract)".into(),
@@ -734,44 +879,44 @@ impl BoolForm {
         }
     }
 
-    fn and(&self, other: &Self) -> Option<Self> {
+    fn and(&self, other: &Self, max_clauses: usize) -> Option<Self> {
         Some(Self {
-            pos: dnf_and(&self.pos, &other.pos)?,
-            neg: dnf_or(&self.neg, &other.neg)?,
+            pos: dnf_and(&self.pos, &other.pos, max_clauses)?,
+            neg: dnf_or(&self.neg, &other.neg, max_clauses)?,
         })
     }
 
-    fn or(&self, other: &Self) -> Option<Self> {
+    fn or(&self, other: &Self, max_clauses: usize) -> Option<Self> {
         Some(Self {
-            pos: dnf_or(&self.pos, &other.pos)?,
-            neg: dnf_and(&self.neg, &other.neg)?,
+            pos: dnf_or(&self.pos, &other.pos, max_clauses)?,
+            neg: dnf_and(&self.neg, &other.neg, max_clauses)?,
         })
     }
 
     /// Equivalence `P == Q`: positive `(P && Q) || (!P && !Q)`, negated `(P && !Q) || (!P && Q)`.
-    fn iff(&self, other: &Self) -> Option<Self> {
-        let pp = dnf_and(&self.pos, &other.pos)?;
-        let nn = dnf_and(&self.neg, &other.neg)?;
-        let pn = dnf_and(&self.pos, &other.neg)?;
-        let np = dnf_and(&self.neg, &other.pos)?;
+    fn iff(&self, other: &Self, max_clauses: usize) -> Option<Self> {
+        let pp = dnf_and(&self.pos, &other.pos, max_clauses)?;
+        let nn = dnf_and(&self.neg, &other.neg, max_clauses)?;
+        let pn = dnf_and(&self.pos, &other.neg, max_clauses)?;
+        let np = dnf_and(&self.neg, &other.pos, max_clauses)?;
         Some(Self {
-            pos: dnf_or(&pp, &nn)?,
-            neg: dnf_or(&pn, &np)?,
+            pos: dnf_or(&pp, &nn, max_clauses)?,
+            neg: dnf_or(&pn, &np, max_clauses)?,
         })
     }
 
-    fn xor(&self, other: &Self) -> Option<Self> {
-        Some(self.iff(other)?.not())
+    fn xor(&self, other: &Self, max_clauses: usize) -> Option<Self> {
+        Some(self.iff(other, max_clauses)?.not())
     }
 
-    fn ite(cond: &Self, then_f: &Self, else_f: &Self) -> Option<Self> {
-        let t_pos = dnf_and(&cond.pos, &then_f.pos)?;
-        let e_pos = dnf_and(&cond.neg, &else_f.pos)?;
-        let t_neg = dnf_and(&cond.pos, &then_f.neg)?;
-        let e_neg = dnf_and(&cond.neg, &else_f.neg)?;
+    fn ite(cond: &Self, then_f: &Self, else_f: &Self, max_clauses: usize) -> Option<Self> {
+        let t_pos = dnf_and(&cond.pos, &then_f.pos, max_clauses)?;
+        let e_pos = dnf_and(&cond.neg, &else_f.pos, max_clauses)?;
+        let t_neg = dnf_and(&cond.pos, &then_f.neg, max_clauses)?;
+        let e_neg = dnf_and(&cond.neg, &else_f.neg, max_clauses)?;
         Some(Self {
-            pos: dnf_or(&t_pos, &e_pos)?,
-            neg: dnf_or(&t_neg, &e_neg)?,
+            pos: dnf_or(&t_pos, &e_pos, max_clauses)?,
+            neg: dnf_or(&t_neg, &e_neg, max_clauses)?,
         })
     }
 
@@ -920,11 +1065,15 @@ fn lower_lin_expr_val(
     }
 }
 
-fn dnf_and(a: &[Vec<LinIneq>], b: &[Vec<LinIneq>]) -> Option<Vec<Vec<LinIneq>>> {
+fn dnf_and(
+    a: &[Vec<LinIneq>],
+    b: &[Vec<LinIneq>],
+    max_clauses: usize,
+) -> Option<Vec<Vec<LinIneq>>> {
     let mut out = Vec::new();
     for ca in a {
         for cb in b {
-            if out.len() >= MAX_DNF_CLAUSES {
+            if out.len() >= max_clauses {
                 return None;
             }
             let mut merged = ca.clone();
@@ -935,8 +1084,8 @@ fn dnf_and(a: &[Vec<LinIneq>], b: &[Vec<LinIneq>]) -> Option<Vec<Vec<LinIneq>>> 
     Some(out)
 }
 
-fn dnf_or(a: &[Vec<LinIneq>], b: &[Vec<LinIneq>]) -> Option<Vec<Vec<LinIneq>>> {
-    if a.len() + b.len() > MAX_DNF_CLAUSES {
+fn dnf_or(a: &[Vec<LinIneq>], b: &[Vec<LinIneq>], max_clauses: usize) -> Option<Vec<Vec<LinIneq>>> {
+    if a.len() + b.len() > max_clauses {
         return None;
     }
     let mut out = Vec::with_capacity(a.len() + b.len());
@@ -996,14 +1145,25 @@ fn lower_bool_form(
     ret_val: Option<&SymVal>,
     callees: &Callees<'_>,
     depth: usize,
+    budget: SolverBudget,
 ) -> Option<BoolForm> {
     match &expr.kind {
-        ExprKind::Grouped(inner) => lower_bool_form(inner, env, old_env, ret_val, callees, depth),
-        ExprKind::Block(b) if b.stmts.is_empty() => {
-            lower_bool_form(b.tail.as_deref()?, env, old_env, ret_val, callees, depth)
+        ExprKind::Grouped(inner) => {
+            lower_bool_form(inner, env, old_env, ret_val, callees, depth, budget)
         }
+        ExprKind::Block(b) if b.stmts.is_empty() => lower_bool_form(
+            b.tail.as_deref()?,
+            env,
+            old_env,
+            ret_val,
+            callees,
+            depth,
+            budget,
+        ),
         ExprKind::BoolLit(b) => Some(BoolForm::from_const(*b)),
-        ExprKind::Old(inner) => lower_bool_form(inner, old_env, old_env, None, callees, depth),
+        ExprKind::Old(inner) => {
+            lower_bool_form(inner, old_env, old_env, None, callees, depth, budget)
+        }
         ExprKind::Ident(name) => {
             if name == "ret"
                 && let Some(SymVal::Bool(bf)) = ret_val
@@ -1025,24 +1185,24 @@ fn lower_bool_form(
         ExprKind::Unary {
             op: UnaryOp::Not,
             expr: inner,
-        } => Some(lower_bool_form(inner, env, old_env, ret_val, callees, depth)?.not()),
+        } => Some(lower_bool_form(inner, env, old_env, ret_val, callees, depth, budget)?.not()),
         ExprKind::Binary {
             op: BinOp::And,
             lhs,
             rhs,
         } => {
-            let l = lower_bool_form(lhs, env, old_env, ret_val, callees, depth)?;
-            let r = lower_bool_form(rhs, env, old_env, ret_val, callees, depth)?;
-            l.and(&r)
+            let l = lower_bool_form(lhs, env, old_env, ret_val, callees, depth, budget)?;
+            let r = lower_bool_form(rhs, env, old_env, ret_val, callees, depth, budget)?;
+            l.and(&r, budget.max_dnf_clauses)
         }
         ExprKind::Binary {
             op: BinOp::Or,
             lhs,
             rhs,
         } => {
-            let l = lower_bool_form(lhs, env, old_env, ret_val, callees, depth)?;
-            let r = lower_bool_form(rhs, env, old_env, ret_val, callees, depth)?;
-            l.or(&r)
+            let l = lower_bool_form(lhs, env, old_env, ret_val, callees, depth, budget)?;
+            let r = lower_bool_form(rhs, env, old_env, ret_val, callees, depth, budget)?;
+            l.or(&r, budget.max_dnf_clauses)
         }
         ExprKind::Binary {
             op: op @ (BinOp::Eq | BinOp::Ne),
@@ -1055,12 +1215,12 @@ fn lower_bool_form(
             ) {
                 return BoolForm::from_int_cmp(*op, &l, &r);
             }
-            let l = lower_bool_form(lhs, env, old_env, ret_val, callees, depth)?;
-            let r = lower_bool_form(rhs, env, old_env, ret_val, callees, depth)?;
+            let l = lower_bool_form(lhs, env, old_env, ret_val, callees, depth, budget)?;
+            let r = lower_bool_form(rhs, env, old_env, ret_val, callees, depth, budget)?;
             if *op == BinOp::Eq {
-                l.iff(&r)
+                l.iff(&r, budget.max_dnf_clauses)
             } else {
-                l.xor(&r)
+                l.xor(&r, budget.max_dnf_clauses)
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
@@ -1078,10 +1238,10 @@ fn lower_bool_form(
             }
             let te = then_branch.tail.as_deref()?;
             let eb = else_branch.as_deref()?;
-            let c = lower_bool_form(cond, env, old_env, ret_val, callees, depth)?;
-            let t = lower_bool_form(te, env, old_env, ret_val, callees, depth)?;
-            let e = lower_bool_form(eb, env, old_env, ret_val, callees, depth)?;
-            BoolForm::ite(&c, &t, &e)
+            let c = lower_bool_form(cond, env, old_env, ret_val, callees, depth, budget)?;
+            let t = lower_bool_form(te, env, old_env, ret_val, callees, depth, budget)?;
+            let e = lower_bool_form(eb, env, old_env, ret_val, callees, depth, budget)?;
+            BoolForm::ite(&c, &t, &e, budget.max_dnf_clauses)
         }
         ExprKind::Call { callee, args } if depth < 4 => {
             let name = direct_call_name(callee)?;
@@ -1119,14 +1279,22 @@ fn lower_bool_form(
                 }
                 let aval = if is_bool_type(ty) {
                     SymVal::Bool(lower_bool_form(
-                        &a.expr, env, old_env, ret_val, callees, depth,
+                        &a.expr, env, old_env, ret_val, callees, depth, budget,
                     )?)
                 } else {
                     SymVal::Int(lower_lin_expr_val(&a.expr, env, old_env, ret_val)?)
                 };
                 callee_env.insert(pname.clone(), aval);
             }
-            lower_bool_form(rhs, &callee_env, &callee_env, None, callees, depth + 1)
+            lower_bool_form(
+                rhs,
+                &callee_env,
+                &callee_env,
+                None,
+                callees,
+                depth + 1,
+                budget,
+            )
         }
         _ => None,
     }
@@ -1180,6 +1348,8 @@ struct SymExecCtx<'a> {
     callees: &'a Callees<'a>,
     spec_hash: &'a str,
     policy: &'a VerifierPolicy,
+    budget: SolverBudget,
+    budget_exhausted: bool,
     certify: bool,
     serial: usize,
     proven_count: usize,
@@ -1198,7 +1368,7 @@ impl SymExecCtx<'_> {
 
     /// Returns `true` iff `atoms` is proven unsatisfiable (and kernel-checked when `self.certify`).
     fn is_unsat_certified(&mut self, atoms: &[LinIneq], label: &str) -> bool {
-        let FmResult::Unsat(weights) = solve_fourier_motzkin(atoms) else {
+        let FmResult::Unsat(weights) = solve_fourier_motzkin(atoms, self.budget) else {
             return false;
         };
         if !self.certify {
@@ -1288,7 +1458,8 @@ fn sym_exec_block(
                 }
                 StmtKind::Pool { .. } => return None,
             }
-            if next.len() > MAX_PATHS {
+            if next.len() > ctx.budget.max_paths {
+                ctx.budget_exhausted = true;
                 return None;
             }
         }
@@ -1305,7 +1476,8 @@ fn sym_exec_block(
             for (ns, val) in sym_exec_expr(tail, s, ctx)? {
                 out.push((ns, val));
             }
-            if out.len() > MAX_PATHS {
+            if out.len() > ctx.budget.max_paths {
+                ctx.budget_exhausted = true;
                 return None;
             }
         }
@@ -1446,9 +1618,9 @@ fn sym_exec_expr(
                     for (rs, rv) in sym_exec_expr(rhs, ls, ctx)? {
                         let SymVal::Bool(rb) = rv else { return None };
                         let combined = if *op == BinOp::And {
-                            lb.and(&rb)?
+                            lb.and(&rb, ctx.budget.max_dnf_clauses)?
                         } else {
-                            lb.or(&rb)?
+                            lb.or(&rb, ctx.budget.max_dnf_clauses)?
                         };
                         out.push((rs, SymVal::Bool(combined)));
                     }
@@ -1499,7 +1671,8 @@ fn sym_exec_expr(
                         }
                     }
                 }
-                if out.len() > MAX_PATHS {
+                if out.len() > ctx.budget.max_paths {
+                    ctx.budget_exhausted = true;
                     return None;
                 }
             }
@@ -1635,13 +1808,18 @@ fn sym_exec_expr(
                             SymVal::Int(l),
                             SymVal::Int(r),
                         ) => SymVal::Bool(BoolForm::from_int_cmp(*op, &l, &r)?),
-                        (BinOp::Eq, SymVal::Bool(l), SymVal::Bool(r)) => SymVal::Bool(l.iff(&r)?),
-                        (BinOp::Ne, SymVal::Bool(l), SymVal::Bool(r)) => SymVal::Bool(l.xor(&r)?),
+                        (BinOp::Eq, SymVal::Bool(l), SymVal::Bool(r)) => {
+                            SymVal::Bool(l.iff(&r, ctx.budget.max_dnf_clauses)?)
+                        }
+                        (BinOp::Ne, SymVal::Bool(l), SymVal::Bool(r)) => {
+                            SymVal::Bool(l.xor(&r, ctx.budget.max_dnf_clauses)?)
+                        }
                         _ => return None,
                     };
                     out.push((rs, val));
                 }
-                if out.len() > MAX_PATHS {
+                if out.len() > ctx.budget.max_paths {
+                    ctx.budget_exhausted = true;
                     return None;
                 }
             }
@@ -1681,7 +1859,8 @@ fn sym_exec_expr(
                         out.push((st, SymVal::Int(LinExpr::from_const(0))));
                     }
                 }
-                if out.len() > MAX_PATHS {
+                if out.len() > ctx.budget.max_paths {
+                    ctx.budget_exhausted = true;
                     return None;
                 }
             }
@@ -1727,7 +1906,8 @@ fn sym_exec_call(
                 nvals.push(v);
                 next.push((ns, nvals));
             }
-            if next.len() > MAX_PATHS {
+            if next.len() > ctx.budget.max_paths {
+                ctx.budget_exhausted = true;
                 return None;
             }
         }
@@ -1773,13 +1953,20 @@ fn sym_exec_call(
 
         // 1. Check every `req` of the callee under caller's current path guards.
         for req in &req_clauses {
-            let req_bf =
-                lower_bool_form(&req.expr, &callee_env, &callee_env, None, ctx.callees, 0)?;
+            let req_bf = lower_bool_form(
+                &req.expr,
+                &callee_env,
+                &callee_env,
+                None,
+                ctx.callees,
+                0,
+                ctx.budget,
+            )?;
             let mut req_status: Option<ProofStatus> = None;
             for n_conj in &req_bf.neg {
                 let mut atoms = st.guards.clone();
                 atoms.extend(n_conj.iter().cloned());
-                match solve_fourier_motzkin(&atoms) {
+                match solve_fourier_motzkin(&atoms, ctx.budget) {
                     FmResult::Unsat(weights) => {
                         if ctx.certify {
                             let vc = format!(
@@ -1855,7 +2042,10 @@ fn sym_exec_call(
                         }
                         return None;
                     }
-                    FmResult::Inconclusive => return None,
+                    FmResult::Inconclusive => {
+                        ctx.budget_exhausted = true;
+                        return None;
+                    }
                 }
             }
             if ctx.certify {
@@ -1882,6 +2072,7 @@ fn sym_exec_call(
                     None,
                     ctx.callees,
                     0,
+                    ctx.budget,
                 )?)
             } else {
                 SymVal::Int(lower_lin_expr_val(eq_rhs, &callee_env, &callee_env, None)?)
@@ -1910,6 +2101,7 @@ fn sym_exec_call(
                 Some(&ret_val),
                 ctx.callees,
                 0,
+                ctx.budget,
             )?;
             let mut next_branches = Vec::new();
             for br in branches {
@@ -1920,7 +2112,8 @@ fn sym_exec_call(
                         next_branches.push(nst);
                     }
                 }
-                if next_branches.len() > MAX_PATHS {
+                if next_branches.len() > ctx.budget.max_paths {
+                    ctx.budget_exhausted = true;
                     return None;
                 }
             }
@@ -1929,7 +2122,8 @@ fn sym_exec_call(
         for br in branches {
             out.push((br, ret_val.clone()));
         }
-        if out.len() > MAX_PATHS {
+        if out.len() > ctx.budget.max_paths {
+            ctx.budget_exhausted = true;
             return None;
         }
     }
@@ -2570,8 +2764,9 @@ fn eval_expr_concrete(
             let outer: BTreeSet<_> = env.keys().cloned().collect();
             let mut cur = lo;
             let mut step = 0usize;
+            let max_steps = SolverBudget::default_budget().max_paths;
             while cur < hi {
-                if step == MAX_PATHS {
+                if step == max_steps {
                     return None;
                 }
                 env.insert(var.clone(), ConcreteVal::Int(cur));
@@ -2860,6 +3055,7 @@ pub(crate) fn verify_general_fn_with_callees(
         return None;
     }
 
+    let budget = SolverBudget::from_rlimit(policy.rlimit);
     let sig_env = seed_sig_env(spec_sig)?;
     let mut req_dnf: Vec<Vec<LinIneq>> = vec![sig_env.type_guards.clone()];
     for c in &spec_sig.contracts {
@@ -2871,8 +3067,9 @@ pub(crate) fn verify_general_fn_with_callees(
                 None,
                 callees,
                 0,
+                budget,
             )?;
-            req_dnf = dnf_and(&req_dnf, &bf.pos)?;
+            req_dnf = dnf_and(&req_dnf, &bf.pos, budget.max_dnf_clauses)?;
         }
     }
 
@@ -2884,6 +3081,8 @@ pub(crate) fn verify_general_fn_with_callees(
         callees,
         spec_hash,
         policy,
+        budget,
+        budget_exhausted: false,
         certify: true,
         serial: 0,
         proven_count: 0,
@@ -2910,6 +3109,25 @@ pub(crate) fn verify_general_fn_with_callees(
                 obligations.push(fail_ob);
                 return Some(obligations);
             }
+            if ctx.budget_exhausted {
+                let detail = format!(
+                    "symbolic path/linear solver budget exhausted under rlimit {} (max_paths={}, max_fm_vars={}, max_fm_rows={}); raise `@rlimit(...)` or simplify branching",
+                    policy.rlimit, budget.max_paths, budget.max_fm_vars, budget.max_fm_rows
+                );
+                obligations.extend(ctx.call_obligations);
+                obligations.push(ObligationResult {
+                    code: "V0401",
+                    kind: "solver_budget_exhausted",
+                    message: format!("Verification inconclusive for `{qname}`: {detail}."),
+                    span: impl_decl.sig.span,
+                    contract_span: Some(ens_clauses[0].span),
+                    status: ProofStatus::Unknown {
+                        reason: UnknownReason::RlimitExceeded,
+                        detail,
+                    },
+                });
+                return Some(obligations);
+            }
             return None;
         };
         all_paths.extend(paths);
@@ -2926,12 +3144,13 @@ pub(crate) fn verify_general_fn_with_callees(
                 Some(ret_v),
                 callees,
                 0,
+                budget,
             )?;
             for n_conj in &ens_bf.neg {
                 let mut atoms = p.guards.clone();
                 atoms.extend(n_conj.iter().cloned());
 
-                match solve_fourier_motzkin(&atoms) {
+                match solve_fourier_motzkin(&atoms, budget) {
                     FmResult::Unsat(weights) => {
                         let vc_label = format!("(vc general_post {qname} #{})", ctx.proven_count);
                         let status = emit_and_check_farkas_cert(
@@ -2993,7 +3212,22 @@ pub(crate) fn verify_general_fn_with_callees(
                         return Some(obligations);
                     }
                     FmResult::Inconclusive => {
-                        return None;
+                        let detail = format!(
+                            "linear solver budget exhausted under rlimit {} (max_fm_vars={}, max_fm_rows={}); raise `@rlimit(...)` or simplify the expression",
+                            policy.rlimit, budget.max_fm_vars, budget.max_fm_rows
+                        );
+                        obligations.push(ObligationResult {
+                            code: "V0401",
+                            kind: "solver_budget_exhausted",
+                            message: format!("Verification inconclusive for `{qname}`: {detail}."),
+                            span: impl_decl.sig.span,
+                            contract_span: Some(ens.span),
+                            status: ProofStatus::Unknown {
+                                reason: UnknownReason::RlimitExceeded,
+                                detail,
+                            },
+                        });
+                        return Some(obligations);
                     }
                 }
             }
@@ -3035,6 +3269,7 @@ pub(crate) fn verify_general_calls(
     spec_hash: &str,
     policy: &VerifierPolicy,
 ) -> Option<Vec<ObligationResult>> {
+    let budget = SolverBudget::from_rlimit(policy.rlimit);
     let sig_env = seed_sig_env(spec_sig)?;
     let mut req_dnf: Vec<Vec<LinIneq>> = vec![sig_env.type_guards.clone()];
     for c in &spec_sig.contracts {
@@ -3046,8 +3281,9 @@ pub(crate) fn verify_general_calls(
                 None,
                 callees,
                 0,
+                budget,
             )?;
-            req_dnf = dnf_and(&req_dnf, &bf.pos)?;
+            req_dnf = dnf_and(&req_dnf, &bf.pos, budget.max_dnf_clauses)?;
         }
     }
 
@@ -3059,6 +3295,8 @@ pub(crate) fn verify_general_calls(
         callees,
         spec_hash,
         policy,
+        budget,
+        budget_exhausted: false,
         certify: true,
         serial: 0,
         proven_count: 0,
@@ -3302,5 +3540,43 @@ pub fn unsafe_i128_neg(x: i128) -> i128
             "expected refuted overflow for unsafe_i128_neg: {:?}",
             statuses("unsafe_i128_neg")
         );
+    }
+
+    #[test]
+    fn solver_budget_scaling_and_fm_row_dedup_work() {
+        let tiny = SolverBudget::from_rlimit(5_000);
+        let def = SolverBudget::default_budget();
+        let high = SolverBudget::from_rlimit(1_000_000);
+        assert!(tiny.max_paths < def.max_paths && def.max_paths < high.max_paths);
+        assert!(tiny.max_fm_vars < def.max_fm_vars && def.max_fm_vars < high.max_fm_vars);
+        assert!(tiny.max_fm_rows < def.max_fm_rows && def.max_fm_rows < high.max_fm_rows);
+
+        // Row normalization + dominance deduplication keeps only the tightest bound.
+        let mut rows = Vec::new();
+        let mk = |c: i128, k: i128, strict: bool| FmRow {
+            coeffs: BTreeMap::from([("x".to_string(), Rat::from_int(c))]),
+            const_lhs: Rat::from_int(k),
+            strict,
+            weights: vec![Rat::ONE],
+        };
+        assert!(push_dedup_fm_row(&mut rows, mk(2, 4, false), 1)); // x + 2 <= 0
+        assert!(push_dedup_fm_row(&mut rows, mk(1, 1, false), 1)); // weaker x + 1 <= 0 -> ignored
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].const_lhs, Rat::from_int(2));
+        assert!(push_dedup_fm_row(&mut rows, mk(1, 2, true), 1)); // stricter x + 2 < 0 -> replaces
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].strict);
+        assert!(push_dedup_fm_row(&mut rows, mk(3, 12, false), 1)); // tighter x + 4 <= 0 -> replaces
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].const_lhs, Rat::from_int(4));
+        assert!(!rows[0].strict);
+        // Distinct variable respects max_rows = 1.
+        let other = FmRow {
+            coeffs: BTreeMap::from([("y".to_string(), Rat::from_int(-2))]),
+            const_lhs: Rat::from_int(0),
+            strict: false,
+            weights: vec![Rat::ONE],
+        };
+        assert!(!push_dedup_fm_row(&mut rows, other, 1));
     }
 }
