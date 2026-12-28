@@ -19,6 +19,8 @@ use ui::engine
 
 use ui::inspect
 
+use ui::ansi
+
 use ui::test_host
 
 const FILTER_ALL: i64 = 0
@@ -448,7 +450,7 @@ pub fn main() -> i64 ! IO, Env {
         }
         return 1
     }
-    let preview = match test_host::render_ansi_preview(mut p, hdr, fc, term_cols, term_rows, use_color) {
+    let preview = match ansi::render_ansi_preview(mut p, hdr, fc, term_cols, term_rows, use_color) {
         Ok(s) => s,
         Err(_) => return 1,
     }

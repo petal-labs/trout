@@ -4,6 +4,8 @@ use ui::frame
 
 use ui::view
 
+use ui::ansi
+
 use ui::test_host
 
 pub enum AppMsg {
@@ -72,7 +74,7 @@ fn print_viewport(label: Str, vp_w: i64, vp_h: i64, cols: i64, rows: i64) -> i64
         println("invariant error")
         return 1
     }
-    let out = match test_host::render_ansi_preview(mut p, hdr, cols_buf, cols, rows, false) {
+    let out = match ansi::render_ansi_preview(mut p, hdr, cols_buf, cols, rows, false) {
         Ok(s) => s,
         Err(_) => return 1,
     }

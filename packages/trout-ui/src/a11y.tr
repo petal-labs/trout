@@ -2,8 +2,6 @@
 // Stored alongside ABI v1 `FrameCols` so freestanding Wasm core layout buffers keep
 // their exact 51-slice ABI v1 layout while Phase 2+ hosts inspect key paths, roles,
 // accessibility names, focusability, checked state, and loud key-path diagnostics.
-use std::fmt
-
 use frame
 
 pub const ROLE_NONE: i64 = 0
@@ -246,62 +244,4 @@ pub fn find_by_key_path(node_count: i64, a: A11yCols, key_path: Str) -> i64 {
         }
     }
     frame::NO_NODE
-}
-
-pub fn write_meta_slice(mut w: fmt::Writer, a: A11yCols, off: i64, len: i64) {
-    if len <= 0 || off < 0 || off > a.meta_bytes.len -% len {
-        return
-    }
-    for i in 0..len {
-        let idx = off +% i
-        if idx >= 0 && idx < a.meta_bytes.len {
-            let _ = w.write_byte(a.meta_bytes[idx])
-        }
-    }
-}
-
-pub fn write_key_path(mut w: fmt::Writer, a: A11yCols, idx: i64) {
-    if idx < 0 || idx >= a.key_off.len || idx >= a.key_len.len {
-        return
-    }
-    write_meta_slice(mut w, a, a.key_off[idx], a.key_len[idx])
-}
-
-pub fn write_name(mut w: fmt::Writer, a: A11yCols, idx: i64) {
-    if idx < 0 || idx >= a.name_off.len || idx >= a.name_len.len {
-        return
-    }
-    write_meta_slice(mut w, a, a.name_off[idx], a.name_len[idx])
-}
-
-pub fn key_path_str(mut p: @stack, a: A11yCols, idx: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
-    if idx < 0 || idx >= a.key_off.len || idx >= a.key_len.len {
-        return Ok("")
-    }
-    let len = a.key_len[idx]
-    if len <= 0 {
-        return Ok("")
-    }
-    let mut w = fmt::writer(mut p, len +% 16)?
-    write_key_path(mut w, a, idx)
-    match w.into_str() {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(""),
-    }
-}
-
-pub fn name_str(mut p: @stack, a: A11yCols, idx: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
-    if idx < 0 || idx >= a.name_off.len || idx >= a.name_len.len {
-        return Ok("")
-    }
-    let len = a.name_len[idx]
-    if len <= 0 {
-        return Ok("")
-    }
-    let mut w = fmt::writer(mut p, len +% 16)?
-    write_name(mut w, a, idx)
-    match w.into_str() {
-        Ok(s) => Ok(s),
-        Err(_) => Ok(""),
-    }
 }

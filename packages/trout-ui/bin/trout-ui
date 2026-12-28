@@ -6,6 +6,7 @@ Subcommands:
   trout ui act <key-path> [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--reset] [--json]
   trout ui lint [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--json]
   trout ui preview [--manifest PATH] [--viewport WxH] [--cols N] [--rows N] [--color] [--actions A,B] [--session FILE]
+  trout ui png [--viewport WxH] [--output FILE] [--wasm FILE]
 
 MCP plugin protocol (`trout-mcp-plugin/v1`):
   trout-ui --trout-mcp-manifest
@@ -465,6 +466,80 @@ def run_mcp_server() -> int:
     return 0
 
 
+WEB_WASM_SOURCES = ["frame", "layout", "draw", "a11y", "view", "test_host", "engine", "core_step", "web"]
+
+
+def build_web_wasm(out: Path) -> None:
+    """Builds the freestanding `trout-ui` web core (zero Wasm imports)."""
+    src = Path(__file__).resolve().parent.parent / "src"
+    cmd = [
+        resolve_trout_bin(), "build", "--bin", "--release", "--lto", "thin",
+        "--target", "wasm32-unknown-unknown", "-o", str(out),
+        *[str(src / f"{name}.tr") for name in WEB_WASM_SOURCES],
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"wasm build failed:\n{res.stdout}{res.stderr}")
+
+
+def render_png(viewport: str, output: str, wasm: str | None) -> int:
+    """Renders the web demo through the Canvas 2D renderer in headless Chromium."""
+    import functools
+    import http.server
+    import threading
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("error: `trout ui png` needs Playwright (`pip install playwright && playwright install chromium`)", file=sys.stderr)
+        return 1
+    m = re.fullmatch(r"(\d+)x(\d+)", viewport)
+    if not m:
+        print("error: --viewport must look like 640x360", file=sys.stderr)
+        return 1
+    width, height = int(m.group(1)), int(m.group(2))
+    web = Path(__file__).resolve().parent.parent.parent / "trout-ui-web" / "web"
+    with tempfile.TemporaryDirectory(prefix="trout-ui-png-") as tmp:
+        site = Path(tmp) / "site"
+        shutil.copytree(web, site)
+        wasm_dst = site / "trout_ui_web.wasm"
+        if wasm:
+            shutil.copyfile(wasm, wasm_dst)
+        else:
+            build_web_wasm(wasm_dst)
+        page = (site / "index.html").read_text()
+        page = page.replace("width: 480px; height: 360px", f"width: {width}px; height: {height}px")
+        page = page.replace("width: 480,", f"width: {width},").replace("height: 360,", f"height: {height},")
+        (site / "index.html").write_text(page)
+
+        class QuietHandler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+        handler = functools.partial(QuietHandler, directory=str(site))
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch()
+                pg = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+                errors: list[str] = []
+                pg.on("pageerror", lambda e: errors.append(str(e)))
+                pg.goto(f"http://127.0.0.1:{server.server_address[1]}/index.html")
+                pg.wait_for_selector("body[data-ready='1']", timeout=15000)
+                pg.wait_for_selector("canvas[data-frame]", timeout=15000)
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+                pg.locator("#ui").screenshot(path=output)
+                browser.close()
+            if errors:
+                print("error: page errors: " + "; ".join(errors), file=sys.stderr)
+                return 1
+        finally:
+            server.shutdown()
+    print(json.dumps({"schema": "trout-ui-png/v1", "output": output, "width": width, "height": height, "renderer": "canvas2d"}))
+    return 0
+
+
 def print_usage() -> None:
     print(
         "trout-ui — Headless inspection, linting, action replay, and ANSI preview for Trout UI\n\n"
@@ -473,9 +548,39 @@ def print_usage() -> None:
         "  trout ui act <key-path> [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--reset] [--json]\n"
         "  trout ui lint [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--json]\n"
         "  trout ui preview [--manifest PATH] [--viewport WxH] [--cols N] [--rows N] [--color] [--actions A,B] [--session FILE]\n"
+        "  trout ui png [--viewport WxH] [--output FILE] [--wasm FILE]\n"
         "  trout-ui --trout-mcp-manifest\n"
         "  trout-ui mcp"
     )
+
+
+def parse_png(rest: list[str]) -> int:
+    viewport = "480x360"
+    output = "trout-ui.png"
+    wasm: str | None = None
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in ("--viewport", "--output", "-o", "--wasm") and i + 1 < len(rest):
+            i += 1
+            if tok == "--viewport":
+                viewport = rest[i]
+            elif tok == "--wasm":
+                wasm = rest[i]
+            else:
+                output = rest[i]
+        elif tok in ("-h", "--help"):
+            print_usage()
+            return 0
+        else:
+            print(f"error: unexpected argument `{tok}`", file=sys.stderr)
+            return 1
+        i += 1
+    try:
+        return render_png(viewport, output, wasm)
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def parse_cli(argv: list[str]) -> int:
@@ -489,6 +594,8 @@ def parse_cli(argv: list[str]) -> int:
         return run_mcp_server()
 
     subcmd = argv[0]
+    if subcmd == "png":
+        return parse_png(argv[1:])
     if subcmd not in ("snapshot", "act", "lint", "preview"):
         print(f"error: unknown `trout ui` subcommand `{subcmd}`", file=sys.stderr)
         print_usage()

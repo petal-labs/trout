@@ -1,0 +1,101 @@
+// Thin stateless Canvas 2D fallback renderer over the canonical 12-word draw
+// list. It keeps no retained scene: every call repaints from the command buffer.
+import {
+  CMD_BORDER, CMD_CLIP_POP, CMD_CLIP_PUSH, CMD_RECT, CMD_TEXT, DRAW_CMD_STRIDE, Q64,
+} from "./session.mjs";
+
+export const FONT_FAMILY = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+
+export function fontCss(pt) {
+  return `${pt}px ${FONT_FAMILY}`;
+}
+
+function rgba(v) {
+  const n = Number(BigInt.asUintN(32, v));
+  const a = (n & 0xff) / 255;
+  return `rgba(${(n >>> 24) & 0xff},${(n >>> 16) & 0xff},${(n >>> 8) & 0xff},${a})`;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  const rr = Math.min(r, w / 2, h / 2);
+  if (rr > 0) ctx.roundRect(x, y, w, h, rr);
+  else ctx.rect(x, y, w, h);
+}
+
+// `session.text(off, len)` resolves text bytes; `dpr` scales the backing store.
+export function renderCanvas2d(ctx, cmds, session, width, height, dpr = 1) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  let depth = 0;
+  for (let i = 0; i < cmds.length; i += DRAW_CMD_STRIDE) {
+    const op = Number(cmds[i]);
+    const x = Number(cmds[i + 1]) / Q64;
+    const y = Number(cmds[i + 2]) / Q64;
+    const w = Number(cmds[i + 3]) / Q64;
+    const h = Number(cmds[i + 4]) / Q64;
+    if (op === CMD_RECT) {
+      ctx.fillStyle = rgba(cmds[i + 6]);
+      roundRect(ctx, x, y, w, h, Number(cmds[i + 5]) / Q64);
+      ctx.fill();
+    } else if (op === CMD_BORDER) {
+      const bw = Number(cmds[i + 6]) / Q64;
+      ctx.strokeStyle = rgba(cmds[i + 7]);
+      ctx.lineWidth = bw;
+      roundRect(ctx, x + bw / 2, y + bw / 2, w - bw, h - bw, Number(cmds[i + 5]) / Q64);
+      ctx.stroke();
+    } else if (op === CMD_CLIP_PUSH) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+      ctx.clip();
+      depth += 1;
+    } else if (op === CMD_CLIP_POP) {
+      if (depth > 0) {
+        ctx.restore();
+        depth -= 1;
+      }
+    } else if (op === CMD_TEXT) {
+      const pt = Number(cmds[i + 5]) / Q64;
+      ctx.font = fontCss(pt);
+      ctx.fillStyle = rgba(cmds[i + 6]);
+      ctx.textBaseline = "top";
+      const text = session.text(Number(cmds[i + 7]), Number(cmds[i + 8]));
+      drawWrapped(ctx, text, x, y, w, pt * 1.25);
+    }
+  }
+  while (depth-- > 0) ctx.restore();
+}
+
+function drawWrapped(ctx, text, x, y, maxW, lineH) {
+  const lines = wrapLines((s) => ctx.measureText(s).width, text, maxW);
+  lines.forEach((line, n) => ctx.fillText(line, x, y + n * lineH));
+}
+
+// Greedy word wrap shared by measurement and painting so both agree.
+export function wrapLines(widthOf, text, maxW) {
+  if (!(maxW > 0) || widthOf(text) <= maxW + 0.01) return [text];
+  const lines = [];
+  let cur = "";
+  for (const word of text.split(" ")) {
+    const next = cur ? `${cur} ${word}` : word;
+    if (cur && widthOf(next) > maxW) {
+      lines.push(cur);
+      cur = word;
+    } else {
+      cur = next;
+    }
+  }
+  lines.push(cur);
+  return lines;
+}
+
+// Browser-delegated measurement for the NeedsText protocol (CSS px).
+export function canvasMeasurer(ctx) {
+  return (text, pt, maxW) => {
+    ctx.font = fontCss(pt);
+    const widthOf = (s) => ctx.measureText(s).width;
+    const lines = wrapLines(widthOf, text, maxW);
+    return { w: Math.max(...lines.map(widthOf)), h: lines.length * pt * 1.25 };
+  };
+}

@@ -1,0 +1,302 @@
+// Freestanding Wasm entry points for the `trout-ui-web` browser host.
+// Zero imports, no runtime archive. The JS host owns every column in linear
+// memory (built with `memory.grow`) and passes the header/column structs by
+// pointer; Trout only runs pure layout, draw, hit testing and the demo app.
+use a11y
+
+use draw
+
+use engine
+
+use frame
+
+use layout
+
+use view
+
+pub const WEB_ABI: i64 = 1
+
+const FILTER_ALL: i64 = 0
+
+const FILTER_ACTIVE: i64 = 1
+
+const FILTER_DONE: i64 = 2
+
+const MAX_TODOS: i64 = 8
+
+pub enum TodoMsg {
+    Add,
+    Toggle(i64),
+    Delete(i64),
+    SetFilter(i64),
+    ClearDone,
+}
+
+// Todo state as four words (host-persisted, little more than a bitmask pair).
+pub struct App {
+    pub count: i64,
+    pub active_mask: i64,
+    pub done_mask: i64,
+    pub filter: i64,
+}
+
+fn bit_is_set(mask: i64, idx: i64) -> bool {
+    if idx < 0 || idx >= 30 {
+        return false
+    }
+    ((mask >> idx) & 1) != 0
+}
+
+fn bit_set(mask: i64, idx: i64) -> i64 {
+    if idx < 0 || idx >= 30 {
+        return mask
+    }
+    mask | (1 << idx)
+}
+
+fn bit_clear(mask: i64, idx: i64) -> i64 {
+    if idx < 0 || idx >= 30 {
+        return mask
+    }
+    mask & (~(1 << idx))
+}
+
+fn task_label(idx: i64) -> Str {
+    if idx == 0 {
+        "Write spec"
+    } else if idx == 1 {
+        "Run verifier"
+    } else if idx == 2 {
+        "Check UI lint"
+    } else if idx == 3 {
+        "Ship Phase 3"
+    } else if idx == 4 {
+        "Add keyboard nav"
+    } else if idx == 5 {
+        "Verify 0 fps idle"
+    } else if idx == 6 {
+        "Review snapshots"
+    } else {
+        "Follow-up task"
+    }
+}
+
+fn item_key(idx: i64) -> Str {
+    if idx == 0 {
+        "item_0"
+    } else if idx == 1 {
+        "item_1"
+    } else if idx == 2 {
+        "item_2"
+    } else if idx == 3 {
+        "item_3"
+    } else if idx == 4 {
+        "item_4"
+    } else if idx == 5 {
+        "item_5"
+    } else if idx == 6 {
+        "item_6"
+    } else {
+        "item_7"
+    }
+}
+
+fn remaining(app: App) -> i64 {
+    let mut n: i64 = 0
+    for i in 0..MAX_TODOS {
+        if bit_is_set(app.active_mask, i) && !bit_is_set(app.done_mask, i) {
+            n = n +% 1
+        }
+    }
+    n
+}
+
+fn update(mut app: App, m: TodoMsg) {
+    match m {
+        Add => {
+            if app.count < MAX_TODOS {
+                app.active_mask = bit_set(app.active_mask, app.count)
+                app.done_mask = bit_clear(app.done_mask, app.count)
+                app.count = app.count +% 1
+            }
+        },
+        Toggle(idx) => {
+            if bit_is_set(app.active_mask, idx) {
+                app.done_mask = app.done_mask ^ (1 << idx)
+            }
+        },
+        Delete(idx) => {
+            app.active_mask = bit_clear(app.active_mask, idx)
+            app.done_mask = bit_clear(app.done_mask, idx)
+        },
+        SetFilter(f) => {
+            app.filter = f
+        },
+        ClearDone => {
+            for i in 0..MAX_TODOS {
+                if bit_is_set(app.done_mask, i) {
+                    app.active_mask = bit_clear(app.active_mask, i)
+                    app.done_mask = bit_clear(app.done_mask, i)
+                }
+            }
+        },
+    }
+}
+
+fn draw_app(app: App, mut v: view::View[TodoMsg]) {
+    let root = v.col("root", frame::default_opts().with_fill().with_bg(0x0d1117ff).with_pad(frame::pt(12)).with_gap(frame::pt(10)).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
+    let hdr = v.row("header", frame::default_opts().with_fill_w().with_h(frame::pt(36)).with_pad(frame::pt(4)).with_gap(frame::pt(10)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
+    let _ = v.text("title", "Trout Todo", frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+    let _ = v.text_i64("remaining", remaining(app), frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+    let primary = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x1f6febff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0x79c0ffff, frame::pt(4))
+    let _ = v.button("add", "Add Task", primary, Add)
+    v.end(hdr)
+    let bar = v.row("filters", frame::default_opts().with_fill_w().with_h(frame::pt(36)).with_pad(frame::pt(4)).with_gap(frame::pt(8)).with_align(frame::ALIGN_START, frame::ALIGN_CENTER))
+    let normal = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x21262dff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4))
+    let all_opts = if app.filter == FILTER_ALL {
+        primary
+    } else {
+        normal
+    }
+    let act_opts = if app.filter == FILTER_ACTIVE {
+        primary
+    } else {
+        normal
+    }
+    let done_opts = if app.filter == FILTER_DONE {
+        primary
+    } else {
+        normal
+    }
+    let _ = v.button("all", "All", all_opts, SetFilter(FILTER_ALL))
+    let _ = v.button("active", "Active", act_opts, SetFilter(FILTER_ACTIVE))
+    let _ = v.button("done", "Done", done_opts, SetFilter(FILTER_DONE))
+    let _ = v.button("clear_done", "Clear Done", normal, ClearDone)
+    v.end(bar)
+    let list = v.scroll("list", frame::default_opts().with_fill().with_scroll(0, 0).with_pad(frame::pt(6)).with_gap(frame::pt(6)).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
+    let del_btn = frame::default_opts().with_w(frame::pt(72)).with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(8), frame::pt(4), frame::pt(8)).with_bg(0xb62324ff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0xff7b72ff, frame::pt(4))
+    for i in 0..MAX_TODOS {
+        if bit_is_set(app.active_mask, i) {
+            let is_done = bit_is_set(app.done_mask, i)
+            let show = app.filter == FILTER_ALL || (app.filter == FILTER_ACTIVE && !is_done) || (app.filter == FILTER_DONE && is_done)
+            if show {
+                let row = v.row(item_key(i), frame::default_opts().with_fill_w().with_h(frame::pt(32)).with_gap(frame::pt(8)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER))
+                let chk = frame::default_opts().with_fill_w().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(8), frame::pt(4), frame::pt(8)).with_bg(0x21262dff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4)).with_checked(is_done)
+                let _ = v.checkbox("toggle", task_label(i), chk, Toggle(i))
+                let _ = v.button("delete", "Delete", del_btn, Delete(i))
+                v.end(row)
+            }
+        }
+    }
+    v.end(list)
+    v.end(root)
+}
+
+pub fn ui_abi() -> i64
+  ens ret == 1
+{
+    1
+}
+
+pub fn ui_app_init(mut app: App) {
+    app.count = 3
+    app.active_mask = 7
+    app.done_mask = 1
+    app.filter = FILTER_ALL
+}
+
+pub fn ui_engine_init(mut eng: engine::Engine, vw_q64: i64, vh_q64: i64, scale_q64: i64) {
+    eng = engine::new_engine(vw_q64, vh_q64, scale_q64)
+}
+
+pub fn ui_header_init(mut header: frame::FrameHeader, vw_q64: i64, vh_q64: i64) {
+    header = frame::new_header(vw_q64, vh_q64)
+}
+
+// Rebuilds the node tree into the host columns. The host then drives
+// `ui_layout` (looping on NeedsText) and `ui_draw`.
+pub fn ui_build(app: App, mut header: frame::FrameHeader, cols: frame::FrameCols, mut a: a11y::A11yCols) -> i64 {
+    pool p = StackPool::fixed(32768)
+    let cap = cols.parent.len
+    let msgs = match p.try_alloc_slice[Option[TodoMsg]](cap, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let os = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let lcs = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let frame_no = header.frame_no
+    let mut v = view::new_view_with_a11y[TodoMsg](frame::new_header(header.viewport_w_q64, header.viewport_h_q64), cols, a, msgs, os, lcs)
+    draw_app(app, mut v)
+    header = v.finish()
+    header.frame_no = frame_no
+    a.meta_len = v.a11y.meta_len
+    a.overflow_meta = v.a11y.overflow_meta
+    a.unlabelled_node = v.a11y.unlabelled_node
+    a.unclosed_node = v.a11y.unclosed_node
+    0
+}
+
+// Applies the message bound to `node` (if any) to the app state.
+// Returns 1 when a message ran, 0 otherwise.
+pub fn ui_activate(mut app: App, mut header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, node: i64) -> i64 {
+    pool p = StackPool::fixed(32768)
+    let cap = cols.parent.len
+    let msgs = match p.try_alloc_slice[Option[TodoMsg]](cap, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let os = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let lcs = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let mut v = view::new_view_with_a11y[TodoMsg](frame::new_header(header.viewport_w_q64, header.viewport_h_q64), cols, a, msgs, os, lcs)
+    draw_app(app, mut v)
+    match v.message_at(node) {
+        Some(m) => {
+            update(mut app, m)
+            1
+        },
+        None => 0,
+    }
+}
+
+pub fn ui_layout(mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    layout::run_layout(mut header, mut cols)
+}
+
+pub fn ui_draw(mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    let err = draw::run_draw(mut header, mut cols)
+    header.frame_no = header.frame_no +% 1
+    err
+}
+
+pub fn ui_pointer(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, x_q64: i64, y_q64: i64, phase: i64) -> i64 {
+    let ev = eng.handle_pointer(header, cols, a, x_q64, y_q64, phase)
+    ev.activated_node
+}
+
+pub fn ui_key(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, key_code: i64, shift: i64) -> i64 {
+    let ev = eng.handle_key(header, cols, a, key_code, shift != 0)
+    ev.activated_node
+}
+
+pub fn ui_resize(mut eng: engine::Engine, mut header: frame::FrameHeader, w_q64: i64, h_q64: i64, scale_q64: i64) {
+    let _ = eng.handle_resize(w_q64, h_q64, scale_q64)
+    header.viewport_w_q64 = eng.viewport_w_q64
+    header.viewport_h_q64 = eng.viewport_h_q64
+    header.scale_q64 = eng.scale_q64
+}
+
+pub fn ui_sync_focus(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols) {
+    eng.sync_focus_after_rebuild(header, cols, a)
+}

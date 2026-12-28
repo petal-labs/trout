@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Trout UI web</title>
+<style>
+  html, body { margin: 0; background: #010409; }
+  #stage { position: relative; width: 480px; height: 360px; }
+  #stage canvas { position: absolute; inset: 0; }
+  #a11y { position: absolute; inset: 0; pointer-events: none; }
+</style>
+<div id="stage"><canvas id="ui"></canvas><div id="a11y"></div></div>
+<script type="module">
+  import { startUi } from "./app.mjs";
+  window.trout = await startUi({
+    canvas: document.getElementById("ui"),
+    a11yRoot: document.getElementById("a11y"),
+    wasmUrl: "./trout_ui_web.wasm",
+    width: 480,
+    height: 360,
+  });
+  document.body.dataset.ready = "1";
+</script>

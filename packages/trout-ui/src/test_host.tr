@@ -9,8 +9,6 @@ use draw
 
 use view
 
-use ansi
-
 pub const ERR_OK: i64 = 0
 
 pub const ERR_DUPLICATE_KEY: i64 = 1
@@ -210,8 +208,4 @@ pub fn rect_of(cols: frame::FrameCols, node_idx: i64) -> frame::Rect {
         return frame::Rect { x: 0, y: 0, w: 0, h: 0 }
     }
     frame::Rect { x: cols.out_x[node_idx], y: cols.out_y[node_idx], w: cols.out_w[node_idx], h: cols.out_h[node_idx] }
-}
-
-pub fn render_ansi_preview(mut p: @stack, header: frame::FrameHeader, cols: frame::FrameCols, term_cols: i64, term_rows: i64, use_color: bool) -> Result[Str @p, PoolFull] ! Alloc(p) {
-    ansi::render_preview(mut p, header, cols.draw_cmds, cols.text_bytes, term_cols, term_rows, use_color)
 }

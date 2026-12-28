@@ -264,3 +264,7 @@ pub fn render_preview(mut p: @stack, header: frame::FrameHeader, cmds: Slice[i64
         Err(_) => Ok(""),
     }
 }
+
+pub fn render_ansi_preview(mut p: @stack, header: frame::FrameHeader, cols: frame::FrameCols, term_cols: i64, term_rows: i64, use_color: bool) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    render_preview(mut p, header, cols.draw_cmds, cols.text_bytes, term_cols, term_rows, use_color)
+}

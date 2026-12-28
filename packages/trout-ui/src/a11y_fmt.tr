@@ -1,0 +1,65 @@
+// Formatting helpers over `A11yCols`, split from `a11y` so the freestanding
+// Wasm core (which cannot link `std::fmt`'s runtime) stays dependency-free.
+use std::fmt
+
+use frame
+
+use a11y
+
+pub fn write_meta_slice(mut w: fmt::Writer, a: a11y::A11yCols, off: i64, len: i64) {
+    if len <= 0 || off < 0 || off > a.meta_bytes.len -% len {
+        return
+    }
+    for i in 0..len {
+        let idx = off +% i
+        if idx >= 0 && idx < a.meta_bytes.len {
+            let _ = w.write_byte(a.meta_bytes[idx])
+        }
+    }
+}
+
+pub fn write_key_path(mut w: fmt::Writer, a: a11y::A11yCols, idx: i64) {
+    if idx < 0 || idx >= a.key_off.len || idx >= a.key_len.len {
+        return
+    }
+    write_meta_slice(mut w, a, a.key_off[idx], a.key_len[idx])
+}
+
+pub fn write_name(mut w: fmt::Writer, a: a11y::A11yCols, idx: i64) {
+    if idx < 0 || idx >= a.name_off.len || idx >= a.name_len.len {
+        return
+    }
+    write_meta_slice(mut w, a, a.name_off[idx], a.name_len[idx])
+}
+
+pub fn key_path_str(mut p: @stack, a: a11y::A11yCols, idx: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    if idx < 0 || idx >= a.key_off.len || idx >= a.key_len.len {
+        return Ok("")
+    }
+    let len = a.key_len[idx]
+    if len <= 0 {
+        return Ok("")
+    }
+    let mut w = fmt::writer(mut p, len +% 16)?
+    write_key_path(mut w, a, idx)
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(""),
+    }
+}
+
+pub fn name_str(mut p: @stack, a: a11y::A11yCols, idx: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    if idx < 0 || idx >= a.name_off.len || idx >= a.name_len.len {
+        return Ok("")
+    }
+    let len = a.name_len[idx]
+    if len <= 0 {
+        return Ok("")
+    }
+    let mut w = fmt::writer(mut p, len +% 16)?
+    write_name(mut w, a, idx)
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(""),
+    }
+}

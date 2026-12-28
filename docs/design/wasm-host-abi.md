@@ -67,7 +67,7 @@ Trout lowers parameters and return values in `crates/trout-mir/src/lower.rs` and
 
 In **ABI v1**, Trout represents every aggregate in linear memory as a contiguous array of **8-byte (64-bit) little-endian word slots** (`word_count * 8` bytes, 8-byte aligned).
 
-> **Important (pre-C5 / #190):** `trout query layout` currently reports tightly packed C-style sizes (e.g., 4 bytes for `i32`, 16 bytes for a 4×`i32` struct), whereas MIR/LLVM emit 8-byte word slots (32 bytes for that struct, and 8 bytes per `Slice[i32]` element). Until #190 (C5) aligns runtime storage with packed layout—which will bump the ABI version from `1` to `2`—hosts **must** follow the word-slot layout documented here and verify `ABI_VERSION` at startup.
+> **Note (#190):** `Slice[i32]`/`Slice[u32]`/`Slice[f32]` elements and slices of all-scalar structs are now packed at the `trout query layout` sizes. Standalone struct values, enums, tuples, slice headers and `Slice[i64]` elements still use the 8-byte word slots described here. `trout-ui-web` (`packages/trout-ui-web/web/session.mjs`) is a reference host for this ABI.
 
 ### 3.1 Primitive Values Inside Aggregates
 

@@ -17,6 +17,8 @@ use test_host
 
 use a11y
 
+use a11y_fmt
+
 use engine
 
 use inspect
@@ -531,7 +533,7 @@ fn run_dashboard_viewport(mut p: @stack, vp_w_pt: i64, vp_h_pt: i64, term_cols: 
     let mut fc = v.cols
     let (err, _rounds) = test_host::drive_frame(mut hdr, mut fc)
     assert_eq(err, test_host::ERR_OK)
-    let preview = test_host::render_ansi_preview(mut p, hdr, fc, term_cols, term_rows, use_color)?
+    let preview = ansi::render_ansi_preview(mut p, hdr, fc, term_cols, term_rows, use_color)?
     Ok((test_host::rect_of(fc, hdr_idx), test_host::rect_of(fc, side_idx), test_host::rect_of(fc, main_idx), preview))
 }
 

@@ -293,10 +293,14 @@ To make any app inspectable by `trout ui snapshot|act|lint|preview` and `trout m
 - `TROUT_UI_VIEWPORT`: `"WxH"` in points (parse with `inspect::parse_viewport_pt(s, 640, 360)`).
 - `TROUT_UI_ACTIONS`: comma-separated key paths to replay deterministically before executing the current command.
 - `TROUT_UI_KEY_PATH`: target key path for `act` mode (dispatch with `eng.act_on_key_path(hdr, fc, ac, key_path)` and `v.message_at(ev.activated_node)`, then print `inspect::act_json(...)`).
-- `TROUT_UI_COLS`, `TROUT_UI_ROWS`, `TROUT_UI_COLOR`: terminal preview dimensions and ANSI color toggle for `test_host::render_ansi_preview`.
+- `TROUT_UI_COLS`, `TROUT_UI_ROWS`, `TROUT_UI_COLOR`: terminal preview dimensions and ANSI color toggle for `ansi::render_ansi_preview`.
 
 See the complete runnable reference implementation in `packages/trout-ui/examples/todo/src/main.tr`.
 
 ## Terminal host (`trout-ui-tty`)
 
 `packages/trout-ui-tty` renders the same frames in a real terminal: `host::enter_sequence`/`reset_sequence` manage the alt screen, cursor and SGR mouse; `input::parse` decodes keys and mouse; `render::Screen` paints draw commands to a cell grid and emits minimal diffs. The root manifest must grant `allow_effects = ["IO", "Async", "Process"]` on the dependency. See `packages/trout-ui/examples/todo-tty`.
+
+## Web host (`trout-ui-web`)
+
+`packages/trout-ui-web/web/` hosts the freestanding Wasm core (`packages/trout-ui/src/web.tr`, zero imports): `session.mjs` owns memory and the NeedsText measure loop, `canvas2d.mjs` is the stateless Canvas 2D renderer, `a11y.mjs` mirrors accessibility nodes into DOM elements, and `app.mjs`/`index.html` wire input and on-demand frames. `trout ui png [--viewport WxH] [-o FILE]` renders the demo headlessly (needs Playwright + Chromium). Build the core from `packages/trout-ui/src` with the multi-file `trout build --target wasm32-unknown-unknown` recipe in `crates/trout-cli/tests/ui_web.rs`. WebGPU and IME text editing are not implemented yet.
