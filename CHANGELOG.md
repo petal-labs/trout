@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `trout-ui-native` draws the canonical 12-word draw list (`native::frame_draw`, rects, borders and clips) through the same rect SDF WGSL as the web host, now shared as `packages/trout-ui/shaders/rect.wgsl` and embedded by `native/build.sh`. A pixel probe (`probe_pixel`/`probe_value`) reads back the framebuffer; text, images and input are not yet drawn.
 - Added `packages/trout-ui-native`, the first slice of the macOS native host: an AppKit window with a wgpu-native Metal surface (HiDPI scale factor, surface-lost reconfigure, occlusion status) behind a flat scalar C ABI (`native/tn.m`). `native/build.sh` merges the shim with a pinned wgpu-native archive into one `libtrout_ui_native.a`, linked through `[ffi.native.aarch64-apple-darwin]`. Rendering, shared WGSL, IME and dialogs are not wired up yet (#200).
 - `trusted extern "C"` functions now accept `Slice[T]`, `Str` and `Bytes` arguments, passed to C as `(data pointer, length)`; `req`/`ens` guards still see the whole view. `Slice[T]` elements must have a C-compatible layout (u8, i32/u32/f32, 64-bit scalars, packed structs); others are a compile error (#191).
 - `[ffi.<name>.<triple>]` manifest tables declare a package-relative prebuilt `archive` with a mandatory `sha256` pin, plus `frameworks` (`-framework X`) and system `libs` (`-lX`). `trout build`/`run`/`test` verify the hash, stage the verified bytes and link them for the selected target; a mismatch or missing root `[trust]` fails before the linker runs. Names are validated against flag injection (#191).

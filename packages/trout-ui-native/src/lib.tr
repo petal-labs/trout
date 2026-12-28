@@ -4,7 +4,9 @@ trusted extern "C" {
     fn tn_window_open(width: i64, height: i64) -> i64 ! FFI
     fn tn_window_pump(h: i64) -> i64 ! FFI
     fn tn_window_metric(h: i64, which: i64) -> i64 ! FFI
-    fn tn_frame_clear(h: i64, r: f64, g: f64, b: f64) -> i64 ! FFI
+    fn tn_frame_draw(h: i64, cmds: Slice[i64], n: i64, r: f64, g: f64, b: f64) -> i64 ! FFI
+    fn tn_probe_pixel(h: i64, x: i64, y: i64) ! FFI
+    fn tn_probe_value(h: i64) -> i64 ! FFI
     fn tn_window_close(h: i64) ! FFI
 }
 
@@ -58,10 +60,22 @@ pub fn scale_percent(w: Window) -> i64 ! FFI {
     tn_window_metric(w.handle, METRIC_SCALE_PERCENT)
 }
 
-// Clears and presents one frame. A lost or outdated surface is reconfigured and
-// reported as `FRAME_SURFACE_LOST`; the caller redraws on the next pump.
-pub fn frame_clear(w: Window, r: f64, g: f64, b: f64) -> i64 ! FFI {
-    tn_frame_clear(w.handle, r, g, b)
+// Paints one frame from the canonical 12-word draw list (`cmds`, as `ui::draw` emits it)
+// over a clear colour. Rects and borders draw with the shared SDF shader; text is not drawn
+// yet. A lost or outdated surface is reconfigured and reported as `FRAME_SURFACE_LOST`; the
+// caller redraws on the next pump.
+pub fn frame_draw(w: Window, cmds: Slice[i64], r: f64, g: f64, b: f64) -> i64 ! FFI {
+    tn_frame_draw(w.handle, cmds, cmds.len, r, g, b)
+}
+
+// The next presented frame captures the framebuffer pixel at (x, y), in physical pixels.
+pub fn probe_pixel(w: Window, x: i64, y: i64) ! FFI {
+    tn_probe_pixel(w.handle, x, y)
+}
+
+// The captured pixel as 0xRRGGBBAA, or -1 before any frame captured one.
+pub fn probe_value(w: Window) -> i64 ! FFI {
+    tn_probe_value(w.handle)
 }
 
 pub fn close(w: Window) ! FFI {

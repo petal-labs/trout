@@ -12,6 +12,10 @@ src=$(cd "$(dirname "$0")" && pwd)
 wgpu=$1
 out=$2
 mkdir -p "$out"
-clang -arch arm64 -fobjc-arc -O2 -I"$wgpu/include" -c "$src/tn.m" -o "$out/tn.o"
+# The rect shader is the one the web host uses; embed it so both render the same WGSL.
+( cd "$src/../../trout-ui/shaders" && xxd -i rect.wgsl ) \
+  | sed -e 's/unsigned char rect_wgsl\[\]/static const unsigned char rect_wgsl[]/' \
+        -e 's/unsigned int rect_wgsl_len/static const unsigned int rect_wgsl_len/' > "$out/rect_wgsl.h"
+clang -arch arm64 -fobjc-arc -O2 -I"$wgpu/include" -I"$out" -c "$src/tn.m" -o "$out/tn.o"
 libtool -static -o "$out/libtrout_ui_native.a" "$out/tn.o" "$wgpu/lib/libwgpu_native.a"
 shasum -a 256 "$out/libtrout_ui_native.a" | cut -d' ' -f1 > "$out/libtrout_ui_native.a.sha256"
