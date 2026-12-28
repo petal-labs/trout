@@ -30,7 +30,7 @@ fn print_i64_edges() {
     fs::write(&src, EDGES).unwrap();
     for release in [false, true] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_trout"));
-        cmd.arg("run");
+        cmd.env("TROUT_CACHE_DIR", dir.join("cache")).arg("run");
         if release {
             cmd.arg("--release");
         }
@@ -60,6 +60,7 @@ fn assertion_trap_text_and_exit_code() {
     .unwrap();
     let exe = dir.join("trap");
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .env("TROUT_CACHE_DIR", dir.join("cache"))
         .args(["build", "--bin", "-o"])
         .arg(&exe)
         .arg(&src)
@@ -94,6 +95,7 @@ fn closed_pipe_exits_quietly() {
     .unwrap();
     let exe = dir.join("pipe");
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .env("TROUT_CACHE_DIR", dir.join("cache"))
         .args(["build", "--bin", "-o"])
         .arg(&exe)
         .arg(&src)
@@ -132,6 +134,7 @@ fn run_closing_pipe(name: &str, source: &str) -> (Option<i32>, Option<i32>, Vec<
     fs::write(&src, source).unwrap();
     let exe = dir.join(name);
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .env("TROUT_CACHE_DIR", dir.join("cache"))
         .args(["build", "--bin", "-o"])
         .arg(&exe)
         .arg(&src)

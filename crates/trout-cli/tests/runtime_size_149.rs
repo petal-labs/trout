@@ -17,6 +17,7 @@ fn stripped_size(name: &str) -> u64 {
     fs::create_dir_all(&dir).unwrap();
     let exe = dir.join(name);
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
+        .env("TROUT_CACHE_DIR", dir.join("cache"))
         .args(["build", "--bin", "--release", "-o"])
         .arg(&exe)
         .arg(repo_root().join(format!("benchmarks/trout/{name}.tr")))
@@ -51,8 +52,9 @@ fn hello_and_pure_pool_binaries_are_small() {
     // Ceilings are the measured stripped sizes plus headroom. Executables are padded to
     // the target's segment alignment, which sets the floor regardless of code size:
     // Mach-O arm64 uses 16 KB pages (hello: 33.8 KB, sieve and json_parse: 50.6 KB)
-    // and the GNU linker on aarch64 Linux uses 64 KB (every program here: 67.8 KB, of
-    // which `.text` is about 3.5 KB). x86-64 Linux has 4 KB pages (hello 14 KB).
+    // and the GNU linker on aarch64 Linux pads to 64 KB (every program here: 67.8 KB, of
+    // which `.text` is about 3.5 KB). With ld.lld, which Linux links now prefer, aarch64
+    // is about 15 KB; the 72 KB ceiling covers the GNU ld fallback. x86-64 Linux has 4 KB pages (hello 14 KB).
     let limits: [(&str, u64); 3] = if cfg!(target_os = "macos") {
         [
             ("hello", 40 * 1024),

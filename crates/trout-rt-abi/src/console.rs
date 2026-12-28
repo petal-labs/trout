@@ -116,8 +116,8 @@ fn write_all(fd: i32, mut bytes: &[u8]) {
     }
 }
 
-/// The bytes followed by a newline on stdout, in a single system call so that
-/// concurrent lines do not interleave.
+/// The bytes followed by a newline on stdout, in a single system call. When stdout is a pipe,
+/// a single write keeps concurrent lines from interleaving only up to `PIPE_BUF` bytes.
 pub fn write_line(bytes: &[u8]) {
     catch_sigpipe();
     let mut line = [0u8; 512];

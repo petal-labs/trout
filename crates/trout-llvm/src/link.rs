@@ -287,7 +287,13 @@ pub fn link_native(
     // ld64's `-S -x` leaves exported symbols such as `_trout_main`; the system `strip` removes
     // them too. Stripping is best effort: the linker flags already dropped most symbols.
     if strip && cfg!(target_os = "macos") {
-        let _ = Command::new("strip").arg(bin).output();
+        // Apple's strip re-signs the binary; a `strip` from PATH (Homebrew llvm-strip) would not.
+        let system = Path::new("/usr/bin/strip");
+        let _ = if system.is_file() {
+            Command::new(system).arg(bin).output()
+        } else {
+            Command::new("xcrun").arg("strip").arg(bin).output()
+        };
     }
     Ok(())
 }
