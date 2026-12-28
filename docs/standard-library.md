@@ -102,6 +102,25 @@ Inspect decoded items with `kind()`, `raw()`, `is_null()`, `is_undefined()`, `as
 
 `serialize_pretty(mut p, value, indent)` formats a parsed document. `writer_pretty(mut p, capacity, indent)` applies indentation while writing. A completed `JsonWriter` can transfer its buffer to immutable UTF-8 with `into_str()`. For NDJSON, `next_value(text, cursor)` returns a borrowed value and the next byte cursor. `read_next(mut p, mut reader, mut line)` reads from an `io::BufReader` using a reusable bounded line buffer.
 
+### Walking an object in one pass
+
+Each `field(key)` call scans the object from its first member. To read several fields, walk the object once with a cursor. `json::object_cursor(value)` returns `None` for anything but an object. `next_field(mut cursor)` yields each `(Key, Value)` pair in source order. After the last member it returns `None`, and it keeps returning `None` on later calls. `key_is(key, name)` compares the decoded key with `name` in the same way as `field`. `key_raw(key)` returns the undecoded bytes between the quotes. The cursor and keys borrow the document and never allocate. When a key appears more than once, `field` returns the first match, so take the first match if the results must agree.
+
+```trout
+use std::json
+
+fn latency(v: json::Value) -> Option[i64] {
+    let mut c = json::object_cursor(v)?
+    while true {
+        let (k, f) = json::next_field(mut c)?
+        if json::key_is(k, "latency_ms") {
+            return json::as_i64(f)
+        }
+    }
+    None
+}
+```
+
 ### CSV
 
 `csv::options()` selects comma, double quotes and strict column counts. Set `delimiter`, `quote`, `comment`, `trim`, `flexible` and `headers` to select the dialect. `csv::reader(mut p, text, options)` and `csv::stream_reader(mut p, move reader, move row_buffer, options)` both expose `next(mut row_pool)`. A row supports positional `get(i)`, header lookup with `field(name)`, and `fields()`. Quoted fields preserve embedded LF or CRLF. Errors include the physical line and column.
