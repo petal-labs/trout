@@ -1,0 +1,50 @@
+struct Wide {
+    a: u8,
+    b: i32,
+    c: f64,
+}
+
+struct Narrow {
+    x: i32,
+    y: u8,
+}
+
+pub fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(200)
+    let mut w = match p.try_alloc_slice[Wide](3, Wide { a: 1, b: -2, c: 2.5 }) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    // size 16 (offsets 0, 4, 8) * 3 + 7 alignment slack + 16 overhead.
+    if p.remaining() != 200 - 71 {
+        return 2
+    }
+    w[1] = Wide { a: 9, b: -7, c: -0.5 }
+    if w[0].a != 1 || w[0].b != -2 || w[0].c != 2.5 {
+        return 3
+    }
+    if w[1].a != 9 || w[1].b != -7 || w[1].c != -0.5 || w[2].b != -2 {
+        return 4
+    }
+
+    pool q = StackPool::fixed(200)
+    let mut n = match q.try_alloc_slice[Narrow](3, Narrow { x: 5, y: 255 }) {
+        Ok(s) => s,
+        Err(_) => return 5,
+    }
+    // size 8 * 3 + 3 + 16.
+    if q.remaining() != 200 - 43 {
+        return 6
+    }
+    n[2] = Narrow { x: -1, y: 7 }
+    if n[0].x != 5 || n[0].y != 255 || n[2].x != -1 || n[2].y != 7 || n[1].y != 255 {
+        return 7
+    }
+
+    let lit = [Narrow { x: 1, y: 2 }, Narrow { x: 3, y: 4 }]
+    if lit[0].x + lit[1].x != 4 || lit[1].y != 4 {
+        return 8
+    }
+    println("ok")
+    0
+}

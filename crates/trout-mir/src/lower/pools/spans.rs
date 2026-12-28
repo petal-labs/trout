@@ -1,6 +1,102 @@
 use super::*;
 
+/// A struct whose fields are all primitive scalars, stored in slices at the offsets,
+/// alignment and size of the canonical `trout-check::layout` model.
+pub(in crate::lower) struct PackedStruct {
+    pub size: i64,
+    pub align: i64,
+    pub fields: Vec<PackedField>,
+}
+
+pub(in crate::lower) struct PackedField {
+    /// Word offset of the field in the in-register (word-per-field) struct value.
+    pub word: u64,
+    pub byte: i64,
+    pub ty: ResolvedTy,
+}
+
 impl FnLowerer<'_> {
+    fn scalar_width(ty: &ResolvedTy) -> Option<i64> {
+        match ty {
+            ResolvedTy::Int(IntKind::Bool | IntKind::U8) => Some(1),
+            ResolvedTy::Int(IntKind::I32 | IntKind::U32) | ResolvedTy::F32 => Some(4),
+            ResolvedTy::Int(IntKind::I64 | IntKind::U64 | IntKind::Isize | IntKind::Usize)
+            | ResolvedTy::F64 => Some(8),
+            _ => None,
+        }
+    }
+
+    pub(in crate::lower) fn packed_struct(&self, ty: &ResolvedTy) -> Option<PackedStruct> {
+        let ResolvedTy::Struct { name, type_args } = ty else {
+            return None;
+        };
+        let fields = self.index.struct_fields(name, type_args).ok()?;
+        if fields.is_empty() {
+            return None;
+        }
+        let (mut offset, mut align) = (0i64, 1i64);
+        let mut out = Vec::new();
+        for (_, fty, word) in fields {
+            let width = Self::scalar_width(&fty)?;
+            align = align.max(width);
+            offset = (offset + width - 1) / width * width;
+            out.push(PackedField {
+                word,
+                byte: offset,
+                ty: fty,
+            });
+            offset += width;
+        }
+        Some(PackedStruct {
+            size: (offset + align - 1) / align * align,
+            align,
+            fields: out,
+        })
+    }
+
+    fn load_packed_field(
+        &mut self,
+        ptr: &str,
+        field: &PackedField,
+    ) -> Result<LoweredVal, LowerError> {
+        match Self::scalar_width(&field.ty) {
+            Some(1) => {
+                let dst = self.fresh_local("pk_u8", MirType::I64);
+                self.load_indexed_int(&dst, ptr, C(field.byte), true);
+                Ok(LoweredVal::Scalar {
+                    op: Local(dst),
+                    ty: field.ty.clone(),
+                })
+            }
+            Some(4) => {
+                let signed = Self::packed32(&field.ty).unwrap_or(false);
+                Ok(self.load_packed32(ptr, C(field.byte / 4), &field.ty, signed))
+            }
+            _ => self.load_val_from_words(ptr, (field.byte / 8) as u64, &field.ty),
+        }
+    }
+
+    fn store_packed_field(
+        &mut self,
+        ptr: &str,
+        field: &PackedField,
+        val: &LoweredVal,
+    ) -> Result<(), LowerError> {
+        let LoweredVal::Scalar { op, .. } = val else {
+            return Err(err("expected a scalar struct field"));
+        };
+        match Self::scalar_width(&field.ty) {
+            Some(1) => self.emit(MirStmt::StoreU8 {
+                base: ptr.into(),
+                idx: C(field.byte),
+                val: op.clone(),
+            }),
+            Some(4) => self.store_packed32(ptr, C(field.byte / 4), op.clone(), &field.ty),
+            _ => return self.store_val_into_words(val, ptr, (field.byte / 8) as u64),
+        }
+        Ok(())
+    }
+
     /// Packed 32-bit scalar columns: `Some(signed)` for `i32`/`u32`/`f32`.
     pub(in crate::lower) fn packed32(elem: &ResolvedTy) -> Option<bool> {
         match elem {
@@ -74,6 +170,9 @@ impl FnLowerer<'_> {
         if Self::packed32(elem).is_some() {
             return Ok(4);
         }
+        if let Some(packed) = self.packed_struct(elem) {
+            return Ok(packed.size);
+        }
         self.index
             .word_count(elem)?
             .max(1)
@@ -97,6 +196,17 @@ impl FnLowerer<'_> {
         }
         if let Some(signed) = Self::packed32(elem) {
             return Ok(self.load_packed32(ptr, C(0), elem, signed));
+        }
+        if let Some(packed) = self.packed_struct(elem) {
+            let dst = self.alloc_aggregate("agg_pk", elem)?;
+            for field in &packed.fields {
+                let v = self.load_packed_field(ptr, field)?;
+                self.store_val_into_words(&v, &dst, field.word)?;
+            }
+            return Ok(LoweredVal::AggregatePtr {
+                ptr_local: dst,
+                ty: elem.clone(),
+            });
         }
         self.load_val_from_words(ptr, 0, elem)
     }
@@ -123,6 +233,16 @@ impl FnLowerer<'_> {
                 return Err(err("expected a 32-bit scalar"));
             };
             self.store_packed32(ptr, C(0), op.clone(), elem);
+            return Ok(());
+        }
+        if let Some(packed) = self.packed_struct(elem) {
+            let LoweredVal::AggregatePtr { ptr_local, .. } = val else {
+                return Err(err("expected a struct value"));
+            };
+            for field in &packed.fields {
+                let v = self.load_val_from_words(ptr_local, field.word, &field.ty)?;
+                self.store_packed_field(ptr, field, &v)?;
+            }
             return Ok(());
         }
         self.store_val_into_words(val, ptr, 0)

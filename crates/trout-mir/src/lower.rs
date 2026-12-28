@@ -1866,7 +1866,7 @@ impl<'a> FnLowerer<'a> {
                     idx: MirOperand::ConstI64(0),
                 });
                 if elem_ty.is_aggregate() {
-                    let stride = self.index.word_count(&elem_ty)? as i64 * 8;
+                    let stride = self.aggregate_stride(&elem_ty)?;
                     let off = self.math(MirBinOp::Mul, idx_op, MirOperand::ConstI64(stride));
                     let addr = self.ptr_offset(&data_ptr, off);
                     let rhs = self.lower_expr(value, Some(&elem_ty))?;
@@ -1883,7 +1883,7 @@ impl<'a> FnLowerer<'a> {
                         self.value_region(&final_val),
                         self.expression_region(slice_expr),
                     )?;
-                    return self.store_val_into_words(&final_val, &addr, 0);
+                    return self.store_element(&addr, &final_val, &elem_ty);
                 }
                 let rhs = self.lower_expr(value, Some(&elem_ty))?;
                 let packed32 = Self::packed32(&elem_ty);
@@ -1972,6 +1972,13 @@ impl<'a> FnLowerer<'a> {
                 Ok(())
             }
             _ => Err(err("unsupported assignment target")),
+        }
+    }
+
+    fn aggregate_stride(&self, elem: &ResolvedTy) -> Result<i64, LowerError> {
+        match self.packed_struct(elem) {
+            Some(packed) => Ok(packed.size),
+            None => Ok(self.index.word_count(elem)? as i64 * 8),
         }
     }
 
@@ -2481,6 +2488,8 @@ impl<'a> FnLowerer<'a> {
                             elems.len().div_ceil(8) as u64
                         } else if packed32 {
                             elems.len().div_ceil(2) as u64
+                        } else if let Some(packed) = self.packed_struct(&elem_ty) {
+                            (elems.len() as u64 * packed.size as u64).div_ceil(8)
                         } else {
                             elems.len() as u64 * self.index.word_count(&elem_ty)?
                         })
@@ -2507,6 +2516,10 @@ impl<'a> FnLowerer<'a> {
                             op.clone(),
                             &elem_ty,
                         );
+                    } else if let Some(packed) = self.packed_struct(&elem_ty) {
+                        let addr = self
+                            .ptr_offset(&data_ptr, MirOperand::ConstI64(i as i64 * packed.size));
+                        self.store_element(&addr, ev, &elem_ty)?;
                     } else {
                         self.store_val_into_words(
                             ev,
@@ -2565,10 +2578,10 @@ impl<'a> FnLowerer<'a> {
                     idx: MirOperand::ConstI64(0),
                 });
                 if elem_ty.is_aggregate() {
-                    let stride = self.index.word_count(&elem_ty)? as i64 * 8;
+                    let stride = self.aggregate_stride(&elem_ty)?;
                     let off = self.math(MirBinOp::Mul, idx_op, MirOperand::ConstI64(stride));
                     let addr = self.ptr_offset(&data_ptr, off);
-                    return self.load_val_from_words(&addr, 0, &elem_ty);
+                    return self.load_element(&addr, &elem_ty);
                 }
                 if elem_ty.is_f64() {
                     let dst = self.fresh_local("sl_f", MirType::F64);
@@ -5497,7 +5510,9 @@ impl<'a> FnLowerer<'a> {
                 fallible,
             });
         } else {
-            let words = width / 8;
+            let packed = self.packed_struct(&elem_ty);
+            let unit = packed.as_ref().map_or(8, |p| p.align);
+            let words = width / unit;
             let n = MirOperand::Local(len_loc.clone());
             let count = if words == 1 {
                 n
@@ -5514,12 +5529,29 @@ impl<'a> FnLowerer<'a> {
                 let mask = self.math(MirBinOp::Sub, MirOperand::ConstI64(0), invalid);
                 self.math(MirBinOp::BitOr, product, mask)
             };
-            self.emit(MirStmt::PoolAllocI64 {
-                pool: pool_mir.to_string(),
-                len: count,
-                dst_ok: ok_loc.clone(),
-                dst_ptr: ptr_loc.clone(),
-                fallible,
+            let (pool, dst_ok, dst_ptr) = (pool_mir.to_string(), ok_loc.clone(), ptr_loc.clone());
+            self.emit(match unit {
+                1 => MirStmt::PoolAllocU8 {
+                    pool,
+                    len: count,
+                    dst_ok,
+                    dst_ptr,
+                    fallible,
+                },
+                4 => MirStmt::PoolAllocI32 {
+                    pool,
+                    len: count,
+                    dst_ok,
+                    dst_ptr,
+                    fallible,
+                },
+                _ => MirStmt::PoolAllocI64 {
+                    pool,
+                    len: count,
+                    dst_ok,
+                    dst_ptr,
+                    fallible,
+                },
             });
         }
 
