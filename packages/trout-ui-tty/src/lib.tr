@@ -1,4 +1,6 @@
 // `trout-ui-tty`: interactive terminal host for `trout-ui`.
+use field
+
 use input
 
 use render

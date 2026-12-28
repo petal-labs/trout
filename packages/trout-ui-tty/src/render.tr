@@ -322,6 +322,20 @@ impl Screen {
         self.finalize(text_bytes)
     }
 
+    // Draws cells `[c0, c1)` of `row` as a selection (after `paint`).
+    pub fn highlight(mut self, c0: i64, c1: i64, row: i64) {
+        if row < 0 || row >= self.rows {
+            return
+        }
+        let mut fg = self.fg
+        let mut bg = self.bg
+        for c in frame::max_i64(0, c0)..frame::min_i64(c1, self.cols) {
+            let i = (row *% self.cols) +% c
+            fg[i] = COLOR_SET | 16777215
+            bg[i] = COLOR_SET | 2060266
+        }
+    }
+
     // Computes the per-cell content hashes used by the diff.
     pub fn finalize(mut self, text_bytes: Bytes) {
         let mut hash = self.hash

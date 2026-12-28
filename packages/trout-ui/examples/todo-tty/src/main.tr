@@ -1,8 +1,10 @@
 // Interactive terminal Todo app (Phase 2.5, #197): the shared `ui::todo` app driven
 // by `trout-ui-tty` over a raw-mode TTY, so it matches the web and native hosts.
 // Keys: Tab/Shift-Tab move focus, Enter or Space activates, the mouse clicks and its
-// wheel scrolls the list, `q` or Ctrl-C quits. The note field is drawn but not editable
-// here (the terminal host has no text input yet).
+// wheel scrolls the list, `q` or Ctrl-C quits. In the note field typing edits the text
+// (`q` is text there): arrows/Home/End move, Shift or a mouse drag selects, Ctrl-A selects
+// all, Ctrl-Z/Ctrl-Y undo and redo, and long text scrolls horizontally. The terminal's own
+// blinking cursor marks the caret.
 use std::fmt
 
 use std::tty
@@ -16,6 +18,8 @@ use ui::engine
 use ui::test_host
 
 use ui::todo
+
+use tty_host::field
 
 use tty_host::host
 
@@ -35,6 +39,12 @@ fn rebuild(app: todo::App, mut eng: engine::Engine, mut header: frame::FrameHead
     let err = host::drive(mut eng, mut header, mut cols)
     eng.sync_focus_after_rebuild(header, cols, a)
     err
+}
+
+// Scrolls the note field to its caret and points the app's text at what is visible.
+fn show(mut fld: field::Field, mut app: todo::App, avail: i64) {
+    field::ensure_visible(mut fld, avail)
+    app.text = field::display(fld, avail)
 }
 
 pub fn main() -> i64 ! IO, Async, Process {
@@ -60,8 +70,8 @@ pub fn main() -> i64 ! IO, Async, Process {
         Ok(x) => x,
         Err(_) => return 1,
     }
-    let text = match Bytes::try_alloc(mut p, 64, 0) {
-        Ok(b) => b,
+    let mut fld = match field::new_field(mut p, 64) {
+        Ok(f) => f,
         Err(_) => return 1,
     }
     let mut buf = match Bytes::try_alloc(mut p, 256, 0) {
@@ -73,8 +83,10 @@ pub fn main() -> i64 ! IO, Async, Process {
         Err(_) => return 1,
     }
     let mut tasks = TaskPool::fixed(2)
-    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, scroll_y: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
-    todo::app_init(mut app, text)
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, scroll_y: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: fld.buf }
+    todo::app_init(mut app, fld.buf)
+    let mut avail: i64 = 24
+    show(mut fld, mut app, avail)
     let mut eng = engine::new_engine(host::viewport_w(screen.cols), host::viewport_h(screen.rows), frame::Q64)
     let mut hdr = frame::new_header(eng.viewport_w_q64, eng.viewport_h_q64)
     let mut err = rebuild(app, mut eng, mut hdr, mut cols, mut a)
@@ -92,6 +104,9 @@ pub fn main() -> i64 ! IO, Async, Process {
     let mut ok = host::write_all(enter)
     ok = ok && host::present(mut screen, hdr, cols, mut w)
     let mut status: i64 = 0
+    let mut typing = false
+    let mut dragging = false
+    let mut cursor_on = false
     let mut running = ok
     while running {
         let next = async scope(mut tasks) |s| {
@@ -118,9 +133,30 @@ pub fn main() -> i64 ! IO, Async, Process {
                     at = got
                 } else {
                     at = at +% used
-                    let d = host::dispatch(mut eng, hdr, cols, a, ev)
+                    let mut consumed = false
+                    if typing {
+                        consumed = host::edit_event(mut fld, ev)
+                    }
+                    let d = if consumed {
+                        host::Dispatch { quit: false, activated_node: frame::NO_NODE }
+                    } else {
+                        host::dispatch(mut eng, hdr, cols, a, ev, typing)
+                    }
                     if d.quit {
                         running = false
+                    }
+                    if consumed {
+                        eng.mark_rebuild()
+                    }
+                    if ev.kind == input::EV_MOUSE {
+                        if ev.phase == input::MOUSE_UP {
+                            dragging = false
+                        } else if host::text_focused(eng, hdr, a) && ev.phase != input::MOUSE_WHEEL_UP && ev.phase != input::MOUSE_WHEEL_DOWN && (ev.phase == input::MOUSE_DOWN && host::in_field(eng, cols, ev) || dragging && ev.phase == input::MOUSE_MOVE) {
+                            dragging = true
+                            let g = host::field_geometry(eng, cols)
+                            field::move_to(mut fld, field::pos_at_col(fld, ev.col -% g.col), ev.shift || ev.phase == input::MOUSE_MOVE)
+                            eng.mark_rebuild()
+                        }
                     }
                     if d.activated_node >= 0 && todo::activate(mut app, mut hdr, cols, a, d.activated_node) == 1 {
                         eng.mark_rebuild()
@@ -143,13 +179,43 @@ pub fn main() -> i64 ! IO, Async, Process {
         }
         if running && dirty {
             if eng.needs_rebuild() {
+                show(mut fld, mut app, avail)
                 err = rebuild(app, mut eng, mut hdr, mut cols, mut a)
             } else if eng.pending_kind != frame::FRAME_IDLE {
                 err = host::drive(mut eng, mut hdr, mut cols)
             }
-            if err != 0 || !host::present(mut screen, hdr, cols, mut w) {
+            typing = host::text_focused(eng, hdr, a)
+            if typing && err == 0 {
+                let g = host::field_geometry(eng, cols)
+                if g.avail != avail {
+                    avail = g.avail
+                    show(mut fld, mut app, avail)
+                    eng.mark_rebuild()
+                    err = rebuild(app, mut eng, mut hdr, mut cols, mut a)
+                }
+            }
+            let mut sel0: i64 = 0
+            let mut sel1: i64 = 0
+            let mut crow: i64 = 0
+            let mut ccol: i64 = 0
+            if typing && err == 0 {
+                let g = host::field_geometry(eng, cols)
+                crow = g.row
+                ccol = g.col +% field::span_width(fld, fld.scroll, fld.caret)
+                if fld.caret != fld.anchor {
+                    sel0 = g.col +% field::span_width(fld, fld.scroll, frame::max_i64(fld.scroll, field::sel_lo(fld)))
+                    sel1 = frame::min_i64(g.col +% avail, g.col +% field::span_width(fld, fld.scroll, field::sel_hi(fld)))
+                }
+            }
+            if err != 0 || !host::present_sel(mut screen, hdr, cols, mut w, crow, sel0, sel1) {
                 status = 3
                 running = false
+            } else if typing || cursor_on {
+                cursor_on = typing
+                if !host::place_cursor(mut screen, mut w, typing, ccol, crow) {
+                    status = 3
+                    running = false
+                }
             }
         }
     }

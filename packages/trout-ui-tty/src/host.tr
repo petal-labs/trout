@@ -23,6 +23,8 @@ use ui::layout
 
 use ui::test_host
 
+use field
+
 use input
 
 use render
@@ -51,6 +53,7 @@ pub fn enter_sequence(mut p: @stack) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
     let mut w = fmt::writer(mut p, 64)?
     csi(mut w, "?1049h")
     csi(mut w, "?25l")
+    csi(mut w, "5 q")
     csi(mut w, "?1000h")
     csi(mut w, "?1006h")
     Ok(w.finish_view())
@@ -62,6 +65,7 @@ pub fn reset_sequence(mut p: @stack) -> Result[Str @p, PoolFull] ! Alloc(p) {
     let mut w = fmt::writer(mut p, 64)?
     csi(mut w, "?1006l")
     csi(mut w, "?1000l")
+    csi(mut w, "0 q")
     csi(mut w, "?25h")
     csi(mut w, "0m")
     csi(mut w, "?1049l")
@@ -162,7 +166,15 @@ pub fn drive(mut eng: engine::Engine, mut header: frame::FrameHeader, mut cols: 
 
 // Rasterizes the current draw list and writes only the changed cells.
 pub fn present(mut screen: render::Screen, header: frame::FrameHeader, cols: frame::FrameCols, mut w: fmt::Writer) -> bool ! IO {
+    present_sel(mut screen, header, cols, mut w, 0, 0, 0)
+}
+
+// Like `present`, with cells `[c0, c1)` of `row` drawn as a selection (none when `c1 <= c0`).
+pub fn present_sel(mut screen: render::Screen, header: frame::FrameHeader, cols: frame::FrameCols, mut w: fmt::Writer, row: i64, c0: i64, c1: i64) -> bool ! IO {
     screen.paint(header, cols.draw_cmds, cols.text_bytes)
+    if c1 > c0 {
+        screen.highlight(c0, c1, row)
+    }
     let total = screen.cols *% screen.rows
     let mut at: i64 = 0
     while at < total {
@@ -176,18 +188,143 @@ pub fn present(mut screen: render::Screen, header: frame::FrameHeader, cols: fra
     true
 }
 
+// Shows the terminal's own (blinking bar) cursor at cell `col`, `row`, or hides it.
+pub fn place_cursor(mut screen: render::Screen, mut w: fmt::Writer, show: bool, col: i64, row: i64) -> bool ! IO {
+    w.clear()
+    if show {
+        csi(mut w, "?25h")
+        let _ = w.write_byte(27)
+        let _ = w.write_str("[")
+        let _ = w.write_i64(row +% 1)
+        let _ = w.write_str(";")
+        let _ = w.write_i64(col +% 1)
+        let _ = w.write_str("H")
+    } else {
+        csi(mut w, "?25l")
+    }
+    screen.out_r = -1
+    screen.out_c = -1
+    write_all(w.finish_view())
+}
+
+pub struct Geometry {
+    pub col: i64,
+    pub row: i64,
+    pub avail: i64,
+}
+
+// Cell where the focused text field's text starts and how many cells it has (one is kept for the
+// field's right padding).
+pub fn field_geometry(eng: engine::Engine, cols: frame::FrameCols) -> Geometry {
+    let bx = test_host::rect_of(cols, eng.focused_node)
+    let v = test_host::rect_of(cols, eng.focused_node +% 1)
+    let col = frame::div_nonneg(v.x +% (render::CELL_W_Q64 / 2), render::CELL_W_Q64)
+    let row = frame::div_nonneg(v.y +% (render::CELL_H_Q64 / 2), render::CELL_H_Q64)
+    let end = frame::div_nonneg((bx.x +% bx.w) +% (render::CELL_W_Q64 / 2), render::CELL_W_Q64)
+    Geometry { col: col, row: row, avail: frame::max_i64(1, (end -% col) -% 1) }
+}
+
+// Whether the pointer event lies inside the focused text field's box.
+pub fn in_field(eng: engine::Engine, cols: frame::FrameCols, ev: input::Event) -> bool {
+    let bx = test_host::rect_of(cols, eng.focused_node)
+    let x = (ev.col *% render::CELL_W_Q64) +% (render::CELL_W_Q64 / 2)
+    let y = (ev.row *% render::CELL_H_Q64) +% (render::CELL_H_Q64 / 2)
+    x >= bx.x && x < bx.x +% bx.w && y >= bx.y && y < bx.y +% bx.h
+}
+
+// Whether the engine's focused node is a text field.
+pub fn text_focused(eng: engine::Engine, header: frame::FrameHeader, a: a11y::A11yCols) -> bool {
+    let f = eng.focused_node
+    f >= 0 && f < header.node_count && frame::get_i64(a.role, f) == a11y::ROLE_TEXTBOX
+}
+
+// Applies a typing event to the focused field: characters and Space insert, Backspace and Delete
+// remove, arrows/Home/End move (Shift extends the selection), Ctrl-A selects all, Ctrl-Z undoes
+// and Ctrl-Y redoes. Returns true when the event was consumed (so it must not reach the engine);
+// Tab, Enter, Escape, Up and Down are left for it.
+pub fn edit_event(mut f: field::Field, ev: input::Event) -> bool {
+    if ev.kind == input::EV_CHAR {
+        if ev.ctrl {
+            if ev.ch == 97 {
+                field::select_all(mut f)
+                return true
+            }
+            if ev.ch == 122 {
+                let _ = field::undo(mut f)
+                return true
+            }
+            if ev.ch == 121 {
+                let _ = field::redo(mut f)
+                return true
+            }
+            return false
+        }
+        if ev.alt {
+            return false
+        }
+        let _ = field::insert_cp(mut f, ev.ch)
+        return true
+    }
+    if ev.kind != input::EV_KEY {
+        return false
+    }
+    if ev.key == engine::KEY_SPACE {
+        let _ = field::insert_cp(mut f, 32)
+        return true
+    }
+    if ev.key == input::KEY_BACKSPACE {
+        let _ = field::delete_at(mut f, false)
+        return true
+    }
+    if ev.key == input::KEY_DELETE {
+        let _ = field::delete_at(mut f, true)
+        return true
+    }
+    if ev.key == engine::KEY_LEFT {
+        let lo = field::sel_lo(f)
+        if f.caret != f.anchor && !ev.shift {
+            field::move_to(mut f, lo, false)
+        } else {
+            let at = field::prev_char(f, f.caret)
+            field::move_to(mut f, at, ev.shift)
+        }
+        return true
+    }
+    if ev.key == engine::KEY_RIGHT {
+        let hi = field::sel_hi(f)
+        if f.caret != f.anchor && !ev.shift {
+            field::move_to(mut f, hi, false)
+        } else {
+            let at = field::next_char(f, f.caret)
+            field::move_to(mut f, at, ev.shift)
+        }
+        return true
+    }
+    if ev.key == engine::KEY_HOME {
+        field::move_to(mut f, 0, ev.shift)
+        return true
+    }
+    if ev.key == engine::KEY_END {
+        let end = f.len
+        field::move_to(mut f, end, ev.shift)
+        return true
+    }
+    false
+}
+
 pub struct Dispatch {
     pub quit: bool,
     pub activated_node: i64,
 }
 
-// Routes one parsed terminal event into the engine. Ctrl-C, Ctrl-D and `q` quit.
-pub fn dispatch(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, ev: input::Event) -> Dispatch {
+// Routes one parsed terminal event into the engine. Ctrl-C and Ctrl-D quit, and so does `q`
+// unless `typing` (a text field has focus and `q` is text).
+pub fn dispatch(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, ev: input::Event, typing: bool) -> Dispatch {
     if ev.kind == input::EV_CHAR {
         if ev.ctrl && (ev.ch == 99 || ev.ch == 100) {
             return Dispatch { quit: true, activated_node: frame::NO_NODE }
         }
-        if !ev.ctrl && !ev.alt && ev.ch == 113 {
+        if !typing && !ev.ctrl && !ev.alt && ev.ch == 113 {
             return Dispatch { quit: true, activated_node: frame::NO_NODE }
         }
         return Dispatch { quit: false, activated_node: frame::NO_NODE }

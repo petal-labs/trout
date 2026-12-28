@@ -1,0 +1,361 @@
+// Single-line text editing for the terminal host: UTF-8 insert and delete, caret and selection,
+// a linear undo/redo history and horizontal scrolling, all in cell widths (`render::cp_width`).
+// Offsets are byte offsets into `buf`, always on character boundaries.
+use std::bytes
+
+use ui::edit
+
+use ui::frame
+
+use render
+
+// Undo snapshots kept (the oldest is dropped first).
+pub const HIST: i64 = 32
+
+pub struct Field {
+    pub buf: Bytes,
+    pub len: i64,
+    pub caret: i64,
+    pub anchor: i64,
+    pub scroll: i64,
+    pub hist: Bytes,
+    pub meta: Slice[i64],
+    pub count: i64,
+    pub pos: i64,
+    pub scratch: Bytes,
+}
+
+// A field with `cap` bytes of text and room for `HIST` snapshots of it.
+pub fn new_field(mut p: @stack, cap: i64) -> Result[Field, PoolFull] @p ! Alloc(p) {
+    let buf = Bytes::try_alloc(mut p, cap, 0)?
+    let hist = Bytes::try_alloc(mut p, cap *% HIST, 0)?
+    let scratch = Bytes::try_alloc(mut p, 8, 0)?
+    let meta = p.try_alloc_slice[i64](HIST *% 3, 0)?
+    let mut f = Field { buf: buf, len: 0, caret: 0, anchor: 0, scroll: 0, hist: hist, meta: meta.freeze(), count: 1, pos: 0, scratch: scratch }
+    snapshot_at(mut f, 0)
+    Ok(f)
+}
+
+fn snapshot_at(mut f: Field, slot: i64) {
+    let cap = f.buf.len
+    let mut m = f.meta
+    frame::set_i64(mut m, slot *% 3, f.len)
+    frame::set_i64(mut m, (slot *% 3) +% 1, f.caret)
+    frame::set_i64(mut m, (slot *% 3) +% 2, f.anchor)
+    match bytes::slice(f.buf, 0, f.len) {
+        Some(src) => {
+            let mut h = f.hist
+            let _ = bytes::copy_into(mut h, slot *% cap, src)
+        },
+        None => {
+        },
+    }
+}
+
+// Records the current text as the newest history entry, dropping any redo tail.
+fn snapshot(mut f: Field) {
+    let cap = f.buf.len
+    if f.pos < f.count -% 1 {
+        f.count = f.pos +% 1
+    }
+    if f.count >= HIST {
+        let mut h = f.hist
+        let _ = bytes::copy_within(h, cap, HIST *% cap, 0)
+        let mut m = f.meta
+        for i in 0..((HIST -% 1) *% 3) {
+            frame::set_i64(mut m, i, frame::get_i64(m, i +% 3))
+        }
+        f.count = HIST -% 1
+    }
+    let slot = f.count
+    snapshot_at(mut f, slot)
+    f.pos = slot
+    f.count = f.count +% 1
+}
+
+fn restore(mut f: Field, slot: i64) {
+    let cap = f.buf.len
+    let n = frame::get_i64(f.meta, slot *% 3)
+    match bytes::slice(f.hist, slot *% cap, (slot *% cap) +% n) {
+        Some(src) => {
+            let mut b = f.buf
+            let _ = bytes::copy_into(mut b, 0, src)
+            f.len = n
+        },
+        None => {
+        },
+    }
+    f.caret = edit::snap_boundary(f.buf, f.len, frame::get_i64(f.meta, (slot *% 3) +% 1))
+    f.anchor = edit::snap_boundary(f.buf, f.len, frame::get_i64(f.meta, (slot *% 3) +% 2))
+}
+
+// Steps back through the history; returns whether the text changed.
+pub fn undo(mut f: Field) -> bool {
+    if f.pos <= 0 {
+        return false
+    }
+    let slot = f.pos -% 1
+    f.pos = slot
+    restore(mut f, slot)
+    true
+}
+
+pub fn redo(mut f: Field) -> bool {
+    if f.pos >= f.count -% 1 {
+        return false
+    }
+    let slot = f.pos +% 1
+    f.pos = slot
+    restore(mut f, slot)
+    true
+}
+
+pub fn sel_lo(f: Field) -> i64 {
+    if f.caret < f.anchor {
+        f.caret
+    } else {
+        f.anchor
+    }
+}
+
+pub fn sel_hi(f: Field) -> i64 {
+    if f.caret < f.anchor {
+        f.anchor
+    } else {
+        f.caret
+    }
+}
+
+pub fn prev_char(f: Field, at: i64) -> i64 {
+    if at <= 0 {
+        return 0
+    }
+    edit::snap_boundary(f.buf, f.len, at -% 1)
+}
+
+pub fn next_char(f: Field, at: i64) -> i64 {
+    if at >= f.len {
+        return f.len
+    }
+    match bytes::next_codepoint(f.buf, at) {
+        Some((_cp, next)) => {
+            if next > f.len {
+                f.len
+            } else if next <= at {
+                at +% 1
+            } else {
+                next
+            }
+        },
+        None => at +% 1,
+    }
+}
+
+// Replaces bytes `lo..hi` with the first `n` bytes of `src`; the caret lands after them.
+fn replace(mut f: Field, lo: i64, hi: i64, src: Bytes, n: i64) -> bool {
+    if lo < 0 || hi < lo || hi > f.len || n < 0 {
+        return false
+    }
+    let nl = (f.len -% (hi -% lo)) +% n
+    if nl > f.buf.len {
+        return false
+    }
+    let mut b = f.buf
+    if n != hi -% lo {
+        if !bytes::copy_within(b, hi, f.len, lo +% n) {
+            return false
+        }
+    }
+    match bytes::slice(src, 0, n) {
+        Some(s) => {
+            let _ = bytes::copy_into(mut b, lo, s)
+        },
+        None => {
+        },
+    }
+    f.len = nl
+    f.caret = lo +% n
+    f.anchor = f.caret
+    snapshot(mut f)
+    true
+}
+
+fn encode(mut s: Bytes, cp: i64) -> i64 {
+    if cp < 128 {
+        s[0] = cp as u8
+        1
+    } else if cp < 2048 {
+        s[0] = (192 | (cp >> 6)) as u8
+        s[1] = (128 | (cp & 63)) as u8
+        2
+    } else if cp < 65536 {
+        s[0] = (224 | (cp >> 12)) as u8
+        s[1] = (128 | ((cp >> 6) & 63)) as u8
+        s[2] = (128 | (cp & 63)) as u8
+        3
+    } else {
+        s[0] = (240 | (cp >> 18)) as u8
+        s[1] = (128 | ((cp >> 12) & 63)) as u8
+        s[2] = (128 | ((cp >> 6) & 63)) as u8
+        s[3] = (128 | (cp & 63)) as u8
+        4
+    }
+}
+
+// Inserts a printable character over the selection. False when it is rejected or does not fit.
+pub fn insert_cp(mut f: Field, cp: i64) -> bool {
+    if cp < 32 || cp == 127 || (cp >= 128 && cp < 160) || (cp >= 55296 && cp < 57344) || cp > 1114111 {
+        return false
+    }
+    let mut s = f.scratch
+    let n = encode(mut s, cp)
+    let lo = sel_lo(f)
+    let hi = sel_hi(f)
+    let sc = f.scratch
+    replace(mut f, lo, hi, sc, n)
+}
+
+// Deletes the selection, else the character before (or after) the caret.
+pub fn delete_at(mut f: Field, forward: bool) -> bool {
+    let mut lo = sel_lo(f)
+    let mut hi = sel_hi(f)
+    if lo == hi {
+        if forward {
+            hi = next_char(f, hi)
+        } else {
+            lo = prev_char(f, lo)
+        }
+        if lo == hi {
+            return false
+        }
+    }
+    let sc = f.scratch
+    replace(mut f, lo, hi, sc, 0)
+}
+
+pub fn move_to(mut f: Field, at: i64, extend: bool) {
+    f.caret = edit::snap_boundary(f.buf, f.len, at)
+    if !extend {
+        f.anchor = f.caret
+    }
+}
+
+pub fn select_all(mut f: Field) {
+    f.anchor = 0
+    f.caret = f.len
+}
+
+// Width in terminal cells of the text between byte offsets `lo` and `hi`.
+pub fn span_width(f: Field, lo: i64, hi: i64) -> i64 {
+    let mut at = lo
+    let mut w: i64 = 0
+    while at < hi && at < f.len {
+        match bytes::next_codepoint(f.buf, at) {
+            Some((cp, next)) => {
+                w = w +% render::cp_width(cp)
+                at = if next > at {
+                    next
+                } else {
+                    at +% 1
+                }
+            },
+            None => {
+                w = w +% 1
+                at = at +% 1
+            },
+        }
+    }
+    w
+}
+
+// Byte offset of the character drawn at cell column `col` of the visible text (clamped to the end).
+pub fn pos_at_col(f: Field, col: i64) -> i64 {
+    let mut at = f.scroll
+    let mut acc: i64 = 0
+    while at < f.len {
+        let next = next_char(f, at)
+        let cw = span_width(f, at, next)
+        if col < acc +% cw {
+            return at
+        }
+        acc = acc +% cw
+        at = next
+    }
+    f.len
+}
+
+// End of the part of the text from `scroll` that fits in `avail` cells.
+fn visible_end(f: Field, avail: i64) -> i64 {
+    let mut at = f.scroll
+    let mut acc: i64 = 0
+    while at < f.len {
+        let next = next_char(f, at)
+        acc = acc +% span_width(f, at, next)
+        if acc > avail {
+            return at
+        }
+        at = next
+    }
+    f.len
+}
+
+// Scrolls horizontally so the caret stays inside `avail` cells with one cell to spare for it.
+pub fn ensure_visible(mut f: Field, avail: i64) {
+    let room = if avail > 1 {
+        avail -% 1
+    } else {
+        1
+    }
+    if f.scroll > f.len {
+        f.scroll = f.len
+    }
+    if f.caret < f.scroll {
+        f.scroll = f.caret
+    }
+    while f.scroll < f.caret && span_width(f, f.scroll, f.caret) > room {
+        f.scroll = next_char(f, f.scroll)
+    }
+    while f.scroll > 0 && span_width(f, prev_char(f, f.scroll), f.len) <= room {
+        f.scroll = prev_char(f, f.scroll)
+    }
+}
+
+// The slice of text to draw: from the scroll offset to what fits in `avail` cells.
+pub fn display(f: Field, avail: i64) -> Bytes {
+    match bytes::slice(f.buf, f.scroll, visible_end(f, avail)) {
+        Some(b) => b,
+        None => f.buf,
+    }
+}
+
+@test
+fn edits_scroll_and_undo() {
+    pool p = StackPool::fixed(65536)
+    let mut f = match new_field(mut p, 16) {
+        Ok(x) => x,
+        Err(_) => return,
+    }
+    assert(insert_cp(mut f, 104))
+    assert(insert_cp(mut f, 233))
+    assert(insert_cp(mut f, 105))
+    assert(f.len == 4 && f.caret == 4)
+    move_to(mut f, 1, false)
+    assert(delete_at(mut f, true))
+    assert(f.len == 2 && f.caret == 1)
+    assert(undo(mut f) && f.len == 4)
+    assert(undo(mut f) && f.len == 3)
+    assert(redo(mut f) && f.len == 4)
+    assert(!redo(mut f) || f.len == 2)
+    select_all(mut f)
+    assert(insert_cp(mut f, 120))
+    assert(f.len == 1)
+    assert(delete_at(mut f, false) && f.len == 0)
+    assert(!delete_at(mut f, false))
+    for i in 0..20 {
+        let _ = insert_cp(mut f, 97 +% (i % 3))
+    }
+    assert(f.len == 16)
+    ensure_visible(mut f, 6)
+    assert(span_width(f, f.scroll, f.caret) <= 5)
+    assert(pos_at_col(f, 0) == f.scroll)
+}

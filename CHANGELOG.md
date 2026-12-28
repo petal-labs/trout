@@ -2,7 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
-- `examples/todo-tty` now runs the shared `ui::todo` app (same as the web and native hosts) and handles mouse-wheel scrolling; the note field is drawn but not editable in the terminal host yet.
+- `examples/todo-tty` now runs the shared `ui::todo` app (same as the web and native hosts) and handles mouse-wheel scrolling. The note field is now editable in the terminal host: UTF-8 typing, shift-arrow and drag selection, Ctrl-A/Ctrl-Z/Ctrl-Y, horizontal scroll, and the terminal's blinking bar cursor as the caret (`trout-ui-tty` `field` module).
 
 - `trout registry verify-archive --archive A --bundle B --root ROOT [--identity ID]` verifies a Sigstore bundle over a prebuilt FFI archive against a root's trust material (bytes only; it grants no capability or FFI trust, and the manifest `sha256` pin is still enforced). `trout-ui-native`'s `native/build.sh` now builds reproducibly (`libtool -D`; two builds produce identical sha256) and takes an optional third argument `x86_64` for `x86_64-apple-darwin`. Automatic signature checking at `trout fetch`/`build` time is not implemented.
 
