@@ -421,4 +421,12 @@ export class UiSession {
   get focusedNode() {
     return this.engine.get("focused_node");
   }
+
+  get hoveredNode() {
+    return this.engine.get("hovered_node");
+  }
+
+  get pressedNode() {
+    return this.engine.get("pressed_node");
+  }
 }

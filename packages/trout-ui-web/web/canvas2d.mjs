@@ -143,3 +143,27 @@ export function renderTextOverlay(ctx, cmds, session, node, edit, dpr = 1) {
   ctx.fillStyle = "rgba(20,20,20,1)";
   ctx.fillRect(xAt(edit.caret), o.y, 1, h);
 }
+
+// Hover/pressed tint and a keyboard focus ring. Like the text overlay this is
+// host chrome drawn after the frame; the draw list carries no interaction state.
+export function renderInteractionOverlay(ctx, nodes, state, dpr = 1) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const find = (i) => (i >= 0 ? nodes.find((n) => n.index === i && n.interactive) : undefined);
+  const path = (n, inset) => {
+    ctx.beginPath();
+    ctx.roundRect(n.x + inset, n.y + inset, n.w - 2 * inset, n.h - 2 * inset, 6);
+  };
+  const hot = find(state.pressed) ?? find(state.hovered);
+  if (hot && hot.role !== "textbox") {
+    ctx.fillStyle = find(state.pressed) ? "rgba(0,0,0,0.18)" : "rgba(255,255,255,0.08)";
+    path(hot, 0);
+    ctx.fill();
+  }
+  const focus = state.keyboard ? nodes.find((n) => n.index === state.focused && n.focusable) : undefined;
+  if (focus) {
+    ctx.strokeStyle = "rgba(88,166,255,1)";
+    ctx.lineWidth = 2;
+    path(focus, 1);
+    ctx.stroke();
+  }
+}

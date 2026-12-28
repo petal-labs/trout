@@ -5,7 +5,7 @@ import {
   UiSession, KEY, POINTER_DOWN, POINTER_MOVE, POINTER_UP, FRAME_IDLE, FRAME_PAINT,
 } from "./session.mjs";
 import { A11yMirror } from "./a11y.mjs";
-import { canvasMeasurer, renderCanvas2d, renderTextOverlay } from "./canvas2d.mjs";
+import { canvasMeasurer, renderCanvas2d, renderInteractionOverlay, renderTextOverlay } from "./canvas2d.mjs";
 import { WebGpuRenderer } from "./webgpu.mjs";
 
 // `renderer`: "auto" (WebGPU when available), "webgpu" (fail if unavailable) or "canvas2d".
@@ -76,6 +76,7 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height, render
   size(width, height);
 
   let scheduled = false;
+  let keyboardFocus = false;
   let mirror;
   const present = () => {
     scheduled = false;
@@ -91,6 +92,12 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height, render
       renderCanvas2d(ctx, cmds, session, w, h, dpr);
     }
     const nodes = session.a11yNodes();
+    renderInteractionOverlay(
+      overlayCtx,
+      nodes,
+      { hovered: session.hoveredNode, pressed: session.pressedNode, focused: session.focusedNode, keyboard: keyboardFocus },
+      dpr,
+    );
     const field = nodes.find((n) => n.role === "textbox");
     if (field && field.index === session.focusedNode) {
       renderTextOverlay(overlayCtx, cmds, session, field.index, session.textEdit(), dpr);
@@ -114,6 +121,7 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height, render
     a11yRoot,
     activate,
     (node) => {
+      keyboardFocus = true;
       if (session.focusedNode !== node) {
         session.focus(node);
         schedule();
@@ -123,6 +131,7 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height, render
       if (session.setText(value, selStart, selEnd, composition)) schedule();
     },
     (e) => {
+      keyboardFocus = true;
       session.key(KEY[e.key], e.shiftKey);
       schedule();
       return true;
@@ -130,12 +139,17 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height, render
   );
 
   function bindInput(target) {
+    target.addEventListener("pointerleave", () => {
+      session.pointer(POINTER_MOVE, -1, -1);
+      schedule();
+    });
     const pos = (e) => {
       const r = target.getBoundingClientRect();
       return [e.clientX - r.left, e.clientY - r.top];
     };
     for (const [type, phase] of [["pointermove", POINTER_MOVE], ["pointerdown", POINTER_DOWN], ["pointerup", POINTER_UP]]) {
       target.addEventListener(type, (e) => {
+        if (type === "pointerdown") keyboardFocus = false;
         session.pointer(phase, ...pos(e));
         schedule();
       });
@@ -146,6 +160,7 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height, render
     const code = KEY[e.key];
     if (code === undefined || e.target.closest?.("[data-node]")) return;
     e.preventDefault();
+    keyboardFocus = true;
     session.key(code, e.shiftKey);
     schedule();
   });

@@ -53,14 +53,40 @@ with tempfile.TemporaryDirectory(prefix="trout-hard-") as tmp:
             before = box.get_attribute("aria-checked")
             frame = pg.evaluate("trout.session.header.get('frame_no')")
             box.click(force=True)
-            pg.wait_for_function("(f) => trout.session.header.get('frame_no') > f", arg=frame)
-            assert pg.locator("#a11y [role=checkbox]").first.get_attribute("aria-checked") != before, "click toggles state"
+            pg.wait_for_function(
+                "(b) => document.querySelector('#a11y [role=checkbox]').getAttribute('aria-checked') !== b", arg=before
+            )
             # Every mirrored element is positioned inside the stage.
             for el in pg.locator("#a11y [data-node]").all():
                 b = el.bounding_box()
                 if b:
                     assert -1 <= b["x"] and b["x"] + b["width"] <= 481, b
             assert not errors, errors
+
+            # Interaction chrome: hover tints, keyboard focus draws a ring, pointer focus does not.
+            def region(b, pad=0):
+                return pg.evaluate(
+                    "(b) => { const c = document.getElementById('ui'); const o = new OffscreenCanvas(c.width, c.height);"
+                    " const g = o.getContext('2d'); g.drawImage(c, 0, 0);"
+                    " return Array.from(g.getImageData(Math.round(b.x), Math.round(b.y), 1, 1).data); }", b)
+
+            done = pg.locator("#a11y button[aria-label='Done']").bounding_box()
+            edge = {"x": done["x"] + 1, "y": done["y"] + done["height"] / 2}
+            rest = region(edge)
+            pg.mouse.move(done["x"] + done["width"] / 2, done["y"] + done["height"] / 2)
+            pg.wait_for_timeout(200)
+            hovered = region(edge)
+            assert hovered != rest, "hover tint changes pixels"
+            pg.mouse.move(2, 355)
+            pg.wait_for_timeout(200)
+            assert region(edge) == rest, "pointer leaving clears hover"
+            pg.keyboard.press("Tab")
+            pg.wait_for_timeout(200)
+            focused = pg.evaluate("trout.session.focusedNode")
+            assert focused >= 0
+            ring = pg.evaluate("(i) => trout.session.a11yNodes().find((n) => n.index === i)", focused)
+            probe = {"x": ring["x"] + ring["w"] / 2, "y": ring["y"] + 1}
+            assert region(probe)[2] > 200, "focus ring is blue after keyboard navigation"
 
             # HiDPI: the backing store scales with devicePixelRatio and stays painted.
             ctx2 = browser.new_context(viewport={"width": 480, "height": 360}, device_scale_factor=2)
