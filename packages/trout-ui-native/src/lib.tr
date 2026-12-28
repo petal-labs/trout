@@ -138,7 +138,11 @@ pub fn post_mouse(w: Window, phase: i64, x_q64: i64, y_q64: i64) ! FFI {
 
 // Test hook: posts a real AppKit key-down event (`cp` is the typed character, or 0).
 pub fn post_key(w: Window, key_code: i64, shift: bool, cp: i64) ! FFI {
-    let s = if shift { 1 } else { 0 }
+    let s = if shift {
+        1
+    } else {
+        0
+    }
     tn_test_post_key(w.handle, key_code, s, cp)
 }
 
@@ -147,11 +151,8 @@ pub fn close(w: Window) ! FFI {
 }
 
 pub struct Dispatch {
-    // The window was closed.
     pub quit: bool,
-    // Node activated by this event, or `frame::NO_NODE`.
     pub activated_node: i64,
-    // UTF-16 code unit typed, or 0.
     pub ch: i64,
 }
 
