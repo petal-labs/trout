@@ -41,43 +41,42 @@ fn record_sum(v: json::Value) -> i64 {
         Some(start) => start,
         None => return 0,
     }
-    let mut sum: i64 = 0
-    let mut seen = 0
-    while seen != 7 {
+    let mut id: i64 = 0
+    let mut lat: i64 = 0
+    let mut ok: i64 = 0
+    let mut seen_id = false
+    let mut seen_lat = false
+    let mut seen_ok = false
+    while !(seen_id && seen_lat && seen_ok) {
         let (k, f) = match json::next_field(mut c) {
             Some(kv) => kv,
             None => break,
         }
-        let (bit, weight) = if json::key_is(k, "id") {
-            (1, 1)
-        } else if json::key_is(k, "latency_ms") {
-            (2, 3)
-        } else if json::key_is(k, "ok") {
-            (4, 7)
-        } else {
-            (0, 0)
-        }
-        if bit != 0 && (seen & bit) == 0 {
-            seen = seen | bit
-            let n = if bit == 4 {
-                match json::as_bool(f) {
-                    Some(b) => if b {
-                        1
-                    } else {
-                        0
-                    },
-                    None => 0,
-                }
-            } else {
-                match json::as_i64(f) {
-                    Some(n) => n,
-                    None => 0,
-                }
+        if !seen_id && json::key_is(k, "id") {
+            seen_id = true
+            id = match json::as_i64(f) {
+                Some(n) => n,
+                None => 0,
             }
-            sum += n * weight
+        } else if !seen_lat && json::key_is(k, "latency_ms") {
+            seen_lat = true
+            lat = match json::as_i64(f) {
+                Some(n) => n,
+                None => 0,
+            }
+        } else if !seen_ok && json::key_is(k, "ok") {
+            seen_ok = true
+            ok = match json::as_bool(f) {
+                Some(b) => if b {
+                    1
+                } else {
+                    0
+                },
+                None => 0,
+            }
         }
     }
-    sum
+    id + lat * 3 + ok * 7
 }
 
 fn parse_all(payload: Str) -> i64 {
