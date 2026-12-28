@@ -1,0 +1,217 @@
+// Deterministic headless test host with fixed monospace text metrics,
+// multi-round NeedsText measurement (single-line + wrapped multi-line),
+// loud invariant error checks, and layout/ANSI preview helpers.
+use frame
+
+use layout
+
+use draw
+
+use view
+
+use ansi
+
+pub const ERR_OK: i64 = 0
+
+pub const ERR_DUPLICATE_KEY: i64 = 1
+
+pub const ERR_UNCLOSED_CONTAINER: i64 = 2
+
+pub const ERR_NODE_OVERFLOW: i64 = 3
+
+pub const ERR_CMD_OVERFLOW: i64 = 4
+
+pub const ERR_TEXT_OVERFLOW: i64 = 5
+
+pub const ERR_UNLABELLED_INTERACTIVE: i64 = 6
+
+pub const ERR_ABI_MISMATCH: i64 = 7
+
+pub const ERR_NEEDS_TEXT_LOOP: i64 = 8
+
+// Allocates a complete set of host-owned columnar buffers in `@stack` pool `p`.
+pub fn alloc_frame_cols(mut p: @stack, node_cap: i64, cmd_cap: i64, text_bytes_cap: i64) -> Result[frame::FrameCols, PoolFull] @p ! Alloc(p) {
+    let parent = p.try_alloc_slice[i64](node_cap, frame::NO_NODE)?
+    let prev = p.try_alloc_slice[i64](node_cap, frame::NO_NODE)?
+    let kind = p.try_alloc_slice[i64](node_cap, 0)?
+    let w_mode = p.try_alloc_slice[i64](node_cap, 0)?
+    let h_mode = p.try_alloc_slice[i64](node_cap, 0)?
+    let align_main = p.try_alloc_slice[i64](node_cap, 0)?
+    let align_cross = p.try_alloc_slice[i64](node_cap, 0)?
+    let wrap_flag = p.try_alloc_slice[i64](node_cap, 0)?
+    let clip_flag = p.try_alloc_slice[i64](node_cap, 0)?
+    let key_id = p.try_alloc_slice[i64](node_cap, 0)?
+    let msg_idx = p.try_alloc_slice[i64](node_cap, frame::NO_NODE)?
+    let spec_w = p.try_alloc_slice[i64](node_cap, 0)?
+    let spec_h = p.try_alloc_slice[i64](node_cap, 0)?
+    let min_w = p.try_alloc_slice[i64](node_cap, 0)?
+    let max_w = p.try_alloc_slice[i64](node_cap, 0)?
+    let min_h = p.try_alloc_slice[i64](node_cap, 0)?
+    let max_h = p.try_alloc_slice[i64](node_cap, 0)?
+    let pad_l = p.try_alloc_slice[i64](node_cap, 0)?
+    let pad_r = p.try_alloc_slice[i64](node_cap, 0)?
+    let pad_t = p.try_alloc_slice[i64](node_cap, 0)?
+    let pad_b = p.try_alloc_slice[i64](node_cap, 0)?
+    let gap = p.try_alloc_slice[i64](node_cap, 0)?
+    let aux0 = p.try_alloc_slice[i64](node_cap, 0)?
+    let aux1 = p.try_alloc_slice[i64](node_cap, 0)?
+    let bg_rgba = p.try_alloc_slice[i64](node_cap, 0)?
+    let border_rgba = p.try_alloc_slice[i64](node_cap, 0)?
+    let border_w = p.try_alloc_slice[i64](node_cap, 0)?
+    let radius = p.try_alloc_slice[i64](node_cap, 0)?
+    let fg_rgba = p.try_alloc_slice[i64](node_cap, 0)?
+    let font_q64 = p.try_alloc_slice[i64](node_cap, frame::DEFAULT_FONT_Q64)?
+    let text_w = p.try_alloc_slice[i64](node_cap, frame::UNMEASURED)?
+    let text_h = p.try_alloc_slice[i64](node_cap, frame::UNMEASURED)?
+    let text_max_w = p.try_alloc_slice[i64](node_cap, frame::UNMEASURED)?
+    let meas_w = p.try_alloc_slice[i64](node_cap, 0)?
+    let meas_h = p.try_alloc_slice[i64](node_cap, 0)?
+    let out_x = p.try_alloc_slice[i64](node_cap, 0)?
+    let out_y = p.try_alloc_slice[i64](node_cap, 0)?
+    let out_w = p.try_alloc_slice[i64](node_cap, 0)?
+    let out_h = p.try_alloc_slice[i64](node_cap, 0)?
+    let work0 = p.try_alloc_slice[i64](node_cap, 0)?
+    let work1 = p.try_alloc_slice[i64](node_cap, 0)?
+    let work2 = p.try_alloc_slice[i64](node_cap, 0)?
+    let work3 = p.try_alloc_slice[i64](node_cap, 0)?
+    let clip_x0 = p.try_alloc_slice[i64](node_cap, 0)?
+    let clip_y0 = p.try_alloc_slice[i64](node_cap, 0)?
+    let clip_x1 = p.try_alloc_slice[i64](node_cap, 0)?
+    let clip_y1 = p.try_alloc_slice[i64](node_cap, 0)?
+    let clip_stack = p.try_alloc_slice[i64](64, 0)?
+    let text_runs = p.try_alloc_slice[i64](node_cap *% frame::TEXT_RUN_STRIDE, 0)?
+    let draw_cmds = p.try_alloc_slice[i64](cmd_cap *% frame::DRAW_CMD_STRIDE, 0)?
+    let text_bytes = Bytes::try_alloc(mut p, text_bytes_cap, 0)?
+    Ok(frame::FrameCols { parent: parent.freeze(), prev: prev.freeze(), kind: kind.freeze(), w_mode: w_mode.freeze(), h_mode: h_mode.freeze(), align_main: align_main.freeze(), align_cross: align_cross.freeze(), wrap_flag: wrap_flag.freeze(), clip_flag: clip_flag.freeze(), key_id: key_id.freeze(), msg_idx: msg_idx.freeze(), spec_w: spec_w.freeze(), spec_h: spec_h.freeze(), min_w: min_w.freeze(), max_w: max_w.freeze(), min_h: min_h.freeze(), max_h: max_h.freeze(), pad_l: pad_l.freeze(), pad_r: pad_r.freeze(), pad_t: pad_t.freeze(), pad_b: pad_b.freeze(), gap: gap.freeze(), aux0: aux0.freeze(), aux1: aux1.freeze(), bg_rgba: bg_rgba.freeze(), border_rgba: border_rgba.freeze(), border_w: border_w.freeze(), radius: radius.freeze(), fg_rgba: fg_rgba.freeze(), font_q64: font_q64.freeze(), text_w: text_w.freeze(), text_h: text_h.freeze(), text_max_w: text_max_w.freeze(), meas_w: meas_w.freeze(), meas_h: meas_h.freeze(), out_x: out_x.freeze(), out_y: out_y.freeze(), out_w: out_w.freeze(), out_h: out_h.freeze(), work0: work0.freeze(), work1: work1.freeze(), work2: work2.freeze(), work3: work3.freeze(), clip_x0: clip_x0.freeze(), clip_y0: clip_y0.freeze(), clip_x1: clip_x1.freeze(), clip_y1: clip_y1.freeze(), clip_stack: clip_stack.freeze(), text_runs: text_runs.freeze(), draw_cmds: draw_cmds.freeze(), text_bytes: text_bytes })
+}
+
+pub fn measure_fixed_text(text_bytes: Bytes, off: i64, len: i64, font_q64: i64, max_w_q64: i64) -> (i64, i64) {
+    let f = if font_q64 > 0 {
+        font_q64
+    } else {
+        frame::DEFAULT_FONT_Q64
+    }
+    let char_w = frame::max_i64(4 * frame::Q64, frame::div_nonneg(f *% 4, 7))
+    let line_h = frame::max_i64(8 * frame::Q64, frame::div_nonneg(f *% 8, 7))
+    if len <= 0 || off < 0 || off > text_bytes.len -% len {
+        return (0, line_h)
+    }
+    let single_w = len *% char_w
+    if max_w_q64 <= 0 || single_w <= max_w_q64 {
+        return (single_w, line_h)
+    }
+    let max_chars = frame::max_i64(1, frame::div_nonneg(max_w_q64, char_w))
+    let mut lines: i64 = 1
+    let mut cur_line: i64 = 0
+    let mut widest: i64 = 0
+    let mut i: i64 = 0
+    while i < len {
+        if text_bytes[off +% i] == 32 {
+            if cur_line > 0 && cur_line +% 1 <= max_chars {
+                cur_line = cur_line +% 1
+            }
+            i = i +% 1
+        } else {
+            let mut wlen: i64 = 0
+            while (i +% wlen) < len && text_bytes[off +% i +% wlen] != 32 {
+                wlen = wlen +% 1
+            }
+            if cur_line > 0 && cur_line +% wlen > max_chars {
+                widest = frame::max_i64(widest, cur_line)
+                lines = lines +% 1
+                cur_line = 0
+            }
+            let mut rem = wlen
+            while rem > max_chars {
+                widest = frame::max_i64(widest, max_chars)
+                lines = lines +% 1
+                rem = rem -% max_chars
+            }
+            cur_line = cur_line +% rem
+            i = i +% wlen
+        }
+    }
+    widest = frame::max_i64(widest, cur_line)
+    (widest *% char_w, lines *% line_h)
+}
+
+pub fn fulfill_text_runs(header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    let runs = cols.text_runs
+    let mut tw = cols.text_w
+    let mut th = cols.text_h
+    let count = header.text_run_count
+    let mut filled: i64 = 0
+    for r in 0..count {
+        let base = r *% frame::TEXT_RUN_STRIDE
+        if base >= 0 && runs.len >= frame::TEXT_RUN_STRIDE && base <= runs.len -% frame::TEXT_RUN_STRIDE {
+            let node = runs[base]
+            let off = runs[base +% 1]
+            let len = runs[base +% 2]
+            let font = runs[base +% 3]
+            let max_w = runs[base +% 4]
+            let (mw, mh) = measure_fixed_text(cols.text_bytes, off, len, font, max_w)
+            if node >= 0 && node < tw.len && node < th.len {
+                tw[node] = mw
+                th[node] = mh
+                filled = filled +% 1
+            }
+        }
+    }
+    filled
+}
+
+pub fn validate_invariants(header: frame::FrameHeader) -> i64 {
+    if header.abi_version != frame::ABI_VERSION {
+        return ERR_ABI_MISMATCH
+    }
+    if header.duplicate_key_node != frame::NO_NODE {
+        return ERR_DUPLICATE_KEY
+    }
+    if header.unclosed_containers > 0 {
+        return ERR_UNCLOSED_CONTAINER
+    }
+    if header.overflow_nodes > 0 {
+        return ERR_NODE_OVERFLOW
+    }
+    if header.overflow_cmds > 0 {
+        return ERR_CMD_OVERFLOW
+    }
+    if header.overflow_text > 0 {
+        return ERR_TEXT_OVERFLOW
+    }
+    if header.unlabelled_interactive > 0 {
+        return ERR_UNLABELLED_INTERACTIVE
+    }
+    ERR_OK
+}
+
+pub fn drive_frame(mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> (i64, i64) {
+    let mut rounds: i64 = 0
+    let mut status = layout::run_layout(mut header, mut cols)
+    while status == frame::STEP_NEEDS_TEXT && rounds < 3 {
+        let _ = fulfill_text_runs(header, mut cols)
+        rounds = rounds +% 1
+        status = layout::run_layout(mut header, mut cols)
+    }
+    if status == frame::STEP_ABI_MISMATCH {
+        return (ERR_ABI_MISMATCH, rounds)
+    }
+    if status == frame::STEP_NEEDS_TEXT {
+        return (ERR_NEEDS_TEXT_LOOP, rounds)
+    }
+    let _ = draw::run_draw(mut header, mut cols)
+    header.frame_no = header.frame_no +% 1
+    let inv_err = validate_invariants(header)
+    (inv_err, rounds)
+}
+
+pub fn rect_of(cols: frame::FrameCols, node_idx: i64) -> frame::Rect {
+    if node_idx < 0 || node_idx >= cols.out_x.len || node_idx >= cols.out_y.len || node_idx >= cols.out_w.len || node_idx >= cols.out_h.len {
+        return frame::Rect { x: 0, y: 0, w: 0, h: 0 }
+    }
+    frame::Rect { x: cols.out_x[node_idx], y: cols.out_y[node_idx], w: cols.out_w[node_idx], h: cols.out_h[node_idx] }
+}
+
+pub fn render_ansi_preview(mut p: @stack, header: frame::FrameHeader, cols: frame::FrameCols, term_cols: i64, term_rows: i64, use_color: bool) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    ansi::render_preview(mut p, header, cols.draw_cmds, cols.text_bytes, term_cols, term_rows, use_color)
+}

@@ -1,0 +1,89 @@
+// Pure-Trout static ANSI layout preview example (zero FFI, zero runtime changes).
+// Renders a multi-container Trout UI dashboard at three viewport sizes on stdout.
+use ui::frame
+
+use ui::view
+
+use ui::test_host
+
+pub enum AppMsg {
+    Add(i64),
+    Reset,
+    Pick(i64),
+}
+
+fn draw_app(mut v: view::View[AppMsg], count: i64) {
+    let root_opts = frame::default_opts().with_fill().with_pad(frame::pt(8)).with_gap(frame::pt(8)).with_border(frame::Q64, 0x58a6ffff, frame::pt(4))
+    let root = v.col("root", root_opts)
+    let hdr_opts = frame::default_opts().with_fill_w().with_h(frame::pt(32)).with_pad(frame::pt(4)).with_gap(frame::pt(8)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER).with_border(frame::Q64, 0x30363dff, 0)
+    let hdr = v.row("header", hdr_opts)
+    let _ = v.text("title", "TROUT UI", frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+    let btn_opts = frame::default_opts().with_pad_edges(frame::pt(2), frame::pt(8), frame::pt(2), frame::pt(8)).with_bg(0x1f6febff).with_border(frame::Q64, 0x79c0ffff, frame::pt(4))
+    let _ = v.button("reset", "Reset", btn_opts, Reset)
+    v.end(hdr)
+    let body = v.row("body", frame::default_opts().with_fill().with_gap(frame::pt(8)))
+    let side = v.col("sidebar", frame::default_opts().with_w(frame::pt(96)).with_fill_h().with_pad(frame::pt(6)).with_gap(frame::pt(4)).with_border(frame::Q64, 0x30363dff, 0))
+    let _ = v.text("lbl", "Count:", frame::default_opts())
+    let _ = v.text_i64("val", count, frame::default_opts())
+    let _ = v.button("add", "+5", btn_opts, Add(5))
+    v.end(side)
+    let main_col = v.col("main", frame::default_opts().with_fill().with_pad(frame::pt(6)).with_gap(frame::pt(6)).with_border(frame::Q64, 0x30363dff, 0))
+    let g = v.grid("cards", frame::default_opts().with_fill_w().with_grid(2, frame::pt(24)).with_gap(frame::pt(6)))
+    let c0 = v.box_node("c0", frame::default_opts().with_border(frame::Q64, 0x238636ff, 0).with_pad(frame::pt(2)))
+    let _ = v.text("t0", "CPU", frame::default_opts())
+    v.end(c0)
+    let c1 = v.box_node("c1", frame::default_opts().with_border(frame::Q64, 0x1f6febff, 0).with_pad(frame::pt(2)))
+    let _ = v.text("t1", "MEM", frame::default_opts())
+    v.end(c1)
+    v.end(g)
+    let scr = v.scroll("list", frame::default_opts().with_fill().with_scroll(0, 0).with_gap(frame::pt(4)).with_border(frame::Q64, 0x30363dff, 0))
+    let _ = v.button("i0", "Item 0", frame::default_opts().with_fill_w().with_h(frame::pt(24)), Pick(0))
+    let _ = v.button("i1", "Item 1", frame::default_opts().with_fill_w().with_h(frame::pt(24)), Pick(1))
+    v.end(scr)
+    v.end(main_col)
+    v.end(body)
+    v.end(root)
+}
+
+fn print_viewport(label: Str, vp_w: i64, vp_h: i64, cols: i64, rows: i64) -> i64 ! IO {
+    pool p = StackPool::fixed(262144)
+    let fc = match test_host::alloc_frame_cols(mut p, 64, 160, 4096) {
+        Ok(c) => c,
+        Err(_) => return 1,
+    }
+    let msgs = match p.try_alloc_slice[Option[AppMsg]](16, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => return 1,
+    }
+    let os = match p.try_alloc_slice[i64](16, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return 1,
+    }
+    let lcs = match p.try_alloc_slice[i64](16, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => return 1,
+    }
+    let mut v = view::new_view[AppMsg](frame::new_header(frame::pt(vp_w), frame::pt(vp_h)), fc, msgs, os, lcs)
+    draw_app(mut v, 42)
+    let mut hdr = v.finish()
+    let mut cols_buf = v.cols
+    let (err, _) = test_host::drive_frame(mut hdr, mut cols_buf)
+    if err != test_host::ERR_OK {
+        println("invariant error")
+        return 1
+    }
+    let out = match test_host::render_ansi_preview(mut p, hdr, cols_buf, cols, rows, false) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    println(label)
+    println(out)
+    0
+}
+
+pub fn main() -> i64 ! IO {
+    let r1 = print_viewport("=== Compact 320x192 (40x12) ===", 320, 192, 40, 12)
+    let r2 = print_viewport("=== Medium 640x320 (64x16) ===", 640, 320, 64, 16)
+    let r3 = print_viewport("=== Wide 960x480 (80x20) ===", 960, 480, 80, 20)
+    r1 +% r2 +% r3
+}

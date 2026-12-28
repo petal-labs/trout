@@ -1,0 +1,465 @@
+// Core frame header, columnar SoA buffers, units (1/64 pt), HiDPI snapping,
+// keyed 64-bit identity, and canonical draw-command constants for `trout-ui`.
+pub const ABI_VERSION: i64 = 1
+
+pub const Q64: i64 = 64
+
+// Node kinds (stored directly as integer values in the `kind` column).
+pub const KIND_ROW: i64 = 1
+
+pub const KIND_COL: i64 = 2
+
+pub const KIND_STACK: i64 = 3
+
+pub const KIND_SCROLL: i64 = 4
+
+pub const KIND_GRID: i64 = 5
+
+pub const KIND_BOX: i64 = 6
+
+pub const KIND_TEXT: i64 = 7
+
+pub const KIND_IMAGE: i64 = 8
+
+// Sizing modes (`w_mode` and `h_mode` columns).
+pub const SIZE_HUG: i64 = 0
+
+pub const SIZE_FIXED: i64 = 1
+
+pub const SIZE_FILL: i64 = 2
+
+// Alignment modes (`align_main` and `align_cross` columns).
+pub const ALIGN_START: i64 = 0
+
+pub const ALIGN_CENTER: i64 = 1
+
+pub const ALIGN_END: i64 = 2
+
+pub const ALIGN_STRETCH: i64 = 3
+
+pub const ALIGN_SPACE_BETWEEN: i64 = 4
+
+// Frame kinds returned to or supplied by the host.
+pub const FRAME_IDLE: i64 = 0
+
+pub const FRAME_PAINT: i64 = 1
+
+pub const FRAME_RELAYOUT: i64 = 2
+
+pub const FRAME_REBUILD: i64 = 3
+
+// Frame step status codes.
+pub const STEP_DONE: i64 = 0
+
+pub const STEP_NEEDS_TEXT: i64 = 1
+
+pub const STEP_ABI_MISMATCH: i64 = -1
+
+// Unified pointer kinds & phases (mouse, touch, pen).
+pub const POINTER_MOUSE: i64 = 0
+
+pub const POINTER_TOUCH: i64 = 1
+
+pub const POINTER_PEN: i64 = 2
+
+pub const POINTER_NONE: i64 = 0
+
+pub const POINTER_MOVE: i64 = 1
+
+pub const POINTER_DOWN: i64 = 2
+
+pub const POINTER_UP: i64 = 3
+
+pub const POINTER_CANCEL: i64 = 4
+
+// Reactive host lifecycle events (surface_lost, suspend, resume, resize).
+pub const LIFECYCLE_NONE: i64 = 0
+
+pub const LIFECYCLE_SURFACE_LOST: i64 = 1
+
+pub const LIFECYCLE_SUSPEND: i64 = 2
+
+pub const LIFECYCLE_RESUME: i64 = 3
+
+pub const LIFECYCLE_RESIZE: i64 = 4
+
+// Canonical flat draw-command opcodes & fixed stride (12 i64 words per command).
+pub const DRAW_CMD_STRIDE: i64 = 12
+
+pub const CMD_RECT: i64 = 1
+
+pub const CMD_BORDER: i64 = 2
+
+pub const CMD_CLIP_PUSH: i64 = 3
+
+pub const CMD_CLIP_POP: i64 = 4
+
+pub const CMD_TEXT: i64 = 5
+
+pub const CMD_IMAGE: i64 = 6
+
+// Text measurement request stride (6 i64 words per run in `text_runs`).
+// Layout: [0: node_idx, 1: text_off, 2: text_len, 3: font_q64, 4: max_w_q64, 5: wrap_flag]
+pub const TEXT_RUN_STRIDE: i64 = 6
+
+pub const NO_NODE: i64 = -1
+
+pub const UNMEASURED: i64 = -1
+
+pub const DEFAULT_FONT_Q64: i64 = 896
+
+// 14 * 64
+pub const DEFAULT_FG_RGBA: i64 = 0xe6edf3ff
+
+pub const DEFAULT_BG_RGBA: i64 = 0x00000000
+
+pub const DEFAULT_BORDER_RGBA: i64 = 0x30363dff
+
+// Host-owned frame header (ABI v1: contiguous 8-byte little-endian i64 slots).
+pub struct FrameHeader {
+    pub abi_version: i64,
+    pub viewport_w_q64: i64,
+    pub viewport_h_q64: i64,
+    pub scale_q64: i64,
+    pub safe_top_q64: i64,
+    pub safe_right_q64: i64,
+    pub safe_bottom_q64: i64,
+    pub safe_left_q64: i64,
+    pub density_q64: i64,
+    pub cell_w_q64: i64,
+    pub cell_h_q64: i64,
+    pub pointer_id: i64,
+    pub pointer_kind: i64,
+    pub pointer_phase: i64,
+    pub pointer_x_q64: i64,
+    pub pointer_y_q64: i64,
+    pub pointer_buttons: i64,
+    pub wheel_dx_q64: i64,
+    pub wheel_dy_q64: i64,
+    pub lifecycle_event: i64,
+    pub frame_no: i64,
+    pub frame_kind: i64,
+    pub step_status: i64,
+    pub node_count: i64,
+    pub text_run_count: i64,
+    pub text_round: i64,
+    pub draw_cmd_count: i64,
+    pub text_bytes_len: i64,
+    pub overflow_nodes: i64,
+    pub overflow_cmds: i64,
+    pub overflow_text: i64,
+    pub duplicate_key_node: i64,
+    pub unclosed_containers: i64,
+    pub unlabelled_interactive: i64,
+}
+
+// Host-owned Structure-of-Arrays (SoA) integer columns and output buffers.
+// All cross-call references are integer node indices or byte offsets into `text_bytes`.
+pub struct FrameCols {
+    pub parent: Slice[i64],
+    pub prev: Slice[i64],
+    pub kind: Slice[i64],
+    pub w_mode: Slice[i64],
+    pub h_mode: Slice[i64],
+    pub align_main: Slice[i64],
+    pub align_cross: Slice[i64],
+    pub wrap_flag: Slice[i64],
+    pub clip_flag: Slice[i64],
+    pub key_id: Slice[i64],
+    pub msg_idx: Slice[i64],
+    pub spec_w: Slice[i64],
+    pub spec_h: Slice[i64],
+    pub min_w: Slice[i64],
+    pub max_w: Slice[i64],
+    pub min_h: Slice[i64],
+    pub max_h: Slice[i64],
+    pub pad_l: Slice[i64],
+    pub pad_r: Slice[i64],
+    pub pad_t: Slice[i64],
+    pub pad_b: Slice[i64],
+    pub gap: Slice[i64],
+    pub aux0: Slice[i64],
+    pub aux1: Slice[i64],
+    pub bg_rgba: Slice[i64],
+    pub border_rgba: Slice[i64],
+    pub border_w: Slice[i64],
+    pub radius: Slice[i64],
+    pub fg_rgba: Slice[i64],
+    pub font_q64: Slice[i64],
+    pub text_w: Slice[i64],
+    pub text_h: Slice[i64],
+    pub text_max_w: Slice[i64],
+    pub meas_w: Slice[i64],
+    pub meas_h: Slice[i64],
+    pub out_x: Slice[i64],
+    pub out_y: Slice[i64],
+    pub out_w: Slice[i64],
+    pub out_h: Slice[i64],
+    pub work0: Slice[i64],
+    pub work1: Slice[i64],
+    pub work2: Slice[i64],
+    pub work3: Slice[i64],
+    pub clip_x0: Slice[i64],
+    pub clip_y0: Slice[i64],
+    pub clip_x1: Slice[i64],
+    pub clip_y1: Slice[i64],
+    pub clip_stack: Slice[i64],
+    pub text_runs: Slice[i64],
+    pub draw_cmds: Slice[i64],
+    pub text_bytes: Bytes,
+}
+
+// Laid-out rectangle in 1/64 pt units.
+pub struct Rect {
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+}
+
+// Decoded canonical draw command for inspection and rendering.
+pub struct DrawCmd {
+    pub op: i64,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub a0: i64,
+    pub a1: i64,
+    pub a2: i64,
+    pub a3: i64,
+    pub a4: i64,
+    pub a5: i64,
+    pub node_idx: i64,
+}
+
+// Value-type node options passed to `View[Msg]` builders.
+pub struct Opts {
+    pub w_mode: i64,
+    pub h_mode: i64,
+    pub spec_w: i64,
+    pub spec_h: i64,
+    pub min_w: i64,
+    pub max_w: i64,
+    pub min_h: i64,
+    pub max_h: i64,
+    pub pad_top: i64,
+    pub pad_right: i64,
+    pub pad_bottom: i64,
+    pub pad_left: i64,
+    pub gap: i64,
+    pub align_main: i64,
+    pub align_cross: i64,
+    pub wrap_flag: i64,
+    pub clip_flag: i64,
+    pub bg_rgba: i64,
+    pub border_rgba: i64,
+    pub border_w: i64,
+    pub radius: i64,
+    pub fg_rgba: i64,
+    pub font_q64: i64,
+    pub scroll_x: i64,
+    pub scroll_y: i64,
+    pub grid_cols: i64,
+    pub grid_row_h: i64,
+    pub tint_rgba: i64,
+}
+
+pub fn set_i64(mut col: Slice[i64], idx: i64, val: i64) {
+    if idx >= 0 && idx < col.len {
+        col[idx] = val
+    }
+}
+
+pub fn get_i64(col: Slice[i64], idx: i64) -> i64 {
+    if idx >= 0 && idx < col.len {
+        col[idx]
+    } else {
+        0
+    }
+}
+
+pub fn get_i64_or(col: Slice[i64], idx: i64, fallback: i64) -> i64 {
+    if idx >= 0 && idx < col.len {
+        col[idx]
+    } else {
+        fallback
+    }
+}
+
+pub fn pt(points: i64) -> i64 {
+    points *% Q64
+}
+
+pub fn new_header(viewport_w_q64: i64, viewport_h_q64: i64) -> FrameHeader {
+    FrameHeader { abi_version: ABI_VERSION, viewport_w_q64: viewport_w_q64, viewport_h_q64: viewport_h_q64, scale_q64: Q64, safe_top_q64: 0, safe_right_q64: 0, safe_bottom_q64: 0, safe_left_q64: 0, density_q64: Q64, cell_w_q64: 8 * Q64, cell_h_q64: 16 * Q64, pointer_id: 0, pointer_kind: POINTER_MOUSE, pointer_phase: POINTER_NONE, pointer_x_q64: 0, pointer_y_q64: 0, pointer_buttons: 0, wheel_dx_q64: 0, wheel_dy_q64: 0, lifecycle_event: LIFECYCLE_NONE, frame_no: 0, frame_kind: FRAME_REBUILD, step_status: STEP_DONE, node_count: 0, text_run_count: 0, text_round: 0, draw_cmd_count: 0, text_bytes_len: 0, overflow_nodes: 0, overflow_cmds: 0, overflow_text: 0, duplicate_key_node: NO_NODE, unclosed_containers: 0, unlabelled_interactive: 0 }
+}
+
+pub fn default_opts() -> Opts {
+    Opts { w_mode: SIZE_HUG, h_mode: SIZE_HUG, spec_w: 0, spec_h: 0, min_w: 0, max_w: 0, min_h: 0, max_h: 0, pad_top: 0, pad_right: 0, pad_bottom: 0, pad_left: 0, gap: 0, align_main: ALIGN_START, align_cross: ALIGN_START, wrap_flag: 0, clip_flag: 0, bg_rgba: DEFAULT_BG_RGBA, border_rgba: DEFAULT_BORDER_RGBA, border_w: 0, radius: 0, fg_rgba: DEFAULT_FG_RGBA, font_q64: DEFAULT_FONT_Q64, scroll_x: 0, scroll_y: 0, grid_cols: 1, grid_row_h: 0, tint_rgba: 0xffffffff }
+}
+
+impl Opts {
+    pub fn with_w(self, w_q64: i64) -> Opts {
+        Opts { w_mode: SIZE_FIXED, h_mode: self.h_mode, spec_w: w_q64, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_h(self, h_q64: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: SIZE_FIXED, spec_w: self.spec_w, spec_h: h_q64, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_fill_w(self) -> Opts {
+        Opts { w_mode: SIZE_FILL, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_fill_h(self) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: SIZE_FILL, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_fill(self) -> Opts {
+        self.with_fill_w().with_fill_h()
+    }
+
+    pub fn with_bounds(self, min_w: i64, max_w: i64, min_h: i64, max_h: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: min_w, max_w: max_w, min_h: min_h, max_h: max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_pad(self, p_q64: i64) -> Opts {
+        self.with_pad_edges(p_q64, p_q64, p_q64, p_q64)
+    }
+
+    pub fn with_pad_edges(self, top: i64, right: i64, bottom: i64, left: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: top, pad_right: right, pad_bottom: bottom, pad_left: left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_gap(self, gap_q64: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: gap_q64, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_align(self, main: i64, cross: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: main, align_cross: cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_bg(self, rgba: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_border(self, border_w_q64: i64, rgba: i64, radius_q64: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: rgba, border_w: border_w_q64, radius: radius_q64, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_fg(self, rgba: i64, font_q64: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: rgba, font_q64: font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_wrap(self) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: 1, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_clip(self) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: 1, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_scroll(self, sx_q64: i64, sy_q64: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: 1, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: sx_q64, scroll_y: sy_q64, grid_cols: self.grid_cols, grid_row_h: self.grid_row_h, tint_rgba: self.tint_rgba }
+    }
+
+    pub fn with_grid(self, cols: i64, row_h_q64: i64) -> Opts {
+        Opts { w_mode: self.w_mode, h_mode: self.h_mode, spec_w: self.spec_w, spec_h: self.spec_h, min_w: self.min_w, max_w: self.max_w, min_h: self.min_h, max_h: self.max_h, pad_top: self.pad_top, pad_right: self.pad_right, pad_bottom: self.pad_bottom, pad_left: self.pad_left, gap: self.gap, align_main: self.align_main, align_cross: self.align_cross, wrap_flag: self.wrap_flag, clip_flag: self.clip_flag, bg_rgba: self.bg_rgba, border_rgba: self.border_rgba, border_w: self.border_w, radius: self.radius, fg_rgba: self.fg_rgba, font_q64: self.font_q64, scroll_x: self.scroll_x, scroll_y: self.scroll_y, grid_cols: cols, grid_row_h: row_h_q64, tint_rgba: self.tint_rgba }
+    }
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn clamp_dim(val: i64, lo: i64, hi: i64) -> i64 {
+    let mut v = if val < 0 {
+        0
+    } else {
+        val
+    }
+    if lo > 0 && v < lo {
+        v = lo
+    }
+    if hi > 0 && v > hi {
+        v = hi
+    }
+    v
+}
+
+// Safe non-negative integer division avoiding i64::MIN / -1 and division by zero.
+pub fn div_nonneg(num: i64, den: i64) -> i64 {
+    if num <= 0 || den <= 0 {
+        return 0
+    }
+    num / den
+}
+
+pub fn rem_nonneg(num: i64, den: i64) -> i64 {
+    if num <= 0 || den <= 0 {
+        return 0
+    }
+    num % den
+}
+
+// Snaps a 1/64 pt coordinate or dimension to the nearest physical pixel grid
+// for fractional and integer HiDPI scale factors (e.g., 64 = 1x, 80 = 1.25x,
+// 96 = 1.5x, 128 = 2x, 192 = 3x).
+pub fn snap_q64(val_q64: i64, scale_q64: i64) -> i64 {
+    if scale_q64 <= 0 || scale_q64 == Q64 {
+        return val_q64
+    }
+    if val_q64 == 0 {
+        return 0
+    }
+    let neg = val_q64 < 0
+    let mag = if neg {
+        0 -% val_q64
+    } else {
+        val_q64
+    }
+    if mag < 0 || mag > 1000000000 || scale_q64 > 1024 {
+        return val_q64
+    }
+    let scaled = mag *% scale_q64
+    let px = div_nonneg(scaled +% 2048, 4096)
+    let snapped = div_nonneg((px *% 4096) +% div_nonneg(scale_q64, 2), scale_q64)
+    if neg {
+        0 -% snapped
+    } else {
+        snapped
+    }
+}
+
+// 64-bit FNV-1a key mixing: mixes `parent_id`, `'/'`, and the key's UTF-8 bytes.
+pub fn mix_key(parent_id: i64, key: Str) -> i64 {
+    let mut h: u64 = if parent_id == 0 {
+        (-3750763034362895579) as u64
+    } else {
+        parent_id as u64
+    }
+    h = (h ^ 47) *% 1099511628211
+    for i in 0..key.len {
+        let b = core::octet(key, i) as u64
+        h = (h ^ b) *% 1099511628211
+    }
+    let out = h as i64
+    if out == 0 {
+        1
+    } else {
+        out
+    }
+}

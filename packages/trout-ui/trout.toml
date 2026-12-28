@@ -1,0 +1,11 @@
+[package]
+name = "trout-ui"
+version = "0.1.0"
+entry = "src/lib.tr"
+
+[verify]
+rlimit = 500_000
+strict = true
+
+[trust]
+modules = []

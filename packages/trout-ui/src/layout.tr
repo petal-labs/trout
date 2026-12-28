@@ -1,0 +1,567 @@
+// Pure, zero-effect, strictly verified columnar layout engine for `trout-ui`.
+// Every sweep is a single O(N) loop with no recursion and no heap/pool allocation.
+// Tree invariant: parent-before-child (`parent[i] < i` for all `i > 0`, `parent[0] == -1`).
+use frame
+
+// Round 1 NeedsText scan: collects every unmeasured KIND_TEXT (7) node (`text_w[i] < 0`).
+pub fn scan_unmeasured_text(kind: Slice[i64], wrap_flag: Slice[i64], aux0: Slice[i64], aux1: Slice[i64], font_q64: Slice[i64], text_w: Slice[i64], mut runs: Slice[i64], n: i64) -> i64
+  ens ret >= 0
+{
+    if n <= 0 || n > kind.len || n > wrap_flag.len || n > aux0.len || n > aux1.len || n > font_q64.len || n > text_w.len {
+        return 0
+    }
+    let mut count: i64 = 0
+    let mut base: i64 = 0
+    let mut run_lim: i64 = -1
+    if runs.len >= 6 {
+        run_lim = runs.len - 6
+    }
+    for i in 0..n
+      inv i >= 0 && i <= n && count >= 0 && count <= 1000000 && base >= 0 && base <= 6000000
+    {
+        if kind[i] == 7 && text_w[i] < 0 {
+            if base <= run_lim && count < 1000000 && base <= 5999994 {
+                runs[base] = i
+                runs[base + 1] = aux0[i]
+                runs[base + 2] = aux1[i]
+                runs[base + 3] = font_q64[i]
+                runs[base + 4] = -1
+                runs[base + 5] = wrap_flag[i]
+                base = base + 6
+                count = count + 1
+            }
+        }
+    }
+    count
+}
+
+// Round 2 NeedsText scan: collects wrapped KIND_TEXT (7) nodes whose resolved width `out_w[i]`
+// is narrower than their unconstrained single-line width `text_w[i]` and not yet measured at `out_w[i]`.
+pub fn scan_wrapped_text(kind: Slice[i64], wrap_flag: Slice[i64], aux0: Slice[i64], aux1: Slice[i64], font_q64: Slice[i64], text_w: Slice[i64], out_w: Slice[i64], mut text_max_w: Slice[i64], mut runs: Slice[i64], n: i64) -> i64
+  ens ret >= 0
+{
+    if n <= 0 || n > kind.len || n > wrap_flag.len || n > aux0.len || n > aux1.len || n > font_q64.len || n > text_w.len || n > out_w.len || n > text_max_w.len {
+        return 0
+    }
+    let mut count: i64 = 0
+    let mut base: i64 = 0
+    let mut run_lim: i64 = -1
+    if runs.len >= 6 {
+        run_lim = runs.len - 6
+    }
+    for i in 0..n
+      inv i >= 0 && i <= n && count >= 0 && count <= 1000000 && base >= 0 && base <= 6000000
+    {
+        if kind[i] == 7 && wrap_flag[i] != 0 {
+            let aw = out_w[i]
+            let tw = text_w[i]
+            if aw > 0 && tw > aw && text_max_w[i] != aw {
+                text_max_w[i] = aw
+                if base <= run_lim && count < 1000000 && base <= 5999994 {
+                    runs[base] = i
+                    runs[base + 1] = aux0[i]
+                    runs[base + 2] = aux1[i]
+                    runs[base + 3] = font_q64[i]
+                    runs[base + 4] = aw
+                    runs[base + 5] = 1
+                    base = base + 6
+                    count = count + 1
+                }
+            }
+        }
+    }
+    count
+}
+
+// Sweep 1a: initialize container scratch accumulators and placement cursors in 1 linear pass.
+// Skips container-only scratch writes on leaf TEXT (7) / IMAGE (8) nodes.
+pub fn init_measure_pass(kind: Slice[i64], mut work0: Slice[i64], mut work1: Slice[i64], mut work2: Slice[i64], mut work3: Slice[i64], mut cursor: Slice[i64], n: i64) -> i64
+  ens ret >= 0
+{
+    if n <= 0 || n > kind.len || n > work0.len || n > work1.len || n > work2.len || n > work3.len || n > cursor.len {
+        return 0
+    }
+    for i in 0..n
+      inv i >= 0 && i <= n
+    {
+        if kind[i] <= 6 {
+            work0[i] = 0
+            work1[i] = 0
+            work2[i] = 0
+            work3[i] = 0
+            cursor[i] = 0
+        }
+    }
+    n
+}
+
+// Sweep 1b: reverse bottom-up intrinsic sizing pass (children before parents).
+// Register-caches the active parent's accumulators across sibling runs so consecutive
+// children avoid repeated slice reads/writes on `work0..work3[p]`.
+pub fn measure_bottom_up(parent: Slice[i64], kind: Slice[i64], w_mode: Slice[i64], h_mode: Slice[i64], spec_w: Slice[i64], spec_h: Slice[i64], min_w: Slice[i64], max_w: Slice[i64], min_h: Slice[i64], max_h: Slice[i64], pad_l: Slice[i64], pad_r: Slice[i64], pad_t: Slice[i64], pad_b: Slice[i64], gap: Slice[i64], aux0: Slice[i64], aux1: Slice[i64], text_w: Slice[i64], text_h: Slice[i64], mut meas_w: Slice[i64], mut meas_h: Slice[i64], mut work0: Slice[i64], mut work1: Slice[i64], mut work2: Slice[i64], mut work3: Slice[i64], n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let mut acc_p: i64 = -1
+    let mut acc_pk: i64 = 0
+    let mut acc_w0: i64 = 0
+    let mut acc_w1: i64 = 0
+    let mut acc_w2: i64 = 0
+    let mut acc_w3: i64 = 0
+    for rev in 0..n {
+        let i = n -% 1 -% rev
+        // If `i` is the cached parent, consume its live registers directly (zero reload!).
+        let mut w0: i64 = 0
+        let mut w2: i64 = 0
+        let mut cnt: i64 = 0
+        if i == acc_p {
+            frame::set_i64(mut work0, acc_p, acc_w0)
+            frame::set_i64(mut work1, acc_p, acc_w1)
+            frame::set_i64(mut work2, acc_p, acc_w2)
+            frame::set_i64(mut work3, acc_p, acc_w3)
+            w0 = acc_w0
+            w2 = acc_w2
+            cnt = acc_w3
+            acc_p = -1
+        }
+        let k = frame::get_i64(kind, i)
+        let wm = frame::get_i64(w_mode, i)
+        let hm = frame::get_i64(h_mode, i)
+        let mut raw_w: i64 = 0
+        let mut raw_h: i64 = 0
+        if k == 7 {
+            // Leaf KIND_TEXT
+            raw_w = if wm == frame::SIZE_FIXED {
+                frame::get_i64(spec_w, i)
+            } else {
+                frame::max_i64(0, frame::get_i64(text_w, i))
+            }
+            raw_h = if hm == frame::SIZE_FIXED {
+                frame::get_i64(spec_h, i)
+            } else {
+                frame::max_i64(0, frame::get_i64(text_h, i))
+            }
+        } else if k == 8 {
+            // Leaf KIND_IMAGE
+            raw_w = frame::max_i64(0, frame::get_i64(spec_w, i))
+            raw_h = frame::max_i64(0, frame::get_i64(spec_h, i))
+        } else {
+            if cnt == 0 {
+                cnt = frame::get_i64(work3, i)
+                if cnt > 0 {
+                    w0 = frame::get_i64(work0, i)
+                    w2 = frame::get_i64(work2, i)
+                }
+            }
+            if cnt == 0 && k == 6 {
+                // Fast path for empty leaf KIND_BOX
+                raw_w = if wm == frame::SIZE_FIXED {
+                    frame::get_i64(spec_w, i)
+                } else {
+                    frame::get_i64(pad_l, i) +% frame::get_i64(pad_r, i)
+                }
+                raw_h = if hm == frame::SIZE_FIXED {
+                    frame::get_i64(spec_h, i)
+                } else {
+                    frame::get_i64(pad_t, i) +% frame::get_i64(pad_b, i)
+                }
+            } else {
+                let g = frame::get_i64(gap, i)
+                if wm == frame::SIZE_FIXED {
+                    raw_w = frame::get_i64(spec_w, i)
+                } else {
+                    let pad_h = frame::get_i64(pad_l, i) +% frame::get_i64(pad_r, i)
+                    let mut cw: i64 = 0
+                    if k == frame::KIND_ROW {
+                        let gaps = if cnt > 1 {
+                            (cnt -% 1) *% g
+                        } else {
+                            0
+                        }
+                        cw = w0 +% gaps
+                    } else if k == frame::KIND_COL || k == frame::KIND_SCROLL {
+                        cw = w2
+                    } else if k == frame::KIND_STACK || k == frame::KIND_BOX {
+                        cw = w0
+                    } else if k == frame::KIND_GRID {
+                        let cols = frame::max_i64(1, frame::get_i64(aux0, i))
+                        cw = if cnt > 0 {
+                            (cols *% w0) +% ((cols -% 1) *% g)
+                        } else {
+                            0
+                        }
+                    }
+                    raw_w = cw +% pad_h
+                }
+                if hm == frame::SIZE_FIXED {
+                    raw_h = frame::get_i64(spec_h, i)
+                } else {
+                    let pad_v = frame::get_i64(pad_t, i) +% frame::get_i64(pad_b, i)
+                    let mut ch: i64 = 0
+                    if k == frame::KIND_ROW {
+                        ch = w2
+                    } else if k == frame::KIND_COL || k == frame::KIND_SCROLL {
+                        let gaps = if cnt > 1 {
+                            (cnt -% 1) *% g
+                        } else {
+                            0
+                        }
+                        ch = w0 +% gaps
+                    } else if k == frame::KIND_STACK || k == frame::KIND_BOX {
+                        ch = w2
+                    } else if k == frame::KIND_GRID {
+                        let cols = frame::max_i64(1, frame::get_i64(aux0, i))
+                        if cnt > 0 {
+                            let rows = frame::div_nonneg(cnt -% 1, cols) +% 1
+                            let grh = frame::get_i64(aux1, i)
+                            let rh = if grh > 0 {
+                                grh
+                            } else {
+                                w2
+                            }
+                            let gaps = if rows > 1 {
+                                (rows -% 1) *% g
+                            } else {
+                                0
+                            }
+                            ch = (rows *% rh) +% gaps
+                        }
+                    }
+                    raw_h = ch +% pad_v
+                }
+            }
+        }
+        let lo_w = frame::get_i64(min_w, i)
+        let hi_w = frame::get_i64(max_w, i)
+        let mut fw = if raw_w < 0 {
+            0
+        } else {
+            raw_w
+        }
+        if lo_w > 0 && fw < lo_w {
+            fw = lo_w
+        }
+        if hi_w > 0 && fw > hi_w {
+            fw = hi_w
+        }
+        let lo_h = frame::get_i64(min_h, i)
+        let hi_h = frame::get_i64(max_h, i)
+        let mut fh = if raw_h < 0 {
+            0
+        } else {
+            raw_h
+        }
+        if lo_h > 0 && fh < lo_h {
+            fh = lo_h
+        }
+        if hi_h > 0 && fh > hi_h {
+            fh = hi_h
+        }
+        frame::set_i64(mut meas_w, i, fw)
+        frame::set_i64(mut meas_h, i, fh)
+        let p = frame::get_i64(parent, i)
+        if p >= 0 && p < i {
+            if p != acc_p {
+                if acc_p >= 0 {
+                    frame::set_i64(mut work0, acc_p, acc_w0)
+                    frame::set_i64(mut work1, acc_p, acc_w1)
+                    frame::set_i64(mut work2, acc_p, acc_w2)
+                    frame::set_i64(mut work3, acc_p, acc_w3)
+                }
+                acc_p = p
+                acc_pk = frame::get_i64(kind, p)
+                acc_w0 = frame::get_i64(work0, p)
+                acc_w1 = frame::get_i64(work1, p)
+                acc_w2 = frame::get_i64(work2, p)
+                acc_w3 = frame::get_i64(work3, p)
+            }
+            acc_w3 = acc_w3 +% 1
+            if acc_pk == frame::KIND_ROW {
+                if wm == frame::SIZE_FILL {
+                    acc_w1 = acc_w1 +% 1
+                } else {
+                    acc_w0 = acc_w0 +% fw
+                }
+                if fh > acc_w2 {
+                    acc_w2 = fh
+                }
+            } else if acc_pk == frame::KIND_COL || acc_pk == frame::KIND_SCROLL {
+                if hm == frame::SIZE_FILL {
+                    acc_w1 = acc_w1 +% 1
+                } else {
+                    acc_w0 = acc_w0 +% fh
+                }
+                if fw > acc_w2 {
+                    acc_w2 = fw
+                }
+            } else if acc_pk == frame::KIND_STACK || acc_pk == frame::KIND_BOX || acc_pk == frame::KIND_GRID {
+                if fw > acc_w0 {
+                    acc_w0 = fw
+                }
+                if fh > acc_w2 {
+                    acc_w2 = fh
+                }
+            }
+        }
+    }
+    if acc_p >= 0 {
+        frame::set_i64(mut work0, acc_p, acc_w0)
+        frame::set_i64(mut work1, acc_p, acc_w1)
+        frame::set_i64(mut work2, acc_p, acc_w2)
+        frame::set_i64(mut work3, acc_p, acc_w3)
+    }
+    n
+}
+
+fn align_offset(align: i64, avail: i64, child: i64) -> i64 {
+    if align == 0 {
+        return 0
+    }
+    let rem = frame::max_i64(0, avail -% child)
+    if align == frame::ALIGN_CENTER {
+        frame::div_nonneg(rem, 2)
+    } else if align == frame::ALIGN_END {
+        rem
+    } else {
+        0
+    }
+}
+
+// Sweep 2b: forward top-down placement pass (parents before children).
+// Register-caches active parent metrics AND running `cur_pos` across sibling runs.
+pub fn place_top_down(parent: Slice[i64], kind: Slice[i64], w_mode: Slice[i64], h_mode: Slice[i64], align_main: Slice[i64], align_cross: Slice[i64], min_w: Slice[i64], max_w: Slice[i64], min_h: Slice[i64], max_h: Slice[i64], pad_l: Slice[i64], pad_r: Slice[i64], pad_t: Slice[i64], pad_b: Slice[i64], gap: Slice[i64], aux0: Slice[i64], aux1: Slice[i64], meas_w: Slice[i64], meas_h: Slice[i64], work0: Slice[i64], work1: Slice[i64], work2: Slice[i64], work3: Slice[i64], mut cursor: Slice[i64], mut out_x: Slice[i64], mut out_y: Slice[i64], mut out_w: Slice[i64], mut out_h: Slice[i64], n: i64, root_x: i64, root_y: i64, avail_w: i64, avail_h: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let rw_raw = if frame::get_i64(w_mode, 0) == frame::SIZE_FILL {
+        avail_w
+    } else {
+        frame::get_i64(meas_w, 0)
+    }
+    let rh_raw = if frame::get_i64(h_mode, 0) == frame::SIZE_FILL {
+        avail_h
+    } else {
+        frame::get_i64(meas_h, 0)
+    }
+    frame::set_i64(mut out_x, 0, root_x)
+    frame::set_i64(mut out_y, 0, root_y)
+    frame::set_i64(mut out_w, 0, frame::clamp_dim(rw_raw, frame::get_i64(min_w, 0), frame::get_i64(max_w, 0)))
+    frame::set_i64(mut out_h, 0, frame::clamp_dim(rh_raw, frame::get_i64(min_h, 0), frame::get_i64(max_h, 0)))
+    let mut last_p: i64 = -2
+    let mut pk: i64 = 0
+    let mut p_main: i64 = 0
+    let mut p_cross: i64 = 0
+    let mut inner_x: i64 = 0
+    let mut inner_y: i64 = 0
+    let mut inner_w: i64 = 0
+    let mut inner_h: i64 = 0
+    let mut pg: i64 = 0
+    let mut flex_share: i64 = 0
+    let mut start_off: i64 = 0
+    let mut step_gap: i64 = 0
+    let mut p_sx: i64 = 0
+    let mut p_sy: i64 = 0
+    let mut g_cols: i64 = 1
+    let mut g_cell_w: i64 = 0
+    let mut g_cell_h: i64 = 0
+    let mut cur_pos: i64 = 0
+    for i in 1..n {
+        let p = frame::get_i64(parent, i)
+        if p < 0 || p >= i {
+            frame::set_i64(mut out_x, i, root_x)
+            frame::set_i64(mut out_y, i, root_y)
+            frame::set_i64(mut out_w, i, frame::get_i64(meas_w, i))
+            frame::set_i64(mut out_h, i, frame::get_i64(meas_h, i))
+        } else {
+            if p != last_p {
+                if last_p >= 0 {
+                    frame::set_i64(mut cursor, last_p, cur_pos)
+                }
+                last_p = p
+                cur_pos = frame::get_i64(cursor, p)
+                pk = frame::get_i64(kind, p)
+                p_main = frame::get_i64(align_main, p)
+                p_cross = frame::get_i64(align_cross, p)
+                let pl = frame::get_i64(pad_l, p)
+                let pr = frame::get_i64(pad_r, p)
+                let pt_e = frame::get_i64(pad_t, p)
+                let pb = frame::get_i64(pad_b, p)
+                inner_x = frame::get_i64(out_x, p) +% pl
+                inner_y = frame::get_i64(out_y, p) +% pt_e
+                inner_w = frame::max_i64(0, frame::get_i64(out_w, p) -% pl -% pr)
+                inner_h = frame::max_i64(0, frame::get_i64(out_h, p) -% pt_e -% pb)
+                pg = frame::get_i64(gap, p)
+                flex_share = 0
+                start_off = 0
+                step_gap = pg
+                p_sx = 0
+                p_sy = 0
+                if pk == frame::KIND_ROW || pk == frame::KIND_COL || pk == frame::KIND_SCROLL {
+                    let cnt = frame::get_i64(work3, p)
+                    let flex_n = frame::get_i64(work1, p)
+                    let gaps = if cnt > 1 {
+                        (cnt -% 1) *% pg
+                    } else {
+                        0
+                    }
+                    let main_avail = if pk == frame::KIND_ROW {
+                        inner_w
+                    } else {
+                        inner_h
+                    }
+                    let rem = frame::max_i64(0, main_avail -% frame::get_i64(work0, p) -% gaps)
+                    if flex_n > 0 {
+                        flex_share = frame::div_nonneg(rem, flex_n)
+                    } else {
+                        if p_main == frame::ALIGN_CENTER {
+                            start_off = frame::div_nonneg(rem, 2)
+                        } else if p_main == frame::ALIGN_END {
+                            start_off = rem
+                        } else if p_main == frame::ALIGN_SPACE_BETWEEN && cnt > 1 {
+                            step_gap = pg +% frame::div_nonneg(rem, cnt -% 1)
+                        }
+                    }
+                    if pk == frame::KIND_SCROLL {
+                        p_sx = frame::get_i64(aux0, p)
+                        p_sy = frame::get_i64(aux1, p)
+                    }
+                } else if pk == frame::KIND_GRID {
+                    g_cols = frame::max_i64(1, frame::get_i64(aux0, p))
+                    g_cell_w = frame::div_nonneg(frame::max_i64(0, inner_w -% (g_cols -% 1) *% pg), g_cols)
+                    let grh = frame::get_i64(aux1, p)
+                    g_cell_h = if grh > 0 {
+                        grh
+                    } else {
+                        frame::get_i64(work2, p)
+                    }
+                }
+            }
+            let cw_mode = frame::get_i64(w_mode, i)
+            let ch_mode = frame::get_i64(h_mode, i)
+            let mut w = frame::get_i64(meas_w, i)
+            let mut h = frame::get_i64(meas_h, i)
+            let mut x = inner_x
+            let mut y = inner_y
+            if pk == frame::KIND_ROW {
+                if cw_mode == frame::SIZE_FILL {
+                    w = frame::clamp_dim(flex_share, frame::get_i64(min_w, i), frame::get_i64(max_w, i))
+                }
+                if ch_mode == frame::SIZE_FILL || p_cross == frame::ALIGN_STRETCH {
+                    h = frame::clamp_dim(inner_h, frame::get_i64(min_h, i), frame::get_i64(max_h, i))
+                }
+                x = inner_x +% start_off +% cur_pos
+                y = inner_y +% align_offset(p_cross, inner_h, h)
+                cur_pos = cur_pos +% w +% step_gap
+            } else if pk == frame::KIND_COL || pk == frame::KIND_SCROLL {
+                if ch_mode == frame::SIZE_FILL {
+                    h = frame::clamp_dim(flex_share, frame::get_i64(min_h, i), frame::get_i64(max_h, i))
+                }
+                if cw_mode == frame::SIZE_FILL || p_cross == frame::ALIGN_STRETCH {
+                    w = frame::clamp_dim(inner_w, frame::get_i64(min_w, i), frame::get_i64(max_w, i))
+                }
+                x = inner_x +% align_offset(p_cross, inner_w, w) -% p_sx
+                y = inner_y +% start_off +% cur_pos -% p_sy
+                cur_pos = cur_pos +% h +% step_gap
+            } else if pk == frame::KIND_STACK || pk == frame::KIND_BOX {
+                if cw_mode == frame::SIZE_FILL || p_main == frame::ALIGN_STRETCH {
+                    w = frame::clamp_dim(inner_w, frame::get_i64(min_w, i), frame::get_i64(max_w, i))
+                }
+                if ch_mode == frame::SIZE_FILL || p_cross == frame::ALIGN_STRETCH {
+                    h = frame::clamp_dim(inner_h, frame::get_i64(min_h, i), frame::get_i64(max_h, i))
+                }
+                x = inner_x +% align_offset(p_main, inner_w, w)
+                y = inner_y +% align_offset(p_cross, inner_h, h)
+            } else if pk == frame::KIND_GRID {
+                let c = frame::rem_nonneg(cur_pos, g_cols)
+                let r = frame::div_nonneg(cur_pos, g_cols)
+                if cw_mode != frame::SIZE_FIXED {
+                    w = frame::clamp_dim(g_cell_w, frame::get_i64(min_w, i), frame::get_i64(max_w, i))
+                }
+                if ch_mode != frame::SIZE_FIXED {
+                    h = frame::clamp_dim(g_cell_h, frame::get_i64(min_h, i), frame::get_i64(max_h, i))
+                }
+                x = inner_x +% c *% (g_cell_w +% pg) +% align_offset(p_main, g_cell_w, w)
+                y = inner_y +% r *% (g_cell_h +% pg) +% align_offset(p_cross, g_cell_h, h)
+                cur_pos = cur_pos +% 1
+            }
+            frame::set_i64(mut out_x, i, x)
+            frame::set_i64(mut out_y, i, y)
+            frame::set_i64(mut out_w, i, w)
+            frame::set_i64(mut out_h, i, h)
+        }
+    }
+    if last_p >= 0 {
+        frame::set_i64(mut cursor, last_p, cur_pos)
+    }
+    n
+}
+
+// Sweep 2c: optional fractional/integer HiDPI pixel snapping pass when `scale_q64 != 64`.
+pub fn snap_layout_pass(mut out_x: Slice[i64], mut out_y: Slice[i64], mut out_w: Slice[i64], mut out_h: Slice[i64], n: i64, scale_q64: i64) -> i64 {
+    if n <= 0 || scale_q64 <= 0 || scale_q64 == frame::Q64 {
+        return frame::max_i64(0, n)
+    }
+    for i in 0..n {
+        frame::set_i64(mut out_x, i, frame::snap_q64(frame::get_i64(out_x, i), scale_q64))
+        frame::set_i64(mut out_y, i, frame::snap_q64(frame::get_i64(out_y, i), scale_q64))
+        frame::set_i64(mut out_w, i, frame::snap_q64(frame::get_i64(out_w, i), scale_q64))
+        frame::set_i64(mut out_h, i, frame::snap_q64(frame::get_i64(out_h, i), scale_q64))
+    }
+    n
+}
+
+// Top-level pure zero-effect layout entry point operating on host-owned FrameHeader & FrameCols.
+// Handles the two-pass NeedsText protocol (Round 1 single-line, Round 2 wrapped multi-line).
+pub fn run_layout(mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    if header.abi_version != frame::ABI_VERSION {
+        header.step_status = frame::STEP_ABI_MISMATCH
+        return frame::STEP_ABI_MISMATCH
+    }
+    let n = header.node_count
+    if n <= 0 {
+        header.text_run_count = 0
+        header.step_status = frame::STEP_DONE
+        return frame::STEP_DONE
+    }
+    let mut text_runs = cols.text_runs
+    if header.text_round < 1 {
+        let r1 = scan_unmeasured_text(cols.kind, cols.wrap_flag, cols.aux0, cols.aux1, cols.font_q64, cols.text_w, mut text_runs, n)
+        if r1 > 0 {
+            header.text_run_count = r1
+            header.text_round = 1
+            header.step_status = frame::STEP_NEEDS_TEXT
+            return frame::STEP_NEEDS_TEXT
+        }
+    }
+    let mut meas_w = cols.meas_w
+    let mut meas_h = cols.meas_h
+    let mut work0 = cols.work0
+    let mut work1 = cols.work1
+    let mut work2 = cols.work2
+    let mut work3 = cols.work3
+    let mut cursor = cols.clip_x0
+    let _ = init_measure_pass(cols.kind, mut work0, mut work1, mut work2, mut work3, mut cursor, n)
+    let _ = measure_bottom_up(cols.parent, cols.kind, cols.w_mode, cols.h_mode, cols.spec_w, cols.spec_h, cols.min_w, cols.max_w, cols.min_h, cols.max_h, cols.pad_l, cols.pad_r, cols.pad_t, cols.pad_b, cols.gap, cols.aux0, cols.aux1, cols.text_w, cols.text_h, mut meas_w, mut meas_h, mut work0, mut work1, mut work2, mut work3, n)
+    let mut out_x = cols.out_x
+    let mut out_y = cols.out_y
+    let mut out_w = cols.out_w
+    let mut out_h = cols.out_h
+    let avail_w = frame::max_i64(0, header.viewport_w_q64 -% header.safe_left_q64 -% header.safe_right_q64)
+    let avail_h = frame::max_i64(0, header.viewport_h_q64 -% header.safe_top_q64 -% header.safe_bottom_q64)
+    let _ = place_top_down(cols.parent, cols.kind, cols.w_mode, cols.h_mode, cols.align_main, cols.align_cross, cols.min_w, cols.max_w, cols.min_h, cols.max_h, cols.pad_l, cols.pad_r, cols.pad_t, cols.pad_b, cols.gap, cols.aux0, cols.aux1, meas_w, meas_h, work0, work1, work2, work3, mut cursor, mut out_x, mut out_y, mut out_w, mut out_h, n, header.safe_left_q64, header.safe_top_q64, avail_w, avail_h)
+    if header.text_round < 2 {
+        let mut text_max_w = cols.text_max_w
+        let r2 = scan_wrapped_text(cols.kind, cols.wrap_flag, cols.aux0, cols.aux1, cols.font_q64, cols.text_w, out_w, mut text_max_w, mut text_runs, n)
+        if r2 > 0 {
+            header.text_run_count = r2
+            header.text_round = 2
+            header.step_status = frame::STEP_NEEDS_TEXT
+            return frame::STEP_NEEDS_TEXT
+        }
+        header.text_round = 2
+    }
+    let _ = snap_layout_pass(mut out_x, mut out_y, mut out_w, mut out_h, n, header.scale_q64)
+    header.text_run_count = 0
+    header.step_status = frame::STEP_DONE
+    frame::STEP_DONE
+}

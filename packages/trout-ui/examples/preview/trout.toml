@@ -1,0 +1,14 @@
+[package]
+name = "ui-preview"
+version = "0.1.0"
+entry = "src/main.tr"
+
+[dependencies]
+ui = { package = "trout-ui", path = "../.." }
+
+[verify]
+rlimit = 500_000
+strict = true
+
+[trust]
+modules = []

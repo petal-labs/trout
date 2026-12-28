@@ -1,0 +1,82 @@
+// Freestanding, zero-effect, zero-runtime Wasm/native core entry points for `trout-ui`.
+// Compiles cleanly to `--target wasm32-unknown-unknown` with zero Wasm imports and
+// no runtime archive (`libtrout_rt.a`) dependency.
+use frame
+
+use layout
+
+use draw
+
+// Exported ABI v1 version check for freestanding Wasm and native hosts.
+pub fn abi_version() -> i64
+  ens ret == 1
+{
+    1
+}
+
+// Startup layout/offset handshake for ABI v1 hosts.
+// Host initializes `header` with sentinel values (`abi_version = 1`,
+// `viewport_w_q64 = 640 * 64`, `scale_q64 = 96`, `pointer_kind = POINTER_TOUCH`,
+// `lifecycle_event = LIFECYCLE_RESUME`) and `cols.parent[0] = 42`.
+// Returns `0` on exact match and writes `cols.out_x[0] = 1337`; negative on mismatch.
+pub fn abi_handshake(mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    if header.abi_version != frame::ABI_VERSION {
+        return -1
+    }
+    if header.viewport_w_q64 != 640 * frame::Q64 {
+        return -2
+    }
+    if header.scale_q64 != 96 {
+        return -3
+    }
+    if header.pointer_kind != frame::POINTER_TOUCH {
+        return -4
+    }
+    if header.lifecycle_event != frame::LIFECYCLE_RESUME {
+        return -5
+    }
+    if cols.parent.len <= 0 || cols.out_x.len <= 0 {
+        return -6
+    }
+    if cols.parent[0] != 42 {
+        return -7
+    }
+    let mut ox = cols.out_x
+    ox[0] = 1337
+    header.frame_no = 1
+    0
+}
+
+// Pure, zero-effect frame step over host-owned integer columns (zero Alloc/Mem/IO).
+// Honors `frame_kind` (Idle / Paint / Relayout / Rebuild), reactive lifecycle events,
+// two-pass NeedsText measurement, and canonical culled draw-command emission.
+pub fn step_frame(mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    if header.abi_version != frame::ABI_VERSION {
+        header.step_status = frame::STEP_ABI_MISMATCH
+        return frame::STEP_ABI_MISMATCH
+    }
+    if header.lifecycle_event == frame::LIFECYCLE_SUSPEND {
+        header.step_status = frame::STEP_DONE
+        return frame::STEP_DONE
+    }
+    let mut effective_kind = header.frame_kind
+    if header.lifecycle_event == frame::LIFECYCLE_RESIZE && effective_kind < frame::FRAME_RELAYOUT {
+        effective_kind = frame::FRAME_RELAYOUT
+    } else if (header.lifecycle_event == frame::LIFECYCLE_SURFACE_LOST || header.lifecycle_event == frame::LIFECYCLE_RESUME) && effective_kind < frame::FRAME_PAINT {
+        effective_kind = frame::FRAME_PAINT
+    }
+    if effective_kind == frame::FRAME_IDLE {
+        header.step_status = frame::STEP_DONE
+        return frame::STEP_DONE
+    }
+    if effective_kind >= frame::FRAME_RELAYOUT {
+        let lstat = layout::run_layout(mut header, mut cols)
+        if lstat != frame::STEP_DONE {
+            return lstat
+        }
+    }
+    let _ = draw::run_draw(mut header, mut cols)
+    header.frame_no = header.frame_no +% 1
+    header.step_status = frame::STEP_DONE
+    frame::STEP_DONE
+}

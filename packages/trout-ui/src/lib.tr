@@ -1,0 +1,597 @@
+// `trout-ui`: Pure, zero-effect columnar UI core layout engine, canonical flat
+// draw-command buffer, typed View[Msg] builder, static ANSI preview, and
+// deterministic headless test host.
+use frame
+
+use layout
+
+use draw
+
+use core_step
+
+use view
+
+use ansi
+
+use test_host
+
+// ---------------------------------------------------------------------------
+// Tests & Golden Viewport / ANSI Preview Verification
+// ---------------------------------------------------------------------------
+pub enum DemoMsg {
+    Add(i64),
+    Reset,
+    Select(i64),
+}
+
+fn build_dashboard_screen(mut v: view::View[DemoMsg], count: i64, scroll_y: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let root_opts = frame::default_opts().with_fill().with_pad(frame::pt(8)).with_gap(frame::pt(8)).with_border(frame::Q64, 0x58a6ffff, frame::pt(4))
+    let root = v.col("root", root_opts)
+    // Header row: title (hug) + spacer/fill badge + reset button
+    let hdr_opts = frame::default_opts().with_fill_w().with_h(frame::pt(32)).with_pad(frame::pt(4)).with_gap(frame::pt(8)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER).with_border(frame::Q64, 0x30363dff, 0)
+    let hdr = v.row("header", hdr_opts)
+    let title_idx = v.text("title", "TROUT UI", frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+    let btn_opts = frame::default_opts().with_pad_edges(frame::pt(2), frame::pt(8), frame::pt(2), frame::pt(8)).with_bg(0x1f6febff).with_border(frame::Q64, 0x79c0ffff, frame::pt(4))
+    let reset_idx = v.button("reset", "Reset", btn_opts, Reset)
+    v.end(hdr)
+    // Body row: sidebar (fixed 96pt) + main fill column
+    let body_opts = frame::default_opts().with_fill().with_gap(frame::pt(8))
+    let body = v.row("body", body_opts)
+    let side_opts = frame::default_opts().with_w(frame::pt(96)).with_fill_h().with_pad(frame::pt(6)).with_gap(frame::pt(4)).with_border(frame::Q64, 0x30363dff, 0)
+    let side = v.col("sidebar", side_opts)
+    let _ = v.text("count_lbl", "Count:", frame::default_opts())
+    let _ = v.text_i64("count_val", count, frame::default_opts())
+    let add_idx = v.button("add", "+5", btn_opts, Add(5))
+    v.end(side)
+    let main_opts = frame::default_opts().with_fill().with_pad(frame::pt(6)).with_gap(frame::pt(6)).with_border(frame::Q64, 0x30363dff, 0)
+    let main_col = v.col("main", main_opts)
+    // 2-column grid of cards
+    let grid_opts = frame::default_opts().with_fill_w().with_grid(2, frame::pt(24)).with_gap(frame::pt(6))
+    let g = v.grid("cards", grid_opts)
+    let c0 = v.box_node("c0", frame::default_opts().with_border(frame::Q64, 0x238636ff, 0).with_pad(frame::pt(2)))
+    let _ = v.text("t0", "CPU", frame::default_opts())
+    v.end(c0)
+    let c1 = v.box_node("c1", frame::default_opts().with_border(frame::Q64, 0x1f6febff, 0).with_pad(frame::pt(2)))
+    let _ = v.text("t1", "MEM", frame::default_opts())
+    v.end(c1)
+    let c2 = v.box_node("c2", frame::default_opts().with_border(frame::Q64, 0xd29922ff, 0).with_pad(frame::pt(2)))
+    let _ = v.text("t2", "FPS", frame::default_opts())
+    v.end(c2)
+    let c3 = v.box_node("c3", frame::default_opts().with_border(frame::Q64, 0x8957e5ff, 0).with_pad(frame::pt(2)))
+    let _ = v.text("t3", "IO", frame::default_opts())
+    v.end(c3)
+    v.end(g)
+    // Scroll container with clipped items
+    let scr_opts = frame::default_opts().with_fill().with_scroll(0, scroll_y).with_gap(frame::pt(4)).with_border(frame::Q64, 0x30363dff, 0)
+    let scr = v.scroll("list", scr_opts)
+    let item0 = v.button("i0", "Item 0", frame::default_opts().with_fill_w().with_h(frame::pt(24)), Select(0))
+    let _ = v.button("i1", "Item 1", frame::default_opts().with_fill_w().with_h(frame::pt(24)), Select(1))
+    let _ = v.button("i2", "Item 2", frame::default_opts().with_fill_w().with_h(frame::pt(24)), Select(2))
+    v.end(scr)
+    v.end(main_col)
+    v.end(body)
+    v.end(root)
+    (hdr.node_idx, title_idx, reset_idx, side.node_idx, main_col.node_idx, item0)
+}
+
+@test
+fn row_col_stack_scroll_grid_and_sizing_constraints() {
+    pool p = StackPool::fixed(65536)
+    let cols = match test_host::alloc_frame_cols(mut p, 64, 128, 4096) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](16, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let open_stack = match p.try_alloc_slice[i64](32, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let last_child = match p.try_alloc_slice[i64](32, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut v = view::new_view[DemoMsg](frame::new_header(frame::pt(400), frame::pt(300)), cols, msgs, open_stack, last_child)
+    let root = v.col("root", frame::default_opts().with_fill().with_pad(frame::pt(10)).with_gap(frame::pt(10)))
+    // Row with fixed + fill(min/max) + fill
+    let r = v.row("r", frame::default_opts().with_fill_w().with_h(frame::pt(50)).with_gap(frame::pt(10)).with_align(frame::ALIGN_START, frame::ALIGN_CENTER))
+    let a = v.box_node("a", frame::default_opts().with_w(frame::pt(60)).with_h(frame::pt(20)))
+    v.end(a)
+    let b = v.box_node("b", frame::default_opts().with_fill_w().with_h(frame::pt(30)).with_bounds(frame::pt(50), frame::pt(100), 0, 0))
+    v.end(b)
+    let c = v.box_node("c", frame::default_opts().with_fill_w().with_fill_h())
+    v.end(c)
+    v.end(r)
+    // Stack centering a fixed box + image overlay
+    let st = v.stack("st", frame::default_opts().with_fill_w().with_h(frame::pt(80)).with_align(frame::ALIGN_CENTER, frame::ALIGN_CENTER))
+    let sb = v.box_node("sb", frame::default_opts().with_w(frame::pt(100)).with_h(frame::pt(40)))
+    v.end(sb)
+    let img = v.image("ic", 7, frame::default_opts().with_w(frame::pt(20)).with_h(frame::pt(20)))
+    v.end(st)
+    // 2-col grid with gap 10 inside 380pt inner width -> cell_w = (380 - 10)/2 = 185pt
+    let gr = v.grid("gr", frame::default_opts().with_fill_w().with_grid(2, frame::pt(30)).with_gap(frame::pt(10)))
+    let g0 = v.box_node("g0", frame::default_opts())
+    v.end(g0)
+    let g1 = v.box_node("g1", frame::default_opts())
+    v.end(g1)
+    let g2 = v.box_node("g2", frame::default_opts())
+    v.end(g2)
+    v.end(gr)
+    // Scroll container with scroll_y = 15pt
+    let sc = v.scroll("sc", frame::default_opts().with_fill_w().with_h(frame::pt(40)).with_scroll(0, frame::pt(15)))
+    let si = v.box_node("si", frame::default_opts().with_fill_w().with_h(frame::pt(30)))
+    v.end(si)
+    v.end(sc)
+    v.end(root)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    let (err, _rounds) = test_host::drive_frame(mut hdr, mut fc)
+    assert_eq(err, test_host::ERR_OK)
+    // Inner width = 400 - 20 = 380pt. Row has 3 children, gaps = 20pt, non-fill = 60pt => rem = 300pt, flex_n = 2 => share = 150pt.
+    // b clamped to max_w = 100pt, c gets 150pt!
+    let ra = test_host::rect_of(fc, a.node_idx)
+    let rb = test_host::rect_of(fc, b.node_idx)
+    let rc = test_host::rect_of(fc, c.node_idx)
+    assert_eq(ra.x, frame::pt(10))
+    assert_eq(ra.y, frame::pt(25))
+    assert_eq(ra.w, frame::pt(60))
+    assert_eq(ra.h, frame::pt(20))
+    assert_eq(rb.x, frame::pt(80))
+    assert_eq(rb.w, frame::pt(100))
+    assert_eq(rc.x, frame::pt(190))
+    assert_eq(rc.w, frame::pt(150))
+    assert_eq(rc.h, frame::pt(50))
+    // Stack centered: inner_x=10, inner_w=380, box w=100 => x = 10 + 140 = 150; y = 70 + 20 = 90
+    let rsb = test_host::rect_of(fc, sb.node_idx)
+    let rimg = test_host::rect_of(fc, img)
+    assert_eq(rsb.x, frame::pt(150))
+    assert_eq(rsb.y, frame::pt(90))
+    assert_eq(rimg.x, frame::pt(190))
+    assert_eq(rimg.y, frame::pt(100))
+    // Grid: cell_w = 185pt, row_h = 30pt, gap = 10pt, grid y = 10 + 50 + 10 + 80 + 10 = 160pt
+    let rg0 = test_host::rect_of(fc, g0.node_idx)
+    let rg1 = test_host::rect_of(fc, g1.node_idx)
+    let rg2 = test_host::rect_of(fc, g2.node_idx)
+    assert_eq(rg0.x, frame::pt(10))
+    assert_eq(rg0.y, frame::pt(160))
+    assert_eq(rg0.w, frame::pt(185))
+    assert_eq(rg1.x, frame::pt(205))
+    assert_eq(rg1.y, frame::pt(160))
+    assert_eq(rg2.x, frame::pt(10))
+    assert_eq(rg2.y, frame::pt(200))
+    // Scroll container y = 160 + 70 + 10 = 240pt; child shifted up by scroll_y=15pt => 225pt
+    let rsi = test_host::rect_of(fc, si.node_idx)
+    assert_eq(rsi.y, frame::pt(225))
+}
+
+@test
+fn hidpi_scale_snapping_safe_insets_pointer_and_lifecycle() {
+    // Fractional & integer HiDPI snapping checks: 1.25x (80), 1.5x (96), 2x (128), 3x (192).
+    assert_eq(frame::snap_q64(frame::pt(10), 64), frame::pt(10))
+    assert_eq(frame::snap_q64(frame::pt(10), 128), frame::pt(10))
+    // 10.5pt at 2x = 21 physical px -> exact 10.5pt = 672
+    assert_eq(frame::snap_q64(672, 128), 672)
+    // 10.2pt (653) at 1.25x (80): 653*80/4096 = 12.75 -> 13 px -> round(13*4096/80) = 666
+    let s125 = frame::snap_q64(653, 80)
+    assert(s125 >= 660 && s125 <= 670)
+    // 10.33pt (661) at 1.5x (96): 661*96/4096 = 15.49 -> 15 px -> round(15*4096/96) = 640
+    assert_eq(frame::snap_q64(661, 96), 640)
+    // 10.33pt (661) at 3x (192): 661*192/4096 = 30.98 -> 31 px -> round(31*4096/192) = 661
+    assert_eq(frame::snap_q64(661, 192), 661)
+    // Safe insets + FrameKind::Idle / Paint / Lifecycle::Suspend / Resize behavior
+    pool p = StackPool::fixed(32768)
+    let cols = match test_host::alloc_frame_cols(mut p, 16, 32, 1024) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](4, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let os = match p.try_alloc_slice[i64](8, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let lcs = match p.try_alloc_slice[i64](8, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut h0 = frame::new_header(frame::pt(400), frame::pt(800))
+    h0.scale_q64 = 128
+    // 2.0x HiDPI
+    h0.safe_top_q64 = frame::pt(44)
+    h0.safe_bottom_q64 = frame::pt(34)
+    h0.safe_left_q64 = frame::pt(12)
+    h0.safe_right_q64 = frame::pt(12)
+    h0.pointer_id = 3
+    h0.pointer_kind = frame::POINTER_TOUCH
+    h0.pointer_phase = frame::POINTER_DOWN
+    let mut v = view::new_view[DemoMsg](h0, cols, msgs, os, lcs)
+    let root = v.box_node("root", frame::default_opts().with_fill().with_bg(0x161b22ff))
+    v.end(root)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    assert_eq(core_step::step_frame(mut hdr, mut fc), frame::STEP_DONE)
+    assert_eq(hdr.frame_no, 1)
+    let rr = test_host::rect_of(fc, root.node_idx)
+    assert_eq(rr.x, frame::pt(12))
+    assert_eq(rr.y, frame::pt(44))
+    assert_eq(rr.w, frame::pt(376))
+    assert_eq(rr.h, frame::pt(722))
+    // Idle frame does zero work and does not advance frame_no
+    hdr.frame_kind = frame::FRAME_IDLE
+    hdr.lifecycle_event = frame::LIFECYCLE_NONE
+    assert_eq(core_step::step_frame(mut hdr, mut fc), frame::STEP_DONE)
+    assert_eq(hdr.frame_no, 1)
+    // Lifecycle surface_lost promotes Idle -> Paint and repaints
+    hdr.lifecycle_event = frame::LIFECYCLE_SURFACE_LOST
+    assert_eq(core_step::step_frame(mut hdr, mut fc), frame::STEP_DONE)
+    assert_eq(hdr.frame_no, 2)
+    // Suspend skips work even if frame_kind == FRAME_REBUILD
+    hdr.frame_kind = frame::FRAME_REBUILD
+    hdr.lifecycle_event = frame::LIFECYCLE_SUSPEND
+    assert_eq(core_step::step_frame(mut hdr, mut fc), frame::STEP_DONE)
+    assert_eq(hdr.frame_no, 2)
+}
+
+@test
+fn needs_text_single_line_and_wrapped_multiline_two_rounds() {
+    pool p = StackPool::fixed(32768)
+    let cols = match test_host::alloc_frame_cols(mut p, 16, 32, 2048) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](4, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let os = match p.try_alloc_slice[i64](8, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let lcs = match p.try_alloc_slice[i64](8, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // Single-line text requires exactly 1 measurement round.
+    let mut v1 = view::new_view[DemoMsg](frame::new_header(frame::pt(400), frame::pt(200)), cols, msgs, os, lcs)
+    let r1 = v1.col("root", frame::default_opts().with_fill())
+    let t1 = v1.text("short", "Hello", frame::default_opts())
+    v1.end(r1)
+    let mut h1 = v1.finish()
+    let mut fc1 = v1.cols
+    let (e1, rounds1) = test_host::drive_frame(mut h1, mut fc1)
+    assert_eq(e1, test_host::ERR_OK)
+    assert_eq(rounds1, 1)
+    // "Hello" = 5 chars * 8pt = 40pt wide, 16pt tall
+    let rt1 = test_host::rect_of(fc1, t1)
+    assert_eq(rt1.w, frame::pt(40))
+    assert_eq(rt1.h, frame::pt(16))
+    // Wrapped multi-line text inside narrow 80pt fill column requires 2 measurement rounds!
+    let mut v2 = view::new_view[DemoMsg](frame::new_header(frame::pt(80), frame::pt(200)), fc1, msgs, os, lcs)
+    let r2 = v2.col("root", frame::default_opts().with_fill())
+    let t2 = v2.text("para", "alpha beta gamma delta", frame::default_opts().with_fill_w().with_wrap())
+    let after = v2.box_node("after", frame::default_opts().with_w(frame::pt(20)).with_h(frame::pt(10)))
+    v2.end(after)
+    v2.end(r2)
+    let mut h2 = v2.finish()
+    let mut fc2 = v2.cols
+    let (e2, rounds2) = test_host::drive_frame(mut h2, mut fc2)
+    assert_eq(e2, test_host::ERR_OK)
+    assert_eq(rounds2, 2)
+    // 80pt / 8pt = 10 chars/line -> "alpha beta" (10), "gamma" (5), "delta" (5) => 3 lines * 16pt = 48pt!
+    let rt2 = test_host::rect_of(fc2, t2)
+    let rafter = test_host::rect_of(fc2, after.node_idx)
+    assert_eq(rt2.w, frame::pt(80))
+    assert_eq(rt2.h, frame::pt(48))
+    assert_eq(rafter.y, frame::pt(48))
+}
+
+@test
+fn typed_view_msg_keys_and_loud_invariant_errors() {
+    pool p = StackPool::fixed(32768)
+    let cols = match test_host::alloc_frame_cols(mut p, 16, 32, 1024) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](8, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let os = match p.try_alloc_slice[i64](8, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let lcs = match p.try_alloc_slice[i64](8, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    // 1. Typed message retrieval via integer msg_idx
+    let mut v = view::new_view[DemoMsg](frame::new_header(frame::pt(200), frame::pt(100)), cols, msgs, os, lcs)
+    let r = v.col("root", frame::default_opts().with_fill())
+    let b1 = v.button("add", "Add 5", frame::default_opts(), Add(5))
+    let b2 = v.button("reset", "Reset", frame::default_opts(), Reset)
+    v.end(r)
+    let mut h = v.finish()
+    let mut fc = v.cols
+    let (err, _) = test_host::drive_frame(mut h, mut fc)
+    assert_eq(err, test_host::ERR_OK)
+    assert_eq(fc.msg_idx[b1], 0)
+    assert_eq(fc.msg_idx[b2], 1)
+    assert(match v.message_at(b1) {
+        Some(Add(n)) => n == 5,
+        _ => false,
+    })
+    assert(match v.message_at(b2) {
+        Some(Reset) => true,
+        _ => false,
+    })
+    // 2. Duplicate sibling keys fail loudly in test_host
+    let mut vdup = view::new_view[DemoMsg](frame::new_header(frame::pt(200), frame::pt(100)), fc, msgs, os, lcs)
+    let rd = vdup.col("root", frame::default_opts().with_fill())
+    let _ = vdup.text("same", "A", frame::default_opts())
+    let _ = vdup.text("same", "B", frame::default_opts())
+    vdup.end(rd)
+    let mut hd = vdup.finish()
+    let mut fcd = vdup.cols
+    let (ed, _) = test_host::drive_frame(mut hd, mut fcd)
+    assert_eq(ed, test_host::ERR_DUPLICATE_KEY)
+    // 3. Unclosed container fails loudly
+    let mut vun = view::new_view[DemoMsg](frame::new_header(frame::pt(200), frame::pt(100)), fcd, msgs, os, lcs)
+    let _ = vun.col("root", frame::default_opts().with_fill())
+    let mut hu = vun.finish()
+    let mut fcu = vun.cols
+    let (eu, _) = test_host::drive_frame(mut hu, mut fcu)
+    assert_eq(eu, test_host::ERR_UNCLOSED_CONTAINER)
+    // 4. Unlabelled interactive button fails loudly
+    let mut vul = view::new_view[DemoMsg](frame::new_header(frame::pt(200), frame::pt(100)), fcu, msgs, os, lcs)
+    let rl = vul.col("root", frame::default_opts().with_fill())
+    let _ = vul.button("blank", "", frame::default_opts(), Reset)
+    vul.end(rl)
+    let mut hl = vul.finish()
+    let mut fcl = vul.cols
+    let (el, _) = test_host::drive_frame(mut hl, mut fcl)
+    assert_eq(el, test_host::ERR_UNLABELLED_INTERACTIVE)
+    // 5. Non-trapping column overflow counts dropped nodes cleanly
+    let tiny_cols = match test_host::alloc_frame_cols(mut p, 2, 8, 128) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut vov = view::new_view[DemoMsg](frame::new_header(frame::pt(200), frame::pt(100)), tiny_cols, msgs, os, lcs)
+    let rov = vov.col("root", frame::default_opts().with_fill())
+    let _ = vov.text("a", "One", frame::default_opts())
+    let _ = vov.text("b", "Two", frame::default_opts())
+    let _ = vov.text("c", "Three", frame::default_opts())
+    vov.end(rov)
+    let mut hov = vov.finish()
+    let mut fcov = vov.cols
+    let (eov, _) = test_host::drive_frame(mut hov, mut fcov)
+    assert_eq(hov.node_count, 2)
+    assert_eq(hov.overflow_nodes, 2)
+    assert_eq(eov, test_host::ERR_NODE_OVERFLOW)
+}
+
+@test
+fn canonical_draw_list_clip_push_pop_and_culling() {
+    pool p = StackPool::fixed(65536)
+    let cols = match test_host::alloc_frame_cols(mut p, 64, 128, 2048) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](16, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let os = match p.try_alloc_slice[i64](16, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let lcs = match p.try_alloc_slice[i64](16, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut v = view::new_view[DemoMsg](frame::new_header(frame::pt(200), frame::pt(60)), cols, msgs, os, lcs)
+    let scr = v.scroll("scr", frame::default_opts().with_fill().with_scroll(0, frame::pt(100)).with_bg(0x0d1117ff).with_border(frame::Q64, 0x30363dff, 0))
+    // Child 0: y = 0 - 100 = -100.. -60 -> CULLED!
+    let c0 = v.box_node("c0", frame::default_opts().with_fill_w().with_h(frame::pt(40)).with_bg(0xff0000ff))
+    v.end(c0)
+    // Child 1: y = 40 - 100 = -60..-20 -> CULLED!
+    let c1 = v.box_node("c1", frame::default_opts().with_fill_w().with_h(frame::pt(40)).with_bg(0x00ff00ff))
+    v.end(c1)
+    // Child 2: y = 80 - 100 = -20..20 -> VISIBLE!
+    let c2 = v.box_node("c2", frame::default_opts().with_fill_w().with_h(frame::pt(40)).with_bg(0x0000ffff))
+    v.end(c2)
+    // Child 3: y = 120 - 100 = 20..60 -> VISIBLE!
+    let c3 = v.image("c3", 99, frame::default_opts().with_w(frame::pt(32)).with_h(frame::pt(32)))
+    // Child 4: y = 152 - 100 = 52..92 -> VISIBLE!
+    let _ = v.text("c4", "Hi", frame::default_opts())
+    // Child 5: y = 168 - 100 = 68..108 -> CULLED (past viewport h=60)!
+    let c5 = v.box_node("c5", frame::default_opts().with_fill_w().with_h(frame::pt(40)).with_bg(0xffffffff))
+    v.end(c5)
+    v.end(scr)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    let (err, _) = test_host::drive_frame(mut hdr, mut fc)
+    assert_eq(err, test_host::ERR_OK)
+    let mut pushes: i64 = 0
+    let mut pops: i64 = 0
+    let mut rects: i64 = 0
+    let mut borders: i64 = 0
+    let mut texts: i64 = 0
+    let mut images: i64 = 0
+    for ci in 0..hdr.draw_cmd_count {
+        let cmd = draw::decode_cmd(fc.draw_cmds, ci)
+        if cmd.op == frame::CMD_CLIP_PUSH {
+            pushes = pushes +% 1
+        } else if cmd.op == frame::CMD_CLIP_POP {
+            pops = pops +% 1
+        } else if cmd.op == frame::CMD_RECT {
+            rects = rects +% 1
+            // Verify c0 (red), c1 (green), and c5 (white) were culled!
+            assert(cmd.a1 != 0xff0000ff)
+            assert(cmd.a1 != 0x00ff00ff)
+            assert(cmd.a1 != 0xffffffff)
+        } else if cmd.op == frame::CMD_BORDER {
+            borders = borders +% 1
+        } else if cmd.op == frame::CMD_TEXT {
+            texts = texts +% 1
+        } else if cmd.op == frame::CMD_IMAGE {
+            images = images +% 1
+            assert_eq(cmd.a0, 99)
+        }
+    }
+    assert_eq(pushes, 1)
+    assert_eq(pops, 1)
+    assert_eq(rects, 2)
+    // scr bg + c2 bg
+    assert_eq(borders, 1)
+    assert_eq(texts, 1)
+    assert_eq(images, 1)
+}
+
+fn run_dashboard_viewport(mut p: @stack, vp_w_pt: i64, vp_h_pt: i64, term_cols: i64, term_rows: i64, use_color: bool) -> Result[(frame::Rect, frame::Rect, frame::Rect, Str @p), PoolFull] ! Alloc(p) {
+    let cols = test_host::alloc_frame_cols(mut p, 64, 160, 4096)?
+    let msgs = p.try_alloc_slice[Option[DemoMsg]](16, None)?.freeze()
+    let os = p.try_alloc_slice[i64](16, 0)?.freeze()
+    let lcs = p.try_alloc_slice[i64](16, frame::NO_NODE)?.freeze()
+    let mut v = view::new_view[DemoMsg](frame::new_header(frame::pt(vp_w_pt), frame::pt(vp_h_pt)), cols, msgs, os, lcs)
+    let (hdr_idx, _title_idx, reset_idx, side_idx, main_idx, _item0) = build_dashboard_screen(mut v, 42, 0)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    let (err, _rounds) = test_host::drive_frame(mut hdr, mut fc)
+    assert_eq(err, test_host::ERR_OK)
+    let preview = test_host::render_ansi_preview(mut p, hdr, fc, term_cols, term_rows, use_color)?
+    Ok((test_host::rect_of(fc, hdr_idx), test_host::rect_of(fc, side_idx), test_host::rect_of(fc, main_idx), preview))
+}
+
+@test
+fn golden_layouts_and_static_ansi_previews_at_three_viewports() {
+    pool p = StackPool::fixed(524288)
+    // Viewport 1: Compact (320 x 192 pt -> 40 x 12 cells)
+    let (hdr1, side1, main1, ansi1) = match run_dashboard_viewport(mut p, 320, 192, 40, 12, false) {
+        Ok(res) => res,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(hdr1.x, frame::pt(8))
+    assert_eq(hdr1.y, frame::pt(8))
+    assert_eq(hdr1.w, frame::pt(304))
+    assert_eq(hdr1.h, frame::pt(32))
+    assert_eq(side1.x, frame::pt(8))
+    assert_eq(side1.y, frame::pt(48))
+    assert_eq(side1.w, frame::pt(96))
+    assert_eq(side1.h, frame::pt(136))
+    assert_eq(main1.x, frame::pt(112))
+    assert_eq(main1.y, frame::pt(48))
+    assert_eq(main1.w, frame::pt(200))
+    assert_eq(main1.h, frame::pt(136))
+    // Golden static ANSI preview check: contains box corners, header title, and deterministic second run match.
+    let (_, _, _, ansi1_repeat) = match run_dashboard_viewport(mut p, 320, 192, 40, 12, false) {
+        Ok(res) => res,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(ansi1, ansi1_repeat)
+    assert(ansi1.len > 400)
+    // Viewport 2: Medium (640 x 320 pt -> 64 x 16 cells)
+    let (hdr2, side2, main2, ansi2) = match run_dashboard_viewport(mut p, 640, 320, 64, 16, false) {
+        Ok(res) => res,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(hdr2.w, frame::pt(624))
+    assert_eq(side2.w, frame::pt(96))
+    assert_eq(side2.h, frame::pt(264))
+    assert_eq(main2.x, frame::pt(112))
+    assert_eq(main2.w, frame::pt(520))
+    assert_eq(main2.h, frame::pt(264))
+    assert(ansi2.len > ansi1.len)
+    // Viewport 3: Wide (960 x 480 pt -> 80 x 20 cells, with 24-bit ANSI SGR color)
+    let (hdr3, side3, main3, ansi3_color) = match run_dashboard_viewport(mut p, 960, 480, 80, 20, true) {
+        Ok(res) => res,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(hdr3.w, frame::pt(944))
+    assert_eq(side3.w, frame::pt(96))
+    assert_eq(side3.h, frame::pt(424))
+    assert_eq(main3.x, frame::pt(112))
+    assert_eq(main3.w, frame::pt(840))
+    assert_eq(main3.h, frame::pt(424))
+    // Color ANSI output emits ESC [38;2;... sequences
+    assert(ansi3_color.len > ansi2.len)
+    assert(core::octet(ansi3_color, 0) == 27 || core::octet(ansi3_color, 0) == 226)
+}

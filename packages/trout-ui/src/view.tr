@@ -1,0 +1,359 @@
+// Typed, zero-allocation View[Msg] builder over host-owned columnar buffers.
+// Enforces:
+// - Uniform argument order: (key, content, opts, msg)
+// - 64-bit keyed identity mixing parent id + key
+// - Duplicate sibling key detection (via `prev` chain)
+// - Unclosed container and unlabelled interactive control tracking
+// - Integer message indices (`msg_idx`) in layout columns so `Slice[Option[Msg]]`
+//   stays completely outside verified layout loops
+// - Non-trapping column overflow counters
+use frame
+
+pub struct ContainerToken {
+    pub node_idx: i64,
+    pub depth: i64,
+}
+
+pub struct View[Msg] {
+    pub header: frame::FrameHeader,
+    pub cols: frame::FrameCols,
+    pub msgs: Slice[Option[Msg]],
+    pub msg_count: i64,
+    pub open_stack: Slice[i64],
+    pub last_child_stack: Slice[i64],
+    pub open_depth: i64,
+}
+
+fn append_str_bytes(mut buf: Bytes, cursor: i64, s: Str) -> i64 {
+    if cursor < 0 || s.len < 0 || cursor > buf.len -% s.len {
+        return -1
+    }
+    for i in 0..s.len {
+        let dst = cursor +% i
+        if dst >= 0 && dst < buf.len {
+            buf[dst] = core::octet(s, i)
+        }
+    }
+    cursor +% s.len
+}
+
+fn append_i64_decimal(mut buf: Bytes, cursor: i64, val: i64) -> i64 {
+    if val == 0 {
+        if cursor < 0 || cursor >= buf.len {
+            return -1
+        }
+        buf[cursor] = 48
+        return cursor +% 1
+    }
+    let mut pos = cursor
+    let mut rem = val
+    if rem < 0 {
+        if pos < 0 || pos >= buf.len {
+            return -1
+        }
+        buf[pos] = 45
+        pos = pos +% 1
+        if rem == (-9223372036854775807 - 1) {
+            return append_str_bytes(mut buf, cursor, "-9223372036854775808")
+        }
+        rem = 0 -% rem
+    }
+    let start = pos
+    while rem > 0 {
+        if pos < 0 || pos >= buf.len {
+            return -1
+        }
+        let d = frame::rem_nonneg(rem, 10)
+        buf[pos] = (48 +% d) as u8
+        pos = pos +% 1
+        rem = frame::div_nonneg(rem, 10)
+    }
+    let mut lo = start
+    let mut hi = pos -% 1
+    while lo < hi {
+        if lo >= 0 && hi >= 0 && lo < buf.len && hi < buf.len {
+            let tmp = buf[lo]
+            buf[lo] = buf[hi]
+            buf[hi] = tmp
+        }
+        lo = lo +% 1
+        hi = hi -% 1
+    }
+    pos
+}
+
+fn check_dup_sibling(prev_col: Slice[i64], key_col: Slice[i64], first_prev: i64, candidate_key: i64) -> bool {
+    let mut cur = first_prev
+    let mut guard: i64 = 0
+    while cur >= 0 && cur < prev_col.len && cur < key_col.len && guard < 100000
+      inv guard >= 0 && guard <= 100000
+      dec 100000 - guard
+    {
+        if key_col[cur] == candidate_key {
+            return true
+        }
+        let next = prev_col[cur]
+        if next >= cur {
+            return false
+        }
+        cur = next
+        guard = guard + 1
+    }
+    false
+}
+
+pub fn new_view[Msg](header: frame::FrameHeader, cols: frame::FrameCols, msgs: Slice[Option[Msg]], open_stack: Slice[i64], last_child_stack: Slice[i64]) -> View[Msg] {
+    let mut h = header
+    h.node_count = 0
+    h.text_run_count = 0
+    h.text_round = 0
+    h.draw_cmd_count = 0
+    h.text_bytes_len = 0
+    h.overflow_nodes = 0
+    h.overflow_cmds = 0
+    h.overflow_text = 0
+    h.duplicate_key_node = frame::NO_NODE
+    h.unclosed_containers = 0
+    h.unlabelled_interactive = 0
+    let mut lcs = last_child_stack
+    frame::set_i64(mut lcs, 0, frame::NO_NODE)
+    View { header: h, cols: cols, msgs: msgs, msg_count: 0, open_stack: open_stack, last_child_stack: last_child_stack, open_depth: 0 }
+}
+
+impl[Msg] View[Msg] {
+    fn alloc_text(mut self, s: Str) -> (i64, i64) {
+        if s.len <= 0 {
+            return (self.header.text_bytes_len, 0)
+        }
+        let start = self.header.text_bytes_len
+        let mut tb = self.cols.text_bytes
+        let end = append_str_bytes(mut tb, start, s)
+        if end < 0 {
+            self.header.overflow_text = self.header.overflow_text +% 1
+            return (0, 0)
+        }
+        self.header.text_bytes_len = end
+        (start, end -% start)
+    }
+
+    fn alloc_i64_text(mut self, val: i64) -> (i64, i64) {
+        let start = self.header.text_bytes_len
+        let mut tb = self.cols.text_bytes
+        let end = append_i64_decimal(mut tb, start, val)
+        if end < 0 {
+            self.header.overflow_text = self.header.overflow_text +% 1
+            return (0, 0)
+        }
+        self.header.text_bytes_len = end
+        (start, end -% start)
+    }
+
+    fn push_node(mut self, kind_v: i64, key: Str, opts: frame::Opts, aux0_v: i64, aux1_v: i64, msg_idx_v: i64) -> i64 {
+        let idx = self.header.node_count
+        let cap = self.cols.parent.len
+        if idx < 0 || idx >= cap {
+            self.header.overflow_nodes = self.header.overflow_nodes +% 1
+            return frame::NO_NODE
+        }
+        let parent_idx = if self.open_depth > 0 {
+            frame::get_i64(self.open_stack, self.open_depth -% 1)
+        } else {
+            frame::NO_NODE
+        }
+        let parent_key = if parent_idx >= 0 {
+            frame::get_i64(self.cols.key_id, parent_idx)
+        } else {
+            0
+        }
+        let kid = frame::mix_key(parent_key, key)
+        let prev_sib = frame::get_i64(self.last_child_stack, self.open_depth)
+        if prev_sib >= 0 && check_dup_sibling(self.cols.prev, self.cols.key_id, prev_sib, kid) {
+            if self.header.duplicate_key_node == frame::NO_NODE {
+                self.header.duplicate_key_node = idx
+            }
+        }
+        let mut lcs = self.last_child_stack
+        frame::set_i64(mut lcs, self.open_depth, idx)
+        let mut parent_col = self.cols.parent
+        let mut prev_col = self.cols.prev
+        let mut kind_col = self.cols.kind
+        let mut wm_col = self.cols.w_mode
+        let mut hm_col = self.cols.h_mode
+        let mut am_col = self.cols.align_main
+        let mut ac_col = self.cols.align_cross
+        let mut wr_col = self.cols.wrap_flag
+        let mut cl_col = self.cols.clip_flag
+        let mut key_col = self.cols.key_id
+        let mut msg_col = self.cols.msg_idx
+        let mut sw_col = self.cols.spec_w
+        let mut sh_col = self.cols.spec_h
+        let mut minw_col = self.cols.min_w
+        let mut maxw_col = self.cols.max_w
+        let mut minh_col = self.cols.min_h
+        let mut maxh_col = self.cols.max_h
+        let mut pl_col = self.cols.pad_l
+        let mut pr_col = self.cols.pad_r
+        let mut pt_col = self.cols.pad_t
+        let mut pb_col = self.cols.pad_b
+        let mut gap_col = self.cols.gap
+        let mut a0_col = self.cols.aux0
+        let mut a1_col = self.cols.aux1
+        let mut bg_col = self.cols.bg_rgba
+        let mut bdr_col = self.cols.border_rgba
+        let mut bw_col = self.cols.border_w
+        let mut rad_col = self.cols.radius
+        let mut fg_col = self.cols.fg_rgba
+        let mut fnt_col = self.cols.font_q64
+        let mut tw_col = self.cols.text_w
+        let mut th_col = self.cols.text_h
+        let mut tmw_col = self.cols.text_max_w
+        frame::set_i64(mut parent_col, idx, parent_idx)
+        frame::set_i64(mut prev_col, idx, prev_sib)
+        frame::set_i64(mut kind_col, idx, kind_v)
+        frame::set_i64(mut wm_col, idx, opts.w_mode)
+        frame::set_i64(mut hm_col, idx, opts.h_mode)
+        frame::set_i64(mut am_col, idx, opts.align_main)
+        frame::set_i64(mut ac_col, idx, opts.align_cross)
+        frame::set_i64(mut wr_col, idx, opts.wrap_flag)
+        frame::set_i64(mut cl_col, idx, opts.clip_flag)
+        frame::set_i64(mut key_col, idx, kid)
+        frame::set_i64(mut msg_col, idx, msg_idx_v)
+        frame::set_i64(mut sw_col, idx, opts.spec_w)
+        frame::set_i64(mut sh_col, idx, opts.spec_h)
+        frame::set_i64(mut minw_col, idx, opts.min_w)
+        frame::set_i64(mut maxw_col, idx, opts.max_w)
+        frame::set_i64(mut minh_col, idx, opts.min_h)
+        frame::set_i64(mut maxh_col, idx, opts.max_h)
+        frame::set_i64(mut pl_col, idx, frame::max_i64(0, opts.pad_left))
+        frame::set_i64(mut pr_col, idx, frame::max_i64(0, opts.pad_right))
+        frame::set_i64(mut pt_col, idx, frame::max_i64(0, opts.pad_top))
+        frame::set_i64(mut pb_col, idx, frame::max_i64(0, opts.pad_bottom))
+        frame::set_i64(mut gap_col, idx, opts.gap)
+        frame::set_i64(mut a0_col, idx, aux0_v)
+        frame::set_i64(mut a1_col, idx, aux1_v)
+        frame::set_i64(mut bg_col, idx, opts.bg_rgba)
+        frame::set_i64(mut bdr_col, idx, opts.border_rgba)
+        frame::set_i64(mut bw_col, idx, opts.border_w)
+        frame::set_i64(mut rad_col, idx, opts.radius)
+        frame::set_i64(mut fg_col, idx, opts.fg_rgba)
+        frame::set_i64(mut fnt_col, idx, opts.font_q64)
+        frame::set_i64(mut tw_col, idx, frame::UNMEASURED)
+        frame::set_i64(mut th_col, idx, frame::UNMEASURED)
+        frame::set_i64(mut tmw_col, idx, frame::UNMEASURED)
+        self.header.node_count = idx +% 1
+        idx
+    }
+
+    fn open_container(mut self, kind_v: i64, key: Str, opts: frame::Opts, aux0_v: i64, aux1_v: i64) -> ContainerToken {
+        let idx = self.push_node(kind_v, key, opts, aux0_v, aux1_v, frame::NO_NODE)
+        let d = self.open_depth
+        if d >= 0 && d < self.open_stack.len && (d +% 1) < self.last_child_stack.len {
+            let mut os = self.open_stack
+            let mut lcs = self.last_child_stack
+            frame::set_i64(mut os, d, idx)
+            frame::set_i64(mut lcs, d +% 1, frame::NO_NODE)
+            self.open_depth = d +% 1
+        }
+        ContainerToken { node_idx: idx, depth: d }
+    }
+
+    pub fn row(mut self, key: Str, opts: frame::Opts) -> ContainerToken {
+        self.open_container(frame::KIND_ROW, key, opts, 0, 0)
+    }
+
+    pub fn col(mut self, key: Str, opts: frame::Opts) -> ContainerToken {
+        self.open_container(frame::KIND_COL, key, opts, 0, 0)
+    }
+
+    pub fn stack(mut self, key: Str, opts: frame::Opts) -> ContainerToken {
+        self.open_container(frame::KIND_STACK, key, opts, 0, 0)
+    }
+
+    pub fn scroll(mut self, key: Str, opts: frame::Opts) -> ContainerToken {
+        let scroll_opts = opts.with_clip()
+        self.open_container(frame::KIND_SCROLL, key, scroll_opts, opts.scroll_x, opts.scroll_y)
+    }
+
+    pub fn grid(mut self, key: Str, opts: frame::Opts) -> ContainerToken {
+        let cols = frame::max_i64(1, opts.grid_cols)
+        self.open_container(frame::KIND_GRID, key, opts, cols, opts.grid_row_h)
+    }
+
+    pub fn box_node(mut self, key: Str, opts: frame::Opts) -> ContainerToken {
+        self.open_container(frame::KIND_BOX, key, opts, 0, 0)
+    }
+
+    pub fn end(mut self, token: ContainerToken) {
+        if self.open_depth > 0 && self.open_depth == token.depth +% 1 {
+            self.open_depth = self.open_depth -% 1
+        }
+    }
+
+    // Uniform argument order: (key, content, opts)
+    pub fn text(mut self, key: Str, content: Str, opts: frame::Opts) -> i64 {
+        let (off, len) = self.alloc_text(content)
+        self.push_node(frame::KIND_TEXT, key, opts, off, len, frame::NO_NODE)
+    }
+
+    pub fn text_i64(mut self, key: Str, value: i64, opts: frame::Opts) -> i64 {
+        let (off, len) = self.alloc_i64_text(value)
+        self.push_node(frame::KIND_TEXT, key, opts, off, len, frame::NO_NODE)
+    }
+
+    pub fn image(mut self, key: Str, img_id: i64, opts: frame::Opts) -> i64 {
+        self.push_node(frame::KIND_IMAGE, key, opts, img_id, opts.tint_rgba, frame::NO_NODE)
+    }
+
+    // Uniform argument order: (key, label, opts, msg)
+    pub fn button(mut self, key: Str, label: Str, opts: frame::Opts, msg: Msg) -> i64 {
+        if label.len <= 0 {
+            self.header.unlabelled_interactive = self.header.unlabelled_interactive +% 1
+        }
+        let mut midx: i64 = frame::NO_NODE
+        if self.msg_count >= 0 && self.msg_count < self.msgs.len {
+            let mut mslots = self.msgs
+            if core::set(mut mslots, self.msg_count, Some(msg)) {
+                midx = self.msg_count
+                self.msg_count = self.msg_count +% 1
+            }
+        }
+        let (off, len) = self.alloc_text(label)
+        let btn_opts = if opts.border_w == 0 {
+            opts.with_border(frame::Q64, frame::DEFAULT_BORDER_RGBA, frame::pt(4))
+        } else {
+            opts
+        }
+        let box_idx = self.push_node(frame::KIND_BOX, key, btn_opts, off, len, midx)
+        let d = self.open_depth
+        if d >= 0 && d < self.open_stack.len && (d +% 1) < self.last_child_stack.len {
+            let mut os = self.open_stack
+            let mut lcs = self.last_child_stack
+            frame::set_i64(mut os, d, box_idx)
+            frame::set_i64(mut lcs, d +% 1, frame::NO_NODE)
+            self.open_depth = d +% 1
+            let lbl_opts = frame::default_opts().with_fg(opts.fg_rgba, opts.font_q64)
+            let _ = self.push_node(frame::KIND_TEXT, "__label", lbl_opts, off, len, frame::NO_NODE)
+            self.open_depth = d
+        }
+        box_idx
+    }
+
+    pub fn message_at(self, node_idx: i64) -> Option[Msg] {
+        if node_idx < 0 || node_idx >= self.header.node_count {
+            return None
+        }
+        let midx = frame::get_i64(self.cols.msg_idx, node_idx)
+        if midx < 0 || midx >= self.msg_count || midx >= self.msgs.len {
+            return None
+        }
+        match core::get(self.msgs, midx) {
+            Some(opt_m) => opt_m,
+            None => None,
+        }
+    }
+
+    pub fn finish(mut self) -> frame::FrameHeader {
+        self.header.unclosed_containers = self.open_depth
+        self.header
+    }
+}

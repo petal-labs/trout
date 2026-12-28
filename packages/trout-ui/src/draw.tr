@@ -1,0 +1,224 @@
+// Pure, zero-effect, strictly verified canonical flat draw-command emitter.
+// Emits renderer-agnostic culled commands: CMD_RECT, CMD_BORDER, CMD_CLIP_PUSH,
+// CMD_CLIP_POP, CMD_TEXT, and CMD_IMAGE into a host-owned flat `Slice[i64]` buffer.
+use frame
+
+fn write_cmd(mut cmds: Slice[i64], slot: i64, op: i64, x: i64, y: i64, w: i64, h: i64, a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, node_idx: i64) -> i64 {
+    if slot < 0 || slot > 1000000 {
+        return 0
+    }
+    let base = slot *% 12
+    if base < 0 || cmds.len < 12 || base > cmds.len -% 12 {
+        return 0
+    }
+    frame::set_i64(mut cmds, base, op)
+    frame::set_i64(mut cmds, base +% 1, x)
+    frame::set_i64(mut cmds, base +% 2, y)
+    frame::set_i64(mut cmds, base +% 3, w)
+    frame::set_i64(mut cmds, base +% 4, h)
+    frame::set_i64(mut cmds, base +% 5, a0)
+    frame::set_i64(mut cmds, base +% 6, a1)
+    frame::set_i64(mut cmds, base +% 7, a2)
+    frame::set_i64(mut cmds, base +% 8, a3)
+    frame::set_i64(mut cmds, base +% 9, a4)
+    frame::set_i64(mut cmds, base +% 10, a5)
+    frame::set_i64(mut cmds, base +% 11, node_idx)
+    1
+}
+
+// Sweep 3a: compute last descendant index (`subtree_end[i]`) for every node in O(N).
+pub fn compute_subtree_end(parent: Slice[i64], mut subtree_end: Slice[i64], n: i64) -> i64
+  ens ret >= 0
+{
+    if n <= 0 || n > parent.len || n > subtree_end.len {
+        return 0
+    }
+    for i in 0..n
+      inv i >= 0 && i <= n
+    {
+        subtree_end[i] = i
+    }
+    for rev in 0..n
+      inv rev >= 0 && rev <= n
+    {
+        let i = n - 1 - rev
+        let p = parent[i]
+        if p >= 0 && p < i {
+            subtree_end[p] = frame::max_i64(subtree_end[p], subtree_end[i])
+        }
+    }
+    n
+}
+
+// Sweep 3b: propagate hierarchical clip rectangles top-down in O(N).
+pub fn compute_clip_rects(parent: Slice[i64], kind: Slice[i64], clip_flag: Slice[i64], out_x: Slice[i64], out_y: Slice[i64], out_w: Slice[i64], out_h: Slice[i64], mut clip_x0: Slice[i64], mut clip_y0: Slice[i64], mut clip_x1: Slice[i64], mut clip_y1: Slice[i64], n: i64, vp_w: i64, vp_h: i64) -> i64
+  ens ret >= 0
+{
+    if n <= 0 || n > parent.len || n > kind.len || n > clip_flag.len || n > out_x.len || n > out_y.len || n > out_w.len || n > out_h.len || n > clip_x0.len || n > clip_y0.len || n > clip_x1.len || n > clip_y1.len {
+        return 0
+    }
+    let mut pcx0: i64 = 0
+    let mut pcy0: i64 = 0
+    let mut pcx1: i64 = vp_w
+    let mut pcy1: i64 = vp_h
+    for i in 0..n
+      inv i >= 0 && i <= n
+    {
+        let p = parent[i]
+        pcx0 = 0
+        pcy0 = 0
+        pcx1 = vp_w
+        pcy1 = vp_h
+        if i > 0 && p >= 0 && p < i {
+            pcx0 = clip_x0[p]
+            pcy0 = clip_y0[p]
+            pcx1 = clip_x1[p]
+            pcy1 = clip_y1[p]
+        }
+        if kind[i] == 4 || clip_flag[i] != 0 {
+            let nx0 = out_x[i]
+            let ny0 = out_y[i]
+            let nx1 = nx0 +% out_w[i]
+            let ny1 = ny0 +% out_h[i]
+            clip_x0[i] = frame::max_i64(pcx0, nx0)
+            clip_y0[i] = frame::max_i64(pcy0, ny0)
+            clip_x1[i] = frame::min_i64(pcx1, nx1)
+            clip_y1[i] = frame::min_i64(pcy1, ny1)
+        } else {
+            clip_x0[i] = pcx0
+            clip_y0[i] = pcy0
+            clip_x1[i] = pcx1
+            clip_y1[i] = pcy1
+        }
+    }
+    n
+}
+
+// Sweep 3c: emit culled canonical draw commands with balanced CMD_CLIP_PUSH / CMD_CLIP_POP.
+// Writes `(emitted, dropped)` into `counts_out[0..2]` and returns `emitted`.
+pub fn emit_draw_commands(parent: Slice[i64], kind: Slice[i64], clip_flag: Slice[i64], aux0: Slice[i64], aux1: Slice[i64], bg_rgba: Slice[i64], border_rgba: Slice[i64], border_w: Slice[i64], radius: Slice[i64], fg_rgba: Slice[i64], font_q64: Slice[i64], out_x: Slice[i64], out_y: Slice[i64], out_w: Slice[i64], out_h: Slice[i64], subtree_end: Slice[i64], clip_x0: Slice[i64], clip_y0: Slice[i64], clip_x1: Slice[i64], clip_y1: Slice[i64], mut clip_stack: Slice[i64], mut cmds: Slice[i64], mut counts_out: Slice[i64], n: i64, vp_w: i64, vp_h: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let mut emitted: i64 = 0
+    let mut dropped: i64 = 0
+    let mut stack_top: i64 = 0
+    let stack_cap = clip_stack.len
+    for i in 0..n {
+        while stack_top > 0 && i > frame::get_i64(clip_stack, stack_top -% 1) {
+            let ok_p = write_cmd(mut cmds, emitted, frame::CMD_CLIP_POP, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i)
+            emitted = emitted +% ok_p
+            dropped = dropped +% (1 -% ok_p)
+            stack_top = stack_top -% 1
+        }
+        let p = frame::get_i64(parent, i)
+        let pcx0 = if i > 0 && p >= 0 && p < i {
+            frame::get_i64(clip_x0, p)
+        } else {
+            0
+        }
+        let pcy0 = if i > 0 && p >= 0 && p < i {
+            frame::get_i64(clip_y0, p)
+        } else {
+            0
+        }
+        let pcx1 = if i > 0 && p >= 0 && p < i {
+            frame::get_i64(clip_x1, p)
+        } else {
+            vp_w
+        }
+        let pcy1 = if i > 0 && p >= 0 && p < i {
+            frame::get_i64(clip_y1, p)
+        } else {
+            vp_h
+        }
+        let x = frame::get_i64(out_x, i)
+        let y = frame::get_i64(out_y, i)
+        let w = frame::get_i64(out_w, i)
+        let h = frame::get_i64(out_h, i)
+        if pcx1 > pcx0 && pcy1 > pcy0 && (x +% w) > pcx0 && x < pcx1 && (y +% h) > pcy0 && y < pcy1 {
+            let k = frame::get_i64(kind, i)
+            let bg = frame::get_i64(bg_rgba, i)
+            if bg != 0 {
+                let ok_r = write_cmd(mut cmds, emitted, frame::CMD_RECT, x, y, w, h, frame::get_i64(radius, i), bg, pcx0, pcy0, pcx1, pcy1, i)
+                emitted = emitted +% ok_r
+                dropped = dropped +% (1 -% ok_r)
+            }
+            let bw = frame::get_i64(border_w, i)
+            if bw > 0 {
+                let ok_b = write_cmd(mut cmds, emitted, frame::CMD_BORDER, x, y, w, h, frame::get_i64(radius, i), bw, frame::get_i64(border_rgba, i), pcx0, pcy0, pcx1, i)
+                emitted = emitted +% ok_b
+                dropped = dropped +% (1 -% ok_b)
+            }
+            if k == frame::KIND_TEXT && frame::get_i64(aux1, i) > 0 {
+                let ok_t = write_cmd(mut cmds, emitted, frame::CMD_TEXT, x, y, w, h, frame::get_i64(font_q64, i), frame::get_i64(fg_rgba, i), frame::get_i64(aux0, i), frame::get_i64(aux1, i), pcx0, pcy0, i)
+                emitted = emitted +% ok_t
+                dropped = dropped +% (1 -% ok_t)
+            }
+            if k == frame::KIND_IMAGE {
+                let ok_img = write_cmd(mut cmds, emitted, frame::CMD_IMAGE, x, y, w, h, frame::get_i64(aux0, i), frame::get_i64(radius, i), frame::get_i64(aux1, i), pcx0, pcy0, pcx1, i)
+                emitted = emitted +% ok_img
+                dropped = dropped +% (1 -% ok_img)
+            }
+            if (k == frame::KIND_SCROLL || frame::get_i64(clip_flag, i) != 0) && frame::get_i64(subtree_end, i) > i && stack_top < stack_cap {
+                let cx0 = frame::get_i64(clip_x0, i)
+                let cy0 = frame::get_i64(clip_y0, i)
+                let cx1 = frame::get_i64(clip_x1, i)
+                let cy1 = frame::get_i64(clip_y1, i)
+                let cw = frame::max_i64(0, cx1 -% cx0)
+                let ch = frame::max_i64(0, cy1 -% cy0)
+                let ok_push = write_cmd(mut cmds, emitted, frame::CMD_CLIP_PUSH, cx0, cy0, cw, ch, 0, 0, cx0, cy0, cx1, cy1, i)
+                emitted = emitted +% ok_push
+                dropped = dropped +% (1 -% ok_push)
+                frame::set_i64(mut clip_stack, stack_top, frame::get_i64(subtree_end, i))
+                stack_top = stack_top +% 1
+            }
+        }
+    }
+    while stack_top > 0 {
+        let ok_e = write_cmd(mut cmds, emitted, frame::CMD_CLIP_POP, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, frame::NO_NODE)
+        emitted = emitted +% ok_e
+        dropped = dropped +% (1 -% ok_e)
+        stack_top = stack_top -% 1
+    }
+    frame::set_i64(mut counts_out, 0, emitted)
+    frame::set_i64(mut counts_out, 1, dropped)
+    emitted
+}
+
+// Top-level pure zero-effect draw-list emitter operating on FrameHeader & FrameCols.
+pub fn run_draw(mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    if header.abi_version != frame::ABI_VERSION {
+        header.step_status = frame::STEP_ABI_MISMATCH
+        return frame::STEP_ABI_MISMATCH
+    }
+    let n = header.node_count
+    if n <= 0 {
+        header.draw_cmd_count = 0
+        return 0
+    }
+    let mut subtree_end = cols.work0
+    let mut clip_x0 = cols.clip_x0
+    let mut clip_y0 = cols.clip_y0
+    let mut clip_x1 = cols.clip_x1
+    let mut clip_y1 = cols.clip_y1
+    let mut clip_stack = cols.clip_stack
+    let mut cmds = cols.draw_cmds
+    let mut counts_out = cols.work1
+    let _ = compute_subtree_end(cols.parent, mut subtree_end, n)
+    let _ = compute_clip_rects(cols.parent, cols.kind, cols.clip_flag, cols.out_x, cols.out_y, cols.out_w, cols.out_h, mut clip_x0, mut clip_y0, mut clip_x1, mut clip_y1, n, header.viewport_w_q64, header.viewport_h_q64)
+    let emitted = emit_draw_commands(cols.parent, cols.kind, cols.clip_flag, cols.aux0, cols.aux1, cols.bg_rgba, cols.border_rgba, cols.border_w, cols.radius, cols.fg_rgba, cols.font_q64, cols.out_x, cols.out_y, cols.out_w, cols.out_h, subtree_end, clip_x0, clip_y0, clip_x1, clip_y1, mut clip_stack, mut cmds, mut counts_out, n, header.viewport_w_q64, header.viewport_h_q64)
+    header.draw_cmd_count = emitted
+    if counts_out.len >= 2 {
+        header.overflow_cmds = header.overflow_cmds +% counts_out[1]
+    }
+    emitted
+}
+
+pub fn decode_cmd(cmds: Slice[i64], cmd_idx: i64) -> frame::DrawCmd {
+    let base = cmd_idx *% frame::DRAW_CMD_STRIDE
+    if cmd_idx < 0 || base < 0 || cmds.len < frame::DRAW_CMD_STRIDE || base > cmds.len -% frame::DRAW_CMD_STRIDE {
+        return frame::DrawCmd { op: 0, x: 0, y: 0, w: 0, h: 0, a0: 0, a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, node_idx: frame::NO_NODE }
+    }
+    frame::DrawCmd { op: cmds[base], x: cmds[base +% 1], y: cmds[base +% 2], w: cmds[base +% 3], h: cmds[base +% 4], a0: cmds[base +% 5], a1: cmds[base +% 6], a2: cmds[base +% 7], a3: cmds[base +% 8], a4: cmds[base +% 9], a5: cmds[base +% 10], node_idx: cmds[base +% 11] }
+}
