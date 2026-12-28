@@ -47,7 +47,7 @@ Use `unicode::to_lowercase(mut p, s)` and `to_uppercase` for locale-independent 
 
 ## Slices and collections
 
-`std::slice::split_mut(mut xs, mid)` returns disjoint half-open views, including empty ends, or `None` for an invalid split. `swap` returns `false` for an invalid index. `sort` uses in-place, unstable heapsort with a small-slice insertion sort and O(n log n) worst-case time. Call `insertion_sort` for a stable ordering. `reverse` mutates the slice and `is_sorted` checks its order.
+`std::slice::split_mut(mut xs, mid)` returns disjoint half-open views, including empty ends, or `None` for an invalid split. `swap` returns `false` for an invalid index. `sort`, `sort_by` and `sort_ord` use an in-place, unstable pattern-defeating quicksort (pdqsort) that allocates nothing from the caller's pools; its pending ranges live in a fixed 2 KB stack buffer. It sorts ranges of 24 or fewer elements by insertion, falls back to heapsort for O(n log n) worst-case time, and takes O(n) time on input that is already ascending or strictly descending. Elements move only by swaps, so the slice is a permutation of its input at every comparator call. Call `insertion_sort` for a stable ordering. `reverse` mutates the slice and `is_sorted` checks its order.
 
 For custom types and custom orders, `std::slice` exports `Ordering` (`Less`, `Equal`, `Greater`), `spec Ord` (implemented for `bool`, integers, and `Str`), zero-allocation comparator helpers `sort_by`, `insertion_sort_by`, `is_sorted_by`, and `binary_search_by` accepting `fn(T, T) -> i64 ! E`, plus `Ord`-bounded wrappers `sort_ord`, `is_sorted_ord`, and `binary_search_ord`.
 

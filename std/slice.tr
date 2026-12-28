@@ -267,62 +267,495 @@ pub fn insertion_sort[T](mut xs: Slice[T]) {
     }
 }
 
-fn sift_down[T](mut xs: Slice[T], start: i64, end: i64) {
-    let mut root = start
-    while end - 1 - root > root {
-        let left = root * 2 + 1
-        let right = left + 1
-        let mut largest = root
-        let mut best = match core::get(xs, root) {
+// pdqsort building blocks. Every element moves by a swap, so the slice stays a
+// permutation of its input at every comparator call. Indices are always in range;
+// the `None` arms of `core::get` only guard that and leave the slice untouched.
+// They read through `core::get` rather than `xs[i]` because `verify --strict` cannot
+// bound an index in a slice function that also calls a function-typed parameter.
+//
+// `pdq_insertion` sorts `[lo, hi)` by insertion; `x` stays in the slice while it moves left.
+fn pdq_insertion[T, !E](mut xs: Slice[T], lo: i64, hi: i64, less: fn(T, T) -> bool ! E) ! E {
+    let mut i = lo + 1
+    while i < hi {
+        let x = match core::get(xs, i) {
             Some(v) => v,
             None => return,
         }
-        let left_val = match core::get(xs, left) {
-            Some(v) => v,
-            None => return,
-        }
-        if best < left_val {
-            largest = left
-            best = left_val
-        }
-        if right < end {
-            let right_val = match core::get(xs, right) {
+        let mut j = i
+        while j > lo {
+            let y = match core::get(xs, j - 1) {
                 Some(v) => v,
                 None => return,
             }
-            if best < right_val {
-                largest = right
+            if !less(x, y) {
+                break
             }
+            let _ = core::set(mut xs, j, y)
+            let _ = core::set(mut xs, j - 1, x)
+            j -= 1
         }
-        if largest == root {
-            return
-        }
-        let _ = swap[T](mut xs, root, largest)
-        root = largest
+        i += 1
     }
 }
 
-// In-place, zero-allocation O(n log n) worst-case heapsort (unstable; use `insertion_sort` when stability is required).
-pub fn sort[T](mut xs: Slice[T]) {
-    let n = xs.len
-    if n <= 1 {
-        return
+fn pdq_sift[T, !E](mut xs: Slice[T], lo: i64, start: i64, end: i64, less: fn(T, T) -> bool ! E) ! E {
+    let mut root = start
+    while true {
+        let mut child = root * 2 + 1
+        if child >= end {
+            return
+        }
+        let mut c = match core::get(xs, lo + child) {
+            Some(v) => v,
+            None => return,
+        }
+        if child + 1 < end {
+            let right = match core::get(xs, lo + child + 1) {
+                Some(v) => v,
+                None => return,
+            }
+            if less(c, right) {
+                child += 1
+                c = right
+            }
+        }
+        let r = match core::get(xs, lo + root) {
+            Some(v) => v,
+            None => return,
+        }
+        if !less(r, c) {
+            return
+        }
+        let _ = core::set(mut xs, lo + root, c)
+        let _ = core::set(mut xs, lo + child, r)
+        root = child
     }
-    if n <= 16 {
-        insertion_sort[T](mut xs)
-        return
-    }
+}
+
+// Heapsort fallback for `[lo, hi)`: O(n log n) when the depth limit runs out.
+fn pdq_heapsort[T, !E](mut xs: Slice[T], lo: i64, hi: i64, less: fn(T, T) -> bool ! E) ! E {
+    let n = hi - lo
     let mut start = n / 2
     while start > 0 {
         start -= 1
-        sift_down[T](mut xs, start, n)
+        pdq_sift[T](mut xs, lo, start, n, less)
     }
     let mut end = n
     while end > 1 {
         end -= 1
-        let _ = swap[T](mut xs, 0, end)
-        sift_down[T](mut xs, 0, end)
+        let _ = swap[T](mut xs, lo, lo + end)
+        pdq_sift[T](mut xs, lo, 0, end, less)
     }
+}
+
+fn pdq_reverse[T](mut xs: Slice[T], lo: i64, hi: i64) {
+    let mut i = lo
+    let mut j = hi - 1
+    while i < j {
+        let _ = swap[T](mut xs, i, j)
+        i += 1
+        j -= 1
+    }
+}
+
+// Median of `xs[a]`, `xs[b]`, `xs[c]` as (index, descending pairs seen of 3).
+fn pdq_median3[T, !E](xs: Slice[T], a: i64, b: i64, c: i64, less: fn(T, T) -> bool ! E) -> (i64, i64) ! E {
+    let va = match core::get(xs, a) {
+        Some(v) => v,
+        None => return (b, 1),
+    }
+    let vb = match core::get(xs, b) {
+        Some(v) => v,
+        None => return (b, 1),
+    }
+    let vc = match core::get(xs, c) {
+        Some(v) => v,
+        None => return (b, 1),
+    }
+    let ba = less(vb, va)
+    let cb = less(vc, vb)
+    let ca = less(vc, va)
+    let mut swaps = 0
+    if ba {
+        swaps += 1
+    }
+    if cb {
+        swaps += 1
+    }
+    if ca {
+        swaps += 1
+    }
+    if ba == cb {
+        (b, swaps)
+    } else if ba {
+        if ca {
+            (c, swaps)
+        } else {
+            (a, swaps)
+        }
+    } else if ca {
+        (a, swaps)
+    } else {
+        (c, swaps)
+    }
+}
+
+// Pivot index for `[lo, hi)` (median of 3, or Tukey's ninther above 128) and whether
+// the samples looked sorted. A range whose 12 ninther samples all descend is reversed.
+fn pdq_pivot[T, !E](mut xs: Slice[T], lo: i64, hi: i64, less: fn(T, T) -> bool ! E) -> (i64, bool) ! E {
+    let len = hi - lo
+    let a = lo + len / 4
+    let b = lo + len / 2
+    let c = lo + len / 4 * 3
+    if len <= 128 {
+        let (m, swaps) = pdq_median3[T](xs, a, b, c, less)
+        return (m, swaps == 0)
+    }
+    let (ma, sa) = pdq_median3[T](xs, a - 1, a, a + 1, less)
+    let (mb, sb) = pdq_median3[T](xs, b - 1, b, b + 1, less)
+    let (mc, sc) = pdq_median3[T](xs, c - 1, c, c + 1, less)
+    let (m, sm) = pdq_median3[T](xs, ma, mb, mc, less)
+    let swaps = sa + sb + sc + sm
+    if swaps == 12 {
+        pdq_reverse[T](mut xs, lo, hi)
+        return (lo + hi - 1 - m, true)
+    }
+    (m, swaps == 0)
+}
+
+// Tries to finish a nearly sorted `[lo, hi)` by fixing at most 5 adjacent out-of-order pairs.
+fn pdq_partial_insertion[T, !E](mut xs: Slice[T], lo: i64, hi: i64, less: fn(T, T) -> bool ! E) -> bool ! E {
+    let mut i = lo + 1
+    for _ in 0..5 {
+        while i < hi {
+            let x = match core::get(xs, i) {
+                Some(v) => v,
+                None => return false,
+            }
+            let y = match core::get(xs, i - 1) {
+                Some(v) => v,
+                None => return false,
+            }
+            if less(x, y) {
+                break
+            }
+            i += 1
+        }
+        if i == hi {
+            return true
+        }
+        if hi - lo < 50 {
+            return false
+        }
+        let _ = swap[T](mut xs, i - 1, i)
+        let mut k = i - 1
+        while k > lo {
+            let x = match core::get(xs, k) {
+                Some(v) => v,
+                None => return false,
+            }
+            let y = match core::get(xs, k - 1) {
+                Some(v) => v,
+                None => return false,
+            }
+            if !less(x, y) {
+                break
+            }
+            let _ = core::set(mut xs, k, y)
+            let _ = core::set(mut xs, k - 1, x)
+            k -= 1
+        }
+        let mut j = i
+        while j + 1 < hi {
+            let x = match core::get(xs, j) {
+                Some(v) => v,
+                None => return false,
+            }
+            let y = match core::get(xs, j + 1) {
+                Some(v) => v,
+                None => return false,
+            }
+            if !less(y, x) {
+                break
+            }
+            let _ = core::set(mut xs, j, y)
+            let _ = core::set(mut xs, j + 1, x)
+            j += 1
+        }
+    }
+    false
+}
+
+// Partitions `[lo, hi)` around `xs[pivot]`: returns the pivot's final index `mid`, with
+// `xs[lo..mid] < pivot <= xs[mid + 1..hi]`, and whether no element had to move.
+// After the prefix already below the pivot, a branchless Lomuto loop swaps every
+// element with the boundary slot and advances the boundary when it is below the pivot.
+fn pdq_partition[T, !E](mut xs: Slice[T], lo: i64, hi: i64, pivot: i64, less: fn(T, T) -> bool ! E) -> (i64, bool) ! E {
+    let _ = swap[T](mut xs, lo, pivot)
+    let p = match core::get(xs, lo) {
+        Some(v) => v,
+        None => return (lo, true),
+    }
+    let mut i = lo + 1
+    while i < hi {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return (lo, true),
+        }
+        if !less(x, p) {
+            break
+        }
+        i += 1
+    }
+    let prefix = i
+    let mut store = i
+    while i < hi {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return (lo, true),
+        }
+        let y = match core::get(xs, store) {
+            Some(v) => v,
+            None => return (lo, true),
+        }
+        let below = less(x, p)
+        let _ = core::set(mut xs, i, y)
+        let _ = core::set(mut xs, store, x)
+        store += if below {
+            1
+        } else {
+            0
+        }
+        i += 1
+    }
+    let mid = store - 1
+    let _ = swap[T](mut xs, lo, mid)
+    (mid, store == prefix)
+}
+
+// Moves every element equal to `xs[pivot]` (none can be smaller) to the front of
+// `[lo, hi)` and returns the index just past them.
+fn pdq_partition_equal[T, !E](mut xs: Slice[T], lo: i64, hi: i64, pivot: i64, less: fn(T, T) -> bool ! E) -> i64 ! E {
+    let _ = swap[T](mut xs, lo, pivot)
+    let p = match core::get(xs, lo) {
+        Some(v) => v,
+        None => return hi,
+    }
+    let mut l = lo + 1
+    let mut r = hi
+    while true {
+        while l < r {
+            let x = match core::get(xs, l) {
+                Some(v) => v,
+                None => return hi,
+            }
+            if less(p, x) {
+                break
+            }
+            l += 1
+        }
+        while l < r {
+            let x = match core::get(xs, r - 1) {
+                Some(v) => v,
+                None => return hi,
+            }
+            if !less(p, x) {
+                break
+            }
+            r -= 1
+        }
+        if l >= r {
+            break
+        }
+        r -= 1
+        let _ = swap[T](mut xs, l, r)
+        l += 1
+    }
+    l
+}
+
+// Deterministic xorshift swaps that break up patterns after an unbalanced partition.
+fn pdq_break_patterns[T](mut xs: Slice[T], lo: i64, hi: i64) {
+    let len = hi - lo
+    let mut mask: i64 = 1
+    while mask < len {
+        mask = mask * 2
+    }
+    mask -= 1
+    let mut seed = len as u64
+    let pos = lo + len / 4 * 2
+    for i in 0..3 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        let mut other = (seed & (mask as u64)) as i64
+        if other >= len {
+            other -= len
+        }
+        let _ = swap[T](mut xs, pos - 1 + i, lo + other)
+    }
+}
+
+// Pattern-defeating quicksort for the whole slice. A whole slice that is already
+// ascending is left alone, and one that is strictly descending is reversed, in O(n).
+//
+// The loop keeps pending ranges on a fixed 64-entry stack instead of recursing (a
+// recursive function with a function-typed parameter does not compile today). It
+// always continues with the smaller side, so at most log2(n) < 64 ranges are pending.
+// Each entry is `lo`, `hi`, `pred` and `limit * 4 + flags`: `pred >= 0` names an element
+// left of `lo` that is <= every element of the range, `limit` bad partitions remain
+// before the heapsort fallback, and the flags carry pdqsort's was_balanced (2) and
+// was_partitioned (1) state for the range.
+fn pdq_sort[T, !E](mut xs: Slice[T], less: fn(T, T) -> bool ! E) ! E {
+    let n = xs.len
+    if n < 2 {
+        return
+    }
+    let x0 = match core::get(xs, 0) {
+        Some(v) => v,
+        None => return,
+    }
+    let x1 = match core::get(xs, 1) {
+        Some(v) => v,
+        None => return,
+    }
+    let descending = less(x1, x0)
+    let mut i = 2
+    let mut prev = x1
+    while i < n {
+        let x = match core::get(xs, i) {
+            Some(v) => v,
+            None => return,
+        }
+        if less(x, prev) != descending {
+            break
+        }
+        prev = x
+        i += 1
+    }
+    if i == n {
+        if descending {
+            pdq_reverse[T](mut xs, 0, n)
+        }
+        return
+    }
+    let mut limit = 0
+    let mut m = n
+    while m > 1 {
+        m = m / 2
+        limit += 2
+    }
+    pool frames = StackPool::fixed(2304)
+    let mut stack = match frames.try_alloc_slice[i64](256, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            pdq_heapsort[T](mut xs, 0, n, less)
+            return
+        },
+    }
+    let mut depth = 0
+    let mut lo = 0
+    let mut hi = n
+    let mut pred = -1
+    let mut was_balanced = true
+    let mut was_partitioned = true
+    while true {
+        let len = hi - lo
+        let mut done = false
+        if len <= 24 {
+            pdq_insertion[T](mut xs, lo, hi, less)
+            done = true
+        } else if limit == 0 {
+            pdq_heapsort[T](mut xs, lo, hi, less)
+            done = true
+        }
+        if !done {
+            if !was_balanced {
+                pdq_break_patterns[T](mut xs, lo, hi)
+                limit -= 1
+            }
+            let (pivot, likely_sorted) = pdq_pivot[T](mut xs, lo, hi, less)
+            if was_balanced && was_partitioned && likely_sorted {
+                done = pdq_partial_insertion[T](mut xs, lo, hi, less)
+            }
+            if !done && pred >= 0 {
+                let pv = match core::get(xs, pred) {
+                    Some(v) => v,
+                    None => return,
+                }
+                let x = match core::get(xs, pivot) {
+                    Some(v) => v,
+                    None => return,
+                }
+                if !less(pv, x) {
+                    lo = pdq_partition_equal[T](mut xs, lo, hi, pivot, less)
+                    continue
+                }
+            }
+            if !done {
+                let (mid, partitioned) = pdq_partition[T](mut xs, lo, hi, pivot, less)
+                let left = mid - lo
+                let right = hi - mid - 1
+                let mut flags = 0
+                if left >= len / 8 && right >= len / 8 {
+                    flags += 2
+                }
+                if partitioned {
+                    flags += 1
+                }
+                // Push the larger side with this range's state; sort the smaller side fresh.
+                let base = depth * 4
+                if left < right {
+                    let _ = core::set(mut stack, base, mid + 1)
+                    let _ = core::set(mut stack, base + 1, hi)
+                    let _ = core::set(mut stack, base + 2, mid)
+                    hi = mid
+                } else {
+                    let _ = core::set(mut stack, base, lo)
+                    let _ = core::set(mut stack, base + 1, mid)
+                    let _ = core::set(mut stack, base + 2, pred)
+                    lo = mid + 1
+                    pred = mid
+                }
+                let _ = core::set(mut stack, base + 3, limit * 4 + flags)
+                depth += 1
+                was_balanced = true
+                was_partitioned = true
+                continue
+            }
+        }
+        if depth == 0 {
+            return
+        }
+        depth -= 1
+        let base = depth * 4
+        lo = match core::get(stack, base) {
+            Some(v) => v,
+            None => return,
+        }
+        hi = match core::get(stack, base + 1) {
+            Some(v) => v,
+            None => return,
+        }
+        pred = match core::get(stack, base + 2) {
+            Some(v) => v,
+            None => return,
+        }
+        let packed = match core::get(stack, base + 3) {
+            Some(v) => v,
+            None => return,
+        }
+        limit = packed / 4
+        was_balanced = packed / 2 % 2 == 1
+        was_partitioned = packed % 2 == 1
+    }
+}
+
+// In-place, zero-allocation, unstable pattern-defeating quicksort (pdqsort): O(n log n) worst case
+// through a heapsort fallback, O(n) for ascending or strictly descending input. Use `insertion_sort`
+// when stability is required.
+pub fn sort[T](mut xs: Slice[T]) {
+    pdq_sort[T](mut xs, |a, b| a < b)
 }
 
 pub fn is_sorted[T](xs: Slice[T]) -> bool {
@@ -431,106 +864,10 @@ pub fn insertion_sort_by[T, !E](mut xs: Slice[T], cmp: fn(T, T) -> i64 ! E) ! E 
     }
 }
 
-// In-place, zero-allocation O(n log n) worst-case heapsort using a comparator `fn(T, T) -> i64`.
+// In-place, zero-allocation, unstable pdqsort using a comparator `fn(T, T) -> i64` (negative means less).
+// Elements only move by swaps, so a comparator call that never returns leaves a permutation of the input.
 pub fn sort_by[T, !E](mut xs: Slice[T], cmp: fn(T, T) -> i64 ! E) ! E {
-    let n = xs.len
-    if n <= 1 {
-        return
-    }
-    if n <= 16 {
-        for i in 1..n {
-            let mut j = i
-            while j > 0 {
-                let a = match core::get(xs, j - 1) {
-                    Some(x) => x,
-                    None => return,
-                }
-                let b = match core::get(xs, j) {
-                    Some(x) => x,
-                    None => return,
-                }
-                if cmp(a, b) <= 0 {
-                    break
-                }
-                let _ = swap[T](mut xs, j - 1, j)
-                j -= 1
-            }
-        }
-        return
-    }
-    let mut start = n / 2
-    while start > 0 {
-        start -= 1
-        let mut root = start
-        while n - 1 - root > root {
-            let left = root * 2 + 1
-            let right = left + 1
-            let mut largest = root
-            let mut best = match core::get(xs, root) {
-                Some(v) => v,
-                None => return,
-            }
-            let left_val = match core::get(xs, left) {
-                Some(v) => v,
-                None => return,
-            }
-            if cmp(best, left_val) < 0 {
-                largest = left
-                best = left_val
-            }
-            if right < n {
-                let right_val = match core::get(xs, right) {
-                    Some(v) => v,
-                    None => return,
-                }
-                if cmp(best, right_val) < 0 {
-                    largest = right
-                }
-            }
-            if largest == root {
-                break
-            }
-            let _ = swap[T](mut xs, root, largest)
-            root = largest
-        }
-    }
-    let mut end = n
-    while end > 1 {
-        end -= 1
-        let _ = swap[T](mut xs, 0, end)
-        let mut root = 0
-        while end - 1 - root > root {
-            let left = root * 2 + 1
-            let right = left + 1
-            let mut largest = root
-            let mut best = match core::get(xs, root) {
-                Some(v) => v,
-                None => return,
-            }
-            let left_val = match core::get(xs, left) {
-                Some(v) => v,
-                None => return,
-            }
-            if cmp(best, left_val) < 0 {
-                largest = left
-                best = left_val
-            }
-            if right < end {
-                let right_val = match core::get(xs, right) {
-                    Some(v) => v,
-                    None => return,
-                }
-                if cmp(best, right_val) < 0 {
-                    largest = right
-                }
-            }
-            if largest == root {
-                break
-            }
-            let _ = swap[T](mut xs, root, largest)
-            root = largest
-        }
-    }
+    pdq_sort[T](mut xs, |a, b| cmp(a, b) < 0)
 }
 
 pub fn is_sorted_by[T, !E](xs: Slice[T], cmp: fn(T, T) -> i64 ! E) -> bool ! E {
@@ -762,4 +1099,187 @@ fn comparator_and_ord_sorting_on_structs_and_strings() {
     assert_eq(binary_search_ord[Str](words, "apple"), 0)
     assert_eq(binary_search_ord[Str](words, "fig"), 3)
     assert_eq(binary_search_ord[Str](words, "cherry"), -1)
+}
+
+fn sort_pattern_value(pattern: i64, i: i64, n: i64) -> i64 {
+    let mut z = (i as u64) *% (11400714819323198485 as u64) +% (88172645463325252 as u64)
+    z = (z ^ (z >> 30)) *% (13787848793156543929 as u64)
+    z = (z ^ (z >> 27)) *% (10723151780598845931 as u64)
+    let r = ((z ^ (z >> 31)) >> 40) as i64
+    if pattern == 0 {
+        r
+    } else if pattern == 1 {
+        i
+    } else if pattern == 2 {
+        n - i
+    } else if pattern == 3 {
+        5
+    } else if pattern == 4 {
+        if i < n / 2 {
+            i
+        } else {
+            n - i
+        }
+    } else if pattern == 5 {
+        r & 3
+    } else if pattern == 6 {
+        i - i / 7 * 7
+    } else if i - i / 97 * 97 == 0 {
+        r
+    } else {
+        i
+    }
+}
+
+// Patterns: 0 random, 1 ascending, 2 descending, 3 all equal, 4 organ pipe, 5 few unique, 6 sawtooth,
+// 7 nearly sorted (ascending with every 97th element random).
+fn fill_sort_pattern(mut xs: Slice[i64], pattern: i64) {
+    for i in 0..xs.len {
+        let _ = core::set(mut xs, i, sort_pattern_value(pattern, i, xs.len))
+    }
+}
+
+fn sort_sum(xs: Slice[i64]) -> i64 {
+    let mut s = 0
+    for i in 0..xs.len {
+        s += xs[i]
+    }
+    s
+}
+
+fn sort_xor(xs: Slice[i64]) -> i64 {
+    let mut s = 0
+    for i in 0..xs.len {
+        s = s ^ xs[i]
+    }
+    s
+}
+
+// `which`: 0 = sort, 1 = sort_by with a reversed comparator, 2 = sort_ord, 3 = the heapsort fallback.
+fn check_sort_patterns(which: i64) {
+    pool p = StackPool::fixed(851968)
+    let mut buf = match p.try_alloc_slice[i64](100000, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let sizes: Slice[i64] = [0, 1, 2, 23, 24, 25, 1000, 100000]
+    for si in 0..sizes.len {
+        let mut xs = match core::view(buf, 0, sizes[si]) {
+            Some(s) => s,
+            None => {
+                assert(false)
+                return
+            },
+        }
+        for pattern in 0..8 {
+            fill_sort_pattern(mut xs, pattern)
+            let sum = sort_sum(xs)
+            let xor = sort_xor(xs)
+            if which == 0 {
+                sort[i64](mut xs)
+                assert(is_sorted[i64](xs))
+            } else if which == 1 {
+                sort_by[i64](mut xs, |a, b| b.cmp(a).to_i64())
+                assert(is_sorted_by[i64](xs, |a, b| b.cmp(a).to_i64()))
+            } else if which == 2 {
+                sort_ord[i64](mut xs)
+                assert(is_sorted_ord[i64](xs))
+            } else {
+                pdq_heapsort[i64](mut xs, 0, sizes[si], |a, b| a < b)
+                assert(is_sorted[i64](xs))
+            }
+            assert_eq(sort_sum(xs), sum)
+            assert_eq(sort_xor(xs), xor)
+        }
+    }
+}
+
+@test
+fn sort_patterns() {
+    check_sort_patterns(0)
+}
+
+@test
+fn sort_by_patterns() {
+    check_sort_patterns(1)
+}
+
+@test
+fn sort_ord_patterns() {
+    check_sort_patterns(2)
+}
+
+@test
+fn sort_heapsort_fallback_patterns() {
+    check_sort_patterns(3)
+}
+
+@test
+fn sort_break_patterns_keeps_permutation() {
+    pool p = StackPool::fixed(16384)
+    let mut xs = match p.try_alloc_slice[i64](1000, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    fill_sort_pattern(mut xs, 1)
+    let sum = sort_sum(xs)
+    let xor = sort_xor(xs)
+    pdq_break_patterns[i64](mut xs, 100, 900)
+    pdq_break_patterns[i64](mut xs, 0, 1000)
+    assert(!is_sorted[i64](xs))
+    assert_eq(sort_sum(xs), sum)
+    assert_eq(sort_xor(xs), xor)
+    sort[i64](mut xs)
+    assert(is_sorted[i64](xs))
+    assert_eq(sort_sum(xs), sum)
+}
+
+// Comparators return no error value, so a failure is an abandoned call (cancellation or a trap).
+// The slice must be a permutation of its input at every comparator call, including the 50th,
+// and a comparator that turns inconsistent from its 50th call on must still leave a permutation.
+@test
+fn sort_by_error_keeps_permutation() {
+    pool p = StackPool::fixed(16384)
+    let mut xs = match p.try_alloc_slice[i64](1000, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut st = match p.try_alloc_slice[i64](3, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    fill_sort_pattern(mut xs, 0)
+    let sum = sort_sum(xs)
+    let xor = sort_xor(xs)
+    let watch = xs
+    sort_by[i64](mut xs, |a, b| {
+        st[0] = st[0] + 1
+        if sort_sum(watch) != sum || sort_xor(watch) != xor {
+            st[1] = st[1] + 1
+        }
+        if st[0] == 50 {
+            st[2] = 1
+        }
+        if st[0] >= 50 {
+            ((a * 31 + b * 17 + st[0]) % 3) - 1
+        } else {
+            a.cmp(b).to_i64()
+        }
+    })
+    assert_eq(st[2], 1)
+    assert_eq(st[1], 0)
+    assert_eq(sort_sum(xs), sum)
+    assert_eq(sort_xor(xs), xor)
 }
