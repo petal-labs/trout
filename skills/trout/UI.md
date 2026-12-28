@@ -299,7 +299,7 @@ See the complete runnable reference implementation in `packages/trout-ui/example
 
 ## Terminal host (`trout-ui-tty`)
 
-`packages/trout-ui-tty` renders the same frames in a real terminal: `host::enter_sequence`/`reset_sequence` manage the alt screen, cursor and SGR mouse; `input::parse` decodes keys and mouse; `render::Screen` paints draw commands to a cell grid and emits minimal diffs. The root manifest must grant `allow_effects = ["IO", "Async", "Process"]` on the dependency. See `packages/trout-ui/examples/todo-tty`.
+`packages/trout-ui-tty` renders the same frames in a real terminal: `host::enter_sequence`/`reset_sequence` manage the alt screen, cursor and SGR mouse; `input::parse` decodes keys and mouse; `render::Screen` paints draw commands to a cell grid and emits minimal diffs. The root manifest must grant `allow_effects = ["IO", "Async", "Process"]` on the dependency. See `packages/trout-ui/examples/todo-tty`. The example runs the shared `ui::todo` app, including wheel scrolling; text editing is not yet supported in this host.
 
 ## Web host (`trout-ui-web`)
 

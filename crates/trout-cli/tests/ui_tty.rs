@@ -25,8 +25,11 @@ assert b"\x1b[?1049h" in first, "alt screen not entered"
 assert b"\x1b[?25l" in first and b"\x1b[?1006h" in first
 os.write(master, b"\t\r")
 assert len(read(1.5)) > 0, "keys produced no repaint"
-os.write(master, b"\x1b[<0;10;5M\x1b[<0;10;5m")
+for row in range(2, 14):
+    os.write(master, b"\x1b[<0;6;%dM\x1b[<0;6;%dm" % (row, row))
 assert len(read(1.5)) > 0, "mouse click produced no repaint"
+os.write(master, b"\x1b[<65;10;10M\x1b[<64;10;10M")
+read(0.5)
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
 proc.send_signal(signal.SIGWINCH)
 assert len(read(1.5)) > 0, "resize produced no repaint"
