@@ -1,0 +1,580 @@
+// Pure, zero-effect accessibility snapshot JSON, key-path action JSON, WCAG 2.1
+// contrast & layout linter (`trout ui snapshot|act|lint`), and headless config helpers.
+use std::fmt
+
+use frame
+
+use a11y
+
+use engine
+
+use test_host
+
+pub const MIN_TARGET_Q64: i64 = 24 * 64
+
+pub const MIN_CONTRAST_X100: i64 = 450
+
+pub const DEFAULT_CANVAS_BG_RGBA: i64 = 0x0d1117ff
+
+pub struct LintCounts {
+    pub total: i64,
+    pub overflow: i64,
+    pub clipped_text: i64,
+    pub small_target: i64,
+    pub low_contrast: i64,
+    pub invariant: i64,
+}
+
+// Rounds 1/64 pt coordinate/dimension to integer points for clean snapshot diffs.
+pub fn q64_to_pt(v_q64: i64) -> i64 {
+    if v_q64 >= 0 {
+        frame::div_nonneg(v_q64 +% 32, frame::Q64)
+    } else {
+        let mag = 0 -% v_q64
+        0 -% frame::div_nonneg(mag +% 32, frame::Q64)
+    }
+}
+
+fn isqrt_nonneg(n: i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    let mut lo: i64 = 1
+    let mut hi: i64 = if n > 1000000 {
+        1000000
+    } else {
+        n
+    }
+    let mut ans: i64 = 1
+    for _step in 0..40 {
+        if lo > hi {
+            break
+        }
+        let mid = lo +% frame::div_nonneg(hi -% lo, 2)
+        if mid <= frame::div_nonneg(n, mid) {
+            ans = mid
+            lo = mid +% 1
+        } else {
+            hi = mid -% 1
+        }
+    }
+    ans
+}
+
+// Pure-integer WCAG 2.1 sRGB channel linearization on scale 0..1_000_000.
+fn srgb_channel_linear_u6(c: i64) -> i64 {
+    let cl = frame::min_i64(255, frame::max_i64(0, c))
+    if cl <= 10 {
+        return cl *% 304
+    }
+    // s = ((c/255 + 0.055) / 1.055) * 1000, in range 0..1000.
+    let s = frame::min_i64(1000, frame::div_nonneg((cl *% 1000) +% 14025, 269))
+    let s2 = frame::div_nonneg(s *% s, 1000)
+    let root_s = isqrt_nonneg(s *% 1000)
+    let s25 = frame::div_nonneg(s2 *% root_s, 1000)
+    (200 *% s2) +% (800 *% s25)
+}
+
+// Relative luminance on scale 0..1_000_000 for 0xRRGGBBAA color.
+pub fn relative_luminance_u6(rgba: i64) -> i64 {
+    let r = (rgba >> 24) & 255
+    let g = (rgba >> 16) & 255
+    let b = (rgba >> 8) & 255
+    let lr = srgb_channel_linear_u6(r)
+    let lg = srgb_channel_linear_u6(g)
+    let lb = srgb_channel_linear_u6(b)
+    frame::div_nonneg((2126 *% lr) +% (7152 *% lg) +% (722 *% lb), 10000)
+}
+
+// WCAG 2.1 contrast ratio * 100 (e.g. 2100 = 21.00:1, 450 = 4.50:1).
+pub fn contrast_ratio_x100(fg_rgba: i64, bg_rgba: i64) -> i64 {
+    let l1 = relative_luminance_u6(fg_rgba)
+    let l2 = relative_luminance_u6(bg_rgba)
+    let hi = frame::max_i64(l1, l2) +% 50000
+    let lo = frame::min_i64(l1, l2) +% 50000
+    frame::div_nonneg(hi *% 100, lo)
+}
+
+fn effective_bg_rgba(cols: frame::FrameCols, idx: i64) -> i64 {
+    let mut cur = idx
+    for _step in 0..128 {
+        if cur < 0 || cur >= cols.bg_rgba.len || cur >= cols.parent.len {
+            return DEFAULT_CANVAS_BG_RGBA
+        }
+        let bg = frame::get_i64(cols.bg_rgba, cur)
+        let alpha = bg & 255
+        if alpha > 0 {
+            return bg
+        }
+        let p = frame::get_i64_or(cols.parent, cur, frame::NO_NODE)
+        if p >= cur {
+            return DEFAULT_CANVAS_BG_RGBA
+        }
+        cur = p
+    }
+    DEFAULT_CANVAS_BG_RGBA
+}
+
+fn has_clipping_ancestor(cols: frame::FrameCols, idx: i64) -> bool {
+    let mut cur = frame::get_i64_or(cols.parent, idx, frame::NO_NODE)
+    for _step in 0..128 {
+        if cur < 0 || cur >= cols.kind.len || cur >= cols.clip_flag.len || cur >= cols.parent.len {
+            return false
+        }
+        if frame::get_i64(cols.kind, cur) == frame::KIND_SCROLL || frame::get_i64(cols.clip_flag, cur) != 0 {
+            return true
+        }
+        let p = frame::get_i64_or(cols.parent, cur, frame::NO_NODE)
+        if p >= cur {
+            return false
+        }
+        cur = p
+    }
+    false
+}
+
+fn write_json_escaped_byte(mut w: fmt::Writer, b: u8) {
+    let bi = b as i64
+    if bi == 34 {
+        let _ = w.write_str("\\\"")
+    } else if bi == 92 {
+        let _ = w.write_str("\\\\")
+    } else if bi == 10 {
+        let _ = w.write_str("\\n")
+    } else if bi == 13 {
+        let _ = w.write_str("\\r")
+    } else if bi == 9 {
+        let _ = w.write_str("\\t")
+    } else if bi >= 32 {
+        let _ = w.write_byte(b)
+    } else {
+        let _ = w.write_byte(32)
+    }
+}
+
+pub fn write_json_str(mut w: fmt::Writer, s: Str) {
+    let _ = w.write_byte(34)
+    for i in 0..s.len {
+        write_json_escaped_byte(mut w, core::octet(s, i))
+    }
+    let _ = w.write_byte(34)
+}
+
+fn write_json_meta(mut w: fmt::Writer, a: a11y::A11yCols, off: i64, len: i64) {
+    let _ = w.write_byte(34)
+    if len > 0 && off >= 0 && off <= a.meta_bytes.len -% len {
+        for i in 0..len {
+            let idx = off +% i
+            if idx >= 0 && idx < a.meta_bytes.len {
+                write_json_escaped_byte(mut w, a.meta_bytes[idx])
+            }
+        }
+    }
+    let _ = w.write_byte(34)
+}
+
+fn write_json_key_path(mut w: fmt::Writer, a: a11y::A11yCols, idx: i64) {
+    if idx < 0 || idx >= a.key_off.len || idx >= a.key_len.len {
+        let _ = w.write_str("\"\"")
+        return
+    }
+    write_json_meta(mut w, a, a.key_off[idx], a.key_len[idx])
+}
+
+fn write_json_name(mut w: fmt::Writer, a: a11y::A11yCols, idx: i64) {
+    if idx < 0 || idx >= a.name_off.len || idx >= a.name_len.len {
+        let _ = w.write_str("\"\"")
+        return
+    }
+    write_json_meta(mut w, a, a.name_off[idx], a.name_len[idx])
+}
+
+fn write_json_rect(mut w: fmt::Writer, x_q64: i64, y_q64: i64, w_q64: i64, h_q64: i64) {
+    let _ = w.write_str("{\"x\":")
+    let _ = w.write_i64(q64_to_pt(x_q64))
+    let _ = w.write_str(",\"y\":")
+    let _ = w.write_i64(q64_to_pt(y_q64))
+    let _ = w.write_str(",\"w\":")
+    let _ = w.write_i64(q64_to_pt(w_q64))
+    let _ = w.write_str(",\"h\":")
+    let _ = w.write_i64(q64_to_pt(h_q64))
+    let _ = w.write_str("}")
+}
+
+pub fn invariant_error_code(err: i64) -> Str {
+    if err == test_host::ERR_DUPLICATE_KEY {
+        "duplicate_key"
+    } else if err == test_host::ERR_UNCLOSED_CONTAINER {
+        "unclosed_container"
+    } else if err == test_host::ERR_NODE_OVERFLOW {
+        "node_overflow"
+    } else if err == test_host::ERR_CMD_OVERFLOW {
+        "cmd_overflow"
+    } else if err == test_host::ERR_TEXT_OVERFLOW {
+        "text_overflow"
+    } else if err == test_host::ERR_UNLABELLED_INTERACTIVE {
+        "unlabelled_interactive"
+    } else if err == test_host::ERR_ABI_MISMATCH {
+        "abi_mismatch"
+    } else if err == test_host::ERR_NEEDS_TEXT_LOOP {
+        "needs_text_loop"
+    } else {
+        ""
+    }
+}
+
+pub fn invariant_error_node(header: frame::FrameHeader, a: a11y::A11yCols) -> i64 {
+    if header.duplicate_key_node != frame::NO_NODE {
+        return header.duplicate_key_node
+    }
+    if header.unclosed_containers > 0 {
+        return a.unclosed_node
+    }
+    if header.unlabelled_interactive > 0 {
+        return a.unlabelled_node
+    }
+    frame::NO_NODE
+}
+
+// Formats a loud human-readable invariant failure naming the offending key path.
+pub fn invariant_diagnostic(mut p: @stack, header: frame::FrameHeader, a: a11y::A11yCols) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    let err = test_host::validate_invariants(header)
+    if err == test_host::ERR_OK {
+        return Ok("")
+    }
+    let mut w = fmt::writer(mut p, 512)?
+    let _ = w.write_str(invariant_error_code(err))
+    let bad_node = invariant_error_node(header, a)
+    if bad_node >= 0 && bad_node < a.key_len.len && a.key_len[bad_node] > 0 {
+        let _ = w.write_str(" at key_path=")
+        a11y::write_key_path(mut w, a, bad_node)
+    } else if header.overflow_nodes > 0 {
+        let _ = w.write_str(" dropped_nodes=")
+        let _ = w.write_i64(header.overflow_nodes)
+    }
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(""),
+    }
+}
+
+pub fn write_snapshot_json(mut w: fmt::Writer, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, focused_node: i64) {
+    let inv_err = test_host::validate_invariants(header)
+    let err_node = invariant_error_node(header, a)
+    let _ = w.write_str("{\"frame_no\":")
+    let _ = w.write_i64(header.frame_no)
+    let _ = w.write_str(",\"frame_kind\":")
+    write_json_str(mut w, engine::frame_kind_name(header.frame_kind))
+    let _ = w.write_str(",\"viewport\":{\"w\":")
+    let _ = w.write_i64(q64_to_pt(header.viewport_w_q64))
+    let _ = w.write_str(",\"h\":")
+    let _ = w.write_i64(q64_to_pt(header.viewport_h_q64))
+    let _ = w.write_str(",\"scale_q64\":")
+    let _ = w.write_i64(header.scale_q64)
+    let _ = w.write_str("},\"focused_key_path\":")
+    if focused_node >= 0 && focused_node < header.node_count {
+        write_json_key_path(mut w, a, focused_node)
+    } else {
+        let _ = w.write_str("null")
+    }
+    let _ = w.write_str(",\"node_count\":")
+    let _ = w.write_i64(header.node_count)
+    let _ = w.write_str(",\"draw_cmd_count\":")
+    let _ = w.write_i64(header.draw_cmd_count)
+    let _ = w.write_str(",\"invariants\":{\"ok\":")
+    if inv_err == test_host::ERR_OK {
+        let _ = w.write_str("true")
+    } else {
+        let _ = w.write_str("false")
+    }
+    let _ = w.write_str(",\"error\":")
+    write_json_str(mut w, invariant_error_code(inv_err))
+    let _ = w.write_str(",\"error_key_path\":")
+    if err_node >= 0 {
+        write_json_key_path(mut w, a, err_node)
+    } else {
+        let _ = w.write_str("\"\"")
+    }
+    let _ = w.write_str(",\"duplicate_key_node\":")
+    let _ = w.write_i64(header.duplicate_key_node)
+    let _ = w.write_str(",\"unclosed_containers\":")
+    let _ = w.write_i64(header.unclosed_containers)
+    let _ = w.write_str(",\"unlabelled_interactive\":")
+    let _ = w.write_i64(header.unlabelled_interactive)
+    let _ = w.write_str(",\"overflow_nodes\":")
+    let _ = w.write_i64(header.overflow_nodes)
+    let _ = w.write_str(",\"overflow_cmds\":")
+    let _ = w.write_i64(header.overflow_cmds)
+    let _ = w.write_str(",\"overflow_text\":")
+    let _ = w.write_i64(header.overflow_text)
+    let _ = w.write_str("},\"nodes\":[")
+    let n = header.node_count
+    for i in 0..n {
+        if i > 0 {
+            let _ = w.write_byte(44)
+        }
+        let role_v = frame::get_i64(a.role, i)
+        let inter = frame::get_i64(a.interactive, i) != 0
+        let focusable = frame::get_i64(a.focusable, i) != 0
+        let focused = i == focused_node
+        let checked_v = frame::get_i64_or(a.checked, i, -1)
+        let _ = w.write_str("{\"index\":")
+        let _ = w.write_i64(i)
+        let _ = w.write_str(",\"parent\":")
+        let _ = w.write_i64(frame::get_i64_or(cols.parent, i, frame::NO_NODE))
+        let _ = w.write_str(",\"key_path\":")
+        write_json_key_path(mut w, a, i)
+        let _ = w.write_str(",\"role\":")
+        write_json_str(mut w, a11y::role_name(role_v))
+        let _ = w.write_str(",\"name\":")
+        write_json_name(mut w, a, i)
+        let _ = w.write_str(",\"interactive\":")
+        if inter {
+            let _ = w.write_str("true")
+        } else {
+            let _ = w.write_str("false")
+        }
+        let _ = w.write_str(",\"focusable\":")
+        if focusable {
+            let _ = w.write_str("true")
+        } else {
+            let _ = w.write_str("false")
+        }
+        let _ = w.write_str(",\"focused\":")
+        if focused {
+            let _ = w.write_str("true")
+        } else {
+            let _ = w.write_str("false")
+        }
+        let _ = w.write_str(",\"checked\":")
+        if checked_v == 1 {
+            let _ = w.write_str("true")
+        } else if checked_v == 0 {
+            let _ = w.write_str("false")
+        } else {
+            let _ = w.write_str("null")
+        }
+        let _ = w.write_str(",\"rect\":")
+        write_json_rect(mut w, frame::get_i64(cols.out_x, i), frame::get_i64(cols.out_y, i), frame::get_i64(cols.out_w, i), frame::get_i64(cols.out_h, i))
+        let _ = w.write_str(",\"msg_idx\":")
+        let _ = w.write_i64(frame::get_i64_or(cols.msg_idx, i, frame::NO_NODE))
+        let _ = w.write_str("}")
+    }
+    let _ = w.write_str("]}")
+}
+
+pub fn snapshot_json(mut p: @stack, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, focused_node: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    let cap = 2048 +% (frame::max_i64(1, header.node_count) *% 384)
+    let mut w = fmt::writer(mut p, cap)?
+    write_snapshot_json(mut w, header, cols, a, focused_node)
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok("{}"),
+    }
+}
+
+pub fn act_json(mut p: @stack, ok: bool, key_path: Str, message_name: Str, frame_kind: i64, state_summary: Str, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, focused_node: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    let cap = 2560 +% (frame::max_i64(1, header.node_count) *% 384)
+    let mut w = fmt::writer(mut p, cap)?
+    let _ = w.write_str("{\"ok\":")
+    if ok {
+        let _ = w.write_str("true")
+    } else {
+        let _ = w.write_str("false")
+    }
+    let _ = w.write_str(",\"key_path\":")
+    write_json_str(mut w, key_path)
+    let _ = w.write_str(",\"message\":")
+    write_json_str(mut w, message_name)
+    let _ = w.write_str(",\"frame_kind\":")
+    write_json_str(mut w, engine::frame_kind_name(frame_kind))
+    let _ = w.write_str(",\"state\":")
+    write_json_str(mut w, state_summary)
+    let _ = w.write_str(",\"snapshot\":")
+    write_snapshot_json(mut w, header, cols, a, focused_node)
+    let _ = w.write_str("}")
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok("{}"),
+    }
+}
+
+fn write_lint_issue(mut w: fmt::Writer, first: bool, code: Str, severity: Str, a: a11y::A11yCols, node_idx: i64, message: Str, x_q64: i64, y_q64: i64, w_q64: i64, h_q64: i64) {
+    if !first {
+        let _ = w.write_byte(44)
+    }
+    let _ = w.write_str("{\"code\":")
+    write_json_str(mut w, code)
+    let _ = w.write_str(",\"severity\":")
+    write_json_str(mut w, severity)
+    let _ = w.write_str(",\"key_path\":")
+    write_json_key_path(mut w, a, node_idx)
+    let _ = w.write_str(",\"message\":")
+    write_json_str(mut w, message)
+    let _ = w.write_str(",\"rect\":")
+    write_json_rect(mut w, x_q64, y_q64, w_q64, h_q64)
+    let _ = w.write_str("}")
+}
+
+// Runs the pure-Trout UI linter:
+// - `UI_OVERFLOW`: buffer/node overflow or element extending past viewport/non-clipping parent
+// - `UI_CLIPPED_TEXT`: text measured wider/taller than its box or clipped horizontally
+// - `UI_SMALL_TARGET`: interactive control smaller than 24x24 pt
+// - `UI_LOW_CONTRAST`: text contrast ratio < 4.5:1 against effective ancestor background
+// - `UI_DUPLICATE_KEY` / `UI_UNCLOSED_CONTAINER` / `UI_UNLABELLED_INTERACTIVE`
+pub fn lint_tree(mut p: @stack, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols) -> Result[(LintCounts, Str @p), PoolFull] ! Alloc(p) {
+    let cap = 2048 +% (frame::max_i64(1, header.node_count) *% 384)
+    let mut w = fmt::writer(mut p, cap)?
+    let mut issues_w = fmt::writer(mut p, cap)?
+    let mut counts = LintCounts { total: 0, overflow: 0, clipped_text: 0, small_target: 0, low_contrast: 0, invariant: 0 }
+    if header.duplicate_key_node != frame::NO_NODE {
+        let idx = header.duplicate_key_node
+        write_lint_issue(mut issues_w, counts.total == 0, "UI_DUPLICATE_KEY", "error", a, idx, "duplicate sibling key detected", frame::get_i64(cols.out_x, idx), frame::get_i64(cols.out_y, idx), frame::get_i64(cols.out_w, idx), frame::get_i64(cols.out_h, idx))
+        counts.total = counts.total +% 1
+        counts.invariant = counts.invariant +% 1
+    }
+    if header.unclosed_containers > 0 {
+        let idx = a.unclosed_node
+        write_lint_issue(mut issues_w, counts.total == 0, "UI_UNCLOSED_CONTAINER", "error", a, idx, "container was not closed with v.end(...)", frame::get_i64(cols.out_x, idx), frame::get_i64(cols.out_y, idx), frame::get_i64(cols.out_w, idx), frame::get_i64(cols.out_h, idx))
+        counts.total = counts.total +% 1
+        counts.invariant = counts.invariant +% 1
+    }
+    if header.unlabelled_interactive > 0 {
+        let idx = a.unlabelled_node
+        write_lint_issue(mut issues_w, counts.total == 0, "UI_UNLABELLED_INTERACTIVE", "error", a, idx, "interactive control requires non-empty key and accessibility name", frame::get_i64(cols.out_x, idx), frame::get_i64(cols.out_y, idx), frame::get_i64(cols.out_w, idx), frame::get_i64(cols.out_h, idx))
+        counts.total = counts.total +% 1
+        counts.invariant = counts.invariant +% 1
+    }
+    if header.overflow_nodes > 0 || header.overflow_cmds > 0 || header.overflow_text > 0 {
+        write_lint_issue(mut issues_w, counts.total == 0, "UI_OVERFLOW", "error", a, 0, "frame column, draw command, or text buffer capacity overflowed", 0, 0, header.viewport_w_q64, header.viewport_h_q64)
+        counts.total = counts.total +% 1
+        counts.overflow = counts.overflow +% 1
+    }
+    let n = header.node_count
+    for i in 0..n {
+        let x = frame::get_i64(cols.out_x, i)
+        let y = frame::get_i64(cols.out_y, i)
+        let bw = frame::get_i64(cols.out_w, i)
+        let bh = frame::get_i64(cols.out_h, i)
+        let clipped_anc = has_clipping_ancestor(cols, i)
+        let p_idx = frame::get_i64_or(cols.parent, i, frame::NO_NODE)
+        // 1. Overflow check (viewport or non-clipping parent)
+        if !clipped_anc {
+            let mut is_ov = x < 0 || y < 0 || (x +% bw) > header.viewport_w_q64 || (y +% bh) > header.viewport_h_q64
+            if !is_ov && p_idx >= 0 && p_idx < i {
+                let px = frame::get_i64(cols.out_x, p_idx)
+                let py = frame::get_i64(cols.out_y, p_idx)
+                let pw = frame::get_i64(cols.out_w, p_idx)
+                let ph = frame::get_i64(cols.out_h, p_idx)
+                if x < px || y < py || (x +% bw) > (px +% pw) || (y +% bh) > (py +% ph) {
+                    is_ov = true
+                }
+            }
+            if is_ov {
+                write_lint_issue(mut issues_w, counts.total == 0, "UI_OVERFLOW", "error", a, i, "node bounds extend outside its parent or viewport", x, y, bw, bh)
+                counts.total = counts.total +% 1
+                counts.overflow = counts.overflow +% 1
+            }
+        }
+        // 2. Clipped text check
+        if frame::get_i64(cols.kind, i) == frame::KIND_TEXT && frame::get_i64(cols.aux1, i) > 0 {
+            let tw = frame::get_i64(cols.text_w, i)
+            let th = frame::get_i64(cols.text_h, i)
+            if (tw > 0 && tw > bw) || (th > 0 && th > bh) {
+                write_lint_issue(mut issues_w, counts.total == 0, "UI_CLIPPED_TEXT", "warning", a, i, "measured text dimensions exceed laid-out node bounds", x, y, bw, bh)
+                counts.total = counts.total +% 1
+                counts.clipped_text = counts.clipped_text +% 1
+            }
+            // 4. Low contrast check on text nodes (WCAG 2.1 AA >= 4.5:1)
+            let fg = frame::get_i64(cols.fg_rgba, i)
+            let bg = effective_bg_rgba(cols, i)
+            let ratio = contrast_ratio_x100(fg, bg)
+            if ratio < MIN_CONTRAST_X100 {
+                write_lint_issue(mut issues_w, counts.total == 0, "UI_LOW_CONTRAST", "warning", a, i, "text contrast ratio is below WCAG AA 4.5:1 threshold", x, y, bw, bh)
+                counts.total = counts.total +% 1
+                counts.low_contrast = counts.low_contrast +% 1
+            }
+        }
+        if a11y::is_interactive_node(a, i) {
+            if bw < MIN_TARGET_Q64 || bh < MIN_TARGET_Q64 {
+                write_lint_issue(mut issues_w, counts.total == 0, "UI_SMALL_TARGET", "warning", a, i, "interactive target is smaller than 24x24pt minimum", x, y, bw, bh)
+                counts.total = counts.total +% 1
+                counts.small_target = counts.small_target +% 1
+            }
+        }
+    }
+    let issues_s = match issues_w.into_str() {
+        Ok(s) => s,
+        Err(_) => "",
+    }
+    let _ = w.write_str("{\"ok\":")
+    if counts.total == 0 {
+        let _ = w.write_str("true")
+    } else {
+        let _ = w.write_str("false")
+    }
+    let _ = w.write_str(",\"issue_count\":")
+    let _ = w.write_i64(counts.total)
+    let _ = w.write_str(",\"counts\":{\"overflow\":")
+    let _ = w.write_i64(counts.overflow)
+    let _ = w.write_str(",\"clipped_text\":")
+    let _ = w.write_i64(counts.clipped_text)
+    let _ = w.write_str(",\"small_target\":")
+    let _ = w.write_i64(counts.small_target)
+    let _ = w.write_str(",\"low_contrast\":")
+    let _ = w.write_i64(counts.low_contrast)
+    let _ = w.write_str(",\"invariant\":")
+    let _ = w.write_i64(counts.invariant)
+    let _ = w.write_str("},\"issues\":[")
+    let _ = w.write_str(issues_s)
+    let _ = w.write_str("]}")
+    let json = match w.into_str() {
+        Ok(s) => s,
+        Err(_) => "{}",
+    }
+    Ok((counts, json))
+}
+
+// Parses a non-negative integer decimal string, returning `fallback` on invalid input.
+pub fn parse_pos_i64(s: Str, fallback: i64) -> i64 {
+    if s.len <= 0 || s.len > 12 {
+        return fallback
+    }
+    let mut acc: i64 = 0
+    for i in 0..s.len {
+        let b = core::octet(s, i) as i64
+        if b < 48 || b > 57 {
+            return fallback
+        }
+        acc = (acc *% 10) +% (b -% 48)
+    }
+    if acc <= 0 {
+        fallback
+    } else {
+        acc
+    }
+}
+
+// Parses `"WxH"` (e.g. `"640x360"`) into `(w_pt, h_pt)`.
+pub fn parse_viewport_pt(s: Str, def_w: i64, def_h: i64) -> (i64, i64) {
+    let mut split: i64 = -1
+    for i in 0..s.len {
+        let b = core::octet(s, i) as i64
+        if b == 120 || b == 88 {
+            split = i
+            break
+        }
+    }
+    if split <= 0 || split >= s.len -% 1 {
+        return (def_w, def_h)
+    }
+    let w_part = match core::view(s, 0, split) {
+        Some(v) => v,
+        None => return (def_w, def_h),
+    }
+    let h_part = match core::view(s, split +% 1, s.len) {
+        Some(v) => v,
+        None => return (def_w, def_h),
+    }
+    (parse_pos_i64(w_part, def_w), parse_pos_i64(h_part, def_h))
+}

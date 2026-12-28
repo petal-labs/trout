@@ -1,0 +1,473 @@
+// Pure, zero-effect Phase 2 frame engine:
+// - Four frame kinds (`Idle` = 0 fps, `Paint`, `Relayout`, `Rebuild`)
+// - Clip-aware, z-ordered hit testing
+// - Keyboard and focus traversal with stable 64-bit key_id persistence across rebuilds
+// - Simulated-time tick scheduling proving 0 frames/sec when idle
+use frame
+
+use draw
+
+use a11y
+
+use test_host
+
+// Logical key codes handled by the frame engine.
+pub const KEY_NONE: i64 = 0
+
+pub const KEY_TAB: i64 = 1
+
+pub const KEY_ENTER: i64 = 2
+
+pub const KEY_SPACE: i64 = 3
+
+pub const KEY_ESCAPE: i64 = 4
+
+pub const KEY_UP: i64 = 5
+
+pub const KEY_DOWN: i64 = 6
+
+pub const KEY_LEFT: i64 = 7
+
+pub const KEY_RIGHT: i64 = 8
+
+pub const KEY_HOME: i64 = 9
+
+pub const KEY_END: i64 = 10
+
+pub struct EventResult {
+    pub activated_node: i64,
+    pub msg_idx: i64,
+    pub frame_kind: i64,
+    pub handled: bool,
+}
+
+pub struct Engine {
+    pub pending_kind: i64,
+    pub last_executed_kind: i64,
+    pub sim_time_ms: i64,
+    pub idle_ticks: i64,
+    pub frames_rendered: i64,
+    pub paint_frames: i64,
+    pub relayout_frames: i64,
+    pub rebuild_frames: i64,
+    pub focused_node: i64,
+    pub focused_key: i64,
+    pub hovered_node: i64,
+    pub pressed_node: i64,
+    pub viewport_w_q64: i64,
+    pub viewport_h_q64: i64,
+    pub scale_q64: i64,
+}
+
+pub fn frame_kind_name(kind: i64) -> Str {
+    if kind == frame::FRAME_PAINT {
+        "paint"
+    } else if kind == frame::FRAME_RELAYOUT {
+        "relayout"
+    } else if kind == frame::FRAME_REBUILD {
+        "rebuild"
+    } else {
+        "idle"
+    }
+}
+
+pub fn new_engine(viewport_w_q64: i64, viewport_h_q64: i64, scale_q64: i64) -> Engine {
+    let sc = if scale_q64 > 0 {
+        scale_q64
+    } else {
+        frame::Q64
+    }
+    Engine { pending_kind: frame::FRAME_REBUILD, last_executed_kind: frame::FRAME_IDLE, sim_time_ms: 0, idle_ticks: 0, frames_rendered: 0, paint_frames: 0, relayout_frames: 0, rebuild_frames: 0, focused_node: frame::NO_NODE, focused_key: 0, hovered_node: frame::NO_NODE, pressed_node: frame::NO_NODE, viewport_w_q64: viewport_w_q64, viewport_h_q64: viewport_h_q64, scale_q64: sc }
+}
+
+fn no_event(pending: i64, handled: bool) -> EventResult {
+    EventResult { activated_node: frame::NO_NODE, msg_idx: frame::NO_NODE, frame_kind: pending, handled: handled }
+}
+
+// Clip-aware point-in-node check against laid-out bounds and ancestor clip rectangle.
+pub fn point_in_node(header: frame::FrameHeader, cols: frame::FrameCols, idx: i64, x_q64: i64, y_q64: i64) -> bool {
+    if idx < 0 || idx >= header.node_count {
+        return false
+    }
+    let nx = frame::get_i64(cols.out_x, idx)
+    let ny = frame::get_i64(cols.out_y, idx)
+    let nw = frame::get_i64(cols.out_w, idx)
+    let nh = frame::get_i64(cols.out_h, idx)
+    if nw <= 0 || nh <= 0 {
+        return false
+    }
+    if x_q64 < nx || x_q64 >= nx +% nw || y_q64 < ny || y_q64 >= ny +% nh {
+        return false
+    }
+    let p = frame::get_i64(cols.parent, idx)
+    let cx0 = if idx > 0 && p >= 0 && p < idx {
+        frame::get_i64(cols.clip_x0, p)
+    } else {
+        0
+    }
+    let cy0 = if idx > 0 && p >= 0 && p < idx {
+        frame::get_i64(cols.clip_y0, p)
+    } else {
+        0
+    }
+    let cx1 = if idx > 0 && p >= 0 && p < idx {
+        frame::get_i64(cols.clip_x1, p)
+    } else {
+        header.viewport_w_q64
+    }
+    let cy1 = if idx > 0 && p >= 0 && p < idx {
+        frame::get_i64(cols.clip_y1, p)
+    } else {
+        header.viewport_h_q64
+    }
+    x_q64 >= cx0 && x_q64 < cx1 && y_q64 >= cy0 && y_q64 < cy1
+}
+
+// Z-ordered, clip-aware hit test returning the topmost interactive node at `(x_q64, y_q64)`.
+pub fn hit_test(header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, x_q64: i64, y_q64: i64) -> i64 {
+    let n = header.node_count
+    if n <= 0 {
+        return frame::NO_NODE
+    }
+    for rev in 0..n {
+        let i = n -% 1 -% rev
+        if a11y::is_interactive_node(a, i) && point_in_node(header, cols, i, x_q64, y_q64) {
+            return i
+        }
+    }
+    frame::NO_NODE
+}
+
+// Z-ordered, clip-aware hit test returning the topmost node of any kind at `(x_q64, y_q64)`.
+pub fn hit_test_any(header: frame::FrameHeader, cols: frame::FrameCols, x_q64: i64, y_q64: i64) -> i64 {
+    let n = header.node_count
+    if n <= 0 {
+        return frame::NO_NODE
+    }
+    for rev in 0..n {
+        let i = n -% 1 -% rev
+        if point_in_node(header, cols, i, x_q64, y_q64) {
+            return i
+        }
+    }
+    frame::NO_NODE
+}
+
+pub fn focus_first(header: frame::FrameHeader, a: a11y::A11yCols) -> i64 {
+    let n = header.node_count
+    if n <= 0 {
+        return frame::NO_NODE
+    }
+    for i in 0..n {
+        if a11y::is_focusable_node(a, i) {
+            return i
+        }
+    }
+    frame::NO_NODE
+}
+
+pub fn focus_last(header: frame::FrameHeader, a: a11y::A11yCols) -> i64 {
+    let n = header.node_count
+    if n <= 0 {
+        return frame::NO_NODE
+    }
+    for rev in 0..n {
+        let i = n -% 1 -% rev
+        if a11y::is_focusable_node(a, i) {
+            return i
+        }
+    }
+    frame::NO_NODE
+}
+
+pub fn focus_next(header: frame::FrameHeader, a: a11y::A11yCols, current: i64) -> i64 {
+    let n = header.node_count
+    if n <= 0 {
+        return frame::NO_NODE
+    }
+    if current < 0 || current >= n {
+        return focus_first(header, a)
+    }
+    let start = current +% 1
+    for i in start..n {
+        if a11y::is_focusable_node(a, i) {
+            return i
+        }
+    }
+    for i in 0..start {
+        if a11y::is_focusable_node(a, i) {
+            return i
+        }
+    }
+    frame::NO_NODE
+}
+
+pub fn focus_prev(header: frame::FrameHeader, a: a11y::A11yCols, current: i64) -> i64 {
+    let n = header.node_count
+    if n <= 0 {
+        return frame::NO_NODE
+    }
+    if current < 0 || current >= n {
+        return focus_last(header, a)
+    }
+    for rev in 0..current {
+        let i = current -% 1 -% rev
+        if a11y::is_focusable_node(a, i) {
+            return i
+        }
+    }
+    let tail = n -% current
+    for rev in 0..tail {
+        let i = n -% 1 -% rev
+        if a11y::is_focusable_node(a, i) {
+            return i
+        }
+    }
+    frame::NO_NODE
+}
+
+impl Engine {
+    pub fn promote(mut self, kind: i64) {
+        if kind > self.pending_kind {
+            self.pending_kind = kind
+        }
+    }
+
+    pub fn mark_paint(mut self) {
+        self.promote(frame::FRAME_PAINT)
+    }
+
+    pub fn mark_relayout(mut self) {
+        self.promote(frame::FRAME_RELAYOUT)
+    }
+
+    pub fn mark_rebuild(mut self) {
+        self.promote(frame::FRAME_REBUILD)
+    }
+
+    pub fn needs_rebuild(self) -> bool {
+        self.pending_kind >= frame::FRAME_REBUILD
+    }
+
+    pub fn set_focus(mut self, cols: frame::FrameCols, a: a11y::A11yCols, node_idx: i64) -> bool {
+        if node_idx < 0 || !a11y::is_focusable_node(a, node_idx) {
+            if self.focused_node != frame::NO_NODE || self.focused_key != 0 {
+                self.focused_node = frame::NO_NODE
+                self.focused_key = 0
+                self.mark_paint()
+                return true
+            }
+            return false
+        }
+        let kid = frame::get_i64(cols.key_id, node_idx)
+        if self.focused_node != node_idx || self.focused_key != kid {
+            self.focused_node = node_idx
+            self.focused_key = kid
+            self.mark_paint()
+            return true
+        }
+        false
+    }
+
+    pub fn focus_by_key_path(mut self, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, key_path: Str) -> bool {
+        let idx = a11y::find_by_key_path(header.node_count, a, key_path)
+        if idx < 0 || !a11y::is_focusable_node(a, idx) {
+            return false
+        }
+        let _ = self.set_focus(cols, a, idx)
+        true
+    }
+
+    // Re-binds `focused_node` after a `Rebuild` frame using the stable 64-bit `focused_key`.
+    pub fn sync_focus_after_rebuild(mut self, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols) {
+        if self.focused_key == 0 {
+            self.focused_node = frame::NO_NODE
+            return
+        }
+        let n = header.node_count
+        for i in 0..n {
+            if frame::get_i64(cols.key_id, i) == self.focused_key && a11y::is_focusable_node(a, i) {
+                self.focused_node = i
+                return
+            }
+        }
+        self.focused_node = frame::NO_NODE
+        self.focused_key = 0
+    }
+
+    pub fn handle_resize(mut self, w_q64: i64, h_q64: i64, scale_q64: i64) -> bool {
+        let sc = if scale_q64 > 0 {
+            scale_q64
+        } else {
+            self.scale_q64
+        }
+        if w_q64 == self.viewport_w_q64 && h_q64 == self.viewport_h_q64 && sc == self.scale_q64 {
+            return false
+        }
+        self.viewport_w_q64 = w_q64
+        self.viewport_h_q64 = h_q64
+        self.scale_q64 = sc
+        self.mark_relayout()
+        true
+    }
+
+    pub fn handle_pointer(mut self, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, x_q64: i64, y_q64: i64, phase: i64) -> EventResult {
+        let hit = hit_test(header, cols, a, x_q64, y_q64)
+        if phase == frame::POINTER_MOVE {
+            if hit != self.hovered_node {
+                self.hovered_node = hit
+                self.mark_paint()
+                return no_event(self.pending_kind, true)
+            }
+            return no_event(self.pending_kind, false)
+        }
+        if phase == frame::POINTER_DOWN {
+            self.hovered_node = hit
+            self.pressed_node = hit
+            if hit >= 0 && a11y::is_focusable_node(a, hit) {
+                let _ = self.set_focus(cols, a, hit)
+            }
+            if hit >= 0 {
+                self.mark_paint()
+                return no_event(self.pending_kind, true)
+            }
+            return no_event(self.pending_kind, false)
+        }
+        if phase == frame::POINTER_UP {
+            let was_pressed = self.pressed_node
+            self.pressed_node = frame::NO_NODE
+            self.hovered_node = hit
+            if was_pressed >= 0 && hit == was_pressed && a11y::is_interactive_node(a, hit) {
+                let midx = frame::get_i64(cols.msg_idx, hit)
+                self.mark_rebuild()
+                return EventResult { activated_node: hit, msg_idx: midx, frame_kind: self.pending_kind, handled: true }
+            }
+            if was_pressed >= 0 {
+                self.mark_paint()
+                return no_event(self.pending_kind, true)
+            }
+            return no_event(self.pending_kind, false)
+        }
+        if phase == frame::POINTER_CANCEL {
+            if self.pressed_node != frame::NO_NODE {
+                self.pressed_node = frame::NO_NODE
+                self.mark_paint()
+                return no_event(self.pending_kind, true)
+            }
+            return no_event(self.pending_kind, false)
+        }
+        no_event(self.pending_kind, false)
+    }
+
+    pub fn handle_key(mut self, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, key_code: i64, shift: bool) -> EventResult {
+        if key_code == KEY_TAB {
+            let next = if shift {
+                focus_prev(header, a, self.focused_node)
+            } else {
+                focus_next(header, a, self.focused_node)
+            }
+            let changed = self.set_focus(cols, a, next)
+            return no_event(self.pending_kind, changed)
+        }
+        if key_code == KEY_DOWN || key_code == KEY_RIGHT {
+            let next = focus_next(header, a, self.focused_node)
+            let changed = self.set_focus(cols, a, next)
+            return no_event(self.pending_kind, changed)
+        }
+        if key_code == KEY_UP || key_code == KEY_LEFT {
+            let prev = focus_prev(header, a, self.focused_node)
+            let changed = self.set_focus(cols, a, prev)
+            return no_event(self.pending_kind, changed)
+        }
+        if key_code == KEY_HOME {
+            let first = focus_first(header, a)
+            let changed = self.set_focus(cols, a, first)
+            return no_event(self.pending_kind, changed)
+        }
+        if key_code == KEY_END {
+            let last = focus_last(header, a)
+            let changed = self.set_focus(cols, a, last)
+            return no_event(self.pending_kind, changed)
+        }
+        if key_code == KEY_ESCAPE {
+            let changed = self.set_focus(cols, a, frame::NO_NODE)
+            return no_event(self.pending_kind, changed)
+        }
+        if key_code == KEY_ENTER || key_code == KEY_SPACE {
+            let f = self.focused_node
+            if f >= 0 && f < header.node_count && a11y::is_interactive_node(a, f) {
+                let midx = frame::get_i64(cols.msg_idx, f)
+                self.mark_rebuild()
+                return EventResult { activated_node: f, msg_idx: midx, frame_kind: self.pending_kind, handled: true }
+            }
+            return no_event(self.pending_kind, false)
+        }
+        no_event(self.pending_kind, false)
+    }
+
+    // Programmatically activates an interactive node by key path (backing `trout ui act <key-path>`).
+    pub fn act_on_key_path(mut self, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, key_path: Str) -> EventResult {
+        let idx = a11y::find_by_key_path(header.node_count, a, key_path)
+        if idx < 0 || !a11y::is_interactive_node(a, idx) {
+            return no_event(self.pending_kind, false)
+        }
+        let _ = self.set_focus(cols, a, idx)
+        let midx = frame::get_i64(cols.msg_idx, idx)
+        self.mark_rebuild()
+        EventResult { activated_node: idx, msg_idx: midx, frame_kind: self.pending_kind, handled: true }
+    }
+
+    // Executes one engine tick at simulated delta `dt_ms`.
+    // Returns `(err_code, executed_frame_kind)`:
+    // - `FRAME_IDLE`: 0 layout/draw work, `frames_rendered` unchanged (0 fps when idle).
+    // - `FRAME_PAINT`: re-emits draw commands only (skips layout).
+    // - `FRAME_RELAYOUT` / `FRAME_REBUILD`: runs full layout + NeedsText + draw.
+    pub fn step(mut self, dt_ms: i64, mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> (i64, i64) {
+        if dt_ms > 0 {
+            self.sim_time_ms = self.sim_time_ms +% dt_ms
+        }
+        if header.lifecycle_event == frame::LIFECYCLE_SUSPEND {
+            self.idle_ticks = self.idle_ticks +% 1
+            self.last_executed_kind = frame::FRAME_IDLE
+            header.frame_kind = frame::FRAME_IDLE
+            header.step_status = frame::STEP_DONE
+            return (test_host::ERR_OK, frame::FRAME_IDLE)
+        }
+        let mut eff = self.pending_kind
+        if header.lifecycle_event == frame::LIFECYCLE_RESIZE && eff < frame::FRAME_RELAYOUT {
+            eff = frame::FRAME_RELAYOUT
+        } else if (header.lifecycle_event == frame::LIFECYCLE_SURFACE_LOST || header.lifecycle_event == frame::LIFECYCLE_RESUME) && eff < frame::FRAME_PAINT {
+            eff = frame::FRAME_PAINT
+        }
+        header.viewport_w_q64 = self.viewport_w_q64
+        header.viewport_h_q64 = self.viewport_h_q64
+        header.scale_q64 = self.scale_q64
+        header.frame_kind = eff
+        if eff == frame::FRAME_IDLE {
+            self.idle_ticks = self.idle_ticks +% 1
+            self.last_executed_kind = frame::FRAME_IDLE
+            header.step_status = frame::STEP_DONE
+            return (test_host::ERR_OK, frame::FRAME_IDLE)
+        }
+        if eff == frame::FRAME_PAINT {
+            let _ = draw::run_draw(mut header, mut cols)
+            header.frame_no = header.frame_no +% 1
+            header.step_status = frame::STEP_DONE
+            self.frames_rendered = self.frames_rendered +% 1
+            self.paint_frames = self.paint_frames +% 1
+            self.last_executed_kind = frame::FRAME_PAINT
+            self.pending_kind = frame::FRAME_IDLE
+            return (test_host::validate_invariants(header), frame::FRAME_PAINT)
+        }
+        let (err, _rounds) = test_host::drive_frame(mut header, mut cols)
+        self.frames_rendered = self.frames_rendered +% 1
+        if eff == frame::FRAME_RELAYOUT {
+            self.relayout_frames = self.relayout_frames +% 1
+        } else {
+            self.rebuild_frames = self.rebuild_frames +% 1
+        }
+        self.last_executed_kind = eff
+        self.pending_kind = frame::FRAME_IDLE
+        (err, eff)
+    }
+}

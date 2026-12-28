@@ -112,6 +112,7 @@ On a mutable local, `slot.put(value)` supplies the mutable receiver. Pass ordina
 | Read or write records | `json::Value` has typed accessors and `json::JsonWriter` writes bounded output. `encoding` handles hex, Base64/Base64url, and CSV rows. `hash` exposes checksums and digests. |
 | Build a command-line program | `cli::parse_known` parses supplied arguments, `env` reads process state, and `path` joins or normalizes slash-separated paths. Use `io` for buffered streams and `fs` for file and directory operations. |
 | Coordinate and test effects | `net` provides TCP/UDP handles and framed reads. `clock` provides checked durations and virtual sleep. Use `rand` and `testing::check_i64`, `check_pair_i64`, or `check_bytes` in seeded simulations. |
+| Build and test headless UI apps | See [Trout UI Agent Skill](UI.md) (`packages/trout-ui`, `trout ui snapshot\|act\|lint\|preview`, and federated `trout_ui_*` MCP tools). |
 
 The book includes executable examples with the constructor signatures, error handling, and pool arguments. [Standard Library by Example](../../docs/book/src/standard-library.md)
 

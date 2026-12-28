@@ -1,0 +1,307 @@
+// Pure, zero-effect accessibility tree and key-path metadata columns for `trout-ui`.
+// Stored alongside ABI v1 `FrameCols` so freestanding Wasm core layout buffers keep
+// their exact 51-slice ABI v1 layout while Phase 2+ hosts inspect key paths, roles,
+// accessibility names, focusability, checked state, and loud key-path diagnostics.
+use std::fmt
+
+use frame
+
+pub const ROLE_NONE: i64 = 0
+
+pub const ROLE_GROUP: i64 = 1
+
+pub const ROLE_LIST: i64 = 2
+
+pub const ROLE_GRID: i64 = 3
+
+pub const ROLE_TEXT: i64 = 4
+
+pub const ROLE_IMAGE: i64 = 5
+
+pub const ROLE_BUTTON: i64 = 6
+
+pub const ROLE_CHECKBOX: i64 = 7
+
+pub struct A11yCols {
+    pub role: Slice[i64],
+    pub interactive: Slice[i64],
+    pub focusable: Slice[i64],
+    pub checked: Slice[i64],
+    pub key_off: Slice[i64],
+    pub key_len: Slice[i64],
+    pub name_off: Slice[i64],
+    pub name_len: Slice[i64],
+    pub meta_bytes: Bytes,
+    pub meta_len: i64,
+    pub overflow_meta: i64,
+    pub unlabelled_node: i64,
+    pub unclosed_node: i64,
+}
+
+pub fn empty_a11y_from(cols: frame::FrameCols) -> A11yCols {
+    let empty_i64 = match core::view(cols.work0, 0, 0) {
+        Some(s) => s,
+        None => cols.work0,
+    }
+    let empty_b = match core::view(cols.text_bytes, 0, 0) {
+        Some(b) => b,
+        None => cols.text_bytes,
+    }
+    A11yCols { role: empty_i64, interactive: empty_i64, focusable: empty_i64, checked: empty_i64, key_off: empty_i64, key_len: empty_i64, name_off: empty_i64, name_len: empty_i64, meta_bytes: empty_b, meta_len: 0, overflow_meta: 0, unlabelled_node: frame::NO_NODE, unclosed_node: frame::NO_NODE }
+}
+
+pub fn alloc_a11y_cols(mut p: @stack, node_cap: i64, meta_bytes_cap: i64) -> Result[A11yCols, PoolFull] @p ! Alloc(p) {
+    let role = p.try_alloc_slice[i64](node_cap, ROLE_NONE)?
+    let interactive = p.try_alloc_slice[i64](node_cap, 0)?
+    let focusable = p.try_alloc_slice[i64](node_cap, 0)?
+    let checked = p.try_alloc_slice[i64](node_cap, -1)?
+    let key_off = p.try_alloc_slice[i64](node_cap, 0)?
+    let key_len = p.try_alloc_slice[i64](node_cap, 0)?
+    let name_off = p.try_alloc_slice[i64](node_cap, 0)?
+    let name_len = p.try_alloc_slice[i64](node_cap, 0)?
+    let meta_bytes = Bytes::try_alloc(mut p, meta_bytes_cap, 0)?
+    Ok(A11yCols { role: role.freeze(), interactive: interactive.freeze(), focusable: focusable.freeze(), checked: checked.freeze(), key_off: key_off.freeze(), key_len: key_len.freeze(), name_off: name_off.freeze(), name_len: name_len.freeze(), meta_bytes: meta_bytes, meta_len: 0, overflow_meta: 0, unlabelled_node: frame::NO_NODE, unclosed_node: frame::NO_NODE })
+}
+
+pub fn reset_a11y(mut a: A11yCols) {
+    a.meta_len = 0
+    a.overflow_meta = 0
+    a.unlabelled_node = frame::NO_NODE
+    a.unclosed_node = frame::NO_NODE
+}
+
+pub fn role_name(role: i64) -> Str {
+    if role == ROLE_GROUP {
+        "group"
+    } else if role == ROLE_LIST {
+        "list"
+    } else if role == ROLE_GRID {
+        "grid"
+    } else if role == ROLE_TEXT {
+        "text"
+    } else if role == ROLE_IMAGE {
+        "image"
+    } else if role == ROLE_BUTTON {
+        "button"
+    } else if role == ROLE_CHECKBOX {
+        "checkbox"
+    } else {
+        "none"
+    }
+}
+
+pub fn default_role_for_kind(kind_v: i64) -> i64 {
+    if kind_v == frame::KIND_SCROLL {
+        ROLE_LIST
+    } else if kind_v == frame::KIND_GRID {
+        ROLE_GRID
+    } else if kind_v == frame::KIND_TEXT {
+        ROLE_TEXT
+    } else if kind_v == frame::KIND_IMAGE {
+        ROLE_IMAGE
+    } else {
+        ROLE_GROUP
+    }
+}
+
+fn append_bytes_str(mut buf: Bytes, cursor: i64, s: Str) -> i64 {
+    if cursor < 0 || s.len < 0 || cursor > buf.len -% s.len {
+        return -1
+    }
+    for i in 0..s.len {
+        let dst = cursor +% i
+        if dst >= 0 && dst < buf.len {
+            buf[dst] = core::octet(s, i)
+        }
+    }
+    cursor +% s.len
+}
+
+fn append_bytes_slice(mut buf: Bytes, cursor: i64, src_off: i64, src_len: i64) -> i64 {
+    if src_len <= 0 {
+        return cursor
+    }
+    if cursor < 0 || src_off < 0 || src_off > buf.len -% src_len || cursor > buf.len -% src_len {
+        return -1
+    }
+    for i in 0..src_len {
+        let sidx = src_off +% i
+        let didx = cursor +% i
+        if sidx >= 0 && sidx < buf.len && didx >= 0 && didx < buf.len {
+            buf[didx] = buf[sidx]
+        }
+    }
+    cursor +% src_len
+}
+
+pub fn append_str(mut a: A11yCols, s: Str) -> (i64, i64) {
+    if a.meta_bytes.len <= 0 || s.len <= 0 {
+        return (a.meta_len, 0)
+    }
+    let start = a.meta_len
+    let mut mb = a.meta_bytes
+    let end = append_bytes_str(mut mb, start, s)
+    if end < 0 {
+        a.overflow_meta = a.overflow_meta +% 1
+        return (0, 0)
+    }
+    a.meta_len = end
+    (start, end -% start)
+}
+
+pub fn append_key_path(mut a: A11yCols, parent_idx: i64, key: Str) -> (i64, i64) {
+    if a.meta_bytes.len <= 0 {
+        return (0, 0)
+    }
+    let start = a.meta_len
+    let mut pos = start
+    if parent_idx >= 0 && parent_idx < a.key_off.len && parent_idx < a.key_len.len {
+        let poff = a.key_off[parent_idx]
+        let plen = a.key_len[parent_idx]
+        if plen > 0 {
+            let mut mb = a.meta_bytes
+            let p1 = append_bytes_slice(mut mb, pos, poff, plen)
+            if p1 < 0 || p1 >= mb.len {
+                a.overflow_meta = a.overflow_meta +% 1
+                return (0, 0)
+            }
+            mb[p1] = 47
+            pos = p1 +% 1
+        }
+    }
+    let mut mb2 = a.meta_bytes
+    let end = append_bytes_str(mut mb2, pos, key)
+    if end < 0 {
+        a.overflow_meta = a.overflow_meta +% 1
+        return (0, 0)
+    }
+    a.meta_len = end
+    (start, end -% start)
+}
+
+pub fn record_node(mut a: A11yCols, idx: i64, parent_idx: i64, key: Str, role_v: i64, name: Str, is_interactive: i64, is_focusable: i64, checked_v: i64) {
+    if idx < 0 || idx >= a.role.len {
+        return
+    }
+    let (koff, klen) = append_key_path(mut a, parent_idx, key)
+    let (noff, nlen) = append_str(mut a, name)
+    let mut r_col = a.role
+    let mut i_col = a.interactive
+    let mut f_col = a.focusable
+    let mut c_col = a.checked
+    let mut ko_col = a.key_off
+    let mut kl_col = a.key_len
+    let mut no_col = a.name_off
+    let mut nl_col = a.name_len
+    frame::set_i64(mut r_col, idx, role_v)
+    frame::set_i64(mut i_col, idx, is_interactive)
+    frame::set_i64(mut f_col, idx, is_focusable)
+    frame::set_i64(mut c_col, idx, checked_v)
+    frame::set_i64(mut ko_col, idx, koff)
+    frame::set_i64(mut kl_col, idx, klen)
+    frame::set_i64(mut no_col, idx, noff)
+    frame::set_i64(mut nl_col, idx, nlen)
+}
+
+pub fn is_interactive_node(a: A11yCols, idx: i64) -> bool {
+    frame::get_i64(a.interactive, idx) != 0
+}
+
+pub fn is_focusable_node(a: A11yCols, idx: i64) -> bool {
+    frame::get_i64(a.focusable, idx) != 0
+}
+
+pub fn eq_meta_slice(a: A11yCols, off: i64, len: i64, target: Str) -> bool {
+    if len != target.len {
+        return false
+    }
+    if len <= 0 {
+        return true
+    }
+    if off < 0 || off > a.meta_bytes.len -% len {
+        return false
+    }
+    for i in 0..len {
+        let idx = off +% i
+        if idx < 0 || idx >= a.meta_bytes.len {
+            return false
+        }
+        if a.meta_bytes[idx] != core::octet(target, i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn find_by_key_path(node_count: i64, a: A11yCols, key_path: Str) -> i64 {
+    if node_count <= 0 || key_path.len <= 0 {
+        return frame::NO_NODE
+    }
+    let lim = frame::min_i64(node_count, frame::min_i64(a.key_off.len, a.key_len.len))
+    for i in 0..lim {
+        let koff = frame::get_i64(a.key_off, i)
+        let klen = frame::get_i64(a.key_len, i)
+        if eq_meta_slice(a, koff, klen, key_path) {
+            return i
+        }
+    }
+    frame::NO_NODE
+}
+
+pub fn write_meta_slice(mut w: fmt::Writer, a: A11yCols, off: i64, len: i64) {
+    if len <= 0 || off < 0 || off > a.meta_bytes.len -% len {
+        return
+    }
+    for i in 0..len {
+        let idx = off +% i
+        if idx >= 0 && idx < a.meta_bytes.len {
+            let _ = w.write_byte(a.meta_bytes[idx])
+        }
+    }
+}
+
+pub fn write_key_path(mut w: fmt::Writer, a: A11yCols, idx: i64) {
+    if idx < 0 || idx >= a.key_off.len || idx >= a.key_len.len {
+        return
+    }
+    write_meta_slice(mut w, a, a.key_off[idx], a.key_len[idx])
+}
+
+pub fn write_name(mut w: fmt::Writer, a: A11yCols, idx: i64) {
+    if idx < 0 || idx >= a.name_off.len || idx >= a.name_len.len {
+        return
+    }
+    write_meta_slice(mut w, a, a.name_off[idx], a.name_len[idx])
+}
+
+pub fn key_path_str(mut p: @stack, a: A11yCols, idx: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    if idx < 0 || idx >= a.key_off.len || idx >= a.key_len.len {
+        return Ok("")
+    }
+    let len = a.key_len[idx]
+    if len <= 0 {
+        return Ok("")
+    }
+    let mut w = fmt::writer(mut p, len +% 16)?
+    write_key_path(mut w, a, idx)
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(""),
+    }
+}
+
+pub fn name_str(mut p: @stack, a: A11yCols, idx: i64) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    if idx < 0 || idx >= a.name_off.len || idx >= a.name_len.len {
+        return Ok("")
+    }
+    let len = a.name_len[idx]
+    if len <= 0 {
+        return Ok("")
+    }
+    let mut w = fmt::writer(mut p, len +% 16)?
+    write_name(mut w, a, idx)
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(""),
+    }
+}

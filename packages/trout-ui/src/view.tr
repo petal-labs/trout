@@ -1,13 +1,16 @@
 // Typed, zero-allocation View[Msg] builder over host-owned columnar buffers.
 // Enforces:
-// - Uniform argument order: (key, content, opts, msg)
+// - Uniform argument order everywhere: (key, [content], opts, [msg])
 // - 64-bit keyed identity mixing parent id + key
+// - Hierarchical accessibility tree metadata (key path, role, name, checked, focusable)
 // - Duplicate sibling key detection (via `prev` chain)
-// - Unclosed container and unlabelled interactive control tracking
+// - Unclosed container and unlabelled interactive control tracking (with exact node/key path)
 // - Integer message indices (`msg_idx`) in layout columns so `Slice[Option[Msg]]`
 //   stays completely outside verified layout loops
 // - Non-trapping column overflow counters
 use frame
+
+use a11y
 
 pub struct ContainerToken {
     pub node_idx: i64,
@@ -17,6 +20,7 @@ pub struct ContainerToken {
 pub struct View[Msg] {
     pub header: frame::FrameHeader,
     pub cols: frame::FrameCols,
+    pub a11y: a11y::A11yCols,
     pub msgs: Slice[Option[Msg]],
     pub msg_count: i64,
     pub open_stack: Slice[i64],
@@ -35,6 +39,14 @@ fn append_str_bytes(mut buf: Bytes, cursor: i64, s: Str) -> i64 {
         }
     }
     cursor +% s.len
+}
+
+fn append_prefixed_str_bytes(mut buf: Bytes, cursor: i64, prefix: Str, s: Str) -> i64 {
+    let p1 = append_str_bytes(mut buf, cursor, prefix)
+    if p1 < 0 {
+        return -1
+    }
+    append_str_bytes(mut buf, p1, s)
 }
 
 fn append_i64_decimal(mut buf: Bytes, cursor: i64, val: i64) -> i64 {
@@ -103,6 +115,11 @@ fn check_dup_sibling(prev_col: Slice[i64], key_col: Slice[i64], first_prev: i64,
 }
 
 pub fn new_view[Msg](header: frame::FrameHeader, cols: frame::FrameCols, msgs: Slice[Option[Msg]], open_stack: Slice[i64], last_child_stack: Slice[i64]) -> View[Msg] {
+    let empty_a = a11y::empty_a11y_from(cols)
+    new_view_with_a11y[Msg](header, cols, empty_a, msgs, open_stack, last_child_stack)
+}
+
+pub fn new_view_with_a11y[Msg](header: frame::FrameHeader, cols: frame::FrameCols, a11y_cols: a11y::A11yCols, msgs: Slice[Option[Msg]], open_stack: Slice[i64], last_child_stack: Slice[i64]) -> View[Msg] {
     let mut h = header
     h.node_count = 0
     h.text_run_count = 0
@@ -115,9 +132,11 @@ pub fn new_view[Msg](header: frame::FrameHeader, cols: frame::FrameCols, msgs: S
     h.duplicate_key_node = frame::NO_NODE
     h.unclosed_containers = 0
     h.unlabelled_interactive = 0
+    let mut a = a11y_cols
+    a11y::reset_a11y(mut a)
     let mut lcs = last_child_stack
     frame::set_i64(mut lcs, 0, frame::NO_NODE)
-    View { header: h, cols: cols, msgs: msgs, msg_count: 0, open_stack: open_stack, last_child_stack: last_child_stack, open_depth: 0 }
+    View { header: h, cols: cols, a11y: a, msgs: msgs, msg_count: 0, open_stack: open_stack, last_child_stack: last_child_stack, open_depth: 0 }
 }
 
 impl[Msg] View[Msg] {
@@ -128,6 +147,18 @@ impl[Msg] View[Msg] {
         let start = self.header.text_bytes_len
         let mut tb = self.cols.text_bytes
         let end = append_str_bytes(mut tb, start, s)
+        if end < 0 {
+            self.header.overflow_text = self.header.overflow_text +% 1
+            return (0, 0)
+        }
+        self.header.text_bytes_len = end
+        (start, end -% start)
+    }
+
+    fn alloc_prefixed_text(mut self, prefix: Str, s: Str) -> (i64, i64) {
+        let start = self.header.text_bytes_len
+        let mut tb = self.cols.text_bytes
+        let end = append_prefixed_str_bytes(mut tb, start, prefix, s)
         if end < 0 {
             self.header.overflow_text = self.header.overflow_text +% 1
             return (0, 0)
@@ -148,7 +179,7 @@ impl[Msg] View[Msg] {
         (start, end -% start)
     }
 
-    fn push_node(mut self, kind_v: i64, key: Str, opts: frame::Opts, aux0_v: i64, aux1_v: i64, msg_idx_v: i64) -> i64 {
+    fn push_node(mut self, kind_v: i64, key: Str, opts: frame::Opts, aux0_v: i64, aux1_v: i64, msg_idx_v: i64, role_v: i64, a11y_name: Str, is_interactive: i64, is_focusable: i64, checked_v: i64) -> i64 {
         let idx = self.header.node_count
         let cap = self.cols.parent.len
         if idx < 0 || idx >= cap {
@@ -240,12 +271,16 @@ impl[Msg] View[Msg] {
         frame::set_i64(mut tw_col, idx, frame::UNMEASURED)
         frame::set_i64(mut th_col, idx, frame::UNMEASURED)
         frame::set_i64(mut tmw_col, idx, frame::UNMEASURED)
+        let mut a_cols = self.a11y
+        a11y::record_node(mut a_cols, idx, parent_idx, key, role_v, a11y_name, is_interactive, is_focusable, checked_v)
+        self.a11y = a_cols
         self.header.node_count = idx +% 1
         idx
     }
 
     fn open_container(mut self, kind_v: i64, key: Str, opts: frame::Opts, aux0_v: i64, aux1_v: i64) -> ContainerToken {
-        let idx = self.push_node(kind_v, key, opts, aux0_v, aux1_v, frame::NO_NODE)
+        let role_v = a11y::default_role_for_kind(kind_v)
+        let idx = self.push_node(kind_v, key, opts, aux0_v, aux1_v, frame::NO_NODE, role_v, "", 0, 0, -1)
         let d = self.open_depth
         if d >= 0 && d < self.open_stack.len && (d +% 1) < self.last_child_stack.len {
             let mut os = self.open_stack
@@ -257,6 +292,19 @@ impl[Msg] View[Msg] {
         ContainerToken { node_idx: idx, depth: d }
     }
 
+    fn store_message(mut self, msg: Msg) -> i64 {
+        let mut midx: i64 = frame::NO_NODE
+        if self.msg_count >= 0 && self.msg_count < self.msgs.len {
+            let mut mslots = self.msgs
+            if core::set(mut mslots, self.msg_count, Some(msg)) {
+                midx = self.msg_count
+                self.msg_count = self.msg_count +% 1
+            }
+        }
+        midx
+    }
+
+    // Containers: uniform argument order (key, opts)
     pub fn row(mut self, key: Str, opts: frame::Opts) -> ContainerToken {
         self.open_container(frame::KIND_ROW, key, opts, 0, 0)
     }
@@ -289,41 +337,54 @@ impl[Msg] View[Msg] {
         }
     }
 
-    // Uniform argument order: (key, content, opts)
+    // Content leaves: uniform argument order (key, content, opts)
     pub fn text(mut self, key: Str, content: Str, opts: frame::Opts) -> i64 {
         let (off, len) = self.alloc_text(content)
-        self.push_node(frame::KIND_TEXT, key, opts, off, len, frame::NO_NODE)
+        self.push_node(frame::KIND_TEXT, key, opts, off, len, frame::NO_NODE, a11y::ROLE_TEXT, content, 0, 0, -1)
     }
 
-    pub fn text_i64(mut self, key: Str, value: i64, opts: frame::Opts) -> i64 {
-        let (off, len) = self.alloc_i64_text(value)
-        self.push_node(frame::KIND_TEXT, key, opts, off, len, frame::NO_NODE)
-    }
-
-    pub fn image(mut self, key: Str, img_id: i64, opts: frame::Opts) -> i64 {
-        self.push_node(frame::KIND_IMAGE, key, opts, img_id, opts.tint_rgba, frame::NO_NODE)
-    }
-
-    // Uniform argument order: (key, label, opts, msg)
-    pub fn button(mut self, key: Str, label: Str, opts: frame::Opts, msg: Msg) -> i64 {
-        if label.len <= 0 {
-            self.header.unlabelled_interactive = self.header.unlabelled_interactive +% 1
-        }
-        let mut midx: i64 = frame::NO_NODE
-        if self.msg_count >= 0 && self.msg_count < self.msgs.len {
-            let mut mslots = self.msgs
-            if core::set(mut mslots, self.msg_count, Some(msg)) {
-                midx = self.msg_count
-                self.msg_count = self.msg_count +% 1
+    pub fn text_i64(mut self, key: Str, content: i64, opts: frame::Opts) -> i64 {
+        let (off, len) = self.alloc_i64_text(content)
+        let idx = self.push_node(frame::KIND_TEXT, key, opts, off, len, frame::NO_NODE, a11y::ROLE_TEXT, "", 0, 0, -1)
+        if idx >= 0 && idx < self.a11y.name_off.len && self.a11y.meta_bytes.len > 0 {
+            let start = self.a11y.meta_len
+            let mut mb = self.a11y.meta_bytes
+            let end = append_i64_decimal(mut mb, start, content)
+            if end >= start {
+                let mut no_col = self.a11y.name_off
+                let mut nl_col = self.a11y.name_len
+                frame::set_i64(mut no_col, idx, start)
+                frame::set_i64(mut nl_col, idx, end -% start)
+                self.a11y.meta_len = end
+            } else {
+                self.a11y.overflow_meta = self.a11y.overflow_meta +% 1
             }
         }
-        let (off, len) = self.alloc_text(label)
+        idx
+    }
+
+    pub fn image(mut self, key: Str, content: i64, opts: frame::Opts) -> i64 {
+        self.push_node(frame::KIND_IMAGE, key, opts, content, opts.tint_rgba, frame::NO_NODE, a11y::ROLE_IMAGE, key, 0, 0, -1)
+    }
+
+    // Interactive controls: uniform argument order (key, content, opts, msg).
+    // Both `key` and accessibility label `content` are mandatory.
+    pub fn button(mut self, key: Str, content: Str, opts: frame::Opts, msg: Msg) -> i64 {
+        let bad_label = key.len <= 0 || content.len <= 0
+        let midx = self.store_message(msg)
+        let (off, len) = self.alloc_text(content)
         let btn_opts = if opts.border_w == 0 {
             opts.with_border(frame::Q64, frame::DEFAULT_BORDER_RGBA, frame::pt(4))
         } else {
             opts
         }
-        let box_idx = self.push_node(frame::KIND_BOX, key, btn_opts, off, len, midx)
+        let box_idx = self.push_node(frame::KIND_BOX, key, btn_opts, off, len, midx, a11y::ROLE_BUTTON, content, 1, 1, -1)
+        if bad_label {
+            self.header.unlabelled_interactive = self.header.unlabelled_interactive +% 1
+            if self.a11y.unlabelled_node == frame::NO_NODE {
+                self.a11y.unlabelled_node = box_idx
+            }
+        }
         let d = self.open_depth
         if d >= 0 && d < self.open_stack.len && (d +% 1) < self.last_child_stack.len {
             let mut os = self.open_stack
@@ -332,7 +393,47 @@ impl[Msg] View[Msg] {
             frame::set_i64(mut lcs, d +% 1, frame::NO_NODE)
             self.open_depth = d +% 1
             let lbl_opts = frame::default_opts().with_fg(opts.fg_rgba, opts.font_q64)
-            let _ = self.push_node(frame::KIND_TEXT, "__label", lbl_opts, off, len, frame::NO_NODE)
+            let _ = self.push_node(frame::KIND_TEXT, "__label", lbl_opts, off, len, frame::NO_NODE, a11y::ROLE_TEXT, content, 0, 0, -1)
+            self.open_depth = d
+        }
+        box_idx
+    }
+
+    pub fn checkbox(mut self, key: Str, content: Str, opts: frame::Opts, msg: Msg) -> i64 {
+        let bad_label = key.len <= 0 || content.len <= 0
+        let midx = self.store_message(msg)
+        let prefix = if opts.checked != 0 {
+            "[x] "
+        } else {
+            "[ ] "
+        }
+        let (off, len) = self.alloc_prefixed_text(prefix, content)
+        let chk_opts = if opts.border_w == 0 {
+            opts.with_border(frame::Q64, frame::DEFAULT_BORDER_RGBA, frame::pt(4))
+        } else {
+            opts
+        }
+        let checked_val = if opts.checked != 0 {
+            1
+        } else {
+            0
+        }
+        let box_idx = self.push_node(frame::KIND_BOX, key, chk_opts, off, len, midx, a11y::ROLE_CHECKBOX, content, 1, 1, checked_val)
+        if bad_label {
+            self.header.unlabelled_interactive = self.header.unlabelled_interactive +% 1
+            if self.a11y.unlabelled_node == frame::NO_NODE {
+                self.a11y.unlabelled_node = box_idx
+            }
+        }
+        let d = self.open_depth
+        if d >= 0 && d < self.open_stack.len && (d +% 1) < self.last_child_stack.len {
+            let mut os = self.open_stack
+            let mut lcs = self.last_child_stack
+            frame::set_i64(mut os, d, box_idx)
+            frame::set_i64(mut lcs, d +% 1, frame::NO_NODE)
+            self.open_depth = d +% 1
+            let lbl_opts = frame::default_opts().with_fg(opts.fg_rgba, opts.font_q64)
+            let _ = self.push_node(frame::KIND_TEXT, "__label", lbl_opts, off, len, frame::NO_NODE, a11y::ROLE_TEXT, content, 0, 0, -1)
             self.open_depth = d
         }
         box_idx
@@ -354,6 +455,11 @@ impl[Msg] View[Msg] {
 
     pub fn finish(mut self) -> frame::FrameHeader {
         self.header.unclosed_containers = self.open_depth
+        if self.open_depth > 0 {
+            self.a11y.unclosed_node = frame::get_i64(self.open_stack, self.open_depth -% 1)
+        } else {
+            self.a11y.unclosed_node = frame::NO_NODE
+        }
         self.header
     }
 }

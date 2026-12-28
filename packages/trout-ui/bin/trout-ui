@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""External `trout-ui` CLI and MCP plugin (`trout ui ...` / `trout mcp` C10 federation).
+
+Subcommands:
+  trout ui snapshot [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--json]
+  trout ui act <key-path> [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--reset] [--json]
+  trout ui lint [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--json]
+  trout ui preview [--manifest PATH] [--viewport WxH] [--cols N] [--rows N] [--color] [--actions A,B] [--session FILE]
+
+MCP plugin protocol (`trout-mcp-plugin/v1`):
+  trout-ui --trout-mcp-manifest
+  trout-ui mcp
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+if hasattr(signal, "SIGPIPE"):
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+PROTOCOL_VERSION = "trout-mcp-plugin/v1"
+MCP_PROTOCOL_VERSION = "2025-03-26"
+PLUGIN_VERSION = "0.1.0"
+
+
+def resolve_trout_bin() -> str:
+    env_bin = os.environ.get("TROUT_BIN")
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    found = shutil.which("trout")
+    if found:
+        return found
+    raise RuntimeError("could not find `trout` binary (set TROUT_BIN or add `trout` to PATH)")
+
+
+def discover_manifest(explicit: str | None) -> Path:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if p.is_dir():
+            p = p / "trout.toml"
+        if not p.is_file():
+            raise RuntimeError(f"manifest not found: {p}")
+        return p
+    cur = Path.cwd().resolve()
+    for d in [cur, *cur.parents]:
+        cand = d / "trout.toml"
+        if cand.is_file():
+            return cand
+    raise RuntimeError("could not find `trout.toml` in current directory or any parent; pass `--manifest PATH`")
+
+
+def _collect_local_source_files(manifest: Path, seen: set[Path], files: list[Path]) -> None:
+    manifest = manifest.resolve()
+    if manifest in seen or not manifest.is_file():
+        return
+    seen.add(manifest)
+    files.append(manifest)
+    pkg_dir = manifest.parent
+    src_dir = pkg_dir / "src"
+    if src_dir.is_dir():
+        for tr in sorted(src_dir.rglob("*.tr")):
+            if tr.is_file():
+                files.append(tr)
+    text = manifest.read_text(encoding="utf-8", errors="replace")
+    for m in re.finditer(r'path\s*=\s*"([^"]+)"', text):
+        dep_dir = (pkg_dir / m.group(1)).resolve()
+        dep_manifest = dep_dir / "trout.toml"
+        if dep_manifest.is_file():
+            _collect_local_source_files(dep_manifest, seen, files)
+
+
+def build_or_get_cached_app(manifest: Path) -> Path:
+    trout_bin = resolve_trout_bin()
+    h = hashlib.sha256()
+    st_bin = os.stat(trout_bin)
+    h.update(f"trout:{trout_bin}:{st_bin.st_size}:{int(st_bin.st_mtime)}".encode())
+
+    files: list[Path] = []
+    _collect_local_source_files(manifest, set(), files)
+    for f in sorted(set(files)):
+        h.update(str(f).encode())
+        h.update(b"\0")
+        h.update(f.read_bytes())
+        h.update(b"\0")
+
+    digest = h.hexdigest()[:24]
+    cache_dir = Path(tempfile.gettempdir()) / "trout-ui-bin-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = cache_dir / f"ui_app_{digest}"
+    if bin_path.is_file() and os.access(bin_path, os.X_OK):
+        return bin_path
+
+    tmp_bin = cache_dir / f"ui_app_{digest}.{os.getpid()}.tmp"
+    proc = subprocess.run(
+        [trout_bin, "build", "--bin", "-o", str(tmp_bin), str(manifest)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        if tmp_bin.exists():
+            tmp_bin.unlink(missing_ok=True)
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"failed building Trout UI app `{manifest}`:\n{detail}")
+    os.replace(tmp_bin, bin_path)
+    return bin_path
+
+
+def load_session_actions(session_file: str | None, reset: bool = False) -> list[str]:
+    if not session_file:
+        return []
+    p = Path(session_file).expanduser()
+    if reset:
+        p.unlink(missing_ok=True)
+        return []
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [str(x) for x in data if isinstance(x, str) and x]
+    except Exception:
+        return []
+    return []
+
+
+def save_session_actions(session_file: str | None, actions: list[str]) -> None:
+    if not session_file:
+        return
+    p = Path(session_file).expanduser()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(actions, indent=2) + "\n", encoding="utf-8")
+
+
+def run_app_headless(
+    manifest: Path,
+    mode: str,
+    viewport: str = "640x360",
+    actions: list[str] | None = None,
+    key_path: str = "",
+    cols: int = 64,
+    rows: int = 18,
+    color: bool = False,
+) -> tuple[int, str, str]:
+    app_bin = build_or_get_cached_app(manifest)
+    env = os.environ.copy()
+    env["TROUT_UI_MODE"] = mode
+    env["TROUT_UI_VIEWPORT"] = viewport
+    env["TROUT_UI_ACTIONS"] = ",".join(actions or [])
+    env["TROUT_UI_KEY_PATH"] = key_path
+    env["TROUT_UI_COLS"] = str(cols)
+    env["TROUT_UI_ROWS"] = str(rows)
+    env["TROUT_UI_COLOR"] = "1" if color else "0"
+    proc = subprocess.run(
+        [str(app_bin)],
+        cwd=str(manifest.parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def format_snapshot_human(doc: dict[str, Any]) -> str:
+    vp = doc.get("viewport", {})
+    lines = [
+        f"frame #{doc.get('frame_no', 0)} ({doc.get('frame_kind', 'idle')}) "
+        f"viewport={vp.get('w', 0)}x{vp.get('h', 0)} nodes={doc.get('node_count', 0)} "
+        f"focused={doc.get('focused_key_path')}"
+    ]
+    for node in doc.get("nodes", []):
+        r = node.get("rect", {})
+        role = node.get("role", "none")
+        kp = node.get("key_path", "")
+        name = node.get("name", "")
+        flags = []
+        if node.get("interactive"):
+            flags.append("interactive")
+        if node.get("focused"):
+            flags.append("focused")
+        if node.get("checked") is True:
+            flags.append("checked=true")
+        elif node.get("checked") is False:
+            flags.append("checked=false")
+        flag_s = f" [{', '.join(flags)}]" if flags else ""
+        label_s = f' "{name}"' if name else ""
+        lines.append(
+            f"  {kp} ({role}{flag_s}){label_s} @ {r.get('x', 0)},{r.get('y', 0)} {r.get('w', 0)}x{r.get('h', 0)}"
+        )
+    return "\n".join(lines)
+
+
+def format_lint_human(doc: dict[str, Any]) -> str:
+    issues = doc.get("issues", [])
+    if not issues:
+        return "trout ui lint: ok (0 issues)"
+    lines = [f"trout ui lint: {len(issues)} issue(s)"]
+    for it in issues:
+        r = it.get("rect", {})
+        lines.append(
+            f"  [{it.get('severity', 'warning')}] {it.get('code', '')} at {it.get('key_path', '')}: "
+            f"{it.get('message', '')} ({r.get('x', 0)},{r.get('y', 0)} {r.get('w', 0)}x{r.get('h', 0)})"
+        )
+    return "\n".join(lines)
+
+
+def execute_ui_command(
+    subcmd: str,
+    manifest_arg: str | None = None,
+    viewport: str = "640x360",
+    actions_list: list[str] | None = None,
+    session_file: str | None = None,
+    reset_session: bool = False,
+    key_path: str = "",
+    cols: int = 64,
+    rows: int = 18,
+    color: bool = False,
+) -> tuple[int, str, dict[str, Any] | None]:
+    manifest = discover_manifest(manifest_arg)
+    prior_actions = load_session_actions(session_file, reset=reset_session)
+    if actions_list:
+        prior_actions = [*prior_actions, *actions_list]
+
+    rc, stdout, stderr = run_app_headless(
+        manifest=manifest,
+        mode=subcmd,
+        viewport=viewport,
+        actions=prior_actions,
+        key_path=key_path,
+        cols=cols,
+        rows=rows,
+        color=color,
+    )
+    if subcmd == "preview":
+        if rc != 0 and not stdout.strip():
+            raise RuntimeError((stderr or f"app exited with status {rc}").strip())
+        return rc, stdout.rstrip("\n"), None
+
+    raw = stdout.strip()
+    if not raw:
+        raise RuntimeError(
+            f"`trout ui {subcmd}` received empty output (exit {rc}): {stderr.strip()}"
+        )
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON from app for `trout ui {subcmd}`: {exc}\noutput: {raw}") from exc
+
+    if subcmd == "act" and doc.get("ok") is True and session_file:
+        save_session_actions(session_file, [*prior_actions, key_path])
+
+    return rc, json.dumps(doc, indent=2), doc
+
+
+def mcp_tools_manifest() -> dict[str, Any]:
+    common_props = {
+        "manifest": {
+            "type": "string",
+            "description": "Path to a Trout UI app `trout.toml` manifest or project directory.",
+        },
+        "viewport": {
+            "type": "string",
+            "description": "Viewport size in points as `WxH` (default `640x360`).",
+        },
+        "actions": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Optional ordered list of prior key paths to replay deterministically before this command.",
+        },
+        "session": {
+            "type": "string",
+            "description": "Optional JSON file path to persist action history across sequential UI calls.",
+        },
+    }
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "transport": "mcp-stdio",
+        "tools": [
+            {
+                "name": "trout_ui_snapshot",
+                "description": "Inspect the laid-out Trout UI accessibility tree (key path, role, name, integer rect, focus, and invariant status) as structured JSON.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": common_props,
+                },
+            },
+            {
+                "name": "trout_ui_act",
+                "description": "Activate an interactive Trout UI control by key path (e.g. `root/header/add`), returning the dispatched message, updated state summary, frame kind, and new snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        **common_props,
+                        "key_path": {
+                            "type": "string",
+                            "description": "Slash-separated key path of the interactive node to activate (e.g. `root/header/add`).",
+                        },
+                        "reset": {
+                            "type": "boolean",
+                            "description": "Reset any persisted session action log before executing this action.",
+                        },
+                    },
+                    "required": ["key_path"],
+                },
+            },
+            {
+                "name": "trout_ui_lint",
+                "description": "Run the Trout UI linter for overflow, clipped text, small interactive targets (<24x24pt), low WCAG contrast (<4.5:1), and invariant errors with key paths.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": common_props,
+                },
+            },
+            {
+                "name": "trout_ui_preview",
+                "description": "Render a deterministic pure-Trout static ANSI box-drawing layout preview for human inspection or golden diffs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        **common_props,
+                        "cols": {
+                            "type": "integer",
+                            "description": "Terminal preview width in columns (default 64).",
+                        },
+                        "rows": {
+                            "type": "integer",
+                            "description": "Terminal preview height in rows (default 18).",
+                        },
+                        "color": {
+                            "type": "boolean",
+                            "description": "Emit 24-bit ANSI SGR foreground color escapes (default false).",
+                        },
+                    },
+                },
+            },
+        ],
+    }
+
+
+def run_mcp_server() -> int:
+    manifest_doc = mcp_tools_manifest()
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"parse error: {exc}"},
+            }
+            print(json.dumps(resp), flush=True)
+            continue
+
+        method = msg.get("method", "")
+        req_id = msg.get("id")
+
+        if method == "initialize":
+            if req_id is not None:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": MCP_PROTOCOL_VERSION,
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": {"name": "trout-ui", "version": PLUGIN_VERSION},
+                    },
+                }
+                print(json.dumps(resp), flush=True)
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            if req_id is not None:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"tools": manifest_doc["tools"]},
+                }
+                print(json.dumps(resp), flush=True)
+        elif method == "tools/call":
+            if req_id is None:
+                continue
+            params = msg.get("params") or {}
+            name = params.get("name", "")
+            args = params.get("arguments") or {}
+            tool_map = {
+                "trout_ui_snapshot": "snapshot",
+                "trout_ui_act": "act",
+                "trout_ui_lint": "lint",
+                "trout_ui_preview": "preview",
+            }
+            subcmd = tool_map.get(name)
+            if not subcmd:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"unknown trout-ui MCP tool `{name}`"},
+                }
+                print(json.dumps(resp), flush=True)
+                continue
+            try:
+                key_path = str(args.get("key_path", ""))
+                if subcmd == "act" and not key_path:
+                    raise ValueError("missing required `key_path` argument")
+                actions_arg = args.get("actions")
+                actions_list = [str(a) for a in actions_arg] if isinstance(actions_arg, list) else None
+                rc, text_out, doc = execute_ui_command(
+                    subcmd=subcmd,
+                    manifest_arg=args.get("manifest"),
+                    viewport=str(args.get("viewport", "640x360")),
+                    actions_list=actions_list,
+                    session_file=args.get("session"),
+                    reset_session=bool(args.get("reset", False)),
+                    key_path=key_path,
+                    cols=int(args.get("cols", 64)),
+                    rows=int(args.get("rows", 18)),
+                    color=bool(args.get("color", False)),
+                )
+                is_err = subcmd == "act" and isinstance(doc, dict) and not doc.get("ok", False)
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": text_out}],
+                        "isError": bool(is_err),
+                    },
+                }
+                print(json.dumps(resp), flush=True)
+            except ValueError as exc:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": str(exc)},
+                }
+                print(json.dumps(resp), flush=True)
+            except Exception as exc:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                }
+                print(json.dumps(resp), flush=True)
+        else:
+            if req_id is not None:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"unknown MCP method `{method}`"},
+                }
+                print(json.dumps(resp), flush=True)
+    return 0
+
+
+def print_usage() -> None:
+    print(
+        "trout-ui — Headless inspection, linting, action replay, and ANSI preview for Trout UI\n\n"
+        "USAGE:\n"
+        "  trout ui snapshot [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--json]\n"
+        "  trout ui act <key-path> [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--reset] [--json]\n"
+        "  trout ui lint [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--json]\n"
+        "  trout ui preview [--manifest PATH] [--viewport WxH] [--cols N] [--rows N] [--color] [--actions A,B] [--session FILE]\n"
+        "  trout-ui --trout-mcp-manifest\n"
+        "  trout-ui mcp"
+    )
+
+
+def parse_cli(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print_usage()
+        return 0
+    if argv[0] == "--trout-mcp-manifest":
+        print(json.dumps(mcp_tools_manifest()))
+        return 0
+    if argv[0] == "mcp":
+        return run_mcp_server()
+
+    subcmd = argv[0]
+    if subcmd not in ("snapshot", "act", "lint", "preview"):
+        print(f"error: unknown `trout ui` subcommand `{subcmd}`", file=sys.stderr)
+        print_usage()
+        return 1
+
+    rest = argv[1:]
+    key_path = ""
+    manifest_arg: str | None = None
+    viewport = "640x360"
+    actions_list: list[str] = []
+    session_file: str | None = None
+    reset_session = False
+    want_json = False
+    cols = 64
+    rows = 18
+    color = False
+
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--manifest":
+            i += 1
+            if i >= len(rest):
+                print("error: --manifest requires a path", file=sys.stderr)
+                return 1
+            manifest_arg = rest[i]
+        elif tok == "--viewport":
+            i += 1
+            if i >= len(rest):
+                print("error: --viewport requires WxH", file=sys.stderr)
+                return 1
+            viewport = rest[i]
+        elif tok == "--actions":
+            i += 1
+            if i >= len(rest):
+                print("error: --actions requires a comma-separated list", file=sys.stderr)
+                return 1
+            actions_list.extend([s for s in rest[i].split(",") if s])
+        elif tok == "--session":
+            i += 1
+            if i >= len(rest):
+                print("error: --session requires a file path", file=sys.stderr)
+                return 1
+            session_file = rest[i]
+        elif tok == "--cols":
+            i += 1
+            if i >= len(rest):
+                print("error: --cols requires an integer", file=sys.stderr)
+                return 1
+            cols = int(rest[i])
+        elif tok == "--rows":
+            i += 1
+            if i >= len(rest):
+                print("error: --rows requires an integer", file=sys.stderr)
+                return 1
+            rows = int(rest[i])
+        elif tok == "--color":
+            color = True
+        elif tok == "--reset":
+            reset_session = True
+        elif tok == "--json":
+            want_json = True
+        elif tok in ("-h", "--help"):
+            print_usage()
+            return 0
+        elif not tok.startswith("-") and subcmd == "act" and not key_path:
+            key_path = tok
+        else:
+            print(f"error: unexpected argument `{tok}`", file=sys.stderr)
+            return 1
+        i += 1
+
+    if subcmd == "act" and not key_path:
+        print("error: `trout ui act` requires a <key-path> argument (e.g. `root/header/add`)", file=sys.stderr)
+        return 1
+
+    try:
+        rc, json_text, doc = execute_ui_command(
+            subcmd=subcmd,
+            manifest_arg=manifest_arg,
+            viewport=viewport,
+            actions_list=actions_list,
+            session_file=session_file,
+            reset_session=reset_session,
+            key_path=key_path,
+            cols=cols,
+            rows=rows,
+            color=color,
+        )
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if subcmd == "preview":
+        print(json_text)
+        return rc
+
+    if want_json or subcmd == "act":
+        print(json_text)
+        return rc
+
+    assert doc is not None
+    if subcmd == "snapshot":
+        print(format_snapshot_human(doc))
+    elif subcmd == "lint":
+        print(format_lint_human(doc))
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(parse_cli(sys.argv[1:]))

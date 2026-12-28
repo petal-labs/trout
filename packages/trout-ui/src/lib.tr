@@ -15,6 +15,12 @@ use ansi
 
 use test_host
 
+use a11y
+
+use engine
+
+use inspect
+
 // ---------------------------------------------------------------------------
 // Tests & Golden Viewport / ANSI Preview Verification
 // ---------------------------------------------------------------------------
@@ -594,4 +600,277 @@ fn golden_layouts_and_static_ansi_previews_at_three_viewports() {
     // Color ANSI output emits ESC [38;2;... sequences
     assert(ansi3_color.len > ansi2.len)
     assert(core::octet(ansi3_color, 0) == 27 || core::octet(ansi3_color, 0) == 226)
+}
+
+@test
+fn idle_app_runs_at_zero_fps_over_simulated_time_and_honors_four_frame_kinds() {
+    pool p = StackPool::fixed(65536)
+    let cols = match test_host::alloc_frame_cols(mut p, 32, 64, 2048) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let a = match a11y::alloc_a11y_cols(mut p, 32, 2048) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](8, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let os = match p.try_alloc_slice[i64](16, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let lcs = match p.try_alloc_slice[i64](16, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut eng = engine::new_engine(frame::pt(400), frame::pt(240), frame::Q64)
+    let mut v = view::new_view_with_a11y[DemoMsg](frame::new_header(frame::pt(400), frame::pt(240)), cols, a, msgs, os, lcs)
+    let root = v.col("root", frame::default_opts().with_fill().with_pad(frame::pt(8)).with_gap(frame::pt(8)))
+    let _ = v.button("add", "Add 5", frame::default_opts().with_h(frame::pt(28)).with_pad(frame::pt(4)), Add(5))
+    v.end(root)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    // Initial frame executes Rebuild -> 1 rendered frame.
+    let (e0, k0) = eng.step(16, mut hdr, mut fc)
+    assert_eq(e0, test_host::ERR_OK)
+    assert_eq(k0, frame::FRAME_REBUILD)
+    assert_eq(eng.frames_rendered, 1)
+    assert_eq(eng.rebuild_frames, 1)
+    // Simulate 60 seconds (1000 ticks x 60ms) while idle -> strictly 0 frames rendered (0 fps)!
+    for _t in 0..1000 {
+        let (ei, ki) = eng.step(60, mut hdr, mut fc)
+        assert_eq(ei, test_host::ERR_OK)
+        assert_eq(ki, frame::FRAME_IDLE)
+    }
+    assert_eq(eng.sim_time_ms, 60016)
+    assert_eq(eng.idle_ticks, 1000)
+    assert_eq(eng.frames_rendered, 1)
+    assert_eq(hdr.frame_no, 1)
+    // Redundant resize with identical dimensions keeps engine Idle.
+    assert(!eng.handle_resize(frame::pt(400), frame::pt(240), frame::Q64))
+    assert_eq(eng.pending_kind, frame::FRAME_IDLE)
+    // Paint frame skips layout and increments paint_frames.
+    eng.mark_paint()
+    let (ep, kp) = eng.step(16, mut hdr, mut fc)
+    assert_eq(ep, test_host::ERR_OK)
+    assert_eq(kp, frame::FRAME_PAINT)
+    assert_eq(eng.paint_frames, 1)
+    assert_eq(eng.frames_rendered, 2)
+    // Actual resize triggers Relayout frame and updates root bounds.
+    assert(eng.handle_resize(frame::pt(640), frame::pt(360), frame::Q64))
+    let (er, kr) = eng.step(16, mut hdr, mut fc)
+    assert_eq(er, test_host::ERR_OK)
+    assert_eq(kr, frame::FRAME_RELAYOUT)
+    assert_eq(eng.relayout_frames, 1)
+    assert_eq(eng.frames_rendered, 3)
+    assert_eq(test_host::rect_of(fc, root.node_idx).w, frame::pt(640))
+}
+
+@test
+fn hit_testing_focus_traversal_accessibility_and_loud_key_path_errors() {
+    pool p = StackPool::fixed(131072)
+    let cols = match test_host::alloc_frame_cols(mut p, 64, 128, 4096) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let a = match a11y::alloc_a11y_cols(mut p, 64, 4096) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](16, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let os = match p.try_alloc_slice[i64](16, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let lcs = match p.try_alloc_slice[i64](16, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut eng = engine::new_engine(frame::pt(320), frame::pt(200), frame::Q64)
+    let mut v = view::new_view_with_a11y[DemoMsg](frame::new_header(frame::pt(320), frame::pt(200)), cols, a, msgs, os, lcs)
+    let root = v.col("root", frame::default_opts().with_fill().with_pad(frame::pt(8)).with_gap(frame::pt(8)))
+    let b_add = v.button("add", "Add 5", frame::default_opts().with_w(frame::pt(120)).with_h(frame::pt(28)).with_pad(frame::pt(4)), Add(5))
+    let c_done = v.checkbox("done", "Mark done", frame::default_opts().with_w(frame::pt(140)).with_h(frame::pt(28)).with_pad(frame::pt(4)).with_checked(true), Select(1))
+    // Scroll container clips offscreen button `hidden_btn` (shifted to y = 80 - 120 = -40pt)
+    let scr = v.scroll("list", frame::default_opts().with_fill_w().with_h(frame::pt(40)).with_scroll(0, frame::pt(120)))
+    let b_hidden = v.button("hidden_btn", "Offscreen", frame::default_opts().with_w(frame::pt(100)).with_h(frame::pt(28)), Reset)
+    let b_vis = v.button("vis_btn", "Visible", frame::default_opts().with_w(frame::pt(100)).with_h(frame::pt(28)), Select(2))
+    v.end(scr)
+    v.end(root)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    let ac = v.a11y
+    let (err, _) = eng.step(16, mut hdr, mut fc)
+    assert_eq(err, test_host::ERR_OK)
+    // Accessibility key-path lookup & role checks
+    assert_eq(a11y::find_by_key_path(hdr.node_count, ac, "root/add"), b_add)
+    assert_eq(a11y::find_by_key_path(hdr.node_count, ac, "root/done"), c_done)
+    assert_eq(a11y::find_by_key_path(hdr.node_count, ac, "root/list/vis_btn"), b_vis)
+    assert_eq(ac.role[b_add], a11y::ROLE_BUTTON)
+    assert_eq(ac.role[c_done], a11y::ROLE_CHECKBOX)
+    assert_eq(ac.checked[c_done], 1)
+    // Clip-aware hit testing: `b_hidden` is shifted above the scroll clip rect -> miss!
+    let rhid = test_host::rect_of(fc, b_hidden)
+    assert_eq(engine::hit_test(hdr, fc, ac, rhid.x +% frame::pt(10), rhid.y +% frame::pt(10)), frame::NO_NODE)
+    // Hit testing `b_add` -> hover promotes to Paint, click (down+up) activates Add(5) & promotes to Rebuild!
+    let radd = test_host::rect_of(fc, b_add)
+    let cx = radd.x +% frame::pt(10)
+    let cy = radd.y +% frame::pt(10)
+    assert_eq(engine::hit_test(hdr, fc, ac, cx, cy), b_add)
+    let ev_mv = eng.handle_pointer(hdr, fc, ac, cx, cy, frame::POINTER_MOVE)
+    assert(ev_mv.handled)
+    assert_eq(eng.pending_kind, frame::FRAME_PAINT)
+    let _ = eng.handle_pointer(hdr, fc, ac, cx, cy, frame::POINTER_DOWN)
+    let ev_up = eng.handle_pointer(hdr, fc, ac, cx, cy, frame::POINTER_UP)
+    assert_eq(ev_up.activated_node, b_add)
+    assert_eq(ev_up.msg_idx, 0)
+    assert_eq(eng.pending_kind, frame::FRAME_REBUILD)
+    // Keyboard focus traversal: Tab moves from b_add -> c_done -> b_hidden -> b_vis -> wraps to b_add
+    let _ = eng.handle_key(hdr, fc, ac, engine::KEY_TAB, false)
+    assert_eq(eng.focused_node, c_done)
+    let ev_act = eng.handle_key(hdr, fc, ac, engine::KEY_ENTER, false)
+    assert_eq(ev_act.activated_node, c_done)
+    assert(match v.message_at(ev_act.activated_node) {
+        Some(Select(n)) => n == 1,
+        _ => false,
+    })
+    // Shift+Tab moves focus back to b_add; sync_focus_after_rebuild preserves focus via focused_key
+    let _ = eng.handle_key(hdr, fc, ac, engine::KEY_TAB, true)
+    assert_eq(eng.focused_node, b_add)
+    let saved_key = eng.focused_key
+    eng.focused_node = frame::NO_NODE
+    eng.sync_focus_after_rebuild(hdr, fc, ac)
+    assert_eq(eng.focused_node, b_add)
+    assert_eq(eng.focused_key, saved_key)
+    // Snapshot JSON contains key paths, roles, names, and integer rects
+    let snap = match inspect::snapshot_json(mut p, hdr, fc, ac, eng.focused_node) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(snap.len > 200)
+    // Loud invariant diagnostic names exact key path on unlabelled interactive control
+    let mut vbad = view::new_view_with_a11y[DemoMsg](frame::new_header(frame::pt(200), frame::pt(100)), fc, ac, msgs, os, lcs)
+    let rb = vbad.col("root", frame::default_opts().with_fill())
+    let _ = vbad.button("nameless", "", frame::default_opts(), Reset)
+    vbad.end(rb)
+    let hbad = vbad.finish()
+    let diag = match inspect::invariant_diagnostic(mut p, hbad, vbad.a11y) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert_eq(diag, "unlabelled_interactive at key_path=root/nameless")
+}
+
+@test
+fn ui_linter_detects_overflow_clipped_text_small_target_and_low_contrast() {
+    // WCAG 2.1 contrast sanity checks
+    assert(inspect::contrast_ratio_x100(0xffffffff, 0x000000ff) >= 2090)
+    assert(inspect::contrast_ratio_x100(0xe6edf3ff, 0x0d1117ff) >= 1400)
+    assert(inspect::contrast_ratio_x100(0x30363dff, 0x0d1117ff) < 450)
+    pool p = StackPool::fixed(131072)
+    let cols = match test_host::alloc_frame_cols(mut p, 32, 64, 2048) {
+        Ok(c) => c,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let a = match a11y::alloc_a11y_cols(mut p, 32, 2048) {
+        Ok(x) => x,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let msgs = match p.try_alloc_slice[Option[DemoMsg]](8, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let os = match p.try_alloc_slice[i64](16, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let lcs = match p.try_alloc_slice[i64](16, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut v = view::new_view_with_a11y[DemoMsg](frame::new_header(frame::pt(200), frame::pt(120)), cols, a, msgs, os, lcs)
+    let root = v.col("root", frame::default_opts().with_fill().with_bg(0x0d1117ff).with_pad(frame::pt(4)).with_gap(frame::pt(4)))
+    // 1. Small target (16x16pt < 24x24pt)
+    let _ = v.button("tiny", "X", frame::default_opts().with_w(frame::pt(16)).with_h(frame::pt(16)).with_bg(0x1f6febff), Reset)
+    // 2. Clipped text (narrow fixed 24pt box for long text)
+    let _ = v.text("clipped", "This text is far too wide for 24pt", frame::default_opts().with_w(frame::pt(24)).with_h(frame::pt(16)))
+    // 3. Low contrast text (#21262d on #0d1117)
+    let _ = v.text("dim", "Hard to read", frame::default_opts().with_fg(0x21262dff, frame::pt(14)))
+    // 4. Overflow box extending past 200pt viewport width
+    let ov = v.box_node("wide", frame::default_opts().with_w(frame::pt(300)).with_h(frame::pt(20)))
+    v.end(ov)
+    v.end(root)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    let ac = v.a11y
+    let (err, _) = test_host::drive_frame(mut hdr, mut fc)
+    assert_eq(err, test_host::ERR_OK)
+    let (counts, lint_s) = match inspect::lint_tree(mut p, hdr, fc, ac) {
+        Ok(r) => r,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    assert(counts.small_target >= 1)
+    assert(counts.clipped_text >= 1)
+    assert(counts.low_contrast >= 1)
+    assert(counts.overflow >= 1)
+    assert(lint_s.len > 100)
 }
