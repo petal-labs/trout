@@ -81,12 +81,41 @@ fn main() -> ExitCode {
         "query" => cmd_query(&args[1..]),
         "lsp" => cmd_lsp(),
         "mcp" => cmd_mcp(),
-        other => {
-            eprintln!("error: unknown subcommand `{other}`");
-            print_usage();
-            ExitCode::FAILURE
-        }
+        other => cmd_external_or_unknown(other, &args[1..]),
     }
+}
+
+fn cmd_external_or_unknown(subcmd: &str, forwarded_args: &[String]) -> ExitCode {
+    if let Some(plugin_path) = trout_lsp::plugins::find_external_subcommand(subcmd) {
+        let mut cmd = Command::new(&plugin_path);
+        cmd.args(forwarded_args).env("TROUT_SUBCOMMAND", subcmd);
+        if env::var_os("TROUT_BIN").is_none()
+            && let Ok(cur) = env::current_exe()
+        {
+            cmd.env("TROUT_BIN", cur);
+        }
+        return match cmd.status() {
+            Ok(status) => match status.code() {
+                Some(0) => ExitCode::SUCCESS,
+                Some(code) => {
+                    let byte = (code & 0xff) as u8;
+                    ExitCode::from(if byte == 0 { 1 } else { byte })
+                }
+                None => ExitCode::FAILURE,
+            },
+            Err(e) => {
+                eprintln!(
+                    "error: failed to execute external subcommand `trout-{subcmd}` at `{}`: {e}",
+                    plugin_path.display()
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    eprintln!("error: unknown subcommand `{subcmd}`");
+    print_usage();
+    ExitCode::FAILURE
 }
 
 fn print_usage() {
@@ -133,7 +162,8 @@ fn print_usage() {
          \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
          \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
-         \x20 trout mcp",
+         \x20 trout mcp\n\
+         \x20 trout <subcmd> [args...]   (external `trout-<subcmd>` plugin in .trout/bin or PATH)",
         env!("CARGO_PKG_VERSION")
     );
 }

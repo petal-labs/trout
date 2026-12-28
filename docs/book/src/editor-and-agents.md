@@ -29,6 +29,8 @@ Load `skills/trout/SKILL.md` from the repository or run `trout guide agents` for
 | **Semantic Introspection (6)** | `trout_surface`, `trout_verify`, `trout_effects`, `trout_layout`, `trout_trust_audit`, `trout_definition` |
 | **Edit-Verify-Test Loop (6)** | `trout_check`, `trout_test`, `trout_run`, `trout_sim`, `trout_fmt`, `trout_spec_lock` |
 
+Installed external `trout-<subcmd>` plugins (such as `trout-ui`) that implement `--trout-mcp-manifest` (`trout-mcp-plugin/v1`) and `mcp` over stdio JSON-RPC 2.0 are automatically federated into `trout mcp` alongside the 12 built-in tools without shadowing built-in tool names. See [External subcommands and MCP plugins](../../cli.md#external-subcommands-and-mcp-plugins).
+
 ## Generating API Documentation (`trout doc`)
 
 Generate self-contained Markdown or HTML API docs including doc comments, contracts, `@stack` pools, explicit effects, and verified proof badges:

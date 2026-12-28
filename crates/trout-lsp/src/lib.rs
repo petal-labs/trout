@@ -4,6 +4,7 @@ pub mod json_rpc;
 pub mod lsp;
 mod lsp_features;
 pub mod mcp;
+pub mod plugins;
 
 pub use lsp::run_lsp;
 pub use mcp::run_mcp;

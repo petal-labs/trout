@@ -23,6 +23,7 @@ use crate::json_rpc::{
     json_bool, json_int, json_obj_get, json_str, parse_json, read_mcp_message, rpc_error,
     rpc_result, write_mcp_message,
 };
+use crate::plugins::{McpPluginRegistry, is_builtin_mcp_tool};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -41,6 +42,8 @@ use trout_syntax::{SourceFileMap, format_file, parse_source};
 use trout_verify::{VerificationSummary, verify_workspace};
 
 pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
+    let mut plugin_registry: Option<McpPluginRegistry> = None;
+
     while let Some(msg) = read_mcp_message(reader)? {
         let method = json_obj_get(&msg, "method")
             .and_then(json_str)
@@ -69,7 +72,11 @@ pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
             }
             "notifications/initialized" => {}
             "tools/list" => {
-                let tools = list_all_tools();
+                let reg = McpPluginRegistry::discover();
+                let mut tools = list_all_tools();
+                tools.extend(reg.tool_schemas());
+                plugin_registry = Some(reg);
+
                 let mut res = BTreeMap::new();
                 res.insert("tools".into(), JsonVal::Array(tools));
                 if let Some(req_id) = id {
@@ -86,21 +93,45 @@ pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                     .and_then(json_str)
                     .unwrap_or("");
                 let args = params.and_then(|p| json_obj_get(p, "arguments"));
-                match dispatch_tool(name, args) {
-                    Ok(payload) => {
-                        let mut text_block = BTreeMap::new();
-                        text_block.insert("type".into(), JsonVal::Str("text".into()));
-                        text_block.insert("text".into(), JsonVal::Str(payload.to_pretty_string()));
-                        let mut res = BTreeMap::new();
-                        res.insert(
-                            "content".into(),
-                            JsonVal::Array(vec![JsonVal::Object(text_block)]),
-                        );
-                        res.insert("isError".into(), JsonVal::Bool(false));
-                        write_mcp_message(writer, &rpc_result(req_id, JsonVal::Object(res)))?;
+
+                if is_builtin_mcp_tool(name) {
+                    match dispatch_tool(name, args) {
+                        Ok(payload) => {
+                            let mut text_block = BTreeMap::new();
+                            text_block.insert("type".into(), JsonVal::Str("text".into()));
+                            text_block
+                                .insert("text".into(), JsonVal::Str(payload.to_pretty_string()));
+                            let mut res = BTreeMap::new();
+                            res.insert(
+                                "content".into(),
+                                JsonVal::Array(vec![JsonVal::Object(text_block)]),
+                            );
+                            res.insert("isError".into(), JsonVal::Bool(false));
+                            write_mcp_message(writer, &rpc_result(req_id, JsonVal::Object(res)))?;
+                        }
+                        Err(e) => {
+                            write_mcp_message(writer, &rpc_error(req_id, -32602, e))?;
+                        }
                     }
-                    Err(e) => {
-                        write_mcp_message(writer, &rpc_error(req_id, -32602, e))?;
+                } else {
+                    let reg = plugin_registry.get_or_insert_with(McpPluginRegistry::discover);
+                    match reg.call_tool(name, args) {
+                        Some(Ok(mcp_result)) => {
+                            write_mcp_message(writer, &rpc_result(req_id, mcp_result))?;
+                        }
+                        Some(Err((code, msg))) => {
+                            write_mcp_message(writer, &rpc_error(req_id, code, msg))?;
+                        }
+                        None => {
+                            write_mcp_message(
+                                writer,
+                                &rpc_error(
+                                    req_id,
+                                    -32602,
+                                    format!("unknown trout MCP tool `{name}`"),
+                                ),
+                            )?;
+                        }
                     }
                 }
             }

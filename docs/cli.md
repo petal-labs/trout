@@ -140,6 +140,22 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout query surface --json` lists public signatures and contracts. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
 - `trout lsp` and `trout mcp` start the [editor and coding agent servers](book/src/editor-and-agents.md) over standard input and output.
 
+## External subcommands and MCP plugins
+
+Any subcommand not built into `trout` (such as `trout ui`) searches for an executable named `trout-<subcmd>` in priority order:
+
+1. Directories listed in `TROUT_PLUGIN_PATH`
+2. `<project_root>/.trout/bin` (nearest ancestor containing `trout.toml`) and `<cwd>/.trout/bin`
+3. The directory containing the `trout` binary (`TROUT_BIN` or the running executable)
+4. `PATH`
+
+When found, `trout` forwards all remaining arguments, standard I/O, environment variables (adding `TROUT_BIN` and `TROUT_SUBCOMMAND`), and the child exit code verbatim. Built-in subcommands cannot be shadowed, and invalid names (such as flags or path separators) fall back to the standard unknown-subcommand error.
+
+External `trout-<subcmd>` executables can also federate MCP tools into `trout mcp`:
+
+- **Manifest discovery:** `trout mcp` probes discovered `trout-<subcmd>` binaries with `--trout-mcp-manifest` (stdin closed, bounded timeout via `TROUT_MCP_PLUGIN_TIMEOUT_MS`, default `2000` ms). Plugins return JSON matching `{"protocol":"trout-mcp-plugin/v1","tools":[...]}` using standard MCP tool schemas (`name`, `description`, `inputSchema`). Non-MCP executables that exit non-zero or return other output are ignored.
+- **Tool proxying:** Calls to external tools are forwarded to `trout-<subcmd> mcp` over stdio JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `tools/call`), preserving rich MCP `content` blocks (text, image, resource) and `isError` / JSON-RPC errors. The 12 built-in `trout mcp` tools cannot be shadowed. Set `TROUT_MCP_DISABLE_PLUGINS=1` to disable external MCP plugin discovery.
+
 ## Try the examples
 
 From the repository root, pass a file or a manifest directly.
