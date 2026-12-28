@@ -679,6 +679,18 @@ pub fn resolve_workspace(
             .map(|f| format!("{}:{}", f.lib, f.kind))
             .collect();
         ffi_libs_names.sort();
+        let ffi_archive_pins: Vec<String> = pkg_manifest
+            .ffi_libs
+            .values()
+            .flat_map(|f| {
+                f.targets.iter().filter_map(move |(triple, t)| {
+                    t.sha256
+                        .as_ref()
+                        .filter(|_| t.archive.is_some())
+                        .map(|h| format!("{}@{triple}={h}", f.name))
+                })
+            })
+            .collect();
 
         locked_entries.push(LockedPackage {
             name: name.clone(),
@@ -693,6 +705,7 @@ pub fn resolve_workspace(
             allow_effects: allow_effects.clone(),
             trusted,
             ffi_libs: ffi_libs_names,
+            ffi_archives: ffi_archive_pins,
             dependencies: dep_edges_str.clone(),
         });
 

@@ -22,3 +22,18 @@ mkdir -p "$out"
 clang -arch arm64 -fobjc-arc -O2 -I"$wgpu/include" -I"$out" -c "$src/tn.m" -o "$out/tn.o"
 libtool -static -o "$out/libtrout_ui_native.a" "$out/tn.o" "$wgpu/lib/libwgpu_native.a"
 shasum -a 256 "$out/libtrout_ui_native.a" | cut -d' ' -f1 > "$out/libtrout_ui_native.a.sha256"
+# Release pin: the manifest stanza that pins this exact archive. Paste it into trout.toml
+# next to the archive (the archive path is package-relative); `trout build` refuses any
+# archive whose sha256 differs, and `trout.lock` records the pin.
+sha=$(cat "$out/libtrout_ui_native.a.sha256")
+cat > "$out/ffi-native.aarch64-apple-darwin.toml" <<PIN
+[ffi.native.aarch64-apple-darwin]
+archive = "libtrout_ui_native.a"
+sha256 = "$sha"
+frameworks = ["Cocoa", "AppKit", "Metal", "QuartzCore", "Foundation", "IOKit", "CoreFoundation"]
+libs = ["objc"]
+PIN
+# Optional Sigstore signature over the archive bytes (authenticates only; grants nothing).
+if [ -n "${TROUT_SIGN_ARCHIVE:-}" ]; then
+  cosign sign-blob --yes --bundle "$out/libtrout_ui_native.a.sigstore" "$out/libtrout_ui_native.a"
+fi

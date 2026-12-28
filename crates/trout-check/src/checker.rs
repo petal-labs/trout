@@ -123,6 +123,20 @@ pub fn check_workspace_with_policy(
                     ffi.lib, ffi.kind
                 ),
             });
+            for (triple, t) in &ffi.targets {
+                let Some(archive) = &t.archive else { continue };
+                trust_audit.push(TrustAuditEntry {
+                    package: dp.is_dependency.then(|| pkg_name.clone()),
+                    symbol: format!("{pkg_name}::ffi::{}::{triple}", ffi.name),
+                    kind: "ffi_archive".to_string(),
+                    detail: format!(
+                        "package `{pkg_name}`: prebuilt archive `{archive}` for {triple}, sha256 {} (frameworks: [{}], libs: [{}])",
+                        t.sha256.as_deref().unwrap_or("unpinned"),
+                        t.frameworks.join(", "),
+                        t.libs.join(", ")
+                    ),
+                });
+            }
             if !dp.trusted_ffi {
                 diagnostics.push(CheckDiagnostic {
                     code: "L0102",

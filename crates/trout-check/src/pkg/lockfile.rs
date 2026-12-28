@@ -28,6 +28,9 @@ pub struct LockedPackage {
     pub allow_effects: Vec<String>,
     pub trusted: bool,
     pub ffi_libs: Vec<String>,
+    /// Pinned prebuilt FFI archives as `<ffi name>@<target triple>=<sha256>`, so a changed
+    /// archive pin is a lockfile change that has to be reviewed.
+    pub ffi_archives: Vec<String>,
     pub dependencies: Vec<String>,
 }
 
@@ -37,6 +40,8 @@ impl LockedPackage {
         self.allow_effects.dedup();
         self.ffi_libs.sort();
         self.ffi_libs.dedup();
+        self.ffi_archives.sort();
+        self.ffi_archives.dedup();
         self.dependencies.sort();
         self.dependencies.dedup();
     }
@@ -123,6 +128,11 @@ impl Lockfile {
                 h.update(lib.as_bytes());
                 h.update(b"\0");
             }
+            for pin in &p.ffi_archives {
+                h.update(b"ffi_archive=");
+                h.update(pin.as_bytes());
+                h.update(b"\0");
+            }
             for dep in &p.dependencies {
                 h.update(b"dep=");
                 h.update(dep.as_bytes());
@@ -205,6 +215,12 @@ impl Lockfile {
             ));
             out.push_str(&format!("trusted = {}\n", p.trusted));
             out.push_str(&format!("ffi_libs = {}\n", format_str_array(&p.ffi_libs)));
+            if !p.ffi_archives.is_empty() {
+                out.push_str(&format!(
+                    "ffi_archives = {}\n",
+                    format_str_array(&p.ffi_archives)
+                ));
+            }
             out.push_str(&format!(
                 "dependencies = {}\n",
                 format_str_array(&p.dependencies)
@@ -256,6 +272,7 @@ impl Lockfile {
                         allow_effects: Vec::new(),
                         trusted: false,
                         ffi_libs: Vec::new(),
+                        ffi_archives: Vec::new(),
                         dependencies: Vec::new(),
                     },
                 });
@@ -300,6 +317,7 @@ impl Lockfile {
                         })?;
                     }
                     "ffi_libs" => pkg.ffi_libs = parse_str_array(val, line_no, label)?,
+                    "ffi_archives" => pkg.ffi_archives = parse_str_array(val, line_no, label)?,
                     "dependencies" => pkg.dependencies = parse_str_array(val, line_no, label)?,
                     other => {
                         return Err(ManifestError {
@@ -551,6 +569,7 @@ mod tests {
                 allow_effects: vec!["Net".into(), "Clock".into(), "Net".into()],
                 trusted: false,
                 ffi_libs: vec![],
+                ffi_archives: vec![],
                 dependencies: vec![],
             },
             LockedPackage {
@@ -566,6 +585,7 @@ mod tests {
                 allow_effects: vec![],
                 trusted: false,
                 ffi_libs: vec!["sqlite3".into()],
+                ffi_archives: vec!["sqlite3@aarch64-apple-darwin=".to_string() + &"ab".repeat(32)],
                 dependencies: vec!["zeta 0.2.0".into()],
             },
         ]);
@@ -582,5 +602,9 @@ mod tests {
         let tampered = text.replace("allow_effects = []", "allow_effects = [\"Net\"]");
         let err = Lockfile::parse_toml(&tampered).unwrap_err();
         assert_eq!(err.code, "L0201");
+
+        // So does swapping a pinned FFI archive hash.
+        let swapped = text.replace(&"ab".repeat(32), &"cd".repeat(32));
+        assert_eq!(Lockfile::parse_toml(&swapped).unwrap_err().code, "L0201");
     }
 }

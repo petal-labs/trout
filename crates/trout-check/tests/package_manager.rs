@@ -1001,6 +1001,7 @@ fn registry_locked_package() -> trout_check::pkg::LockedPackage {
         allow_effects: vec![],
         trusted: false,
         ffi_libs: vec![],
+        ffi_archives: vec![],
         dependencies: vec![],
     }
 }

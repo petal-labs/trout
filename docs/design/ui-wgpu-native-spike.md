@@ -56,7 +56,7 @@ exercise `wgpuCreateInstance`/surfaces from Trout (needs pointer-handle FFI type
 2. Build in CI with a fixed Rust toolchain: `cargo build --release --locked --target aarch64-apple-darwin --no-default-features --features wgsl,metal` with the size-tuned profile above. Use `SOURCE_DATE_EPOCH` and `-C link-arg=-Wl,-no_uuid`-style flags where supported to push toward reproducibility; verify by building twice and comparing sha256 (not yet done in this spike).
 3. Publish `libwgpu_native.a` as a release asset together with its sha256 and a Sigstore signature (the registry already verifies Sigstore/Rekor for packages).
 4. The package manifest pins the asset: `[ffi.wgpu.aarch64-apple-darwin] archive = ... sha256 = ...`; `trout build` already refuses a mismatching archive before the linker runs. Only the root `trout.toml` grants `[trust].ffi`.
-5. Follow-ups for the pipeline: record pinned archive hashes in `trout.lock` and list per-target archives in `trout query trust-audit` (both open items from #191).
+5. `trout.lock` records each pinned archive as `ffi_archives = ["<ffi>@<triple>=<sha256>"]` and `trout query trust-audit` lists per-target archives as `ffi_archive` entries (done). `native/build.sh` emits the manifest stanza (`ffi-native.<triple>.toml`) and, with `TROUT_SIGN_ARCHIVE=1`, a Sigstore bundle via `cosign sign-blob`; verifying that bundle at fetch time is still open.
 
 ## Not done
 

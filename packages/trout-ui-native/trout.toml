@@ -7,7 +7,7 @@ entry = "src/lib.tr"
 ui = { path = "../trout-ui" }
 
 # The per-target archive pin (`[ffi.native.aarch64-apple-darwin]` with `archive`,
-# `sha256` and `frameworks`) is added by the release pipeline in native/build.sh;
+# `sha256` and `frameworks`) is emitted by native/build.sh as ffi-native.<triple>.toml;
 # the archive is a build artifact and is not committed.
 [ffi.native]
 lib = "trout_ui_native"

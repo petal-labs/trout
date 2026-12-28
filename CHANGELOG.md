@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `trout.lock` now records pinned prebuilt FFI archives (`ffi_archives = ["<ffi>@<triple>=<sha256>"]`, covered by the lock hash), `trout query trust-audit` lists each per-target archive as an `ffi_archive` entry, and `trout-ui-native`'s `native/build.sh` emits the `[ffi.native.<triple>]` pin stanza (plus an optional Sigstore bundle with `TROUT_SIGN_ARCHIVE=1`). Signature verification at fetch time is not implemented yet.
+
 - `trout-ui-native` text fields gain click-to-place caret and drag selection (`native::place_caret`), clipboard and Command shortcuts (Cmd+A/C/X/V, Cmd+Left/Right/Backspace) through `NSPasteboard`, and word-wise movement and deletion (Option+arrows/Backspace). The shim is re-seeded from the app's text on focus (`native::set_text`). `frame_draw` treats an unexpected surface error as a one-shot reconfigure (a repeat is fatal) and the resize path is covered by a gated test; `TROUT_UI_PASTEBOARD` selects a private pasteboard for tests.
 
 - `trout-ui-native` gains native text input and macOS IME support: the window's content view implements `NSTextInputClient` (marked text, `insertText`, selection, caret-anchored candidate window via `firstRectForCharacterRange`), activates only while a textbox is focused, and reports edits back to the shared todo app, which draws the selection, composition underline and caret (`native::set_text_active`, `read_text`, `text_state`). Pointer/Tab input now hands control back to the host so focus changes take effect before type-ahead. Verified through a gated test that drives the input client directly; real OS IME candidate windows are not yet exercised.
