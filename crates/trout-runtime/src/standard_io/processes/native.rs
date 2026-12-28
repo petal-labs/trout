@@ -224,7 +224,7 @@ impl Subprocesses {
 impl FileTable {
     fn register_process(&mut self, r: Resource, owner: usize) -> io::Result<i64> {
         let id = self.services.new_id().ok_or(ErrorKind::OutOfMemory)?;
-        self.subprocesses.resources.insert(id, (owner, r));
+        self.subprocesses().resources.insert(id, (owner, r));
         if let Some(scope) = &mut self.services.scope {
             scope.acquired(id);
         }
@@ -239,10 +239,10 @@ impl FileTable {
     ) -> io::Result<i64> {
         match op {
             Op::ProcessBegin => {
-                self.subprocesses.preparing = None;
+                self.subprocesses().preparing = None;
                 let mut command = Command::new(text(buf)?);
                 self.environment.apply(&mut command);
-                self.subprocesses.preparing = Some(Prepared::new(command, arg)?);
+                self.subprocesses().preparing = Some(Prepared::new(command, arg)?);
                 Ok(0)
             }
             Op::ProcessArg
@@ -252,17 +252,17 @@ impl FileTable {
             | Op::ProcessEnvRemove
             | Op::ProcessEnvClear => {
                 let mut p = self
-                    .subprocesses
+                    .subprocesses()
                     .preparing
                     .take()
                     .ok_or(ErrorKind::InvalidInput)?;
                 p.setting(op, buf)?;
-                self.subprocesses.preparing = Some(p);
+                self.subprocesses().preparing = Some(p);
                 Ok(0)
             }
             Op::ProcessSpawn => {
                 let mut p = self
-                    .subprocesses
+                    .subprocesses()
                     .preparing
                     .take()
                     .ok_or(ErrorKind::InvalidInput)?;
@@ -277,18 +277,18 @@ impl FileTable {
                 )
             }
             Op::ProcessId => Ok(i64::from(std::process::id())),
-            Op::ProcessChildId => Ok(i64::from(self.subprocesses.child(arg)?.os.id())),
-            Op::ProcessWait => self.subprocesses.child(arg)?.os.wait().map(status),
+            Op::ProcessChildId => Ok(i64::from(self.subprocesses().child(arg)?.os.id())),
+            Op::ProcessWait => self.subprocesses().child(arg)?.os.wait().map(status),
             Op::ProcessTryWait => Ok(self
-                .subprocesses
+                .subprocesses()
                 .child(arg)?
                 .os
                 .try_wait()?
                 .map_or(super::super::IO_PENDING, status)),
-            Op::ProcessKill => self.subprocesses.child(arg)?.os.kill().map(|()| 0),
+            Op::ProcessKill => self.subprocesses().child(arg)?.os.kill().map(|()| 0),
             Op::ProcessTakeStdin | Op::ProcessTakeStdout | Op::ProcessTakeStderr => {
                 let Some((owner, Resource::Child(child))) =
-                    self.subprocesses.resources.get_mut(&arg)
+                    self.subprocesses().resources.get_mut(&arg)
                 else {
                     return Err(ErrorKind::InvalidInput.into());
                 };
@@ -301,12 +301,12 @@ impl FileTable {
                 .ok_or(ErrorKind::InvalidInput)?;
                 self.register_process(pipe, owner)
             }
-            Op::ProcessPipeWrite => match self.subprocesses.resource(arg)? {
+            Op::ProcessPipeWrite => match self.subprocesses().resource(arg)? {
                 Resource::In(w) => w.write(buf).map(|n| n as i64),
                 _ => Err(ErrorKind::InvalidInput.into()),
             },
             Op::ProcessPipeClose => {
-                if !self.subprocesses.close(arg) {
+                if !self.subprocesses().close(arg) {
                     return Err(ErrorKind::InvalidInput.into());
                 }
                 if let Some(scope) = &mut self.services.scope {
@@ -314,7 +314,7 @@ impl FileTable {
                 }
                 Ok(0)
             }
-            Op::ProcessCaptureStderrLen => Ok(self.subprocesses.child(arg)?.stderr_len as i64),
+            Op::ProcessCaptureStderrLen => Ok(self.subprocesses().child(arg)?.stderr_len as i64),
             _ => Err(ErrorKind::InvalidInput.into()),
         }
     }

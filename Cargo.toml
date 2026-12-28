@@ -43,8 +43,13 @@ codegen-units = 256
 inherits = "release"
 panic = "abort"
 
+# The limit must stay above the number of codegen units rustc creates for trout-runtime
+# (about 300), so rustc never merges them. A merge can put `release_hook::release`, which
+# every pool teardown links, in one archive member with host-service code that names std;
+# an ELF linker then extracts std's whole member and, with it, the panic and backtrace
+# machinery (x86-64 Linux `sieve` grew from 12.6 KB to 320 KB).
 [profile.runtime.package.trout-runtime]
-codegen-units = 256
+codegen-units = 1024
 
 [profile.runtime.package.trout-rt-abi]
 codegen-units = 256

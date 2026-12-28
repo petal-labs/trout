@@ -1,6 +1,8 @@
 use super::*;
 
 /// A private snapshot keeps offsets valid if another file descriptor truncates the source.
+// Wasm has no file mappings, so nothing creates the slot there.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 #[derive(Debug)]
 pub(super) enum Mapping {
     #[cfg(not(target_family = "wasm"))]
@@ -93,13 +95,53 @@ impl Mapping {
     }
 }
 
+/// Live mapping snapshots. Mappings are reached through the Fs entry point, but only a
+/// program that maps a file creates this slot.
+// Wasm has no file mappings, so nothing creates the slot there.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+#[derive(Debug, Default)]
+pub(super) struct Mappings(BTreeMap<i64, (usize, Mapping)>);
+
+impl SubsystemState for Mappings {
+    fn subsystem(&self) -> Subsystem {
+        Subsystem::Fs
+    }
+    fn last_owned(&self, start: usize, extent: usize) -> Option<i64> {
+        last_owned(&self.0, start, extent)
+    }
+    fn close(&mut self, core: &mut CoreCtx<'_>, id: i64) -> bool {
+        if self.0.remove(&id).is_none() {
+            return false;
+        }
+        core.released(id);
+        core.services.record(|| format!("fs.mmap.close {id}"));
+        true
+    }
+    fn active(&self) -> usize {
+        self.0.len()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
 impl FileTable {
+    #[cfg(not(target_family = "wasm"))]
+    fn mapping(&self, id: i64) -> Option<&Mapping> {
+        self.slots.get::<Mappings>()?.0.get(&id).map(|(_, m)| m)
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn open_mapping(&mut self, id: i64, owner: usize, limit: usize) -> io::Result<i64> {
         // Each live handle also costs one word, including a mapping of an empty file.
         let limit = self
-            .mappings
-            .values()
+            .slots
+            .get::<Mappings>()
+            .into_iter()
+            .flat_map(|m| m.0.values())
             .filter(|(p, _)| *p == owner)
             .try_fold(limit, |remaining, (_, m)| {
                 remaining.checked_sub(m.parts().1)?.checked_sub(8)
@@ -133,7 +175,10 @@ impl FileTable {
             OpenFile::Host(_) => return Err(ErrorKind::Unsupported.into()),
         };
         let handle = self.services.new_id().ok_or(ErrorKind::OutOfMemory)?;
-        self.mappings.insert(handle, (owner, mapping));
+        self.slots
+            .get_or_insert::<Mappings>()
+            .0
+            .insert(handle, (owner, mapping));
         if let Some(scope) = &mut self.services.scope {
             scope.acquired(handle);
         }
@@ -142,14 +187,7 @@ impl FileTable {
     }
 
     pub(super) fn close_mapping(&mut self, id: i64) -> bool {
-        if self.mappings.remove(&id).is_none() {
-            return false;
-        }
-        if let Some(scope) = &mut self.services.scope {
-            scope.released(id);
-        }
-        self.services.record(|| format!("fs.mmap.close {id}"));
-        true
+        self.close_slot(Subsystem::Fs, id)
     }
 
     pub(super) fn mapping_op(&mut self, op: i64, buf: &[u8], id: i64, owner: usize) -> i64 {
@@ -176,7 +214,7 @@ impl FileTable {
             if op == Op::MmapClose as i64 {
                 return if self.close_mapping(id) { 0 } else { -5 };
             }
-            let Some((_, mapping)) = self.mappings.get(&id) else {
+            let Some(mapping) = self.mapping(id) else {
                 return -5;
             };
             let (ptr, len) = mapping.parts();
@@ -196,7 +234,7 @@ impl FileTable {
             None
         }
         #[cfg(not(target_family = "wasm"))]
-        match &self.mappings.get(&id)?.1 {
+        match self.mapping(id)? {
             Mapping::Bytes(b) => b.get(offset).copied(),
             #[cfg(unix)]
             Mapping::Anonymous(m) => m.get(offset).copied(),

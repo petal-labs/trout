@@ -73,6 +73,10 @@ Target sysroot and runtime archive discovery follows deterministic precedence:
 - When `--lto=thin` bitcode cannot be consumed directly by a mismatched host `clang` / cross `lld` pair, `trout-llvm` lowers the bitcode to a target native object (`clang -O3 -target <triple> -x ir -c`) and completes the `lld` link transparently.
 - `trout doctor [--json]` reports `lld` (`ld.lld` / `ld64.lld`) availability and all installed `~/.trout/sysroots/<triple>` bundles under `cross_linking`.
 
+### 2.3 Runtime linking
+
+`libtrout_rt.a` exposes one input/output pair per runtime subsystem: core, files, network, TLS, compression, hashing, AEAD, signatures, subprocesses and threads (see `trout_rt.h`). A program calls only the pairs it uses, and each subsystem creates its state on its first operation. So the linker keeps only the subsystems a program calls. A file-only program links no TLS, compression or signature code. On macOS, ld64 still keeps about 450 KB of aws-lc in every program that calls a host-op pair, because it loads any archive member that a loaded member names, even from dead code. Programs that make no host call link none of it. That is tracked in #216.
+
 ## 3. WebAssembly targets
 
 `wasm32-wasip1` produces a WASI Preview 1 command. Its CRT exports `_start` and calls the entry stub for Trout's `fn main()`. `wasm32-unknown-unknown` produces a freestanding library with exported linear `memory`. The host calls its functions directly. Both targets use the LLVM backend.

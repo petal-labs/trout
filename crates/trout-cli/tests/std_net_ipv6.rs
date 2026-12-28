@@ -612,8 +612,8 @@ fn wasi_preview1_llvm_ir_and_optional_live_execution() {
         ir.contains("target triple = \"wasm32-wasip1\""),
         "missing wasm32-wasip1 target triple"
     );
-    assert!(ir.contains("trout_rt_input"));
-    assert!(ir.contains("trout_rt_output"));
+    assert!(ir.contains("trout_rt_net_input"));
+    assert!(ir.contains("trout_rt_net_output"));
 
     if wasm_support::available(TargetProfile::WASM32_WASIP1)
         && wasm_support::runtime_available(TargetProfile::WASM32_WASIP1)

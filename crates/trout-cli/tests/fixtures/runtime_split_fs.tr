@@ -1,0 +1,23 @@
+use std::fs
+
+// Opens a file, reads its size and contents, and closes it: the Fs subsystem only.
+fn main() -> i64 ! FS {
+    pool p = StackPool::fixed(4096)
+    let mut f = match fs::open(mut p, "Cargo.toml") {
+        Ok(f) => f,
+        Err(_) => return 1,
+    }
+    let n = fs::size(f)
+    let mut buf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 2,
+    }
+    let got = fs::read(mut f, mut buf)
+    if !fs::close(move f) {
+        return 3
+    }
+    if n < 0 || got < 0 {
+        return 4
+    }
+    0
+}

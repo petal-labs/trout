@@ -1,5 +1,5 @@
 //! Scoped, value-only workers and pool-owned synchronization objects.
-use crate::standard_io::{Op, process};
+use crate::standard_io::{CoreCtx, Op, Subsystem, SubsystemState, process};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
@@ -151,6 +151,31 @@ impl Schedule {
     }
 }
 
+// Thread objects draw ids from their own registry, so they never take part in the
+// highest-id-first release loop: pool exit drops them first, before any other handle.
+impl SubsystemState for Resources {
+    fn subsystem(&self) -> Subsystem {
+        Subsystem::Thread
+    }
+    fn last_owned(&self, _start: usize, _extent: usize) -> Option<i64> {
+        None
+    }
+    fn close(&mut self, _core: &mut CoreCtx<'_>, _id: i64) -> bool {
+        false
+    }
+    fn active(&self) -> usize {
+        Resources::active(self)
+    }
+    fn release_first(&mut self, start: usize, extent: usize) {
+        self.release(start, extent);
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
 fn worker() -> Option<Worker> {
     WORKER.with_borrow(Clone::clone)
 }
@@ -468,7 +493,8 @@ pub fn simulate(
     if cfg!(target_family = "wasm") {
         return UNSUPPORTED;
     }
-    let (code, events) = dispatch(files.threads.registry(), true, left, right);
+    let registry = files.slot_mut::<Resources>().registry();
+    let (code, events) = dispatch(registry, true, left, right);
     files.services.trace.extend(events);
     code
 }
@@ -494,7 +520,7 @@ pub fn pair(
     {
         return INVALID;
     }
-    let (registry, sim) = process(|p| (p.threads.registry(), p.services.is_sim()));
+    let (registry, sim) = process(|p| (p.slot_mut::<Resources>().registry(), p.services.is_sim()));
     // The ABI exposed each frame address. Recreate its pointer only for its
     // synchronous callback, while the allocating frame is still live.
     let (code, events) = dispatch(

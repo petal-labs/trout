@@ -1,6 +1,6 @@
 use super::*;
 use MirOperand::{ConstI64 as C, Local};
-use trout_runtime::standard_io::Op;
+use trout_runtime::standard_io::{Op, Subsystem};
 
 impl FnLowerer<'_> {
     pub(super) fn mapped_bytes(&mut self, handle: &CallArg) -> Result<LoweredVal, LowerError> {
@@ -646,13 +646,10 @@ impl FnLowerer<'_> {
             (len, MirType::I64),
             (arg, MirType::I64),
         ];
-        let name = if op.writes() {
-            "trout_rt_output"
-        } else {
+        if !op.writes() {
             params.push((owner, MirType::PtrI64));
-            "trout_rt_input"
-        };
-        self.suspendable_call(op, name, params)
+        }
+        self.suspendable_call(op, Subsystem::symbol_for(op), params)
     }
     pub(super) fn key_bytes(
         &mut self,

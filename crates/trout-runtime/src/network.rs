@@ -1,6 +1,7 @@
 //! Nonblocking host sockets and process-local virtual endpoints. No user buffer is retained.
 #[cfg(not(target_family = "wasm"))]
 use crate::reactor::Reactor;
+use crate::services::{NetSlot, Services};
 use crate::standard_io::Op;
 #[cfg(not(target_family = "wasm"))]
 use mio::{
@@ -51,23 +52,9 @@ enum Socket {
     Stream(TcpStream),
     #[cfg(not(target_family = "wasm"))]
     Udp(UdpSocket),
+    // A TLS configuration, listener or session, created only by TLS code.
     #[cfg(not(target_family = "wasm"))]
-    TlsConfig(
-        std::sync::Arc<rustls::ClientConfig>,
-        std::sync::Arc<rustls::RootCertStore>,
-    ),
-    #[cfg(not(target_family = "wasm"))]
-    TlsPendingClient(tls::PendingClient),
-    #[cfg(not(target_family = "wasm"))]
-    Tls(Box<tls::Session>),
-    #[cfg(not(target_family = "wasm"))]
-    TlsPendingListener(tls::PendingListener),
-    #[cfg(not(target_family = "wasm"))]
-    TlsListener(
-        TcpListener,
-        std::sync::Arc<rustls::ServerConfig>,
-        Option<std::sync::Arc<rustls::RootCertStore>>,
-    ),
+    Tls(Box<dyn TlsSocket>),
     #[cfg(unix)]
     UnixListener(unix_socket::Listener),
     #[cfg(unix)]
@@ -90,6 +77,19 @@ enum Socket {
         queue: VecDeque<(SocketAddr, Vec<u8>)>,
     },
 }
+/// The parts of a TLS handle that plain socket code needs. Only TLS code creates one, so
+/// socket code reaches TLS through this vtable and a program without TLS links none of it.
+#[cfg(not(target_family = "wasm"))]
+pub(super) trait TlsSocket: std::fmt::Debug + std::any::Any {
+    /// The TCP connection of a session.
+    fn stream(&self) -> Option<io::Result<&TcpStream>>;
+    /// The TCP listener of a TLS listener.
+    fn listener(&self) -> Option<&TcpListener>;
+    /// Whether a session has TLS records queued to send.
+    fn wants_write(&self) -> bool;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
 #[derive(Debug)]
 struct Entry {
     owner: usize,
@@ -104,6 +104,9 @@ pub(crate) struct Network {
     dns_sim: BTreeMap<String, Vec<IpAddr>>,
     dns_timeouts: BTreeSet<String>,
     ephemeral: u16,
+    // The target staged by `NetResolveHost` outside a scope.
+    pub(crate) resolve_target: Option<(String, u16)>,
+    pub(crate) interface_snapshot: Option<Vec<u8>>,
 }
 impl Default for Network {
     fn default() -> Self {
@@ -113,6 +116,78 @@ impl Default for Network {
             dns_sim: BTreeMap::new(),
             dns_timeouts: BTreeSet::new(),
             ephemeral: 49152,
+            resolve_target: None,
+            interface_snapshot: None,
+        }
+    }
+}
+
+impl NetSlot for Network {
+    fn active(&self) -> usize {
+        self.entries.len()
+    }
+    fn last_owned(&self, start: usize, extent: usize) -> Option<i64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(_, e)| e.owner.checked_sub(start).is_some_and(|n| n < extent))
+            .map(|(id, _)| *id)
+    }
+    fn close(&mut self, id: i64) -> bool {
+        self.entries.remove(&id).is_some()
+    }
+    fn ready(&self, id: i64, write: bool) -> bool {
+        self.entries.get(&id).is_none_or(|e| match &e.socket {
+            Socket::VListen { queue: q, .. } | Socket::VUnixListen { queue: q, .. } => {
+                !q.is_empty()
+            }
+            Socket::VStream(s) => s.ready(write),
+            Socket::VUdp { queue: q, .. } => write || !q.is_empty(),
+            #[cfg(not(target_family = "wasm"))]
+            _ => false,
+        })
+    }
+    #[cfg(not(target_family = "wasm"))]
+    fn wait(
+        &self,
+        sources: &[(i64, bool)],
+        signals: &[(usize, std::os::fd::RawFd)],
+        end: Option<Instant>,
+    ) -> io::Result<()> {
+        let mut reactor = Reactor::new()?;
+        for (token, fd) in signals {
+            reactor.register(&mut SourceFd(fd), *token, Interest::READABLE)?;
+        }
+        let mut interests = BTreeMap::<i64, Interest>::new();
+        for &(id, write) in sources {
+            // Handshake and record reads may also need to flush a TLS flight.
+            let interest = if write || self.tls_wants_write(id) {
+                Interest::WRITABLE
+            } else {
+                Interest::READABLE
+            };
+            interests
+                .entry(id)
+                .and_modify(|v| *v = v.add(interest))
+                .or_insert(interest);
+        }
+        for (id, interest) in interests {
+            self.register(&reactor, id, interest)?;
+        }
+        reactor.poll_until(end)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl Services {
+    /// The network slot, created by the first Net or Tls op.
+    pub(crate) fn network(&mut self) -> &mut Network {
+        let slot = self.net.get_or_insert_with(|| Box::new(Network::default()));
+        match slot.as_any_mut().downcast_mut::<Network>() {
+            Some(net) => net,
+            None => unreachable!("the network slot holds a Network"),
         }
     }
 }
@@ -289,19 +364,6 @@ fn check_connected(stream: &TcpStream) -> io::Result<()> {
 }
 
 impl Network {
-    pub fn active(&self) -> usize {
-        self.entries.len()
-    }
-    pub fn last_owned(&self, start: usize, extent: usize) -> Option<i64> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(_, e)| e.owner.checked_sub(start).is_some_and(|n| n < extent))
-            .map(|(id, _)| *id)
-    }
-    pub fn close(&mut self, id: i64) -> bool {
-        self.entries.remove(&id).is_some()
-    }
     fn entry(&mut self, id: i64) -> io::Result<&mut Entry> {
         self.entries.get_mut(&id).ok_or(ErrorKind::NotFound.into())
     }
@@ -601,7 +663,10 @@ impl Network {
             #[cfg(not(target_family = "wasm"))]
             Socket::Stream(s) => s.set_nodelay(on)?,
             #[cfg(not(target_family = "wasm"))]
-            Socket::Tls(s) => s.socket()?.set_nodelay(on)?,
+            Socket::Tls(t) => match t.stream() {
+                Some(s) => s?.set_nodelay(on)?,
+                None => return Err(ErrorKind::InvalidInput.into()),
+            },
             Socket::VStream(s) => s.set_nodelay(on),
             _ => return Err(ErrorKind::InvalidInput.into()),
         }
@@ -684,7 +749,10 @@ impl Network {
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Stream(s) => s.peer_addr()?,
                 #[cfg(not(target_family = "wasm"))]
-                Socket::Tls(s) => s.socket()?.peer_addr()?,
+                Socket::Tls(t) => match t.stream() {
+                    Some(s) => s?.peer_addr()?,
+                    None => return Err(ErrorKind::InvalidInput.into()),
+                },
                 Socket::VStream(s) => s.peer_addr()?,
                 Socket::VUdp { .. } => e.peer.ok_or(ErrorKind::NotConnected)?,
                 #[cfg(not(target_family = "wasm"))]
@@ -694,11 +762,15 @@ impl Network {
         } else {
             match &e.socket {
                 #[cfg(not(target_family = "wasm"))]
-                Socket::Listener(l) | Socket::TlsListener(l, ..) => l.local_addr()?,
+                Socket::Listener(l) => l.local_addr()?,
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Stream(s) => s.local_addr()?,
                 #[cfg(not(target_family = "wasm"))]
-                Socket::Tls(s) => s.socket()?.local_addr()?,
+                Socket::Tls(t) => match (t.listener(), t.stream()) {
+                    (Some(l), _) => l.local_addr()?,
+                    (None, Some(s)) => s?.local_addr()?,
+                    (None, None) => return Err(ErrorKind::InvalidInput.into()),
+                },
                 #[cfg(not(target_family = "wasm"))]
                 Socket::Udp(s) => s.local_addr()?,
                 Socket::VListen { addr: a, .. } | Socket::VUdp { addr: a, .. } => *a,
@@ -746,31 +818,28 @@ impl Network {
         }
     }
 
-    pub fn ready(&self, id: i64, write: bool) -> bool {
-        self.entries.get(&id).is_none_or(|e| match &e.socket {
-            Socket::VListen { queue: q, .. } | Socket::VUnixListen { queue: q, .. } => {
-                !q.is_empty()
-            }
-            Socket::VStream(s) => s.ready(write),
-            Socket::VUdp { queue: q, .. } => write || !q.is_empty(),
-            #[cfg(not(target_family = "wasm"))]
-            _ => false,
-        })
-    }
     #[cfg(not(target_family = "wasm"))]
-    pub fn register(&self, poll: &Reactor, id: i64, interest: Interest) -> io::Result<()> {
+    fn register(&self, poll: &Reactor, id: i64, interest: Interest) -> io::Result<()> {
         let fd = match &self.entries.get(&id).ok_or(ErrorKind::NotFound)?.socket {
-            Socket::Listener(s) | Socket::TlsListener(s, ..) => s.as_raw_fd(),
+            Socket::Listener(s) => s.as_raw_fd(),
             Socket::Stream(s) => s.as_raw_fd(),
             #[cfg(unix)]
             Socket::UnixStream(s) => s.as_raw_fd(),
             #[cfg(unix)]
             Socket::UnixListener(s) => s.socket.as_raw_fd(),
             Socket::Udp(s) => s.as_raw_fd(),
-            Socket::Tls(s) => s.socket()?.as_raw_fd(),
+            Socket::Tls(t) => match (t.listener(), t.stream()) {
+                (Some(l), _) => l.as_raw_fd(),
+                (None, Some(s)) => s?.as_raw_fd(),
+                (None, None) => return Err(ErrorKind::InvalidInput.into()),
+            },
             _ => return Err(ErrorKind::InvalidInput.into()),
         };
         poll.register(&mut SourceFd(&fd), id as usize, interest)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    fn tls_wants_write(&self, id: i64) -> bool {
+        matches!(self.entries.get(&id).map(|e| &e.socket), Some(Socket::Tls(t)) if t.wants_write())
     }
 }
 

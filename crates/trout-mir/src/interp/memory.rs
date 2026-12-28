@@ -137,6 +137,12 @@ impl Machine<'_> {
         name: &str,
         args: &[MVal],
     ) -> Result<Option<MVal>, InterpError> {
+        // Every subsystem pair reaches the same all-subsystem `FileTable` router here.
+        let name = match trout_runtime::standard_io::Subsystem::from_symbol(name) {
+            Some((_, false)) => "trout_rt_input",
+            Some((_, true)) => "trout_rt_output",
+            None => name,
+        };
         let v = match (name, args) {
             ("trout_rt_input", [op, ptr, len, arg, owner]) => {
                 if op.as_i64()? == trout_runtime::standard_io::Op::MmapAddress as i64 {

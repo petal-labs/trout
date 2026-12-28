@@ -183,10 +183,12 @@ impl Services {
             return Ok(());
         }
         if self.is_sim() {
+            // Without a network slot no wait has a socket to become ready.
+            let net = self.net.as_deref();
             if !waits
                 .iter()
                 .filter_map(|w| w.source())
-                .any(|(id, write)| self.net.ready(id, write))
+                .any(|(id, write)| net.is_none_or(|n| n.ready(id, write)))
             {
                 self.virtual_time = self.virtual_time.max(deadline);
             }
@@ -201,9 +203,7 @@ impl Services {
     }
     #[cfg(not(target_family = "wasm"))]
     fn wait_for_host(&self, waits: &[Wait], deadline: Duration) -> io::Result<()> {
-        use crate::reactor::Reactor;
-        use mio::Interest;
-        use std::{collections::BTreeMap, time::Instant};
+        use std::time::Instant;
         let remaining =
             deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?);
         if waits
@@ -214,41 +214,52 @@ impl Services {
             std::thread::sleep(remaining);
             return Ok(());
         }
-        let mut reactor = Reactor::new()?;
         #[cfg(unix)]
-        for id in waits
+        let signals: Vec<i64> = waits
             .iter()
             .filter(|w| w.op == Op::SignalWait)
             .map(|w| w.id)
             .collect::<BTreeSet<_>>()
-        {
-            self.signals.register(&reactor, id)?;
-        }
-        let mut interests = BTreeMap::<i64, Interest>::new();
-        for (id, write) in waits.iter().filter_map(|w| w.source()) {
-            // Handshake and record reads may also need to flush a TLS flight.
-            let interest = if write || self.net.tls_wants_write(id) {
-                Interest::WRITABLE
-            } else {
-                Interest::READABLE
-            };
-            interests
-                .entry(id)
-                .and_modify(|v| *v = v.add(interest))
-                .or_insert(interest);
-        }
-        for (id, interest) in interests {
-            self.net.register(&reactor, id, interest)?;
-        }
-        if deadline == Duration::MAX {
-            return reactor.poll_until(None);
-        }
-        let end = Instant::now()
-            .checked_add(
-                deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?),
+            .into_iter()
+            .collect();
+        let sources: Vec<(i64, bool)> = waits.iter().filter_map(|w| w.source()).collect();
+        let end = if deadline == Duration::MAX {
+            None
+        } else {
+            let left = deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?);
+            Some(
+                Instant::now()
+                    .checked_add(left)
+                    .ok_or(io::ErrorKind::InvalidInput)?,
             )
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        reactor.wait(end)
+        };
+        // Socket readiness needs the network's reactor, which only the network slot reaches.
+        if let Some(net) = self.net.as_deref() {
+            #[cfg(unix)]
+            let signals: Vec<_> = signals
+                .iter()
+                .map(|&id| (usize::MAX - id as usize, self.signals.fd(id)))
+                .collect();
+            #[cfg(not(unix))]
+            let signals = [];
+            return net.wait(&sources, &signals, end);
+        }
+        if !sources.is_empty() {
+            // Only network ops wait on a socket, so without the network no source exists.
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        #[cfg(unix)]
+        return self.signals.wait(&signals, end);
+        #[cfg(not(unix))]
+        match end {
+            Some(end) => {
+                std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                Ok(())
+            }
+            None => loop {
+                std::thread::park();
+            },
+        }
     }
     pub fn channel_operation(&mut self, code: i64, id: i64) -> i64 {
         if code == Op::ScopeBeginMany as i64 {

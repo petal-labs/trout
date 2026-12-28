@@ -36,17 +36,72 @@ where
     Ok(total)
 }
 
+/// The borrowing callbacks the ABI supplies for the payloads of compiler-built Bytes headers.
+pub trait Lend<'a> {
+    fn borrow(&self, addr: usize, len: usize) -> &'a [u8];
+    fn borrow_mut(&self, addr: usize, len: usize) -> &'a mut [u8];
+}
+
+impl<'a, B, M> Lend<'a> for (B, M)
+where
+    B: Fn(usize, usize) -> &'a [u8],
+    M: Fn(usize, usize) -> &'a mut [u8],
+{
+    fn borrow(&self, addr: usize, len: usize) -> &'a [u8] {
+        (self.0)(addr, len)
+    }
+    fn borrow_mut(&self, addr: usize, len: usize) -> &'a mut [u8] {
+        (self.1)(addr, len)
+    }
+}
+
 impl FileTable {
-    /// The ABI supplies borrowing callbacks for compiler-built Bytes headers.
-    /// No callback is invoked until every range is validated. Mutable ranges
-    /// must also be disjoint from the descriptor table and each other.
-    pub fn vectored_headers<'a>(
+    /// A file vectored op from the Fs entry point. It never reaches socket code.
+    pub(super) fn fs_vectored_headers<'a>(
         &mut self,
         op: Op,
         id: i64,
         headers: &[u8],
-        borrow: impl Fn(usize, usize) -> &'a [u8],
-        borrow_mut: impl Fn(usize, usize) -> &'a mut [u8],
+        lend: impl Lend<'a>,
+    ) -> i64 {
+        self.vectored_headers(
+            op,
+            id,
+            headers,
+            lend,
+            Self::fs_read_vectors,
+            Self::fs_write_vectors,
+        )
+    }
+
+    /// A socket vectored op from the Net entry point.
+    pub(super) fn net_vectored_headers<'a>(
+        &mut self,
+        op: Op,
+        id: i64,
+        headers: &[u8],
+        lend: impl Lend<'a>,
+    ) -> i64 {
+        self.vectored_headers(
+            op,
+            id,
+            headers,
+            lend,
+            |p, _, id, views| p.services.read_vectors(id, views),
+            |p, _, id, views| p.services.write_vectors(id, views),
+        )
+    }
+
+    /// No callback is invoked until every range is validated. Mutable ranges
+    /// must also be disjoint from the descriptor table and each other.
+    fn vectored_headers<'a>(
+        &mut self,
+        op: Op,
+        id: i64,
+        headers: &[u8],
+        lend: impl Lend<'a>,
+        read: impl FnOnce(&mut Self, Op, i64, &mut [IoSliceMut<'a>]) -> i64,
+        write: impl FnOnce(&mut Self, Op, i64, &[IoSlice<'a>]) -> i64,
     ) -> i64 {
         if cfg!(target_family = "wasm") {
             return io_error_code(ErrorKind::Unsupported);
@@ -81,24 +136,32 @@ impl FileTable {
             }
             let mut views: Vec<_> = spans
                 .into_iter()
-                .map(|(p, n)| IoSliceMut::new(borrow_mut(p, n)))
+                .map(|(p, n)| IoSliceMut::new(lend.borrow_mut(p, n)))
                 .collect();
-            self.read_vectors(op, id, &mut views)
+            read(self, op, id, &mut views)
         } else {
             let views: Vec<_> = spans
                 .into_iter()
-                .map(|(p, n)| IoSlice::new(borrow(p, n)))
+                .map(|(p, n)| IoSlice::new(lend.borrow(p, n)))
                 .collect();
-            self.write_vectors(op, id, &views)
+            write(self, op, id, &views)
         }
     }
 
+    /// Either subsystem's vectored read, for the interpreter.
     pub fn read_vectors(&mut self, op: Op, id: i64, views: &mut [IoSliceMut<'_>]) -> i64 {
         if cfg!(target_family = "wasm") {
             return io_error_code(ErrorKind::Unsupported);
         }
         if op == Op::NetReadv {
             return self.services.read_vectors(id, views);
+        }
+        self.fs_read_vectors(op, id, views)
+    }
+
+    fn fs_read_vectors(&mut self, _op: Op, id: i64, views: &mut [IoSliceMut<'_>]) -> i64 {
+        if cfg!(target_family = "wasm") {
+            return io_error_code(ErrorKind::Unsupported);
         }
         let result = match self.files.get_mut(&id) {
             Some((_, OpenFile::Host(f))) => f.read_vectored(views),
@@ -112,12 +175,20 @@ impl FileTable {
         count
     }
 
+    /// Either subsystem's vectored write, for the interpreter.
     pub fn write_vectors(&mut self, op: Op, id: i64, views: &[IoSlice<'_>]) -> i64 {
         if cfg!(target_family = "wasm") {
             return io_error_code(ErrorKind::Unsupported);
         }
         if op == Op::NetWritev {
             return self.services.write_vectors(id, views);
+        }
+        self.fs_write_vectors(op, id, views)
+    }
+
+    fn fs_write_vectors(&mut self, _op: Op, id: i64, views: &[IoSlice<'_>]) -> i64 {
+        if cfg!(target_family = "wasm") {
+            return io_error_code(ErrorKind::Unsupported);
         }
         let result = match self.files.get_mut(&id) {
             Some((_, OpenFile::Host(f))) => f.write_vectored(views),

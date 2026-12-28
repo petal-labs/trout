@@ -1,11 +1,40 @@
 //! Per-process clock, entropy, socket operations and ordered simulator trace.
 use crate::{
     SimRng,
-    network::Network,
     scheduler::{Scope, Wait},
     standard_io::Op,
 };
 use std::{io, time::Duration};
+
+/// The network's state, created by the first Net or Tls op. Core code (the scheduler, close
+/// and pool release) reaches it only through this trait, so a program that never calls the
+/// network links none of its code.
+pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
+    /// Live sockets, for `FileTable::active`.
+    fn active(&self) -> usize;
+    /// The highest socket id owned by `[start, start + extent)`.
+    fn last_owned(&self, start: usize, extent: usize) -> Option<i64>;
+    fn close(&mut self, id: i64) -> bool;
+    /// Whether a simulated wait on `id` can make progress. Unknown ids are ready.
+    fn ready(&self, id: i64, write: bool) -> bool;
+    /// Blocks until a socket in `sources` (id, wants write) or a signal descriptor in
+    /// `signals` (token, fd) is ready, or `end` passes.
+    #[cfg(not(target_family = "wasm"))]
+    fn wait(
+        &self,
+        sources: &[(i64, bool)],
+        signals: &[(usize, std::os::fd::RawFd)],
+        end: Option<std::time::Instant>,
+    ) -> io::Result<()>;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// How an operation's final error becomes its status code.
+type Status = fn(Op, &io::Error) -> i64;
+
+fn io_status(_: Op, e: &io::Error) -> i64 {
+    crate::standard_io::io_error_code(e.kind())
+}
 
 #[derive(Debug)]
 enum Clock {
@@ -24,14 +53,12 @@ pub(crate) struct Services {
     pub virtual_time: Duration,
     pub rng: SimRng,
     pub trace: Vec<String>,
-    pub net: Network,
+    pub net: Option<Box<dyn NetSlot>>,
     pub next_id: i64,
     pub scope: Option<Scope>,
     pub(super) scope_parents: Vec<Scope>,
     pub(super) wait_ticket: u64,
     timeout: i64,
-    resolve_target: Option<(String, u16)>,
-    interface_snapshot: Option<Vec<u8>>,
 }
 impl Default for Services {
     fn default() -> Self {
@@ -53,35 +80,33 @@ impl Services {
             virtual_time: Duration::ZERO,
             rng: SimRng::seeded(seed),
             trace: Vec::new(),
-            net: Network::default(),
+            net: None,
             next_id: 0,
             scope: None,
             scope_parents: Vec::new(),
             wait_ticket: 0,
             timeout: 0,
-            resolve_target: None,
-            interface_snapshot: None,
         }
     }
     fn set_resolve_target(&mut self, host: String, port: u16) {
         if let Some(scope) = &mut self.scope {
             scope.set_resolve_target(host, port);
         } else {
-            self.resolve_target = Some((host, port));
+            self.network().resolve_target = Some((host, port));
         }
     }
-    fn current_resolve_target(&self) -> Option<(String, u16)> {
+    fn current_resolve_target(&mut self) -> Option<(String, u16)> {
         if let Some(scope) = &self.scope {
             scope.resolve_target().cloned()
         } else {
-            self.resolve_target.clone()
+            self.network().resolve_target.clone()
         }
     }
     fn take_resolve_target(&mut self) -> Option<(String, u16)> {
         if let Some(scope) = &mut self.scope {
             scope.take_resolve_target()
         } else {
-            self.resolve_target.take()
+            self.network().resolve_target.take()
         }
     }
     pub fn is_sim(&self) -> bool {
@@ -203,7 +228,7 @@ impl Services {
             return -1;
         }
         let duration = Duration::from_millis(ms) + Duration::from_nanos(submillis as u64);
-        self.drive_for(op, 0, duration, |this, wait| {
+        self.drive_for(op, 0, duration, io_status, |this, wait| {
             if this.monotonic().is_some_and(|now| now >= wait.deadline) {
                 Ok(0)
             } else {
@@ -245,7 +270,7 @@ impl Services {
         Some(self.next_id)
     }
     pub fn close(&mut self, id: i64) -> i64 {
-        let ok = self.net.close(id);
+        let ok = self.net.as_mut().is_some_and(|net| net.close(id));
         if ok && let Some(scope) = &mut self.scope {
             scope.released(id);
         }
@@ -259,10 +284,26 @@ impl Services {
             0
         }
     }
+    /// Net or Tls input, for unit tests that drive the services directly.
+    #[cfg(test)]
     pub fn input(&mut self, op: Op, buf: &[u8], arg: i64, owner: usize) -> i64 {
-        if op.is_tls() && (self.is_sim() || cfg!(target_family = "wasm")) {
-            return -4;
+        if op.subsystem() == crate::standard_io::Subsystem::Tls {
+            self.tls_input(op, buf, arg, owner)
+        } else {
+            self.net_input(op, buf, arg, owner)
         }
+    }
+    /// Net or Tls output, for unit tests that drive the services directly.
+    #[cfg(test)]
+    pub fn output(&mut self, op: Op, buf: &mut [u8], arg: i64) -> i64 {
+        if op.subsystem() == crate::standard_io::Subsystem::Tls {
+            self.tls_output(op, buf, arg)
+        } else {
+            self.net_output(op, buf, arg)
+        }
+    }
+    /// A Net op. It never reaches TLS code.
+    pub fn net_input(&mut self, op: Op, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if op == Op::NetTimeout {
             if arg < 0 {
                 return -1;
@@ -287,9 +328,36 @@ impl Services {
         if op == Op::NetClose {
             return self.close(arg);
         }
-        let result = self.drive(op, arg, self.operation_timeout(op), |s, w| {
-            s.try_input(op, buf, arg, owner, w)
+        let result = self.drive(op, arg, self.operation_timeout(op), io_status, |s, w| {
+            s.try_net_input(op, buf, arg, owner, w)
         });
+        self.input_done(op, buf, arg, result)
+    }
+    /// A Tls op. TLS runs over the network's sockets, so it may use Net code.
+    pub fn tls_input(&mut self, op: Op, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (op, buf, arg, owner);
+            -4
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.is_sim() {
+                return -4;
+            }
+            let timeout = self.operation_timeout(op);
+            let result = self.drive(
+                op,
+                arg,
+                timeout,
+                crate::network::tls::error_status,
+                |s, w| s.try_tls_input(op, buf, arg, owner, w),
+            );
+            self.input_done(op, buf, arg, result)
+        }
+    }
+    // Scope bookkeeping and the trace line of a completed Net or Tls input op.
+    fn input_done(&mut self, op: Op, buf: &[u8], arg: i64, result: i64) -> i64 {
         if result >= 0
             && matches!(
                 op,
@@ -322,7 +390,8 @@ impl Services {
         }
         result
     }
-    fn try_input(
+    #[cfg(not(target_family = "wasm"))]
+    fn try_tls_input(
         &mut self,
         op: Op,
         buf: &[u8],
@@ -330,18 +399,15 @@ impl Services {
         owner: usize,
         w: &mut Wait,
     ) -> io::Result<i64> {
-        let sim = self.is_sim();
         match op {
-            #[cfg(not(target_family = "wasm"))]
             Op::TlsSystem
             | Op::TlsRoot
             | Op::TlsMutualRoot
             | Op::TlsMutualRootFile
             | Op::TlsPrepareListener => {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
-                self.net.tls_config(op, buf, arg, owner, id)
+                self.network().tls_config(op, buf, arg, owner, id)
             }
-            #[cfg(not(target_family = "wasm"))]
             Op::TlsAccept => {
                 let deadline = self.host_deadline(w)?;
                 let id = match w.pending_socket {
@@ -351,37 +417,51 @@ impl Services {
                             .next_id
                             .checked_add(1)
                             .ok_or(io::ErrorKind::OutOfMemory)?;
-                        self.net.tls_accept(arg, owner, id)?;
+                        self.network().tls_accept(arg, owner, id)?;
                         self.next_id = id;
                         w.pending_socket = Some(id);
                         id
                     }
                 };
-                self.net.tls_handshake(id, deadline)
+                self.network().tls_handshake(id, deadline)
             }
-            #[cfg(not(target_family = "wasm"))]
-            op if op.is_tls() => self.net.tls_input(op, buf, arg, self.host_deadline(w)?),
+            _ => {
+                let deadline = self.host_deadline(w)?;
+                self.network().tls_input(op, buf, arg, deadline)
+            }
+        }
+    }
+    fn try_net_input(
+        &mut self,
+        op: Op,
+        buf: &[u8],
+        arg: i64,
+        owner: usize,
+        w: &mut Wait,
+    ) -> io::Result<i64> {
+        let sim = self.is_sim();
+        match op {
             Op::NetListen | Op::NetUdpBind => {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
-                self.net.bind(op, buf, 0, sim, owner, id)
+                self.network().bind(op, buf, 0, sim, owner, id)
             }
             Op::NetListenOpts | Op::NetUdpBindOpts => {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
-                self.net.bind(op, buf, arg, sim, owner, id)
+                self.network().bind(op, buf, arg, sim, owner, id)
             }
             Op::NetUnixListen => {
                 let id = self.new_id().ok_or(io::ErrorKind::OutOfMemory)?;
-                self.net.unix_listen(buf, sim, owner, id)
+                self.network().unix_listen(buf, sim, owner, id)
             }
             Op::NetInterfacesSize => {
-                self.interface_snapshot = None;
-                let snapshot = Network::interfaces(sim)?;
+                self.network().interface_snapshot = None;
+                let snapshot = crate::network::Network::interfaces(sim)?;
                 let size = snapshot.len() as i64;
-                self.interface_snapshot = Some(snapshot);
+                self.network().interface_snapshot = Some(snapshot);
                 Ok(size)
             }
             op if (Op::NetJoinV4 as i64..=Op::NetMulticastIfV6 as i64).contains(&(op as i64)) => {
-                self.net.multicast(op, arg, buf, sim)
+                self.network().multicast(op, arg, buf, sim)
             }
             Op::NetConnect | Op::NetUnixConnect => {
                 let id = match w.pending_socket {
@@ -389,10 +469,11 @@ impl Services {
                     None => self.new_id().ok_or(io::ErrorKind::OutOfMemory)?,
                 };
                 if op == Op::NetUnixConnect {
-                    self.net
+                    self.network()
                         .unix_connect(buf, sim, owner, id, &mut w.pending_socket)
                 } else {
-                    self.net.connect(buf, sim, owner, id, &mut w.pending_socket)
+                    self.network()
+                        .connect(buf, sim, owner, id, &mut w.pending_socket)
                 }
             }
             Op::NetAccept => {
@@ -400,7 +481,7 @@ impl Services {
                     .next_id
                     .checked_add(1)
                     .ok_or(io::ErrorKind::OutOfMemory)?;
-                let accepted = self.net.accept(arg, owner, id)?;
+                let accepted = self.network().accept(arg, owner, id)?;
                 self.next_id = id;
                 Ok(accepted)
             }
@@ -409,42 +490,37 @@ impl Services {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 let mode = i64::from_le_bytes(buf.try_into().unwrap());
-                self.net.shutdown(arg, mode)
+                self.network().shutdown(arg, mode)
             }
             Op::NetSetNodelay => {
                 if buf.len() != 8 {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 let enabled = i64::from_le_bytes(buf.try_into().unwrap());
-                self.net.set_nodelay(arg, enabled)
+                self.network().set_nodelay(arg, enabled)
             }
-            Op::NetSend | Op::NetSendTo => self.net.send(op, arg, buf).map(|n| n as i64),
-            Op::NetTarget => self.net.target(arg, buf, sim),
-            Op::NetFault => self.net.inject(buf, sim),
+            Op::NetSend | Op::NetSendTo => self.network().send(op, arg, buf).map(|n| n as i64),
+            Op::NetTarget => self.network().target(arg, buf, sim),
+            Op::NetFault => self.network().inject(buf, sim),
             Op::NetSimDns => {
                 let (host, _) = self
                     .take_resolve_target()
                     .ok_or(io::ErrorKind::InvalidInput)?;
-                self.net.sim_dns(&host, buf, arg, sim)
+                self.network().sim_dns(&host, buf, arg, sim)
             }
-            Op::NetScopeId => self.net.scope_id(buf, sim),
+            Op::NetScopeId => self.network().scope_id(buf, sim),
             _ => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
-    pub fn output(&mut self, op: Op, buf: &mut [u8], arg: i64) -> i64 {
-        if op.is_tls() && (self.is_sim() || cfg!(target_family = "wasm")) {
-            return -4;
-        }
-        let result = self.drive(op, arg, self.operation_timeout(op), |s, wait| {
+    /// A Net output op. It never reaches TLS code.
+    pub fn net_output(&mut self, op: Op, buf: &mut [u8], arg: i64) -> i64 {
+        let result = self.drive(op, arg, self.operation_timeout(op), io_status, |s, wait| {
             let count = match op {
-                #[cfg(not(target_family = "wasm"))]
-                Op::TlsRecv => s.net.tls_receive(arg, buf, s.host_deadline(wait)?),
-                #[cfg(not(target_family = "wasm"))]
-                Op::TlsPeerIdentity => s.net.tls_peer_identity(arg, buf),
-                Op::NetRecv | Op::NetPeek | Op::NetRecvFrom => s.net.recv(op, arg, buf),
-                Op::NetLocal | Op::NetPeer => s.net.endpoint(arg, op == Op::NetPeer, buf),
+                Op::NetRecv | Op::NetPeek | Op::NetRecvFrom => s.network().recv(op, arg, buf),
+                Op::NetLocal | Op::NetPeer => s.network().endpoint(arg, op == Op::NetPeer, buf),
                 Op::NetInterfaces => {
                     let snapshot = s
+                        .network()
                         .interface_snapshot
                         .take()
                         .ok_or(io::ErrorKind::InvalidInput)?;
@@ -459,13 +535,13 @@ impl Services {
                         .current_resolve_target()
                         .ok_or(io::ErrorKind::InvalidInput)?;
                     if s.is_sim() {
-                        s.net
-                            .resolve_sim(&host, port, s.virtual_time >= wait.deadline, buf)
+                        let timed_out = s.virtual_time >= wait.deadline;
+                        s.network().resolve_sim(&host, port, timed_out, buf)
                     } else {
                         #[cfg(not(target_family = "wasm"))]
                         {
                             let deadline = s.host_deadline(wait)?;
-                            s.net.resolve_host(&host, port, deadline, buf)
+                            s.network().resolve_host(&host, port, deadline, buf)
                         }
                         #[cfg(target_family = "wasm")]
                         {
@@ -481,6 +557,50 @@ impl Services {
         if op == Op::NetResolve && result != crate::standard_io::IO_PENDING {
             let _ = self.take_resolve_target();
         }
+        self.output_done(arg, buf, result)
+    }
+    /// A Tls output op. TLS runs over the network's sockets, so it may use Net code.
+    pub fn tls_output(&mut self, op: Op, buf: &mut [u8], arg: i64) -> i64 {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (op, buf, arg);
+            -4
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.is_sim() {
+                return -4;
+            }
+            let timeout = self.operation_timeout(op);
+            let result = self.drive(
+                op,
+                arg,
+                timeout,
+                crate::network::tls::error_status,
+                |s, wait| {
+                    let count = match op {
+                        Op::TlsRecv => {
+                            let deadline = s.host_deadline(wait)?;
+                            s.network().tls_receive(arg, buf, deadline)
+                        }
+                        Op::TlsPeerIdentity => s.network().tls_peer_identity(arg, buf),
+                        _ => Err(io::ErrorKind::InvalidInput.into()),
+                    }?;
+                    Ok(count as i64)
+                },
+            );
+            self.output_done(arg, buf, result)
+        }
+    }
+    /// A Core scheduling op sent to the output entry point. It has no output form, so it
+    /// fails the way an unserved network output op does.
+    pub fn unserved_output(&mut self, op: Op, arg: i64) -> i64 {
+        self.drive(op, arg, self.operation_timeout(op), io_status, |_, _| {
+            Err(io::ErrorKind::InvalidInput.into())
+        })
+    }
+    // The trace line of a completed Net or Tls output op.
+    fn output_done(&mut self, arg: i64, buf: &[u8], result: i64) -> i64 {
         if result >= 0 {
             self.record(|| {
                 format!(
@@ -506,7 +626,8 @@ impl Services {
             Op::NetReadv,
             id,
             self.operation_timeout(Op::NetRecv),
-            |s, _| s.net.read_vectors(id, views).map(|n| n as i64),
+            io_status,
+            |s, _| s.network().read_vectors(id, views).map(|n| n as i64),
         )
     }
 
@@ -515,7 +636,8 @@ impl Services {
             Op::NetWritev,
             id,
             self.operation_timeout(Op::NetSend),
-            |s, _| s.net.write_vectors(id, views).map(|n| n as i64),
+            io_status,
+            |s, _| s.network().write_vectors(id, views).map(|n| n as i64),
         )
     }
 
@@ -524,18 +646,20 @@ impl Services {
         op: Op,
         arg: i64,
         timeout: i64,
+        status: Status,
         attempt: impl FnMut(&mut Self, &mut Wait) -> io::Result<i64>,
     ) -> i64 {
         let Ok(ms) = u64::try_from(timeout) else {
             return -1;
         };
-        self.drive_for(op, arg, Duration::from_millis(ms), attempt)
+        self.drive_for(op, arg, Duration::from_millis(ms), status, attempt)
     }
     fn drive_for(
         &mut self,
         op: Op,
         arg: i64,
         timeout: Duration,
+        status: Status,
         mut attempt: impl FnMut(&mut Self, &mut Wait) -> io::Result<i64>,
     ) -> i64 {
         let previous = self.current_wait();
@@ -572,9 +696,7 @@ impl Services {
                         break -1;
                     }
                 }
-                #[cfg(not(target_family = "wasm"))]
-                Err(e) if op.is_tls() => break crate::network::tls::error_status(op, &e),
-                Err(e) => break crate::standard_io::io_error_code(e.kind()),
+                Err(e) => break status(op, &e),
             }
         };
         if result < 0

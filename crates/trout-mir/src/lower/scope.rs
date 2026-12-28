@@ -2,7 +2,7 @@
 //! Each suspension has a matching cancellation edge with its live lexical cleanups.
 use super::*;
 use MirOperand::{ConstI64 as C, Local};
-use trout_runtime::standard_io::Op;
+use trout_runtime::standard_io::{Op, Subsystem};
 
 const COMPLETE: i64 = -1;
 const FAILED: i64 = -2;
@@ -213,8 +213,9 @@ impl FnLowerer<'_> {
         self.terminate(MirTerminator::Jump(label.into()));
     }
     fn schedule(&mut self, op: Op, arg: MirOperand) {
+        debug_assert!(!op.writes());
         let n = self.runtime_call(
-            "trout_rt_input",
+            Subsystem::symbol_for(op),
             MirType::I64,
             vec![
                 (C(op as i64), MirType::I64),
@@ -636,5 +637,79 @@ impl FnLowerer<'_> {
         }
         self.start_block(done);
         Ok(LoweredVal::AggregatePtr { ptr_local: ptr, ty })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn callee(stmts: &[MirStmt]) -> &str {
+        match stmts.last() {
+            Some(MirStmt::Call { callee, .. }) => callee,
+            other => panic!("expected a runtime call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_op_routes_to_its_own_symbol() {
+        let mut index = WorkspaceIndex::new(&[], &BTreeMap::new(), &BTreeSet::new(), false);
+        let mut lowerer = FnLowerer {
+            index: &mut index,
+            subst: BTreeMap::new(),
+            channel_library: false,
+            capture_context: "routing".into(),
+            ret_ty: ResolvedTy::Unit,
+            ret_out_ptr: None,
+            locals: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            closures: BTreeMap::new(),
+            blocks: Vec::new(),
+            cur_label: "entry".into(),
+            cur_stmts: Vec::new(),
+            terminated: false,
+            tmp_id: 0,
+            bb_id: 0,
+            regions: Regions::default(),
+            task: None,
+            inline: Vec::new(),
+            loop_stack: Vec::new(),
+        };
+        for op in Op::ALL.iter().copied() {
+            let s = op.subsystem();
+            let expected = if op.writes() {
+                s.output_symbol()
+            } else {
+                s.input_symbol()
+            };
+            lowerer.call_buffer(op, "buf".into(), C(0), C(0), C(0));
+            assert_eq!(callee(&lowerer.cur_stmts), expected, "{op:?}");
+            assert_eq!(Subsystem::from_symbol(expected), Some((s, op.writes())));
+        }
+        for op in [
+            Op::ScopeBegin,
+            Op::ScopeBeginMany,
+            Op::ScopeTask,
+            Op::ScopeWait,
+            Op::ScopeCancel,
+            Op::ScopeEnd,
+            Op::ScopePark,
+            Op::ScopeResume,
+        ] {
+            lowerer.blocks.clear();
+            lowerer.cur_stmts.clear();
+            lowerer.schedule(op, C(0));
+            let calls: Vec<&str> = lowerer
+                .blocks
+                .iter()
+                .flat_map(|b| &b.stmts)
+                .chain(&lowerer.cur_stmts)
+                .filter_map(|s| match s {
+                    MirStmt::Call { callee, .. } => Some(callee.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(calls, [op.subsystem().input_symbol()], "{op:?}");
+        }
     }
 }
