@@ -1,11 +1,14 @@
 //! Scalar and byte-buffer operations shared by both native backends and MIR.
 mod compression;
+mod crypto_slots;
 mod file_locks;
 mod mappings;
 mod processes;
+mod slots;
 mod subsystem;
 mod temp_files;
 pub mod vectored;
+pub(crate) use slots::{CoreCtx, SubsystemState};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -600,15 +603,17 @@ pub struct FileTable {
     virtual_locks: BTreeMap<i64, bool>,
     mappings: BTreeMap<i64, (usize, mappings::Mapping)>,
     subprocesses: processes::Subprocesses,
-    compression: BTreeMap<i64, (usize, compression::Stream)>,
-    digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
-    crypto_handles: BTreeMap<i64, (usize, crate::crypto::CryptoHandle)>,
+    // Compression and crypto handles, created by the first call into that subsystem.
+    slots: slots::Slots,
     events: Vec<(i64, i64)>,
     virtual_fs: Option<VirtualFs>,
     // The lowering stages a path or offset immediately before a two-argument op, without suspension.
     fs_target: Option<PathBuf>,
     fs_offset: Option<i64>,
     crypto: crate::crypto::Pending,
+    // Every id `release_handle` is asked to close, in order, so tests can pin release order.
+    #[cfg(test)]
+    close_log: Vec<i64>,
 }
 impl FileTable {
     pub fn simulated() -> Self {
@@ -633,9 +638,7 @@ impl FileTable {
             + self.dirs.len()
             + self.mappings.len()
             + self.subprocesses.len()
-            + self.digests.len()
-            + self.crypto_handles.len()
-            + self.compression.len()
+            + self.slots.active()
             + self.services.net.active()
             + usize::from(self.services.scope.is_some())
     }
@@ -771,20 +774,23 @@ impl FileTable {
     }
     pub fn release(&mut self, start: usize, extent: usize) {
         self.threads.release(start, extent);
+        self.slots.release_first(start, extent);
         while let Some(id) = last_owned(&self.files, start, extent)
             .max(last_owned(&self.dirs, start, extent))
             .max(last_owned(&self.mappings, start, extent))
             .max(self.subprocesses.last_owned(start, extent))
-            .max(last_owned(&self.compression, start, extent))
-            .max(last_owned(&self.digests, start, extent))
-            .max(last_owned(&self.crypto_handles, start, extent))
+            .max(self.slots.last_owned(start, extent))
             .max(self.services.net.last_owned(start, extent))
         {
             self.release_handle(id);
         }
     }
     fn release_handle(&mut self, id: i64) {
-        if self.close_compression(id) || self.close_mapping(id) {
+        #[cfg(test)]
+        self.close_log.push(id);
+        // Close attempts keep their historical precedence: compression, mapping, subprocess,
+        // crypto keys and secrets, digests, file, dir, then services and the network.
+        if self.close_slot(Subsystem::Compress, id) || self.close_mapping(id) {
             return;
         }
         if self.subprocesses.close(id) {
@@ -793,46 +799,19 @@ impl FileTable {
             }
             return;
         }
-        if self.take_crypto_handle(id).is_some() {
+        if self.close_slot(Subsystem::CryptoSig, id) || self.close_slot(Subsystem::CryptoHash, id) {
             return;
         }
-        if self.take_digest(id).is_none() && !self.close(id) && !self.close_dir(id) {
+        if !self.close(id) && !self.close_dir(id) {
             self.services.close(id);
         }
     }
-    fn new_crypto_handle(
-        &mut self,
-        owner: usize,
-        handle: crate::crypto::CryptoHandle,
-    ) -> Option<i64> {
-        let id = self.services.new_id()?;
-        self.crypto_handles.insert(id, (owner, handle));
-        if let Some(scope) = &mut self.services.scope {
-            scope.acquired(id);
-        }
-        Some(id)
+    fn close_slot(&mut self, sub: Subsystem, id: i64) -> bool {
+        self.slots.close(sub, &mut self.services, id)
     }
-    fn take_crypto_handle(&mut self, id: i64) -> Option<crate::crypto::CryptoHandle> {
-        let (_, handle) = self.crypto_handles.remove(&id)?;
-        if let Some(scope) = &mut self.services.scope {
-            scope.released(id);
-        }
-        Some(handle)
-    }
-    fn new_digest(&mut self, owner: usize) -> Option<i64> {
-        let id = self.services.new_id()?;
-        self.digests.insert(id, (owner, Default::default()));
-        if let Some(scope) = &mut self.services.scope {
-            scope.acquired(id);
-        }
-        Some(id)
-    }
-    fn take_digest(&mut self, id: i64) -> Option<crate::crypto::Sha256Stream> {
-        let (_, digest) = self.digests.remove(&id)?;
-        if let Some(scope) = &mut self.services.scope {
-            scope.released(id);
-        }
-        Some(digest)
+    /// The slot of type `T`, created on first use.
+    pub(crate) fn slot_mut<T: SubsystemState + Default>(&mut self) -> &mut T {
+        self.slots.get_or_insert()
     }
     pub fn close(&mut self, id: i64) -> bool {
         self.virtual_locks.remove(&id);
@@ -2280,490 +2259,60 @@ impl FileTable {
         Ok(bytes)
     }
 
-    fn close_crypto_handle(
-        &mut self,
-        id: i64,
-        expected: impl FnOnce(&crate::crypto::CryptoHandle) -> bool,
-    ) -> bool {
-        if self
-            .crypto_handles
-            .get(&id)
-            .is_some_and(|(_, h)| expected(h))
-        {
-            self.take_crypto_handle(id).is_some()
-        } else {
-            false
+    /// All-subsystem router, for the MIR interpreter and unit tests. Compiled code calls
+    /// each subsystem's own entry point instead, so it links only the subsystems it uses.
+    pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        match Op::from_i64(op).map(Op::subsystem) {
+            Some(Subsystem::Compress) => self.compress_input(op, buf, arg, owner),
+            Some(Subsystem::CryptoHash) => self.crypto_hash_input(op, buf, arg, owner),
+            Some(Subsystem::CryptoAead) => self.crypto_aead_input(op, buf, arg, owner),
+            Some(Subsystem::CryptoSig) => self.crypto_sig_input(op, buf, arg, owner),
+            sub => self.unsplit_input(sub.unwrap_or(Subsystem::Core), op, buf, arg, owner),
         }
     }
-
-    fn crypto_handle_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> Option<i64> {
-        use crate::crypto::{self, CryptoHandle, Sha384Stream, Sha512Stream};
-        use ml_dsa::{MlDsa65, MlDsa87};
-        use subtle::ConstantTimeEq;
-        use zeroize::Zeroizing;
-
-        Some(match op {
-            x if x == Op::Sha384Init as i64 => self
-                .new_crypto_handle(owner, CryptoHandle::Sha384(Sha384Stream::default()))
-                .unwrap_or(-1),
-            x if x == Op::Sha384Update as i64 => {
-                let Some((_, CryptoHandle::Sha384(state))) = self.crypto_handles.get_mut(&arg)
-                else {
-                    return Some(-1);
-                };
-                if state.update(buf) { 0 } else { -2 }
-            }
-            x if x == Op::Sha384Discard as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Sha384(_))) {
-                    0
-                } else {
-                    -1
-                }
-            }
-            x if x == Op::Sha512Init as i64 => self
-                .new_crypto_handle(owner, CryptoHandle::Sha512(Sha512Stream::default()))
-                .unwrap_or(-1),
-            x if x == Op::Sha512Update as i64 => {
-                let Some((_, CryptoHandle::Sha512(state))) = self.crypto_handles.get_mut(&arg)
-                else {
-                    return Some(-1);
-                };
-                if state.update(buf) { 0 } else { -2 }
-            }
-            x if x == Op::Sha512Discard as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Sha512(_))) {
-                    0
-                } else {
-                    -1
-                }
-            }
-            x if x == Op::Ed25519Generate as i64 => {
-                let mut seed = Zeroizing::new([0u8; crypto::ED25519_KEY_LEN]);
-                if self.services.secure_random(seed.as_mut()) != crypto::ED25519_KEY_LEN as i64 {
-                    return Some(-2);
-                }
-                let sk = crypto::ed25519_from_seed(&seed);
-                self.new_crypto_handle(owner, CryptoHandle::Ed25519(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::Ed25519FromSeed as i64 => {
-                let Ok(seed) = <[u8; crypto::ED25519_KEY_LEN]>::try_from(buf) else {
-                    return Some(-3);
-                };
-                let seed = Zeroizing::new(seed);
-                let sk = crypto::ed25519_from_seed(&seed);
-                self.new_crypto_handle(owner, CryptoHandle::Ed25519(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::Ed25519SignMsg as i64 => {
-                self.crypto.clear();
-                let Some((_, CryptoHandle::Ed25519(sk))) = self.crypto_handles.get(&arg) else {
-                    self.crypto.set_key_error(-6);
-                    return Some(-6);
-                };
-                let sig = crypto::ed25519_sign(sk, buf);
-                self.crypto.set_output(sig.to_vec());
-                0
-            }
-            x if x == Op::Ed25519Close as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Ed25519(_))) {
-                    0
-                } else {
-                    -6
-                }
-            }
-            x if x == Op::EcdsaP256Generate as i64 => {
-                let mut scalar = Zeroizing::new([0u8; crypto::ECDSA_P256_SCALAR_LEN]);
-                let mut sk = None;
-                for _ in 0..64 {
-                    if self.services.secure_random(scalar.as_mut())
-                        != crypto::ECDSA_P256_SCALAR_LEN as i64
-                    {
-                        return Some(-2);
-                    }
-                    if let Some(key) = crypto::ecdsa_p256_from_bytes(&scalar) {
-                        sk = Some(key);
-                        break;
-                    }
-                }
-                let Some(sk) = sk else {
-                    return Some(-1);
-                };
-                self.new_crypto_handle(owner, CryptoHandle::EcdsaP256(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::EcdsaP256FromBytes as i64 => {
-                let Ok(secret) = <[u8; crypto::ECDSA_P256_SCALAR_LEN]>::try_from(buf) else {
-                    return Some(-3);
-                };
-                let secret = Zeroizing::new(secret);
-                let Some(sk) = crypto::ecdsa_p256_from_bytes(&secret) else {
-                    return Some(-7);
-                };
-                self.new_crypto_handle(owner, CryptoHandle::EcdsaP256(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::EcdsaP256SignMsg as i64 => {
-                self.crypto.clear();
-                let Some((_, CryptoHandle::EcdsaP256(sk))) = self.crypto_handles.get(&arg) else {
-                    self.crypto.set_key_error(-6);
-                    return Some(-6);
-                };
-                let sig = crypto::ecdsa_p256_sign(sk, buf);
-                self.crypto.set_output(sig.to_vec());
-                0
-            }
-            x if x == Op::EcdsaP256Close as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::EcdsaP256(_))) {
-                    0
-                } else {
-                    -6
-                }
-            }
-            x if x == Op::EcdsaP384Generate as i64 => {
-                let mut scalar = Zeroizing::new([0u8; crypto::ECDSA_P384_SCALAR_LEN]);
-                let mut sk = None;
-                for _ in 0..64 {
-                    if self.services.secure_random(scalar.as_mut())
-                        != crypto::ECDSA_P384_SCALAR_LEN as i64
-                    {
-                        return Some(-2);
-                    }
-                    if let Some(key) = crypto::ecdsa_p384_from_bytes(&scalar) {
-                        sk = Some(key);
-                        break;
-                    }
-                }
-                let Some(sk) = sk else {
-                    return Some(-1);
-                };
-                self.new_crypto_handle(owner, CryptoHandle::EcdsaP384(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::EcdsaP384FromBytes as i64 => {
-                let Ok(secret) = <[u8; crypto::ECDSA_P384_SCALAR_LEN]>::try_from(buf) else {
-                    return Some(-3);
-                };
-                let secret = Zeroizing::new(secret);
-                let Some(sk) = crypto::ecdsa_p384_from_bytes(&secret) else {
-                    return Some(-7);
-                };
-                self.new_crypto_handle(owner, CryptoHandle::EcdsaP384(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::EcdsaP384SignMsg as i64 => {
-                self.crypto.clear();
-                let Some((_, CryptoHandle::EcdsaP384(sk))) = self.crypto_handles.get(&arg) else {
-                    self.crypto.set_key_error(-6);
-                    return Some(-6);
-                };
-                let sig = crypto::ecdsa_p384_sign(sk, buf);
-                self.crypto.set_output(sig.to_vec());
-                0
-            }
-            x if x == Op::EcdsaP384Close as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::EcdsaP384(_))) {
-                    0
-                } else {
-                    -6
-                }
-            }
-            x if x == Op::X25519Generate as i64 => {
-                let mut secret = Zeroizing::new([0u8; crypto::X25519_KEY_LEN]);
-                if self.services.secure_random(secret.as_mut()) != crypto::X25519_KEY_LEN as i64 {
-                    return Some(-2);
-                }
-                self.new_crypto_handle(owner, CryptoHandle::X25519(secret))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::X25519FromBytes as i64 => {
-                let Ok(secret) = <[u8; crypto::X25519_KEY_LEN]>::try_from(buf) else {
-                    return Some(-3);
-                };
-                self.new_crypto_handle(owner, CryptoHandle::X25519(Zeroizing::new(secret)))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::X25519DhPeer as i64 => {
-                self.crypto.clear();
-                let Some((_, CryptoHandle::X25519(secret))) = self.crypto_handles.get(&arg) else {
-                    self.crypto.set_key_error(-6);
-                    return Some(-6);
-                };
-                let Ok(peer) = <[u8; crypto::X25519_KEY_LEN]>::try_from(buf) else {
-                    self.crypto.set_key_error(-3);
-                    return Some(-3);
-                };
-                match crypto::x25519_dh(secret, &peer) {
-                    Some(shared) => {
-                        self.crypto.set_output(shared.to_vec());
-                        0
-                    }
-                    None => {
-                        self.crypto.set_key_error(-4);
-                        -4
-                    }
-                }
-            }
-            x if x == Op::X25519Close as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::X25519(_))) {
-                    0
-                } else {
-                    -6
-                }
-            }
-            x if x == Op::MlDsa65Generate as i64 => {
-                let mut seed = Zeroizing::new([0u8; crypto::ML_DSA_SEED_LEN]);
-                if self.services.secure_random(seed.as_mut()) != crypto::ML_DSA_SEED_LEN as i64 {
-                    return Some(-2);
-                }
-                let sk = crypto::ml_dsa_from_seed::<MlDsa65>(&seed);
-                self.new_crypto_handle(owner, CryptoHandle::MlDsa65(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::MlDsa65FromSeed as i64 => {
-                let Ok(seed) = <[u8; crypto::ML_DSA_SEED_LEN]>::try_from(buf) else {
-                    return Some(-3);
-                };
-                let seed = Zeroizing::new(seed);
-                let sk = crypto::ml_dsa_from_seed::<MlDsa65>(&seed);
-                self.new_crypto_handle(owner, CryptoHandle::MlDsa65(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::MlDsa65SignMsg as i64 => {
-                self.crypto.clear();
-                let Some((_, CryptoHandle::MlDsa65(sk))) = self.crypto_handles.get(&arg) else {
-                    self.crypto.set_key_error(-6);
-                    return Some(-6);
-                };
-                let Some(sig) = crypto::ml_dsa_sign(sk, buf) else {
-                    return Some(-1);
-                };
-                self.crypto.set_output(sig);
-                0
-            }
-            x if x == Op::MlDsa65Close as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::MlDsa65(_))) {
-                    0
-                } else {
-                    -6
-                }
-            }
-            x if x == Op::MlDsa87Generate as i64 => {
-                let mut seed = Zeroizing::new([0u8; crypto::ML_DSA_SEED_LEN]);
-                if self.services.secure_random(seed.as_mut()) != crypto::ML_DSA_SEED_LEN as i64 {
-                    return Some(-2);
-                }
-                let sk = crypto::ml_dsa_from_seed::<MlDsa87>(&seed);
-                self.new_crypto_handle(owner, CryptoHandle::MlDsa87(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::MlDsa87FromSeed as i64 => {
-                let Ok(seed) = <[u8; crypto::ML_DSA_SEED_LEN]>::try_from(buf) else {
-                    return Some(-3);
-                };
-                let seed = Zeroizing::new(seed);
-                let sk = crypto::ml_dsa_from_seed::<MlDsa87>(&seed);
-                self.new_crypto_handle(owner, CryptoHandle::MlDsa87(sk))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::MlDsa87SignMsg as i64 => {
-                self.crypto.clear();
-                let Some((_, CryptoHandle::MlDsa87(sk))) = self.crypto_handles.get(&arg) else {
-                    self.crypto.set_key_error(-6);
-                    return Some(-6);
-                };
-                let Some(sig) = crypto::ml_dsa_sign(sk, buf) else {
-                    return Some(-1);
-                };
-                self.crypto.set_output(sig);
-                0
-            }
-            x if x == Op::MlDsa87Close as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::MlDsa87(_))) {
-                    0
-                } else {
-                    -6
-                }
-            }
-            x if x == Op::SecretFromBytes as i64 => {
-                if buf.len() > crypto::SECRET_MAX_LEN {
-                    return Some(-3);
-                }
-                let mut data = Zeroizing::new(Vec::new());
-                if data.try_reserve_exact(buf.len()).is_err() {
-                    return Some(-1);
-                }
-                data.extend_from_slice(buf);
-                self.new_crypto_handle(owner, CryptoHandle::Secret(data))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::SecretGenerate as i64 => {
-                let Ok(len) = usize::try_from(arg) else {
-                    return Some(-3);
-                };
-                if len > crypto::SECRET_MAX_LEN {
-                    return Some(-3);
-                }
-                let mut data = Zeroizing::new(Vec::new());
-                if data.try_reserve_exact(len).is_err() {
-                    return Some(-1);
-                }
-                data.resize(len, 0);
-                if self.services.secure_random(data.as_mut_slice()) != len as i64 {
-                    return Some(-2);
-                }
-                self.new_crypto_handle(owner, CryptoHandle::Secret(data))
-                    .unwrap_or(-1)
-            }
-            x if x == Op::SecretEq as i64 => {
-                let Ok(other_bytes) = <[u8; 8]>::try_from(buf) else {
-                    return Some(-1);
-                };
-                let other = i64::from_le_bytes(other_bytes);
-                let Some((_, CryptoHandle::Secret(a))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                let Some((_, CryptoHandle::Secret(b))) = self.crypto_handles.get(&other) else {
-                    return Some(-6);
-                };
-                i64::from(a.len() == b.len() && bool::from(a.as_slice().ct_eq(b.as_slice())))
-            }
-            x if x == Op::SecretClose as i64 => {
-                if self.close_crypto_handle(arg, |h| matches!(h, CryptoHandle::Secret(_))) {
-                    0
-                } else {
-                    -6
-                }
-            }
-            _ => return None,
-        })
+    /// All-subsystem router for output ops; see `input`.
+    pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        match Op::from_i64(op).map(Op::subsystem) {
+            Some(Subsystem::Compress) => self.compress_output(op, buf, arg),
+            Some(Subsystem::CryptoHash) => self.crypto_hash_output(op, buf, arg),
+            Some(Subsystem::CryptoAead) => self.crypto_aead_output(op, buf, arg),
+            Some(Subsystem::CryptoSig) => self.crypto_sig_output(op, buf, arg),
+            sub => self.unsplit_output(sub.unwrap_or(Subsystem::Core), op, buf, arg),
+        }
     }
-
-    fn crypto_handle_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> Option<i64> {
-        use crate::crypto::{self, CryptoHandle};
-
-        Some(match op {
-            x if x == Op::Sha384Finalize as i64 => {
-                if buf.len() != 48 {
-                    return Some(-1);
-                }
-                if !self
-                    .crypto_handles
-                    .get(&arg)
-                    .is_some_and(|(_, h)| matches!(h, CryptoHandle::Sha384(_)))
-                {
-                    return Some(-1);
-                }
-                let Some(CryptoHandle::Sha384(stream)) = self.take_crypto_handle(arg) else {
-                    return Some(-1);
-                };
-                buf.copy_from_slice(&stream.finalize());
-                48
-            }
-            x if x == Op::Sha512Finalize as i64 => {
-                if buf.len() != 64 {
-                    return Some(-1);
-                }
-                if !self
-                    .crypto_handles
-                    .get(&arg)
-                    .is_some_and(|(_, h)| matches!(h, CryptoHandle::Sha512(_)))
-                {
-                    return Some(-1);
-                }
-                let Some(CryptoHandle::Sha512(stream)) = self.take_crypto_handle(arg) else {
-                    return Some(-1);
-                };
-                buf.copy_from_slice(&stream.finalize());
-                64
-            }
-            x if x == Op::Ed25519PublicKey as i64 => {
-                if buf.len() != crypto::ED25519_KEY_LEN {
-                    return Some(-1);
-                }
-                let Some((_, CryptoHandle::Ed25519(sk))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                buf.copy_from_slice(&sk.verifying_key().to_bytes());
-                crypto::ED25519_KEY_LEN as i64
-            }
-            x if x == Op::EcdsaP256PublicKey as i64 => {
-                if buf.len() != crypto::ECDSA_P256_PK_LEN {
-                    return Some(-1);
-                }
-                let Some((_, CryptoHandle::EcdsaP256(sk))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                buf.copy_from_slice(&crypto::ecdsa_p256_public_key(sk));
-                crypto::ECDSA_P256_PK_LEN as i64
-            }
-            x if x == Op::EcdsaP384PublicKey as i64 => {
-                if buf.len() != crypto::ECDSA_P384_PK_LEN {
-                    return Some(-1);
-                }
-                let Some((_, CryptoHandle::EcdsaP384(sk))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                buf.copy_from_slice(&crypto::ecdsa_p384_public_key(sk));
-                crypto::ECDSA_P384_PK_LEN as i64
-            }
-            x if x == Op::X25519PublicKey as i64 => {
-                if buf.len() != crypto::X25519_KEY_LEN {
-                    return Some(-1);
-                }
-                let Some((_, CryptoHandle::X25519(secret))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                buf.copy_from_slice(&crypto::x25519_public_key(secret));
-                crypto::X25519_KEY_LEN as i64
-            }
-            x if x == Op::MlDsa65PublicKey as i64 => {
-                if buf.len() != crypto::ML_DSA_65_PK_LEN {
-                    return Some(-1);
-                }
-                let Some((_, CryptoHandle::MlDsa65(sk))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                let pk = crypto::ml_dsa_public_key(sk);
-                if pk.len() != buf.len() {
-                    return Some(-1);
-                }
-                buf.copy_from_slice(&pk);
-                crypto::ML_DSA_65_PK_LEN as i64
-            }
-            x if x == Op::MlDsa87PublicKey as i64 => {
-                if buf.len() != crypto::ML_DSA_87_PK_LEN {
-                    return Some(-1);
-                }
-                let Some((_, CryptoHandle::MlDsa87(sk))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                let pk = crypto::ml_dsa_public_key(sk);
-                if pk.len() != buf.len() {
-                    return Some(-1);
-                }
-                buf.copy_from_slice(&pk);
-                crypto::ML_DSA_87_PK_LEN as i64
-            }
-            x if x == Op::SecretExpose as i64 => {
-                let Some((_, CryptoHandle::Secret(data))) = self.crypto_handles.get(&arg) else {
-                    return Some(-6);
-                };
-                if buf.len() != data.len() {
-                    return Some(-1);
-                }
-                buf.copy_from_slice(data);
-                i64::try_from(buf.len()).unwrap_or(-1)
-            }
-            _ => return None,
-        })
+    /// One subsystem's entry point, for tests that probe it with every op.
+    #[cfg(test)]
+    fn subsystem_input(&mut self, sub: Subsystem, op: i64, buf: &[u8], arg: i64) -> i64 {
+        match sub {
+            Subsystem::Compress => self.compress_input(op, buf, arg, 0),
+            Subsystem::CryptoHash => self.crypto_hash_input(op, buf, arg, 0),
+            Subsystem::CryptoAead => self.crypto_aead_input(op, buf, arg, 0),
+            Subsystem::CryptoSig => self.crypto_sig_input(op, buf, arg, 0),
+            _ => self.unsplit_input(sub, op, buf, arg, 0),
+        }
     }
-
-    pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
-        if (Op::ZstdEncode as i64..=Op::CompressionClose as i64).contains(&op)
-            || op == Op::CompressionFlush as i64
-        {
-            return self.compression_input(op, buf, arg, owner);
+    #[cfg(test)]
+    fn subsystem_output(&mut self, sub: Subsystem, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        match sub {
+            Subsystem::Compress => self.compress_output(op, buf, arg),
+            Subsystem::CryptoHash => self.crypto_hash_output(op, buf, arg),
+            Subsystem::CryptoAead => self.crypto_aead_output(op, buf, arg),
+            Subsystem::CryptoSig => self.crypto_sig_output(op, buf, arg),
+            _ => self.unsplit_output(sub, op, buf, arg),
+        }
+    }
+    /// The entry point shared by every subsystem that has no slot of its own yet. It never
+    /// reaches compression or crypto code.
+    pub fn unsplit_input(
+        &mut self,
+        sub: Subsystem,
+        op: i64,
+        buf: &[u8],
+        arg: i64,
+        owner: usize,
+    ) -> i64 {
+        if !slots::admit(sub, op) {
+            return UNKNOWN_OP;
         }
         if (Op::MmapOpen as i64..=Op::MmapAddress as i64).contains(&op) {
             return self.mapping_op(op, buf, arg, owner);
@@ -2804,12 +2353,6 @@ impl FileTable {
             && let Err(e) = crate::sigpipe::catch_sigpipe()
         {
             return io_error_code(e.kind());
-        }
-        if let Some(op) = crate::crypto::operation(op) {
-            return self.crypto.input(op, buf, arg);
-        }
-        if let Some(result) = self.crypto_handle_input(op, buf, arg, owner) {
-            return result;
         }
         if let Some(op) = processes::operation(op) {
             return self
@@ -2976,20 +2519,6 @@ impl FileTable {
             return result;
         }
         let n = match op {
-            x if x == Op::Sha256Init as i64 => return self.new_digest(owner).unwrap_or(-1),
-            x if x == Op::Sha256Update as i64 => {
-                let Some((_, state)) = self.digests.get_mut(&arg) else {
-                    return -1;
-                };
-                return if state.update(buf) { 0 } else { -2 };
-            }
-            x if x == Op::Sha256Discard as i64 => {
-                return if self.take_digest(arg).is_some() {
-                    0
-                } else {
-                    -1
-                };
-            }
             x if x == Op::FileOpen as i64 || x == Op::FileCreate as i64 => {
                 let create = x == Op::FileCreate as i64;
                 let mode = if create { Op::FileCreate } else { Op::FileOpen };
@@ -3110,9 +2639,10 @@ impl FileTable {
         };
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
     }
-    pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
-        if op == Op::CompressionRead as i64 {
-            return self.compression_read(arg, buf);
+    /// Output-op counterpart of `unsplit_input`.
+    pub fn unsplit_output(&mut self, sub: Subsystem, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !slots::admit(sub, op) {
+            return UNKNOWN_OP;
         }
         if let Some(op) = crate::threads::operation(op) {
             return self.threads.output(op, buf, arg);
@@ -3161,22 +2691,6 @@ impl FileTable {
             return self
                 .process_output(op, buf, arg)
                 .unwrap_or_else(|e| io_error_code(e.kind()));
-        }
-        if op == Op::Sha256Finalize as i64 {
-            let Some(digest) = self.take_digest(arg) else {
-                return -1;
-            };
-            if buf.len() != 32 {
-                return -1;
-            }
-            buf.copy_from_slice(&digest.finalize());
-            return 32;
-        }
-        if let Some(result) = self.crypto_handle_output(op, buf, arg) {
-            return result;
-        }
-        if let Some(op) = crate::crypto::operation(op) {
-            return self.crypto.output(op, buf);
         }
         if op == Op::FileReadDir as i64 {
             let entries = match self.read_directory(buf.len()) {
@@ -3368,6 +2882,22 @@ pub fn process<T>(f: impl FnOnce(&mut FileTable) -> T) -> T {
     crate::release_hook::register(release_owned);
     PROCESS.with_borrow_mut(|p| f(p.files()))
 }
+// Direct per-subsystem entry points. Each reaches only its own subsystem's code and slot, so
+// a program links a subsystem only when it calls that subsystem's ABI symbol.
+macro_rules! dispatch {
+    ($input:ident => $input_method:ident, $output:ident => $output_method:ident) => {
+        pub fn $input(op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+            process(|p| p.$input_method(op, buf, arg, owner))
+        }
+        pub fn $output(op: i64, buf: &mut [u8], arg: i64) -> i64 {
+            process(|p| p.$output_method(op, buf, arg))
+        }
+    };
+}
+dispatch!(dispatch_input_compress => compress_input, dispatch_output_compress => compress_output);
+dispatch!(dispatch_input_crypto_hash => crypto_hash_input, dispatch_output_crypto_hash => crypto_hash_output);
+dispatch!(dispatch_input_crypto_aead => crypto_aead_input, dispatch_output_crypto_aead => crypto_aead_output);
+dispatch!(dispatch_input_crypto_sig => crypto_sig_input, dispatch_output_crypto_sig => crypto_sig_output);
 #[repr(C)]
 pub struct ReplayResult {
     pub passed: i64,
@@ -3519,6 +3049,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn foreign_ops_are_rejected() {
+        for sub in Subsystem::ALL {
+            let mut t = FileTable::simulated();
+            for &op in Op::ALL.iter().filter(|op| op.subsystem() != sub) {
+                let mut buf = [0u8; 8];
+                assert_eq!(
+                    t.subsystem_input(sub, op as i64, &buf, 1),
+                    UNKNOWN_OP,
+                    "{sub:?} input served {op:?}"
+                );
+                assert_eq!(
+                    t.subsystem_output(sub, op as i64, &mut buf, 1),
+                    UNKNOWN_OP,
+                    "{sub:?} output served {op:?}"
+                );
+            }
+            // A rejected op touches nothing: no handle, trace line or event.
+            assert_eq!(t.active(), 0, "{sub:?}");
+            assert!(
+                t.services.trace.is_empty() && t.events.is_empty(),
+                "{sub:?}"
+            );
+        }
+    }
+
     // Golden vector captured on 059f35d. The subsystem split must keep release order.
     #[test]
     fn release_order_across_subsystems_is_stable() {
@@ -3542,6 +3098,9 @@ mod tests {
         let (trace, events) = (t.services.trace.len(), t.events.len());
 
         t.release(100, 16);
+
+        // Every kind, traced or not, closes in one highest-id-first pass.
+        assert_eq!(t.close_log, [8, 7, 6, 5, 4, 3, 2, 1]);
 
         assert_eq!(
             &t.services.trace[trace..],

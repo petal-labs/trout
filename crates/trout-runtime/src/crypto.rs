@@ -22,7 +22,7 @@ use p384::ecdsa::{
     Signature as P384Signature, SigningKey as P384SigningKey, VerifyingKey as P384VerifyingKey,
 };
 use sha2::{Sha256, Sha384, Sha512};
-use std::{fmt, mem};
+use std::{any::Any, fmt, mem};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -133,32 +133,43 @@ impl Sha384Stream {
     }
 }
 
-/// Pool-owned cryptographic handle stored in `FileTable`. Every secret-bearing
-/// variant zeroizes its key material on drop.
-pub(crate) enum CryptoHandle {
+/// Pool-owned CryptoHash handle. Secrets zeroize their bytes on drop.
+pub(crate) enum HashHandle {
     Sha384(Sha384Stream),
     Sha512(Sha512Stream),
+    Secret(Zeroizing<Vec<u8>>),
+}
+
+impl fmt::Debug for HashHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::Sha384(_) => "Sha384",
+            Self::Sha512(_) => "Sha512",
+            Self::Secret(_) => "Secret",
+        };
+        write!(f, "CryptoHandle::{kind} {{ .. }}")
+    }
+}
+
+/// Pool-owned CryptoSig key. Every variant zeroizes its key material on drop.
+pub(crate) enum SigHandle {
     Ed25519(SigningKey),
     EcdsaP256(Box<P256SigningKey>),
     EcdsaP384(Box<P384SigningKey>),
     X25519(Zeroizing<[u8; 32]>),
     MlDsa65(Box<MlDsaSigningKey<MlDsa65>>),
     MlDsa87(Box<MlDsaSigningKey<MlDsa87>>),
-    Secret(Zeroizing<Vec<u8>>),
 }
 
-impl fmt::Debug for CryptoHandle {
+impl fmt::Debug for SigHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self {
-            Self::Sha384(_) => "Sha384",
-            Self::Sha512(_) => "Sha512",
             Self::Ed25519(_) => "Ed25519",
             Self::EcdsaP256(_) => "EcdsaP256",
             Self::EcdsaP384(_) => "EcdsaP384",
             Self::X25519(_) => "X25519",
             Self::MlDsa65(_) => "MlDsa65",
             Self::MlDsa87(_) => "MlDsa87",
-            Self::Secret(_) => "Secret",
         };
         write!(f, "CryptoHandle::{kind} {{ .. }}")
     }
@@ -418,56 +429,93 @@ impl VerifyScheme {
     }
 }
 
+/// The multi-buffer staging cell, kept in core state. HMAC/HKDF, the AEADs, Argon2 and the
+/// signature ops all stage through this one cell, and every op consumes what any other op
+/// left there, so splitting it per family would change behaviour. It names no crypto type:
+/// shared results are plain bytes or a status, and each family stages its own state behind
+/// `Family`, which only that family's code ever creates or downcasts.
 #[derive(Default)]
 pub(crate) enum Pending {
     #[default]
     Empty,
-    Mac(Hmac<Sha256>),
-    Kdf(Hkdf<Sha256>),
-    Mac384(Hmac<Sha384>),
-    Mac512(Hmac<Sha512>),
-    Kdf512(Hkdf<Sha512>),
     Output(Zeroizing<Vec<u8>>),
-    AeadKey(ChaCha20Poly1305),
-    AeadNonce(ChaCha20Poly1305, Nonce),
-    AeadRecord {
-        cipher: ChaCha20Poly1305,
-        nonce: Nonce,
-        record: Zeroizing<Vec<u8>>,
-        seal: bool,
-    },
-    AesGcmKey(Aes256Gcm),
-    AesGcmNonce(Aes256Gcm, AesGcmNonce),
-    AesGcmRecord {
-        cipher: Aes256Gcm,
-        nonce: AesGcmNonce,
-        record: Zeroizing<Vec<u8>>,
-        seal: bool,
-    },
-    AeadOutput(Zeroizing<Vec<u8>>),
-    AuthenticationFailed,
-    Argon2Password(Zeroizing<Vec<u8>>),
-    Argon2Inputs {
-        password: Zeroizing<Vec<u8>>,
-        salt: Zeroizing<Vec<u8>>,
-    },
-    Argon2InvalidParams,
-    VerifyKey {
-        scheme: VerifyScheme,
-        key: Vec<u8>,
-    },
-    VerifyMessage {
-        scheme: VerifyScheme,
-        key: Vec<u8>,
-        message: Vec<u8>,
-    },
     KeyError(i64),
+    Family(Box<dyn Any>),
 }
 
 impl fmt::Debug for Pending {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Pending { .. }")
     }
+}
+
+impl Pending {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    pub(crate) fn set_output(&mut self, bytes: Vec<u8>) {
+        *self = Self::Output(Zeroizing::new(bytes));
+    }
+
+    pub(crate) fn set_key_error(&mut self, code: i64) {
+        *self = Self::KeyError(code);
+    }
+
+    /// Takes the staged state, as seen by the family whose own state type is `S`.
+    fn take_as<S: Any>(&mut self) -> View<S> {
+        match mem::take(self) {
+            Self::Empty => View::Empty,
+            Self::Output(bytes) => View::Output(bytes),
+            Self::KeyError(code) => View::KeyError(code),
+            Self::Family(state) => state
+                .downcast::<S>()
+                .map_or(View::Foreign, |s| View::Own(*s)),
+        }
+    }
+
+    /// The family's own staged state, borrowed in place.
+    fn own_mut<S: Any>(&mut self) -> Option<&mut S> {
+        match self {
+            Self::Family(state) => state.downcast_mut::<S>(),
+            _ => None,
+        }
+    }
+
+    /// Routes `op` to its family, for tests that drive the cell directly.
+    #[cfg(test)]
+    pub(crate) fn input(&mut self, op: Op, bytes: &[u8], output_len: i64) -> i64 {
+        use crate::standard_io::Subsystem;
+        match op.subsystem() {
+            Subsystem::CryptoHash => hash_input(self, op, bytes, output_len),
+            Subsystem::CryptoAead => aead_input(self, op, bytes),
+            _ => sig_input(self, op, bytes, output_len),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn output(&mut self, op: Op, dest: &mut [u8]) -> i64 {
+        use crate::standard_io::Subsystem;
+        match op.subsystem() {
+            Subsystem::CryptoHash => hash_output(self, op, dest),
+            Subsystem::CryptoAead => aead_output(self, op, dest),
+            _ => sig_output(self, op, dest),
+        }
+    }
+}
+
+/// Staged state as one family sees it. `Foreign` is another family's state: it matches none
+/// of this family's arms, exactly as the other family's variants did in the shared enum.
+enum View<S> {
+    Empty,
+    Output(Zeroizing<Vec<u8>>),
+    KeyError(i64),
+    Own(S),
+    Foreign,
+}
+
+fn stage<S: Any>(state: S) -> Pending {
+    Pending::Family(Box::new(state))
 }
 
 fn copy_zeroizing(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
@@ -490,400 +538,479 @@ fn parse_i64_le(bytes: &[u8], start: usize) -> Option<i64> {
     Some(i64::from_le_bytes(arr))
 }
 
-impl Pending {
-    pub(crate) fn clear(&mut self) {
-        *self = Self::Empty;
-    }
+/// HMAC and HKDF state (CryptoHash).
+enum HashState {
+    Mac(Hmac<Sha256>),
+    Kdf(Hkdf<Sha256>),
+    Mac384(Hmac<Sha384>),
+    Mac512(Hmac<Sha512>),
+    Kdf512(Hkdf<Sha512>),
+}
 
-    pub(crate) fn set_output(&mut self, bytes: Vec<u8>) {
-        *self = Self::Output(Zeroizing::new(bytes));
-    }
+/// HKDF-Expand into a fresh zeroizing buffer of `output_len` bytes.
+fn expand_into(
+    info: &[u8],
+    output_len: i64,
+    expand: impl FnOnce(&[u8], &mut [u8]) -> bool,
+) -> Option<Pending> {
+    let len = output_len as usize;
+    let mut output = Zeroizing::new(Vec::new());
+    output.try_reserve_exact(len).ok()?;
+    output.resize(len, 0);
+    expand(info, &mut output).then_some(Pending::Output(output))
+}
 
-    pub(crate) fn set_key_error(&mut self, code: i64) {
-        *self = Self::KeyError(code);
-    }
-
-    pub(crate) fn input(&mut self, op: Op, bytes: &[u8], output_len: i64) -> i64 {
-        if op == Op::CryptoClearPending {
-            *self = Self::Empty;
+pub(crate) fn hash_input(p: &mut Pending, op: Op, bytes: &[u8], output_len: i64) -> i64 {
+    use HashState::*;
+    // A message chunk updates the staged MAC in place; any other state is consumed below.
+    match (op, p.own_mut::<HashState>()) {
+        (Op::HmacMessage, Some(Mac(mac))) => {
+            mac.update(bytes);
             return 0;
         }
-        // Consume the previous state even on errors or a failed verification.
-        *self = match (op, mem::take(self)) {
-            (Op::HmacKey, _) => match Hmac::<Sha256>::new_from_slice(bytes) {
-                Ok(mac) => Self::Mac(mac),
-                Err(_) => return -1,
-            },
-            (Op::HmacMessage, Self::Mac(mut mac)) => {
-                mac.update(bytes);
-                Self::Mac(mac)
-            }
-            (Op::HmacVerify, Self::Mac(mac)) => return mac.verify_slice(bytes).is_ok().into(),
-            (Op::HkdfIkm, Self::Mac(mut extract)) => {
-                // RFC 5869 section 2.2: PRK = HMAC(salt, IKM).
-                extract.update(bytes);
-                let prk = extract.finalize();
-                match Hkdf::<Sha256>::from_prk(prk.as_bytes()) {
-                    Ok(kdf) => Self::Kdf(kdf),
-                    Err(_) => return -1,
-                }
-            }
-            (Op::HkdfPrk, _) => match Hkdf::<Sha256>::from_prk(bytes) {
-                Ok(kdf) => Self::Kdf(kdf),
-                Err(_) => return -1,
-            },
-            (Op::HkdfInfo, Self::Kdf(kdf)) if (0..=255 * 32).contains(&output_len) => {
-                let len = output_len as usize;
-                let mut output = Zeroizing::new(Vec::new());
-                if output.try_reserve_exact(len).is_err() {
-                    return -1;
-                }
-                output.resize(len, 0);
-                if kdf.expand(bytes, &mut output).is_err() {
-                    return -1;
-                }
-                Self::Output(output)
-            }
-            (Op::Hmac384Key, _) => match Hmac::<Sha384>::new_from_slice(bytes) {
-                Ok(mac) => Self::Mac384(mac),
-                Err(_) => return -1,
-            },
-            (Op::Hmac384Message, Self::Mac384(mut mac)) => {
-                mac.update(bytes);
-                Self::Mac384(mac)
-            }
-            (Op::Hmac384Verify, Self::Mac384(mac)) => {
-                return mac.verify_slice(bytes).is_ok().into();
-            }
-            (Op::Hmac512Key, _) => match Hmac::<Sha512>::new_from_slice(bytes) {
-                Ok(mac) => Self::Mac512(mac),
-                Err(_) => return -1,
-            },
-            (Op::Hmac512Message, Self::Mac512(mut mac)) => {
-                mac.update(bytes);
-                Self::Mac512(mac)
-            }
-            (Op::Hmac512Verify, Self::Mac512(mac)) => {
-                return mac.verify_slice(bytes).is_ok().into();
-            }
-            (Op::Hkdf512Ikm, Self::Mac512(mut extract)) => {
-                extract.update(bytes);
-                let prk = extract.finalize();
-                match Hkdf::<Sha512>::from_prk(prk.as_bytes()) {
-                    Ok(kdf) => Self::Kdf512(kdf),
-                    Err(_) => return -1,
-                }
-            }
-            (Op::Hkdf512Prk, _) => match Hkdf::<Sha512>::from_prk(bytes) {
-                Ok(kdf) => Self::Kdf512(kdf),
-                Err(_) => return -1,
-            },
-            (Op::Hkdf512Info, Self::Kdf512(kdf)) if (0..=255 * 64).contains(&output_len) => {
-                let len = output_len as usize;
-                let mut output = Zeroizing::new(Vec::new());
-                if output.try_reserve_exact(len).is_err() {
-                    return -1;
-                }
-                output.resize(len, 0);
-                if kdf.expand(bytes, &mut output).is_err() {
-                    return -1;
-                }
-                Self::Output(output)
-            }
-            (Op::AeadKey, _) => match ChaCha20Poly1305::new_from_slice(bytes) {
-                Ok(cipher) => Self::AeadKey(cipher),
-                Err(_) => return -1,
-            },
-            (Op::AeadNonce, Self::AeadKey(cipher)) => match Nonce::try_from(bytes) {
-                Ok(nonce) => Self::AeadNonce(cipher, nonce),
-                Err(_) => return -1,
-            },
-            (Op::AeadPlaintext | Op::AeadCiphertext, Self::AeadNonce(cipher, nonce)) => {
-                let seal = op == Op::AeadPlaintext;
-                let Some(record_len) = aead_record_capacity(bytes.len(), seal, MAX_PAYLOAD) else {
-                    return -1;
-                };
-                let mut record = Zeroizing::new(Vec::new());
-                // Reserve the full record up front so appending a tag never moves the buffer.
-                if record.try_reserve_exact(record_len).is_err() {
-                    return -1;
-                }
-                record.extend_from_slice(bytes);
-                Self::AeadRecord {
-                    cipher,
-                    nonce,
-                    record,
-                    seal,
-                }
-            }
-            (
-                Op::AeadAad,
-                Self::AeadRecord {
-                    cipher,
-                    nonce,
-                    mut record,
-                    seal,
-                },
-            ) => {
-                if seal {
-                    if cipher
-                        .encrypt_in_place(&nonce, bytes, &mut *record)
-                        .is_err()
-                    {
-                        return -1;
-                    }
-                    Self::AeadOutput(record)
-                } else if cipher.decrypt_in_place(&nonce, bytes, &mut *record).is_ok() {
-                    Self::AeadOutput(record)
-                } else {
-                    Self::AuthenticationFailed
-                }
-            }
-            (Op::AesGcmKey, _) => match Aes256Gcm::new_from_slice(bytes) {
-                Ok(cipher) => Self::AesGcmKey(cipher),
-                Err(_) => return -1,
-            },
-            (Op::AesGcmNonce, Self::AesGcmKey(cipher)) => match AesGcmNonce::try_from(bytes) {
-                Ok(nonce) => Self::AesGcmNonce(cipher, nonce),
-                Err(_) => return -1,
-            },
-            (Op::AesGcmPlaintext | Op::AesGcmCiphertext, Self::AesGcmNonce(cipher, nonce)) => {
-                let seal = op == Op::AesGcmPlaintext;
-                let Some(record_len) = aead_record_capacity(bytes.len(), seal, AES_GCM_MAX_PAYLOAD)
-                else {
-                    return -1;
-                };
-                let mut record = Zeroizing::new(Vec::new());
-                if record.try_reserve_exact(record_len).is_err() {
-                    return -1;
-                }
-                record.extend_from_slice(bytes);
-                Self::AesGcmRecord {
-                    cipher,
-                    nonce,
-                    record,
-                    seal,
-                }
-            }
-            (
-                Op::AesGcmAad,
-                Self::AesGcmRecord {
-                    cipher,
-                    nonce,
-                    mut record,
-                    seal,
-                },
-            ) => {
-                if seal {
-                    if cipher
-                        .encrypt_in_place(&nonce, bytes, &mut *record)
-                        .is_err()
-                    {
-                        return -1;
-                    }
-                    Self::AeadOutput(record)
-                } else if cipher.decrypt_in_place(&nonce, bytes, &mut *record).is_ok() {
-                    Self::AeadOutput(record)
-                } else {
-                    Self::AuthenticationFailed
-                }
-            }
-            (Op::Argon2Password, _) => {
-                let Some(password) = copy_zeroizing(bytes) else {
-                    return -1;
-                };
-                Self::Argon2Password(password)
-            }
-            (Op::Argon2Salt, Self::Argon2Password(password)) => {
-                let Some(salt) = copy_zeroizing(bytes) else {
-                    return -1;
-                };
-                Self::Argon2Inputs { password, salt }
-            }
-            (Op::Argon2Params, Self::Argon2Inputs { password, salt }) => {
-                if bytes.len() != 24 {
-                    *self = Self::Argon2InvalidParams;
-                    return -2;
-                }
-                let (Some(mem), Some(iters), Some(par)) = (
-                    parse_i64_le(bytes, 0),
-                    parse_i64_le(bytes, 8),
-                    parse_i64_le(bytes, 16),
-                ) else {
-                    *self = Self::Argon2InvalidParams;
-                    return -2;
-                };
-                let (Ok(m_cost), Ok(t_cost), Ok(p_cost), Ok(out_len)) = (
-                    u32::try_from(mem),
-                    u32::try_from(iters),
-                    u32::try_from(par),
-                    usize::try_from(output_len),
-                ) else {
-                    *self = Self::Argon2InvalidParams;
-                    return -2;
-                };
-                if salt.len() < argon2::MIN_SALT_LEN
-                    || !(Params::MIN_OUTPUT_LEN..=ARGON2_MAX_OUTPUT_LEN).contains(&out_len)
-                {
-                    *self = Self::Argon2InvalidParams;
-                    return -2;
-                }
-                let Ok(params) = Params::new(m_cost, t_cost, p_cost, Some(out_len)) else {
-                    *self = Self::Argon2InvalidParams;
-                    return -2;
-                };
-                let mut output = Zeroizing::new(Vec::new());
-                if output.try_reserve_exact(out_len).is_err() {
-                    return -1;
-                }
-                output.resize(out_len, 0);
-                let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-                if argon2
-                    .hash_password_into(&password, &salt, &mut output)
-                    .is_err()
-                {
-                    return -1;
-                }
-                Self::Output(output)
-            }
-            (
-                Op::Ed25519VerifyKey
-                | Op::EcdsaP256VerifyKey
-                | Op::EcdsaP384VerifyKey
-                | Op::MlDsa65VerifyKey
-                | Op::MlDsa87VerifyKey,
-                _,
-            ) => {
-                let scheme = match op {
-                    Op::Ed25519VerifyKey => VerifyScheme::Ed25519,
-                    Op::EcdsaP256VerifyKey => VerifyScheme::EcdsaP256,
-                    Op::EcdsaP384VerifyKey => VerifyScheme::EcdsaP384,
-                    Op::MlDsa65VerifyKey => VerifyScheme::MlDsa65,
-                    _ => VerifyScheme::MlDsa87,
-                };
-                if !scheme.valid_public_key_len(bytes.len()) {
-                    return 0;
-                }
-                let Some(key) = copy_public(bytes) else {
-                    return -1;
-                };
-                Self::VerifyKey { scheme, key }
-            }
-            (
-                Op::Ed25519VerifyMsg
-                | Op::EcdsaP256VerifyMsg
-                | Op::EcdsaP384VerifyMsg
-                | Op::MlDsa65VerifyMsg
-                | Op::MlDsa87VerifyMsg,
-                Self::VerifyKey { scheme, key },
-            ) => {
-                let expected = match op {
-                    Op::Ed25519VerifyMsg => VerifyScheme::Ed25519,
-                    Op::EcdsaP256VerifyMsg => VerifyScheme::EcdsaP256,
-                    Op::EcdsaP384VerifyMsg => VerifyScheme::EcdsaP384,
-                    Op::MlDsa65VerifyMsg => VerifyScheme::MlDsa65,
-                    _ => VerifyScheme::MlDsa87,
-                };
-                if scheme != expected {
-                    return 0;
-                }
-                let Some(message) = copy_public(bytes) else {
-                    return -1;
-                };
-                Self::VerifyMessage {
-                    scheme,
-                    key,
-                    message,
-                }
-            }
-            (
-                Op::Ed25519VerifySig
-                | Op::EcdsaP256VerifySig
-                | Op::EcdsaP384VerifySig
-                | Op::MlDsa65VerifySig
-                | Op::MlDsa87VerifySig,
-                Self::VerifyMessage {
-                    scheme,
-                    key,
-                    message,
-                },
-            ) => {
-                let ok = match (op, scheme) {
-                    (Op::Ed25519VerifySig, VerifyScheme::Ed25519) => {
-                        ed25519_verify(&key, &message, bytes)
-                    }
-                    (Op::EcdsaP256VerifySig, VerifyScheme::EcdsaP256) => {
-                        ecdsa_p256_verify(&key, &message, bytes)
-                    }
-                    (Op::EcdsaP384VerifySig, VerifyScheme::EcdsaP384) => {
-                        ecdsa_p384_verify(&key, &message, bytes)
-                    }
-                    (Op::MlDsa65VerifySig, VerifyScheme::MlDsa65) => {
-                        ml_dsa_verify::<MlDsa65>(&key, &message, bytes)
-                    }
-                    (Op::MlDsa87VerifySig, VerifyScheme::MlDsa87) => {
-                        ml_dsa_verify::<MlDsa87>(&key, &message, bytes)
-                    }
-                    _ => false,
-                };
-                return i64::from(ok);
-            }
-            (
-                Op::Ed25519VerifySig
-                | Op::EcdsaP256VerifySig
-                | Op::EcdsaP384VerifySig
-                | Op::MlDsa65VerifySig
-                | Op::MlDsa87VerifySig,
-                _,
-            ) => return 0,
-            _ => return -1,
-        };
-        0
-    }
-
-    pub(crate) fn output(&mut self, op: Op, dest: &mut [u8]) -> i64 {
-        match (op, mem::take(self)) {
-            (Op::HmacTag, Self::Mac(mac)) if dest.len() == 32 => {
-                dest.copy_from_slice(mac.finalize().as_bytes());
-            }
-            (Op::Hmac384Tag, Self::Mac384(mac)) if dest.len() == 48 => {
-                dest.copy_from_slice(mac.finalize().as_bytes());
-            }
-            (Op::Hmac512Tag, Self::Mac512(mac)) if dest.len() == 64 => {
-                dest.copy_from_slice(mac.finalize().as_bytes());
-            }
-            (
-                Op::HkdfOutput
-                | Op::Hkdf512Output
-                | Op::Argon2Output
-                | Op::Ed25519SignOut
-                | Op::EcdsaP256SignOut
-                | Op::EcdsaP384SignOut
-                | Op::X25519DhOut
-                | Op::MlDsa65SignOut
-                | Op::MlDsa87SignOut,
-                Self::Output(bytes),
-            )
-            | (Op::AeadOutput | Op::AesGcmOutput, Self::AeadOutput(bytes))
-                if dest.len() == bytes.len() =>
-            {
-                dest.copy_from_slice(&bytes);
-            }
-            (Op::AeadOutput | Op::AesGcmOutput, Self::AuthenticationFailed) => return -2,
-            (Op::Argon2Output, Self::Argon2InvalidParams) => return -2,
-            (
-                Op::Ed25519SignOut
-                | Op::EcdsaP256SignOut
-                | Op::EcdsaP384SignOut
-                | Op::X25519DhOut
-                | Op::MlDsa65SignOut
-                | Op::MlDsa87SignOut,
-                Self::KeyError(code),
-            ) => return code,
-            _ => return -1,
+        (Op::Hmac384Message, Some(Mac384(mac))) => {
+            mac.update(bytes);
+            return 0;
         }
-        dest.len() as i64
+        (Op::Hmac512Message, Some(Mac512(mac))) => {
+            mac.update(bytes);
+            return 0;
+        }
+        _ => {}
     }
+    // Consume the previous state even on errors or a failed verification.
+    *p = match (op, p.take_as::<HashState>()) {
+        (Op::HmacKey, _) => match Hmac::<Sha256>::new_from_slice(bytes) {
+            Ok(mac) => stage(Mac(mac)),
+            Err(_) => return -1,
+        },
+        (Op::HmacVerify, View::Own(Mac(mac))) => return mac.verify_slice(bytes).is_ok().into(),
+        (Op::HkdfIkm, View::Own(Mac(mut extract))) => {
+            // RFC 5869 section 2.2: PRK = HMAC(salt, IKM).
+            extract.update(bytes);
+            let prk = extract.finalize();
+            match Hkdf::<Sha256>::from_prk(prk.as_bytes()) {
+                Ok(kdf) => stage(Kdf(kdf)),
+                Err(_) => return -1,
+            }
+        }
+        (Op::HkdfPrk, _) => match Hkdf::<Sha256>::from_prk(bytes) {
+            Ok(kdf) => stage(Kdf(kdf)),
+            Err(_) => return -1,
+        },
+        (Op::HkdfInfo, View::Own(Kdf(kdf))) if (0..=255 * 32).contains(&output_len) => {
+            match expand_into(bytes, output_len, |info, out| kdf.expand(info, out).is_ok()) {
+                Some(output) => output,
+                None => return -1,
+            }
+        }
+        (Op::Hmac384Key, _) => match Hmac::<Sha384>::new_from_slice(bytes) {
+            Ok(mac) => stage(Mac384(mac)),
+            Err(_) => return -1,
+        },
+        (Op::Hmac384Verify, View::Own(Mac384(mac))) => {
+            return mac.verify_slice(bytes).is_ok().into();
+        }
+        (Op::Hmac512Key, _) => match Hmac::<Sha512>::new_from_slice(bytes) {
+            Ok(mac) => stage(Mac512(mac)),
+            Err(_) => return -1,
+        },
+        (Op::Hmac512Verify, View::Own(Mac512(mac))) => {
+            return mac.verify_slice(bytes).is_ok().into();
+        }
+        (Op::Hkdf512Ikm, View::Own(Mac512(mut extract))) => {
+            extract.update(bytes);
+            let prk = extract.finalize();
+            match Hkdf::<Sha512>::from_prk(prk.as_bytes()) {
+                Ok(kdf) => stage(Kdf512(kdf)),
+                Err(_) => return -1,
+            }
+        }
+        (Op::Hkdf512Prk, _) => match Hkdf::<Sha512>::from_prk(bytes) {
+            Ok(kdf) => stage(Kdf512(kdf)),
+            Err(_) => return -1,
+        },
+        (Op::Hkdf512Info, View::Own(Kdf512(kdf))) if (0..=255 * 64).contains(&output_len) => {
+            match expand_into(bytes, output_len, |info, out| kdf.expand(info, out).is_ok()) {
+                Some(output) => output,
+                None => return -1,
+            }
+        }
+        _ => return -1,
+    };
+    0
+}
+
+pub(crate) fn hash_output(p: &mut Pending, op: Op, dest: &mut [u8]) -> i64 {
+    use HashState::*;
+    match (op, p.take_as::<HashState>()) {
+        (Op::HmacTag, View::Own(Mac(mac))) if dest.len() == 32 => {
+            dest.copy_from_slice(mac.finalize().as_bytes());
+        }
+        (Op::Hmac384Tag, View::Own(Mac384(mac))) if dest.len() == 48 => {
+            dest.copy_from_slice(mac.finalize().as_bytes());
+        }
+        (Op::Hmac512Tag, View::Own(Mac512(mac))) if dest.len() == 64 => {
+            dest.copy_from_slice(mac.finalize().as_bytes());
+        }
+        (Op::HkdfOutput | Op::Hkdf512Output, View::Output(bytes)) if dest.len() == bytes.len() => {
+            dest.copy_from_slice(&bytes);
+        }
+        _ => return -1,
+    }
+    dest.len() as i64
+}
+
+/// ChaCha20-Poly1305 and AES-256-GCM state (CryptoAead).
+enum AeadState {
+    Key(ChaCha20Poly1305),
+    KeyNonce(ChaCha20Poly1305, Nonce),
+    Record {
+        cipher: ChaCha20Poly1305,
+        nonce: Nonce,
+        record: Zeroizing<Vec<u8>>,
+        seal: bool,
+    },
+    GcmKey(Aes256Gcm),
+    GcmNonce(Aes256Gcm, AesGcmNonce),
+    GcmRecord {
+        cipher: Aes256Gcm,
+        nonce: AesGcmNonce,
+        record: Zeroizing<Vec<u8>>,
+        seal: bool,
+    },
+    Output(Zeroizing<Vec<u8>>),
+    AuthenticationFailed,
+}
+
+/// Copies one record, reserving room for the tag up front so sealing never moves the buffer.
+fn stage_record(bytes: &[u8], seal: bool, max_payload: u64) -> Option<Zeroizing<Vec<u8>>> {
+    let record_len = aead_record_capacity(bytes.len(), seal, max_payload)?;
+    let mut record = Zeroizing::new(Vec::new());
+    record.try_reserve_exact(record_len).ok()?;
+    record.extend_from_slice(bytes);
+    Some(record)
+}
+
+fn finish_record<C: AeadInOut>(
+    cipher: &C,
+    nonce: &aes_gcm::aead::Nonce<C>,
+    aad: &[u8],
+    mut record: Zeroizing<Vec<u8>>,
+    seal: bool,
+) -> Option<AeadState> {
+    if seal {
+        cipher.encrypt_in_place(nonce, aad, &mut *record).ok()?;
+        Some(AeadState::Output(record))
+    } else if cipher.decrypt_in_place(nonce, aad, &mut *record).is_ok() {
+        Some(AeadState::Output(record))
+    } else {
+        Some(AeadState::AuthenticationFailed)
+    }
+}
+
+pub(crate) fn aead_input(p: &mut Pending, op: Op, bytes: &[u8]) -> i64 {
+    use AeadState::*;
+    // Consume the previous state even on errors or a failed verification.
+    *p = stage(match (op, p.take_as::<AeadState>()) {
+        (Op::AeadKey, _) => match ChaCha20Poly1305::new_from_slice(bytes) {
+            Ok(cipher) => Key(cipher),
+            Err(_) => return -1,
+        },
+        (Op::AeadNonce, View::Own(Key(cipher))) => match Nonce::try_from(bytes) {
+            Ok(nonce) => KeyNonce(cipher, nonce),
+            Err(_) => return -1,
+        },
+        (Op::AeadPlaintext | Op::AeadCiphertext, View::Own(KeyNonce(cipher, nonce))) => {
+            let seal = op == Op::AeadPlaintext;
+            let Some(record) = stage_record(bytes, seal, MAX_PAYLOAD) else {
+                return -1;
+            };
+            Record {
+                cipher,
+                nonce,
+                record,
+                seal,
+            }
+        }
+        (
+            Op::AeadAad,
+            View::Own(Record {
+                cipher,
+                nonce,
+                record,
+                seal,
+            }),
+        ) => match finish_record(&cipher, &nonce, bytes, record, seal) {
+            Some(state) => state,
+            None => return -1,
+        },
+        (Op::AesGcmKey, _) => match Aes256Gcm::new_from_slice(bytes) {
+            Ok(cipher) => GcmKey(cipher),
+            Err(_) => return -1,
+        },
+        (Op::AesGcmNonce, View::Own(GcmKey(cipher))) => match AesGcmNonce::try_from(bytes) {
+            Ok(nonce) => GcmNonce(cipher, nonce),
+            Err(_) => return -1,
+        },
+        (Op::AesGcmPlaintext | Op::AesGcmCiphertext, View::Own(GcmNonce(cipher, nonce))) => {
+            let seal = op == Op::AesGcmPlaintext;
+            let Some(record) = stage_record(bytes, seal, AES_GCM_MAX_PAYLOAD) else {
+                return -1;
+            };
+            GcmRecord {
+                cipher,
+                nonce,
+                record,
+                seal,
+            }
+        }
+        (
+            Op::AesGcmAad,
+            View::Own(GcmRecord {
+                cipher,
+                nonce,
+                record,
+                seal,
+            }),
+        ) => match finish_record(&cipher, &nonce, bytes, record, seal) {
+            Some(state) => state,
+            None => return -1,
+        },
+        _ => return -1,
+    });
+    0
+}
+
+pub(crate) fn aead_output(p: &mut Pending, op: Op, dest: &mut [u8]) -> i64 {
+    match (op, p.take_as::<AeadState>()) {
+        (Op::AeadOutput | Op::AesGcmOutput, View::Own(AeadState::Output(bytes)))
+            if dest.len() == bytes.len() =>
+        {
+            dest.copy_from_slice(&bytes);
+        }
+        (Op::AeadOutput | Op::AesGcmOutput, View::Own(AeadState::AuthenticationFailed)) => {
+            return -2;
+        }
+        _ => return -1,
+    }
+    dest.len() as i64
+}
+
+/// Argon2 and signature-verification state (CryptoSig).
+enum SigState {
+    Argon2Password(Zeroizing<Vec<u8>>),
+    Argon2Inputs {
+        password: Zeroizing<Vec<u8>>,
+        salt: Zeroizing<Vec<u8>>,
+    },
+    Argon2InvalidParams,
+    VerifyKey {
+        scheme: VerifyScheme,
+        key: Vec<u8>,
+    },
+    VerifyMessage {
+        scheme: VerifyScheme,
+        key: Vec<u8>,
+        message: Vec<u8>,
+    },
+}
+
+/// Argon2id over the staged password and salt. `Err(-2)` stages `Argon2InvalidParams`.
+fn argon2(password: &[u8], salt: &[u8], bytes: &[u8], output_len: i64) -> Result<Pending, i64> {
+    if bytes.len() != 24 {
+        return Err(-2);
+    }
+    let (Some(mem), Some(iters), Some(par)) = (
+        parse_i64_le(bytes, 0),
+        parse_i64_le(bytes, 8),
+        parse_i64_le(bytes, 16),
+    ) else {
+        return Err(-2);
+    };
+    let (Ok(m_cost), Ok(t_cost), Ok(p_cost), Ok(out_len)) = (
+        u32::try_from(mem),
+        u32::try_from(iters),
+        u32::try_from(par),
+        usize::try_from(output_len),
+    ) else {
+        return Err(-2);
+    };
+    if salt.len() < argon2::MIN_SALT_LEN
+        || !(Params::MIN_OUTPUT_LEN..=ARGON2_MAX_OUTPUT_LEN).contains(&out_len)
+    {
+        return Err(-2);
+    }
+    let Ok(params) = Params::new(m_cost, t_cost, p_cost, Some(out_len)) else {
+        return Err(-2);
+    };
+    let mut output = Zeroizing::new(Vec::new());
+    if output.try_reserve_exact(out_len).is_err() {
+        return Err(-1);
+    }
+    output.resize(out_len, 0);
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    if argon2
+        .hash_password_into(password, salt, &mut output)
+        .is_err()
+    {
+        return Err(-1);
+    }
+    Ok(Pending::Output(output))
+}
+
+pub(crate) fn sig_input(p: &mut Pending, op: Op, bytes: &[u8], output_len: i64) -> i64 {
+    use SigState::*;
+    if op == Op::CryptoClearPending {
+        *p = Pending::Empty;
+        return 0;
+    }
+    // Consume the previous state even on errors or a failed verification.
+    *p = match (op, p.take_as::<SigState>()) {
+        (Op::Argon2Password, _) => {
+            let Some(password) = copy_zeroizing(bytes) else {
+                return -1;
+            };
+            stage(Argon2Password(password))
+        }
+        (Op::Argon2Salt, View::Own(Argon2Password(password))) => {
+            let Some(salt) = copy_zeroizing(bytes) else {
+                return -1;
+            };
+            stage(Argon2Inputs { password, salt })
+        }
+        (Op::Argon2Params, View::Own(Argon2Inputs { password, salt })) => {
+            match argon2(&password, &salt, bytes, output_len) {
+                Ok(output) => output,
+                Err(-2) => {
+                    *p = stage(Argon2InvalidParams);
+                    return -2;
+                }
+                Err(code) => return code,
+            }
+        }
+        (
+            Op::Ed25519VerifyKey
+            | Op::EcdsaP256VerifyKey
+            | Op::EcdsaP384VerifyKey
+            | Op::MlDsa65VerifyKey
+            | Op::MlDsa87VerifyKey,
+            _,
+        ) => {
+            let scheme = match op {
+                Op::Ed25519VerifyKey => VerifyScheme::Ed25519,
+                Op::EcdsaP256VerifyKey => VerifyScheme::EcdsaP256,
+                Op::EcdsaP384VerifyKey => VerifyScheme::EcdsaP384,
+                Op::MlDsa65VerifyKey => VerifyScheme::MlDsa65,
+                _ => VerifyScheme::MlDsa87,
+            };
+            if !scheme.valid_public_key_len(bytes.len()) {
+                return 0;
+            }
+            let Some(key) = copy_public(bytes) else {
+                return -1;
+            };
+            stage(VerifyKey { scheme, key })
+        }
+        (
+            Op::Ed25519VerifyMsg
+            | Op::EcdsaP256VerifyMsg
+            | Op::EcdsaP384VerifyMsg
+            | Op::MlDsa65VerifyMsg
+            | Op::MlDsa87VerifyMsg,
+            View::Own(VerifyKey { scheme, key }),
+        ) => {
+            let expected = match op {
+                Op::Ed25519VerifyMsg => VerifyScheme::Ed25519,
+                Op::EcdsaP256VerifyMsg => VerifyScheme::EcdsaP256,
+                Op::EcdsaP384VerifyMsg => VerifyScheme::EcdsaP384,
+                Op::MlDsa65VerifyMsg => VerifyScheme::MlDsa65,
+                _ => VerifyScheme::MlDsa87,
+            };
+            if scheme != expected {
+                return 0;
+            }
+            let Some(message) = copy_public(bytes) else {
+                return -1;
+            };
+            stage(VerifyMessage {
+                scheme,
+                key,
+                message,
+            })
+        }
+        (
+            Op::Ed25519VerifySig
+            | Op::EcdsaP256VerifySig
+            | Op::EcdsaP384VerifySig
+            | Op::MlDsa65VerifySig
+            | Op::MlDsa87VerifySig,
+            View::Own(VerifyMessage {
+                scheme,
+                key,
+                message,
+            }),
+        ) => {
+            let ok = match (op, scheme) {
+                (Op::Ed25519VerifySig, VerifyScheme::Ed25519) => {
+                    ed25519_verify(&key, &message, bytes)
+                }
+                (Op::EcdsaP256VerifySig, VerifyScheme::EcdsaP256) => {
+                    ecdsa_p256_verify(&key, &message, bytes)
+                }
+                (Op::EcdsaP384VerifySig, VerifyScheme::EcdsaP384) => {
+                    ecdsa_p384_verify(&key, &message, bytes)
+                }
+                (Op::MlDsa65VerifySig, VerifyScheme::MlDsa65) => {
+                    ml_dsa_verify::<MlDsa65>(&key, &message, bytes)
+                }
+                (Op::MlDsa87VerifySig, VerifyScheme::MlDsa87) => {
+                    ml_dsa_verify::<MlDsa87>(&key, &message, bytes)
+                }
+                _ => false,
+            };
+            return i64::from(ok);
+        }
+        (
+            Op::Ed25519VerifySig
+            | Op::EcdsaP256VerifySig
+            | Op::EcdsaP384VerifySig
+            | Op::MlDsa65VerifySig
+            | Op::MlDsa87VerifySig,
+            _,
+        ) => return 0,
+        _ => return -1,
+    };
+    0
+}
+
+pub(crate) fn sig_output(p: &mut Pending, op: Op, dest: &mut [u8]) -> i64 {
+    match (op, p.take_as::<SigState>()) {
+        (
+            Op::Argon2Output
+            | Op::Ed25519SignOut
+            | Op::EcdsaP256SignOut
+            | Op::EcdsaP384SignOut
+            | Op::X25519DhOut
+            | Op::MlDsa65SignOut
+            | Op::MlDsa87SignOut,
+            View::Output(bytes),
+        ) if dest.len() == bytes.len() => {
+            dest.copy_from_slice(&bytes);
+        }
+        (Op::Argon2Output, View::Own(SigState::Argon2InvalidParams)) => return -2,
+        (
+            Op::Ed25519SignOut
+            | Op::EcdsaP256SignOut
+            | Op::EcdsaP384SignOut
+            | Op::X25519DhOut
+            | Op::MlDsa65SignOut
+            | Op::MlDsa87SignOut,
+            View::KeyError(code),
+        ) => return code,
+        _ => return -1,
+    }
+    dest.len() as i64
 }
 
 #[cfg(test)]

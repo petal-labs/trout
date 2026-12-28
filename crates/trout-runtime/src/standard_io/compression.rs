@@ -1,6 +1,7 @@
 //! Pool-scoped RFC 8878 and RFC 7932 providers. Decoder output is counted before
 //! it enters the result buffer. Zstd input staging holds at most one wire block.
-use super::{FileTable, Op};
+use super::slots::admit;
+use super::{CoreCtx, FileTable, Op, Subsystem, SubsystemState, UNKNOWN_OP, last_owned};
 use brotli::{
     BrotliDecompressStream, BrotliResult, BrotliState, CompressorWriter, enc::StandardAlloc,
 };
@@ -8,7 +9,7 @@ use ruzstd::{
     decoding::{BlockDecodingStrategy, FrameDecoder, errors::FrameDecoderError},
     encoding::{CompressionLevel, compress_to_vec},
 };
-use std::{fmt, io::Write};
+use std::{collections::BTreeMap, fmt, io::Write};
 
 const INVALID: i64 = -1;
 const CHECKSUM: i64 = -2;
@@ -338,24 +339,56 @@ impl fmt::Debug for Stream {
     }
 }
 
-impl FileTable {
-    pub(super) fn close_compression(&mut self, id: i64) -> bool {
-        if self.compression.remove(&id).is_none() {
+/// Live compression streams, the Compress subsystem's slot.
+#[derive(Debug, Default)]
+pub(super) struct Streams(BTreeMap<i64, (usize, Stream)>);
+
+impl SubsystemState for Streams {
+    fn subsystem(&self) -> Subsystem {
+        Subsystem::Compress
+    }
+    fn last_owned(&self, start: usize, extent: usize) -> Option<i64> {
+        last_owned(&self.0, start, extent)
+    }
+    fn close(&mut self, core: &mut CoreCtx<'_>, id: i64) -> bool {
+        if self.0.remove(&id).is_none() {
             return false;
         }
-        if let Some(scope) = &mut self.services.scope {
-            scope.released(id);
-        }
+        core.released(id);
         true
     }
+    fn active(&self) -> usize {
+        self.0.len()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
 
-    pub(super) fn compression_input(
-        &mut self,
-        op: i64,
-        data: &[u8],
-        arg: i64,
-        owner: usize,
-    ) -> i64 {
+impl FileTable {
+    pub(super) fn compress_input(&mut self, op: i64, data: &[u8], arg: i64, owner: usize) -> i64 {
+        if !admit(Subsystem::Compress, op) {
+            return UNKNOWN_OP;
+        }
+        if (Op::ZstdEncode as i64..=Op::CompressionClose as i64).contains(&op)
+            || op == Op::CompressionFlush as i64
+        {
+            return self.compression_input(op, data, arg, owner);
+        }
+        UNKNOWN_OP
+    }
+
+    pub(super) fn compress_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !admit(Subsystem::Compress, op) {
+            return UNKNOWN_OP;
+        }
+        if op == Op::CompressionRead as i64 {
+            return self.compression_read(arg, buf);
+        }
+        UNKNOWN_OP
+    }
+
+    fn compression_input(&mut self, op: i64, data: &[u8], arg: i64, owner: usize) -> i64 {
         if (Op::ZstdEncode as i64..=Op::BrotliDecode as i64).contains(&op) {
             let Ok(limit) = u64::try_from(arg) else {
                 return LIMIT;
@@ -378,7 +411,7 @@ impl FileTable {
                     false,
                 ),
             };
-            self.compression.insert(
+            self.slots.get_or_insert::<Streams>().0.insert(
                 id,
                 (
                     owner,
@@ -401,13 +434,16 @@ impl FileTable {
             return id;
         }
         if op == Op::CompressionClose as i64 {
-            return if self.close_compression(arg) {
+            let core = &mut CoreCtx {
+                services: &mut self.services,
+            };
+            return if self.slots.get_or_insert::<Streams>().close(core, arg) {
                 0
             } else {
                 STATE
             };
         }
-        let Some((_, stream)) = self.compression.get_mut(&arg) else {
+        let Some((_, stream)) = self.slots.get_or_insert::<Streams>().0.get_mut(&arg) else {
             return STATE;
         };
         if let Some(e) = stream.failed {
@@ -446,10 +482,13 @@ impl FileTable {
         }
     }
 
-    pub(super) fn compression_read(&mut self, id: i64, buf: &mut [u8]) -> i64 {
-        self.compression.get_mut(&id).map_or(STATE, |(_, s)| {
-            s.failed.unwrap_or_else(|| s.output.read(buf))
-        })
+    fn compression_read(&mut self, id: i64, buf: &mut [u8]) -> i64 {
+        self.slot_mut::<Streams>()
+            .0
+            .get_mut(&id)
+            .map_or(STATE, |(_, s)| {
+                s.failed.unwrap_or_else(|| s.output.read(buf))
+            })
     }
 }
 
@@ -521,7 +560,7 @@ mod tests {
                 t.compression_input(Op::CompressionAvailable as i64, b"", id, 0)
             };
             assert_eq!(status, expected);
-            assert!(t.compression[&id].1.output.data.capacity() <= budget as usize);
+            assert!(t.slot_mut::<Streams>().0[&id].1.output.data.capacity() <= budget as usize);
         }
     }
 
