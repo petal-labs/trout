@@ -1,9 +1,21 @@
 //! Console output through the C library's `write`, with no Rust formatting or
 //! `std::io` machinery, so a program that only prints links almost no runtime.
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
+#[cfg(not(any(unix, target_os = "wasi")))]
+compile_error!("the console runtime needs a POSIX or wasi-libc C library");
+
+/// `struct iovec`, laid out identically on Linux, macOS and wasi-libc.
+#[repr(C)]
+struct IoVec {
+    base: *const c_void,
+    len: usize,
+}
+
+// errno: `__error` on macOS/iOS/FreeBSD; `__errno_location` on glibc, musl and wasi-libc.
 unsafe extern "C" {
+    fn writev(fd: i32, iov: *const IoVec, count: i32) -> isize;
     fn write(fd: i32, buf: *const c_void, len: usize) -> isize;
     fn exit(code: i32) -> !;
     #[cfg(unix)]
@@ -42,26 +54,22 @@ extern "C" fn ignore_sigpipe(_sig: i32) {}
 ///
 /// A Trout executable enters through C main, bypassing Rust's startup. The
 /// disposition is a caught no-op handler, not SIG_IGN: a caught disposition
-/// resets to the default across exec, so spawned children are unaffected. A
-/// handler another component already installed is left in place; it also makes
-/// writes return EPIPE.
+/// resets to the default across exec, so spawned children are unaffected. It
+/// replaces whatever was installed before, unconditionally: the I/O runtime's
+/// own SIGPIPE registration only needs the signal to be caught, and if it
+/// registers later it chains to this handler. `Once` makes concurrent callers
+/// wait until the handler is in place.
 #[cfg(unix)]
 fn catch_sigpipe() {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    // SAFETY: `signal` is given a valid signal number and an `extern "C" fn(i32)`
-    // handler that does nothing, which is async-signal-safe.
-    let previous = unsafe { signal(SIGPIPE, ignore_sigpipe as extern "C" fn(i32) as usize) };
-    if previous == SIG_ERR {
-        leave(1);
-    }
-    // Default (0) and ignored (1) are replaced; any real handler is restored.
-    if previous > 1 && previous != ignore_sigpipe as extern "C" fn(i32) as usize {
-        // SAFETY: `previous` is the handler `signal` just reported for SIGPIPE.
-        unsafe { signal(SIGPIPE, previous) };
-    }
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        // SAFETY: `signal` is given a valid signal number and an `extern "C" fn(i32)`
+        // handler that does nothing, which is async-signal-safe.
+        let previous = unsafe { signal(SIGPIPE, ignore_sigpipe as extern "C" fn(i32) as usize) };
+        if previous == SIG_ERR {
+            leave(1);
+        }
+    });
 }
 
 #[cfg(not(unix))]
@@ -80,11 +88,43 @@ fn write_all(fd: i32, mut bytes: &[u8]) {
     }
 }
 
-/// The bytes followed by a newline on stdout.
+/// The bytes followed by a newline on stdout, in a single system call so that
+/// concurrent lines do not interleave.
 pub fn write_line(bytes: &[u8]) {
     catch_sigpipe();
-    write_all(1, bytes);
-    write_all(1, b"\n");
+    let mut line = [0u8; 512];
+    if bytes.len() < line.len() {
+        line[..bytes.len()].copy_from_slice(bytes);
+        line[bytes.len()] = b'\n';
+        write_all(1, &line[..=bytes.len()]);
+        return;
+    }
+    let iov = [
+        IoVec {
+            base: bytes.as_ptr().cast(),
+            len: bytes.len(),
+        },
+        IoVec {
+            base: b"\n".as_ptr().cast(),
+            len: 1,
+        },
+    ];
+    let written = loop {
+        // SAFETY: both iovecs describe live, readable slices for the whole call.
+        let n = unsafe { writev(1, iov.as_ptr(), 2) };
+        if n >= 0 {
+            break n as usize;
+        }
+        if last_errno() != EINTR {
+            leave(1);
+        }
+    };
+    if written < bytes.len() {
+        write_all(1, &bytes[written..]);
+        write_all(1, b"\n");
+    } else if written == bytes.len() {
+        write_all(1, b"\n");
+    }
 }
 
 /// Decimal digits of `value` (with `-` for negatives) followed by a newline.
