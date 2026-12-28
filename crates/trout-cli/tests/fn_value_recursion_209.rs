@@ -351,3 +351,56 @@ fn main() ! IO {
         "diagnostic must name `count` and `f`\nstderr:\n{stderr}"
     );
 }
+
+#[test]
+fn many_distinct_closures_to_nonrecursive_fn_compile() {
+    // More distinct callbacks than the recursion cap, none of them from recursion.
+    let mut source = String::from(
+        "fn apply(x: i64, f: fn(i64) -> i64) -> i64 {\n    f(x)\n}\n\nfn main() ! IO {\n    let t0: i64 = 0\n",
+    );
+    let mut expected = 0i64;
+    for i in 0..70i64 {
+        source.push_str(&format!(
+            "    let t{} = t{i} + apply({i}, |x| x + {i})\n",
+            i + 1
+        ));
+        expected += i + i;
+    }
+    source.push_str("    println(t70)\n}\n");
+    assert_runs_on_both_backends(&source, &expected.to_string());
+}
+
+#[test]
+fn mutual_recursion_rebuilding_pool_closures_gives_diagnostic() {
+    let stderr = assert_lowering_diagnostic(
+        r#"fn number(mut p: @stack) -> i64 ! Alloc(p) {
+    match p.try_alloc_slice[i64](1, 1) { Ok(_) => 1, Err(_) => 0 }
+}
+
+fn a(n: i64, f: fn(i64) -> i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    pool p = StackPool::fixed(1024)
+    f(n) + b(n - 1, |x| x * 2 + number(mut p) - 1)
+}
+
+fn b(n: i64, f: fn(i64) -> i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    pool q = StackPool::fixed(1024)
+    f(n) + a(n - 1, |x| x * 2 + number(mut q) - 1)
+}
+
+fn main() ! IO {
+    println(a(10, |x| x * 2))
+}
+"#,
+    );
+    assert!(
+        stderr.contains("recursive function `a`") || stderr.contains("recursive function `b`"),
+        "diagnostic must name `a` or `b`\nstderr:\n{stderr}"
+    );
+    assert!(stderr.contains("parameter `f`"), "stderr:\n{stderr}");
+}

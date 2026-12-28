@@ -316,7 +316,13 @@ impl MonoInstanceKey {
 /// captures already renamed to `capture.N` so a forwarded callback compares equal.
 type ClosureInstanceKey = (String, Vec<ResolvedTy>, BTreeMap<String, Closure>);
 /// Interned bindings and their tags for one `(callee, type arguments)` pair.
-type ClosureInstances = Vec<(BTreeMap<String, Closure>, usize)>;
+#[derive(Default)]
+struct ClosureInstances {
+    entries: Vec<(BTreeMap<String, Closure>, usize)>,
+    /// Index into `entries` of each instance requested from within the callee's own
+    /// recursion (direct or mutual); only these count toward `MAX_CLOSURE_INSTANCES`.
+    recursive: Vec<usize>,
+}
 
 struct WorkspaceIndex {
     structs: BTreeMap<String, StructDecl>,
@@ -336,6 +342,10 @@ struct WorkspaceIndex {
     /// Tags of function-value specializations, interned by structural key so a forwarded
     /// callback (direct or mutual recursion) reuses its instance instead of minting a new one.
     closure_instances: BTreeMap<(String, Vec<ResolvedTy>), ClosureInstances>,
+    /// Functions whose specializations led to each closure tag being requested.
+    tag_chains: BTreeMap<usize, BTreeSet<String>>,
+    /// The chain of the instance being lowered, including its own function.
+    lowering_chain: BTreeSet<String>,
     next_closure_tag: usize,
     runtime_fns: BTreeMap<String, MirExternFn>,
     helper_fns: BTreeMap<String, MirFn>,
@@ -363,6 +373,8 @@ impl WorkspaceIndex {
             mono_queue: VecDeque::new(),
             mono_seen: BTreeSet::new(),
             closure_instances: BTreeMap::new(),
+            tag_chains: BTreeMap::new(),
+            lowering_chain: BTreeSet::new(),
             next_closure_tag: 0,
             runtime_fns: BTreeMap::new(),
             helper_fns: BTreeMap::new(),
@@ -687,10 +699,13 @@ impl WorkspaceIndex {
     }
 
     /// Returns the tag of the specialization `key` names, allocating one on first sight.
-    /// A callee may hold at most `MAX_CLOSURE_INSTANCES` distinct callback specializations per
-    /// type-argument list; past that, a recursive call is rebuilding its callback each level.
+    /// Instances a callee requests from within its own recursion (it is already in the chain
+    /// of the instance being lowered) are capped at `MAX_CLOSURE_INSTANCES` per type-argument
+    /// list: past that, the recursion is building a new callback at each level. Instances
+    /// requested from ordinary call sites are unlimited.
     fn closure_tag_for(&mut self, key: ClosureInstanceKey) -> Result<usize, LowerError> {
         let (fn_name, type_args, bindings) = key;
+        let recursive = self.lowering_chain.contains(&fn_name);
         let display = self
             .fns
             .get(&fn_name)
@@ -699,11 +714,11 @@ impl WorkspaceIndex {
             .closure_instances
             .entry((fn_name, type_args))
             .or_default();
-        if let Some((_, tag)) = instances.iter().find(|(b, _)| *b == bindings) {
+        if let Some((_, tag)) = instances.entries.iter().find(|(b, _)| *b == bindings) {
             return Ok(*tag);
         }
-        if instances.len() >= closures::MAX_CLOSURE_INSTANCES {
-            let previous = instances.last().map(|(b, _)| b);
+        if recursive && instances.recursive.len() >= closures::MAX_CLOSURE_INSTANCES {
+            let previous = instances.recursive.last().map(|&i| &instances.entries[i].0);
             let param = bindings
                 .iter()
                 .find(|(name, c)| previous.and_then(|p| p.get(*name)) != Some(*c))
@@ -714,7 +729,11 @@ impl WorkspaceIndex {
         }
         let tag = self.next_closure_tag;
         self.next_closure_tag += 1;
-        instances.push((bindings, tag));
+        if recursive {
+            instances.recursive.push(instances.entries.len());
+        }
+        instances.entries.push((bindings, tag));
+        self.tag_chains.insert(tag, self.lowering_chain.clone());
         Ok(tag)
     }
 
@@ -1098,6 +1117,14 @@ pub fn lower_general_functions(
         {
             subst.insert(gp.name.clone(), ta.clone());
         }
+        // An instance's chain is its requester's chain plus itself; untagged instances are
+        // shared by every caller, so they start a fresh chain.
+        let mut chain = key
+            .closure_tag
+            .and_then(|tag| index.tag_chains.get(&tag).cloned())
+            .unwrap_or_default();
+        chain.insert(key.fn_name.clone());
+        index.lowering_chain = chain;
         let mfn = lower_single_fn(
             &tmpl,
             &key.export_name(),
