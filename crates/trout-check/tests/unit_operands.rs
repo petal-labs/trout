@@ -70,3 +70,35 @@ fn negation_tail_is_fine() {
     let src = "fn f(x: i64) -> i64 { -x }";
     assert!(diags(src).is_empty(), "{:?}", diags(src));
 }
+
+fn e0181_count(src: &str) -> usize {
+    with_code(src, "E0181").len()
+}
+
+#[test]
+fn unit_call_operand_is_rejected() {
+    let src = "fn g() { }\nfn f() -> i64 { g() - 1 }";
+    assert_eq!(e0181_count(src), 1, "{:?}", diags(src));
+    let src = "fn g() { }\nfn f() -> i64 { -g() }";
+    assert_eq!(e0181_count(src), 1, "{:?}", diags(src));
+}
+
+#[test]
+fn unit_match_and_block_operands_are_rejected() {
+    let src = "fn f(x: i64) -> i64 { match x { 1 => { }, _ => { } } - 1 }";
+    assert_eq!(e0181_count(src), 1, "{:?}", diags(src));
+    let src = "fn f() -> i64 { let y = { let a = 1; } - 1; y }";
+    assert_eq!(e0181_count(src), 1, "{:?}", diags(src));
+}
+
+#[test]
+fn non_unit_operands_are_clean() {
+    for src in [
+        "fn id[T](x: T) -> T { x }\nfn f() -> i64 { id[i64](1) - 1 }",
+        "fn h() -> i64 { 1 }\nfn f() -> i64 { h() - 1 }",
+        "fn f(x: i64) -> i64 { match x { 1 => { 2 }, _ => { 3 } } - 1 }",
+        "fn f() -> i64 { { let a = 1; a } - 1 }",
+    ] {
+        assert_eq!(e0181_count(src), 0, "{src}: {:?}", diags(src));
+    }
+}

@@ -12,7 +12,7 @@ use crate::layout::{
 use crate::manifest::TroutManifest;
 use crate::pkg::{PackagePolicy, display_pkg_symbol};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
 use trout_syntax::visit;
@@ -1478,6 +1478,8 @@ struct CallChecker<'a> {
     // Even a local with an unknown type shadows a static namespace.
     locals: BTreeMap<String, Option<ValueType>>,
     types: HashMap<Span, ValueType>,
+    // Calls whose resolved callee declares no return type, so they evaluate to unit.
+    unit_calls: HashSet<Span>,
     resolved_calls: &'a mut ResolvedCalls,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
 }
@@ -1507,21 +1509,44 @@ impl CallChecker<'_> {
         }
     }
 
-    /// True when `e` is known to evaluate to unit: a loop, `()`, an empty block, an `if` with
-    /// no `else`, or an expression whose inferred type is the empty tuple.
+    /// True when `e` is known to evaluate to unit: a loop, `()`, a call whose callee declares
+    /// no return type, a block that ends without a tail, an `if` without `else`, a `match` or
+    /// `if`/`else` with a unit arm, or an expression whose inferred type is the empty tuple.
     fn is_unit_expr(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::While { .. } | ExprKind::For { .. } => true,
             ExprKind::Tuple(items) => items.is_empty(),
             ExprKind::Grouped(x) => self.is_unit_expr(x),
-            ExprKind::Block(b) => b.tail.is_none() && b.stmts.is_empty(),
+            ExprKind::Block(b) => self.is_unit_block(b),
             ExprKind::If {
-                else_branch: None, ..
-            } => true,
+                then_branch,
+                else_branch,
+                ..
+            } => match else_branch {
+                None => true,
+                Some(other) => self.is_unit_block(then_branch) || self.is_unit_expr(other),
+            },
+            ExprKind::Match { arms, .. } => arms.iter().any(|a| self.is_unit_expr(&a.body)),
+            ExprKind::Call { .. } if self.unit_calls.contains(&e.span) => true,
             _ => self
                 .types
                 .get(&e.span)
                 .is_some_and(|t| t.name == "()" && t.args.is_empty()),
+        }
+    }
+
+    /// A block is unit when its tail is, or when it has no tail and does not end by leaving
+    /// the enclosing code.
+    fn is_unit_block(&self, b: &Block) -> bool {
+        match &b.tail {
+            Some(tail) => self.is_unit_expr(tail),
+            None => !matches!(
+                b.stmts.last().map(|s| &s.kind),
+                Some(StmtKind::Expr(Expr {
+                    kind: ExprKind::Return(_) | ExprKind::Break | ExprKind::Continue,
+                    ..
+                }))
+            ),
         }
     }
 
@@ -1777,8 +1802,12 @@ impl CallChecker<'_> {
                                 ));
                             }
                         }
+                        let returns_unit = sig.ret_type.is_none();
                         self.resolved_calls
                             .insert((self.file_idx, call_span), resolved);
+                        if returns_unit {
+                            self.unit_calls.insert(call_span);
+                        }
                         return Ok(result);
                     }
                     if is_integer_type_name(&r.name)
@@ -1964,6 +1993,9 @@ impl CallChecker<'_> {
             .ret_type
             .as_ref()
             .and_then(|t| ValueType::from_ast(t, &bindings));
+        if decl.sig.ret_type.is_none() {
+            self.unit_calls.insert(call_span);
+        }
         let mut resolved = ResolvedCall {
             method: receiver.map(|_| ResolvedMethod {
                 signature: decl.sig.clone(),
@@ -2158,12 +2190,11 @@ impl visit::VisitMut for CallChecker<'_> {
         } else {
             visit::walk_expr_mut(e, self);
         }
-        let unit_operand = |this: &Self, operand: &Expr| this.is_unit_expr(operand);
         match &e.kind {
             ExprKind::Unary {
                 op: op @ (UnaryOp::Neg | UnaryOp::BitNot),
                 expr: inner,
-            } if unit_operand(self, inner) => {
+            } if self.is_unit_expr(inner) => {
                 let sym = if matches!(op, UnaryOp::Neg) { "-" } else { "~" };
                 self.diagnostics.push(CheckDiagnostic {
                     code: "E0181",
@@ -2173,25 +2204,22 @@ impl visit::VisitMut for CallChecker<'_> {
                     message: format!("operator `{sym}` has a unit operand; unit has no value"),
                 });
             }
-            ExprKind::Binary { op, lhs, rhs }
-                if arithmetic_or_bitwise_symbol(*op).is_some()
-                    && (unit_operand(self, lhs) || unit_operand(self, rhs)) =>
-            {
-                let sym = arithmetic_or_bitwise_symbol(*op).unwrap_or("?");
-                let side = if unit_operand(self, lhs) {
-                    "left"
-                } else {
-                    "right"
-                };
-                self.diagnostics.push(CheckDiagnostic {
-                    code: "E0181",
-                    severity: "error",
-                    symbol: self.symbol.into(),
-                    span: e.span,
-                    message: format!(
-                        "operator `{sym}` has a unit operand (the {side} operand is unit); unit has no value"
-                    ),
-                });
+            ExprKind::Binary { op, lhs, rhs } => {
+                if let Some(sym) = arithmetic_or_bitwise_symbol(*op) {
+                    let lhs_unit = self.is_unit_expr(lhs);
+                    if lhs_unit || self.is_unit_expr(rhs) {
+                        let side = if lhs_unit { "left" } else { "right" };
+                        self.diagnostics.push(CheckDiagnostic {
+                            code: "E0181",
+                            severity: "error",
+                            symbol: self.symbol.into(),
+                            span: e.span,
+                            message: format!(
+                                "operator `{sym}` has a unit operand (the {side} operand is unit); unit has no value"
+                            ),
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -2316,7 +2344,7 @@ impl visit::VisitMut for CallChecker<'_> {
                             severity: "error",
                             symbol: self.symbol.into(),
                             span: value.span,
-                            message: "this negation has no effect; it may have been meant to continue the previous line as a subtraction".into(),
+                            message: "this negation has no effect; if it was meant to continue the previous line as a subtraction, put the `-` on that line".into(),
                         });
                     }
                 }
@@ -2369,6 +2397,7 @@ fn resolve_calls<'a>(
             symbol: &f.sig.name,
             locals,
             types: Default::default(),
+            unit_calls: Default::default(),
             resolved_calls: &mut resolved_calls,
             diagnostics,
         };
