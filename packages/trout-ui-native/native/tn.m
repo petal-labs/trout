@@ -17,6 +17,8 @@
 - (void)windowWillClose:(NSNotification *)n { self.closed = YES; }
 @end
 
+#define EVENT_CAP 256
+
 typedef struct {
   NSWindow *window;
   TNDelegate *delegate;
@@ -33,6 +35,11 @@ typedef struct {
   WGPUBindGroup rect_bind;
   WGPUBuffer probe_buf;
   int64_t probe_x, probe_y, probe_value;
+  int64_t events[EVENT_CAP][4];
+  uint32_t ev_head, ev_tail;
+  int64_t cur[4];
+  int64_t last_w_q64, last_h_q64, last_scale_q64;
+  int close_sent;
 } TN;
 
 #define MAX_RECTS 8192
@@ -181,18 +188,120 @@ int64_t tn_window_open(int64_t width, int64_t height) {
   }
 }
 
-// Drains pending events. Returns 1 while the window is open, 0 once it closed.
+// Input events are queued as four words: kind, a, b, c. Coordinates are logical pixels in
+// Q64 fixed point with the origin at the top-left of the content area.
+enum { EV_POINTER = 1, EV_KEY = 2, EV_CHAR = 3, EV_RESIZE = 4, EV_CLOSE = 5 };
+enum { PTR_MOVE = 1, PTR_DOWN = 2, PTR_UP = 3 };
+
+static void push_event(TN *t, int64_t kind, int64_t a, int64_t b, int64_t c) {
+  if (t->ev_head - t->ev_tail >= EVENT_CAP) return;
+  int64_t *e = t->events[t->ev_head++ % EVENT_CAP];
+  e[0] = kind; e[1] = a; e[2] = b; e[3] = c;
+}
+
+// macOS virtual key code to the engine's key codes (0 when unmapped).
+static int64_t engine_key(unsigned short code) {
+  switch (code) {
+  case 48: return 1;           // Tab
+  case 36: case 76: return 2;  // Return, keypad Enter
+  case 49: return 3;           // Space
+  case 53: return 4;           // Escape
+  case 126: return 5;          // Up
+  case 125: return 6;          // Down
+  case 123: return 7;          // Left
+  case 124: return 8;          // Right
+  case 115: return 9;          // Home
+  case 119: return 10;         // End
+  default: return 0;
+  }
+}
+
+static void queue_pointer(TN *t, NSEvent *e, int64_t phase) {
+  NSPoint p = e.locationInWindow;
+  NSSize sz = content_size(t);
+  push_event(t, EV_POINTER, (int64_t)llround(p.x * Q64), (int64_t)llround((sz.height - p.y) * Q64), phase);
+}
+
+static void queue_event(TN *t, NSEvent *e) {
+  switch (e.type) {
+  case NSEventTypeLeftMouseDown: queue_pointer(t, e, PTR_DOWN); break;
+  case NSEventTypeLeftMouseUp: queue_pointer(t, e, PTR_UP); break;
+  case NSEventTypeMouseMoved:
+  case NSEventTypeLeftMouseDragged: queue_pointer(t, e, PTR_MOVE); break;
+  case NSEventTypeKeyDown: {
+    push_event(t, EV_KEY, engine_key(e.keyCode), (e.modifierFlags & NSEventModifierFlagShift) ? 1 : 0, e.keyCode);
+    NSString *chars = e.characters;
+    if (chars.length > 0 && !(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
+      unichar c = [chars characterAtIndex:0];
+      if (c >= 32 && c != 127 && !(c >= 0xF700 && c <= 0xF8FF)) push_event(t, EV_CHAR, c, 0, e.keyCode);
+    }
+    break;
+  }
+  default: break;
+  }
+}
+
+// Drains pending OS events into the input queue. Returns 1 while the window is open, 0 once
+// it closed.
 int64_t tn_window_pump(int64_t h) {
   TN *t = (TN *)(intptr_t)h;
   @autoreleasepool {
+    t->window.acceptsMouseMovedEvents = YES;
     NSEvent *e;
     while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny
                                    untilDate:nil
                                       inMode:NSDefaultRunLoopMode
-                                     dequeue:YES]))
-      [NSApp sendEvent:e];
+                                     dequeue:YES])) {
+      if (e.window == t->window) queue_event(t, e);
+      // Key presses are ours; forwarding them would only beep.
+      if (e.type != NSEventTypeKeyDown) [NSApp sendEvent:e];
+    }
+    NSSize sz = content_size(t);
+    int64_t w = (int64_t)llround(sz.width * Q64), ht = (int64_t)llround(sz.height * Q64);
+    int64_t sc = (int64_t)llround(t->window.backingScaleFactor * Q64);
+    if (w != t->last_w_q64 || ht != t->last_h_q64 || sc != t->last_scale_q64) {
+      t->last_w_q64 = w; t->last_h_q64 = ht; t->last_scale_q64 = sc;
+      push_event(t, EV_RESIZE, w, ht, sc);
+    }
+    if (t->delegate.closed && !t->close_sent) { t->close_sent = 1; push_event(t, EV_CLOSE, 0, 0, 0); }
   }
   return t->delegate.closed ? 0 : 1;
+}
+
+// Pops the next event and returns its kind (0 when the queue is empty); read its words with
+// `tn_event_word`.
+int64_t tn_event_next(int64_t h) {
+  TN *t = (TN *)(intptr_t)h;
+  if (t->ev_head == t->ev_tail) return 0;
+  int64_t *e = t->events[t->ev_tail++ % EVENT_CAP];
+  for (int i = 0; i < 4; i++) t->cur[i] = e[i];
+  return t->cur[0];
+}
+
+int64_t tn_event_word(int64_t h, int64_t i) { return ((TN *)(intptr_t)h)->cur[i & 3]; }
+
+// Test hooks: post real NSEvents through AppKit so they take the same path as user input.
+// `x`/`y` are logical Q64 coordinates from the top-left of the content area.
+void tn_test_post_mouse(int64_t h, int64_t phase, int64_t x_q64, int64_t y_q64) {
+  TN *t = (TN *)(intptr_t)h;
+  NSEventType type = phase == PTR_DOWN ? NSEventTypeLeftMouseDown
+                     : phase == PTR_UP ? NSEventTypeLeftMouseUp : NSEventTypeMouseMoved;
+  NSPoint p = NSMakePoint(x_q64 / Q64, content_size(t).height - y_q64 / Q64);
+  NSEvent *e = [NSEvent mouseEventWithType:type location:p modifierFlags:0 timestamp:0
+                              windowNumber:t->window.windowNumber context:nil
+                               eventNumber:0 clickCount:1 pressure:1.0];
+  [NSApp postEvent:e atStart:NO];
+}
+
+void tn_test_post_key(int64_t h, int64_t key_code, int64_t shift, int64_t cp) {
+  TN *t = (TN *)(intptr_t)h;
+  unichar u = (unichar)cp;
+  NSString *s = cp ? [NSString stringWithCharacters:&u length:1] : @"";
+  NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                           modifierFlags:shift ? NSEventModifierFlagShift : 0 timestamp:0
+                            windowNumber:t->window.windowNumber context:nil characters:s
+             charactersIgnoringModifiers:s isARepeat:NO keyCode:(unsigned short)key_code];
+  [NSApp postEvent:e atStart:NO];
 }
 
 // 0 = framebuffer width px, 1 = height px, 2 = scale factor * 100.

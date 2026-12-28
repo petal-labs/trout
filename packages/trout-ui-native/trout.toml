@@ -3,6 +3,9 @@ name = "trout-ui-native"
 version = "0.1.0"
 entry = "src/lib.tr"
 
+[dependencies]
+ui = { path = "../trout-ui" }
+
 # The per-target archive pin (`[ffi.native.aarch64-apple-darwin]` with `archive`,
 # `sha256` and `frameworks`) is added by the release pipeline in native/build.sh;
 # the archive is a build artifact and is not committed.

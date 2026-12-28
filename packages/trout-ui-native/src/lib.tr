@@ -1,5 +1,11 @@
 // `trout-ui-native`: macOS host for `trout-ui`. Windowing and Metal rendering
 // come from the flat C ABI in `native/tn.m`, which wraps AppKit and wgpu-native.
+use ui::a11y
+
+use ui::engine
+
+use ui::frame
+
 trusted extern "C" {
     fn tn_window_open(width: i64, height: i64) -> i64 ! FFI
     fn tn_window_pump(h: i64) -> i64 ! FFI
@@ -7,10 +13,14 @@ trusted extern "C" {
     fn tn_frame_draw(h: i64, cmds: Slice[i64], n: i64, r: f64, g: f64, b: f64) -> i64 ! FFI
     fn tn_probe_pixel(h: i64, x: i64, y: i64) ! FFI
     fn tn_probe_value(h: i64) -> i64 ! FFI
+    fn tn_event_next(h: i64) -> i64 ! FFI
+    fn tn_event_word(h: i64, i: i64) -> i64 ! FFI
+    fn tn_test_post_mouse(h: i64, phase: i64, x_q64: i64, y_q64: i64) ! FFI
+    fn tn_test_post_key(h: i64, key_code: i64, shift: i64, cp: i64) ! FFI
     fn tn_window_close(h: i64) ! FFI
 }
 
-// `frame_clear` results.
+// `frame_draw` results.
 pub const FRAME_PRESENTED: i64 = 0
 
 pub const FRAME_SURFACE_LOST: i64 = 1
@@ -60,12 +70,13 @@ pub fn scale_percent(w: Window) -> i64 ! FFI {
     tn_window_metric(w.handle, METRIC_SCALE_PERCENT)
 }
 
-// Paints one frame from the canonical 12-word draw list (`cmds`, as `ui::draw` emits it)
+// Paints one frame from the first `cmd_count` commands of the canonical 12-word draw list
+// (`cols.draw_cmds`, as `ui::draw` emits it)
 // over a clear colour. Rects and borders draw with the shared SDF shader; text is not drawn
 // yet. A lost or outdated surface is reconfigured and reported as `FRAME_SURFACE_LOST`; the
 // caller redraws on the next pump.
-pub fn frame_draw(w: Window, cmds: Slice[i64], r: f64, g: f64, b: f64) -> i64 ! FFI {
-    tn_frame_draw(w.handle, cmds, cmds.len, r, g, b)
+pub fn frame_draw(w: Window, cmds: Slice[i64], cmd_count: i64, r: f64, g: f64, b: f64) -> i64 ! FFI {
+    tn_frame_draw(w.handle, cmds, cmd_count *% frame::DRAW_CMD_STRIDE, r, g, b)
 }
 
 // The next presented frame captures the framebuffer pixel at (x, y), in physical pixels.
@@ -78,6 +89,93 @@ pub fn probe_value(w: Window) -> i64 ! FFI {
     tn_probe_value(w.handle)
 }
 
+// `Event::kind` values. Coordinates are logical pixels in Q64 fixed point from the top-left
+// of the content area.
+//   EV_POINTER: a = x, b = y, c = POINTER_* phase
+//   EV_KEY:     a = `ui::engine` KEY_* code (0 when unmapped), b = shift held, c = platform key code
+//   EV_CHAR:    a = UTF-16 code unit typed
+//   EV_RESIZE:  a = width, b = height, c = scale (Q64); also sent once when the window opens
+//   EV_CLOSE:   the window was closed
+pub const EV_NONE: i64 = 0
+
+pub const EV_POINTER: i64 = 1
+
+pub const EV_KEY: i64 = 2
+
+pub const EV_CHAR: i64 = 3
+
+pub const EV_RESIZE: i64 = 4
+
+pub const EV_CLOSE: i64 = 5
+
+// Same values as `ui::frame::POINTER_MOVE/DOWN/UP`.
+pub const POINTER_MOVE: i64 = 1
+
+pub const POINTER_DOWN: i64 = 2
+
+pub const POINTER_UP: i64 = 3
+
+pub struct Event {
+    pub kind: i64,
+    pub a: i64,
+    pub b: i64,
+    pub c: i64,
+}
+
+// Pops the next queued input event; `kind == EV_NONE` when the queue is empty. `pump` fills it.
+pub fn next_event(w: Window) -> Event ! FFI {
+    let kind = tn_event_next(w.handle)
+    if kind == EV_NONE {
+        return Event { kind: EV_NONE, a: 0, b: 0, c: 0 }
+    }
+    Event { kind: kind, a: tn_event_word(w.handle, 1), b: tn_event_word(w.handle, 2), c: tn_event_word(w.handle, 3) }
+}
+
+// Test hook: posts a real AppKit mouse event at logical Q64 coordinates.
+pub fn post_mouse(w: Window, phase: i64, x_q64: i64, y_q64: i64) ! FFI {
+    tn_test_post_mouse(w.handle, phase, x_q64, y_q64)
+}
+
+// Test hook: posts a real AppKit key-down event (`cp` is the typed character, or 0).
+pub fn post_key(w: Window, key_code: i64, shift: bool, cp: i64) ! FFI {
+    let s = if shift { 1 } else { 0 }
+    tn_test_post_key(w.handle, key_code, s, cp)
+}
+
 pub fn close(w: Window) ! FFI {
     tn_window_close(w.handle)
+}
+
+pub struct Dispatch {
+    // The window was closed.
+    pub quit: bool,
+    // Node activated by this event, or `frame::NO_NODE`.
+    pub activated_node: i64,
+    // UTF-16 code unit typed, or 0.
+    pub ch: i64,
+}
+
+// Routes one input event into the engine: pointer and key events go through hit testing and
+// focus traversal, resizes update the viewport. The caller then steps the engine, draws and
+// applies the activated node's message.
+pub fn dispatch(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, ev: Event) -> Dispatch {
+    if ev.kind == EV_CLOSE {
+        return Dispatch { quit: true, activated_node: frame::NO_NODE, ch: 0 }
+    }
+    if ev.kind == EV_RESIZE {
+        let _ = eng.handle_resize(ev.a, ev.b, ev.c)
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0 }
+    }
+    if ev.kind == EV_CHAR {
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: ev.a }
+    }
+    if ev.kind == EV_KEY && ev.a != engine::KEY_NONE {
+        let r = eng.handle_key(header, cols, a, ev.a, ev.b != 0)
+        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0 }
+    }
+    if ev.kind == EV_POINTER {
+        let r = eng.handle_pointer(header, cols, a, ev.a, ev.b, ev.c)
+        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0 }
+    }
+    Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0 }
 }
