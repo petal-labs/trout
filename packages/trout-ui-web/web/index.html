@@ -16,6 +16,7 @@
     wasmUrl: "./trout_ui_web.wasm",
     width: 480,
     height: 360,
+    renderer: new URLSearchParams(location.search).get("renderer") ?? "auto",
   });
   document.body.dataset.ready = "1";
 </script>

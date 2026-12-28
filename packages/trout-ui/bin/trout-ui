@@ -482,8 +482,8 @@ def build_web_wasm(out: Path) -> None:
         raise RuntimeError(f"wasm build failed:\n{res.stdout}{res.stderr}")
 
 
-def render_png(viewport: str, output: str, wasm: str | None) -> int:
-    """Renders the web demo through the Canvas 2D renderer in headless Chromium."""
+def render_png(viewport: str, output: str, wasm: str | None, renderer: str = "canvas2d") -> int:
+    """Renders the web demo in headless Chromium (Canvas 2D by default; `webgpu` fails if unavailable)."""
     import functools
     import http.server
     import threading
@@ -521,22 +521,23 @@ def render_png(viewport: str, output: str, wasm: str | None) -> int:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with sync_playwright() as pw:
-                browser = pw.chromium.launch()
+                browser = pw.chromium.launch(args=["--enable-unsafe-webgpu", "--use-angle=metal"] if renderer != "canvas2d" else [])
                 pg = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
                 errors: list[str] = []
                 pg.on("pageerror", lambda e: errors.append(str(e)))
-                pg.goto(f"http://127.0.0.1:{server.server_address[1]}/index.html")
+                pg.goto(f"http://127.0.0.1:{server.server_address[1]}/index.html?renderer={renderer}")
                 pg.wait_for_selector("body[data-ready='1']", timeout=15000)
                 pg.wait_for_selector("canvas[data-frame]", timeout=15000)
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
-                pg.locator("#ui").screenshot(path=output)
+                actual = pg.evaluate("trout.renderer")
+                pg.locator("#stage").screenshot(path=output)
                 browser.close()
             if errors:
                 print("error: page errors: " + "; ".join(errors), file=sys.stderr)
                 return 1
         finally:
             server.shutdown()
-    print(json.dumps({"schema": "trout-ui-png/v1", "output": output, "width": width, "height": height, "renderer": "canvas2d"}))
+    print(json.dumps({"schema": "trout-ui-png/v1", "output": output, "width": width, "height": height, "renderer": actual}))
     return 0
 
 
@@ -548,7 +549,7 @@ def print_usage() -> None:
         "  trout ui act <key-path> [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--reset] [--json]\n"
         "  trout ui lint [--manifest PATH] [--viewport WxH] [--actions A,B] [--session FILE] [--json]\n"
         "  trout ui preview [--manifest PATH] [--viewport WxH] [--cols N] [--rows N] [--color] [--actions A,B] [--session FILE]\n"
-        "  trout ui png [--viewport WxH] [--output FILE] [--wasm FILE]\n"
+        "  trout ui png [--viewport WxH] [--output FILE] [--wasm FILE] [--renderer canvas2d|webgpu|auto]\n"
         "  trout-ui --trout-mcp-manifest\n"
         "  trout-ui mcp"
     )
@@ -558,15 +559,21 @@ def parse_png(rest: list[str]) -> int:
     viewport = "480x360"
     output = "trout-ui.png"
     wasm: str | None = None
+    renderer = "canvas2d"
     i = 0
     while i < len(rest):
         tok = rest[i]
-        if tok in ("--viewport", "--output", "-o", "--wasm") and i + 1 < len(rest):
+        if tok in ("--viewport", "--output", "-o", "--wasm", "--renderer") and i + 1 < len(rest):
             i += 1
             if tok == "--viewport":
                 viewport = rest[i]
             elif tok == "--wasm":
                 wasm = rest[i]
+            elif tok == "--renderer":
+                renderer = rest[i]
+                if renderer not in ("canvas2d", "webgpu", "auto"):
+                    print("error: --renderer must be canvas2d, webgpu or auto", file=sys.stderr)
+                    return 1
             else:
                 output = rest[i]
         elif tok in ("-h", "--help"):
@@ -577,7 +584,7 @@ def parse_png(rest: list[str]) -> int:
             return 1
         i += 1
     try:
-        return render_png(viewport, output, wasm)
+        return render_png(viewport, output, wasm, renderer)
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
