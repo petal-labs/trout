@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `trout registry verify-archive --archive A --bundle B --root ROOT [--identity ID]` verifies a Sigstore bundle over a prebuilt FFI archive against a root's trust material (bytes only; it grants no capability or FFI trust, and the manifest `sha256` pin is still enforced). `trout-ui-native`'s `native/build.sh` now builds reproducibly (`libtool -D`; two builds produce identical sha256) and takes an optional third argument `x86_64` for `x86_64-apple-darwin`. Automatic signature checking at `trout fetch`/`build` time is not implemented.
+
 - `trout.lock` now records pinned prebuilt FFI archives (`ffi_archives = ["<ffi>@<triple>=<sha256>"]`, covered by the lock hash), `trout query trust-audit` lists each per-target archive as an `ffi_archive` entry, and `trout-ui-native`'s `native/build.sh` emits the `[ffi.native.<triple>]` pin stanza (plus an optional Sigstore bundle with `TROUT_SIGN_ARCHIVE=1`). Signature verification at fetch time is not implemented yet.
 
 - `trout-ui-native` text fields gain click-to-place caret and drag selection (`native::place_caret`), clipboard and Command shortcuts (Cmd+A/C/X/V, Cmd+Left/Right/Backspace) through `NSPasteboard`, and word-wise movement and deletion (Option+arrows/Backspace). The shim is re-seeded from the app's text on focus (`native::set_text`). `frame_draw` treats an unexpected surface error as a one-shot reconfigure (a repeat is fatal) and the resize path is covered by a gated test; `TROUT_UI_PASTEBOARD` selects a private pasteboard for tests.

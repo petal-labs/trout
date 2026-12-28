@@ -37,6 +37,7 @@ const USAGE: &str = "usage:\n\
     \x20 trout registry root sign --root N.root.json --key FILE\n\
     \x20 trout registry root check --root N.root.json [--prev M.root.json]\n\
     \x20 trout registry verify-release --record R --bundle B --root ROOT\n\
+    \x20 trout registry verify-archive --archive A --bundle B --root ROOT [--identity ID]\n\
     \x20 trout registry register-check --feed DIR --registrations DIR --name N --repository OWNER/REPO [--workflow W]\n\
     \x20 trout registry admit --feed DIR --registrations DIR --record R --bundle B --archive A --tag T --gates static|test [--out DIR]\n\
     \x20 trout registry init --feed DIR --key FILE   (writes a new feed's first registry.json)\n\
@@ -129,6 +130,7 @@ pub fn cmd_registry(args: &[String]) -> ExitCode {
         (Some("root"), Some("sign")) => root_sign(&args[2..]),
         (Some("root"), Some("check")) => root_check(&args[2..]),
         (Some("verify-release"), _) => verify_release(&args[1..]),
+        (Some("verify-archive"), _) => verify_archive(&args[1..]),
         (Some("register-check"), _) => register_check_cmd(&args[1..]),
         (Some("admit"), _) => admit(&args[1..]),
         (Some("init"), _) => init_cmd(&args[1..]),
@@ -402,6 +404,50 @@ fn verify_release(args: &[String]) -> Result<(), Failure> {
         ev.log_index,
         shown(&ev.log_origin)
     );
+    Ok(())
+}
+
+/// Verifies a Sigstore bundle over a prebuilt FFI archive (for example the
+/// `libtrout_ui_native.a.sigstore` written by `native/build.sh`). The signature only
+/// authenticates the bytes: it grants no capability, FFI trust or proof verdict, and the
+/// manifest's `sha256` pin is still checked before every link.
+fn verify_archive(args: &[String]) -> Result<(), Failure> {
+    let cmd = "verify-archive";
+    let f = flags(
+        args,
+        cmd,
+        &["--archive", "--bundle", "--root", "--identity"],
+    )?;
+    let archive = read(require(&f, "--archive", cmd)?)?;
+    let bundle = read(require(&f, "--bundle", cmd)?)?;
+    let root = RootDoc::parse(&read(require(&f, "--root", cmd)?)?)?;
+    let ev = verify_bundle(&bundle, &archive, &root.sigstore)?;
+    if let Some(want) = get(&f, "--identity")
+        && want != ev.identity
+    {
+        return Err(RegistryError::new(
+            ErrorKind::Certificate,
+            format!(
+                "archive is signed by `{}`, expected `{}`",
+                shown(&ev.identity),
+                shown(want)
+            ),
+        )
+        .into());
+    }
+    println!(
+        "ok: archive sha256 {} signature verifies",
+        sha256_hex(&archive)
+    );
+    println!("  signer   {}", shown(&ev.identity));
+    println!("  issuer   {}", shown(&ev.issuer));
+    println!(
+        "  logged   {} (log index {}, {})",
+        format_time(ev.signed_at),
+        ev.log_index,
+        shown(&ev.log_origin)
+    );
+    println!("  (authenticates bytes only; grants nothing)");
     Ok(())
 }
 

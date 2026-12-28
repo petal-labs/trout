@@ -1615,6 +1615,42 @@ mod admission {
     }
 
     #[test]
+    fn verify_archive_authenticates_bytes_and_checks_identity() {
+        let mut s = Setup::new("verify-archive");
+        let (blob, archive) = synthetic(&s.fixture, "anything", "0.1.0");
+        let dir = s.base.join("arch");
+        let who = workflow_identity("someone/anything", "v0.1.0");
+        // Any bytes can be signed; `blob` stands in for a prebuilt static archive.
+        let files = s.sign_as(&dir, &blob, &archive, &who);
+        let root = s.feed.join("root/1.root.json");
+        let root = root.to_str().unwrap();
+        let run = |archive: &str, extra: &[&str]| {
+            let mut a = vec![
+                "verify-archive",
+                "--archive",
+                archive,
+                "--bundle",
+                &files[1],
+                "--root",
+                root,
+            ];
+            a.extend_from_slice(extra);
+            registry(&s.base, &a)
+        };
+        let ok = run(&files[0], &["--identity", &who]);
+        assert!(ok.status.success(), "{}", stderr(&ok));
+        assert!(stdout(&ok).contains("grants nothing"), "{}", stdout(&ok));
+
+        let wrong = run(&files[0], &["--identity", "someone-else"]);
+        assert!(!wrong.status.success());
+
+        let tampered = dir.join("tampered.a");
+        fs::write(&tampered, b"different bytes").unwrap();
+        let bad = run(tampered.to_str().unwrap(), &[]);
+        assert!(!bad.status.success());
+    }
+
+    #[test]
     fn verify_release_checks_signature_only() {
         let mut s = Setup::new("verify-release");
         let (record, archive) = synthetic(&s.fixture, "anything", "0.1.0");
