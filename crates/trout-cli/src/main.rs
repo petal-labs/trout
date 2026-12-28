@@ -121,7 +121,7 @@ fn print_usage() {
          \x20 trout fmt [--check] [--manifest trout.toml | <files...>]\n\
          \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
-         \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
+         \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--symbols] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout test [--trace] [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
@@ -1348,6 +1348,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut explicit_backend = None;
     let mut lto = LtoMode::None;
     let mut build_bin = false;
+    let mut release = false;
+    let mut keep_symbols = false;
     let mut requested_target = None;
     let mut emit_ir = false;
     let mut allow_unverified = false;
@@ -1392,7 +1394,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            "--release" => backend = "llvm".to_string(),
+            "--release" => {
+                backend = "llvm".to_string();
+                release = true;
+            }
+            "--symbols" => keep_symbols = true,
             "--bin" => build_bin = true,
             "--lto=thin" => {
                 lto = LtoMode::Thin;
@@ -1660,6 +1666,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             &obj_bytes,
             lto,
             opt_flag,
+            release && !keep_symbols,
             &bin_out,
             &tmp,
             resolved_cross.as_ref(),
@@ -1941,6 +1948,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         &obj_bytes,
         LtoMode::None,
         opt_flag,
+        false,
         &bin_path,
         &tmp,
         config.as_ref(),
@@ -2165,11 +2173,20 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 &obj_bytes,
                 LtoMode::None,
                 opt_flag,
+                false,
                 &bin_path,
                 &tmp,
                 &cfg,
             ),
-            None => native::link(entry, &obj_bytes, LtoMode::None, opt_flag, &bin_path, &tmp),
+            None => native::link(
+                entry,
+                &obj_bytes,
+                LtoMode::None,
+                opt_flag,
+                false,
+                &bin_path,
+                &tmp,
+            ),
         };
         if let Err(e) = link {
             eprintln!("{e}");
@@ -2526,7 +2543,8 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             (&last_cl_obj, "-O0", &cl_bin),
             (&last_ll_obj, "-O3", &ll_bin),
         ] {
-            if let Err(e) = native::link_program(main_fn.ret_ty, obj, LtoMode::None, opt, bin, &tmp)
+            if let Err(e) =
+                native::link_program(main_fn.ret_ty, obj, LtoMode::None, opt, false, bin, &tmp)
             {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;

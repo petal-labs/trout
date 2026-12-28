@@ -25,7 +25,7 @@ fn pure_pool_binary_links_no_io_runtime() {
     fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("sieve");
     let build = Command::new(env!("CARGO_BIN_EXE_trout"))
-        .args(["build", "--bin", "--release", "-o"])
+        .args(["build", "--bin", "--release", "--symbols", "-o"])
         .arg(&exe)
         .arg(repo_root().join("benchmarks/trout/sieve.tr"))
         .output()

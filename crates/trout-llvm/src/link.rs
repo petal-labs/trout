@@ -179,7 +179,61 @@ pub enum NativeEntry<'a> {
 pub struct LinkInputs<'a> {
     pub entry: NativeEntry<'a>,
     pub object: &'a [u8],
+    /// Runtime archive bytes and its native link libraries.
     pub runtime: Option<(&'a [u8], &'a str)>,
+    /// An on-disk copy of the runtime archive to link in place. When set, the archive bytes in
+    /// `runtime` are not written to the scratch directory (and may be empty).
+    pub runtime_archive: Option<&'a Path>,
+    /// Drop the symbol table from the linked executable (ignored for Wasm targets).
+    pub strip: bool,
+}
+
+/// Returns the archive path to pass to the linker, writing the bytes into `dir` when no
+/// pre-staged copy was supplied.
+fn stage_runtime(
+    runtime: Option<(&[u8], &str)>,
+    prestaged: Option<&Path>,
+    dir: &Path,
+) -> Result<Option<PathBuf>, LlvmError> {
+    let Some((bytes, _)) = runtime else {
+        return Ok(None);
+    };
+    if let Some(path) = prestaged {
+        return Ok(Some(path.to_path_buf()));
+    }
+    let archive = dir.join("libtrout_rt.a");
+    fs::write(&archive, bytes).map_err(link_io)?;
+    Ok(Some(archive))
+}
+
+/// Linker flags that remove the symbol table from a linked executable.
+fn strip_linker_args_for_target(target: TargetProfile) -> &'static [&'static str] {
+    if target.is_wasm() {
+        &[]
+    } else if target == TargetProfile::MACOS_ARM64 {
+        &["-Wl,-S,-x"]
+    } else {
+        &["-Wl,--strip-all"]
+    }
+}
+
+/// Returns the LLD driver a native Linux host link should select with `-fuse-ld=lld`.
+/// Clang resolves `-fuse-ld=lld` to `ld.lld`, so a bare `lld` is not enough.
+fn host_lld_for_linux() -> Option<PathBuf> {
+    let host = TargetProfile::host().ok().filter(|t| t.is_linux())?;
+    discover_lld_for_target(host).filter(|p| p.file_name().is_some_and(|n| n == "ld.lld"))
+}
+
+/// Linker-selection and strip flags for a native host link.
+fn host_link_flags(strip: bool, lld: bool) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if lld {
+        flags.push("-fuse-ld=lld");
+    }
+    if strip && let Ok(host) = TargetProfile::host() {
+        flags.extend_from_slice(strip_linker_args_for_target(host));
+    }
+    flags
 }
 
 fn stage_entry(entry: NativeEntry<'_>, dir: &Path) -> Result<PathBuf, LlvmError> {
@@ -211,6 +265,8 @@ pub fn link_native_executable(
             entry: NativeEntry::C(entry),
             object: obj,
             runtime: None,
+            runtime_archive: None,
+            strip: false,
         },
         lto,
         opt,
@@ -226,42 +282,67 @@ pub fn link_native(
     bin: &Path,
     dir: &Path,
 ) -> Result<(), LlvmError> {
+    let strip = inputs.strip;
+    link_native_unstripped(inputs, lto, opt, bin, dir)?;
+    // ld64's `-S -x` leaves exported symbols such as `_trout_main`; the system `strip` removes
+    // them too. Stripping is best effort: the linker flags already dropped most symbols.
+    if strip && cfg!(target_os = "macos") {
+        let _ = Command::new("strip").arg(bin).output();
+    }
+    Ok(())
+}
+
+fn link_native_unstripped(
+    inputs: LinkInputs<'_>,
+    lto: LtoMode,
+    opt: &str,
+    bin: &Path,
+    dir: &Path,
+) -> Result<(), LlvmError> {
     fs::create_dir_all(dir).map_err(link_io)?;
     let dir = super::NativeScratch::in_dir(dir).map_err(link_io)?;
     let is_c_entry = matches!(inputs.entry, NativeEntry::C(_));
     let entry = stage_entry(inputs.entry, &dir)?;
     let obj = dir.join("trout.o");
-    let archive = dir.join("libtrout_rt.a");
     fs::write(&obj, inputs.object).map_err(link_io)?;
-    if let Some((bytes, _)) = inputs.runtime {
-        fs::write(&archive, bytes).map_err(link_io)?;
-    }
+    let archive = stage_runtime(inputs.runtime, inputs.runtime_archive, &dir)?;
     let cc = clang_binary();
-    let link = |object: &Path, flags: &[&str]| {
+    let host_lld = host_lld_for_linux().is_some();
+    let link = |object: &Path, flags: &[&str], lld: bool| {
         let mut cmd = Command::new(&cc);
         cmd.arg(opt);
         if is_c_entry {
             cmd.args(host_section_compile_args());
         }
         cmd.args(host_dead_strip_linker_args())
+            .args(host_link_flags(inputs.strip, lld))
             .args(flags)
             .arg(&entry)
             .arg(object);
-        if let Some((_, libs)) = inputs.runtime {
-            cmd.arg(&archive).args(libs.split_whitespace());
+        if let (Some((_, libs)), Some(archive)) = (inputs.runtime, &archive) {
+            cmd.arg(archive).args(libs.split_whitespace());
         }
         cmd.arg("-o").arg(bin).output().map_err(link_io)
     };
+    // Prefer lld on Linux, but fall back to the system linker if it cannot link this program.
+    let link_preferred = |object: &Path, flags: &[&str]| {
+        let out = link(object, flags, host_lld)?;
+        if host_lld && !out.status.success() {
+            return link(object, flags, false);
+        }
+        Ok(out)
+    };
     if lto != LtoMode::Thin && !is_llvm_bitcode(inputs.object) {
-        return checked(link(&obj, &[])?);
+        return checked(link_preferred(&obj, &[])?);
     }
-    let direct = link(&obj, &["-flto=thin"])?;
+    let direct = link_preferred(&obj, &["-flto=thin"])?;
     if direct.status.success() || cfg!(target_os = "macos") {
         return checked(direct);
     }
-    if link(&obj, &["-flto=thin", "-fuse-ld=lld"])?
-        .status
-        .success()
+    if !host_lld
+        && link(&obj, &["-flto=thin", "-fuse-ld=lld"], false)?
+            .status
+            .success()
     {
         return Ok(());
     }
@@ -279,7 +360,7 @@ pub fn link_native(
             .output()
             .map_err(link_io)?,
     )?;
-    checked(link(&native, &[])?)
+    checked(link_preferred(&native, &[])?)
 }
 
 /// Links a standalone executable for `target` (native host OR cross-OS via `lld` + target sysroot).
@@ -324,11 +405,8 @@ pub fn link_native_for_target(
         entry => Some(stage_entry(entry, &work)?),
     };
     let obj = work.join("trout.o");
-    let archive = work.join("libtrout_rt.a");
     fs::write(&obj, inputs.object).map_err(link_io)?;
-    if let Some((bytes, _)) = inputs.runtime {
-        fs::write(&archive, bytes).map_err(link_io)?;
-    }
+    let archive = stage_runtime(inputs.runtime, inputs.runtime_archive, &work)?;
 
     let cc = clang_binary();
     let link_cross = |object: &Path, extra_flags: &[&str]| {
@@ -336,8 +414,8 @@ pub fn link_native_for_target(
             let link_wasm = |linker: &Path| {
                 let mut cmd = wasm_link_command(linker, target, cross.sysroot.as_deref())?;
                 cmd.args(&entry).arg(object);
-                if let Some((_, libs)) = inputs.runtime {
-                    cmd.arg(&archive).args(libs.split_whitespace());
+                if let (Some((_, libs)), Some(archive)) = (inputs.runtime, &archive) {
+                    cmd.arg(archive).args(libs.split_whitespace());
                 }
                 if target.is_wasi()
                     && !inputs
@@ -401,12 +479,13 @@ pub fn link_native_for_target(
         if is_c_entry {
             cmd.args(section_compile_args_for_target(target));
         }
-        cmd.args(dead_strip_linker_args_for_target(target))
-            .args(extra_flags)
-            .args(&entry)
-            .arg(object);
-        if let Some((_, libs)) = inputs.runtime {
-            cmd.arg(&archive).args(libs.split_whitespace());
+        cmd.args(dead_strip_linker_args_for_target(target));
+        if inputs.strip {
+            cmd.args(strip_linker_args_for_target(target));
+        }
+        cmd.args(extra_flags).args(&entry).arg(object);
+        if let (Some((_, libs)), Some(archive)) = (inputs.runtime, &archive) {
+            cmd.arg(archive).args(libs.split_whitespace());
         }
         cmd.arg("-o").arg(bin).output().map_err(link_io)
     };
@@ -610,6 +689,8 @@ mod tests {
                     entry: NativeEntry::Object(&entry_obj),
                     object: &entry_obj,
                     runtime: None,
+                    runtime_archive: None,
+                    strip: false,
                 },
                 target,
                 LtoMode::None,
@@ -627,6 +708,21 @@ mod tests {
                 target.triple
             );
         }
+    }
+
+    #[test]
+    fn linux_host_links_prefer_lld_and_release_links_strip() {
+        let flags = host_link_flags(false, true);
+        assert_eq!(flags, ["-fuse-ld=lld"]);
+        assert!(host_link_flags(false, false).is_empty());
+        for (target, expected) in [
+            (TargetProfile::LINUX_X64, "-Wl,--strip-all"),
+            (TargetProfile::LINUX_ARM64, "-Wl,--strip-all"),
+            (TargetProfile::MACOS_ARM64, "-Wl,-S,-x"),
+        ] {
+            assert_eq!(strip_linker_args_for_target(target), [expected]);
+        }
+        assert!(strip_linker_args_for_target(TargetProfile::WASM32_WASIP1).is_empty());
     }
 
     #[test]

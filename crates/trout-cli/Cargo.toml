@@ -23,6 +23,9 @@ trout-runtime = { path = "../trout-runtime" }
 trout-syntax = { path = "../trout-syntax" }
 trout-verify = { path = "../trout-verify" }
 
+[build-dependencies]
+sha2 = "0.11"
+
 [dev-dependencies]
 trout-registry = { path = "../trout-registry", features = ["testkit"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }

@@ -1,6 +1,9 @@
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use trout_check::TargetProfile;
 use trout_llvm::{
@@ -248,11 +251,44 @@ pub fn resolve_cross_target_link(
     })
 }
 
+/// Returns `<cache_root>/runtime/<sha256_hex>/libtrout_rt.a`, writing `bytes` there first
+/// unless a file of the same length is already present. `sha256_hex` is the SHA-256 of `bytes`.
+/// The write goes to a unique temporary file that is renamed into place, so concurrent
+/// builds never observe a partial archive.
+pub fn cached_runtime_archive(
+    bytes: &[u8],
+    sha256_hex: &str,
+    cache_root: &Path,
+) -> io::Result<PathBuf> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = cache_root.join("runtime").join(sha256_hex);
+    let path = dir.join("libtrout_rt.a");
+    if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64) {
+        return Ok(path);
+    }
+    fs::create_dir_all(&dir)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dir.join(format!(
+        ".tmp-{}-{nanos}-{}",
+        process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(path)
+}
+
 pub fn link_program(
     ret: MirType,
     obj: &[u8],
     lto: LtoMode,
     opt: &str,
+    strip: bool,
     bin: &Path,
     dir: &Path,
 ) -> Result<(), LlvmError> {
@@ -265,7 +301,7 @@ pub fn link_program(
             });
         }
     };
-    link(NativeEntry::Object(entry), obj, lto, opt, bin, dir)
+    link(NativeEntry::Object(entry), obj, lto, opt, strip, bin, dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -275,12 +311,13 @@ pub fn link_program_for_target(
     obj: &[u8],
     lto: LtoMode,
     opt: &str,
+    strip: bool,
     bin: &Path,
     dir: &Path,
     resolved_cross: Option<&ResolvedTargetLink>,
 ) -> Result<(), LlvmError> {
     let Some(cfg) = resolved_cross else {
-        return link_program(ret, obj, lto, opt, bin, dir);
+        return link_program(ret, obj, lto, opt, strip, bin, dir);
     };
     let entry_obj;
     let entry = if target.is_freestanding_wasm() {
@@ -298,7 +335,7 @@ pub fn link_program_for_target(
         entry_obj = compile_entry_object_for_target(ENTRY_C, unit_main, target, dir)?;
         NativeEntry::Object(&entry_obj)
     };
-    link_entry_for_target(entry, target, obj, lto, opt, bin, dir, cfg)
+    link_entry_for_target(entry, target, obj, lto, opt, strip, bin, dir, cfg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -308,28 +345,21 @@ pub fn link_entry_for_target(
     obj: &[u8],
     lto: LtoMode,
     opt: &str,
+    strip: bool,
     bin: &Path,
     dir: &Path,
     cfg: &ResolvedTargetLink,
 ) -> Result<(), LlvmError> {
-    let rt_bytes = cfg
-        .runtime_archive
-        .as_deref()
-        .map(|path| {
-            fs::read(path).map_err(|e| LlvmError {
-                message: format!(
-                    "failed reading target runtime archive `{}`: {e}",
-                    path.display()
-                ),
-            })
-        })
-        .transpose()?;
+    // A runtime archive from `--runtime-archive` or a sysroot is linked in place.
     let inputs = LinkInputs {
         entry,
         object: obj,
-        runtime: rt_bytes
+        runtime: cfg
+            .runtime_archive
             .as_deref()
-            .map(|bytes| (bytes, cfg.link_libs.as_str())),
+            .map(|_| (&[][..], cfg.link_libs.as_str())),
+        runtime_archive: cfg.runtime_archive.as_deref(),
+        strip,
     };
     link_native_for_target(inputs, target, lto, opt, bin, dir, &cfg.cross)
 }
@@ -339,16 +369,66 @@ pub fn link(
     object: &[u8],
     lto: LtoMode,
     opt: &str,
+    strip: bool,
     bin: &Path,
     dir: &Path,
 ) -> Result<(), LlvmError> {
+    let runtime: &[u8] = include_bytes!(env!("TROUT_RUNTIME_ARCHIVE"));
+    // Fall back to a per-build copy in the scratch directory if the cache is unusable.
+    let cached = cached_runtime_archive(
+        runtime,
+        env!("TROUT_RUNTIME_SHA256"),
+        &trout_check::pkg::global_cache_dir(None),
+    )
+    .ok();
     let inputs = LinkInputs {
         entry,
         object,
-        runtime: Some((
-            include_bytes!(env!("TROUT_RUNTIME_ARCHIVE")),
-            env!("TROUT_RUNTIME_LINK_LIBS"),
-        )),
+        runtime: Some((runtime, env!("TROUT_RUNTIME_LINK_LIBS"))),
+        runtime_archive: cached.as_deref(),
+        strip,
     };
     link_native(inputs, lto, opt, bin, dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("trout_native_cache_{name}_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cached_archive_is_written_once_and_replaced_when_truncated() {
+        let root = temp("write");
+        let path = cached_runtime_archive(b"archive bytes", "abc123", &root).unwrap();
+        assert_eq!(path, root.join("runtime/abc123/libtrout_rt.a"));
+        assert_eq!(fs::read(&path).unwrap(), b"archive bytes");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(
+            cached_runtime_archive(b"archive bytes", "abc123", &root).unwrap(),
+            path
+        );
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+
+        fs::write(&path, b"short").unwrap();
+        cached_runtime_archive(b"archive bytes", "abc123", &root).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"archive bytes");
+        let leftovers = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(leftovers, 1, "temporary files are renamed away");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn unusable_cache_root_is_an_error() {
+        let root = temp("unusable");
+        let blocker = root.join("file");
+        fs::write(&blocker, b"x").unwrap();
+        assert!(cached_runtime_archive(b"bytes", "abc123", &blocker).is_err());
+        fs::remove_dir_all(&root).ok();
+    }
 }

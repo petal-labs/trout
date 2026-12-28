@@ -45,6 +45,8 @@ Read [Contracts, specs, and Alethe proofs](book/src/formal-verification.md) for 
 
 Use `--backend cranelift` or `--backend llvm` to select a backend explicitly for `test`, `run` or `build`. For ThinLTO on Linux, install `lld` and pass `--release --lto=thin` when building.
 
+`trout build --bin --release` strips the symbol table from the executable. Pass `--symbols` to keep it, for profilers and debuggers. Development builds, `trout run` and `trout test` never strip. Every `--bin` build reuses a copy of the embedded runtime archive cached under `runtime/` in the Trout cache directory (`TROUT_CACHE_DIR`, default `~/.trout/cache`), and native Linux links use `ld.lld` when it is installed.
+
 Each `@sim_test` runs twice with the same seed. Trout compares event order and checks that all scopes and handles were released. Virtual time advances to the next deadline. Use `net::fail_next(addr)` to trigger a one-time endpoint failure. See the [simulation guide](book/src/async-and-dst.md), [native and simulated scopes](../crates/trout-cli/tests/fixtures/scope.tr), and [socket APIs](../std/net.tr).
 
 ### Cross-compilation
