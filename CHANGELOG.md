@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `trout-ui-native` text fields gain click-to-place caret and drag selection (`native::place_caret`), clipboard and Command shortcuts (Cmd+A/C/X/V, Cmd+Left/Right/Backspace) through `NSPasteboard`, and word-wise movement and deletion (Option+arrows/Backspace). The shim is re-seeded from the app's text on focus (`native::set_text`). `frame_draw` treats an unexpected surface error as a one-shot reconfigure (a repeat is fatal) and the resize path is covered by a gated test; `TROUT_UI_PASTEBOARD` selects a private pasteboard for tests.
+
 - `trout-ui-native` gains native text input and macOS IME support: the window's content view implements `NSTextInputClient` (marked text, `insertText`, selection, caret-anchored candidate window via `firstRectForCharacterRange`), activates only while a textbox is focused, and reports edits back to the shared todo app, which draws the selection, composition underline and caret (`native::set_text_active`, `read_text`, `text_state`). Pointer/Tab input now hands control back to the host so focus changes take effect before type-ahead. Verified through a gated test that drives the input client directly; real OS IME candidate windows are not yet exercised.
 
 - `trout-ui-native` gains an event-driven run loop (`native::wait_events`, `native::run_todo`: blocks while idle, re-lays out between events, redraws only when needed) and scroll-wheel events (`EV_WHEEL`, routed by `engine::scroll_target` to the innermost scroll node). The shared `ui::todo` app owns a clamped `scroll_y` (`todo::scroll`, `engine::scroll_max_y`); the web `APP_FIELDS` layout includes it.

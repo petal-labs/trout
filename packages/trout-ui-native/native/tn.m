@@ -27,6 +27,7 @@
 #define TEST_CLOSE_SUBTYPE 0x7c1
 #define TEST_SCROLL_SUBTYPE 0x7c2
 #define TEST_IME_SUBTYPE 0x7c3
+#define TEST_RESIZE_SUBTYPE 0x7c4
 #define TEST_STR_SLOTS 16
 
 typedef struct {
@@ -57,6 +58,9 @@ typedef struct {
   int64_t cur[5];
   int64_t last_w_q64, last_h_q64, last_scale_q64;
   int close_sent;
+  // Consecutive frames that failed with an unexpected surface error (see tn_frame_draw).
+  int surface_errs;
+  int sim_lost;
   // Single-line text input state (UTF-16 indices), driven by NSTextInputClient.
   TNView *view;
   NSMutableString *text;
@@ -541,6 +545,43 @@ static NSInteger t_step(TN *t, NSInteger from, int dir) {
   return (NSInteger)(r.location + r.length);
 }
 
+// Start of the previous (dir < 0) or end of the next word from `from`; words are runs of
+// letters and digits.
+static NSInteger t_word(TN *t, NSInteger from, int dir) {
+  NSString *s = t->text;
+  NSCharacterSet *w = [NSCharacterSet alphanumericCharacterSet];
+  NSInteger i = from, n = (NSInteger)s.length;
+  if (dir < 0) {
+    while (i > 0 && ![w characterIsMember:[s characterAtIndex:(NSUInteger)(i - 1)]]) i--;
+    while (i > 0 && [w characterIsMember:[s characterAtIndex:(NSUInteger)(i - 1)]]) i--;
+  } else {
+    while (i < n && ![w characterIsMember:[s characterAtIndex:(NSUInteger)i]]) i++;
+    while (i < n && [w characterIsMember:[s characterAtIndex:(NSUInteger)i]]) i++;
+  }
+  return i;
+}
+
+// The clipboard. TROUT_UI_PASTEBOARD names a private pasteboard so tests leave the user's
+// clipboard alone.
+static NSPasteboard *t_pasteboard(void) {
+  const char *n = getenv("TROUT_UI_PASTEBOARD");
+  return n ? [NSPasteboard pasteboardWithName:[NSString stringWithUTF8String:n]] : [NSPasteboard generalPasteboard];
+}
+
+static void t_copy(TN *t) {
+  NSRange s = t_sel(t);
+  if (s.length == 0) return;
+  NSPasteboard *pb = t_pasteboard();
+  [pb clearContents];
+  [pb setString:[t->text substringWithRange:s] forType:NSPasteboardTypeString];
+}
+
+static void t_paste(TN *t) {
+  NSString *clip = [t_pasteboard() stringForType:NSPasteboardTypeString];
+  NSString *s = clip ? t_plain(clip) : @"";
+  if (s.length > 0) (void)t_replace(t, t_target(t, NSMakeRange(NSNotFound, 0)), s, NO, NSMakeRange(0, 0));
+}
+
 @implementation TNView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isOpaque { return YES; }
@@ -624,6 +665,25 @@ static NSInteger t_step(TN *t, NSInteger from, int dir) {
     t_select(t, 0, YES);
   } else if ([n isEqualToString:@"moveToEndOfLineAndModifySelection:"]) {
     t_select(t, len, YES);
+  } else if ([n isEqualToString:@"moveWordLeft:"] || [n isEqualToString:@"moveWordBackward:"]) {
+    t_select(t, t_word(t, s.length ? (NSInteger)s.location : t->t_caret, -1), NO);
+  } else if ([n isEqualToString:@"moveWordRight:"] || [n isEqualToString:@"moveWordForward:"]) {
+    t_select(t, t_word(t, s.length ? (NSInteger)(s.location + s.length) : t->t_caret, 1), NO);
+  } else if ([n isEqualToString:@"moveWordLeftAndModifySelection:"]) {
+    t_select(t, t_word(t, t->t_caret, -1), YES);
+  } else if ([n isEqualToString:@"moveWordRightAndModifySelection:"]) {
+    t_select(t, t_word(t, t->t_caret, 1), YES);
+  } else if ([n isEqualToString:@"deleteWordBackward:"] || [n isEqualToString:@"deleteWordForward:"] ||
+             [n isEqualToString:@"deleteToBeginningOfLine:"] || [n isEqualToString:@"deleteToEndOfLine:"]) {
+    if (s.length == 0) {
+      NSInteger c = t->t_caret, a = c, b = c;
+      if ([n isEqualToString:@"deleteWordBackward:"]) a = t_word(t, c, -1);
+      else if ([n isEqualToString:@"deleteWordForward:"]) b = t_word(t, c, 1);
+      else if ([n isEqualToString:@"deleteToBeginningOfLine:"]) a = 0;
+      else b = len;
+      s = NSMakeRange((NSUInteger)a, (NSUInteger)(b - a));
+    }
+    if (s.length > 0) (void)t_replace(t, s, @"", NO, NSMakeRange(0, 0));
   } else if ([n isEqualToString:@"selectAll:"]) {
     t->t_anchor = 0;
     t_select(t, len, YES);
@@ -650,7 +710,26 @@ static void t_activate(TN *t, int on, int64_t cap) {
 // events (focus traversal) unless a composition is in progress, and so do Command shortcuts.
 static BOOL t_handle_key(TN *t, NSEvent *e) {
   if (!t->t_active) return NO;
-  if (e.modifierFlags & NSEventModifierFlagCommand) return NO;
+  if (e.modifierFlags & NSEventModifierFlagCommand) {
+    BOOL shift = (e.modifierFlags & NSEventModifierFlagShift) != 0;
+    NSInteger len = (NSInteger)t->text.length;
+    switch (e.keyCode) {
+    case 0: t->t_anchor = 0; t_select(t, len, YES); return YES;  // Cmd+A
+    case 8: t_copy(t); return YES;                               // Cmd+C
+    case 7:                                                      // Cmd+X
+      t_copy(t);
+      if (t_sel(t).length > 0) (void)t_replace(t, t_sel(t), @"", NO, NSMakeRange(0, 0));
+      return YES;
+    case 9: t_paste(t); return YES;                              // Cmd+V
+    case 123: t_select(t, 0, shift); return YES;                 // Cmd+Left
+    case 124: t_select(t, len, shift); return YES;               // Cmd+Right
+    case 51:                                                     // Cmd+Backspace
+      if (t_sel(t).length > 0) (void)t_replace(t, t_sel(t), @"", NO, NSMakeRange(0, 0));
+      else if (t->t_caret > 0) (void)t_replace(t, NSMakeRange(0, (NSUInteger)t->t_caret), @"", NO, NSMakeRange(0, 0));
+      return YES;
+    default: return NO;
+    }
+  }
   if ((e.keyCode == 48 || e.keyCode == 53) && !t_has_marked(t)) return NO;
   [t->view interpretKeyEvents:@[ e ]];
   return YES;
@@ -749,6 +828,10 @@ int64_t tn_window_wait(int64_t h, int64_t timeout_ms) {
         [t->window close];
         continue;
       }
+      if (e.type == NSEventTypeApplicationDefined && e.subtype == TEST_RESIZE_SUBTYPE) {
+        [t->window setContentSize:NSMakeSize((CGFloat)e.data1, (CGFloat)e.data2)];
+        continue;
+      }
       if (e.type == NSEventTypeApplicationDefined && e.subtype == TEST_IME_SUBTYPE) {
         int64_t kind = e.data1 & 0xff, loc = (e.data1 >> 8) & 0xffff, len = (e.data1 >> 24) & 0xffff;
         NSString *str = t->test_strs[e.data2 % TEST_STR_SLOTS];
@@ -831,6 +914,32 @@ void tn_test_post_key(int64_t h, int64_t key_code, int64_t shift, int64_t cp) {
 }
 
 
+// Like `tn_test_post_key` with modifier bits: 1 = Shift, 2 = Command, 4 = Option.
+void tn_test_post_key_mod(int64_t h, int64_t key_code, int64_t mods, int64_t cp) {
+  TN *t = (TN *)(intptr_t)h;
+  unichar u = (unichar)cp;
+  NSString *s = cp ? [NSString stringWithCharacters:&u length:1] : @"";
+  NSEventModifierFlags f = ((mods & 1) ? NSEventModifierFlagShift : 0) | ((mods & 2) ? NSEventModifierFlagCommand : 0) |
+                           ((mods & 4) ? NSEventModifierFlagOption : 0);
+  NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:f timestamp:0
+                            windowNumber:t->window.windowNumber context:nil characters:s
+             charactersIgnoringModifiers:s isARepeat:NO keyCode:(unsigned short)key_code];
+  [NSApp postEvent:e atStart:NO];
+}
+
+// Test hook: resizes the content area (logical points) when the event loop reaches this point.
+void tn_test_post_resize(int64_t h, int64_t w, int64_t hh) {
+  (void)h;
+  NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                  timestamp:0 windowNumber:0 context:nil subtype:TEST_RESIZE_SUBTYPE
+                                      data1:(NSInteger)w data2:(NSInteger)hh];
+  [NSApp postEvent:e atStart:NO];
+}
+
+// Test hook: the next frame behaves as if the surface was reported lost. (wgpu aborts when a
+// surface is queried after it was really unconfigured, so the status is simulated.)
+void tn_test_lose_surface(int64_t h) { ((TN *)(intptr_t)h)->sim_lost = 1; }
+
 // Enables or disables IME-aware text input for the focused text field; `cap` is the most UTF-8
 // bytes the host buffer holds. While active, key presses go through the input context (so the
 // macOS IME works) instead of becoming EV_KEY / EV_CHAR events.
@@ -868,6 +977,42 @@ int64_t tn_text_read(int64_t h, uint8_t *buf, int64_t cap) {
 // 0 = caret, 1 = anchor, 2 = composition start (-1 when none), 3 = composition end, as UTF-8
 // byte offsets from the last `tn_text_read`.
 int64_t tn_text_state(int64_t h, int64_t which) { return ((TN *)(intptr_t)h)->t_state[which & 3]; }
+
+static NSInteger u16_offset(const uint8_t *buf, int64_t len, int64_t off) {
+  if (off < 0) return 0;
+  if (off > len) off = len;
+  return (NSInteger)utf8_string(buf, len, 0, off).length;
+}
+
+// Replaces the field's text with the host's (UTF-8 `buf`, caret and anchor as byte offsets).
+// Called when a field is activated so the shim edits what the app actually holds.
+void tn_text_set(int64_t h, const uint8_t *buf, int64_t len, int64_t caret, int64_t anchor) {
+  TN *t = (TN *)(intptr_t)h;
+  t->text = [utf8_string(buf, len, 0, len) mutableCopy];
+  t->m_loc = NSNotFound;
+  t->m_len = 0;
+  t->t_caret = u16_offset(buf, len, caret);
+  t->t_anchor = u16_offset(buf, len, anchor);
+}
+
+// Moves the caret to the character boundary nearest `x_q64` (logical Q64 pixels from the start
+// of the text drawn at `font_q64` points); `extend` keeps the anchor (drag selection). Ignored
+// during a composition.
+void tn_text_place(int64_t h, int64_t x_q64, int64_t font_q64, int64_t extend) {
+  TN *t = (TN *)(intptr_t)h;
+  if (!t->text || t_has_marked(t)) return;
+  NSInteger i = 0, n = (NSInteger)t->text.length;
+  if (n > 0) {
+    CTFontRef f = make_font(font_q64 / Q64);
+    CTLineRef l = make_line(f, t->text);
+    CFIndex at = CTLineGetStringIndexForPosition(l, CGPointMake(x_q64 / Q64, 0));
+    CFRelease(l);
+    CFRelease(f);
+    i = at == kCFNotFound ? (x_q64 < 0 ? 0 : n) : (NSInteger)at;
+    if (i > 0 && i < n) i = (NSInteger)[t->text rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)i].location;
+  }
+  t_select(t, i, extend != 0);
+}
 
 // Test hooks: drive the input client the way the IME does, in order with other posted events.
 // kind 1 = setMarkedText (selection `sel_loc`/`sel_len` inside it), 2 = insertText, 3 = unmarkText.
@@ -915,6 +1060,11 @@ int64_t tn_frame_draw(int64_t h, const int64_t *cmds, int64_t cmds_len, int64_t 
     NSSize sz = content_size(t);
     if ((uint32_t)(sz.width * sc) != t->config.width || (uint32_t)(sz.height * sc) != t->config.height)
       configure(t);
+    if (t->sim_lost) {
+      t->sim_lost = 0;
+      configure(t);
+      return 1;
+    }
     WGPUSurfaceTexture st;
     wgpuSurfaceGetCurrentTexture(t->surface, &st);
     switch ((int)st.status) {
@@ -931,8 +1081,16 @@ int64_t tn_frame_draw(int64_t h, const int64_t *cmds, int64_t cmds_len, int64_t 
       if (st.texture) wgpuTextureRelease(st.texture);
       return 3;
     default:
+      // An unexpected error (for example the surface lost its configuration): reconfigure
+      // once and let the host retry; a second consecutive failure is fatal.
+      if (st.texture) wgpuTextureRelease(st.texture);
+      if (t->surface_errs++ == 0) {
+        configure(t);
+        return 1;
+      }
       return 2;
     }
+    t->surface_errs = 0;
 
     if (n > cmds_len) n = cmds_len;
     // Rect and glyph instances in command order, batched by kind so later commands paint over

@@ -124,6 +124,7 @@ fn run_demo(name: &str, main: &str) -> Option<(Option<i32>, String)> {
     let out = Command::new(env!("CARGO_BIN_EXE_trout"))
         .args(["run", "--manifest"])
         .arg(dir.join("trout.toml"))
+        .env("TROUT_UI_PASTEBOARD", format!("trout-ui-test-{name}"))
         .output()
         .unwrap();
     Some((
@@ -551,6 +552,173 @@ fn text_input_and_ime_edit_the_note_field() {
 }
 
 /// The native host and the web host must render rects and glyphs from the same WGSL text.
+/// Editing beyond the IME: typed text, Cmd+A / Cmd+C / Cmd+X / Cmd+V through a private
+/// pasteboard, click-to-place caret and drag selection. Exit 0 on success.
+const EDIT_MAIN: &str = r#"use native
+use ui::a11y
+use ui::frame
+use ui::test_host
+use ui::todo
+
+fn first_textbox(a: a11y::A11yCols, n: i64) -> i64 {
+    let mut i = 0
+    while i < n {
+        if a.role[i] == a11y::ROLE_TEXTBOX { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn type_hello(w: native::Window) ! FFI {
+    native::post_key(w, 4, false, 104)
+    native::post_key(w, 4, false, 101)
+    native::post_key(w, 4, false, 108)
+    native::post_key(w, 4, false, 108)
+    native::post_key(w, 4, false, 111)
+}
+
+fn click(w: native::Window, x: i64, y: i64) ! FFI {
+    native::post_mouse(w, native::POINTER_MOVE, x, y)
+    native::post_mouse(w, native::POINTER_DOWN, x, y)
+    native::post_mouse(w, native::POINTER_UP, x, y)
+}
+
+fn main() -> i64 ! FFI {
+    let w = match native::open(640, 480) {
+        Some(x) => x,
+        None => return 1,
+    }
+    pool p = StackPool::fixed(262144)
+    let mut cols = match test_host::alloc_frame_cols(mut p, 256, 1024, 16384) {
+        Ok(c) => c,
+        Err(_) => return 4,
+    }
+    let mut a = match a11y::alloc_a11y_cols(mut p, 256, 8192) {
+        Ok(x) => x,
+        Err(_) => return 4,
+    }
+    let text = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, scroll_y: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
+    todo::app_init(mut app, text)
+    let mut header = frame::new_header(640 * frame::Q64, 480 * frame::Q64)
+    if todo::build(app, mut header, cols, mut a) != 0 { return 5 }
+    let (err, _rounds) = native::drive_frame(w, mut header, mut cols)
+    if err != test_host::ERR_OK { return 6 }
+    let fld = first_textbox(a, header.node_count)
+    if fld < 0 { return 7 }
+    let r = test_host::rect_of(cols, fld)
+    let origin = test_host::rect_of(cols, fld + 1).x
+    let cy = r.y + r.h / 2
+
+    let mut shown = 0
+    let mut i = 0
+    while i < 5000 && shown < 1 {
+        let _ = native::pump(w)
+        if native::frame_draw(w, cols.draw_cmds, header.draw_cmd_count, cols.text_bytes, 0.0, 0.0, 0.0) == native::FRAME_PRESENTED { shown = 1 }
+        i = i + 1
+    }
+    if shown < 1 { return 2 }
+
+    click(w, r.x + r.w / 2, cy)
+    type_hello(w)
+    // Select all, copy, cut: the field empties and the clipboard holds "hello".
+    native::post_key_mod(w, 0, 2, 97)
+    native::post_key_mod(w, 8, 2, 99)
+    native::post_key_mod(w, 7, 2, 120)
+    // Paste twice.
+    native::post_key_mod(w, 9, 2, 118)
+    native::post_key_mod(w, 9, 2, 118)
+    // Click at the start of the text, paste again there.
+    click(w, origin + 64, cy)
+    native::post_key_mod(w, 9, 2, 118)
+    // Drag from the start to past the end selects everything.
+    native::post_mouse(w, native::POINTER_DOWN, origin + 64, cy)
+    native::post_mouse(w, native::POINTER_MOVE, r.x + r.w - 4 * 64, cy)
+    native::post_mouse(w, native::POINTER_UP, r.x + r.w - 4 * 64, cy)
+    native::post_close(w)
+    let frames = native::run_todo(w, mut app, mut cols, mut a)
+    if frames < 0 { return 10 }
+    if app.text.len != 15 { return 20 + app.text.len }
+    if app.text[0] != 104 || app.text[4] != 111 || app.text[5] != 104 || app.text[14] != 111 { return 12 }
+    if app.anchor != 0 { return 40 + app.anchor }
+    if app.caret != 15 { return 60 + app.caret }
+    0
+}
+"#;
+
+#[test]
+fn clipboard_shortcuts_click_to_place_and_drag_select() {
+    let Some((code, stderr)) = run_demo("edit", EDIT_MAIN) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// Resizing the window raises EV_RESIZE and the next frame presents at the new size; a lost
+/// surface configuration is reconfigured and the host's retry presents. Exit 0 on success.
+const RESIZE_MAIN: &str = r#"use native
+
+fn present(w: native::Window, cmds: Slice[i64], text: Bytes) -> i64 ! FFI {
+    let mut i = 0
+    while i < 5000 {
+        let _ = native::pump(w)
+        let r = native::frame_draw(w, cmds, 1, text, 0.0, 0.0, 1.0)
+        if r == native::FRAME_PRESENTED { return 0 }
+        if r == native::FRAME_FATAL { return 100 }
+        i = i + 1
+    }
+    2
+}
+
+fn main() -> i64 ! FFI {
+    let w = match native::open(640, 480) {
+        Some(x) => x,
+        None => return 1,
+    }
+    pool p = StackPool::fixed(4096)
+    let text = match Bytes::try_alloc(mut p, 8, 0) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    let cmds: Slice[i64] = [1, 640, 640, 6400, 6400, 0, 4278190335, 0, 0, 0, 0, 0]
+    if present(w, cmds, text) != 0 { return 2 }
+    native::post_resize(w, 800, 300)
+    let mut got = 0
+    let mut i = 0
+    while i < 5000 && got < 1 {
+        let _ = native::pump(w)
+        let mut ev = native::next_event(w)
+        while ev.kind != native::EV_NONE {
+            if ev.kind == native::EV_RESIZE && ev.a == 800 * 64 && ev.b == 300 * 64 { got = 1 }
+            ev = native::next_event(w)
+        }
+        i = i + 1
+    }
+    if got < 1 { return 3 }
+    if present(w, cmds, text) != 0 { return 4 }
+    let s = native::scale_percent(w) / 100
+    if native::width_px(w) != 800 * s { return 5 }
+    if native::height_px(w) != 300 * s { return 6 }
+    native::lose_surface(w)
+    let first = native::frame_draw(w, cmds, 1, text, 0.0, 0.0, 1.0)
+    if first == native::FRAME_FATAL { return 7 }
+    if present(w, cmds, text) != 0 { return 8 }
+    native::close(w)
+    0
+}
+"#;
+
+#[test]
+fn resize_and_surface_loss_recover() {
+    let Some((code, stderr)) = run_demo("resize", RESIZE_MAIN) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
 #[test]
 fn shaders_match_the_web_host_literals() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
