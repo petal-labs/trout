@@ -13,7 +13,9 @@ double trout_rt_float(int64_t operation, double a, double b, double c);
 /* Buffers and vectored payloads live for one synchronous call. Output ranges must be disjoint and writable.
  * Host ops are split by subsystem. Each pair takes only its own subsystem's ops and returns -1 for an
  * op that belongs to another pair. trout_rt_input/trout_rt_output carry the core ops (decimal text,
- * stdio, env, clock, random, signals, scheduling and channels). */
+ * stdio, env, clock, random, signals, scheduling and channels). A program links only the subsystems
+ * whose pairs it calls, and each subsystem creates its state on its first op. Pool release reaches every
+ * subsystem that has state, whichever pair created it. */
 int64_t trout_rt_input(int64_t op, const uint8_t *bytes, int64_t len, int64_t arg, const void *owner);
 int64_t trout_rt_output(int64_t op, uint8_t *bytes, int64_t len, int64_t arg);
 /* Files, directories, locks, temp files, memory maps and vectored file I/O. */
@@ -22,7 +24,7 @@ int64_t trout_rt_fs_output(int64_t op, uint8_t *bytes, int64_t len, int64_t arg)
 /* TCP, UDP, Unix sockets, multicast, name resolution and vectored socket I/O. */
 int64_t trout_rt_net_input(int64_t op, const uint8_t *bytes, int64_t len, int64_t arg, const void *owner);
 int64_t trout_rt_net_output(int64_t op, uint8_t *bytes, int64_t len, int64_t arg);
-/* TLS clients, listeners and peer identity. */
+/* TLS clients, listeners and peer identity. Wasm and the simulator return -4 (unsupported). */
 int64_t trout_rt_tls_input(int64_t op, const uint8_t *bytes, int64_t len, int64_t arg, const void *owner);
 int64_t trout_rt_tls_output(int64_t op, uint8_t *bytes, int64_t len, int64_t arg);
 /* Zstd and Brotli streams. */

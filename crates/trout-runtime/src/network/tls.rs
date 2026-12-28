@@ -3,12 +3,12 @@ mod identity;
 mod peer;
 mod spiffe;
 
-use super::{Network, Socket, address, check_connected};
+use super::{Network, Socket, TlsSocket, address, check_connected};
 use crate::standard_io::Op;
 use mio::net::{TcpListener, TcpStream};
 use rustls::{
     AlertDescription, CertificateError, ClientConfig, ClientConnection, Connection, RootCertStore,
-    ServerConnection,
+    ServerConfig, ServerConnection,
     crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
 };
@@ -29,6 +29,43 @@ fn provider(policy: i64) -> io::Result<Arc<CryptoProvider>> {
     Ok(Arc::new(provider))
 }
 
+/// Every kind of TLS handle. Plain socket code sees it only as a `TlsSocket`.
+#[derive(Debug)]
+enum Tls {
+    Config(Arc<ClientConfig>, Arc<RootCertStore>),
+    PendingClient(PendingClient),
+    Session(Box<Session>),
+    PendingListener(PendingListener),
+    Listener(TcpListener, Arc<ServerConfig>, Option<Arc<RootCertStore>>),
+}
+
+impl TlsSocket for Tls {
+    fn stream(&self) -> Option<io::Result<&TcpStream>> {
+        match self {
+            Self::Session(session) => Some(session.socket()),
+            _ => None,
+        }
+    }
+    fn listener(&self) -> Option<&TcpListener> {
+        match self {
+            Self::Listener(listener, ..) => Some(listener),
+            _ => None,
+        }
+    }
+    fn wants_write(&self) -> bool {
+        matches!(self, Self::Session(session) if session.conn.wants_write())
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl From<Tls> for Socket {
+    fn from(tls: Tls) -> Self {
+        Self::Tls(Box::new(tls))
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct PendingClient {
     provider: Arc<CryptoProvider>,
@@ -45,12 +82,12 @@ impl PendingClient {
         }
     }
 
-    fn prepare(op: Op, root: &[u8], provider: Arc<CryptoProvider>) -> io::Result<Socket> {
+    fn prepare(op: Op, root: &[u8], provider: Arc<CryptoProvider>) -> io::Result<Tls> {
         let mut roots = RootCertStore::empty();
         match op {
             Op::TlsMutualRoot | Op::TlsMutualRootFile => {
                 let anchors = identity::roots(root, op == Op::TlsMutualRootFile)?;
-                return Ok(Socket::TlsPendingClient(Self::new(provider, anchors)));
+                return Ok(Tls::PendingClient(Self::new(provider, anchors)));
             }
             Op::TlsRoot => roots
                 .add(CertificateDer::from(root))
@@ -66,7 +103,7 @@ impl PendingClient {
         Self::new(provider, roots).finish(None)
     }
 
-    fn finish(&mut self, key: Option<PrivateKeyDer<'static>>) -> io::Result<Socket> {
+    fn finish(&mut self, key: Option<PrivateKeyDer<'static>>) -> io::Result<Tls> {
         let builder = ClientConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| ErrorKind::InvalidInput)?
@@ -79,7 +116,7 @@ impl PendingClient {
         };
         // Each handle authenticates a fresh session with its own trust configuration.
         config.resumption = rustls::client::Resumption::disabled();
-        Ok(Socket::TlsConfig(
+        Ok(Tls::Config(
             Arc::new(config),
             Arc::clone(&self.server_roots),
         ))
@@ -153,7 +190,7 @@ impl Session {
         })
     }
 
-    pub(super) fn socket(&self) -> io::Result<&TcpStream> {
+    fn socket(&self) -> io::Result<&TcpStream> {
         self.tcp.as_ref().ok_or(ErrorKind::NotConnected.into())
     }
 
@@ -236,6 +273,15 @@ impl Session {
 }
 
 impl Network {
+    /// The TLS state of handle `id`. A plain socket is the wrong kind of handle.
+    fn tls(&mut self, id: i64) -> io::Result<&mut Tls> {
+        match &mut self.entry(id)?.socket {
+            Socket::Tls(tls) => tls.as_any_mut().downcast_mut::<Tls>(),
+            _ => None,
+        }
+        .ok_or(ErrorKind::InvalidInput.into())
+    }
+
     pub(crate) fn tls_config(
         &mut self,
         op: Op,
@@ -244,8 +290,8 @@ impl Network {
         owner: usize,
         id: i64,
     ) -> io::Result<i64> {
-        let socket = if op == Op::TlsPrepareListener {
-            Socket::TlsPendingListener(PendingListener {
+        let tls = if op == Op::TlsPrepareListener {
+            Tls::PendingListener(PendingListener {
                 addr: address(buf)?,
                 provider: provider(policy)?,
                 chain: Vec::new(),
@@ -255,11 +301,11 @@ impl Network {
         } else {
             PendingClient::prepare(op, buf, provider(policy)?)?
         };
-        Ok(self.insert(id, owner, socket))
+        Ok(self.insert(id, owner, tls.into()))
     }
 
     pub(crate) fn tls_accept(&mut self, listener: i64, owner: usize, id: i64) -> io::Result<()> {
-        let Socket::TlsListener(listener, config, roots) = &self.entry(listener)?.socket else {
+        let Tls::Listener(listener, config, roots) = self.tls(listener)? else {
             return Err(ErrorKind::InvalidInput.into());
         };
         let (tcp, _) = listener.accept()?;
@@ -276,12 +322,16 @@ impl Network {
         };
         let conn =
             ServerConnection::new(config).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-        self.insert(id, owner, Socket::Tls(Session::new(conn, Some(tcp), peer)));
+        self.insert(
+            id,
+            owner,
+            Tls::Session(Session::new(conn, Some(tcp), peer)).into(),
+        );
         Ok(())
     }
 
     pub(crate) fn tls_handshake(&mut self, id: i64, deadline: Instant) -> io::Result<i64> {
-        let Socket::Tls(session) = &mut self.entry(id)?.socket else {
+        let Tls::Session(session) = self.tls(id)? else {
             return Err(ErrorKind::InvalidInput.into());
         };
         session.handshake(deadline).map(|()| id)
@@ -294,25 +344,24 @@ impl Network {
         id: i64,
         deadline: Instant,
     ) -> io::Result<i64> {
-        let entry = self.entry(id)?;
-        match (&mut entry.socket, op) {
+        let tls = self.tls(id)?;
+        match (&mut *tls, op) {
             (
-                Socket::TlsPendingListener(PendingListener { chain, .. })
-                | Socket::TlsPendingClient(PendingClient { chain, .. }),
+                Tls::PendingListener(PendingListener { chain, .. })
+                | Tls::PendingClient(PendingClient { chain, .. }),
                 Op::TlsCert | Op::TlsCertFile,
             ) => {
                 *chain = identity::certificates(buf, op == Op::TlsCertFile)?;
                 return Ok(0);
             }
-            (Socket::TlsPendingListener(pending), Op::TlsClientCa | Op::TlsClientCaFile) => {
+            (Tls::PendingListener(pending), Op::TlsClientCa | Op::TlsClientCaFile) => {
                 pending.client_roots =
                     Some(Arc::new(identity::roots(buf, op == Op::TlsClientCaFile)?));
                 return Ok(0);
             }
-            (
-                Socket::TlsPendingListener(pending),
-                Op::TlsRequireSpiffeUri | Op::TlsAddSpiffeUri,
-            ) if pending.client_roots.is_some() => {
+            (Tls::PendingListener(pending), Op::TlsRequireSpiffeUri | Op::TlsAddSpiffeUri)
+                if pending.client_roots.is_some() =>
+            {
                 let uri = spiffe::parse_uri(buf)?;
                 let allowed =
                     Arc::make_mut(pending.allowed_spiffe_uris.get_or_insert_with(Arc::default));
@@ -322,11 +371,11 @@ impl Network {
                 allowed.insert(uri);
                 return Ok(0);
             }
-            (Socket::TlsPendingClient(pending), Op::TlsKey | Op::TlsKeyFile) => {
-                entry.socket = pending.finish(Some(identity::private_key(op, buf)?))?;
+            (Tls::PendingClient(pending), Op::TlsKey | Op::TlsKeyFile) => {
+                *tls = pending.finish(Some(identity::private_key(op, buf)?))?;
                 return Ok(0);
             }
-            (Socket::TlsPendingListener(pending), Op::TlsKey | Op::TlsKeyFile) => {
+            (Tls::PendingListener(pending), Op::TlsKey | Op::TlsKeyFile) => {
                 let config = identity::server_config(pending, identity::private_key(op, buf)?)?;
                 // An interrupted bind must not import the identity a second time.
                 let listener = loop {
@@ -335,13 +384,13 @@ impl Network {
                         result => break result?,
                     }
                 };
-                entry.socket = Socket::TlsListener(listener, config, pending.client_roots.take());
+                *tls = Tls::Listener(listener, config, pending.client_roots.take());
                 return Ok(0);
             }
             _ => {}
         }
         if op == Op::TlsName {
-            let Socket::TlsConfig(config, roots) = &mut entry.socket else {
+            let Tls::Config(config, roots) = tls else {
                 return Err(ErrorKind::InvalidInput.into());
             };
             let name = std::str::from_utf8(buf).map_err(|_| ErrorKind::InvalidInput)?;
@@ -355,10 +404,10 @@ impl Network {
             );
             let conn = ClientConnection::new(Arc::clone(config), name)
                 .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-            entry.socket = Socket::Tls(Session::new(conn, None, peer));
+            *tls = Tls::Session(Session::new(conn, None, peer));
             return Ok(0);
         }
-        let Socket::Tls(session) = &mut entry.socket else {
+        let Tls::Session(session) = tls else {
             return Err(ErrorKind::InvalidInput.into());
         };
         if op != Op::TlsConnect && session.conn.is_handshaking() {
@@ -387,8 +436,8 @@ impl Network {
         buf: &mut [u8],
         deadline: Instant,
     ) -> io::Result<usize> {
-        match &mut self.entry(id)?.socket {
-            Socket::Tls(session) if !session.conn.is_handshaking() => {
+        match self.tls(id)? {
+            Tls::Session(session) if !session.conn.is_handshaking() => {
                 session.receive(buf, deadline)
             }
             _ => Err(ErrorKind::InvalidInput.into()),
@@ -396,17 +445,13 @@ impl Network {
     }
 
     pub(crate) fn tls_peer_identity(&mut self, id: i64, dest: &mut [u8]) -> io::Result<usize> {
-        let Socket::Tls(session) = &mut self.entry(id)?.socket else {
+        let Tls::Session(session) = self.tls(id)? else {
             return Err(ErrorKind::InvalidInput.into());
         };
         let data = session.peer.encoded(&session.conn)?;
         let out = dest.get_mut(..data.len()).ok_or(ErrorKind::InvalidInput)?;
         out.copy_from_slice(data);
         Ok(out.len())
-    }
-
-    pub(crate) fn tls_wants_write(&self, id: i64) -> bool {
-        matches!(self.entries.get(&id).map(|e| &e.socket), Some(Socket::Tls(session)) if session.conn.wants_write())
     }
 }
 

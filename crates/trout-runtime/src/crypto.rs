@@ -518,6 +518,34 @@ fn stage<S: Any>(state: S) -> Pending {
     Pending::Family(Box::new(state))
 }
 
+/// One staging step for the family whose state type is `S`. When the cell already holds an
+/// `S`, the step runs on it in place and reuses its allocation; `vacant` fills the slot while
+/// the step owns the previous state. A failed step (`None`) leaves the cell empty, exactly as
+/// taking the state out and not restaging it would.
+fn restage<S: Any>(p: &mut Pending, vacant: S, step: impl FnOnce(View<S>) -> Option<S>) -> bool {
+    if let Some(own) = p.own_mut::<S>() {
+        let previous = mem::replace(own, vacant);
+        return match step(View::Own(previous)) {
+            Some(next) => {
+                *p.own_mut::<S>()
+                    .expect("the staged family state is still in place") = next;
+                true
+            }
+            None => {
+                p.clear();
+                false
+            }
+        };
+    }
+    match step(p.take_as::<S>()) {
+        Some(next) => {
+            *p = stage(next);
+            true
+        }
+        None => false,
+    }
+}
+
 fn copy_zeroizing(bytes: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let mut buf = Zeroizing::new(Vec::new());
     buf.try_reserve_exact(bytes.len()).ok()?;
@@ -671,10 +699,12 @@ enum AeadState {
         record: Zeroizing<Vec<u8>>,
         seal: bool,
     },
-    GcmKey(Aes256Gcm),
-    GcmNonce(Aes256Gcm, AesGcmNonce),
+    // AES-256-GCM's expanded key is about a kilobyte. Boxing it keeps every state small, so
+    // each staging step moves tens of bytes instead of the largest variant.
+    GcmKey(Box<Aes256Gcm>),
+    GcmNonce(Box<Aes256Gcm>, AesGcmNonce),
     GcmRecord {
-        cipher: Aes256Gcm,
+        cipher: Box<Aes256Gcm>,
         nonce: AesGcmNonce,
         record: Zeroizing<Vec<u8>>,
         seal: bool,
@@ -712,74 +742,72 @@ fn finish_record<C: AeadInOut>(
 pub(crate) fn aead_input(p: &mut Pending, op: Op, bytes: &[u8]) -> i64 {
     use AeadState::*;
     // Consume the previous state even on errors or a failed verification.
-    *p = stage(match (op, p.take_as::<AeadState>()) {
-        (Op::AeadKey, _) => match ChaCha20Poly1305::new_from_slice(bytes) {
-            Ok(cipher) => Key(cipher),
-            Err(_) => return -1,
-        },
-        (Op::AeadNonce, View::Own(Key(cipher))) => match Nonce::try_from(bytes) {
-            Ok(nonce) => KeyNonce(cipher, nonce),
-            Err(_) => return -1,
-        },
-        (Op::AeadPlaintext | Op::AeadCiphertext, View::Own(KeyNonce(cipher, nonce))) => {
-            let seal = op == Op::AeadPlaintext;
-            let Some(record) = stage_record(bytes, seal, MAX_PAYLOAD) else {
-                return -1;
-            };
-            Record {
-                cipher,
-                nonce,
-                record,
-                seal,
+    let staged = restage(p, AuthenticationFailed, |previous| {
+        Some(match (op, previous) {
+            (Op::AeadKey, _) => match ChaCha20Poly1305::new_from_slice(bytes) {
+                Ok(cipher) => Key(cipher),
+                Err(_) => return None,
+            },
+            (Op::AeadNonce, View::Own(Key(cipher))) => match Nonce::try_from(bytes) {
+                Ok(nonce) => KeyNonce(cipher, nonce),
+                Err(_) => return None,
+            },
+            (Op::AeadPlaintext | Op::AeadCiphertext, View::Own(KeyNonce(cipher, nonce))) => {
+                let seal = op == Op::AeadPlaintext;
+                let record = stage_record(bytes, seal, MAX_PAYLOAD)?;
+                Record {
+                    cipher,
+                    nonce,
+                    record,
+                    seal,
+                }
             }
-        }
-        (
-            Op::AeadAad,
-            View::Own(Record {
-                cipher,
-                nonce,
-                record,
-                seal,
-            }),
-        ) => match finish_record(&cipher, &nonce, bytes, record, seal) {
-            Some(state) => state,
-            None => return -1,
-        },
-        (Op::AesGcmKey, _) => match Aes256Gcm::new_from_slice(bytes) {
-            Ok(cipher) => GcmKey(cipher),
-            Err(_) => return -1,
-        },
-        (Op::AesGcmNonce, View::Own(GcmKey(cipher))) => match AesGcmNonce::try_from(bytes) {
-            Ok(nonce) => GcmNonce(cipher, nonce),
-            Err(_) => return -1,
-        },
-        (Op::AesGcmPlaintext | Op::AesGcmCiphertext, View::Own(GcmNonce(cipher, nonce))) => {
-            let seal = op == Op::AesGcmPlaintext;
-            let Some(record) = stage_record(bytes, seal, AES_GCM_MAX_PAYLOAD) else {
-                return -1;
-            };
-            GcmRecord {
-                cipher,
-                nonce,
-                record,
-                seal,
+            (
+                Op::AeadAad,
+                View::Own(Record {
+                    cipher,
+                    nonce,
+                    record,
+                    seal,
+                }),
+            ) => match finish_record(&cipher, &nonce, bytes, record, seal) {
+                Some(state) => state,
+                None => return None,
+            },
+            (Op::AesGcmKey, _) => match Aes256Gcm::new_from_slice(bytes) {
+                Ok(cipher) => GcmKey(Box::new(cipher)),
+                Err(_) => return None,
+            },
+            (Op::AesGcmNonce, View::Own(GcmKey(cipher))) => match AesGcmNonce::try_from(bytes) {
+                Ok(nonce) => GcmNonce(cipher, nonce),
+                Err(_) => return None,
+            },
+            (Op::AesGcmPlaintext | Op::AesGcmCiphertext, View::Own(GcmNonce(cipher, nonce))) => {
+                let seal = op == Op::AesGcmPlaintext;
+                let record = stage_record(bytes, seal, AES_GCM_MAX_PAYLOAD)?;
+                GcmRecord {
+                    cipher,
+                    nonce,
+                    record,
+                    seal,
+                }
             }
-        }
-        (
-            Op::AesGcmAad,
-            View::Own(GcmRecord {
-                cipher,
-                nonce,
-                record,
-                seal,
-            }),
-        ) => match finish_record(&cipher, &nonce, bytes, record, seal) {
-            Some(state) => state,
-            None => return -1,
-        },
-        _ => return -1,
+            (
+                Op::AesGcmAad,
+                View::Own(GcmRecord {
+                    cipher,
+                    nonce,
+                    record,
+                    seal,
+                }),
+            ) => match finish_record(&*cipher, &nonce, bytes, record, seal) {
+                Some(state) => state,
+                None => return None,
+            },
+            _ => return None,
+        })
     });
-    0
+    if staged { 0 } else { -1 }
 }
 
 pub(crate) fn aead_output(p: &mut Pending, op: Op, dest: &mut [u8]) -> i64 {

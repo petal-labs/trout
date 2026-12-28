@@ -1,5 +1,7 @@
 //! Subprocess dispatch. Only the standard module can stage a command. Its setup
 //! and spawn run synchronously, with no user callbacks or scheduling points.
+#[cfg(unix)]
+use super::{CoreCtx, Subsystem, SubsystemState};
 use super::{FileTable, Op};
 use std::io::{self, ErrorKind};
 
@@ -43,23 +45,39 @@ mod native;
 #[cfg(unix)]
 pub(super) use native::Subprocesses;
 
-#[cfg(not(unix))]
-#[derive(Debug, Default)]
-pub(super) struct Subprocesses;
-#[cfg(not(unix))]
-impl Subprocesses {
-    pub(super) fn close(&mut self, _: i64) -> bool {
-        false
+// Subprocesses exist only on Unix; elsewhere process ops never create the slot.
+#[cfg(unix)]
+impl SubsystemState for Subprocesses {
+    fn subsystem(&self) -> Subsystem {
+        Subsystem::Process
     }
-    pub(super) fn len(&self) -> usize {
-        0
+    fn last_owned(&self, start: usize, extent: usize) -> Option<i64> {
+        Subprocesses::last_owned(self, start, extent)
     }
-    pub(super) fn last_owned(&self, _: usize, _: usize) -> Option<i64> {
-        None
+    fn close(&mut self, core: &mut CoreCtx<'_>, id: i64) -> bool {
+        if !Subprocesses::close(self, id) {
+            return false;
+        }
+        core.released(id);
+        true
+    }
+    fn active(&self) -> usize {
+        self.len()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 }
 
 impl FileTable {
+    /// The subprocess slot, created by the first process op.
+    #[cfg(unix)]
+    fn subprocesses(&mut self) -> &mut Subprocesses {
+        self.slots.get_or_insert()
+    }
     pub(super) fn process_input(
         &mut self,
         op: Op,
@@ -87,7 +105,7 @@ impl FileTable {
             return Err(ErrorKind::Unsupported.into());
         }
         #[cfg(unix)]
-        return self.subprocesses.output(op, buf, arg);
+        return self.subprocesses().output(op, buf, arg);
         #[cfg(not(unix))]
         {
             let _ = (op, buf, arg);

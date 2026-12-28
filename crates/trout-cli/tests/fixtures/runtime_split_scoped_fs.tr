@@ -1,0 +1,27 @@
+use std::fs
+
+fn file_size(path: Str) -> Result[i64, fs::FsError] ! Async, FS {
+    pool p = StackPool::fixed(1024)
+    let f = fs::open(mut p, path)?
+    let n = fs::size(f)
+    let _ = fs::close(move f)
+    Ok(n)
+}
+
+// Two file reads joined in an async scope: scheduling ops without the network.
+fn main() -> i64 ! Async, FS {
+    let mut tasks = TaskPool::fixed(2)
+    let joined = async scope(mut tasks) |s| {
+        let a = s.spawn(file_size("Cargo.toml"))
+        let b = s.spawn(file_size("Cargo.toml"))
+        s.try_join(a, b).await
+    }
+    match joined {
+        Ok((x, y)) => if x == y && x > 0 {
+            0
+        } else {
+            1
+        },
+        Err(_) => 2,
+    }
+}

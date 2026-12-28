@@ -102,6 +102,22 @@ struct VirtualFs {
 type Handles = BTreeMap<i64, (usize, OpenFile)>;
 type DirHandles = BTreeMap<i64, (usize, OpenDir)>;
 
+/// Whether `a == b`, in time that depends only on the lengths. As in `subtle`, the folded
+/// difference passes through an `#[inline(never)]` optimization barrier before the one
+/// branch, so the compiler cannot turn the loop into an early exit. Core keeps its own copy
+/// because `subtle`'s shared `black_box::<u8>` instance would link curve25519-dalek's code.
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    #[inline(never)]
+    fn barrier(x: u8) -> u8 {
+        std::hint::black_box(x)
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    barrier(diff) == 0
+}
+
 fn last_owned<T>(handles: &BTreeMap<i64, (usize, T)>, start: usize, extent: usize) -> Option<i64> {
     handles
         .iter()
@@ -593,7 +609,6 @@ impl VirtualFs {
 
 #[derive(Debug, Default)]
 pub struct FileTable {
-    pub(crate) threads: crate::threads::Resources,
     pub(crate) services: crate::services::Services,
     environment: crate::environment::Environment,
     decimal_precision: Option<i64>,
@@ -601,9 +616,8 @@ pub struct FileTable {
     dirs: DirHandles,
     temporary: BTreeMap<i64, PathBuf>,
     virtual_locks: BTreeMap<i64, bool>,
-    mappings: BTreeMap<i64, (usize, mappings::Mapping)>,
-    subprocesses: processes::Subprocesses,
-    // Compression and crypto handles, created by the first call into that subsystem.
+    // Compression, crypto, mapping, subprocess and thread state, created by the first call
+    // into that subsystem. The network's slot lives in `services`, beside the scheduler.
     slots: slots::Slots,
     events: Vec<(i64, i64)>,
     virtual_fs: Option<VirtualFs>,
@@ -633,13 +647,10 @@ impl FileTable {
         self.virtual_fs.as_ref().map(|fs| &fs.files)
     }
     pub fn active(&self) -> usize {
-        self.threads.active()
-            + self.files.len()
+        self.files.len()
             + self.dirs.len()
-            + self.mappings.len()
-            + self.subprocesses.len()
             + self.slots.active()
-            + self.services.net.active()
+            + self.services.net.as_ref().map_or(0, |net| net.active())
             + usize::from(self.services.scope.is_some())
     }
     fn path(bytes: &[u8]) -> Option<&Path> {
@@ -773,14 +784,17 @@ impl FileTable {
         Ok(id)
     }
     pub fn release(&mut self, start: usize, extent: usize) {
-        self.threads.release(start, extent);
+        // Only the thread slot releases ahead of the loop.
         self.slots.release_first(start, extent);
         while let Some(id) = last_owned(&self.files, start, extent)
             .max(last_owned(&self.dirs, start, extent))
-            .max(last_owned(&self.mappings, start, extent))
-            .max(self.subprocesses.last_owned(start, extent))
             .max(self.slots.last_owned(start, extent))
-            .max(self.services.net.last_owned(start, extent))
+            .max(
+                self.services
+                    .net
+                    .as_ref()
+                    .and_then(|net| net.last_owned(start, extent)),
+            )
         {
             self.release_handle(id);
         }
@@ -790,16 +804,12 @@ impl FileTable {
         self.close_log.push(id);
         // Close attempts keep their historical precedence: compression, mapping, subprocess,
         // crypto keys and secrets, digests, file, dir, then services and the network.
-        if self.close_slot(Subsystem::Compress, id) || self.close_mapping(id) {
-            return;
-        }
-        if self.subprocesses.close(id) {
-            if let Some(scope) = &mut self.services.scope {
-                scope.released(id);
-            }
-            return;
-        }
-        if self.close_slot(Subsystem::CryptoSig, id) || self.close_slot(Subsystem::CryptoHash, id) {
+        if self.close_slot(Subsystem::Compress, id)
+            || self.close_mapping(id)
+            || self.close_slot(Subsystem::Process, id)
+            || self.close_slot(Subsystem::CryptoSig, id)
+            || self.close_slot(Subsystem::CryptoHash, id)
+        {
             return;
         }
         if !self.close(id) && !self.close_dir(id) {
@@ -1589,6 +1599,7 @@ impl Op {
         (Self::TlsAddSpiffeUri, "core::net_tls_add_spiffe_uri"),
     ];
 
+    #[cfg(test)]
     pub(crate) fn is_tls(self) -> bool {
         (Self::TlsSystem as i64..=Self::TlsAddSpiffeUri as i64).contains(&(self as i64))
     }
@@ -2262,107 +2273,83 @@ impl FileTable {
     /// All-subsystem router, for the MIR interpreter and unit tests. Compiled code calls
     /// each subsystem's own entry point instead, so it links only the subsystems it uses.
     pub fn input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
-        match Op::from_i64(op).map(Op::subsystem) {
-            Some(Subsystem::Compress) => self.compress_input(op, buf, arg, owner),
-            Some(Subsystem::CryptoHash) => self.crypto_hash_input(op, buf, arg, owner),
-            Some(Subsystem::CryptoAead) => self.crypto_aead_input(op, buf, arg, owner),
-            Some(Subsystem::CryptoSig) => self.crypto_sig_input(op, buf, arg, owner),
-            sub => self.unsplit_input(sub.unwrap_or(Subsystem::Core), op, buf, arg, owner),
+        match Op::from_i64(op).map_or(Subsystem::Core, Op::subsystem) {
+            Subsystem::Core => self.core_input(op, buf, arg, owner),
+            Subsystem::Fs => self.fs_input(op, buf, arg, owner),
+            Subsystem::Net => self.net_input(op, buf, arg, owner),
+            Subsystem::Tls => self.tls_input(op, buf, arg, owner),
+            Subsystem::Compress => self.compress_input(op, buf, arg, owner),
+            Subsystem::CryptoHash => self.crypto_hash_input(op, buf, arg, owner),
+            Subsystem::CryptoAead => self.crypto_aead_input(op, buf, arg, owner),
+            Subsystem::CryptoSig => self.crypto_sig_input(op, buf, arg, owner),
+            Subsystem::Process => self.subprocess_input(op, buf, arg, owner),
+            Subsystem::Thread => self.thread_input(op, buf, arg, owner),
         }
     }
     /// All-subsystem router for output ops; see `input`.
     pub fn output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
-        match Op::from_i64(op).map(Op::subsystem) {
-            Some(Subsystem::Compress) => self.compress_output(op, buf, arg),
-            Some(Subsystem::CryptoHash) => self.crypto_hash_output(op, buf, arg),
-            Some(Subsystem::CryptoAead) => self.crypto_aead_output(op, buf, arg),
-            Some(Subsystem::CryptoSig) => self.crypto_sig_output(op, buf, arg),
-            sub => self.unsplit_output(sub.unwrap_or(Subsystem::Core), op, buf, arg),
+        match Op::from_i64(op).map_or(Subsystem::Core, Op::subsystem) {
+            Subsystem::Core => self.core_output(op, buf, arg),
+            Subsystem::Fs => self.fs_output(op, buf, arg),
+            Subsystem::Net => self.net_output(op, buf, arg),
+            Subsystem::Tls => self.tls_output(op, buf, arg),
+            Subsystem::Compress => self.compress_output(op, buf, arg),
+            Subsystem::CryptoHash => self.crypto_hash_output(op, buf, arg),
+            Subsystem::CryptoAead => self.crypto_aead_output(op, buf, arg),
+            Subsystem::CryptoSig => self.crypto_sig_output(op, buf, arg),
+            Subsystem::Process => self.subprocess_output(op, buf, arg),
+            Subsystem::Thread => self.thread_output(op, buf, arg),
         }
     }
     /// One subsystem's entry point, for tests that probe it with every op.
     #[cfg(test)]
     fn subsystem_input(&mut self, sub: Subsystem, op: i64, buf: &[u8], arg: i64) -> i64 {
         match sub {
+            Subsystem::Core => self.core_input(op, buf, arg, 0),
+            Subsystem::Fs => self.fs_input(op, buf, arg, 0),
+            Subsystem::Net => self.net_input(op, buf, arg, 0),
+            Subsystem::Tls => self.tls_input(op, buf, arg, 0),
             Subsystem::Compress => self.compress_input(op, buf, arg, 0),
             Subsystem::CryptoHash => self.crypto_hash_input(op, buf, arg, 0),
             Subsystem::CryptoAead => self.crypto_aead_input(op, buf, arg, 0),
             Subsystem::CryptoSig => self.crypto_sig_input(op, buf, arg, 0),
-            _ => self.unsplit_input(sub, op, buf, arg, 0),
+            Subsystem::Process => self.subprocess_input(op, buf, arg, 0),
+            Subsystem::Thread => self.thread_input(op, buf, arg, 0),
         }
     }
     #[cfg(test)]
     fn subsystem_output(&mut self, sub: Subsystem, op: i64, buf: &mut [u8], arg: i64) -> i64 {
         match sub {
+            Subsystem::Core => self.core_output(op, buf, arg),
+            Subsystem::Fs => self.fs_output(op, buf, arg),
+            Subsystem::Net => self.net_output(op, buf, arg),
+            Subsystem::Tls => self.tls_output(op, buf, arg),
             Subsystem::Compress => self.compress_output(op, buf, arg),
             Subsystem::CryptoHash => self.crypto_hash_output(op, buf, arg),
             Subsystem::CryptoAead => self.crypto_aead_output(op, buf, arg),
             Subsystem::CryptoSig => self.crypto_sig_output(op, buf, arg),
-            _ => self.unsplit_output(sub, op, buf, arg),
+            Subsystem::Process => self.subprocess_output(op, buf, arg),
+            Subsystem::Thread => self.thread_output(op, buf, arg),
         }
     }
-    /// The entry point shared by every subsystem that has no slot of its own yet. It never
-    /// reaches compression or crypto code.
-    pub fn unsplit_input(
-        &mut self,
-        sub: Subsystem,
-        op: i64,
-        buf: &[u8],
-        arg: i64,
-        owner: usize,
-    ) -> i64 {
-        if !slots::admit(sub, op) {
+
+    /// Core ops: decimal text, the standard streams, environment, clock, entropy, signals
+    /// and scheduling. Core reaches other subsystems' state only through slot vtables.
+    fn core_input(&mut self, op: i64, buf: &[u8], arg: i64, _owner: usize) -> i64 {
+        if !slots::admit(Subsystem::Core, op) {
             return UNKNOWN_OP;
-        }
-        if (Op::MmapOpen as i64..=Op::MmapAddress as i64).contains(&op) {
-            return self.mapping_op(op, buf, arg, owner);
-        }
-        if let Some(op) = crate::threads::operation(op) {
-            return self.threads.input(op, buf, arg, owner);
-        }
-        if (Op::FileLock as i64..=Op::FileUnlock as i64).contains(&op) {
-            let result = self
-                .file_lock(op, arg, buf == b"x")
-                .map_or_else(|e| io_error_code(e.kind()), i64::from);
-            self.services
-                .record(|| format!("fs.lock {op} {arg} {result}"));
-            return result;
         }
         if op == Op::DecimalPrecision as i64 {
             self.decimal_precision = Some(arg);
             return 0;
         }
         if op == Op::CtEqWord as i64 {
-            use subtle::ConstantTimeEq;
             let word = arg.to_le_bytes();
-            return word
-                .get(..buf.len())
-                .is_some_and(|b| bool::from(buf.ct_eq(b))) as i64;
+            return word.get(..buf.len()).is_some_and(|b| ct_eq(buf, b)) as i64;
         }
-        #[cfg(unix)]
-        if !self.services.is_sim()
-            && [
-                Op::Stdout,
-                Op::Stderr,
-                Op::ProcessPipeWrite,
-                Op::FileWrite,
-                Op::FileWriteAt,
-            ]
-            .iter()
-            .any(|write| *write as i64 == op)
-            && let Err(e) = crate::sigpipe::catch_sigpipe()
-        {
-            return io_error_code(e.kind());
+        if let Some(code) = self.catch_sigpipe(op, &[Op::Stdout, Op::Stderr]) {
+            return code;
         }
-        if let Some(op) = processes::operation(op) {
-            return self
-                .process_input(op, buf, arg, owner)
-                .unwrap_or_else(|e| io_error_code(e.kind()));
-        }
-        self.fs_and_service_input(op, buf, arg, owner)
-    }
-
-    fn fs_and_service_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
         if op == Op::SignalListen as i64 || op == Op::SignalWait as i64 {
             return self.services.signal(arg, op == Op::SignalWait as i64);
         }
@@ -2396,6 +2383,102 @@ impl FileTable {
                     .and_then(std::env::set_current_dir)
             };
             return result.map_or_else(|e| io_error_code(e.kind()), |()| 0);
+        }
+        if (Op::ChannelNew as i64..=Op::ScopeResume as i64).contains(&op) {
+            return self.services.channel_operation(op, arg);
+        }
+        // The only Core ops in the service table are the scope ops.
+        if let Some(op) = Op::service(op) {
+            let result = self.services.schedule(op, arg);
+            if result == 0
+                && op == Op::ScopeCancel
+                && let Some(scope) = &mut self.services.scope
+            {
+                // The wait has been acknowledged. Drop the cancelled child's linear handles
+                // before running its lexical pool cleanups, including handles backed by a parent.
+                for id in scope.cancelled_handles().into_iter().rev() {
+                    self.release_handle(id);
+                }
+            }
+            return result;
+        }
+        if op == Op::ClockNow as i64 {
+            return self.services.clock_now();
+        }
+        if op == Op::ClockNowNs as i64 {
+            return self.services.clock_now_ns();
+        }
+        if op == Op::ClockSleepNs as i64 {
+            let Ok(fraction) = buf.try_into() else {
+                return io_error_code(ErrorKind::InvalidInput);
+            };
+            return self
+                .services
+                .sleep_for(Op::ClockSleepNs, arg, i64::from_le_bytes(fraction));
+        }
+        if op == Op::ClockSleep as i64 {
+            return self.services.sleep_for(Op::ClockSleep, arg, 0);
+        }
+        if op == Op::ParseDecimal as i64 {
+            return decimal(buf).unwrap_or(0x7ff8000000000001);
+        }
+        if op == Op::ParseDecimalF32 as i64 {
+            return crate::decimal_f32::parse_decimal_f32(buf);
+        }
+        let n = match op {
+            _ if self.virtual_fs.is_some() => None,
+            x if x == Op::Stdout as i64 => {
+                let mut out = std::io::stdout().lock();
+                return match out.write_all(buf).and_then(|()| out.flush()) {
+                    Ok(()) => i64::try_from(buf.len()).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                };
+            }
+            x if x == Op::Stderr as i64 => {
+                return match std::io::stderr().lock().write_all(buf) {
+                    Ok(()) => i64::try_from(buf.len()).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                };
+            }
+            x if x == Op::ArgCount as i64 => Some(std::env::args_os().count()),
+            _ => None,
+        };
+        n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
+    }
+
+    /// Native writes that may hit a closed pipe first ignore SIGPIPE, so they fail with an
+    /// error code instead of killing the process. `None` lets the op proceed.
+    fn catch_sigpipe(&self, op: i64, writes: &[Op]) -> Option<i64> {
+        #[cfg(unix)]
+        if !self.services.is_sim()
+            && writes.iter().any(|write| *write as i64 == op)
+            && let Err(e) = crate::sigpipe::catch_sigpipe()
+        {
+            return Some(io_error_code(e.kind()));
+        }
+        #[cfg(not(unix))]
+        let _ = (op, writes);
+        None
+    }
+
+    /// Fs ops: files, directories, locks, temporary files and mappings.
+    fn fs_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if !slots::admit(Subsystem::Fs, op) {
+            return UNKNOWN_OP;
+        }
+        if (Op::MmapOpen as i64..=Op::MmapAddress as i64).contains(&op) {
+            return self.mapping_op(op, buf, arg, owner);
+        }
+        if (Op::FileLock as i64..=Op::FileUnlock as i64).contains(&op) {
+            let result = self
+                .file_lock(op, arg, buf == b"x")
+                .map_or_else(|e| io_error_code(e.kind()), i64::from);
+            self.services
+                .record(|| format!("fs.lock {op} {arg} {result}"));
+            return result;
+        }
+        if let Some(code) = self.catch_sigpipe(op, &[Op::FileWrite, Op::FileWriteAt]) {
+            return code;
         }
         if op == Op::TempCreate as i64 {
             let result = self
@@ -2444,49 +2527,6 @@ impl FileTable {
                 .record(|| format!("fs.{name} {result} {}", trout_core::sha256_prefixed(buf)));
             return result;
         }
-        if (Op::ChannelNew as i64..=Op::ScopeResume as i64).contains(&op) {
-            return self.services.channel_operation(op, arg);
-        }
-        if let Some(op) = Op::service(op) {
-            if (Op::ScopeBegin as i64..=Op::ScopeEnd as i64).contains(&(op as i64)) {
-                let result = self.services.schedule(op, arg);
-                if result == 0
-                    && op == Op::ScopeCancel
-                    && let Some(scope) = &mut self.services.scope
-                {
-                    // The wait has been acknowledged. Drop the cancelled child's linear handles
-                    // before running its lexical pool cleanups, including handles backed by a parent.
-                    for id in scope.cancelled_handles().into_iter().rev() {
-                        self.release_handle(id);
-                    }
-                }
-                return result;
-            }
-            return self.services.input(op, buf, arg, owner);
-        }
-        if op == Op::ClockNow as i64 {
-            return self.services.clock_now();
-        }
-        if op == Op::ClockNowNs as i64 {
-            return self.services.clock_now_ns();
-        }
-        if op == Op::ClockSleepNs as i64 {
-            let Ok(fraction) = buf.try_into() else {
-                return io_error_code(ErrorKind::InvalidInput);
-            };
-            return self
-                .services
-                .sleep_for(Op::ClockSleepNs, arg, i64::from_le_bytes(fraction));
-        }
-        if op == Op::ClockSleep as i64 {
-            return self.services.sleep_for(Op::ClockSleep, arg, 0);
-        }
-        if op == Op::ParseDecimal as i64 {
-            return decimal(buf).unwrap_or(0x7ff8000000000001);
-        }
-        if op == Op::ParseDecimalF32 as i64 {
-            return crate::decimal_f32::parse_decimal_f32(buf);
-        }
         if op == Op::FileOffset as i64 {
             self.fs_offset = Some(arg);
             return 0;
@@ -2518,7 +2558,7 @@ impl FileTable {
                 .record(|| format!("fs.set_len {arg} {size} {result}"));
             return result;
         }
-        let n = match op {
+        match op {
             x if x == Op::FileOpen as i64 || x == Op::FileCreate as i64 => {
                 let create = x == Op::FileCreate as i64;
                 let mode = if create { Op::FileCreate } else { Op::FileOpen };
@@ -2532,7 +2572,7 @@ impl FileTable {
                         trout_core::sha256_prefixed(buf)
                     )
                 });
-                return result;
+                result
             }
             x if x == Op::FileOpenWith as i64 => {
                 let result = match self.open_with_flags(buf, arg, owner, false, 6) {
@@ -2545,7 +2585,7 @@ impl FileTable {
                         trout_core::sha256_prefixed(buf)
                     )
                 });
-                return result;
+                result
             }
             x if x == Op::FileWrite as i64 => {
                 let res = self.write_io(arg, buf);
@@ -2556,10 +2596,10 @@ impl FileTable {
                         trout_core::sha256_prefixed(buf)
                     )
                 });
-                return match res {
+                match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
                     Err(e) => io_error_code(e.kind()),
-                };
+                }
             }
             x if x == Op::FileWriteAt as i64 => {
                 let Some(offset) = self.fs_offset.take() else {
@@ -2573,10 +2613,10 @@ impl FileTable {
                         trout_core::sha256_prefixed(buf)
                     )
                 });
-                return match res {
+                match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
                     Err(e) => io_error_code(e.kind()),
-                };
+                }
             }
             x if x == Op::FileSyncAll as i64 || x == Op::FileSyncData as i64 => {
                 let data_only = x == Op::FileSyncData as i64;
@@ -2594,18 +2634,24 @@ impl FileTable {
                         }
                     )
                 });
-                return result;
+                result
             }
             x if x == Op::FileSize as i64 => {
                 let res = self.size_io(arg);
                 let ok_len = res.as_ref().ok().copied();
                 self.services.record(|| format!("fs.size {arg} {ok_len:?}"));
-                return match res {
+                match res {
                     Ok(n) => i64::try_from(n).unwrap_or(-1),
                     Err(e) => io_error_code(e.kind()),
-                };
+                }
             }
-            x if x == Op::FileClose as i64 => return if self.close(arg) { 0 } else { -1 },
+            x if x == Op::FileClose as i64 => {
+                if self.close(arg) {
+                    0
+                } else {
+                    -1
+                }
+            }
             x if x == Op::DirOpen as i64 => {
                 let result = match Self::path(buf)
                     .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))
@@ -2617,47 +2663,73 @@ impl FileTable {
                 self.services.record(|| {
                     format!("fs.open_dir {result} {}", trout_core::sha256_prefixed(buf))
                 });
-                return result;
+                result
             }
-            x if x == Op::DirClose as i64 => return if self.close_dir(arg) { 0 } else { -1 },
-            _ if self.virtual_fs.is_some() => None,
-            x if x == Op::Stdout as i64 => {
-                let mut out = std::io::stdout().lock();
-                return match out.write_all(buf).and_then(|()| out.flush()) {
-                    Ok(()) => i64::try_from(buf.len()).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::Stderr as i64 => {
-                return match std::io::stderr().lock().write_all(buf) {
-                    Ok(()) => i64::try_from(buf.len()).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::ArgCount as i64 => Some(std::env::args_os().count()),
-            _ => None,
-        };
-        n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
+            x if x == Op::DirClose as i64 => i64::from(self.close_dir(arg)) - 1,
+            _ => -1,
+        }
     }
-    /// Output-op counterpart of `unsplit_input`.
-    pub fn unsplit_output(&mut self, sub: Subsystem, op: i64, buf: &mut [u8], arg: i64) -> i64 {
-        if !slots::admit(sub, op) {
+
+    /// Net ops. They never reach TLS code.
+    fn net_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if !slots::admit(Subsystem::Net, op) {
             return UNKNOWN_OP;
         }
-        if let Some(op) = crate::threads::operation(op) {
-            return self.threads.output(op, buf, arg);
+        match Op::service(op) {
+            Some(op) => self.services.net_input(op, buf, arg, owner),
+            None => -1,
+        }
+    }
+
+    /// Tls ops.
+    fn tls_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if !slots::admit(Subsystem::Tls, op) {
+            return UNKNOWN_OP;
+        }
+        match Op::service(op) {
+            Some(op) => self.services.tls_input(op, buf, arg, owner),
+            None => -1,
+        }
+    }
+
+    /// Process ops: the current process and staged subprocesses.
+    fn subprocess_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if !slots::admit(Subsystem::Process, op) {
+            return UNKNOWN_OP;
+        }
+        if let Some(code) = self.catch_sigpipe(op, &[Op::ProcessPipeWrite]) {
+            return code;
+        }
+        match processes::operation(op) {
+            Some(op) => self
+                .process_input(op, buf, arg, owner)
+                .unwrap_or_else(|e| io_error_code(e.kind())),
+            None => -1,
+        }
+    }
+
+    /// Thread ops. Wasm has no threads, and the thread slot answers every op with -4 there.
+    fn thread_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> i64 {
+        if !slots::admit(Subsystem::Thread, op) {
+            return UNKNOWN_OP;
+        }
+        match crate::threads::operation(op) {
+            Some(op) => self
+                .slot_mut::<crate::threads::Resources>()
+                .input(op, buf, arg, owner),
+            None => -1,
+        }
+    }
+
+    /// Core output ops; see `core_input`.
+    fn core_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !slots::admit(Subsystem::Core, op) {
+            return UNKNOWN_OP;
         }
         if op == Op::Zeroize as i64 {
             use zeroize::Zeroize;
             buf.zeroize();
             return buf.len() as i64;
-        }
-        if op == Op::DirIdentity as i64 {
-            let result = self
-                .dir_identity(buf)
-                .unwrap_or_else(|e| io_error_code(e.kind()));
-            self.services.record(|| format!("fs.dir_identity {result}"));
-            return result;
         }
         if op == Op::EnvVars as i64 {
             if self.services.is_sim() || cfg!(all(target_family = "wasm", not(target_os = "wasi")))
@@ -2687,21 +2759,8 @@ impl FileTable {
                 })
                 .map_or_else(|e| io_error_code(e.kind()), |n| n as i64);
         }
-        if let Some(op) = processes::operation(op) {
-            return self
-                .process_output(op, buf, arg)
-                .unwrap_or_else(|e| io_error_code(e.kind()));
-        }
-        if op == Op::FileReadDir as i64 {
-            let entries = match self.read_directory(buf.len()) {
-                Ok(entries) => entries,
-                Err(code) => return code,
-            };
-            buf[..entries.len()].copy_from_slice(&entries);
-            return entries.len() as i64;
-        }
         if let Some(op) = Op::service(op) {
-            return self.services.output(op, buf, arg);
+            return self.services.unserved_output(op, arg);
         }
         if op == Op::ClockRealtime as i64 || op == Op::ClockInstant as i64 {
             return self
@@ -2730,113 +2789,6 @@ impl FileTable {
                 .decimal_precision
                 .take()
                 .and_then(|precision| fixed_decimal_text(buf, arg, precision)),
-            x if x == Op::FileRead as i64 => {
-                let res = self.read_io(arg, buf);
-                let ok_len = res.as_ref().ok().copied();
-                self.services.record(|| {
-                    format!(
-                        "fs.read {arg} {ok_len:?} {}",
-                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
-                    )
-                });
-                return match res {
-                    Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::FileReadAt as i64 => {
-                let Some(offset) = self.fs_offset.take() else {
-                    return io_error_code(ErrorKind::InvalidInput);
-                };
-                let res = self.read_at_io(arg, offset, buf);
-                let ok_len = res.as_ref().ok().copied();
-                self.services.record(|| {
-                    format!(
-                        "fs.read_at {arg} {offset} {ok_len:?} {}",
-                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
-                    )
-                });
-                return match res {
-                    Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::FileMetadata as i64 || x == Op::FileSymlinkMetadata as i64 => {
-                let follow = x == Op::FileMetadata as i64;
-                let res = self.metadata_io(follow, buf);
-                let ok_len = res.as_ref().ok().copied();
-                self.services.record(|| {
-                    format!(
-                        "{} {ok_len:?} {}",
-                        if follow {
-                            "fs.metadata"
-                        } else {
-                            "fs.symlink_metadata"
-                        },
-                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
-                    )
-                });
-                return match res {
-                    Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::FileHandleMetadata as i64 => {
-                let res = self.file_metadata_io(arg, buf);
-                let ok_len = res.as_ref().ok().copied();
-                self.services.record(|| {
-                    format!(
-                        "fs.file_metadata {arg} {ok_len:?} {}",
-                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
-                    )
-                });
-                return match res {
-                    Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::FileReadLink as i64 => {
-                let res = self.read_link_io(buf);
-                let ok_len = res.as_ref().ok().copied();
-                self.services.record(|| {
-                    format!(
-                        "fs.read_link {ok_len:?} {}",
-                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
-                    )
-                });
-                return match res {
-                    Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::FileCanonicalize as i64 => {
-                let res = self.canonicalize_io(buf);
-                let ok_len = res.as_ref().ok().copied();
-                self.services.record(|| {
-                    format!(
-                        "fs.canonicalize {ok_len:?} {}",
-                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
-                    )
-                });
-                return match res {
-                    Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
-            x if x == Op::DirNext as i64 => {
-                let res = self.dir_next_io(arg, buf);
-                let ok_len = res.as_ref().ok().copied();
-                self.services.record(|| {
-                    format!(
-                        "fs.dir_next {arg} {ok_len:?} {}",
-                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
-                    )
-                });
-                return match res {
-                    Ok(n) => i64::try_from(n).unwrap_or(-1),
-                    Err(e) => io_error_code(e.kind()),
-                };
-            }
             _ if self.virtual_fs.is_some() => None,
             x if x == Op::Stdin as i64 => {
                 return match std::io::stdin().lock().read(buf) {
@@ -2860,6 +2812,186 @@ impl FileTable {
             _ => None,
         };
         n.and_then(|x| i64::try_from(x).ok()).unwrap_or(-1)
+    }
+
+    /// Fs output ops; see `fs_input`.
+    fn fs_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !slots::admit(Subsystem::Fs, op) {
+            return UNKNOWN_OP;
+        }
+        if op == Op::DirIdentity as i64 {
+            let result = self
+                .dir_identity(buf)
+                .unwrap_or_else(|e| io_error_code(e.kind()));
+            self.services.record(|| format!("fs.dir_identity {result}"));
+            return result;
+        }
+        if op == Op::FileReadDir as i64 {
+            let entries = match self.read_directory(buf.len()) {
+                Ok(entries) => entries,
+                Err(code) => return code,
+            };
+            buf[..entries.len()].copy_from_slice(&entries);
+            return entries.len() as i64;
+        }
+        match op {
+            x if x == Op::FileRead as i64 => {
+                let res = self.read_io(arg, buf);
+                let ok_len = res.as_ref().ok().copied();
+                self.services.record(|| {
+                    format!(
+                        "fs.read {arg} {ok_len:?} {}",
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                    )
+                });
+                match res {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                }
+            }
+            x if x == Op::FileReadAt as i64 => {
+                let Some(offset) = self.fs_offset.take() else {
+                    return io_error_code(ErrorKind::InvalidInput);
+                };
+                let res = self.read_at_io(arg, offset, buf);
+                let ok_len = res.as_ref().ok().copied();
+                self.services.record(|| {
+                    format!(
+                        "fs.read_at {arg} {offset} {ok_len:?} {}",
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                    )
+                });
+                match res {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                }
+            }
+            x if x == Op::FileMetadata as i64 || x == Op::FileSymlinkMetadata as i64 => {
+                let follow = x == Op::FileMetadata as i64;
+                let res = self.metadata_io(follow, buf);
+                let ok_len = res.as_ref().ok().copied();
+                self.services.record(|| {
+                    format!(
+                        "{} {ok_len:?} {}",
+                        if follow {
+                            "fs.metadata"
+                        } else {
+                            "fs.symlink_metadata"
+                        },
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                    )
+                });
+                match res {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                }
+            }
+            x if x == Op::FileHandleMetadata as i64 => {
+                let res = self.file_metadata_io(arg, buf);
+                let ok_len = res.as_ref().ok().copied();
+                self.services.record(|| {
+                    format!(
+                        "fs.file_metadata {arg} {ok_len:?} {}",
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                    )
+                });
+                match res {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                }
+            }
+            x if x == Op::FileReadLink as i64 => {
+                let res = self.read_link_io(buf);
+                let ok_len = res.as_ref().ok().copied();
+                self.services.record(|| {
+                    format!(
+                        "fs.read_link {ok_len:?} {}",
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                    )
+                });
+                match res {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                }
+            }
+            x if x == Op::FileCanonicalize as i64 => {
+                let res = self.canonicalize_io(buf);
+                let ok_len = res.as_ref().ok().copied();
+                self.services.record(|| {
+                    format!(
+                        "fs.canonicalize {ok_len:?} {}",
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                    )
+                });
+                match res {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                }
+            }
+            x if x == Op::DirNext as i64 => {
+                let res = self.dir_next_io(arg, buf);
+                let ok_len = res.as_ref().ok().copied();
+                self.services.record(|| {
+                    format!(
+                        "fs.dir_next {arg} {ok_len:?} {}",
+                        trout_core::sha256_prefixed(&buf[..ok_len.unwrap_or(0)])
+                    )
+                });
+                match res {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) => io_error_code(e.kind()),
+                }
+            }
+            _ => -1,
+        }
+    }
+
+    /// Net output ops; see `net_input`.
+    fn net_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !slots::admit(Subsystem::Net, op) {
+            return UNKNOWN_OP;
+        }
+        match Op::service(op) {
+            Some(op) => self.services.net_output(op, buf, arg),
+            None => -1,
+        }
+    }
+
+    /// Tls output ops.
+    fn tls_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !slots::admit(Subsystem::Tls, op) {
+            return UNKNOWN_OP;
+        }
+        match Op::service(op) {
+            Some(op) => self.services.tls_output(op, buf, arg),
+            None => -1,
+        }
+    }
+
+    /// Process output ops.
+    fn subprocess_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !slots::admit(Subsystem::Process, op) {
+            return UNKNOWN_OP;
+        }
+        match processes::operation(op) {
+            Some(op) => self
+                .process_output(op, buf, arg)
+                .unwrap_or_else(|e| io_error_code(e.kind())),
+            None => -1,
+        }
+    }
+
+    /// Thread output ops.
+    fn thread_output(&mut self, op: i64, buf: &mut [u8], arg: i64) -> i64 {
+        if !slots::admit(Subsystem::Thread, op) {
+            return UNKNOWN_OP;
+        }
+        match crate::threads::operation(op) {
+            Some(op) => self
+                .slot_mut::<crate::threads::Resources>()
+                .output(op, buf, arg),
+            None => -1,
+        }
     }
 }
 enum Process {
@@ -2894,6 +3026,43 @@ macro_rules! dispatch {
         }
     };
 }
+/// The Fs entry point. A vectored op borrows each payload its Bytes headers describe
+/// through `lend`; every other op ignores it.
+pub fn dispatch_input_fs<'a>(
+    op: i64,
+    buf: &[u8],
+    arg: i64,
+    owner: usize,
+    lend: impl vectored::Lend<'a>,
+) -> i64 {
+    process(|p| match vectored::operation(op) {
+        Some(v @ (Op::FileReadv | Op::FileWritev)) => p.fs_vectored_headers(v, arg, buf, lend),
+        _ => p.fs_input(op, buf, arg, owner),
+    })
+}
+pub fn dispatch_output_fs(op: i64, buf: &mut [u8], arg: i64) -> i64 {
+    process(|p| p.fs_output(op, buf, arg))
+}
+/// The Net entry point; see `dispatch_input_fs`.
+pub fn dispatch_input_net<'a>(
+    op: i64,
+    buf: &[u8],
+    arg: i64,
+    owner: usize,
+    lend: impl vectored::Lend<'a>,
+) -> i64 {
+    process(|p| match vectored::operation(op) {
+        Some(v @ (Op::NetReadv | Op::NetWritev)) => p.net_vectored_headers(v, arg, buf, lend),
+        _ => p.net_input(op, buf, arg, owner),
+    })
+}
+pub fn dispatch_output_net(op: i64, buf: &mut [u8], arg: i64) -> i64 {
+    process(|p| p.net_output(op, buf, arg))
+}
+dispatch!(dispatch_input_core => core_input, dispatch_output_core => core_output);
+dispatch!(dispatch_input_tls => tls_input, dispatch_output_tls => tls_output);
+dispatch!(dispatch_input_process => subprocess_input, dispatch_output_process => subprocess_output);
+dispatch!(dispatch_input_thread => thread_input, dispatch_output_thread => thread_output);
 dispatch!(dispatch_input_compress => compress_input, dispatch_output_compress => compress_output);
 dispatch!(dispatch_input_crypto_hash => crypto_hash_input, dispatch_output_crypto_hash => crypto_hash_output);
 dispatch!(dispatch_input_crypto_aead => crypto_aead_input, dispatch_output_crypto_aead => crypto_aead_output);
@@ -3050,6 +3219,20 @@ mod tests {
     }
 
     #[test]
+    fn ct_eq_matches_byte_equality() {
+        assert!(super::ct_eq(b"", b""));
+        assert!(super::ct_eq(b"secret", b"secret"));
+        assert!(!super::ct_eq(b"secret", b"secreT"));
+        assert!(!super::ct_eq(b"Secret", b"secret"));
+        assert!(!super::ct_eq(b"secret", b"secre"));
+        let mut table = FileTable::simulated();
+        let word = i64::from_le_bytes(*b"abcdefgh");
+        assert_eq!(table.input(Op::CtEqWord as i64, b"abcd", word, 0), 1);
+        assert_eq!(table.input(Op::CtEqWord as i64, b"abce", word, 0), 0);
+        assert_eq!(table.input(Op::CtEqWord as i64, b"abcdefghi", word, 0), 0);
+    }
+
+    #[test]
     fn foreign_ops_are_rejected() {
         for sub in Subsystem::ALL {
             let mut t = FileTable::simulated();
@@ -3075,51 +3258,95 @@ mod tests {
         }
     }
 
-    // Golden vector captured on 059f35d. The subsystem split must keep release order.
+    // Golden vector captured on 059f35d, and extended to dirs, threads, SHA-384 and secrets on
+    // 53c4bba before their state moved. The subsystem split must keep release order. Handles
+    // outside the released range sit between those inside it, so a kind that release misses
+    // shows up as a gap in the close log, not just a shorter countdown.
     #[test]
     fn release_order_across_subsystems_is_stable() {
         let mut t = FileTable::simulated();
         let file = t.input(Op::FileCreate as i64, b"/golden/a", 0, 100);
         assert_eq!(t.input(Op::FileWrite as i64, b"mapped", file, 0), 6);
+        let outside_sha = t.input(Op::Sha256Init as i64, &[], 0, 200);
         let zstd = t.input(Op::ZstdEncode as i64, &[], 1024, 101);
-        let sha = t.input(Op::Sha256Init as i64, &[], 0, 102);
-        let ed = t.input(Op::Ed25519FromSeed as i64, &[0x42; 32], 0, 103);
-        let reader = t.input(Op::FileOpen as i64, b"/golden/a", 0, 104);
+        let dir = t.input(Op::DirOpen as i64, b"/golden", 0, 102);
+        let outside_secret = t.input(Op::SecretFromBytes as i64, b"kept", 0, 200);
+        let sha = t.input(Op::Sha256Init as i64, &[], 0, 103);
+        let sha384 = t.input(Op::Sha384Init as i64, &[], 0, 104);
+        let secret = t.input(Op::SecretFromBytes as i64, b"golden", 0, 105);
+        let ed = t.input(Op::Ed25519FromSeed as i64, &[0x42; 32], 0, 106);
+        let outside_file = t.input(Op::FileOpen as i64, b"/golden/a", 0, 200);
+        let reader = t.input(Op::FileOpen as i64, b"/golden/a", 0, 107);
         let limit = 4096i64.to_le_bytes();
-        let map = t.input(Op::MmapOpen as i64, &limit, reader, 105);
-        let udp = t.input(Op::NetUdpBind as i64, b"127.0.0.1:9000", 0, 106);
-        let listen = t.input(Op::NetListen as i64, b"127.0.0.1:9001", 0, 107);
-        let outside = t.input(Op::Sha256Init as i64, &[], 0, 200);
+        let map = t.input(Op::MmapOpen as i64, &limit, reader, 108);
+        let udp = t.input(Op::NetUdpBind as i64, b"127.0.0.1:9000", 0, 109);
+        let outside_udp = t.input(Op::NetUdpBind as i64, b"127.0.0.1:9002", 0, 200);
+        let listen = t.input(Op::NetListen as i64, b"127.0.0.1:9001", 0, 110);
+        // Thread objects draw ids from their own registry, and release drops them first.
+        let word = 7i64.to_ne_bytes();
+        let atomic = t.input(Op::ThreadAtomicNew as i64, &word, 0, 111);
+        let outside_atomic = t.input(Op::ThreadAtomicNew as i64, &word, 0, 200);
         assert_eq!(
-            [file, zstd, sha, ed, reader, map, udp, listen, outside],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            [
+                file,
+                outside_sha,
+                zstd,
+                dir,
+                outside_secret,
+                sha,
+                sha384,
+                secret,
+                ed,
+                outside_file,
+                reader,
+                map,
+                udp,
+                outside_udp,
+                listen,
+            ],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
-        assert_eq!(t.active(), 9);
+        assert_eq!([atomic, outside_atomic], [1, 2]);
+        assert_eq!(t.active(), 17);
         let (trace, events) = (t.services.trace.len(), t.events.len());
 
         t.release(100, 16);
 
         // Every kind, traced or not, closes in one highest-id-first pass.
-        assert_eq!(t.close_log, [8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(t.close_log, [15, 13, 12, 11, 9, 8, 7, 6, 4, 3, 1]);
 
         assert_eq!(
             &t.services.trace[trace..],
             [
-                "0 net.close 8 true",
-                "0 net.close 7 true",
-                "0 fs.mmap.close 6",
-                "0 fs.close 5",
+                "0 net.close 15 true",
+                "0 net.close 13 true",
+                "0 fs.mmap.close 12",
+                "0 fs.close 11",
+                "0 fs.close_dir 4",
                 "0 fs.close 1",
             ]
         );
-        assert_eq!(&t.events[events..], [(2, 5), (2, 1)]);
-        // Untraced kinds: every one is gone, and the handle outside the range survives.
+        assert_eq!(&t.events[events..], [(2, 11), (5, 4), (2, 1)]);
+        // Untraced kinds: every one is gone, and the handles outside the range survive.
         assert_eq!(t.input(Op::CompressionAvailable as i64, &[], zstd, 0), -6);
         assert_eq!(t.input(Op::Sha256Update as i64, b"x", sha, 0), -1);
+        assert_eq!(t.input(Op::Sha384Update as i64, b"x", sha384, 0), -1);
+        assert_eq!(t.input(Op::SecretClose as i64, &[], secret, 0), -6);
         assert_eq!(t.input(Op::Ed25519Close as i64, &[], ed, 0), -6);
         assert_eq!(t.input(Op::MmapLength as i64, &[], map, 0), -5);
-        assert_eq!(t.active(), 1);
-        assert_eq!(t.input(Op::Sha256Update as i64, b"x", outside, 0), 0);
+        assert_eq!(t.input(Op::DirClose as i64, &[], dir, 0), -1);
+        let mut out = [0; 8];
+        assert_eq!(t.output(Op::ThreadAtomicLoad as i64, &mut out, atomic), -1);
+        assert_eq!(t.active(), 5);
+        assert_eq!(
+            t.output(Op::ThreadAtomicLoad as i64, &mut out, outside_atomic),
+            0
+        );
+        assert_eq!(i64::from_ne_bytes(out), 7);
+        assert_eq!(t.input(Op::Sha256Update as i64, b"x", outside_sha, 0), 0);
+        assert_eq!(t.input(Op::SecretClose as i64, &[], outside_secret, 0), 0);
+        assert_eq!(t.input(Op::FileClose as i64, &[], outside_file, 0), 0);
+        assert_eq!(t.input(Op::NetClose as i64, &[], outside_udp, 0), 0);
     }
 
     #[test]
@@ -3301,14 +3528,11 @@ mod tests {
     #[test]
     fn virtual_open_options_random_access_links_metadata_and_streaming_dir() {
         let mut t = FileTable::simulated();
-        assert_eq!(
-            t.fs_and_service_input(Op::FileMkdirAll as i64, b"root/sub", 0, 0),
-            0
-        );
+        assert_eq!(t.input(Op::FileMkdirAll as i64, b"root/sub", 0, 0), 0);
 
         // O_RDWR | O_CREAT | O_EXCL
         let flags_excl = OPEN_READ | OPEN_WRITE | OPEN_CREATE_NEW;
-        let f = t.fs_and_service_input(
+        let f = t.input(
             Op::FileOpenWith as i64,
             b"root/sub/data.bin",
             flags_excl,
@@ -3316,7 +3540,7 @@ mod tests {
         );
         assert!(f > 0);
         assert_eq!(
-            t.fs_and_service_input(
+            t.input(
                 Op::FileOpenWith as i64,
                 b"root/sub/data.bin",
                 flags_excl,
@@ -3326,37 +3550,22 @@ mod tests {
         );
 
         // Sequential write advances cursor to 10; write_at / read_at preserve cursor!
-        assert_eq!(
-            t.fs_and_service_input(Op::FileWrite as i64, b"0123456789", f, 0),
-            10
-        );
-        assert_eq!(t.fs_and_service_input(Op::FileOffset as i64, &[], 2, 0), 0);
-        assert_eq!(
-            t.fs_and_service_input(Op::FileWriteAt as i64, b"XY", f, 0),
-            2
-        );
+        assert_eq!(t.input(Op::FileWrite as i64, b"0123456789", f, 0), 10);
+        assert_eq!(t.input(Op::FileOffset as i64, &[], 2, 0), 0);
+        assert_eq!(t.input(Op::FileWriteAt as i64, b"XY", f, 0), 2);
         let mut peek = [0u8; 4];
-        assert_eq!(t.fs_and_service_input(Op::FileOffset as i64, &[], 1, 0), 0);
+        assert_eq!(t.input(Op::FileOffset as i64, &[], 1, 0), 0);
         assert_eq!(t.output(Op::FileReadAt as i64, &mut peek, f), 4);
         assert_eq!(&peek, b"1XY4");
         // Cursor is still at 10 (tell = seek(Current(0))).
         let mut tell_arg = [0u8; 16];
         tell_arg[8..16].copy_from_slice(&1i64.to_le_bytes());
-        assert_eq!(
-            t.fs_and_service_input(Op::FileSeek as i64, &tell_arg, f, 0),
-            10
-        );
+        assert_eq!(t.input(Op::FileSeek as i64, &tell_arg, f, 0), 10);
 
         // sync_all, sync_data, set_len
-        assert_eq!(t.fs_and_service_input(Op::FileSyncAll as i64, &[], f, 0), 0);
-        assert_eq!(
-            t.fs_and_service_input(Op::FileSyncData as i64, &[], f, 0),
-            0
-        );
-        assert_eq!(
-            t.fs_and_service_input(Op::FileSetLen as i64, &6i64.to_le_bytes(), f, 0),
-            0
-        );
+        assert_eq!(t.input(Op::FileSyncAll as i64, &[], f, 0), 0);
+        assert_eq!(t.input(Op::FileSyncData as i64, &[], f, 0), 0);
+        assert_eq!(t.input(Op::FileSetLen as i64, &6i64.to_le_bytes(), f, 0), 0);
         let mut meta = [0u8; 40];
         assert_eq!(t.output(Op::FileHandleMetadata as i64, &mut meta, f), 40);
         assert_eq!(i64::from_le_bytes(meta[0..8].try_into().unwrap()), 6);
@@ -3367,37 +3576,22 @@ mod tests {
         assert!(t.close(f));
 
         // Symlink, hard link, copy, metadata vs symlink_metadata, read_link, canonicalize
+        assert_eq!(t.input(Op::FileTarget as i64, b"sub/data.bin", 0, 0), 0);
+        assert_eq!(t.input(Op::FileSymlink as i64, b"root/link.bin", 0, 0), 0);
+        assert_eq!(t.input(Op::FileIsSymlink as i64, b"root/link.bin", 0, 0), 1);
         assert_eq!(
-            t.fs_and_service_input(Op::FileTarget as i64, b"sub/data.bin", 0, 0),
-            0
-        );
-        assert_eq!(
-            t.fs_and_service_input(Op::FileSymlink as i64, b"root/link.bin", 0, 0),
-            0
-        );
-        assert_eq!(
-            t.fs_and_service_input(Op::FileIsSymlink as i64, b"root/link.bin", 0, 0),
-            1
-        );
-        assert_eq!(
-            t.fs_and_service_input(Op::FileIsSymlink as i64, b"root/sub/data.bin", 0, 0),
+            t.input(Op::FileIsSymlink as i64, b"root/sub/data.bin", 0, 0),
             0
         );
 
-        assert_eq!(
-            t.fs_and_service_input(Op::FileTarget as i64, b"root/link.bin", 0, 0),
-            0
-        );
+        assert_eq!(t.input(Op::FileTarget as i64, b"root/link.bin", 0, 0), 0);
         assert_eq!(t.output(Op::FileSymlinkMetadata as i64, &mut meta, 0), 40);
         assert_eq!(
             i64::from_le_bytes(meta[8..16].try_into().unwrap()),
             FT_SYMLINK
         );
 
-        assert_eq!(
-            t.fs_and_service_input(Op::FileTarget as i64, b"root/link.bin", 0, 0),
-            0
-        );
+        assert_eq!(t.input(Op::FileTarget as i64, b"root/link.bin", 0, 0), 0);
         assert_eq!(t.output(Op::FileMetadata as i64, &mut meta, 0), 40);
         assert_eq!(
             i64::from_le_bytes(meta[8..16].try_into().unwrap()),
@@ -3406,39 +3600,27 @@ mod tests {
         assert_eq!(i64::from_le_bytes(meta[0..8].try_into().unwrap()), 6);
 
         let mut path_buf = [0u8; 64];
-        assert_eq!(
-            t.fs_and_service_input(Op::FileTarget as i64, b"root/link.bin", 0, 0),
-            0
-        );
+        assert_eq!(t.input(Op::FileTarget as i64, b"root/link.bin", 0, 0), 0);
         let rl = t.output(Op::FileReadLink as i64, &mut path_buf, 0) as usize;
         assert_eq!(&path_buf[..rl], b"sub/data.bin");
 
-        assert_eq!(
-            t.fs_and_service_input(Op::FileTarget as i64, b"root/./link.bin", 0, 0),
-            0
-        );
+        assert_eq!(t.input(Op::FileTarget as i64, b"root/./link.bin", 0, 0), 0);
         let cn = t.output(Op::FileCanonicalize as i64, &mut path_buf, 0) as usize;
         assert_eq!(&path_buf[..cn], b"/root/sub/data.bin");
 
         assert_eq!(
-            t.fs_and_service_input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
+            t.input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
             0
         );
+        assert_eq!(t.input(Op::FileHardLink as i64, b"root/hard.bin", 0, 0), 0);
         assert_eq!(
-            t.fs_and_service_input(Op::FileHardLink as i64, b"root/hard.bin", 0, 0),
+            t.input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
             0
         );
-        assert_eq!(
-            t.fs_and_service_input(Op::FileTarget as i64, b"root/sub/data.bin", 0, 0),
-            0
-        );
-        assert_eq!(
-            t.fs_and_service_input(Op::FileCopy as i64, b"root/copy.bin", 0, 0),
-            6
-        );
+        assert_eq!(t.input(Op::FileCopy as i64, b"root/copy.bin", 0, 0), 6);
 
         // Streaming Dir + automatic release on pool exit
-        let d = t.fs_and_service_input(Op::DirOpen as i64, b"root", 0, 20);
+        let d = t.fs_input(Op::DirOpen as i64, b"root", 0, 20);
         assert!(d > 0);
         let mut entries = Vec::new();
         let mut ebuf = [0u8; 64];
@@ -3470,13 +3652,7 @@ mod tests {
         assert_eq!(t.active(), 0);
 
         // remove_dir_all
-        assert_eq!(
-            t.fs_and_service_input(Op::FileRemoveDirAll as i64, b"root", 0, 0),
-            0
-        );
-        assert_eq!(
-            t.fs_and_service_input(Op::FileExists as i64, b"root", 0, 0),
-            0
-        );
+        assert_eq!(t.input(Op::FileRemoveDirAll as i64, b"root", 0, 0), 0);
+        assert_eq!(t.input(Op::FileExists as i64, b"root", 0, 0), 0);
     }
 }

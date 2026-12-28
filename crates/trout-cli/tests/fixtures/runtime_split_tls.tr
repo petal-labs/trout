@@ -1,0 +1,18 @@
+use std::tls
+
+// The smallest program that links TLS: preparing a listener with an empty identity fails.
+fn main() -> i64 ! Net, Rand {
+    pool p = StackPool::fixed(256)
+    let none = match Bytes::try_alloc(mut p, 1, 0) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    match tls::listen(mut p, "127.0.0.1:0", none, none) {
+        Ok(l) => if tls::close_listener(move l) {
+            1
+        } else {
+            2
+        },
+        Err(_) => 0,
+    }
+}

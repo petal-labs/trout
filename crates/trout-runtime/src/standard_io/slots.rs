@@ -29,6 +29,9 @@ pub(crate) trait SubsystemState: std::any::Any + std::fmt::Debug {
     fn active(&self) -> usize;
     /// Runs before the highest-id-first release loop. Only threads override it.
     fn release_first(&mut self, _start: usize, _extent: usize) {}
+    // Only the mapping slot is read by shared reference, and Wasm has no mappings.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
@@ -49,6 +52,12 @@ impl Slots {
             Some(slot) => slot,
             None => unreachable!("slot {index} holds a {}", std::any::type_name::<T>()),
         }
+    }
+
+    /// The slot of type `T`, if its subsystem has run.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(super) fn get<T: SubsystemState>(&self) -> Option<&T> {
+        self.0.iter().find_map(|s| s.as_any().downcast_ref::<T>())
     }
 
     pub(super) fn last_owned(&self, start: usize, extent: usize) -> Option<i64> {

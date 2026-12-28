@@ -31,6 +31,9 @@ impl SubsystemState for HashSlot {
     fn active(&self) -> usize {
         self.handles.len() + self.digests.len()
     }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
@@ -58,6 +61,9 @@ impl SubsystemState for SigSlot {
     }
     fn active(&self) -> usize {
         self.handles.len()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
@@ -250,7 +256,6 @@ impl FileTable {
 
     fn hash_handle_input(&mut self, op: i64, buf: &[u8], arg: i64, owner: usize) -> Option<i64> {
         use crate::crypto::{Sha384Stream, Sha512Stream};
-        use subtle::ConstantTimeEq;
         use zeroize::Zeroizing;
 
         Some(match op {
@@ -330,7 +335,7 @@ impl FileTable {
                 let Some((_, HashHandle::Secret(b))) = handles.get(&other) else {
                     return Some(-6);
                 };
-                i64::from(a.len() == b.len() && bool::from(a.as_slice().ct_eq(b.as_slice())))
+                i64::from(super::ct_eq(a.as_slice(), b.as_slice()))
             }
             x if x == Op::SecretClose as i64 => {
                 if self.close_hash_handle(arg, |h| matches!(h, HashHandle::Secret(_))) {
