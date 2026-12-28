@@ -310,7 +310,7 @@ export class WebGpuRenderer {
       context.configure({ device, format, alphaMode: "opaque" });
       const r = new WebGpuRenderer(canvas, device, context, { globals, rectBuf, glyphBuf, atlas, rectPipe, glyphPipe, rectBind, glyphBind });
       device.lost.then((info) => {
-        if (info.reason !== "destroyed" && onLost) onLost(info.reason || "device-lost");
+        if (!r.closed && onLost) onLost(info.reason || "device-lost");
       });
       return r;
     } catch {
@@ -464,6 +464,7 @@ export class WebGpuRenderer {
   }
 
   destroy() {
+    this.closed = true;
     this.atlas.texture.destroy();
     this.globals.destroy();
     this.rectBuf.destroy();

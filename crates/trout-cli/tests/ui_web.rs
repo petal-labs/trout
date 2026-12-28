@@ -190,3 +190,33 @@ fn trout_ui_web_webgpu_matches_canvas2d_when_available() {
         panic!("WebGPU browser test failed:\n{err}");
     }
 }
+
+#[test]
+fn trout_ui_web_a11y_mirror_hidpi_resize_and_device_loss_when_playwright_available() {
+    let have = Command::new("python3")
+        .args(["-c", "import playwright.sync_api"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !have || !wasm_support::available(TargetProfile::WASM32_UNKNOWN) {
+        eprintln!("skipping hardening browser test: Playwright or Wasm toolchain unavailable");
+        return;
+    }
+    let dir = NativeScratch::create().expect("scratch dir");
+    let wasm = dir.join("trout_ui_web.wasm");
+    build_web_wasm(&wasm);
+    let run = Command::new("python3")
+        .arg(repo_root().join("packages/trout-ui-web/test/hardening_test.py"))
+        .arg(&wasm)
+        .output()
+        .expect("run hardening_test.py");
+    if !run.status.success() {
+        let err = String::from_utf8_lossy(&run.stderr);
+        if err.contains("Executable doesn't exist")
+            && std::env::var_os("TROUT_REQUIRE_WASM_TESTS").is_none()
+        {
+            eprintln!("skipping hardening browser test: Chromium not installed");
+            return;
+        }
+        panic!("hardening browser test failed:\n{err}");
+    }
+}
