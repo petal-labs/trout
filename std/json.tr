@@ -796,6 +796,71 @@ pub fn field_at(mut p: @stack, v: Value, index: i64) -> Result[Option[(Str, Valu
     Ok(None)
 }
 
+// A cursor walks an object's fields in source order in one pass. at is the
+// offset of the next key's opening quote; s.len marks the end.
+pub struct ObjectCursor @p {
+    source: Str,
+    at: i64,
+}
+
+// A key spans its quotes in the object's source.
+pub struct Key @p {
+    source: Str,
+    start: i64,
+    end: i64,
+}
+
+pub fn object_cursor(v: Value) -> Option[ObjectCursor] {
+    let s = v.source
+    if core::octet(s, 0) != 123 {
+        return None
+    }
+    Some(ObjectCursor { source: s, at: skip(s, 1) })
+}
+
+// Each step moves at strictly forward or to s.len, so the cursor ends and
+// then keeps returning None.
+pub fn next_field(mut c: ObjectCursor) -> Option[(Key, Value)] {
+    let s = c.source
+    let at = c.at
+    if at <= 0 || at >= s.len {
+        c.at = s.len
+        return None
+    }
+    let (key_end, start, end) = match entry(s, at, true) {
+        Some(parts) => parts,
+        None => {
+            c.at = s.len
+            return None
+        },
+    }
+    let value = match view_value(s, start, end) {
+        Some(part) => part,
+        None => {
+            c.at = s.len
+            return None
+        },
+    }
+    let next = next_entry(s, end)
+    c.at = if next > at {
+        next
+    } else {
+        s.len
+    }
+    Some((Key { source: s, start: at, end: key_end }, value))
+}
+
+pub fn key_is(k: Key, name: Str) -> bool {
+    key_equal(k.source, k.start, k.end, name)
+}
+
+pub fn key_raw(k: Key) -> Str {
+    match text::slice(k.source, k.start + 1, k.end - 1) {
+        Some(part) => part,
+        None => "",
+    }
+}
+
 enum WriterNumber {
     Signed(i64),
     Unsigned(u64),
@@ -2105,4 +2170,221 @@ pub fn read_next[R: io::Read](mut p: @stack, mut reader: io::BufReader[R], mut l
         }
     }
     Ok(None)
+}
+
+// A fresh cursor's first field whose key equals name.
+fn first_match(v: Value, name: Str) -> Option[Value] {
+    let mut c = match object_cursor(v) {
+        Some(start) => start,
+        None => return None,
+    }
+    while true {
+        match next_field(mut c) {
+            Some((k, value)) => if key_is(k, name) {
+                return Some(value)
+            },
+            None => return None,
+        }
+    }
+    None
+}
+
+// Walks src with a cursor. keys lists each expected raw key followed by a
+// newline. Every yielded field must agree with child, field_at and field at
+// its index, and the cursor must stay at None once it ends.
+fn cursor_agrees(mut p: @stack, src: Str, keys: Str) -> Result[bool, JsonError] ! Alloc(p) {
+    let v = parse(mut p, src)?
+    let mut c = match object_cursor(v) {
+        Some(start) => start,
+        None => return Ok(false),
+    }
+    let mut at = 0
+    let mut index = 0
+    while true {
+        let pair = match next_field(mut c) {
+            Some(kv) => kv,
+            None => break,
+        }
+        let (k, value) = pair
+        let line_end = text::find_from(keys, "\n", at)
+        if line_end < 0 {
+            return Ok(false)
+        }
+        let expected = match text::slice(keys, at, line_end) {
+            Some(e) => e,
+            None => return Ok(false),
+        }
+        if key_raw(k) != expected {
+            return Ok(false)
+        }
+        at = line_end + 1
+        let same = match child(v, index) {
+            Some(part) => raw(part) == raw(value),
+            None => false,
+        }
+        if !same {
+            return Ok(false)
+        }
+        let named = match field_at(mut p, v, index)? {
+            Some(kv) => kv,
+            None => return Ok(false),
+        }
+        let (name, _) = named
+        if !key_is(k, name) {
+            return Ok(false)
+        }
+        let found = match field(v, name) {
+            Some(part) => part,
+            None => return Ok(false),
+        }
+        let agrees = match first_match(v, name) {
+            Some(part) => raw(part) == raw(found),
+            None => false,
+        }
+        if !agrees {
+            return Ok(false)
+        }
+        index += 1
+    }
+    for _ in 0..3 {
+        let ended = match next_field(mut c) {
+            Some(_) => false,
+            None => true,
+        }
+        if !ended {
+            return Ok(false)
+        }
+    }
+    let count = match object_len(v) {
+        Some(n) => n,
+        None => -1,
+    }
+    Ok(at == keys.len && count == index)
+}
+
+fn agrees(src: Str, keys: Str) -> bool {
+    pool p = StackPool::fixed(4096)
+    match cursor_agrees(mut p, src, keys) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+@test
+fn cursor_matches_field() {
+    assert(agrees("{}", ""))
+    assert(agrees("{ \n\t\r }", ""))
+    assert(agrees("{\"a\\\"b\": 1, \"\\u0041\": \"x\", \"plain\": null}", "a\\\"b\n\\u0041\nplain\n"))
+    assert(agrees("{\"k\":1,\"k\":2,\"j\":[1,{\"k\":3}],\"k\":4}", "k\nk\nj\nk\n"))
+    assert(agrees("{\"\\uD83D\\uDC1F\": 1, \"🐟\": 2, \"\\/\": 3, \"/\": 4}", "\\uD83D\\uDC1F\n🐟\n\\/\n/\n"))
+    assert(agrees("{\n  \"n\" : null ,\r\n \"t\":true,\"f\" :false,\t\"num\": -1.5e3, \"s\": \"str\\n\",\n\"arr\" : [ 1 , [2] , {\"x\":1} ] , \"obj\": {\"y\": {\"z\": []}}, \"\": 0, \"🐟\": {}\n}", "n\nt\nf\nnum\ns\narr\nobj\n\n🐟\n"))
+}
+
+fn rejected(src: Str) -> bool {
+    pool p = StackPool::fixed(256)
+    match parse(mut p, src) {
+        Ok(v) => match object_cursor(v) {
+            Some(_) => false,
+            None => true,
+        },
+        Err(_) => false,
+    }
+}
+
+@test
+fn cursor_rejects_non_objects() {
+    assert(rejected("[1, {\"a\": 2}]"))
+    assert(rejected("[]"))
+    assert(rejected("\"{}\""))
+    assert(rejected("-12.5"))
+    assert(rejected("null"))
+    assert(rejected("true"))
+}
+
+fn key_checks(mut p: @stack) -> Result[bool, JsonError] ! Alloc(p) {
+    let v = parse(mut p, "{\"a\\\"b\": 1, \"\\u0041\": true}")?
+    let mut c = match object_cursor(v) {
+        Some(start) => start,
+        None => return Ok(false),
+    }
+    let (quoted, one) = match next_field(mut c) {
+        Some(kv) => kv,
+        None => return Ok(false),
+    }
+    assert_eq(key_raw(quoted), "a\\\"b")
+    assert_eq(raw(one), "1")
+    assert(key_is(quoted, "a\"b"))
+    assert(!key_is(quoted, "a\\\"b"))
+    assert(!key_is(quoted, "a"))
+    assert(!key_is(quoted, "a\"bc"))
+    assert(!key_is(quoted, ""))
+    let (escaped_a, truth) = match next_field(mut c) {
+        Some(kv) => kv,
+        None => return Ok(false),
+    }
+    assert_eq(key_raw(escaped_a), "\\u0041")
+    assert(key_is(escaped_a, "A"))
+    assert(!key_is(escaped_a, "a"))
+    assert(!key_is(escaped_a, "\\u0041"))
+    assert_eq(raw(truth), "true")
+    for _ in 0..3 {
+        assert(match next_field(mut c) {
+            Some(_) => false,
+            None => true,
+        })
+    }
+    Ok(true)
+}
+
+@test
+fn cursor_terminates_and_compares_keys() {
+    pool p = StackPool::fixed(256)
+    assert(match key_checks(mut p) {
+        Ok(b) => b,
+        Err(_) => false,
+    })
+}
+
+// Builds the Value by hand because parse rejects malformed text. The cursor may yield the
+// fields that precede the defect (at most max_fields), then must return None and keep doing so.
+fn malformed_ends(src: Str, max_fields: i64) -> bool {
+    let mut c = match object_cursor(Value { source: src }) {
+        Some(start) => start,
+        None => return false,
+    }
+    let mut yielded = 0
+    let mut ended = false
+    for _ in 0..max_fields + 1 {
+        if !ended {
+            match next_field(mut c) {
+                Some(_) => {
+                    yielded += 1
+                },
+                None => {
+                    ended = true
+                },
+            }
+        }
+    }
+    if !ended || yielded > max_fields {
+        return false
+    }
+    for _ in 0..3 {
+        let more = match next_field(mut c) {
+            Some(_) => true,
+            None => false,
+        }
+        if more {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn cursor_ends_on_malformed_objects() {
+    assert(malformed_ends("{\"a\":1,}", 1))
+    assert(malformed_ends("{\"a\" 1}", 0))
+    assert(malformed_ends("{\"a\":}", 0))
+    assert(malformed_ends("{\"a\"", 0))
 }

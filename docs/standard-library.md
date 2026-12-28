@@ -47,7 +47,7 @@ Use `unicode::to_lowercase(mut p, s)` and `to_uppercase` for locale-independent 
 
 ## Slices and collections
 
-`std::slice::split_mut(mut xs, mid)` returns disjoint half-open views, including empty ends, or `None` for an invalid split. `swap` returns `false` for an invalid index. `sort` uses in-place, unstable heapsort with a small-slice insertion sort and O(n log n) worst-case time. Call `insertion_sort` for a stable ordering. `reverse` mutates the slice and `is_sorted` checks its order.
+`std::slice::split_mut(mut xs, mid)` returns disjoint half-open views, including empty ends, or `None` for an invalid split. `swap` returns `false` for an invalid index. `sort`, `sort_by` and `sort_ord` use an in-place, unstable pattern-defeating quicksort (pdqsort) that allocates nothing from the caller's pools; its pending ranges live in a fixed 2 KB stack buffer. It sorts ranges of 24 or fewer elements by insertion, falls back to heapsort for O(n log n) worst-case time, and takes O(n) time on input that is already ascending or strictly descending. Elements move only by swaps, so the slice is a permutation of its input at every comparator call. Call `insertion_sort` for a stable ordering. `reverse` mutates the slice and `is_sorted` checks its order.
 
 For custom types and custom orders, `std::slice` exports `Ordering` (`Less`, `Equal`, `Greater`), `spec Ord` (implemented for `bool`, integers, and `Str`), zero-allocation comparator helpers `sort_by`, `insertion_sort_by`, `is_sorted_by`, and `binary_search_by` accepting `fn(T, T) -> i64 ! E`, plus `Ord`-bounded wrappers `sort_ord`, `is_sorted_ord`, and `binary_search_ord`.
 
@@ -101,6 +101,25 @@ Inspect decoded items with `kind()`, `raw()`, `is_null()`, `is_undefined()`, `as
 `json::pointer(value, path)` selects a value using RFC 6901. The empty pointer selects the root and `~0` and `~1` select literal tildes and slashes in field names. `merge_patch(mut p, target, patch)` applies RFC 7396, including deletion by a null object member. `parse_with_error` reports the error kind, zero-based byte offset, and one-based line and column. `as_u64`, `as_i128` and `as_u128` perform checked integer conversions. The writer accepts `write_i128` and `write_u128`.
 
 `serialize_pretty(mut p, value, indent)` formats a parsed document. `writer_pretty(mut p, capacity, indent)` applies indentation while writing. A completed `JsonWriter` can transfer its buffer to immutable UTF-8 with `into_str()`. For NDJSON, `next_value(text, cursor)` returns a borrowed value and the next byte cursor. `read_next(mut p, mut reader, mut line)` reads from an `io::BufReader` using a reusable bounded line buffer.
+
+### Walking an object in one pass
+
+Each `field(key)` call scans the object from its first member. To read several fields, walk the object once with a cursor. `json::object_cursor(value)` returns `None` for anything but an object. `next_field(mut cursor)` yields each `(Key, Value)` pair in source order. After the last member it returns `None`, and it keeps returning `None` on later calls. `key_is(key, name)` compares the decoded key with `name` in the same way as `field`. `key_raw(key)` returns the undecoded bytes between the quotes. The cursor and keys borrow the document and never allocate. When a key appears more than once, `field` returns the first match, so take the first match if the results must agree.
+
+```trout
+use std::json
+
+fn latency(v: json::Value) -> Option[i64] {
+    let mut c = json::object_cursor(v)?
+    while true {
+        let (k, f) = json::next_field(mut c)?
+        if json::key_is(k, "latency_ms") {
+            return json::as_i64(f)
+        }
+    }
+    None
+}
+```
 
 ### CSV
 

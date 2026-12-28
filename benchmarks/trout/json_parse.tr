@@ -34,6 +34,51 @@ fn build_ndjson(mut p: @stack, records: i64) -> Result[Str, PoolFull] @p ! Alloc
     fmt::finish(mut p, w)
 }
 
+// One cursor pass per record. The first match of each key wins, as with
+// json::field, and the pass stops once all three are found.
+fn record_sum(v: json::Value) -> i64 {
+    let mut c = match json::object_cursor(v) {
+        Some(start) => start,
+        None => return 0,
+    }
+    let mut id: i64 = 0
+    let mut lat: i64 = 0
+    let mut ok: i64 = 0
+    let mut seen_id = false
+    let mut seen_lat = false
+    let mut seen_ok = false
+    while !(seen_id && seen_lat && seen_ok) {
+        let (k, f) = match json::next_field(mut c) {
+            Some(kv) => kv,
+            None => break,
+        }
+        if !seen_id && json::key_is(k, "id") {
+            seen_id = true
+            id = match json::as_i64(f) {
+                Some(n) => n,
+                None => 0,
+            }
+        } else if !seen_lat && json::key_is(k, "latency_ms") {
+            seen_lat = true
+            lat = match json::as_i64(f) {
+                Some(n) => n,
+                None => 0,
+            }
+        } else if !seen_ok && json::key_is(k, "ok") {
+            seen_ok = true
+            ok = match json::as_bool(f) {
+                Some(b) => if b {
+                    1
+                } else {
+                    0
+                },
+                None => 0,
+            }
+        }
+    }
+    id + lat * 3 + ok * 7
+}
+
 fn parse_all(payload: Str) -> i64 {
     let mut acc: i64 = 0
     let mut cursor: i64 = 0
@@ -42,32 +87,7 @@ fn parse_all(payload: Str) -> i64 {
             Ok(opt) => match opt {
                 Some(pair) => {
                     let (v, next) = pair
-                    let id = match json::field(v, "id") {
-                        Some(f) => match json::as_i64(f) {
-                            Some(n) => n,
-                            None => 0,
-                        },
-                        None => 0,
-                    }
-                    let lat = match json::field(v, "latency_ms") {
-                        Some(f) => match json::as_i64(f) {
-                            Some(n) => n,
-                            None => 0,
-                        },
-                        None => 0,
-                    }
-                    let ok = match json::field(v, "ok") {
-                        Some(f) => match json::as_bool(f) {
-                            Some(b) => if b {
-                                1
-                            } else {
-                                0
-                            },
-                            None => 0,
-                        },
-                        None => 0,
-                    }
-                    acc += id + lat * 3 + ok * 7
+                    acc += record_sum(v)
                     cursor = next
                 },
                 None => {

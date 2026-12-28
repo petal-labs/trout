@@ -59,7 +59,10 @@ fn hello_and_pure_pool_binaries_are_small() {
         [
             ("hello", 40 * 1024),
             ("sieve", 56 * 1024),
-            ("json_parse", 56 * 1024),
+            // json_parse sits on a 16 KB page boundary (50.6 KB locally, 67 KB with the
+            // macos-15 CI toolchain), so it gets one more page; x86-64 Linux, with 4 KB
+            // pages, is the tight guard against runtime growth.
+            ("json_parse", 72 * 1024),
         ]
     } else if cfg!(target_arch = "aarch64") {
         [

@@ -361,7 +361,7 @@ impl slice::Ord for Record {
 
 fn main() -> i64 {
     pool p = StackPool::fixed(8192)
-    // Large slice (> 16) exercises heapsort in sort_by / sort_ord with zero allocation.
+    // Large slice (> 24) exercises pdqsort partitioning in sort_by / sort_ord with zero allocation.
     let mut recs = match p.try_alloc_slice[Record](64, Record { priority: 0, id: 0 }) {
         Ok(s) => s,
         Err(_) => return 1,
