@@ -3,6 +3,7 @@ mod compression;
 mod file_locks;
 mod mappings;
 mod processes;
+mod subsystem;
 mod temp_files;
 pub mod vectored;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -11,6 +12,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+pub use subsystem::{Subsystem, UNKNOWN_OP};
 
 /// Deterministic negative status codes shared across native, WASI, and `SimRuntime`.
 /// `-2` is reserved for `IO_PENDING`; `-3` (`TimedOut`) and `-4` (`Unsupported`) match
@@ -1228,9 +1230,33 @@ impl FileTable {
 }
 /// A suspended native operation retains its deadline until the frame resumes.
 pub const IO_PENDING: i64 = -2;
-#[repr(i64)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Op {
+// The list generates `Op`, `Op::ALL` and `Op::from_i64`, so no variant can be left out of either.
+macro_rules! ops {
+    ($($name:ident $(= $code:literal)?,)*) => {
+        #[repr(i64)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Op {
+            $($name $(= $code)?,)*
+        }
+        impl Op {
+            /// Every opcode, in declaration order.
+            pub const ALL: &[Op] = &[$(Op::$name,)*];
+            /// Decodes an ABI opcode. Unassigned numbers return `None`.
+            pub fn from_i64(op: i64) -> Option<Op> {
+                struct Code;
+                #[allow(non_upper_case_globals)]
+                impl Code {
+                    $(const $name: i64 = Op::$name as i64;)*
+                }
+                match op {
+                    $(Code::$name => Some(Op::$name),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+ops! {
     ParseDecimal,
     WriteDecimal,
     Stdout,
@@ -3491,6 +3517,50 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("secret") || e.contains("4242") || e.contains("crypto"))
         );
+    }
+
+    // Golden vector captured on 059f35d. The subsystem split must keep release order.
+    #[test]
+    fn release_order_across_subsystems_is_stable() {
+        let mut t = FileTable::simulated();
+        let file = t.input(Op::FileCreate as i64, b"/golden/a", 0, 100);
+        assert_eq!(t.input(Op::FileWrite as i64, b"mapped", file, 0), 6);
+        let zstd = t.input(Op::ZstdEncode as i64, &[], 1024, 101);
+        let sha = t.input(Op::Sha256Init as i64, &[], 0, 102);
+        let ed = t.input(Op::Ed25519FromSeed as i64, &[0x42; 32], 0, 103);
+        let reader = t.input(Op::FileOpen as i64, b"/golden/a", 0, 104);
+        let limit = 4096i64.to_le_bytes();
+        let map = t.input(Op::MmapOpen as i64, &limit, reader, 105);
+        let udp = t.input(Op::NetUdpBind as i64, b"127.0.0.1:9000", 0, 106);
+        let listen = t.input(Op::NetListen as i64, b"127.0.0.1:9001", 0, 107);
+        let outside = t.input(Op::Sha256Init as i64, &[], 0, 200);
+        assert_eq!(
+            [file, zstd, sha, ed, reader, map, udp, listen, outside],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!(t.active(), 9);
+        let (trace, events) = (t.services.trace.len(), t.events.len());
+
+        t.release(100, 16);
+
+        assert_eq!(
+            &t.services.trace[trace..],
+            [
+                "0 net.close 8 true",
+                "0 net.close 7 true",
+                "0 fs.mmap.close 6",
+                "0 fs.close 5",
+                "0 fs.close 1",
+            ]
+        );
+        assert_eq!(&t.events[events..], [(2, 5), (2, 1)]);
+        // Untraced kinds: every one is gone, and the handle outside the range survives.
+        assert_eq!(t.input(Op::CompressionAvailable as i64, &[], zstd, 0), -6);
+        assert_eq!(t.input(Op::Sha256Update as i64, b"x", sha, 0), -1);
+        assert_eq!(t.input(Op::Ed25519Close as i64, &[], ed, 0), -6);
+        assert_eq!(t.input(Op::MmapLength as i64, &[], map, 0), -5);
+        assert_eq!(t.active(), 1);
+        assert_eq!(t.input(Op::Sha256Update as i64, b"x", outside, 0), 0);
     }
 
     #[test]

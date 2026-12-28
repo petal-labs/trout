@@ -548,8 +548,8 @@ fn wasi_preview1_llvm_ir_and_optional_live_execution() {
         ir.contains("target triple = \"wasm32-wasip1\""),
         "missing wasm32-wasip1 target triple"
     );
-    assert!(ir.contains("trout_rt_input"));
-    assert!(ir.contains("trout_rt_output"));
+    assert!(ir.contains("trout_rt_fs_input"));
+    assert!(ir.contains("trout_rt_fs_output"));
     assert!(ir.contains("trout_rt_release_files"));
 
     // Run live WASI @sim_test when wasm32-wasip1 toolchain and wasmtime are available (e.g. CI).

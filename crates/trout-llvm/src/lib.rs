@@ -28,6 +28,7 @@ use trout_mir::{
     MirBinOp, MirBitUnOp, MirCmp, MirFn, MirModule, MirOperand, MirStmt, MirTerminator, MirType,
     NoAliasJustification,
 };
+use trout_runtime::standard_io::{Op, Subsystem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LtoMode {
@@ -791,24 +792,25 @@ fn emit_fn(
                     }
                 }
                 MirStmt::Call { dst, callee, args } => {
+                    let io_symbol = Subsystem::from_symbol(callee);
                     if target.triple.starts_with("wasm32")
-                        && matches!(callee.as_str(), "trout_rt_input" | "trout_rt_output")
+                        && io_symbol.is_some()
                         && let Some((MirOperand::ConstI64(op), _)) = args.first()
-                        && trout_runtime::threads::operation(*op).is_some()
+                        && Op::from_i64(*op).is_some_and(|op| op.subsystem() == Subsystem::Thread)
                     {
                         if let Some(dst) = dst {
                             let _ = writeln!(out, "  store i64 -4, ptr %{dst}.slot, align 8");
                         }
                         continue;
                     }
-                    if callee == "trout_rt_output"
+                    if io_symbol == Some((Op::Zeroize.subsystem(), true))
                         && let [
                             (MirOperand::ConstI64(op), _),
                             (MirOperand::Local(base), _),
                             (len, _),
                             _,
                         ] = args.as_slice()
-                        && *op == trout_runtime::standard_io::Op::Zeroize as i64
+                        && *op == Op::Zeroize as i64
                     {
                         let ptr = load_ptr(out, base, &mfn.locals, &mut next_tmp);
                         let len = load_operand(out, len, &mfn.locals, &mut next_tmp);
