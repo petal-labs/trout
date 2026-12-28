@@ -3,12 +3,14 @@
 // block needs no struct or callback support. A window is an opaque i64 handle.
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <CoreText/CoreText.h>
 #include <stdint.h>
 #include <math.h>
 #include <stdlib.h>
 #include "webgpu/webgpu.h"
 #include "webgpu/wgpu.h"
 #include "rect_wgsl.h"
+#include "glyph_wgsl.h"
 
 @interface TNDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic) BOOL closed;
@@ -33,8 +35,15 @@ typedef struct {
   WGPUBuffer globals, rects;
   WGPURenderPipeline rect_pipe;
   WGPUBindGroup rect_bind;
+  WGPUBuffer glyph_buf;
+  WGPURenderPipeline glyph_pipe;
+  WGPUBindGroup glyph_bind;
+  WGPUTexture atlas_tex;
+  WGPUSampler atlas_sampler;
+  struct GlyphEntry *glyph_table;
+  uint32_t glyph_count, atlas_x, atlas_y, atlas_row_h;
   WGPUBuffer probe_buf;
-  int64_t probe_x, probe_y, probe_value;
+  int64_t probe_x, probe_y, probe_value, probe_w, probe_h, probe_changed;
   int64_t events[EVENT_CAP][4];
   uint32_t ev_head, ev_tail;
   int64_t cur[4];
@@ -48,6 +57,25 @@ typedef struct {
 #define Q64 64.0
 enum { CMD_RECT = 1, CMD_BORDER = 2, CMD_CLIP_PUSH = 3, CMD_CLIP_POP = 4 };
 #define MAX_CLIPS 64
+#define MAX_GLYPHS 32768
+#define GLYPH_FLOATS 16
+#define MAX_BATCHES 4096
+#define ATLAS_SIZE 2048
+#define GLYPH_TABLE_CAP 8192
+#define GLYPH_PAD 2
+#define LINE_HEIGHT 1.25
+enum { CMD_TEXT = 5 };
+
+// One rasterized glyph in the atlas. `x_off`/`y_off` place the quad's top-left relative to the
+// pen position on the baseline, in logical pixels (y down); the rasterization is aligned to
+// whole physical pixels so the quad samples the atlas texel for texel.
+typedef struct GlyphEntry {
+  CTFontRef font;
+  CGGlyph glyph;
+  uint32_t scale100;
+  uint8_t used, empty;
+  float u0, v0, u1, v1, w, h, x_off, y_off;
+} GlyphEntry;
 
 
 static void on_adapter(WGPURequestAdapterStatus s, WGPUAdapter a, WGPUStringView m, void *u1, void *u2) {
@@ -75,16 +103,25 @@ static void configure(TN *t) {
 
 static void on_map(WGPUMapAsyncStatus s, WGPUStringView m, void *u1, void *u2) { *(int *)u1 = s == WGPUMapAsyncStatus_Success ? 1 : -1; }
 
-// Reads back the pixel set by `tn_probe_pixel` into `probe_value` as 0xRRGGBBAA.
+#define PROBE_MAX 64
+
+// Reads back the region set by `tn_probe_pixel`/`tn_probe_region`: its top-left pixel into
+// `probe_value` as 0xRRGGBBAA, and how many pixels differ from it into `probe_changed`.
 static void read_probe(TN *t) {
   int done = 0;
-  wgpuBufferMapAsync(t->probe_buf, WGPUMapMode_Read, 0, 256,
+  size_t bytes = 256 * (size_t)t->probe_h;
+  wgpuBufferMapAsync(t->probe_buf, WGPUMapMode_Read, 0, bytes,
                      (WGPUBufferMapCallbackInfo){.mode = WGPUCallbackMode_AllowProcessEvents, .callback = on_map, .userdata1 = &done});
   while (!done) wgpuDevicePoll(t->device, 1, NULL);
   if (done > 0) {
-    const uint8_t *p = wgpuBufferGetConstMappedRange(t->probe_buf, 0, 256);
+    const uint8_t *p = wgpuBufferGetConstMappedRange(t->probe_buf, 0, bytes);
     // The surface format is BGRA8; report RGBA.
     t->probe_value = ((int64_t)p[2] << 24) | ((int64_t)p[1] << 16) | ((int64_t)p[0] << 8) | p[3];
+    int64_t changed = 0;
+    for (int64_t y = 0; y < t->probe_h; y++)
+      for (int64_t x = 0; x < t->probe_w; x++)
+        if (memcmp(p + y * 256 + x * 4, p, 4) != 0) changed++;
+    t->probe_changed = changed;
     wgpuBufferUnmap(t->probe_buf);
   }
   t->probe_x = -1;
@@ -95,8 +132,21 @@ void tn_probe_pixel(int64_t h, int64_t x, int64_t y) {
   TN *t = (TN *)(intptr_t)h;
   t->probe_x = x;
   t->probe_y = y;
+  t->probe_w = t->probe_h = 1;
   t->probe_value = -1;
+  t->probe_changed = -1;
 }
+
+// Like `tn_probe_pixel` for a `w` x `h` region (at most 64 x 64); see `tn_probe_changed`.
+void tn_probe_region(int64_t h, int64_t x, int64_t y, int64_t w, int64_t hh) {
+  TN *t = (TN *)(intptr_t)h;
+  tn_probe_pixel(h, x, y);
+  t->probe_w = w < 1 ? 1 : (w > PROBE_MAX ? PROBE_MAX : w);
+  t->probe_h = hh < 1 ? 1 : (hh > PROBE_MAX ? PROBE_MAX : hh);
+}
+
+// Pixels of the probed region that differ from its top-left pixel, or -1 before capture.
+int64_t tn_probe_changed(int64_t h) { return ((TN *)(intptr_t)h)->probe_changed; }
 
 // The captured pixel as 0xRRGGBBAA, or -1 when no frame captured one yet.
 int64_t tn_probe_value(int64_t h) { return ((TN *)(intptr_t)h)->probe_value; }
@@ -131,11 +181,207 @@ static int create_rect_pipeline(TN *t) {
   WGPUBindGroupDescriptor bd = {.layout = wgpuRenderPipelineGetBindGroupLayout(t->rect_pipe, 0),
                                 .entryCount = 2, .entries = be};
   t->rect_bind = wgpuDeviceCreateBindGroup(t->device, &bd);
-  WGPUBufferDescriptor pb = {.size = 256, .usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst};
+  WGPUBufferDescriptor pb = {.size = 256 * PROBE_MAX, .usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst};
   t->probe_buf = wgpuDeviceCreateBuffer(t->device, &pb);
   t->probe_x = -1;
   t->probe_value = -1;
+  t->probe_changed = -1;
+  t->probe_w = t->probe_h = 1;
   return t->rect_bind != NULL;
+}
+
+// The same glyph shader the web host uses (packages/trout-ui/shaders/glyph.wgsl), fed by an
+// RGBA atlas whose alpha channel holds Core Text coverage.
+static int create_glyph_pipeline(TN *t) {
+  WGPUShaderSourceWGSL wgsl = {.chain = {.sType = WGPUSType_ShaderSourceWGSL},
+                               .code = {(const char *)glyph_wgsl, glyph_wgsl_len}};
+  WGPUShaderModuleDescriptor md = {.nextInChain = (WGPUChainedStruct *)&wgsl};
+  WGPUShaderModule mod = wgpuDeviceCreateShaderModule(t->device, &md);
+  WGPUBlendState blend = {
+      .color = {WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha},
+      .alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_OneMinusSrcAlpha}};
+  WGPUColorTargetState target = {.format = t->format, .blend = &blend, .writeMask = WGPUColorWriteMask_All};
+  WGPUFragmentState fs = {.module = mod, .entryPoint = {"fs_main", WGPU_STRLEN}, .targetCount = 1, .targets = &target};
+  WGPURenderPipelineDescriptor pd = {
+      .vertex = {.module = mod, .entryPoint = {"vs_main", WGPU_STRLEN}},
+      .fragment = &fs,
+      .primitive = {.topology = WGPUPrimitiveTopology_TriangleList},
+      .multisample = {.count = 1, .mask = 0xFFFFFFFF}};
+  t->glyph_pipe = wgpuDeviceCreateRenderPipeline(t->device, &pd);
+  wgpuShaderModuleRelease(mod);
+  if (!t->glyph_pipe) return 0;
+  WGPUBufferDescriptor gd = {.size = MAX_GLYPHS * GLYPH_FLOATS * 4,
+                             .usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst};
+  t->glyph_buf = wgpuDeviceCreateBuffer(t->device, &gd);
+  WGPUTextureDescriptor td = {.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst,
+                              .dimension = WGPUTextureDimension_2D,
+                              .size = {ATLAS_SIZE, ATLAS_SIZE, 1},
+                              .format = WGPUTextureFormat_RGBA8Unorm,
+                              .mipLevelCount = 1,
+                              .sampleCount = 1};
+  t->atlas_tex = wgpuDeviceCreateTexture(t->device, &td);
+  WGPUSamplerDescriptor sd = {.addressModeU = WGPUAddressMode_ClampToEdge,
+                              .addressModeV = WGPUAddressMode_ClampToEdge,
+                              .addressModeW = WGPUAddressMode_ClampToEdge,
+                              .magFilter = WGPUFilterMode_Linear,
+                              .minFilter = WGPUFilterMode_Linear,
+                              .mipmapFilter = WGPUMipmapFilterMode_Nearest,
+                              .lodMaxClamp = 32,
+                              .maxAnisotropy = 1};
+  t->atlas_sampler = wgpuDeviceCreateSampler(t->device, &sd);
+  WGPUTextureView tv = wgpuTextureCreateView(t->atlas_tex, NULL);
+  WGPUBindGroupEntry be[4] = {
+      {.binding = 0, .buffer = t->globals, .size = 16},
+      {.binding = 1, .buffer = t->glyph_buf, .size = MAX_GLYPHS * GLYPH_FLOATS * 4},
+      {.binding = 2, .sampler = t->atlas_sampler},
+      {.binding = 3, .textureView = tv}};
+  WGPUBindGroupDescriptor bd = {.layout = wgpuRenderPipelineGetBindGroupLayout(t->glyph_pipe, 0),
+                                .entryCount = 4, .entries = be};
+  t->glyph_bind = wgpuDeviceCreateBindGroup(t->device, &bd);
+  wgpuTextureViewRelease(tv);
+  t->glyph_table = calloc(GLYPH_TABLE_CAP, sizeof(GlyphEntry));
+  return t->glyph_bind != NULL && t->glyph_table != NULL;
+}
+
+// ---- Text: Core Text measurement, wrapping and glyph rasterization ----
+
+static CTFontRef make_font(double pt) {
+  return CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt > 1 ? pt : 1, NULL);
+}
+
+static CTLineRef make_line(CTFontRef f, NSString *s) {
+  NSAttributedString *as = [[NSAttributedString alloc] initWithString:s attributes:@{(__bridge id)kCTFontAttributeName : (__bridge id)f}];
+  return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+}
+
+static double str_width(CTFontRef f, NSString *s) {
+  if (s.length == 0) return 0;
+  CTLineRef l = make_line(f, s);
+  double w = CTLineGetTypographicBounds(l, NULL, NULL, NULL);
+  CFRelease(l);
+  return w;
+}
+
+// Greedy word wrap, the same algorithm as the web host's `wrapLines`.
+static NSArray<NSString *> *wrap_lines(CTFontRef f, NSString *text, double max_w) {
+  if (!(max_w > 0) || str_width(f, text) <= max_w + 0.01) return @[ text ];
+  NSMutableArray<NSString *> *lines = [NSMutableArray array];
+  NSString *cur = @"";
+  BOOL have = NO;
+  for (NSString *word in [text componentsSeparatedByString:@" "]) {
+    NSString *next = have ? [NSString stringWithFormat:@"%@ %@", cur, word] : word;
+    if (have && cur.length > 0 && str_width(f, next) > max_w) {
+      [lines addObject:cur];
+      cur = word;
+    } else {
+      cur = next;
+      have = YES;
+    }
+  }
+  [lines addObject:cur];
+  return lines;
+}
+
+static NSString *utf8_string(const uint8_t *buf, int64_t buf_len, int64_t off, int64_t len) {
+  if (!buf || off < 0 || len < 0 || off > buf_len - len) return @"";
+  NSString *s = [[NSString alloc] initWithBytes:buf + off length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+  return s ? s : @"";
+}
+
+// Measures a text run at `font_q64` points wrapped to `max_w_q64` (<= 0 for no wrap). Returns
+// the widest line width (which == 0) or the total height (which == 1) in Q64 logical pixels.
+// Height is `lines * pt * 1.25`, matching the web host and the draw path below.
+int64_t tn_text_measure(int64_t h, const uint8_t *buf, int64_t buf_len, int64_t off, int64_t len,
+                        int64_t font_q64, int64_t max_w_q64, int64_t which) {
+  @autoreleasepool {
+    double pt = font_q64 / Q64;
+    CTFontRef f = make_font(pt);
+    NSString *text = utf8_string(buf, buf_len, off, len);
+    NSArray<NSString *> *lines = wrap_lines(f, text, max_w_q64 > 0 ? max_w_q64 / Q64 : 0);
+    double widest = 0;
+    for (NSString *l in lines) widest = fmax(widest, str_width(f, l));
+    CFRelease(f);
+    return which == 0 ? (int64_t)ceil(widest * Q64) : (int64_t)ceil(lines.count * pt * LINE_HEIGHT * Q64);
+  }
+}
+
+static void glyph_atlas_reset(TN *t) {
+  for (uint32_t i = 0; i < GLYPH_TABLE_CAP; i++)
+    if (t->glyph_table[i].used && t->glyph_table[i].font) CFRelease(t->glyph_table[i].font);
+  memset(t->glyph_table, 0, GLYPH_TABLE_CAP * sizeof(GlyphEntry));
+  t->glyph_count = 0;
+  t->atlas_x = t->atlas_y = 1;
+  t->atlas_row_h = 0;
+}
+
+// Finds or rasterizes `glyph` of `font`; NULL when the atlas is full (the caller resets it and
+// repaints the frame).
+static GlyphEntry *glyph_get(TN *t, CTFontRef font, CGGlyph glyph) {
+  CGFloat sc = t->window.backingScaleFactor;
+  uint32_t scale100 = (uint32_t)(sc * 100.0 + 0.5);
+  uint64_t hash = (uint64_t)CFHash(font) * 1099511628211ULL ^ ((uint64_t)glyph * 2654435761ULL) ^ scale100;
+  uint32_t idx = (uint32_t)(hash % GLYPH_TABLE_CAP);
+  while (t->glyph_table[idx].used) {
+    GlyphEntry *e = &t->glyph_table[idx];
+    if (e->glyph == glyph && e->scale100 == scale100 && CFEqual(e->font, font)) return e;
+    idx = (idx + 1) % GLYPH_TABLE_CAP;
+  }
+  if (t->glyph_count >= GLYPH_TABLE_CAP / 2) return NULL;
+
+  CGRect r;
+  CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, &r, 1);
+  int bx = (int)floor(r.origin.x * sc) - GLYPH_PAD, by = (int)floor(r.origin.y * sc) - GLYPH_PAD;
+  int gw = (int)ceil((r.origin.x + r.size.width) * sc) + GLYPH_PAD - bx;
+  int gh = (int)ceil((r.origin.y + r.size.height) * sc) + GLYPH_PAD - by;
+  GlyphEntry *e = &t->glyph_table[idx];
+  e->used = 1;
+  e->font = (CTFontRef)CFRetain(font);
+  e->glyph = glyph;
+  e->scale100 = scale100;
+  t->glyph_count++;
+  if (r.size.width <= 0 || r.size.height <= 0 || gw > 256 || gh > 256) {
+    e->empty = 1;
+    return e;
+  }
+  if (t->atlas_x + gw + 1 >= ATLAS_SIZE) {
+    t->atlas_x = 1;
+    t->atlas_y += t->atlas_row_h + 1;
+    t->atlas_row_h = 0;
+  }
+  if (t->atlas_y + gh + 1 >= ATLAS_SIZE) {
+    CFRelease(e->font);
+    memset(e, 0, sizeof *e);
+    t->glyph_count--;
+    return NULL;
+  }
+  uint8_t *alpha = calloc((size_t)gw * gh, 1);
+  uint8_t *rgba = malloc((size_t)gw * gh * 4);
+  CGContextRef ctx = CGBitmapContextCreate(alpha, gw, gh, 8, gw, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+  CGContextScaleCTM(ctx, sc, sc);
+  CGPoint pos = CGPointMake(-bx / sc, -by / sc);
+  CTFontDrawGlyphs(font, &glyph, &pos, 1, ctx);
+  CGContextRelease(ctx);
+  for (int i = 0; i < gw * gh; i++) {
+    rgba[i * 4] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255;
+    rgba[i * 4 + 3] = alpha[i];
+  }
+  WGPUTexelCopyTextureInfo dst = {.texture = t->atlas_tex, .origin = {t->atlas_x, t->atlas_y, 0}, .aspect = WGPUTextureAspect_All};
+  WGPUTexelCopyBufferLayout layout = {.bytesPerRow = (uint32_t)gw * 4, .rowsPerImage = (uint32_t)gh};
+  WGPUExtent3D ext = {(uint32_t)gw, (uint32_t)gh, 1};
+  wgpuQueueWriteTexture(t->queue, &dst, rgba, (size_t)gw * gh * 4, &layout, &ext);
+  free(alpha);
+  free(rgba);
+  e->u0 = (float)t->atlas_x / ATLAS_SIZE;
+  e->v0 = (float)t->atlas_y / ATLAS_SIZE;
+  e->u1 = (float)(t->atlas_x + gw) / ATLAS_SIZE;
+  e->v1 = (float)(t->atlas_y + gh) / ATLAS_SIZE;
+  e->w = gw / sc;
+  e->h = gh / sc;
+  e->x_off = bx / sc;
+  e->y_off = -(by + gh) / sc;
+  t->atlas_x += gw + 1;
+  if ((uint32_t)gh > t->atlas_row_h) t->atlas_row_h = gh;
+  return e;
 }
 
 // Returns a handle, or 0 when no window or GPU device could be created.
@@ -183,7 +429,8 @@ int64_t tn_window_open(int64_t width, int64_t height) {
                                            .alphaMode = caps.alphaModes[0]};
     wgpuSurfaceCapabilitiesFreeMembers(caps);
     configure(t);
-    if (!create_rect_pipeline(t)) { free(t); return 0; }
+    if (!create_rect_pipeline(t) || !create_glyph_pipeline(t)) { free(t); return 0; }
+    glyph_atlas_reset(t);
     return (int64_t)(intptr_t)t;
   }
 }
@@ -315,11 +562,13 @@ int64_t tn_window_metric(int64_t h, int64_t which) {
 }
 
 // Draws one frame from the canonical 12-word draw list (`cmds`, `n` words) over a clear
-// colour. Rects and borders use the shared SDF shader; text and images are skipped for now.
+// colour. Rects and borders use the shared SDF shader and text runs (`text` holds the bytes
+// the commands index) draw as Core Text glyphs from an atlas; images are skipped for now.
 // Returns 0 when presented, 1 when the surface was lost or outdated and has been
 // reconfigured (the frame is skipped), 2 on a fatal error, 3 when the window is occluded
 // (nothing to draw; try again later).
-int64_t tn_frame_draw(int64_t h, const int64_t *cmds, int64_t n, double r, double g, double b) {
+int64_t tn_frame_draw(int64_t h, const int64_t *cmds, int64_t cmds_len, int64_t n, const uint8_t *text,
+                      int64_t text_len, double r, double g, double b) {
   TN *t = (TN *)(intptr_t)h;
   @autoreleasepool {
     CGFloat sc = t->window.backingScaleFactor;
@@ -345,39 +594,103 @@ int64_t tn_frame_draw(int64_t h, const int64_t *cmds, int64_t n, double r, doubl
       return 2;
     }
 
-    // Rect/border instances in command order, with the active clip rect baked in.
+    if (n > cmds_len) n = cmds_len;
+    // Rect and glyph instances in command order, batched by kind so later commands paint over
+    // earlier ones, with the active clip rect baked in.
     static float inst[MAX_RECTS * RECT_FLOATS];
+    static float ginst[MAX_GLYPHS * GLYPH_FLOATS];
+    static struct { int glyph; uint32_t first, count; } batches[MAX_BATCHES];
     uint32_t *inst_u = (uint32_t *)inst;
-    float clips[MAX_CLIPS][4] = {{-1e9f, -1e9f, 1e9f, 1e9f}};
-    int top = 0;
-    uint32_t count = 0;
-    for (int64_t i = 0; cmds && i + DRAW_CMD_STRIDE <= n; i += DRAW_CMD_STRIDE) {
-      int64_t op = cmds[i];
-      float x = (float)(cmds[i + 1] / Q64), y = (float)(cmds[i + 2] / Q64);
-      float w = (float)(cmds[i + 3] / Q64), hh = (float)(cmds[i + 4] / Q64);
-      if (op == CMD_RECT || op == CMD_BORDER) {
-        if (count >= MAX_RECTS) continue;
-        uint32_t d = count * RECT_FLOATS;
-        uint32_t color = (uint32_t)cmds[i + (op == CMD_RECT ? 6 : 7)];
-        inst[d] = x; inst[d + 1] = y; inst[d + 2] = w; inst[d + 3] = hh;
-        for (int k = 0; k < 4; k++) inst[d + 4 + k] = clips[top][k];
-        inst[d + 8] = (float)(cmds[i + 5] / Q64);
-        inst[d + 9] = op == CMD_RECT ? 0.0f : (float)(cmds[i + 6] / Q64);
-        inst_u[d + 10] = op == CMD_RECT ? color : (color & 0xffffff00u);
-        inst_u[d + 11] = op == CMD_RECT ? 0 : color;
-        count++;
-      } else if (op == CMD_CLIP_PUSH && top + 1 < MAX_CLIPS) {
-        const float *c = clips[top];
-        float nc[4] = {fmaxf(c[0], x), fmaxf(c[1], y), fminf(c[2], x + w), fminf(c[3], y + hh)};
-        top++;
-        for (int k = 0; k < 4; k++) clips[top][k] = nc[k];
-      } else if (op == CMD_CLIP_POP && top > 0) {
-        top--;
+    uint32_t *ginst_u = (uint32_t *)ginst;
+    uint32_t count = 0, gcount = 0, nb = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      float clips[MAX_CLIPS][4] = {{-1e9f, -1e9f, 1e9f, 1e9f}};
+      int top = 0, restart = 0;
+      count = gcount = nb = 0;
+#define BATCH(isglyph, cnt, firstv)                                                       \
+  do {                                                                                    \
+    if (nb && batches[nb - 1].glyph == (isglyph)) batches[nb - 1].count++;                \
+    else if (nb < MAX_BATCHES) { batches[nb].glyph = (isglyph); batches[nb].first = (firstv); batches[nb].count = 1; nb++; } \
+  } while (0)
+      for (int64_t i = 0; cmds && i + DRAW_CMD_STRIDE <= n && !restart; i += DRAW_CMD_STRIDE) {
+        int64_t op = cmds[i];
+        float x = (float)(cmds[i + 1] / Q64), y = (float)(cmds[i + 2] / Q64);
+        float w = (float)(cmds[i + 3] / Q64), hh = (float)(cmds[i + 4] / Q64);
+        if (op == CMD_RECT || op == CMD_BORDER) {
+          if (count >= MAX_RECTS) continue;
+          uint32_t d = count * RECT_FLOATS;
+          uint32_t color = (uint32_t)cmds[i + (op == CMD_RECT ? 6 : 7)];
+          inst[d] = x; inst[d + 1] = y; inst[d + 2] = w; inst[d + 3] = hh;
+          for (int k = 0; k < 4; k++) inst[d + 4 + k] = clips[top][k];
+          inst[d + 8] = (float)(cmds[i + 5] / Q64);
+          inst[d + 9] = op == CMD_RECT ? 0.0f : (float)(cmds[i + 6] / Q64);
+          inst_u[d + 10] = op == CMD_RECT ? color : (color & 0xffffff00u);
+          inst_u[d + 11] = op == CMD_RECT ? 0 : color;
+          BATCH(0, 1, count);
+          count++;
+        } else if (op == CMD_TEXT) {
+          double pt = cmds[i + 5] / Q64;
+          uint32_t color = (uint32_t)cmds[i + 6];
+          NSString *str = utf8_string(text, text_len, cmds[i + 7], cmds[i + 8]);
+          CTFontRef f = make_font(pt);
+          double line_h = pt * LINE_HEIGHT;
+          double asc = CTFontGetAscent(f), desc = CTFontGetDescent(f);
+          NSArray<NSString *> *lines = wrap_lines(f, str, w);
+          for (NSUInteger li = 0; li < lines.count && !restart; li++) {
+            NSString *line = lines[li];
+            if (line.length == 0) continue;
+            CTLineRef ln = make_line(f, line);
+            double baseline = y + li * line_h + (line_h - (asc + desc)) / 2 + asc;
+            double base_px = round(baseline * sc);
+            CFArrayRef runs = CTLineGetGlyphRuns(ln);
+            for (CFIndex ri = 0; ri < CFArrayGetCount(runs) && !restart; ri++) {
+              CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, ri);
+              CFIndex gn = CTRunGetGlyphCount(run);
+              CGGlyph gl[gn];
+              CGPoint ps[gn];
+              CTRunGetGlyphs(run, CFRangeMake(0, 0), gl);
+              CTRunGetPositions(run, CFRangeMake(0, 0), ps);
+              CTFontRef rf = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
+              for (CFIndex gi = 0; gi < gn; gi++) {
+                GlyphEntry *e = glyph_get(t, rf, gl[gi]);
+                if (!e) {
+                  glyph_atlas_reset(t);
+                  if (attempt == 0) { restart = 1; break; }
+                  e = glyph_get(t, rf, gl[gi]);
+                  if (!e) continue;
+                }
+                if (e->empty || gcount >= MAX_GLYPHS) continue;
+                double pen_px = round((x + ps[gi].x) * sc);
+                uint32_t d = gcount * GLYPH_FLOATS;
+                ginst[d] = (float)(pen_px / sc) + e->x_off;
+                ginst[d + 1] = (float)(base_px / sc) + e->y_off;
+                ginst[d + 2] = e->w; ginst[d + 3] = e->h;
+                ginst[d + 4] = e->u0; ginst[d + 5] = e->v0; ginst[d + 6] = e->u1; ginst[d + 7] = e->v1;
+                for (int k = 0; k < 4; k++) ginst[d + 8 + k] = clips[top][k];
+                ginst_u[d + 12] = color;
+                BATCH(1, 1, gcount);
+                gcount++;
+              }
+            }
+            CFRelease(ln);
+          }
+          CFRelease(f);
+        } else if (op == CMD_CLIP_PUSH && top + 1 < MAX_CLIPS) {
+          const float *c = clips[top];
+          float nc[4] = {fmaxf(c[0], x), fmaxf(c[1], y), fminf(c[2], x + w), fminf(c[3], y + hh)};
+          top++;
+          for (int k = 0; k < 4; k++) clips[top][k] = nc[k];
+        } else if (op == CMD_CLIP_POP && top > 0) {
+          top--;
+        }
       }
+#undef BATCH
+      if (!restart) break;
     }
     float globals[4] = {(float)(t->config.width / sc), (float)(t->config.height / sc), (float)sc, 0};
     wgpuQueueWriteBuffer(t->queue, t->globals, 0, globals, sizeof globals);
     if (count) wgpuQueueWriteBuffer(t->queue, t->rects, 0, inst, count * RECT_FLOATS * 4);
+    if (gcount) wgpuQueueWriteBuffer(t->queue, t->glyph_buf, 0, ginst, gcount * GLYPH_FLOATS * 4);
 
     WGPUTextureView v = wgpuTextureCreateView(st.texture, NULL);
     WGPUCommandEncoder ce = wgpuDeviceCreateCommandEncoder(t->device, NULL);
@@ -388,18 +701,22 @@ int64_t tn_frame_draw(int64_t h, const int64_t *cmds, int64_t n, double r, doubl
                                         .clearValue = {r, g, b, 1.0}};
     WGPURenderPassDescriptor rd = {.colorAttachmentCount = 1, .colorAttachments = &ca};
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(ce, &rd);
-    if (count) {
-      wgpuRenderPassEncoderSetPipeline(rp, t->rect_pipe);
-      wgpuRenderPassEncoderSetBindGroup(rp, 0, t->rect_bind, 0, NULL);
-      wgpuRenderPassEncoderDraw(rp, 6, count, 0, 0);
+    for (uint32_t k = 0; k < nb; k++) {
+      wgpuRenderPassEncoderSetPipeline(rp, batches[k].glyph ? t->glyph_pipe : t->rect_pipe);
+      wgpuRenderPassEncoderSetBindGroup(rp, 0, batches[k].glyph ? t->glyph_bind : t->rect_bind, 0, NULL);
+      wgpuRenderPassEncoderDraw(rp, 6, batches[k].count, 0, batches[k].first);
     }
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
     int probing = t->probe_x >= 0 && t->probe_x < t->config.width && t->probe_y >= 0 && t->probe_y < t->config.height;
     if (probing) {
+      uint32_t pw = (uint32_t)fmin((double)t->probe_w, (double)t->config.width - t->probe_x);
+      uint32_t ph = (uint32_t)fmin((double)t->probe_h, (double)t->config.height - t->probe_y);
+      t->probe_w = pw;
+      t->probe_h = ph;
       WGPUTexelCopyTextureInfo src = {.texture = st.texture, .origin = {(uint32_t)t->probe_x, (uint32_t)t->probe_y, 0}};
-      WGPUTexelCopyBufferInfo dst = {.layout = {.bytesPerRow = 256, .rowsPerImage = 1}, .buffer = t->probe_buf};
-      WGPUExtent3D one = {1, 1, 1};
+      WGPUTexelCopyBufferInfo dst = {.layout = {.bytesPerRow = 256, .rowsPerImage = ph}, .buffer = t->probe_buf};
+      WGPUExtent3D one = {pw, ph, 1};
       wgpuCommandEncoderCopyTextureToBuffer(ce, &src, &dst, &one);
     }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(ce, NULL);
@@ -417,6 +734,13 @@ int64_t tn_frame_draw(int64_t h, const int64_t *cmds, int64_t n, double r, doubl
 void tn_window_close(int64_t h) {
   TN *t = (TN *)(intptr_t)h;
   @autoreleasepool {
+    glyph_atlas_reset(t);
+    free(t->glyph_table);
+    wgpuBindGroupRelease(t->glyph_bind);
+    wgpuSamplerRelease(t->atlas_sampler);
+    wgpuTextureRelease(t->atlas_tex);
+    wgpuBufferRelease(t->glyph_buf);
+    wgpuRenderPipelineRelease(t->glyph_pipe);
     wgpuBufferRelease(t->probe_buf);
     wgpuBindGroupRelease(t->rect_bind);
     wgpuBufferRelease(t->rects);

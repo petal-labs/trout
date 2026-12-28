@@ -26,6 +26,11 @@ fn main() -> i64 ! FFI {
     match native::open(640, 480) {
         None => 1,
         Some(w) => {
+            pool p = StackPool::fixed(4096)
+            let text = match Bytes::try_alloc(mut p, 8, 0) {
+                Ok(b) => b,
+                Err(_) => return 4,
+            }
             // op, x, y, w, h, radius, fill rgba, then padding words (Q64 coordinates).
             let cmds: Slice[i64] = [1, 640, 640, 6400, 6400, 0, 4278190335, 0, 0, 0, 0, 0]
             let s = native::scale_percent(w) / 100
@@ -35,7 +40,7 @@ fn main() -> i64 ! FFI {
             let mut fatal = 0
             while i < 5000 && shown < 1 {
                 let _ = native::pump(w)
-                let r = native::frame_draw(w, cmds, 1, 0.0, 0.0, 1.0)
+                let r = native::frame_draw(w, cmds, 1, text, 0.0, 0.0, 1.0)
                 if r == native::FRAME_PRESENTED { shown = shown + 1 }
                 if r == native::FRAME_FATAL { fatal = 100 }
                 i = i + 1
@@ -45,7 +50,7 @@ fn main() -> i64 ! FFI {
             let mut j = 0
             while j < 5000 && native::probe_value(w) == 0 - 1 {
                 let _ = native::pump(w)
-                let _ = native::frame_draw(w, cmds, 1, 0.0, 0.0, 1.0)
+                let _ = native::frame_draw(w, cmds, 1, text, 0.0, 0.0, 1.0)
                 j = j + 1
             }
             let outside = native::probe_value(w)
@@ -198,7 +203,7 @@ fn main() -> i64 ! FFI {
     let mut eng = engine::new_engine(vw, vh, frame::Q64)
     if todo::build(app, mut header, cols, mut a) != 0 { return 5 }
     eng.mark_rebuild()
-    let (err, _k) = eng.step(16, mut header, mut cols)
+    let (err, _rounds) = native::drive_frame(w, mut header, mut cols)
     if err != test_host::ERR_OK { return 6 }
     let btn = first_button(a, header.node_count)
     if btn < 0 { return 7 }
@@ -210,7 +215,7 @@ fn main() -> i64 ! FFI {
     let mut i = 0
     while i < 5000 && shown < 1 {
         let _ = native::pump(w)
-        if native::frame_draw(w, cols.draw_cmds, header.draw_cmd_count, 0.0, 0.0, 0.0) == native::FRAME_PRESENTED { shown = 1 }
+        if native::frame_draw(w, cols.draw_cmds, header.draw_cmd_count, cols.text_bytes, 0.0, 0.0, 0.0) == native::FRAME_PRESENTED { shown = 1 }
         i = i + 1
     }
     if shown < 1 { return 2 }
@@ -242,16 +247,112 @@ fn real_mouse_and_key_events_drive_the_todo_app() {
     assert_eq!(code, Some(0), "{stderr}");
 }
 
-/// The native host and the web host must render rects from the same WGSL text.
+/// Lays the todo app out with Core Text metrics and draws it: the measured text sizes must be
+/// positive, wrap taller when narrowed, and the framebuffer must show glyph pixels where the
+/// first text command was placed (and none in an empty corner).
+/// Exit 0 on success; otherwise the stage that failed.
+const TEXT_MAIN: &str = r#"use native
+use ui::frame
+use ui::test_host
+use ui::todo
+use ui::a11y
+
+fn first_text_cmd(cols: frame::FrameCols, count: i64) -> i64 {
+    let mut i = 0
+    while i < count {
+        if cols.draw_cmds[i * frame::DRAW_CMD_STRIDE] == frame::CMD_TEXT { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn present(w: native::Window, cols: frame::FrameCols, header: frame::FrameHeader) -> bool ! FFI {
+    let mut i = 0
+    while i < 5000 {
+        let _ = native::pump(w)
+        if native::frame_draw(w, cols.draw_cmds, header.draw_cmd_count, cols.text_bytes, 0.0, 0.0, 0.0) == native::FRAME_PRESENTED { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn main() -> i64 ! FFI {
+    let w = match native::open(640, 480) {
+        Some(x) => x,
+        None => return 1,
+    }
+    pool p = StackPool::fixed(262144)
+    let mut cols = match test_host::alloc_frame_cols(mut p, 128, 512, 8192) {
+        Ok(c) => c,
+        Err(_) => return 4,
+    }
+    let mut a = match a11y::alloc_a11y_cols(mut p, 128, 4096) {
+        Ok(x) => x,
+        Err(_) => return 4,
+    }
+    let text = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
+    todo::app_init(mut app, text)
+    let mut header = frame::new_header(640 * frame::Q64, 480 * frame::Q64)
+    if todo::build(app, mut header, cols, mut a) != 0 { return 5 }
+    let (err, _rounds) = native::drive_frame(w, mut header, mut cols)
+    if err != test_host::ERR_OK { return 6 }
+    let t = first_text_cmd(cols, header.draw_cmd_count)
+    if t < 0 { return 7 }
+    let base = t * frame::DRAW_CMD_STRIDE
+    let font = cols.draw_cmds[base + 5]
+    let off = cols.draw_cmds[base + 7]
+    let len = cols.draw_cmds[base + 8]
+    let (tw, th) = native::measure_text(w, cols.text_bytes, off, len, font, 0)
+    if tw <= 0 || th <= 0 { return 8 }
+    if th * 4 < font * 5 { return 9 }
+    let (nw, nh) = native::measure_text(w, cols.text_bytes, off, len, font, tw / 2)
+    if nw > tw || nh < th { return 10 }
+
+    let s = native::scale_percent(w) / 100
+    let x = cols.draw_cmds[base + 1] / frame::Q64
+    let y = cols.draw_cmds[base + 2] / frame::Q64
+    native::probe_region(w, x * s, y * s, 60, 20)
+    let mut tries = 0
+    while tries < 200 && native::probe_changed(w) < 0 {
+        if !present(w, cols, header) { return 2 }
+        tries = tries + 1
+    }
+    if native::probe_changed(w) <= 0 { return 11 }
+    native::probe_region(w, 630 * s, 470 * s, 8, 8)
+    tries = 0
+    while tries < 200 && native::probe_changed(w) < 0 {
+        if !present(w, cols, header) { return 2 }
+        tries = tries + 1
+    }
+    let empty = native::probe_changed(w)
+    native::close(w)
+    if empty != 0 { return 12 }
+    0
+}
+"#;
+
 #[test]
-fn rect_shader_matches_the_web_host_literal() {
+fn core_text_measures_and_draws_the_todo_app() {
+    let Some((code, stderr)) = run_demo("text", TEXT_MAIN) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// The native host and the web host must render rects and glyphs from the same WGSL text.
+#[test]
+fn shaders_match_the_web_host_literals() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
-    let shared = std::fs::read_to_string(root.join("trout-ui/shaders/rect.wgsl")).unwrap();
     let mjs = std::fs::read_to_string(root.join("trout-ui-web/web/webgpu.mjs")).unwrap();
-    let start = mjs
-        .find("const RECT_WGSL = /* wgsl */ `")
-        .expect("RECT_WGSL literal")
-        + "const RECT_WGSL = /* wgsl */ `".len();
-    let end = start + mjs[start..].find("`;").expect("end of RECT_WGSL");
-    assert_eq!(shared, &mjs[start..end]);
+    for (file, literal) in [("rect.wgsl", "RECT_WGSL"), ("glyph.wgsl", "GLYPH_WGSL")] {
+        let shared = std::fs::read_to_string(root.join("trout-ui/shaders").join(file)).unwrap();
+        let open = format!("const {literal} = /* wgsl */ `");
+        let start = mjs.find(&open).expect("WGSL literal") + open.len();
+        let end = start + mjs[start..].find("`;").expect("end of WGSL literal");
+        assert_eq!(shared, &mjs[start..end], "{file}");
+    }
 }

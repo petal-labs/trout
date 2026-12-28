@@ -16,6 +16,9 @@ mkdir -p "$out"
 ( cd "$src/../../trout-ui/shaders" && xxd -i rect.wgsl ) \
   | sed -e 's/unsigned char rect_wgsl\[\]/static const unsigned char rect_wgsl[]/' \
         -e 's/unsigned int rect_wgsl_len/static const unsigned int rect_wgsl_len/' > "$out/rect_wgsl.h"
+( cd "$src/../../trout-ui/shaders" && xxd -i glyph.wgsl ) \
+  | sed -e 's/unsigned char glyph_wgsl\[\]/static const unsigned char glyph_wgsl[]/' \
+        -e 's/unsigned int glyph_wgsl_len/static const unsigned int glyph_wgsl_len/' > "$out/glyph_wgsl.h"
 clang -arch arm64 -fobjc-arc -O2 -I"$wgpu/include" -I"$out" -c "$src/tn.m" -o "$out/tn.o"
 libtool -static -o "$out/libtrout_ui_native.a" "$out/tn.o" "$wgpu/lib/libwgpu_native.a"
 shasum -a 256 "$out/libtrout_ui_native.a" | cut -d' ' -f1 > "$out/libtrout_ui_native.a.sha256"

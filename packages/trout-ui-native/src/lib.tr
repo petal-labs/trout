@@ -2,15 +2,24 @@
 // come from the flat C ABI in `native/tn.m`, which wraps AppKit and wgpu-native.
 use ui::a11y
 
+use ui::draw
+
 use ui::engine
 
 use ui::frame
+
+use ui::layout
+
+use ui::test_host
 
 trusted extern "C" {
     fn tn_window_open(width: i64, height: i64) -> i64 ! FFI
     fn tn_window_pump(h: i64) -> i64 ! FFI
     fn tn_window_metric(h: i64, which: i64) -> i64 ! FFI
-    fn tn_frame_draw(h: i64, cmds: Slice[i64], n: i64, r: f64, g: f64, b: f64) -> i64 ! FFI
+    fn tn_frame_draw(h: i64, cmds: Slice[i64], n: i64, text: Bytes, r: f64, g: f64, b: f64) -> i64 ! FFI
+    fn tn_text_measure(h: i64, buf: Bytes, off: i64, len: i64, font_q64: i64, max_w_q64: i64, which: i64) -> i64 ! FFI
+    fn tn_probe_region(h: i64, x: i64, y: i64, w: i64, hh: i64) ! FFI
+    fn tn_probe_changed(h: i64) -> i64 ! FFI
     fn tn_probe_pixel(h: i64, x: i64, y: i64) ! FFI
     fn tn_probe_value(h: i64) -> i64 ! FFI
     fn tn_event_next(h: i64) -> i64 ! FFI
@@ -71,17 +80,76 @@ pub fn scale_percent(w: Window) -> i64 ! FFI {
 }
 
 // Paints one frame from the first `cmd_count` commands of the canonical 12-word draw list
-// (`cols.draw_cmds`, as `ui::draw` emits it)
-// over a clear colour. Rects and borders draw with the shared SDF shader; text is not drawn
-// yet. A lost or outdated surface is reconfigured and reported as `FRAME_SURFACE_LOST`; the
-// caller redraws on the next pump.
-pub fn frame_draw(w: Window, cmds: Slice[i64], cmd_count: i64, r: f64, g: f64, b: f64) -> i64 ! FFI {
-    tn_frame_draw(w.handle, cmds, cmd_count *% frame::DRAW_CMD_STRIDE, r, g, b)
+// (`cols.draw_cmds`, as `ui::draw` emits it) over a clear colour. `text` is the buffer the text
+// commands index (`cols.text_bytes`). Rects, borders, clips and text (Core Text glyphs from an
+// atlas) draw; images do not yet. A lost or outdated surface is reconfigured and reported as
+// `FRAME_SURFACE_LOST`; the caller redraws on the next pump.
+pub fn frame_draw(w: Window, cmds: Slice[i64], cmd_count: i64, text: Bytes, r: f64, g: f64, b: f64) -> i64 ! FFI {
+    tn_frame_draw(w.handle, cmds, cmd_count *% frame::DRAW_CMD_STRIDE, text, r, g, b)
+}
+
+// Core Text size of a text run at `font_q64` points, wrapped to `max_w_q64` (<= 0 for no wrap):
+// (width, height) in Q64 logical pixels.
+pub fn measure_text(w: Window, text: Bytes, off: i64, len: i64, font_q64: i64, max_w_q64: i64) -> (i64, i64) ! FFI {
+    (tn_text_measure(w.handle, text, off, len, font_q64, max_w_q64, 0), tn_text_measure(w.handle, text, off, len, font_q64, max_w_q64, 1))
+}
+
+// Answers the layout engine's pending text-measurement requests with Core Text.
+pub fn fulfill_text_runs(w: Window, header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 ! FFI {
+    let runs = cols.text_runs
+    let mut tw = cols.text_w
+    let mut th = cols.text_h
+    let mut filled: i64 = 0
+    for r in 0..header.text_run_count {
+        let base = r *% frame::TEXT_RUN_STRIDE
+        if base >= 0 && runs.len >= frame::TEXT_RUN_STRIDE && base <= runs.len -% frame::TEXT_RUN_STRIDE {
+            let node = runs[base]
+            let (mw, mh) = measure_text(w, cols.text_bytes, runs[base +% 1], runs[base +% 2], runs[base +% 3], runs[base +% 4])
+            if node >= 0 && node < tw.len && node < th.len {
+                tw[node] = mw
+                th[node] = mh
+                filled = filled +% 1
+            }
+        }
+    }
+    filled
+}
+
+// Runs layout with Core Text metrics (the NeedsText rounds), then emits the draw list: the
+// native counterpart of `test_host::drive_frame`. Returns `(err, rounds)`; `err` is a
+// `test_host::ERR_*` code.
+pub fn drive_frame(w: Window, mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> (i64, i64) ! FFI {
+    let mut rounds: i64 = 0
+    let mut status = layout::run_layout(mut header, mut cols)
+    while status == frame::STEP_NEEDS_TEXT && rounds < 3 {
+        let _ = fulfill_text_runs(w, header, mut cols)
+        rounds = rounds +% 1
+        status = layout::run_layout(mut header, mut cols)
+    }
+    if status == frame::STEP_ABI_MISMATCH {
+        return (test_host::ERR_ABI_MISMATCH, rounds)
+    }
+    if status == frame::STEP_NEEDS_TEXT {
+        return (test_host::ERR_NEEDS_TEXT_LOOP, rounds)
+    }
+    let _ = draw::run_draw(mut header, mut cols)
+    header.frame_no = header.frame_no +% 1
+    (test_host::validate_invariants(header), rounds)
 }
 
 // The next presented frame captures the framebuffer pixel at (x, y), in physical pixels.
 pub fn probe_pixel(w: Window, x: i64, y: i64) ! FFI {
     tn_probe_pixel(w.handle, x, y)
+}
+
+// Like `probe_pixel` for a `w` x `h` physical-pixel region (at most 64 x 64).
+pub fn probe_region(w: Window, x: i64, y: i64, pw: i64, ph: i64) ! FFI {
+    tn_probe_region(w.handle, x, y, pw, ph)
+}
+
+// How many pixels of the probed region differ from its top-left pixel, or -1 before capture.
+pub fn probe_changed(w: Window) -> i64 ! FFI {
+    tn_probe_changed(w.handle)
 }
 
 // The captured pixel as 0xRRGGBBAA, or -1 before any frame captured one.

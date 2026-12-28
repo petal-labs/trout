@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `trout-ui-native` renders text with Core Text: a shelf-packed glyph atlas uploaded to a wgpu texture, the shared `packages/trout-ui/shaders/glyph.wgsl` (identical to the web host literal), and `native::measure_text` / `native::drive_frame` so layout uses real font metrics (greedy word wrap, line height `pt * 1.25`). `native::frame_draw` now takes the frame's text bytes, and `native::probe_region` / `native::probe_changed` read back pixel regions. Gated native tests cover measurement, wrapping and glyph pixels.
+
 - The todo demo app moved out of `packages/trout-ui/src/web.tr` into the importable `ui::todo` module (`App`, `TodoMsg`, `update`, `build`, `activate`); `web.tr` is now only thin Wasm exports. The native host's interactive test runs the shared app.
 - `trout-ui-native` queues input from the window (`native::next_event`: pointer, key, typed character, resize, close) and routes it with `native::dispatch` into the `ui::engine` hit-testing and focus logic. `frame_draw` now takes the draw-command count. A gated test posts real AppKit mouse and key events and checks they activate buttons.
 - `trout-ui-native` draws the canonical 12-word draw list (`native::frame_draw`, rects, borders and clips) through the same rect SDF WGSL as the web host, now shared as `packages/trout-ui/shaders/rect.wgsl` and embedded by `native/build.sh`. A pixel probe (`probe_pixel`/`probe_value`) reads back the framebuffer; text, images and input are not yet drawn.
