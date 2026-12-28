@@ -195,7 +195,7 @@ fn main() -> i64 ! FFI {
         Ok(b) => b,
         Err(_) => return 4,
     }
-    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, scroll_y: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
     todo::app_init(mut app, text)
     let vw = 640 * frame::Q64
     let vh = 480 * frame::Q64
@@ -294,7 +294,7 @@ fn main() -> i64 ! FFI {
         Ok(b) => b,
         Err(_) => return 4,
     }
-    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, scroll_y: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
     todo::app_init(mut app, text)
     let mut header = frame::new_header(640 * frame::Q64, 480 * frame::Q64)
     if todo::build(app, mut header, cols, mut a) != 0 { return 5 }
@@ -338,6 +338,99 @@ fn main() -> i64 ! FFI {
 #[test]
 fn core_text_measures_and_draws_the_todo_app() {
     let Some((code, stderr)) = run_demo("text", TEXT_MAIN) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// Runs the event-driven `native::run_todo` loop against real AppKit events posted up front:
+/// eight clicks on "Add Task" in a short window grow the list past its viewport, a scroll-wheel event over the
+/// list scrolls it (the loop must re-layout between events to know the list overflowed), and a
+/// queued close ends the loop. Exit 0 on success; otherwise the stage that failed.
+const RUN_MAIN: &str = r#"use native
+use ui::a11y
+use ui::frame
+use ui::test_host
+use ui::todo
+
+fn first_button(a: a11y::A11yCols, n: i64) -> i64 {
+    let mut i = 0
+    while i < n {
+        if a.role[i] == a11y::ROLE_BUTTON { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn first_scroll(cols: frame::FrameCols, n: i64) -> i64 {
+    let mut i = 0
+    while i < n {
+        if cols.kind[i] == frame::KIND_SCROLL { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn main() -> i64 ! FFI {
+    let w = match native::open(640, 200) {
+        Some(x) => x,
+        None => return 1,
+    }
+    pool p = StackPool::fixed(262144)
+    let mut cols = match test_host::alloc_frame_cols(mut p, 256, 1024, 16384) {
+        Ok(c) => c,
+        Err(_) => return 4,
+    }
+    let mut a = match a11y::alloc_a11y_cols(mut p, 256, 8192) {
+        Ok(x) => x,
+        Err(_) => return 4,
+    }
+    let text = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, scroll_y: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
+    todo::app_init(mut app, text)
+    let mut header = frame::new_header(640 * frame::Q64, 200 * frame::Q64)
+    if todo::build(app, mut header, cols, mut a) != 0 { return 5 }
+    let (err, _rounds) = native::drive_frame(w, mut header, mut cols)
+    if err != test_host::ERR_OK { return 6 }
+    let btn = first_button(a, header.node_count)
+    let list = first_scroll(cols, header.node_count)
+    if btn < 0 || list < 0 { return 7 }
+    let r = test_host::rect_of(cols, btn)
+    let lr = test_host::rect_of(cols, list)
+
+    // The surface reports occluded frames while the window settles; wait for a real one.
+    let mut shown = 0
+    let mut i = 0
+    while i < 5000 && shown < 1 {
+        let _ = native::pump(w)
+        if native::frame_draw(w, cols.draw_cmds, header.draw_cmd_count, cols.text_bytes, 0.0, 0.0, 0.0) == native::FRAME_PRESENTED { shown = 1 }
+        i = i + 1
+    }
+    if shown < 1 { return 2 }
+
+    let mut k = 0
+    while k < 8 {
+        native::post_mouse(w, native::POINTER_MOVE, r.x + r.w / 2, r.y + r.h / 2)
+        native::post_mouse(w, native::POINTER_DOWN, r.x + r.w / 2, r.y + r.h / 2)
+        native::post_mouse(w, native::POINTER_UP, r.x + r.w / 2, r.y + r.h / 2)
+        k = k + 1
+    }
+    native::post_scroll(w, lr.x + lr.w / 2, lr.y + lr.h / 2, 0, 0 - 120)
+    native::post_close(w)
+    let frames = native::run_todo(w, mut app, mut cols, mut a)
+    if frames < 0 { return 10 }
+    if app.count < 6 { return 12 }
+    if app.scroll_y <= 0 { return 13 }
+    0
+}
+"#;
+
+#[test]
+fn event_driven_loop_handles_clicks_and_wheel_scrolling() {
+    let Some((code, stderr)) = run_demo("run", RUN_MAIN) else {
         return;
     };
     assert_eq!(code, Some(0), "{stderr}");

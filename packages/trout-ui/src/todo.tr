@@ -4,6 +4,8 @@ use a11y
 
 use edit
 
+use engine
+
 use frame
 
 use view
@@ -31,6 +33,7 @@ pub struct App {
     pub active_mask: i64,
     pub done_mask: i64,
     pub filter: i64,
+    pub scroll_y: i64,
     pub caret: i64,
     pub anchor: i64,
     pub comp_start: i64,
@@ -175,7 +178,7 @@ pub fn draw_app(app: App, mut v: view::View[TodoMsg]) {
     let _ = v.button("done", "Done", done_opts, SetFilter(FILTER_DONE))
     let _ = v.button("clear_done", "Clear Done", normal, ClearDone)
     v.end(bar)
-    let list = v.scroll("list", frame::default_opts().with_fill().with_scroll(0, 0).with_pad(frame::pt(6)).with_gap(frame::pt(6)).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
+    let list = v.scroll("list", frame::default_opts().with_fill().with_scroll(0, app.scroll_y).with_pad(frame::pt(6)).with_gap(frame::pt(6)).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
     let del_btn = frame::default_opts().with_w(frame::pt(72)).with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(8), frame::pt(4), frame::pt(8)).with_bg(0xb62324ff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0xff7b72ff, frame::pt(4))
     for i in 0..MAX_TODOS {
         if bit_is_set(app.active_mask, i) {
@@ -204,6 +207,25 @@ pub fn app_init(mut app: App, text: Bytes) {
     app.active_mask = 7
     app.done_mask = 1
     app.filter = FILTER_ALL
+    app.scroll_y = 0
+}
+
+// Scrolls the list by `dy_q64` (clamped to its content) after a wheel event over scroll node
+// `node`. Returns true when the offset changed and the tree needs a rebuild.
+pub fn scroll(mut app: App, header: frame::FrameHeader, cols: frame::FrameCols, node: i64, dy_q64: i64) -> bool {
+    let max = engine::scroll_max_y(header, cols, node, app.scroll_y)
+    let mut y = app.scroll_y +% dy_q64
+    if y > max {
+        y = max
+    }
+    if y < 0 {
+        y = 0
+    }
+    if y == app.scroll_y {
+        return false
+    }
+    app.scroll_y = y
+    true
 }
 
 // Stores the host-reported edit state. The host has already written the UTF-8

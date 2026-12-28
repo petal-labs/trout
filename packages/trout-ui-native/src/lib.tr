@@ -12,9 +12,12 @@ use ui::layout
 
 use ui::test_host
 
+use ui::todo
+
 trusted extern "C" {
     fn tn_window_open(width: i64, height: i64) -> i64 ! FFI
     fn tn_window_pump(h: i64) -> i64 ! FFI
+    fn tn_window_wait(h: i64, timeout_ms: i64) -> i64 ! FFI
     fn tn_window_metric(h: i64, which: i64) -> i64 ! FFI
     fn tn_frame_draw(h: i64, cmds: Slice[i64], n: i64, text: Bytes, r: f64, g: f64, b: f64) -> i64 ! FFI
     fn tn_text_measure(h: i64, buf: Bytes, off: i64, len: i64, font_q64: i64, max_w_q64: i64, which: i64) -> i64 ! FFI
@@ -25,6 +28,8 @@ trusted extern "C" {
     fn tn_event_next(h: i64) -> i64 ! FFI
     fn tn_event_word(h: i64, i: i64) -> i64 ! FFI
     fn tn_test_post_mouse(h: i64, phase: i64, x_q64: i64, y_q64: i64) ! FFI
+    fn tn_test_post_scroll(h: i64, x_q64: i64, y_q64: i64, dx: i64, dy: i64) ! FFI
+    fn tn_test_post_close(h: i64) ! FFI
     fn tn_test_post_key(h: i64, key_code: i64, shift: i64, cp: i64) ! FFI
     fn tn_window_close(h: i64) ! FFI
 }
@@ -63,6 +68,12 @@ pub fn open(width: i64, height: i64) -> Option[Window] ! FFI {
 // Drains pending OS events; `false` once the user closed the window.
 pub fn pump(w: Window) -> bool ! FFI {
     tn_window_pump(w.handle) == 1
+}
+
+// Sleeps until an OS event arrives or `timeout_ms` passes (negative: no timeout), then queues
+// everything pending like `pump`. Returns false once the window is closed.
+pub fn wait_events(w: Window, timeout_ms: i64) -> bool ! FFI {
+    tn_window_wait(w.handle, timeout_ms) == 1
 }
 
 // Framebuffer size in physical pixels.
@@ -164,6 +175,7 @@ pub fn probe_value(w: Window) -> i64 ! FFI {
 //   EV_CHAR:    a = UTF-16 code unit typed
 //   EV_RESIZE:  a = width, b = height, c = scale (Q64); also sent once when the window opens
 //   EV_CLOSE:   the window was closed
+//   EV_WHEEL:   a = x, b = y (pointer), c = dx, d = dy: Q64 deltas to add to a scroll offset
 pub const EV_NONE: i64 = 0
 
 pub const EV_POINTER: i64 = 1
@@ -175,6 +187,8 @@ pub const EV_CHAR: i64 = 3
 pub const EV_RESIZE: i64 = 4
 
 pub const EV_CLOSE: i64 = 5
+
+pub const EV_WHEEL: i64 = 6
 
 // Same values as `ui::frame::POINTER_MOVE/DOWN/UP`.
 pub const POINTER_MOVE: i64 = 1
@@ -188,20 +202,31 @@ pub struct Event {
     pub a: i64,
     pub b: i64,
     pub c: i64,
+    pub d: i64,
 }
 
 // Pops the next queued input event; `kind == EV_NONE` when the queue is empty. `pump` fills it.
 pub fn next_event(w: Window) -> Event ! FFI {
     let kind = tn_event_next(w.handle)
     if kind == EV_NONE {
-        return Event { kind: EV_NONE, a: 0, b: 0, c: 0 }
+        return Event { kind: EV_NONE, a: 0, b: 0, c: 0, d: 0 }
     }
-    Event { kind: kind, a: tn_event_word(w.handle, 1), b: tn_event_word(w.handle, 2), c: tn_event_word(w.handle, 3) }
+    Event { kind: kind, a: tn_event_word(w.handle, 1), b: tn_event_word(w.handle, 2), c: tn_event_word(w.handle, 3), d: tn_event_word(w.handle, 4) }
 }
 
 // Test hook: posts a real AppKit mouse event at logical Q64 coordinates.
 pub fn post_mouse(w: Window, phase: i64, x_q64: i64, y_q64: i64) ! FFI {
     tn_test_post_mouse(w.handle, phase, x_q64, y_q64)
+}
+
+// Test hook: posts a real AppKit scroll-wheel event (pixel deltas) at logical Q64 coordinates.
+pub fn post_scroll(w: Window, x_q64: i64, y_q64: i64, dx: i64, dy: i64) ! FFI {
+    tn_test_post_scroll(w.handle, x_q64, y_q64, dx, dy)
+}
+
+// Test hook: queues a window close behind the events already posted.
+pub fn post_close(w: Window) ! FFI {
+    tn_test_post_close(w.handle)
 }
 
 // Test hook: posts a real AppKit key-down event (`cp` is the typed character, or 0).
@@ -222,6 +247,8 @@ pub struct Dispatch {
     pub quit: bool,
     pub activated_node: i64,
     pub ch: i64,
+    pub scroll_node: i64,
+    pub scroll_dy: i64,
 }
 
 // Routes one input event into the engine: pointer and key events go through hit testing and
@@ -229,22 +256,115 @@ pub struct Dispatch {
 // applies the activated node's message.
 pub fn dispatch(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, ev: Event) -> Dispatch {
     if ev.kind == EV_CLOSE {
-        return Dispatch { quit: true, activated_node: frame::NO_NODE, ch: 0 }
+        return Dispatch { quit: true, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
     }
     if ev.kind == EV_RESIZE {
         let _ = eng.handle_resize(ev.a, ev.b, ev.c)
-        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0 }
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
     }
     if ev.kind == EV_CHAR {
-        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: ev.a }
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: ev.a, scroll_node: frame::NO_NODE, scroll_dy: 0 }
     }
     if ev.kind == EV_KEY && ev.a != engine::KEY_NONE {
         let r = eng.handle_key(header, cols, a, ev.a, ev.b != 0)
-        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0 }
+        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+    }
+    if ev.kind == EV_WHEEL {
+        let node = engine::scroll_target(header, cols, ev.a, ev.b)
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: node, scroll_dy: ev.d }
     }
     if ev.kind == EV_POINTER {
         let r = eng.handle_pointer(header, cols, a, ev.a, ev.b, ev.c)
-        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0 }
+        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
     }
-    Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0 }
+    Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+}
+
+// Rebuilds, relays out and/or repaints as the engine's pending work requires, using Core Text
+// metrics. Returns a `test_host::ERR_*` code.
+fn refresh(w: Window, mut app: todo::App, mut eng: engine::Engine, mut header: frame::FrameHeader, mut cols: frame::FrameCols, mut a: a11y::A11yCols) -> i64 ! FFI {
+    let kind = eng.pending_kind
+    if kind == frame::FRAME_IDLE {
+        return test_host::ERR_OK
+    }
+    header.viewport_w_q64 = eng.viewport_w_q64
+    header.viewport_h_q64 = eng.viewport_h_q64
+    header.scale_q64 = eng.scale_q64
+    eng.pending_kind = frame::FRAME_IDLE
+    if kind == frame::FRAME_PAINT {
+        let _ = draw::run_draw(mut header, mut cols)
+        header.frame_no = header.frame_no +% 1
+        return test_host::validate_invariants(header)
+    }
+    if kind >= frame::FRAME_REBUILD {
+        if todo::build(app, mut header, cols, mut a) != 0 {
+            return test_host::ERR_NEEDS_TEXT_LOOP
+        }
+        eng.sync_focus_after_rebuild(header, cols, a)
+    }
+    let (err, _rounds) = drive_frame(w, mut header, mut cols)
+    err
+}
+
+// The event-driven host loop for the shared todo app: sleeps in `wait_events` until the OS
+// delivers input (or 16 ms while a frame still has to be presented), routes each event
+// through the engine, applies activations and wheel scrolling to `app`, and redraws only when
+// something changed. Returns the number of frames presented once the window closes, or -1
+// when layout failed.
+pub fn run_todo(w: Window, mut app: todo::App, mut cols: frame::FrameCols, mut a: a11y::A11yCols) -> i64 ! FFI {
+    let scale_q64 = scale_percent(w) *% frame::Q64 / 100
+    let vw = width_px(w) *% frame::Q64 *% 100 / scale_percent(w)
+    let vh = height_px(w) *% frame::Q64 *% 100 / scale_percent(w)
+    let mut header = frame::new_header(vw, vh)
+    let mut eng = engine::new_engine(vw, vh, scale_q64)
+    eng.mark_rebuild()
+    let mut presented: i64 = 0
+    let mut undrawn = true
+    let mut open = true
+    while open {
+        let timeout = if undrawn || eng.pending_kind > frame::FRAME_IDLE {
+            16
+        } else {
+            0 - 1
+        }
+        let alive = wait_events(w, timeout)
+        let mut ev = next_event(w)
+        while ev.kind != EV_NONE {
+            let d = dispatch(mut eng, header, cols, a, ev)
+            if d.quit {
+                open = false
+            }
+            let mut changed = false
+            if d.activated_node != frame::NO_NODE && todo::activate(mut app, mut header, cols, a, d.activated_node) == 1 {
+                changed = true
+            }
+            if d.scroll_node != frame::NO_NODE && todo::scroll(mut app, header, cols, d.scroll_node, d.scroll_dy) {
+                changed = true
+            }
+            if changed {
+                eng.mark_rebuild()
+            }
+            // Later events in the same batch (a click right after a scroll) must hit the new layout.
+            if refresh(w, mut app, mut eng, mut header, mut cols, mut a) != test_host::ERR_OK {
+                return 0 - 1
+            }
+            undrawn = true
+            ev = next_event(w)
+        }
+        if !alive {
+            open = false
+        }
+        if open {
+            if refresh(w, mut app, mut eng, mut header, mut cols, mut a) != test_host::ERR_OK {
+                return 0 - 1
+            }
+            if undrawn {
+                if frame_draw(w, cols.draw_cmds, header.draw_cmd_count, cols.text_bytes, 0.0, 0.0, 0.0) == FRAME_PRESENTED {
+                    presented = presented +% 1
+                    undrawn = false
+                }
+            }
+        }
+    }
+    presented
 }

@@ -77,7 +77,7 @@ export const ENGINE_FIELDS = [
 ];
 
 export const APP_FIELDS = [
-  "count", "active_mask", "done_mask", "filter",
+  "count", "active_mask", "done_mask", "filter", "scroll_y",
   "caret", "anchor", "comp_start", "comp_end", "text",
 ];
 export const TEXT_CAP = 256;

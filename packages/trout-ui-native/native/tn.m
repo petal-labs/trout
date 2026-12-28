@@ -20,6 +20,8 @@
 @end
 
 #define EVENT_CAP 256
+#define TEST_CLOSE_SUBTYPE 0x7c1
+#define TEST_SCROLL_SUBTYPE 0x7c2
 
 typedef struct {
   NSWindow *window;
@@ -44,9 +46,9 @@ typedef struct {
   uint32_t glyph_count, atlas_x, atlas_y, atlas_row_h;
   WGPUBuffer probe_buf;
   int64_t probe_x, probe_y, probe_value, probe_w, probe_h, probe_changed;
-  int64_t events[EVENT_CAP][4];
+  int64_t events[EVENT_CAP][5];
   uint32_t ev_head, ev_tail;
-  int64_t cur[4];
+  int64_t cur[5];
   int64_t last_w_q64, last_h_q64, last_scale_q64;
   int close_sent;
 } TN;
@@ -437,14 +439,16 @@ int64_t tn_window_open(int64_t width, int64_t height) {
 
 // Input events are queued as four words: kind, a, b, c. Coordinates are logical pixels in
 // Q64 fixed point with the origin at the top-left of the content area.
-enum { EV_POINTER = 1, EV_KEY = 2, EV_CHAR = 3, EV_RESIZE = 4, EV_CLOSE = 5 };
+enum { EV_POINTER = 1, EV_KEY = 2, EV_CHAR = 3, EV_RESIZE = 4, EV_CLOSE = 5, EV_WHEEL = 6 };
 enum { PTR_MOVE = 1, PTR_DOWN = 2, PTR_UP = 3 };
 
-static void push_event(TN *t, int64_t kind, int64_t a, int64_t b, int64_t c) {
+static void push_event5(TN *t, int64_t kind, int64_t a, int64_t b, int64_t c, int64_t d) {
   if (t->ev_head - t->ev_tail >= EVENT_CAP) return;
   int64_t *e = t->events[t->ev_head++ % EVENT_CAP];
-  e[0] = kind; e[1] = a; e[2] = b; e[3] = c;
+  e[0] = kind; e[1] = a; e[2] = b; e[3] = c; e[4] = d;
 }
+
+static void push_event(TN *t, int64_t kind, int64_t a, int64_t b, int64_t c) { push_event5(t, kind, a, b, c, 0); }
 
 // macOS virtual key code to the engine's key codes (0 when unmapped).
 static int64_t engine_key(unsigned short code) {
@@ -469,8 +473,23 @@ static void queue_pointer(TN *t, NSEvent *e, int64_t phase) {
   push_event(t, EV_POINTER, (int64_t)llround(p.x * Q64), (int64_t)llround((sz.height - p.y) * Q64), phase);
 }
 
+// EV_WHEEL: a, b = pointer position; c, d = scroll offset deltas (Q64 logical pixels): the
+// amount to add to a container's scroll offset, so it already follows the user's natural
+// scrolling setting. Line-based wheels (no precise deltas) scroll ten points per line.
+static void queue_wheel_at(TN *t, NSEvent *e, int64_t x_q64, int64_t y_q64) {
+  double k = e.hasPreciseScrollingDeltas ? 1.0 : 10.0;
+  push_event5(t, EV_WHEEL, x_q64, y_q64,
+              (int64_t)llround(-e.scrollingDeltaX * k * Q64), (int64_t)llround(-e.scrollingDeltaY * k * Q64));
+}
+
+static void queue_wheel(TN *t, NSEvent *e) {
+  NSPoint p = e.locationInWindow;
+  queue_wheel_at(t, e, (int64_t)llround(p.x * Q64), (int64_t)llround((content_size(t).height - p.y) * Q64));
+}
+
 static void queue_event(TN *t, NSEvent *e) {
   switch (e.type) {
+  case NSEventTypeScrollWheel: queue_wheel(t, e); break;
   case NSEventTypeLeftMouseDown: queue_pointer(t, e, PTR_DOWN); break;
   case NSEventTypeLeftMouseUp: queue_pointer(t, e, PTR_UP); break;
   case NSEventTypeMouseMoved:
@@ -488,17 +507,42 @@ static void queue_event(TN *t, NSEvent *e) {
   }
 }
 
-// Drains pending OS events into the input queue. Returns 1 while the window is open, 0 once
-// it closed.
-int64_t tn_window_pump(int64_t h) {
+// Test hook: asks the event loop to close the window once it reaches this point in the queue.
+void tn_test_post_close(int64_t h) {
+  (void)h;
+  NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                  timestamp:0 windowNumber:0 context:nil subtype:TEST_CLOSE_SUBTYPE data1:0 data2:0];
+  [NSApp postEvent:e atStart:NO];
+}
+
+// Drains pending OS events into the input queue. Waits up to `timeout_ms` for the first one
+// (0 = poll, negative = until an event arrives), so a host loop can sleep instead of
+// spinning. Returns 1 while the window is open, 0 once it closed.
+int64_t tn_window_wait(int64_t h, int64_t timeout_ms) {
   TN *t = (TN *)(intptr_t)h;
   @autoreleasepool {
     t->window.acceptsMouseMovedEvents = YES;
+    NSDate *until = timeout_ms < 0 ? [NSDate distantFuture]
+                    : timeout_ms == 0 ? nil : [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
     NSEvent *e;
     while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                   untilDate:nil
+                                   untilDate:until
                                       inMode:NSDefaultRunLoopMode
                                      dequeue:YES])) {
+      until = nil;
+      if (e.type == NSEventTypeApplicationDefined && e.subtype == TEST_SCROLL_SUBTYPE) {
+        int32_t dx = (int32_t)(uint32_t)((uint64_t)e.data2 & 0xffffffffu), dy = (int32_t)(uint32_t)((uint64_t)e.data2 >> 32);
+        CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
+        CGEventSetIntegerValueField(cg, kCGScrollWheelEventIsContinuous, 1);
+        NSEvent *se = [NSEvent eventWithCGEvent:cg];
+        CFRelease(cg);
+        queue_wheel_at(t, se, (int64_t)((uint64_t)e.data1 & 0xffffffffu), (int64_t)((uint64_t)e.data1 >> 32));
+        continue;
+      }
+      if (e.type == NSEventTypeApplicationDefined && e.subtype == TEST_CLOSE_SUBTYPE) {
+        [t->window close];
+        continue;
+      }
       if (e.window == t->window) queue_event(t, e);
       // Key presses are ours; forwarding them would only beep.
       if (e.type != NSEventTypeKeyDown) [NSApp sendEvent:e];
@@ -515,17 +559,19 @@ int64_t tn_window_pump(int64_t h) {
   return t->delegate.closed ? 0 : 1;
 }
 
+int64_t tn_window_pump(int64_t h) { return tn_window_wait(h, 0); }
+
 // Pops the next event and returns its kind (0 when the queue is empty); read its words with
 // `tn_event_word`.
 int64_t tn_event_next(int64_t h) {
   TN *t = (TN *)(intptr_t)h;
   if (t->ev_head == t->ev_tail) return 0;
   int64_t *e = t->events[t->ev_tail++ % EVENT_CAP];
-  for (int i = 0; i < 4; i++) t->cur[i] = e[i];
+  for (int i = 0; i < 5; i++) t->cur[i] = e[i];
   return t->cur[0];
 }
 
-int64_t tn_event_word(int64_t h, int64_t i) { return ((TN *)(intptr_t)h)->cur[i & 3]; }
+int64_t tn_event_word(int64_t h, int64_t i) { return ((TN *)(intptr_t)h)->cur[i % 5]; }
 
 // Test hooks: post real NSEvents through AppKit so they take the same path as user input.
 // `x`/`y` are logical Q64 coordinates from the top-left of the content area.
@@ -537,6 +583,20 @@ void tn_test_post_mouse(int64_t h, int64_t phase, int64_t x_q64, int64_t y_q64) 
   NSEvent *e = [NSEvent mouseEventWithType:type location:p modifierFlags:0 timestamp:0
                               windowNumber:t->window.windowNumber context:nil
                                eventNumber:0 clickCount:1 pressure:1.0];
+  [NSApp postEvent:e atStart:NO];
+}
+
+// Test hook: queues a scroll at a logical Q64 point, in order with the other posted events.
+// A synthetic window-less scroll NSEvent never reaches the window, so the position and pixel
+// deltas travel in an application-defined event; the handler builds the scroll NSEvent from a
+// CGEvent (continuous, as a trackpad reports) and decodes it through `queue_wheel_at`, the same
+// code real wheel events take.
+void tn_test_post_scroll(int64_t h, int64_t x_q64, int64_t y_q64, int64_t dx, int64_t dy) {
+  (void)h;
+  NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                  timestamp:0 windowNumber:0 context:nil subtype:TEST_SCROLL_SUBTYPE
+                                      data1:(NSInteger)(((uint64_t)(uint32_t)x_q64) | ((uint64_t)(uint32_t)y_q64 << 32))
+                                      data2:(NSInteger)(((uint64_t)(uint32_t)(int32_t)dx) | ((uint64_t)(uint32_t)(int32_t)dy << 32))];
   [NSApp postEvent:e atStart:NO];
 }
 
