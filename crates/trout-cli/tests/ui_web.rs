@@ -5,7 +5,7 @@ use std::process::Command;
 use trout_check::TargetProfile;
 use trout_llvm::NativeScratch;
 
-const WASM_SOURCES: [&str; 10] = [
+const WASM_SOURCES: [&str; 11] = [
     "frame",
     "layout",
     "draw",
@@ -15,6 +15,7 @@ const WASM_SOURCES: [&str; 10] = [
     "test_host",
     "engine",
     "core_step",
+    "todo",
     "web",
 ];
 

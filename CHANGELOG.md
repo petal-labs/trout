@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- The todo demo app moved out of `packages/trout-ui/src/web.tr` into the importable `ui::todo` module (`App`, `TodoMsg`, `update`, `build`, `activate`); `web.tr` is now only thin Wasm exports. The native host's interactive test runs the shared app.
 - `trout-ui-native` queues input from the window (`native::next_event`: pointer, key, typed character, resize, close) and routes it with `native::dispatch` into the `ui::engine` hit-testing and focus logic. `frame_draw` now takes the draw-command count. A gated test posts real AppKit mouse and key events and checks they activate buttons.
 - `trout-ui-native` draws the canonical 12-word draw list (`native::frame_draw`, rects, borders and clips) through the same rect SDF WGSL as the web host, now shared as `packages/trout-ui/shaders/rect.wgsl` and embedded by `native/build.sh`. A pixel probe (`probe_pixel`/`probe_value`) reads back the framebuffer; text, images and input are not yet drawn.
 - Added `packages/trout-ui-native`, the first slice of the macOS native host: an AppKit window with a wgpu-native Metal surface (HiDPI scale factor, surface-lost reconfigure, occlusion status) behind a flat scalar C ABI (`native/tn.m`). `native/build.sh` merges the shim with a pinned wgpu-native archive into one `libtrout_ui_native.a`, linked through `[ffi.native.aarch64-apple-darwin]`. Rendering, shared WGSL, IME and dialogs are not wired up yet (#200).

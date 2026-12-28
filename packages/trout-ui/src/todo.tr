@@ -1,0 +1,278 @@
+// The shared todo demo app: state, messages, update and view. The Wasm host (`web`), the
+// terminal host and the native host all run this one app so they stay in step.
+use a11y
+
+use edit
+
+use frame
+
+use view
+
+pub const FILTER_ALL: i64 = 0
+
+const FILTER_ACTIVE: i64 = 1
+
+const FILTER_DONE: i64 = 2
+
+pub const MAX_TODOS: i64 = 8
+
+pub enum TodoMsg {
+    Add,
+    Toggle(i64),
+    Delete(i64),
+    SetFilter(i64),
+    ClearDone,
+    FocusNote,
+}
+
+// Todo state plus the note field's text-edit state (host-persisted).
+pub struct App {
+    pub count: i64,
+    pub active_mask: i64,
+    pub done_mask: i64,
+    pub filter: i64,
+    pub caret: i64,
+    pub anchor: i64,
+    pub comp_start: i64,
+    pub comp_end: i64,
+    pub text: Bytes,
+}
+
+fn bit_is_set(mask: i64, idx: i64) -> bool {
+    if idx < 0 || idx >= 30 {
+        return false
+    }
+    ((mask >> idx) & 1) != 0
+}
+
+fn bit_set(mask: i64, idx: i64) -> i64 {
+    if idx < 0 || idx >= 30 {
+        return mask
+    }
+    mask | (1 << idx)
+}
+
+fn bit_clear(mask: i64, idx: i64) -> i64 {
+    if idx < 0 || idx >= 30 {
+        return mask
+    }
+    mask & (~(1 << idx))
+}
+
+fn task_label(idx: i64) -> Str {
+    if idx == 0 {
+        "Write spec"
+    } else if idx == 1 {
+        "Run verifier"
+    } else if idx == 2 {
+        "Check UI lint"
+    } else if idx == 3 {
+        "Ship Phase 3"
+    } else if idx == 4 {
+        "Add keyboard nav"
+    } else if idx == 5 {
+        "Verify 0 fps idle"
+    } else if idx == 6 {
+        "Review snapshots"
+    } else {
+        "Follow-up task"
+    }
+}
+
+fn item_key(idx: i64) -> Str {
+    if idx == 0 {
+        "item_0"
+    } else if idx == 1 {
+        "item_1"
+    } else if idx == 2 {
+        "item_2"
+    } else if idx == 3 {
+        "item_3"
+    } else if idx == 4 {
+        "item_4"
+    } else if idx == 5 {
+        "item_5"
+    } else if idx == 6 {
+        "item_6"
+    } else {
+        "item_7"
+    }
+}
+
+fn remaining(app: App) -> i64 {
+    let mut n: i64 = 0
+    for i in 0..MAX_TODOS {
+        if bit_is_set(app.active_mask, i) && !bit_is_set(app.done_mask, i) {
+            n = n +% 1
+        }
+    }
+    n
+}
+
+pub fn update(mut app: App, m: TodoMsg) {
+    match m {
+        Add => {
+            if app.count < MAX_TODOS {
+                app.active_mask = bit_set(app.active_mask, app.count)
+                app.done_mask = bit_clear(app.done_mask, app.count)
+                app.count = app.count +% 1
+            }
+        },
+        Toggle(idx) => {
+            if bit_is_set(app.active_mask, idx) {
+                app.done_mask = app.done_mask ^ (1 << idx)
+            }
+        },
+        Delete(idx) => {
+            app.active_mask = bit_clear(app.active_mask, idx)
+            app.done_mask = bit_clear(app.done_mask, idx)
+        },
+        SetFilter(f) => {
+            app.filter = f
+        },
+        FocusNote => {
+        },
+        ClearDone => {
+            for i in 0..MAX_TODOS {
+                if bit_is_set(app.done_mask, i) {
+                    app.active_mask = bit_clear(app.active_mask, i)
+                    app.done_mask = bit_clear(app.done_mask, i)
+                }
+            }
+        },
+    }
+}
+
+pub fn draw_app(app: App, mut v: view::View[TodoMsg]) {
+    let root = v.col("root", frame::default_opts().with_fill().with_bg(0x0d1117ff).with_pad(frame::pt(12)).with_gap(frame::pt(10)).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
+    let hdr = v.row("header", frame::default_opts().with_fill_w().with_h(frame::pt(36)).with_pad(frame::pt(4)).with_gap(frame::pt(10)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
+    let _ = v.text("title", "Trout Todo", frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+    let _ = v.text_i64("remaining", remaining(app), frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+    let primary = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x1f6febff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0x79c0ffff, frame::pt(4))
+    let _ = v.button("add", "Add Task", primary, Add)
+    v.end(hdr)
+    let note_opts = frame::default_opts().with_fill_w().with_h(frame::pt(32)).with_pad_edges(frame::pt(6), frame::pt(10), frame::pt(6), frame::pt(10)).with_bg(0x0d1117ff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4))
+    let _ = v.text_field("note", app.text, note_opts, FocusNote)
+    let bar = v.row("filters", frame::default_opts().with_fill_w().with_h(frame::pt(36)).with_pad(frame::pt(4)).with_gap(frame::pt(8)).with_align(frame::ALIGN_START, frame::ALIGN_CENTER))
+    let normal = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x21262dff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4))
+    let all_opts = if app.filter == FILTER_ALL {
+        primary
+    } else {
+        normal
+    }
+    let act_opts = if app.filter == FILTER_ACTIVE {
+        primary
+    } else {
+        normal
+    }
+    let done_opts = if app.filter == FILTER_DONE {
+        primary
+    } else {
+        normal
+    }
+    let _ = v.button("all", "All", all_opts, SetFilter(FILTER_ALL))
+    let _ = v.button("active", "Active", act_opts, SetFilter(FILTER_ACTIVE))
+    let _ = v.button("done", "Done", done_opts, SetFilter(FILTER_DONE))
+    let _ = v.button("clear_done", "Clear Done", normal, ClearDone)
+    v.end(bar)
+    let list = v.scroll("list", frame::default_opts().with_fill().with_scroll(0, 0).with_pad(frame::pt(6)).with_gap(frame::pt(6)).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4)))
+    let del_btn = frame::default_opts().with_w(frame::pt(72)).with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(8), frame::pt(4), frame::pt(8)).with_bg(0xb62324ff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0xff7b72ff, frame::pt(4))
+    for i in 0..MAX_TODOS {
+        if bit_is_set(app.active_mask, i) {
+            let is_done = bit_is_set(app.done_mask, i)
+            let show = app.filter == FILTER_ALL || (app.filter == FILTER_ACTIVE && !is_done) || (app.filter == FILTER_DONE && is_done)
+            if show {
+                let row = v.row(item_key(i), frame::default_opts().with_fill_w().with_h(frame::pt(32)).with_gap(frame::pt(8)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER))
+                let chk = frame::default_opts().with_fill_w().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(8), frame::pt(4), frame::pt(8)).with_bg(0x21262dff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4)).with_checked(is_done)
+                let _ = v.checkbox("toggle", task_label(i), chk, Toggle(i))
+                let _ = v.button("delete", "Delete", del_btn, Delete(i))
+                v.end(row)
+            }
+        }
+    }
+    v.end(list)
+    v.end(root)
+}
+
+pub fn app_init(mut app: App, text: Bytes) {
+    app.text = text
+    app.caret = 0
+    app.anchor = 0
+    app.comp_start = edit::NO_COMPOSITION
+    app.comp_end = edit::NO_COMPOSITION
+    app.count = 3
+    app.active_mask = 7
+    app.done_mask = 1
+    app.filter = FILTER_ALL
+}
+
+// Stores the host-reported edit state. The host has already written the UTF-8
+// bytes into its buffer and set `app.text`'s slice length to the used byte
+// count; offsets are snapped to character boundaries and a composition range
+// is kept only while it is non-empty. Returns the text byte length.
+pub fn text_set(mut app: App, caret: i64, anchor: i64, comp_start: i64, comp_end: i64) -> i64 {
+    let t = app.text
+    let len = t.len
+    app.caret = edit::snap_boundary(t, len, caret)
+    app.anchor = edit::snap_boundary(t, len, anchor)
+    app.comp_start = edit::snap_comp_start(t, len, comp_start, comp_end)
+    app.comp_end = edit::snap_comp_end(t, len, comp_start, comp_end)
+    len
+}
+
+// Rebuilds the node tree into the host columns. The host then drives
+// `ui_layout` (looping on NeedsText) and `ui_draw`.
+pub fn build(app: App, mut header: frame::FrameHeader, cols: frame::FrameCols, mut a: a11y::A11yCols) -> i64 {
+    pool p = StackPool::fixed(32768)
+    let cap = cols.parent.len
+    let msgs = match p.try_alloc_slice[Option[TodoMsg]](cap, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let os = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let lcs = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let frame_no = header.frame_no
+    let mut v = view::new_view_with_a11y[TodoMsg](frame::new_header(header.viewport_w_q64, header.viewport_h_q64), cols, a, msgs, os, lcs)
+    draw_app(app, mut v)
+    header = v.finish()
+    header.frame_no = frame_no
+    a.meta_len = v.a11y.meta_len
+    a.overflow_meta = v.a11y.overflow_meta
+    a.unlabelled_node = v.a11y.unlabelled_node
+    a.unclosed_node = v.a11y.unclosed_node
+    0
+}
+
+// Applies the message bound to `node` (if any) to the app state.
+// Returns 1 when a message ran, 0 otherwise.
+pub fn activate(mut app: App, mut header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, node: i64) -> i64 {
+    pool p = StackPool::fixed(32768)
+    let cap = cols.parent.len
+    let msgs = match p.try_alloc_slice[Option[TodoMsg]](cap, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let os = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let lcs = match p.try_alloc_slice[i64](cap +% 2, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return -1,
+    }
+    let mut v = view::new_view_with_a11y[TodoMsg](frame::new_header(header.viewport_w_q64, header.viewport_h_q64), cols, a, msgs, os, lcs)
+    draw_app(app, mut v)
+    match v.message_at(node) {
+        Some(m) => {
+            update(mut app, m)
+            1
+        },
+        None => 0,
+    }
+}

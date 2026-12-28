@@ -26,7 +26,7 @@ for (const [file, name, fields] of [
   ["frame.tr", "FrameCols", COLUMN_FIELDS],
   ["a11y.tr", "A11yCols", A11Y_FIELDS],
   ["engine.tr", "Engine", ENGINE_FIELDS],
-  ["web.tr", "App", APP_FIELDS],
+  ["todo.tr", "App", APP_FIELDS],
 ]) {
   assert.deepEqual(fields, structFields(file, name), `${name} field order drifted`);
 }

@@ -137,72 +137,14 @@ fn window_presents_frames_through_pinned_archive() {
 
 /// Runs the todo app in a real window. Real AppKit mouse and key events are posted and must
 /// travel pump -> event queue -> `native::dispatch` -> engine -> app message:
-/// a click on the first button and then Tab + Enter (focus moves to the first control) each
-/// activate its `Add` message. Exit 0 on success; otherwise the stage that failed.
+/// a click on "Add Task" and then Tab + Enter (focus moves to the first control) each add a
+/// todo, starting from 3 (the shared `ui::todo` app). Exit 0 on success; otherwise the stage that failed.
 const INTERACTIVE_MAIN: &str = r#"use native
 use ui::a11y
 use ui::engine
 use ui::frame
 use ui::test_host
-use ui::view
-
-enum Msg {
-    Add,
-}
-
-fn build(mut header: frame::FrameHeader, cols: frame::FrameCols, mut a: a11y::A11yCols) -> i64 {
-    pool p = StackPool::fixed(32768)
-    let cap = cols.parent.len
-    let msgs = match p.try_alloc_slice[Option[Msg]](cap, None) {
-        Ok(s) => s.freeze(),
-        Err(_) => return 0 - 1,
-    }
-    let os = match p.try_alloc_slice[i64](cap + 2, 0) {
-        Ok(s) => s.freeze(),
-        Err(_) => return 0 - 1,
-    }
-    let lcs = match p.try_alloc_slice[i64](cap + 2, 0) {
-        Ok(s) => s.freeze(),
-        Err(_) => return 0 - 1,
-    }
-    let mut v = view::new_view_with_a11y[Msg](frame::new_header(header.viewport_w_q64, header.viewport_h_q64), cols, a, msgs, os, lcs)
-    let root = v.col("root", frame::default_opts().with_fill().with_bg(0x0d1117ff).with_pad(frame::pt(12)).with_gap(frame::pt(10)))
-    let b = frame::default_opts().with_h(frame::pt(28)).with_pad(frame::pt(6)).with_bg(0x1f6febff).with_fg(0xffffffff, frame::pt(14))
-    let _ = v.button("add", "Add", b, Add)
-    let _ = v.button("again", "Again", b, Add)
-    v.end(root)
-    header = v.finish()
-    a.meta_len = v.a11y.meta_len
-    0
-}
-
-// 1 when the node's message is `Add`.
-fn activated(header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, node: i64) -> i64 {
-    pool p = StackPool::fixed(32768)
-    let cap = cols.parent.len
-    let msgs = match p.try_alloc_slice[Option[Msg]](cap, None) {
-        Ok(s) => s.freeze(),
-        Err(_) => return 0 - 1,
-    }
-    let os = match p.try_alloc_slice[i64](cap + 2, 0) {
-        Ok(s) => s.freeze(),
-        Err(_) => return 0 - 1,
-    }
-    let lcs = match p.try_alloc_slice[i64](cap + 2, 0) {
-        Ok(s) => s.freeze(),
-        Err(_) => return 0 - 1,
-    }
-    let mut v = view::new_view_with_a11y[Msg](frame::new_header(header.viewport_w_q64, header.viewport_h_q64), cols, a, msgs, os, lcs)
-    let root = v.col("root", frame::default_opts().with_fill().with_bg(0x0d1117ff).with_pad(frame::pt(12)).with_gap(frame::pt(10)))
-    let b = frame::default_opts().with_h(frame::pt(28)).with_pad(frame::pt(6)).with_bg(0x1f6febff).with_fg(0xffffffff, frame::pt(14))
-    let _ = v.button("add", "Add", b, Add)
-    let _ = v.button("again", "Again", b, Add)
-    v.end(root)
-    match v.message_at(node) {
-        Some(_) => 1,
-        None => 0,
-    }
-}
+use ui::todo
 
 fn first_button(a: a11y::A11yCols, n: i64) -> i64 {
     let mut i = 0
@@ -244,11 +186,17 @@ fn main() -> i64 ! FFI {
         Ok(x) => x,
         Err(_) => return 4,
     }
+    let text = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
+    todo::app_init(mut app, text)
     let vw = 640 * frame::Q64
     let vh = 480 * frame::Q64
     let mut header = frame::new_header(vw, vh)
     let mut eng = engine::new_engine(vw, vh, frame::Q64)
-    if build(mut header, cols, mut a) != 0 { return 5 }
+    if todo::build(app, mut header, cols, mut a) != 0 { return 5 }
     eng.mark_rebuild()
     let (err, _k) = eng.step(16, mut header, mut cols)
     if err != test_host::ERR_OK { return 6 }
@@ -272,14 +220,16 @@ fn main() -> i64 ! FFI {
     native::post_mouse(w, native::POINTER_UP, cx, cy)
     let node = settle(w, mut eng, header, cols, a)
     if node != btn { return 10 }
-    if activated(header, cols, a, node) != 1 { return 11 }
+    if todo::activate(mut app, mut header, cols, a, node) != 1 { return 11 }
+    if app.count != 4 { return 12 }
 
     native::post_key(w, 48, false, 0)
     native::post_key(w, 36, false, 0)
     let node2 = settle(w, mut eng, header, cols, a)
     if node2 == frame::NO_NODE { return 20 }
-    if activated(header, cols, a, node2) != 1 { return 21 }
+    if todo::activate(mut app, mut header, cols, a, node2) != 1 { return 21 }
     native::close(w)
+    if app.count < 4 { return 22 }
     0
 }
 "#;
