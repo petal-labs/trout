@@ -13,6 +13,7 @@ pub mod pool_table;
 pub mod pools;
 #[cfg(not(target_family = "wasm"))]
 mod reactor;
+pub mod release_hook;
 mod scheduler;
 mod services;
 mod shared_pool;

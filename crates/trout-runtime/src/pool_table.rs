@@ -1,5 +1,6 @@
 //! Metadata shared by native and interpreted typed pools. Payload words follow this table.
 //! Slots use a free list; a generation that reaches u32::MAX is never reused.
+use std::alloc::Layout;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 pub const HEADER: i64 = 6;
@@ -15,6 +16,15 @@ pub const LENGTH: i64 = 8;
 const LIVE: i64 = -2;
 const RETIRED: i64 = -3;
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+
+/// Layout of a mapping and its ownership header, including optional guard pages.
+pub fn mapping_layout(bytes: i64, header: Layout, guard: usize) -> Option<Layout> {
+    let inner = usize::try_from(bytes)
+        .ok()?
+        .checked_add(header.size())?
+        .checked_next_multiple_of(guard.max(1))?;
+    Layout::from_size_align(inner.checked_add(guard.checked_mul(2)?)?, header.align()).ok()
+}
 
 /// Header words: identity, capacity, live length, high-water mark, free head, retired count.
 pub fn apply(table: &mut [i64], op: i64, a: i64, b: i64) -> Option<i64> {

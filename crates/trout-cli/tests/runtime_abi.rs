@@ -118,3 +118,63 @@ int main(void) {
     }
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn concurrent_console_lines_do_not_interleave() {
+    let tmp = std::env::temp_dir().join(format!("trout_console_lines_{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let driver = tmp.join("lines.c");
+    let exe = tmp.join("lines");
+    fs::write(
+        &driver,
+        r#"
+#include <pthread.h>
+#include "trout_rt.h"
+static void *spin(void *text) {
+    for (int i = 0; i < 2000; i++) trout_rt_print_str((const char *)text);
+    return 0;
+}
+int main(void) {
+    pthread_t a, b;
+    pthread_create(&a, 0, spin, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    pthread_create(&b, 0, spin, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    pthread_join(a, 0);
+    pthread_join(b, 0);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let out = run_driver(&driver, &exe, None);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let (a, b) = ("A".repeat(40), "B".repeat(40));
+    assert_eq!(text.lines().count(), 4000);
+    assert!(text.lines().all(|l| l == a || l == b));
+    assert_eq!(text.lines().filter(|l| *l == a).count(), 2000);
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn long_console_lines_take_the_vectored_path() {
+    let tmp = std::env::temp_dir().join(format!("trout_console_long_{}", std::process::id()));
+    fs::create_dir(&tmp).unwrap();
+    let driver = tmp.join("long.c");
+    let exe = tmp.join("long");
+    let line = "x".repeat(100_000);
+    fs::write(
+        &driver,
+        format!(
+            "#include \"trout_rt.h\"\nint main(void) {{ trout_rt_print_str(\"{line}\"); trout_rt_print_str(\"{}\"); return 0; }}\n",
+            "y".repeat(511)
+        ),
+    )
+    .unwrap();
+    let out = run_driver(&driver, &exe, None);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("{line}\n{}\n", "y".repeat(511))
+    );
+    fs::remove_dir_all(tmp).unwrap();
+}

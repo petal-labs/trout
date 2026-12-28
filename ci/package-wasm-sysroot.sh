@@ -16,10 +16,10 @@ esac
 root=$(cd "$(dirname "$0")/.." && pwd)
 build_dir=${CARGO_TARGET_DIR:-"$root/target"}
 CARGO_ENCODED_RUSTFLAGS="-Cinstrument-coverage=off" cargo build \
-    --manifest-path "$root/Cargo.toml" --locked --release -p trout-rt-abi \
+    --manifest-path "$root/Cargo.toml" --locked --profile runtime -p trout-rt-abi \
     --target "$target" --target-dir "$build_dir"
 mkdir -p "$out/lib"
-cp "$build_dir/$target/release/libtrout_rt.a" "$out/lib/"
+cp "$build_dir/$target/runtime/libtrout_rt.a" "$out/lib/"
 if [[ $target == wasm32-wasip1 ]]; then
     wasi_lib=$(rustc --print target-libdir --target "$target")/self-contained
     mkdir -p "$out/sysroot"

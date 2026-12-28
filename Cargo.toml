@@ -36,3 +36,15 @@ codegen-units = 256
 
 [profile.release.package.trout-rt-abi]
 codegen-units = 256
+
+# The runtime archive is the only artifact built with `panic = "abort"`: its
+# unwinding tables and landing pads are dead weight in every linked program.
+[profile.runtime]
+inherits = "release"
+panic = "abort"
+
+[profile.runtime.package.trout-runtime]
+codegen-units = 256
+
+[profile.runtime.package.trout-rt-abi]
+codegen-units = 256

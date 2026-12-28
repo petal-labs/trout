@@ -1,6 +1,7 @@
 //! Bundle the matching host runtime for cargo run and cargo install. Cargo's staticlib
 //! artifact dependencies are unstable, so build this small path-only crate in OUT_DIR.
-use std::{env, path::PathBuf, process::Command};
+use sha2::{Digest, Sha256};
+use std::{env, fmt::Write as _, path::PathBuf, process::Command};
 
 fn main() {
     for path in [
@@ -43,7 +44,8 @@ fn main() {
             "../trout-rt-abi/Cargo.toml",
             "--locked",
             "--offline",
-            "--release",
+            "--profile",
+            "runtime",
             "--jobs",
             "1",
             "--target",
@@ -62,11 +64,20 @@ fn main() {
         .status()
         .expect("invoke Cargo for the native runtime");
     assert!(status.success(), "failed to build libtrout_rt.a");
-    let archive = dir.join(target).join("release/libtrout_rt.a");
+    let archive = dir.join(target).join("runtime/libtrout_rt.a");
     println!(
         "cargo:rustc-env=TROUT_RUNTIME_ARCHIVE={}",
         archive.display()
     );
+    // The content hash names the archive's cache directory, so link steps need not rehash ~50 MiB.
+    let bytes = std::fs::read(&archive).expect("read libtrout_rt.a");
+    let hex = Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut acc, b| {
+            let _ = write!(acc, "{b:02x}");
+            acc
+        });
+    println!("cargo:rustc-env=TROUT_RUNTIME_SHA256={hex}");
     let flags = std::fs::read_to_string(libs).expect("runtime native linker arguments");
     println!("cargo:rustc-env=TROUT_RUNTIME_LINK_LIBS={}", flags.trim());
 }

@@ -31,7 +31,7 @@ Reproducible performance, binary size, peak RSS, and compile-latency benchmarks 
 
 ```sh
 # 1. Build Trout in release mode
-cargo build --release --locked -p trout-cli -p trout-rt-abi
+cargo build --release --locked -p trout-cli && cargo build --profile runtime --locked -p trout-rt-abi
 
 # 2. Run all available toolchains (auto-discovers trout, rustc, and blood;
 #    skips Blood automatically if not installed)

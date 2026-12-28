@@ -22,9 +22,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --locked --release -p trout-rt-abi -p trout-cli
+  cargo build --locked --release -p trout-cli
+  cargo build --locked --profile runtime -p trout-rt-abi
   BIN_PATH="target/release/trout"
-  RT_PATH="target/release/libtrout_rt.a"
+  RT_PATH="target/runtime/libtrout_rt.a"
 else
   cargo build --locked -p trout-rt-abi -p trout-cli
   BIN_PATH="target/debug/trout"

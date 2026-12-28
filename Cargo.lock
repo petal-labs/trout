@@ -1485,6 +1485,7 @@ version = "0.2.0"
 dependencies = [
  "if-addrs",
  "rustls",
+ "sha2",
  "socket2",
  "trout-check",
  "trout-core",
