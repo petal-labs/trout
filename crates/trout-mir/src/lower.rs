@@ -328,12 +328,14 @@ struct WorkspaceIndex {
     next_closure_tag: usize,
     runtime_fns: BTreeMap<String, MirExternFn>,
     helper_fns: BTreeMap<String, MirFn>,
+    proven_indexes: crate::ProvenIndexes,
 }
 
 impl WorkspaceIndex {
     fn new(
         files: &[SourceFile],
         proven_symbols: &BTreeMap<String, bool>,
+        proven_indexes: &crate::ProvenIndexes,
         specialized_exports: &BTreeSet<String>,
         include_tests: bool,
     ) -> Self {
@@ -354,6 +356,7 @@ impl WorkspaceIndex {
             next_closure_tag: 0,
             runtime_fns: BTreeMap::new(),
             helper_fns: BTreeMap::new(),
+            proven_indexes: proven_indexes.clone(),
         };
 
         // Pass 1: collect structs, enums, consts, specs, and extern FFI declarations.
@@ -1026,10 +1029,17 @@ fn type_uses_unlowerable_runtime_type(te: &TypeExpr) -> bool {
 pub fn lower_general_functions(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
+    proven_indexes: &crate::ProvenIndexes,
     specialized_exports: &BTreeSet<String>,
     include_tests: bool,
 ) -> Result<(Vec<MirFn>, Vec<MirExternFn>), LowerError> {
-    let mut index = WorkspaceIndex::new(files, proven_symbols, specialized_exports, include_tests);
+    let mut index = WorkspaceIndex::new(
+        files,
+        proven_symbols,
+        proven_indexes,
+        specialized_exports,
+        include_tests,
+    );
     let mut out = Vec::new();
     let mut ambient = BTreeSet::new();
 
@@ -1116,6 +1126,8 @@ struct FnLowerer<'a> {
     subst: BTreeMap<String, ResolvedTy>,
     task: Option<scope::Child>,
     inline: Vec<scope::InlineReturn>,
+    /// Source spans of index expressions in this function whose bounds the verifier proved.
+    proven_indexes: BTreeSet<(usize, usize)>,
     ret_ty: ResolvedTy,
     ret_out_ptr: Option<String>,
     locals: BTreeMap<String, MirType>,
@@ -1846,7 +1858,7 @@ impl<'a> FnLowerer<'a> {
                 let LoweredVal::Scalar { op: idx_op, .. } = iv else {
                     return Err(err("slice index must be an integer"));
                 };
-                self.check_index(&ptr_local, &idx_op);
+                self.check_index(&ptr_local, &idx_op, target.span);
                 let data_ptr = self.fresh_local("sl_data", MirType::PtrI64);
                 self.emit(MirStmt::LoadPtr {
                     dst: data_ptr.clone(),
@@ -2545,7 +2557,7 @@ impl<'a> FnLowerer<'a> {
                 let LoweredVal::Scalar { op: idx_op, .. } = iv else {
                     return Err(err("slice index must be an integer"));
                 };
-                self.check_index(&ptr_local, &idx_op);
+                self.check_index(&ptr_local, &idx_op, expr.span);
                 let data_ptr = self.fresh_local("sl_ptr", MirType::PtrI64);
                 self.emit(MirStmt::LoadPtr {
                     dst: data_ptr.clone(),
@@ -6179,6 +6191,7 @@ fn synthesize_ffi_wrapper(
         regions: Regions::default(),
         task: None,
         inline: Vec::new(),
+        proven_indexes: BTreeSet::new(),
         loop_stack: Vec::new(),
     };
 
@@ -6264,6 +6277,11 @@ fn lower_single_fn(
     index: &mut WorkspaceIndex,
 ) -> Result<MirFn, LowerError> {
     let sig = &tmpl.decl.sig;
+    let elidable = index
+        .proven_indexes
+        .get(&tmpl.qname)
+        .cloned()
+        .unwrap_or_default();
     let ret_ty = match &sig.ret_type {
         Some(rt) => index.resolve_type(rt, subst)?,
         None => ResolvedTy::Unit,
@@ -6448,6 +6466,11 @@ fn lower_single_fn(
         regions: Regions::default(),
         task: None,
         inline: Vec::new(),
+        proven_indexes: if subst.is_empty() && closure_bindings.is_empty() {
+            elidable
+        } else {
+            BTreeSet::new()
+        },
         loop_stack: Vec::new(),
     };
 

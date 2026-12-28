@@ -34,6 +34,26 @@ pub struct VerificationReport {
 }
 
 impl VerificationReport {
+    /// Spans of index expressions whose in-bounds obligation is proven in every visit, for a
+    /// symbol that is proven overall. A symbol with any `unknown` or `refuted` obligation
+    /// yields none, so lowering keeps every runtime bounds check there.
+    pub fn proven_index_spans(&self) -> BTreeSet<(usize, usize)> {
+        let mut spans = BTreeSet::new();
+        if !self.overall.is_proven() {
+            return spans;
+        }
+        let indexed = |o: &&ObligationResult| o.kind == "index_bounds";
+        for o in self.obligations.iter().filter(indexed) {
+            spans.insert((o.span.start, o.span.end));
+        }
+        for o in self.obligations.iter().filter(indexed) {
+            if !o.status.is_proven() {
+                spans.remove(&(o.span.start, o.span.end));
+            }
+        }
+        spans
+    }
+
     /// Total number of verification obligations generated for this symbol.
     pub fn total_obligations(&self) -> usize {
         self.obligations.len()

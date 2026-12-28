@@ -1574,6 +1574,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
 
     let reports = verify_with_cache(&mut db);
     let mut proven = BTreeMap::new();
+    let mut proven_indexes = trout_mir::ProvenIndexes::new();
     for r in &reports {
         if !r.overall.is_proven() && !allow_unverified {
             eprintln!(
@@ -1584,9 +1585,19 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
         proven.insert(r.symbol.clone(), r.overall.is_proven());
+        let spans = r.proven_index_spans();
+        if !spans.is_empty() {
+            proven_indexes.insert(r.symbol.clone(), spans);
+        }
     }
 
-    let mir = match lower_to_mir("trout_module", &files, &proven) {
+    let mir = match trout_mir::lower_to_mir_with_proven_indexes(
+        "trout_module",
+        &files,
+        &proven,
+        &proven_indexes,
+        false,
+    ) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("MIR lowering error: {}", e.message);

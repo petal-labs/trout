@@ -25,7 +25,10 @@ impl FnLowerer<'_> {
             .unwrap_or(MirOperand::ConstI64(0))
     }
 
-    pub(super) fn check_index(&mut self, header: &str, idx: &MirOperand) {
+    pub(super) fn check_index(&mut self, header: &str, idx: &MirOperand, span: trout_syntax::Span) {
+        if self.proven_indexes.contains(&(span.start, span.end)) {
+            return;
+        }
         let len = self.fresh_local("bound", MirType::I64);
         self.emit(MirStmt::LoadI64 {
             dst: len.clone(),

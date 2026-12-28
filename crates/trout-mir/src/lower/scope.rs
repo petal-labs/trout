@@ -111,6 +111,8 @@ impl FnLowerer<'_> {
         let vars = self.frame_parameters(&decl.sig, &subst, args)?;
         let (dst, scalar, label) = self.frame_return(&decl.sig.name, &ret)?;
         let vars = std::mem::replace(&mut self.vars, vars);
+        // The inlined body belongs to another function, so its spans are not in this set.
+        let proven_indexes = std::mem::take(&mut self.proven_indexes);
         let subst = std::mem::replace(&mut self.subst, subst);
         let closures = std::mem::replace(&mut self.closures, closures);
         let loops = std::mem::take(&mut self.loop_stack);
@@ -122,6 +124,7 @@ impl FnLowerer<'_> {
             self.emit_return_val(result)?;
         }
         self.inline.pop();
+        self.proven_indexes = proven_indexes;
         self.vars = vars;
         self.subst = subst;
         self.closures = closures;

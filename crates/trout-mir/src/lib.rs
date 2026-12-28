@@ -528,7 +528,7 @@ pub fn lower_to_mir(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
 ) -> Result<MirModule, LowerError> {
-    lower_to_mir_internal(module_name, files, proven_symbols, false)
+    lower_to_mir_internal(module_name, files, proven_symbols, &BTreeMap::new(), false)
 }
 
 /// Lowers Trout source files into a `MirModule`, also including `@test` functions as
@@ -538,13 +538,36 @@ pub fn lower_to_mir_with_tests(
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
 ) -> Result<MirModule, LowerError> {
-    lower_to_mir_internal(module_name, files, proven_symbols, true)
+    lower_to_mir_internal(module_name, files, proven_symbols, &BTreeMap::new(), true)
+}
+
+/// Per function symbol, the `(start, end)` spans of index expressions whose in-bounds
+/// obligation the local verifier proved. Lowering omits the runtime bounds trap only for these.
+pub type ProvenIndexes = BTreeMap<String, std::collections::BTreeSet<(usize, usize)>>;
+
+/// Like [`lower_to_mir`] / [`lower_to_mir_with_tests`], additionally eliding trap 105 for
+/// indexing the verifier proved in bounds.
+pub fn lower_to_mir_with_proven_indexes(
+    module_name: impl Into<String>,
+    files: &[SourceFile],
+    proven_symbols: &BTreeMap<String, bool>,
+    proven_indexes: &ProvenIndexes,
+    include_tests: bool,
+) -> Result<MirModule, LowerError> {
+    lower_to_mir_internal(
+        module_name,
+        files,
+        proven_symbols,
+        proven_indexes,
+        include_tests,
+    )
 }
 
 fn lower_to_mir_internal(
     module_name: impl Into<String>,
     files: &[SourceFile],
     proven_symbols: &BTreeMap<String, bool>,
+    proven_indexes: &ProvenIndexes,
     include_tests: bool,
 ) -> Result<MirModule, LowerError> {
     let mut functions = Vec::new();
@@ -612,8 +635,13 @@ fn lower_to_mir_internal(
         }
     }
 
-    let (general_fns, extern_fns) =
-        lower::lower_general_functions(files, proven_symbols, &specialized_exports, include_tests)?;
+    let (general_fns, extern_fns) = lower::lower_general_functions(
+        files,
+        proven_symbols,
+        proven_indexes,
+        &specialized_exports,
+        include_tests,
+    )?;
     functions.extend(general_fns);
 
     Ok(MirModule {
