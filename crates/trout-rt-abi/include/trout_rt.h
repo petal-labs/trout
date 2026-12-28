@@ -11,11 +11,13 @@ void trout_rt_print_str(const char *terminated);
 void trout_rt_print_bytes(const uint8_t *data, int64_t length);
 double trout_rt_float(int64_t operation, double a, double b, double c);
 /* Buffers and vectored payloads live for one synchronous call. Output ranges must be disjoint and writable.
- * Host ops are split by subsystem. Each pair takes only its own subsystem's ops and returns -1 for an
- * op that belongs to another pair. trout_rt_input/trout_rt_output carry the core ops (decimal text,
- * stdio, env, clock, random, signals, scheduling and channels). A program links only the subsystems
- * whose pairs it calls, and each subsystem creates its state on its first op. Pool release reaches every
- * subsystem that has state, whichever pair created it. */
+ * Host ops are split by subsystem. Each pair takes only its own subsystem's ops. In a release build of
+ * the runtime, an op that belongs to another pair returns -1; a debug build of the runtime fails a
+ * debug assertion instead. trout_rt_input/trout_rt_output carry the core ops (decimal text, stdio,
+ * env, clock, random, signals, zeroize, the constant-time word compare ct_eq_word, scheduling and
+ * channels). A program links only the subsystems whose pairs it calls, and each subsystem creates
+ * its state on its first op. Pool release reaches every subsystem that has state, whichever pair
+ * created it. */
 int64_t trout_rt_input(int64_t op, const uint8_t *bytes, int64_t len, int64_t arg, const void *owner);
 int64_t trout_rt_output(int64_t op, uint8_t *bytes, int64_t len, int64_t arg);
 /* Files, directories, locks, temp files, memory maps and vectored file I/O. */

@@ -75,7 +75,7 @@ Target sysroot and runtime archive discovery follows deterministic precedence:
 
 ### 2.3 Runtime linking
 
-`libtrout_rt.a` exposes one input/output pair per runtime subsystem: core, files, network, TLS, compression, hashing, AEAD, signatures, subprocesses and threads (see `trout_rt.h`). A program calls only the pairs it uses, and each subsystem creates its state on its first operation. So the linker keeps only the subsystems a program calls. A file-only program links no TLS, compression or signature code. On macOS, ld64 still keeps about 450 KB of aws-lc in every program, because it loads any archive member that a loaded member names, even from dead code. That is tracked in #216.
+`libtrout_rt.a` exposes one input/output pair per runtime subsystem: core, files, network, TLS, compression, hashing, AEAD, signatures, subprocesses and threads (see `trout_rt.h`). A program calls only the pairs it uses, and each subsystem creates its state on its first operation. So the linker keeps only the subsystems a program calls. A file-only program links no TLS, compression or signature code. On macOS, ld64 still keeps about 450 KB of aws-lc in every program that calls a host-op pair, because it loads any archive member that a loaded member names, even from dead code. Programs that make no host call link none of it. That is tracked in #216.
 
 ## 3. WebAssembly targets
 
