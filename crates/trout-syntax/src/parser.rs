@@ -1134,6 +1134,8 @@ impl Parser {
         Ok(lhs)
     }
 
+    // `-` is deliberately absent: a line starting with `-` begins a new
+    // expression (unary negation), never a subtraction continuing the line above.
     fn is_newline_continuation_token(&self) -> bool {
         matches!(
             self.peek().kind,
@@ -1141,7 +1143,6 @@ impl Parser {
                 | TokenKind::AndAnd
                 | TokenKind::OrOr
                 | TokenKind::Plus
-                | TokenKind::Minus
                 | TokenKind::Star
                 | TokenKind::Slash
                 | TokenKind::EqEq
