@@ -19,9 +19,15 @@
 - (void)windowWillClose:(NSNotification *)n { self.closed = YES; }
 @end
 
+@interface TNView : NSView <NSTextInputClient>
+@property(nonatomic) void *tn;
+@end
+
 #define EVENT_CAP 256
 #define TEST_CLOSE_SUBTYPE 0x7c1
 #define TEST_SCROLL_SUBTYPE 0x7c2
+#define TEST_IME_SUBTYPE 0x7c3
+#define TEST_STR_SLOTS 16
 
 typedef struct {
   NSWindow *window;
@@ -51,6 +57,16 @@ typedef struct {
   int64_t cur[5];
   int64_t last_w_q64, last_h_q64, last_scale_q64;
   int close_sent;
+  // Single-line text input state (UTF-16 indices), driven by NSTextInputClient.
+  TNView *view;
+  NSMutableString *text;
+  NSInteger t_caret, t_anchor, m_loc, m_len;
+  int t_active;
+  int64_t t_cap;
+  double cr_x, cr_y, cr_w, cr_h;
+  int64_t t_state[4];
+  NSString *test_strs[TEST_STR_SLOTS];
+  uint32_t test_str_next;
 } TN;
 
 #define MAX_RECTS 8192
@@ -402,8 +418,13 @@ int64_t tn_window_open(int64_t width, int64_t height) {
     t->delegate = [TNDelegate new];
     t->window.delegate = t->delegate;
     t->layer = [CAMetalLayer layer];
-    [t->window.contentView setWantsLayer:YES];
-    [t->window.contentView setLayer:t->layer];
+    t->view = [[TNView alloc] initWithFrame:NSMakeRect(0, 0, (CGFloat)width, (CGFloat)height)];
+    t->view.tn = t;
+    t->m_loc = NSNotFound;
+    t->window.contentView = t->view;
+    [t->view setWantsLayer:YES];
+    [t->view setLayer:t->layer];
+    [t->window makeFirstResponder:t->view];
     [t->window makeKeyAndOrderFront:nil];
     [NSApp finishLaunching];
     [NSApp activateIgnoringOtherApps:YES];
@@ -439,7 +460,7 @@ int64_t tn_window_open(int64_t width, int64_t height) {
 
 // Input events are queued as four words: kind, a, b, c. Coordinates are logical pixels in
 // Q64 fixed point with the origin at the top-left of the content area.
-enum { EV_POINTER = 1, EV_KEY = 2, EV_CHAR = 3, EV_RESIZE = 4, EV_CLOSE = 5, EV_WHEEL = 6 };
+enum { EV_POINTER = 1, EV_KEY = 2, EV_CHAR = 3, EV_RESIZE = 4, EV_CLOSE = 5, EV_WHEEL = 6, EV_TEXT = 7 };
 enum { PTR_MOVE = 1, PTR_DOWN = 2, PTR_UP = 3 };
 
 static void push_event5(TN *t, int64_t kind, int64_t a, int64_t b, int64_t c, int64_t d) {
@@ -449,6 +470,191 @@ static void push_event5(TN *t, int64_t kind, int64_t a, int64_t b, int64_t c, in
 }
 
 static void push_event(TN *t, int64_t kind, int64_t a, int64_t b, int64_t c) { push_event5(t, kind, a, b, c, 0); }
+
+
+// ---- Text input -------------------------------------------------------------------------
+// The shim owns the focused text field's edit state while it is active: AppKit's input
+// context (and so the macOS IME) talks to `TNView`, which edits `t->text` and queues EV_TEXT.
+// Trout then reads the UTF-8 bytes and ranges back with `tn_text_read` / `tn_text_state`.
+
+static BOOL t_has_marked(TN *t) { return t->m_loc != NSNotFound; }
+
+static NSRange t_sel(TN *t) {
+  NSInteger lo = MIN(t->t_caret, t->t_anchor), hi = MAX(t->t_caret, t->t_anchor);
+  return NSMakeRange((NSUInteger)lo, (NSUInteger)(hi - lo));
+}
+
+static NSString *t_plain(id v) {
+  NSString *s = [v isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)v string] : (NSString *)v;
+  // Single line: control characters (newlines, tabs) are dropped.
+  NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+  for (NSUInteger i = 0; i < s.length; i++) {
+    unichar c = [s characterAtIndex:i];
+    if (c >= 32 && c != 127) [out appendFormat:@"%C", c];
+  }
+  return out;
+}
+
+// Replaces `r` with `s`. A rejected edit (it would exceed the host buffer) changes nothing.
+// With `mark`, the inserted text becomes the marked range and the selection is `sel` within it.
+static BOOL t_replace(TN *t, NSRange r, NSString *s, BOOL mark, NSRange sel) {
+  if (r.location > t->text.length) r.location = t->text.length;
+  if (r.length > t->text.length - r.location) r.length = t->text.length - r.location;
+  NSMutableString *next = [t->text mutableCopy];
+  [next replaceCharactersInRange:r withString:s];
+  if ((int64_t)[next lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > t->t_cap) return NO;
+  t->text = next;
+  if (mark && s.length > 0) {
+    t->m_loc = (NSInteger)r.location;
+    t->m_len = (NSInteger)s.length;
+    t->t_anchor = t->m_loc + (NSInteger)MIN(sel.location, s.length);
+    t->t_caret = t->t_anchor + (NSInteger)MIN(sel.length, s.length - MIN(sel.location, s.length));
+  } else {
+    t->m_loc = NSNotFound;
+    t->m_len = 0;
+    t->t_caret = t->t_anchor = (NSInteger)(r.location + s.length);
+  }
+  push_event(t, EV_TEXT, 1, 0, 0);
+  return YES;
+}
+
+static NSRange t_target(TN *t, NSRange replacement) {
+  if (replacement.location != NSNotFound) return replacement;
+  if (t_has_marked(t)) return NSMakeRange((NSUInteger)t->m_loc, (NSUInteger)t->m_len);
+  return t_sel(t);
+}
+
+static void t_select(TN *t, NSInteger caret, BOOL extend) {
+  caret = MAX(0, MIN(caret, (NSInteger)t->text.length));
+  t->t_caret = caret;
+  if (!extend) t->t_anchor = caret;
+  push_event(t, EV_TEXT, 1, 0, 0);
+}
+
+static NSInteger t_step(TN *t, NSInteger from, int dir) {
+  if (dir < 0) {
+    if (from <= 0) return 0;
+    return (NSInteger)[t->text rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)(from - 1)].location;
+  }
+  if (from >= (NSInteger)t->text.length) return (NSInteger)t->text.length;
+  NSRange r = [t->text rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)from];
+  return (NSInteger)(r.location + r.length);
+}
+
+@implementation TNView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)isOpaque { return YES; }
+- (void)keyDown:(NSEvent *)e { (void)e; }
+
+- (void)insertText:(id)str replacementRange:(NSRange)rr {
+  TN *t = (TN *)self.tn;
+  if (!t->t_active) return;
+  (void)t_replace(t, t_target(t, rr), t_plain(str), NO, NSMakeRange(0, 0));
+}
+
+- (void)setMarkedText:(id)str selectedRange:(NSRange)sr replacementRange:(NSRange)rr {
+  TN *t = (TN *)self.tn;
+  if (!t->t_active) return;
+  (void)t_replace(t, t_target(t, rr), t_plain(str), YES, sr);
+}
+
+- (void)unmarkText {
+  TN *t = (TN *)self.tn;
+  if (!t_has_marked(t)) return;
+  t->m_loc = NSNotFound;
+  t->m_len = 0;
+  push_event(t, EV_TEXT, 1, 0, 0);
+}
+
+- (NSRange)selectedRange { return t_sel((TN *)self.tn); }
+- (NSRange)markedRange {
+  TN *t = (TN *)self.tn;
+  return t_has_marked(t) ? NSMakeRange((NSUInteger)t->m_loc, (NSUInteger)t->m_len) : NSMakeRange(NSNotFound, 0);
+}
+- (BOOL)hasMarkedText { return t_has_marked((TN *)self.tn); }
+
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)actual {
+  TN *t = (TN *)self.tn;
+  if (r.location > t->text.length) return nil;
+  if (r.length > t->text.length - r.location) r.length = t->text.length - r.location;
+  if (actual) *actual = r;
+  return [[NSAttributedString alloc] initWithString:[t->text substringWithRange:r]];
+}
+
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+
+// Where the IME places its candidate window: the caret Trout reported, in screen coordinates.
+- (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)actual {
+  TN *t = (TN *)self.tn;
+  if (actual) *actual = r;
+  NSRect rc = NSMakeRect(t->cr_x, content_size(t).height - t->cr_y - t->cr_h, MAX(t->cr_w, 1), t->cr_h);
+  return [t->window convertRectToScreen:[self convertRect:rc toView:nil]];
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return 0; }
+
+- (void)doCommandBySelector:(SEL)sel {
+  TN *t = (TN *)self.tn;
+  if (!t->t_active) return;
+  NSString *n = NSStringFromSelector(sel);
+  NSRange s = t_sel(t);
+  NSInteger len = (NSInteger)t->text.length;
+  if ([n isEqualToString:@"deleteBackward:"] || [n isEqualToString:@"deleteForward:"]) {
+    if (s.length == 0) {
+      BOOL back = [n isEqualToString:@"deleteBackward:"];
+      NSInteger a = back ? t_step(t, t->t_caret, -1) : t->t_caret, b = back ? t->t_caret : t_step(t, t->t_caret, 1);
+      s = NSMakeRange((NSUInteger)a, (NSUInteger)(b - a));
+    }
+    if (s.length > 0) (void)t_replace(t, s, @"", NO, NSMakeRange(0, 0));
+  } else if ([n isEqualToString:@"moveLeft:"]) {
+    t_select(t, s.length ? (NSInteger)s.location : t_step(t, t->t_caret, -1), NO);
+  } else if ([n isEqualToString:@"moveRight:"]) {
+    t_select(t, s.length ? (NSInteger)(s.location + s.length) : t_step(t, t->t_caret, 1), NO);
+  } else if ([n isEqualToString:@"moveLeftAndModifySelection:"]) {
+    t_select(t, t_step(t, t->t_caret, -1), YES);
+  } else if ([n isEqualToString:@"moveRightAndModifySelection:"]) {
+    t_select(t, t_step(t, t->t_caret, 1), YES);
+  } else if ([n isEqualToString:@"moveToBeginningOfLine:"] || [n isEqualToString:@"moveToBeginningOfDocument:"] ||
+             [n isEqualToString:@"moveUp:"]) {
+    t_select(t, 0, NO);
+  } else if ([n isEqualToString:@"moveToEndOfLine:"] || [n isEqualToString:@"moveToEndOfDocument:"] ||
+             [n isEqualToString:@"moveDown:"]) {
+    t_select(t, len, NO);
+  } else if ([n isEqualToString:@"moveToBeginningOfLineAndModifySelection:"]) {
+    t_select(t, 0, YES);
+  } else if ([n isEqualToString:@"moveToEndOfLineAndModifySelection:"]) {
+    t_select(t, len, YES);
+  } else if ([n isEqualToString:@"selectAll:"]) {
+    t->t_anchor = 0;
+    t_select(t, len, YES);
+  }
+}
+@end
+
+static void t_activate(TN *t, int on, int64_t cap) {
+  if (on && !t->t_active) {
+    if (!t->text) { t->text = [NSMutableString new]; t->m_loc = NSNotFound; }
+  }
+  if (!on && t->t_active && t_has_marked(t)) {
+    [[t->view inputContext] discardMarkedText];
+    t->m_loc = NSNotFound;
+    t->m_len = 0;
+    push_event(t, EV_TEXT, 1, 0, 0);
+  }
+  t->t_active = on;
+  t->t_cap = cap;
+  [[t->view inputContext] invalidateCharacterCoordinates];
+}
+
+// Hands a key press to the input context so the IME sees it. Tab and Escape stay ordinary key
+// events (focus traversal) unless a composition is in progress, and so do Command shortcuts.
+static BOOL t_handle_key(TN *t, NSEvent *e) {
+  if (!t->t_active) return NO;
+  if (e.modifierFlags & NSEventModifierFlagCommand) return NO;
+  if ((e.keyCode == 48 || e.keyCode == 53) && !t_has_marked(t)) return NO;
+  [t->view interpretKeyEvents:@[ e ]];
+  return YES;
+}
 
 // macOS virtual key code to the engine's key codes (0 when unmapped).
 static int64_t engine_key(unsigned short code) {
@@ -543,9 +749,22 @@ int64_t tn_window_wait(int64_t h, int64_t timeout_ms) {
         [t->window close];
         continue;
       }
-      if (e.window == t->window) queue_event(t, e);
+      if (e.type == NSEventTypeApplicationDefined && e.subtype == TEST_IME_SUBTYPE) {
+        int64_t kind = e.data1 & 0xff, loc = (e.data1 >> 8) & 0xffff, len = (e.data1 >> 24) & 0xffff;
+        NSString *str = t->test_strs[e.data2 % TEST_STR_SLOTS];
+        if (kind == 1) [t->view setMarkedText:str selectedRange:NSMakeRange((NSUInteger)loc, (NSUInteger)len) replacementRange:NSMakeRange(NSNotFound, 0)];
+        else if (kind == 2) [t->view insertText:str replacementRange:NSMakeRange(NSNotFound, 0)];
+        else if (kind == 3) [t->view unmarkText];
+        continue;
+      }
+      BOOL ours = e.window == t->window;
+      BOOL to_text = ours && e.type == NSEventTypeKeyDown && t_handle_key(t, e);
+      if (ours && !to_text) queue_event(t, e);
       // Key presses are ours; forwarding them would only beep.
       if (e.type != NSEventTypeKeyDown) [NSApp sendEvent:e];
+      // A click or Tab can move focus into or out of a text field, which changes how the
+      // events behind it must be routed: hand control back so the host updates first.
+      if (ours && (e.type == NSEventTypeLeftMouseUp || (e.type == NSEventTypeKeyDown && !to_text && e.keyCode == 48))) break;
     }
     NSSize sz = content_size(t);
     int64_t w = (int64_t)llround(sz.width * Q64), ht = (int64_t)llround(sz.height * Q64);
@@ -609,6 +828,67 @@ void tn_test_post_key(int64_t h, int64_t key_code, int64_t shift, int64_t cp) {
                             windowNumber:t->window.windowNumber context:nil characters:s
              charactersIgnoringModifiers:s isARepeat:NO keyCode:(unsigned short)key_code];
   [NSApp postEvent:e atStart:NO];
+}
+
+
+// Enables or disables IME-aware text input for the focused text field; `cap` is the most UTF-8
+// bytes the host buffer holds. While active, key presses go through the input context (so the
+// macOS IME works) instead of becoming EV_KEY / EV_CHAR events.
+void tn_text_active(int64_t h, int64_t on, int64_t cap) { t_activate((TN *)(intptr_t)h, (int)on, cap); }
+
+// The caret's rectangle in logical Q64 pixels (top-left origin); the IME anchors its candidate
+// window to it.
+void tn_text_caret_rect(int64_t h, int64_t x, int64_t y, int64_t w, int64_t ht) {
+  TN *t = (TN *)(intptr_t)h;
+  t->cr_x = x / Q64; t->cr_y = y / Q64; t->cr_w = w / Q64; t->cr_h = ht / Q64;
+  [[t->view inputContext] invalidateCharacterCoordinates];
+}
+
+static int64_t u8_offset(NSString *s, NSInteger u16) {
+  if (u16 < 0) return -1;
+  if ((NSUInteger)u16 > s.length) u16 = (NSInteger)s.length;
+  return (int64_t)[[s substringToIndex:(NSUInteger)u16] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+}
+
+// Copies the field's UTF-8 text into `buf` (capacity `cap`) and snapshots the edit state for
+// `tn_text_state`. Returns the byte length, or -1 when it does not fit.
+int64_t tn_text_read(int64_t h, uint8_t *buf, int64_t cap) {
+  TN *t = (TN *)(intptr_t)h;
+  if (!t->text) return 0;
+  NSData *d = [t->text dataUsingEncoding:NSUTF8StringEncoding];
+  if ((int64_t)d.length > cap) return -1;
+  memcpy(buf, d.bytes, d.length);
+  t->t_state[0] = u8_offset(t->text, t->t_caret);
+  t->t_state[1] = u8_offset(t->text, t->t_anchor);
+  t->t_state[2] = t_has_marked(t) ? u8_offset(t->text, t->m_loc) : -1;
+  t->t_state[3] = t_has_marked(t) ? u8_offset(t->text, t->m_loc + t->m_len) : -1;
+  return (int64_t)d.length;
+}
+
+// 0 = caret, 1 = anchor, 2 = composition start (-1 when none), 3 = composition end, as UTF-8
+// byte offsets from the last `tn_text_read`.
+int64_t tn_text_state(int64_t h, int64_t which) { return ((TN *)(intptr_t)h)->t_state[which & 3]; }
+
+// Test hooks: drive the input client the way the IME does, in order with other posted events.
+// kind 1 = setMarkedText (selection `sel_loc`/`sel_len` inside it), 2 = insertText, 3 = unmarkText.
+void tn_test_ime(int64_t h, int64_t kind, const uint8_t *utf8, int64_t len, int64_t sel_loc, int64_t sel_len) {
+  TN *t = (TN *)(intptr_t)h;
+  NSString *s = [[NSString alloc] initWithBytes:utf8 length:(NSUInteger)len encoding:NSUTF8StringEncoding] ?: @"";
+  uint32_t slot = t->test_str_next++ % TEST_STR_SLOTS;
+  t->test_strs[slot] = s;
+  NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                  timestamp:0 windowNumber:0 context:nil subtype:TEST_IME_SUBTYPE
+                                      data1:(NSInteger)(kind | (sel_loc << 8) | (sel_len << 24)) data2:(NSInteger)slot];
+  [NSApp postEvent:e atStart:NO];
+}
+
+// Test hook: the screen rectangle the IME would anchor its candidate window to
+// (0 = x, 1 = y, 2 = width, 3 = height; AppKit screen coordinates, origin bottom-left).
+int64_t tn_test_first_rect(int64_t h, int64_t which) {
+  TN *t = (TN *)(intptr_t)h;
+  NSRect r = [t->view firstRectForCharacterRange:NSMakeRange(0, 0) actualRange:NULL];
+  double v[4] = {r.origin.x, r.origin.y, r.size.width, r.size.height};
+  return (int64_t)llround(v[which & 3]);
 }
 
 // 0 = framebuffer width px, 1 = height px, 2 = scale factor * 100.

@@ -436,6 +436,120 @@ fn event_driven_loop_handles_clicks_and_wheel_scrolling() {
     assert_eq!(code, Some(0), "{stderr}");
 }
 
+/// Types into the note field through the real AppKit input path: a click focuses it, a key
+/// press arrives via `interpretKeyEvents`, and the IME hooks drive `setMarkedText` /
+/// `insertText` / `unmarkText` on the window's NSTextInputClient. Expects "h日本" with the caret
+/// at its end and no composition. Exit 0 on success; otherwise the stage that failed.
+const TEXT_INPUT_MAIN: &str = r#"use native
+use ui::a11y
+use ui::frame
+use ui::test_host
+use ui::todo
+
+fn head(b: Bytes, n: i64) -> Bytes {
+    match core::view(b, 0, n) {
+        Some(v) => v,
+        None => b,
+    }
+}
+
+fn first_textbox(a: a11y::A11yCols, n: i64) -> i64 {
+    let mut i = 0
+    while i < n {
+        if a.role[i] == a11y::ROLE_TEXTBOX { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn main() -> i64 ! FFI {
+    let w = match native::open(640, 480) {
+        Some(x) => x,
+        None => return 1,
+    }
+    pool p = StackPool::fixed(262144)
+    let mut cols = match test_host::alloc_frame_cols(mut p, 256, 1024, 16384) {
+        Ok(c) => c,
+        Err(_) => return 4,
+    }
+    let mut a = match a11y::alloc_a11y_cols(mut p, 256, 8192) {
+        Ok(x) => x,
+        Err(_) => return 4,
+    }
+    let text = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    let mut app = todo::App { count: 0, active_mask: 0, done_mask: 0, filter: 0, scroll_y: 0, caret: 0, anchor: 0, comp_start: 0, comp_end: 0, text: text }
+    todo::app_init(mut app, text)
+    let mut header = frame::new_header(640 * frame::Q64, 480 * frame::Q64)
+    if todo::build(app, mut header, cols, mut a) != 0 { return 5 }
+    let (err, _rounds) = native::drive_frame(w, mut header, mut cols)
+    if err != test_host::ERR_OK { return 6 }
+    let fld = first_textbox(a, header.node_count)
+    if fld < 0 { return 7 }
+    let r = test_host::rect_of(cols, fld)
+
+    let mut shown = 0
+    let mut i = 0
+    while i < 5000 && shown < 1 {
+        let _ = native::pump(w)
+        if native::frame_draw(w, cols.draw_cmds, header.draw_cmd_count, cols.text_bytes, 0.0, 0.0, 0.0) == native::FRAME_PRESENTED { shown = 1 }
+        i = i + 1
+    }
+    if shown < 1 { return 2 }
+
+    native::post_mouse(w, native::POINTER_MOVE, r.x + r.w / 2, r.y + r.h / 2)
+    native::post_mouse(w, native::POINTER_DOWN, r.x + r.w / 2, r.y + r.h / 2)
+    native::post_mouse(w, native::POINTER_UP, r.x + r.w / 2, r.y + r.h / 2)
+    native::post_key(w, 4, false, 104)
+    let mut sc = match Bytes::try_alloc(mut p, 16, 0) {
+        Ok(b) => b,
+        Err(_) => return 4,
+    }
+    // "にほ" (UTF-8) is marked text with the caret between the two characters.
+    sc[0] = 227
+    sc[1] = 129
+    sc[2] = 171
+    sc[3] = 227
+    sc[4] = 129
+    sc[5] = 187
+    native::post_ime(w, 1, head(sc, 6), 1, 0)
+    // "日本" replaces it.
+    sc[0] = 230
+    sc[1] = 151
+    sc[2] = 165
+    sc[3] = 230
+    sc[4] = 156
+    sc[5] = 172
+    native::post_ime(w, 2, head(sc, 6), 0, 0)
+    // "x" is composed then cancelled by an empty unmark.
+    sc[0] = 120
+    native::post_ime(w, 1, head(sc, 1), 1, 0)
+    native::post_ime(w, 3, head(sc, 0), 0, 0)
+    native::post_key(w, 51, false, 127)
+    native::post_close(w)
+    let frames = native::run_todo(w, mut app, mut cols, mut a)
+    if frames < 0 { return 10 }
+    if app.text.len != 7 { return 20 + app.text.len }
+    if app.text[0] != 104 || app.text[1] != 230 || app.text[2] != 151 || app.text[3] != 165 { return 12 }
+    if app.text[4] != 230 || app.text[5] != 156 || app.text[6] != 172 { return 13 }
+    if app.caret != 7 || app.anchor != 7 { return 14 }
+    if app.comp_start >= 0 { return 15 }
+    let (_rx, _ry, rw, rh) = native::ime_rect(w)
+    if rw < 1 || rh < 1 { return 16 }
+    0
+}
+"#;
+
+#[test]
+fn text_input_and_ime_edit_the_note_field() {
+    let Some((code, stderr)) = run_demo("textinput", TEXT_INPUT_MAIN) else {
+        return;
+    };
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
 /// The native host and the web host must render rects and glyphs from the same WGSL text.
 #[test]
 fn shaders_match_the_web_host_literals() {

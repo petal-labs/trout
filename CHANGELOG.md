@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- `trout-ui-native` gains native text input and macOS IME support: the window's content view implements `NSTextInputClient` (marked text, `insertText`, selection, caret-anchored candidate window via `firstRectForCharacterRange`), activates only while a textbox is focused, and reports edits back to the shared todo app, which draws the selection, composition underline and caret (`native::set_text_active`, `read_text`, `text_state`). Pointer/Tab input now hands control back to the host so focus changes take effect before type-ahead. Verified through a gated test that drives the input client directly; real OS IME candidate windows are not yet exercised.
+
 - `trout-ui-native` gains an event-driven run loop (`native::wait_events`, `native::run_todo`: blocks while idle, re-lays out between events, redraws only when needed) and scroll-wheel events (`EV_WHEEL`, routed by `engine::scroll_target` to the innermost scroll node). The shared `ui::todo` app owns a clamped `scroll_y` (`todo::scroll`, `engine::scroll_max_y`); the web `APP_FIELDS` layout includes it.
 
 - `trout-ui-native` renders text with Core Text: a shelf-packed glyph atlas uploaded to a wgpu texture, the shared `packages/trout-ui/shaders/glyph.wgsl` (identical to the web host literal), and `native::measure_text` / `native::drive_frame` so layout uses real font metrics (greedy word wrap, line height `pt * 1.25`). `native::frame_draw` now takes the frame's text bytes, and `native::probe_region` / `native::probe_changed` read back pixel regions. Gated native tests cover measurement, wrapping and glyph pixels.

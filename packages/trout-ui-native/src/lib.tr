@@ -2,6 +2,8 @@
 // come from the flat C ABI in `native/tn.m`, which wraps AppKit and wgpu-native.
 use ui::a11y
 
+use ui::edit
+
 use ui::draw
 
 use ui::engine
@@ -30,6 +32,12 @@ trusted extern "C" {
     fn tn_test_post_mouse(h: i64, phase: i64, x_q64: i64, y_q64: i64) ! FFI
     fn tn_test_post_scroll(h: i64, x_q64: i64, y_q64: i64, dx: i64, dy: i64) ! FFI
     fn tn_test_post_close(h: i64) ! FFI
+    fn tn_text_active(h: i64, on: i64, cap: i64) ! FFI
+    fn tn_text_caret_rect(h: i64, x: i64, y: i64, w: i64, hh: i64) ! FFI
+    fn tn_text_read(h: i64, buf: Bytes, cap: i64) -> i64 ! FFI
+    fn tn_text_state(h: i64, which: i64) -> i64 ! FFI
+    fn tn_test_ime(h: i64, kind: i64, text: Bytes, len: i64, sel_loc: i64, sel_len: i64) ! FFI
+    fn tn_test_first_rect(h: i64, which: i64) -> i64 ! FFI
     fn tn_test_post_key(h: i64, key_code: i64, shift: i64, cp: i64) ! FFI
     fn tn_window_close(h: i64) ! FFI
 }
@@ -176,6 +184,7 @@ pub fn probe_value(w: Window) -> i64 ! FFI {
 //   EV_RESIZE:  a = width, b = height, c = scale (Q64); also sent once when the window opens
 //   EV_CLOSE:   the window was closed
 //   EV_WHEEL:   a = x, b = y (pointer), c = dx, d = dy: Q64 deltas to add to a scroll offset
+//   EV_TEXT:    the active text field's text, selection or composition changed (see `read_text`)
 pub const EV_NONE: i64 = 0
 
 pub const EV_POINTER: i64 = 1
@@ -189,6 +198,8 @@ pub const EV_RESIZE: i64 = 4
 pub const EV_CLOSE: i64 = 5
 
 pub const EV_WHEEL: i64 = 6
+
+pub const EV_TEXT: i64 = 7
 
 // Same values as `ui::frame::POINTER_MOVE/DOWN/UP`.
 pub const POINTER_MOVE: i64 = 1
@@ -239,6 +250,45 @@ pub fn post_key(w: Window, key_code: i64, shift: bool, cp: i64) ! FFI {
     tn_test_post_key(w.handle, key_code, s, cp)
 }
 
+// Test hook: drives the window's NSTextInputClient the way the macOS IME does. `kind`: 1 sets
+// marked (composing) text with the selection `sel_loc`/`sel_len` inside it, 2 inserts text and
+// ends the composition, 3 commits the marked text as it is.
+pub fn post_ime(w: Window, kind: i64, text: Bytes, sel_loc: i64, sel_len: i64) ! FFI {
+    tn_test_ime(w.handle, kind, text, text.len, sel_loc, sel_len)
+}
+
+// Test hook: the screen rectangle (x, y, w, h) the IME anchors its candidate window to.
+pub fn ime_rect(w: Window) -> (i64, i64, i64, i64) ! FFI {
+    (tn_test_first_rect(w.handle, 0), tn_test_first_rect(w.handle, 1), tn_test_first_rect(w.handle, 2), tn_test_first_rect(w.handle, 3))
+}
+
+// Routes key presses through the macOS input context (so IMEs compose) while a text field is
+// focused. `cap` is the byte capacity of the buffer `read_text` fills.
+pub fn set_text_active(w: Window, on: bool, cap: i64) ! FFI {
+    let v = if on {
+        1
+    } else {
+        0
+    }
+    tn_text_active(w.handle, v, cap)
+}
+
+// Tells the IME where the caret is (logical Q64 pixels) so it can place its candidate window.
+pub fn set_caret_rect(w: Window, x: i64, y: i64, cw: i64, ch: i64) ! FFI {
+    tn_text_caret_rect(w.handle, x, y, cw, ch)
+}
+
+// Copies the active field's UTF-8 text into `buf` and returns its byte length (-1 when it does
+// not fit), then `text_state` reads the caret, anchor and composition offsets of that snapshot.
+pub fn read_text(w: Window, buf: Bytes) -> i64 ! FFI {
+    tn_text_read(w.handle, buf, buf.len)
+}
+
+// 0 = caret, 1 = anchor, 2 = composition start (-1 when none), 3 = composition end.
+pub fn text_state(w: Window, which: i64) -> i64 ! FFI {
+    tn_text_state(w.handle, which)
+}
+
 pub fn close(w: Window) ! FFI {
     tn_window_close(w.handle)
 }
@@ -249,6 +299,7 @@ pub struct Dispatch {
     pub ch: i64,
     pub scroll_node: i64,
     pub scroll_dy: i64,
+    pub text: bool,
 }
 
 // Routes one input event into the engine: pointer and key events go through hit testing and
@@ -256,28 +307,31 @@ pub struct Dispatch {
 // applies the activated node's message.
 pub fn dispatch(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, ev: Event) -> Dispatch {
     if ev.kind == EV_CLOSE {
-        return Dispatch { quit: true, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+        return Dispatch { quit: true, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0, text: false }
     }
     if ev.kind == EV_RESIZE {
         let _ = eng.handle_resize(ev.a, ev.b, ev.c)
-        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0, text: false }
+    }
+    if ev.kind == EV_TEXT {
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0, text: true }
     }
     if ev.kind == EV_CHAR {
-        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: ev.a, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: ev.a, scroll_node: frame::NO_NODE, scroll_dy: 0, text: false }
     }
     if ev.kind == EV_KEY && ev.a != engine::KEY_NONE {
         let r = eng.handle_key(header, cols, a, ev.a, ev.b != 0)
-        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0, text: false }
     }
     if ev.kind == EV_WHEEL {
         let node = engine::scroll_target(header, cols, ev.a, ev.b)
-        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: node, scroll_dy: ev.d }
+        return Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: node, scroll_dy: ev.d, text: false }
     }
     if ev.kind == EV_POINTER {
         let r = eng.handle_pointer(header, cols, a, ev.a, ev.b, ev.c)
-        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+        return Dispatch { quit: false, activated_node: r.activated_node, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0, text: false }
     }
-    Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0 }
+    Dispatch { quit: false, activated_node: frame::NO_NODE, ch: 0, scroll_node: frame::NO_NODE, scroll_dy: 0, text: false }
 }
 
 // Rebuilds, relays out and/or repaints as the engine's pending work requires, using Core Text
@@ -306,6 +360,78 @@ fn refresh(w: Window, mut app: todo::App, mut eng: engine::Engine, mut header: f
     err
 }
 
+// Appends one filled rectangle at word offset `at`; returns the next offset.
+fn push_rect(mut cmds: Slice[i64], at: i64, x: i64, y: i64, w: i64, h: i64, rgba: i64) -> i64 {
+    if at < 0 || at > cmds.len -% frame::DRAW_CMD_STRIDE {
+        return at
+    }
+    frame::set_i64(mut cmds, at, frame::CMD_RECT)
+    frame::set_i64(mut cmds, at +% 1, x)
+    frame::set_i64(mut cmds, at +% 2, y)
+    frame::set_i64(mut cmds, at +% 3, w)
+    frame::set_i64(mut cmds, at +% 4, h)
+    frame::set_i64(mut cmds, at +% 5, 0)
+    frame::set_i64(mut cmds, at +% 6, rgba)
+    frame::set_i64(mut cmds, at +% 7, 0)
+    frame::set_i64(mut cmds, at +% 8, 0)
+    frame::set_i64(mut cmds, at +% 9, 0)
+    frame::set_i64(mut cmds, at +% 10, 0)
+    frame::set_i64(mut cmds, at +% 11, 0)
+    at +% frame::DRAW_CMD_STRIDE
+}
+
+// Width of the first `k` bytes of the field text at `font_q64`.
+fn prefix_width(w: Window, text: Bytes, k: i64, font_q64: i64) -> i64 ! FFI {
+    if k <= 0 {
+        return 0
+    }
+    let (pw, _ph) = measure_text(w, text, 0, k, font_q64, 0)
+    pw
+}
+
+// Draws the focused text field's selection, composition underline and caret on top of the
+// app's draw list and tells the IME where the caret is. Returns the new draw command count.
+fn text_overlay(w: Window, app: todo::App, eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols) -> i64 ! FFI {
+    let count = header.draw_cmd_count
+    let mut n = count *% frame::DRAW_CMD_STRIDE
+    let val = eng.focused_node +% 1
+    if eng.focused_node < 0 || val >= header.node_count {
+        return count
+    }
+    let r = test_host::rect_of(cols, val)
+    let font = frame::get_i64(cols.font_q64, val)
+    let caret_x = r.x +% prefix_width(w, app.text, app.caret, font)
+    let cmds = cols.draw_cmds
+    if app.caret != app.anchor {
+        let ax = r.x +% prefix_width(w, app.text, app.anchor, font)
+        let lo = if ax < caret_x {
+            ax
+        } else {
+            caret_x
+        }
+        let hi = if ax < caret_x {
+            caret_x
+        } else {
+            ax
+        }
+        n = push_rect(mut cmds, n, lo, r.y, hi -% lo, r.h, 0x1f6feb80)
+    }
+    if app.comp_start >= 0 && app.comp_end > app.comp_start {
+        let cs = r.x +% prefix_width(w, app.text, app.comp_start, font)
+        let ce = r.x +% prefix_width(w, app.text, app.comp_end, font)
+        n = push_rect(mut cmds, n, cs, r.y +% r.h -% frame::Q64, ce -% cs, frame::Q64, 0xf0f6fcff)
+    }
+    n = push_rect(mut cmds, n, caret_x, r.y, frame::Q64, r.h, 0xf0f6fcff)
+    set_caret_rect(w, caret_x, r.y, frame::Q64, r.h)
+    n / frame::DRAW_CMD_STRIDE
+}
+
+// Whether the engine's focused node is a text field.
+fn text_focused(eng: engine::Engine, header: frame::FrameHeader, a: a11y::A11yCols) -> bool {
+    let f = eng.focused_node
+    f >= 0 && f < header.node_count && frame::get_i64(a.role, f) == a11y::ROLE_TEXTBOX
+}
+
 // The event-driven host loop for the shared todo app: sleeps in `wait_events` until the OS
 // delivers input (or 16 ms while a frame still has to be presented), routes each event
 // through the engine, applies activations and wheel scrolling to `app`, and redraws only when
@@ -319,6 +445,15 @@ pub fn run_todo(w: Window, mut app: todo::App, mut cols: frame::FrameCols, mut a
     let mut eng = engine::new_engine(vw, vh, scale_q64)
     eng.mark_rebuild()
     let mut presented: i64 = 0
+    // `app.text` is a view of the field's buffer; the full capacity stays in `buf` for `read_text`.
+    let buf = app.text
+    app.text = match core::view(buf, 0, 0) {
+        Some(b) => b,
+        None => buf,
+    }
+    app.caret = 0
+    app.anchor = 0
+    let mut typing = false
     let mut undrawn = true
     let mut open = true
     while open {
@@ -341,12 +476,28 @@ pub fn run_todo(w: Window, mut app: todo::App, mut cols: frame::FrameCols, mut a
             if d.scroll_node != frame::NO_NODE && todo::scroll(mut app, header, cols, d.scroll_node, d.scroll_dy) {
                 changed = true
             }
+            if d.text {
+                let n = read_text(w, buf)
+                if n >= 0 {
+                    app.text = match core::view(buf, 0, n) {
+                        Some(b) => b,
+                        None => app.text,
+                    }
+                    let _ = todo::text_set(mut app, text_state(w, 0), text_state(w, 1), text_state(w, 2), text_state(w, 3))
+                    changed = true
+                }
+            }
             if changed {
                 eng.mark_rebuild()
             }
             // Later events in the same batch (a click right after a scroll) must hit the new layout.
             if refresh(w, mut app, mut eng, mut header, mut cols, mut a) != test_host::ERR_OK {
                 return 0 - 1
+            }
+            let want = text_focused(eng, header, a)
+            if want != typing {
+                typing = want
+                set_text_active(w, want, buf.len)
             }
             undrawn = true
             ev = next_event(w)
@@ -359,7 +510,12 @@ pub fn run_todo(w: Window, mut app: todo::App, mut cols: frame::FrameCols, mut a
                 return 0 - 1
             }
             if undrawn {
-                if frame_draw(w, cols.draw_cmds, header.draw_cmd_count, cols.text_bytes, 0.0, 0.0, 0.0) == FRAME_PRESENTED {
+                let count = if typing {
+                    text_overlay(w, app, eng, header, cols)
+                } else {
+                    header.draw_cmd_count
+                }
+                if frame_draw(w, cols.draw_cmds, count, cols.text_bytes, 0.0, 0.0, 0.0) == FRAME_PRESENTED {
                     presented = presented +% 1
                     undrawn = false
                 }
