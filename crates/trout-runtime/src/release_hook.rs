@@ -15,7 +15,10 @@ pub use registration::register;
 // `register` is its own module so that rustc gives it a separate codegen unit. It is the
 // only user of `OnceLock::set`, and an ELF linker extracts whole archive members, so a
 // unit shared with `release` would drag the instantiated `OnceLock` initializer, and
-// everything that unit references, into every program that tears down a pool.
+// everything that unit references, into every program that tears down a pool. This
+// module, too, must keep a codegen unit of its own, so the runtime profile's
+// `codegen-units` for trout-runtime (root `Cargo.toml`) stays high enough that rustc
+// never merges units.
 mod registration {
     /// Installs the release function. The first call wins; later calls are no-ops.
     pub fn register(release: fn(usize, usize)) {
