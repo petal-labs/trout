@@ -1,0 +1,242 @@
+// Effectful pieces of the interactive terminal host: raw-mode escape
+// sequences, stdout writes, the unicode-aware frame driver, input dispatch and
+// the read/resize race. Everything pure lives in `input` and `render`.
+use std::bytes
+
+use std::fmt
+
+use std::io
+
+use std::signal
+
+use std::tty
+
+use ui::a11y
+
+use ui::draw
+
+use ui::engine
+
+use ui::frame
+
+use ui::layout
+
+use ui::test_host
+
+use input
+
+use render
+
+// `next_input` results: a byte count `>= 0`, or one of these.
+pub const INPUT_WINCH: i64 = -2
+
+pub const INPUT_FAILED: i64 = -1
+
+pub const ERR_OK: i64 = 0
+
+pub const ERR_LAYOUT_ABI: i64 = 1
+
+pub const ERR_NEEDS_TEXT_LOOP: i64 = 2
+
+pub const ERR_WRITE: i64 = 3
+
+fn csi(mut w: fmt::Writer, rest: Str) {
+    let _ = w.write_byte(27)
+    let _ = w.write_str("[")
+    let _ = w.write_str(rest)
+}
+
+// Alternate screen, hidden cursor, mouse press/release/motion in SGR encoding.
+pub fn enter_sequence(mut p: @stack) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut w = fmt::writer(mut p, 64)?
+    csi(mut w, "?1049h")
+    csi(mut w, "?25l")
+    csi(mut w, "?1000h")
+    csi(mut w, "?1006h")
+    Ok(w.finish_view())
+}
+
+// Inverse of `enter_sequence`. Pass it to `tty::enter_raw_with_reset` so the
+// runtime emits it on every way out, including traps and signals.
+pub fn reset_sequence(mut p: @stack) -> Result[Str @p, PoolFull] ! Alloc(p) {
+    let mut w = fmt::writer(mut p, 64)?
+    csi(mut w, "?1006l")
+    csi(mut w, "?1000l")
+    csi(mut w, "?25h")
+    csi(mut w, "0m")
+    csi(mut w, "?1049l")
+    match w.into_str() {
+        Ok(s) => Ok(s),
+        Err(_) => Ok(""),
+    }
+}
+
+// Writes the whole buffer, looping over partial writes.
+pub fn write_all(data: Bytes) -> bool ! IO {
+    let mut out = io::stdout_stream()
+    let mut at: i64 = 0
+    while at < data.len {
+        match bytes::slice(data, at, data.len) {
+            Some(rest) => match out.write(rest) {
+                Ok(n) => {
+                    if n <= 0 {
+                        return false
+                    }
+                    at = at +% n
+                },
+                Err(_) => return false,
+            },
+            None => return false,
+        }
+    }
+    true
+}
+
+// Terminal size in cells, falling back to 80x24 when it cannot be queried.
+pub fn terminal_cells() -> (i64, i64) ! IO {
+    match tty::size() {
+        Ok(s) => (s.cols, s.rows),
+        Err(_) => (80, 24),
+    }
+}
+
+// Viewport in q64 for a terminal of `cols` x `rows` cells.
+pub fn viewport_w(cols: i64) -> i64 {
+    cols *% render::CELL_W_Q64
+}
+
+pub fn viewport_h(rows: i64) -> i64 {
+    rows *% render::CELL_H_Q64
+}
+
+// Applies a terminal resize to the engine; the next `drive` relayouts.
+pub fn resize(mut eng: engine::Engine, mut screen: render::Screen, cols: i64, rows: i64) {
+    screen.resize(cols, rows)
+    let _ = eng.handle_resize(viewport_w(screen.cols), viewport_h(screen.rows), frame::Q64)
+}
+
+// Mirrors `Engine::step` but measures text in terminal cells with
+// `std::unicode` instead of the fixed-width pt metrics.
+pub fn drive(mut eng: engine::Engine, mut header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    let eff = eng.pending_kind
+    header.viewport_w_q64 = eng.viewport_w_q64
+    header.viewport_h_q64 = eng.viewport_h_q64
+    header.scale_q64 = eng.scale_q64
+    header.frame_kind = eff
+    if eff == frame::FRAME_IDLE {
+        eng.idle_ticks = eng.idle_ticks +% 1
+        eng.last_executed_kind = frame::FRAME_IDLE
+        header.step_status = frame::STEP_DONE
+        return ERR_OK
+    }
+    if eff != frame::FRAME_PAINT {
+        let mut rounds: i64 = 0
+        let mut status = layout::run_layout(mut header, mut cols)
+        while status == frame::STEP_NEEDS_TEXT && rounds < 3 {
+            let _ = render::fulfill_text_runs(header, mut cols)
+            rounds = rounds +% 1
+            status = layout::run_layout(mut header, mut cols)
+        }
+        if status == frame::STEP_ABI_MISMATCH {
+            return ERR_LAYOUT_ABI
+        }
+        if status == frame::STEP_NEEDS_TEXT {
+            return ERR_NEEDS_TEXT_LOOP
+        }
+    }
+    let _ = draw::run_draw(mut header, mut cols)
+    header.frame_no = header.frame_no +% 1
+    header.step_status = frame::STEP_DONE
+    eng.frames_rendered = eng.frames_rendered +% 1
+    if eff == frame::FRAME_PAINT {
+        eng.paint_frames = eng.paint_frames +% 1
+    } else if eff == frame::FRAME_RELAYOUT {
+        eng.relayout_frames = eng.relayout_frames +% 1
+    } else {
+        eng.rebuild_frames = eng.rebuild_frames +% 1
+    }
+    eng.last_executed_kind = eff
+    eng.pending_kind = frame::FRAME_IDLE
+    test_host::validate_invariants(header)
+}
+
+// Rasterizes the current draw list and writes only the changed cells.
+pub fn present(mut screen: render::Screen, header: frame::FrameHeader, cols: frame::FrameCols, mut w: fmt::Writer) -> bool ! IO {
+    screen.paint(header, cols.draw_cmds, cols.text_bytes)
+    let total = screen.cols *% screen.rows
+    let mut at: i64 = 0
+    while at < total {
+        w.clear()
+        at = screen.diff_chunk(cols.text_bytes, mut w, at)
+        if !write_all(w.finish_view()) {
+            return false
+        }
+    }
+    screen.commit()
+    true
+}
+
+pub struct Dispatch {
+    pub quit: bool,
+    pub activated_node: i64,
+}
+
+// Routes one parsed terminal event into the engine. Ctrl-C, Ctrl-D and `q` quit.
+pub fn dispatch(mut eng: engine::Engine, header: frame::FrameHeader, cols: frame::FrameCols, a: a11y::A11yCols, ev: input::Event) -> Dispatch {
+    if ev.kind == input::EV_CHAR {
+        if ev.ctrl && (ev.ch == 99 || ev.ch == 100) {
+            return Dispatch { quit: true, activated_node: frame::NO_NODE }
+        }
+        if !ev.ctrl && !ev.alt && ev.ch == 113 {
+            return Dispatch { quit: true, activated_node: frame::NO_NODE }
+        }
+        return Dispatch { quit: false, activated_node: frame::NO_NODE }
+    }
+    if ev.kind == input::EV_KEY {
+        let r = eng.handle_key(header, cols, a, ev.key, ev.shift)
+        return Dispatch { quit: false, activated_node: r.activated_node }
+    }
+    if ev.kind == input::EV_MOUSE {
+        let x = (ev.col *% render::CELL_W_Q64) +% (render::CELL_W_Q64 / 2)
+        let y = (ev.row *% render::CELL_H_Q64) +% (render::CELL_H_Q64 / 2)
+        let mut phase = -1
+        if ev.phase == input::MOUSE_DOWN {
+            phase = frame::POINTER_DOWN
+        } else if ev.phase == input::MOUSE_UP {
+            phase = frame::POINTER_UP
+        } else if ev.phase == input::MOUSE_MOVE {
+            phase = frame::POINTER_MOVE
+        }
+        if phase >= 0 {
+            let r = eng.handle_pointer(header, cols, a, x, y, phase)
+            return Dispatch { quit: false, activated_node: r.activated_node }
+        }
+    }
+    Dispatch { quit: false, activated_node: frame::NO_NODE }
+}
+
+// Reads available stdin bytes into `buf`; spawn it beside `wait_winch` and race the two:
+//   async scope(mut tasks) |s| { s.race(s.spawn(read_chunk(mut buf)), s.spawn(wait_winch())).await }
+// (`TaskPool` is a compile-time handle, so the scope lives in the caller.)
+pub fn read_chunk(mut buf: Bytes) -> Result[i64, i64] ! IO, Async {
+    match tty::read(mut buf).await {
+        Ok(n) => Ok(n),
+        Err(_) => Err(INPUT_FAILED),
+    }
+}
+
+// Completes with `INPUT_WINCH` when the terminal is resized.
+pub fn wait_winch() -> Result[i64, i64] ! Async, Process {
+    match signal::wait(signal::Signal::Winch).await {
+        Ok(_) => Ok(INPUT_WINCH),
+        Err(_) => Err(INPUT_FAILED),
+    }
+}
+
+// Registers the resize signal; call once before the loop.
+pub fn listen_resize() -> bool ! Process {
+    match signal::listen(signal::Signal::Winch) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}

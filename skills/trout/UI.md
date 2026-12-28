@@ -296,3 +296,7 @@ To make any app inspectable by `trout ui snapshot|act|lint|preview` and `trout m
 - `TROUT_UI_COLS`, `TROUT_UI_ROWS`, `TROUT_UI_COLOR`: terminal preview dimensions and ANSI color toggle for `test_host::render_ansi_preview`.
 
 See the complete runnable reference implementation in `packages/trout-ui/examples/todo/src/main.tr`.
+
+## Terminal host (`trout-ui-tty`)
+
+`packages/trout-ui-tty` renders the same frames in a real terminal: `host::enter_sequence`/`reset_sequence` manage the alt screen, cursor and SGR mouse; `input::parse` decodes keys and mouse; `render::Screen` paints draw commands to a cell grid and emits minimal diffs. The root manifest must grant `allow_effects = ["IO", "Async", "Process"]` on the dependency. See `packages/trout-ui/examples/todo-tty`.

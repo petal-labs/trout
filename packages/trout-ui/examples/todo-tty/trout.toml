@@ -1,0 +1,19 @@
+[package]
+name = "ui-todo-tty"
+version = "0.1.0"
+entry = "src/main.tr"
+
+[dependencies]
+ui = { package = "trout-ui", path = "../.." }
+tty_host = { package = "trout-ui-tty", path = "../../../trout-ui-tty", allow_effects = ["IO", "Async", "Process"] }
+
+[verify]
+rlimit = 500_000
+strict = true
+
+[trust]
+modules = []
+
+[capabilities]
+"trout-ui-tty" = ["Process"]
+"ui-todo-tty" = ["Process"]

@@ -33,9 +33,11 @@ fn simulated_probe(n: &str) -> Option<&'static str> {
         | "std__env__temp_dir"
         | "std__env__home_dir" => Some("Env"),
         "std__io__is_tty_stdin" | "std__io__is_tty_stdout" | "std__io__is_tty_stderr" => Some("IO"),
-        "std__tty__enter_raw" | "std__tty__leave_raw" | "std__tty__size" | "std__tty__read" => {
-            Some("IO")
-        }
+        "std__tty__enter_raw"
+        | "std__tty__enter_raw_with_reset"
+        | "std__tty__leave_raw"
+        | "std__tty__size"
+        | "std__tty__read" => Some("IO"),
         _ => None,
     }
 }

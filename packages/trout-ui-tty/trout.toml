@@ -1,0 +1,17 @@
+[package]
+name = "trout-ui-tty"
+version = "0.1.0"
+entry = "src/lib.tr"
+
+[dependencies]
+ui = { path = "../trout-ui" }
+
+[verify]
+rlimit = 500_000
+strict = true
+
+[trust]
+modules = []
+
+[capabilities]
+"trout-ui-tty" = ["Process"]

@@ -1,0 +1,368 @@
+// Pure terminal input parser: raw TTY bytes -> keyboard and mouse events.
+// Understands plain keys, UTF-8 text, Ctrl chords, Alt (ESC prefix), CSI and SS3
+// navigation keys with modifiers, Shift-Tab, and SGR (1006) mouse reports.
+use std::bytes
+
+use ui::engine
+
+pub const EV_NONE: i64 = 0
+
+pub const EV_KEY: i64 = 1
+
+pub const EV_CHAR: i64 = 2
+
+pub const EV_MOUSE: i64 = 3
+
+pub const EV_UNKNOWN: i64 = 4
+
+// Mouse phases.
+pub const MOUSE_DOWN: i64 = 0
+
+pub const MOUSE_UP: i64 = 1
+
+pub const MOUSE_MOVE: i64 = 2
+
+pub const MOUSE_WHEEL_UP: i64 = 3
+
+pub const MOUSE_WHEEL_DOWN: i64 = 4
+
+// Keys the engine has no code for.
+pub const KEY_BACKSPACE: i64 = 11
+
+pub const KEY_DELETE: i64 = 12
+
+pub struct Event {
+    pub kind: i64,
+    pub key: i64,
+    pub ch: i64,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub col: i64,
+    pub row: i64,
+    pub phase: i64,
+}
+
+fn event(kind: i64) -> Event {
+    Event { kind: kind, key: engine::KEY_NONE, ch: 0, shift: false, ctrl: false, alt: false, col: 0, row: 0, phase: 0 }
+}
+
+fn key_event(key: i64) -> Event {
+    let mut e = event(EV_KEY)
+    e.key = key
+    e
+}
+
+fn byte_at(buf: Bytes, i: i64, len: i64) -> i64 {
+    if i >= 0 && i < len && i < buf.len {
+        buf[i] as i64
+    } else {
+        -1
+    }
+}
+
+fn cap_param(v: i64) -> i64 {
+    if v > 1000000 {
+        1000000
+    } else {
+        v
+    }
+}
+
+fn apply_mods(e: Event, param: i64) -> Event {
+    let mut out = e
+    if param > 1 {
+        let m = param - 1
+        out.shift = (m & 1) != 0
+        out.alt = (m & 2) != 0
+        out.ctrl = (m & 4) != 0
+    }
+    out
+}
+
+fn csi_key(final_byte: i64, p0: i64, p1: i64) -> Event {
+    let mut key = engine::KEY_NONE
+    let mut shift = false
+    if final_byte == 65 {
+        key = engine::KEY_UP
+    } else if final_byte == 66 {
+        key = engine::KEY_DOWN
+    } else if final_byte == 67 {
+        key = engine::KEY_RIGHT
+    } else if final_byte == 68 {
+        key = engine::KEY_LEFT
+    } else if final_byte == 72 {
+        key = engine::KEY_HOME
+    } else if final_byte == 70 {
+        key = engine::KEY_END
+    } else if final_byte == 90 {
+        key = engine::KEY_TAB
+        shift = true
+    } else if final_byte == 126 {
+        if p0 == 1 || p0 == 7 {
+            key = engine::KEY_HOME
+        } else if p0 == 4 || p0 == 8 {
+            key = engine::KEY_END
+        } else if p0 == 3 {
+            key = KEY_DELETE
+        }
+    }
+    if key == engine::KEY_NONE {
+        return event(EV_UNKNOWN)
+    }
+    let mut e = apply_mods(key_event(key), p1)
+    if shift {
+        e.shift = true
+    }
+    e
+}
+
+fn mouse_event(p0: i64, p1: i64, p2: i64, released: bool) -> Event {
+    let mut e = event(EV_MOUSE)
+    e.col = if p1 > 0 {
+        p1 - 1
+    } else {
+        0
+    }
+    e.row = if p2 > 0 {
+        p2 - 1
+    } else {
+        0
+    }
+    e.shift = (p0 & 4) != 0
+    e.alt = (p0 & 8) != 0
+    e.ctrl = (p0 & 16) != 0
+    if (p0 & 64) != 0 {
+        e.phase = if (p0 & 1) != 0 {
+            MOUSE_WHEEL_DOWN
+        } else {
+            MOUSE_WHEEL_UP
+        }
+    } else if (p0 & 32) != 0 {
+        e.phase = MOUSE_MOVE
+    } else if released {
+        e.phase = MOUSE_UP
+    } else {
+        e.phase = MOUSE_DOWN
+    }
+    e
+}
+
+// Parses `ESC [ ...` starting at `at` (the ESC). Returns the event and bytes consumed.
+fn parse_csi(buf: Bytes, at: i64, len: i64) -> (Event, i64) {
+    let mut i = at + 2
+    let sgr = byte_at(buf, i, len) == 60
+    if sgr {
+        i += 1
+    }
+    let mut p0: i64 = 0
+    let mut p1: i64 = 0
+    let mut p2: i64 = 0
+    let mut idx: i64 = 0
+    while i < len {
+        let b = byte_at(buf, i, len)
+        if b >= 48 && b <= 57 {
+            if idx == 0 {
+                p0 = cap_param(p0 * 10 + (b - 48))
+            } else if idx == 1 {
+                p1 = cap_param(p1 * 10 + (b - 48))
+            } else if idx == 2 {
+                p2 = cap_param(p2 * 10 + (b - 48))
+            }
+            i += 1
+        } else if b == 59 {
+            idx += 1
+            i += 1
+        } else if b >= 64 && b <= 126 {
+            let used = i + 1 - at
+            if sgr && (b == 77 || b == 109) {
+                return (mouse_event(p0, p1, p2, b == 109), used)
+            }
+            if sgr {
+                return (event(EV_UNKNOWN), used)
+            }
+            return (csi_key(b, p0, p1), used)
+        } else {
+            i += 1
+        }
+    }
+    (event(EV_UNKNOWN), len - at)
+}
+
+// Decodes one event at `buf[at]` within the first `len` bytes. Returns the event and
+// the number of bytes consumed (0 only when nothing is left). A lone trailing ESC is
+// the Escape key.
+pub fn parse(buf: Bytes, at: i64, len: i64) -> (Event, i64) {
+    let b = byte_at(buf, at, len)
+    if b < 0 {
+        return (event(EV_NONE), 0)
+    }
+    if b == 27 {
+        let n = byte_at(buf, at + 1, len)
+        if n < 0 {
+            return (key_event(engine::KEY_ESCAPE), 1)
+        }
+        if n == 91 {
+            return parse_csi(buf, at, len)
+        }
+        if n == 79 {
+            let f = byte_at(buf, at + 2, len)
+            if f < 0 {
+                return (event(EV_UNKNOWN), 2)
+            }
+            return (csi_key(f, 0, 0), 3)
+        }
+        if n == 27 {
+            return (key_event(engine::KEY_ESCAPE), 1)
+        }
+        let (inner, used) = parse(buf, at + 1, len)
+        if inner.kind == EV_CHAR || inner.kind == EV_KEY {
+            let mut e = inner
+            e.alt = true
+            return (e, used + 1)
+        }
+        return (key_event(engine::KEY_ESCAPE), 1)
+    }
+    if b == 9 {
+        return (key_event(engine::KEY_TAB), 1)
+    }
+    if b == 13 || b == 10 {
+        return (key_event(engine::KEY_ENTER), 1)
+    }
+    if b == 127 || b == 8 {
+        return (key_event(KEY_BACKSPACE), 1)
+    }
+    if b == 32 {
+        let mut e = key_event(engine::KEY_SPACE)
+        e.ch = 32
+        return (e, 1)
+    }
+    if b < 32 {
+        let mut e = event(EV_CHAR)
+        e.ctrl = true
+        e.ch = b + 96
+        return (e, 1)
+    }
+    if b < 128 {
+        let mut e = event(EV_CHAR)
+        e.ch = b
+        return (e, 1)
+    }
+    match bytes::next_codepoint(buf, at) {
+        Some((cp, next)) => {
+            if next > len || next <= at {
+                return (event(EV_UNKNOWN), len - at)
+            }
+            let mut e = event(EV_CHAR)
+            e.ch = cp
+            (e, next - at)
+        },
+        None => (event(EV_UNKNOWN), 1),
+    }
+}
+
+fn raw(mut p: @stack, s: Str) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    let mut b = Bytes::try_alloc(mut p, s.len, 0)?
+    for i in 0..s.len {
+        let c = core::octet(s, i)
+        b[i] = if c == 96 {
+            27
+        } else if c == 94 {
+            3
+        } else if c == 124 {
+            127
+        } else {
+            c
+        }
+    }
+    Ok(b)
+}
+
+// Test helper: '`' stands for ESC, '^' for Ctrl-C and '|' for DEL.
+fn parse_str(mut p: @stack, s: Str) -> (Event, i64) ! Alloc(p) {
+    match raw(mut p, s) {
+        Ok(b) => parse(b, 0, b.len),
+        Err(_) => (event(EV_NONE), -1),
+    }
+}
+
+@test
+fn plain_keys_text_and_ctrl() {
+    pool p = StackPool::fixed(512)
+    let (a, na) = parse_str(mut p, "a")
+    assert(a.kind == EV_CHAR && a.ch == 97 && na == 1)
+    let (t, _) = parse_str(mut p, "\t")
+    assert(t.kind == EV_KEY && t.key == engine::KEY_TAB)
+    let (r, _) = parse_str(mut p, "\r")
+    assert(r.kind == EV_KEY && r.key == engine::KEY_ENTER)
+    let (s, _) = parse_str(mut p, " ")
+    assert(s.kind == EV_KEY && s.key == engine::KEY_SPACE)
+    let (c, _) = parse_str(mut p, "^")
+    assert(c.kind == EV_CHAR && c.ctrl && c.ch == 99)
+    let (e, ne) = parse_str(mut p, "é")
+    assert(e.kind == EV_CHAR && e.ch == 233 && ne == 2)
+    let (cjk, nc) = parse_str(mut p, "猫")
+    assert(cjk.kind == EV_CHAR && cjk.ch == 29483 && nc == 3)
+    let (bs, _) = parse_str(mut p, "|")
+    assert(bs.kind == EV_KEY && bs.key == KEY_BACKSPACE)
+}
+
+@test
+fn escape_sequences_arrows_modifiers_and_alt() {
+    pool p = StackPool::fixed(512)
+    let (esc, ne) = parse_str(mut p, "`")
+    assert(esc.kind == EV_KEY && esc.key == engine::KEY_ESCAPE && ne == 1)
+    let (up, nu) = parse_str(mut p, "`[A")
+    assert(up.kind == EV_KEY && up.key == engine::KEY_UP && nu == 3)
+    let (rt, _) = parse_str(mut p, "`OC")
+    assert(rt.kind == EV_KEY && rt.key == engine::KEY_RIGHT)
+    let (home, _) = parse_str(mut p, "`[1~")
+    assert(home.kind == EV_KEY && home.key == engine::KEY_HOME)
+    let (end, _) = parse_str(mut p, "`[4~")
+    assert(end.kind == EV_KEY && end.key == engine::KEY_END)
+    let (del, _) = parse_str(mut p, "`[3~")
+    assert(del.kind == EV_KEY && del.key == KEY_DELETE)
+    let (bt, nb) = parse_str(mut p, "`[Z")
+    assert(bt.kind == EV_KEY && bt.key == engine::KEY_TAB && bt.shift && nb == 3)
+    let (cu, ncu) = parse_str(mut p, "`[1;5A")
+    assert(cu.kind == EV_KEY && cu.key == engine::KEY_UP && cu.ctrl && !cu.shift && ncu == 6)
+    let (sl, _) = parse_str(mut p, "`[1;2D")
+    assert(sl.kind == EV_KEY && sl.key == engine::KEY_LEFT && sl.shift)
+    let (alt, na) = parse_str(mut p, "`x")
+    assert(alt.kind == EV_CHAR && alt.ch == 120 && alt.alt && na == 2)
+    let (unk, nk) = parse_str(mut p, "`[99X")
+    assert(unk.kind == EV_UNKNOWN && nk == 5)
+}
+
+@test
+fn sgr_mouse_reports() {
+    pool p = StackPool::fixed(512)
+    let (down, nd) = parse_str(mut p, "`[<0;12;5M")
+    assert(down.kind == EV_MOUSE && down.phase == MOUSE_DOWN && down.col == 11 && down.row == 4 && nd == 10)
+    let (up, _) = parse_str(mut p, "`[<0;12;5m")
+    assert(up.kind == EV_MOUSE && up.phase == MOUSE_UP)
+    let (mv, _) = parse_str(mut p, "`[<35;1;1M")
+    assert(mv.kind == EV_MOUSE && mv.phase == MOUSE_MOVE && mv.col == 0 && mv.row == 0)
+    let (wh, _) = parse_str(mut p, "`[<65;3;3M")
+    assert(wh.kind == EV_MOUSE && wh.phase == MOUSE_WHEEL_DOWN)
+}
+
+@test
+fn consecutive_events_are_consumed_in_order() {
+    pool p = StackPool::fixed(512)
+    let b = match raw(mut p, "q`[B ") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let (e0, n0) = parse(b, 0, b.len)
+    assert(e0.ch == 113 && n0 == 1)
+    let (e1, n1) = parse(b, n0, b.len)
+    assert(e1.key == engine::KEY_DOWN && n1 == 3)
+    let (e2, n2) = parse(b, n0 + n1, b.len)
+    assert(e2.key == engine::KEY_SPACE && n2 == 1)
+    let (e3, n3) = parse(b, b.len, b.len)
+    assert(e3.kind == EV_NONE && n3 == 0)
+}

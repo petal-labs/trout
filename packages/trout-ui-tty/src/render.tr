@@ -1,0 +1,703 @@
+// Pure terminal rasterizer: UI draw list -> cell grid -> minimal ANSI diff.
+// One cell is 8 x 16 pt (512 x 1024 q64), the same metrics the layout engine
+// assumes for fixed-width text. Text is width-aware through `std::unicode`:
+// wide scalars take two cells and combining marks attach to the previous cell.
+use std::bytes
+
+use std::fmt
+
+use std::text
+
+use std::unicode
+
+use ui::draw
+
+use ui::frame
+
+pub const CELL_W_Q64: i64 = 512
+
+pub const CELL_H_Q64: i64 = 1024
+
+pub const MAX_COLS: i64 = 200
+
+pub const MAX_ROWS: i64 = 64
+
+const G_TL: i64 = -1
+
+const G_TR: i64 = -2
+
+const G_BL: i64 = -3
+
+const G_BR: i64 = -4
+
+const G_H: i64 = -5
+
+const G_V: i64 = -6
+
+const G_SHADE: i64 = -7
+
+const G_BLANK: i64 = -32
+
+const COLOR_SET: i64 = 16777216
+
+const CLIP_DEPTH: i64 = 64
+
+// Cell storage. `g_off >= 0` is a glyph at `text[g_off..g_off + g_len]`; a
+// negative `g_off` is a box-drawing code or `G_BLANK`. `wid` is 1, 2 (wide
+// lead) or 0 (right half of a wide glyph). Colours are 0 (terminal default) or
+// `COLOR_SET | 0xRRGGBB`.
+pub struct Screen {
+    pub cols: i64,
+    pub rows: i64,
+    pub g_off: Slice[i64],
+    pub g_len: Slice[i64],
+    pub fg: Slice[i64],
+    pub bg: Slice[i64],
+    pub wid: Slice[i64],
+    pub hash: Slice[i64],
+    pub p_hash: Slice[i64],
+    pub p_fg: Slice[i64],
+    pub p_bg: Slice[i64],
+    pub p_wid: Slice[i64],
+    pub clip: Slice[i64],
+    pub valid: bool,
+    pub out_r: i64,
+    pub out_c: i64,
+    pub out_fg: i64,
+    pub out_bg: i64,
+}
+
+pub fn new_screen(mut p: @stack, cols: i64, rows: i64) -> Result[Screen, PoolFull] @p ! Alloc(p) {
+    let n = MAX_COLS *% MAX_ROWS
+    let g_off = p.try_alloc_slice[i64](n, G_BLANK)?
+    let g_len = p.try_alloc_slice[i64](n, 0)?
+    let fg = p.try_alloc_slice[i64](n, 0)?
+    let bg = p.try_alloc_slice[i64](n, 0)?
+    let wid = p.try_alloc_slice[i64](n, 1)?
+    let hash = p.try_alloc_slice[i64](n, G_BLANK)?
+    let p_hash = p.try_alloc_slice[i64](n, 0)?
+    let p_fg = p.try_alloc_slice[i64](n, 0)?
+    let p_bg = p.try_alloc_slice[i64](n, 0)?
+    let p_wid = p.try_alloc_slice[i64](n, 1)?
+    let clip = p.try_alloc_slice[i64](CLIP_DEPTH *% 4, 0)?
+    let c = frame::clamp_dim(cols, 1, MAX_COLS)
+    let r = frame::clamp_dim(rows, 1, MAX_ROWS)
+    Ok(Screen { cols: c, rows: r, g_off: g_off.freeze(), g_len: g_len.freeze(), fg: fg.freeze(), bg: bg.freeze(), wid: wid.freeze(), hash: hash.freeze(), p_hash: p_hash.freeze(), p_fg: p_fg.freeze(), p_bg: p_bg.freeze(), p_wid: p_wid.freeze(), clip: clip.freeze(), valid: false, out_r: -1, out_c: -1, out_fg: -1, out_bg: -1 })
+}
+
+impl Screen {
+    // Changes the grid size. The next diff repaints everything.
+    pub fn resize(mut self, cols: i64, rows: i64) {
+        self.cols = frame::clamp_dim(cols, 1, MAX_COLS)
+        self.rows = frame::clamp_dim(rows, 1, MAX_ROWS)
+        self.valid = false
+        self.clear()
+    }
+
+    // Forces a full repaint on the next diff (e.g. after the terminal was clobbered).
+    pub fn invalidate(mut self) {
+        self.valid = false
+    }
+
+    pub fn clear(mut self) {
+        let mut g_off = self.g_off
+        let mut g_len = self.g_len
+        let mut fg = self.fg
+        let mut bg = self.bg
+        let mut wid = self.wid
+        let total = self.cols *% self.rows
+        for i in 0..total {
+            g_off[i] = G_BLANK
+            g_len[i] = 0
+            fg[i] = 0
+            bg[i] = 0
+            wid[i] = 1
+        }
+    }
+
+    fn blank_at(mut self, i: i64) {
+        let mut g_off = self.g_off
+        let mut g_len = self.g_len
+        let mut wid = self.wid
+        g_off[i] = G_BLANK
+        g_len[i] = 0
+        wid[i] = 1
+    }
+
+    // Repairs a wide glyph whose half is about to be overwritten.
+    fn unlink(mut self, c: i64, r: i64) {
+        let i = (r *% self.cols) +% c
+        let w = self.wid[i]
+        if w == 0 && c > 0 {
+            self.blank_at(i -% 1)
+            self.blank_at(i)
+        } else if w == 2 && c +% 1 < self.cols {
+            self.blank_at(i +% 1)
+        }
+    }
+
+    fn set_glyph(mut self, c: i64, r: i64, off: i64, len: i64, w: i64, fg_col: i64) {
+        self.unlink(c, r)
+        if w == 2 {
+            self.unlink(c +% 1, r)
+        }
+        let i = (r *% self.cols) +% c
+        let mut g_off = self.g_off
+        let mut g_len = self.g_len
+        let mut fg = self.fg
+        let mut bg = self.bg
+        let mut wid = self.wid
+        g_off[i] = off
+        g_len[i] = len
+        fg[i] = fg_col
+        wid[i] = w
+        if w == 2 {
+            let j = i +% 1
+            g_off[j] = G_BLANK
+            g_len[j] = 0
+            fg[j] = fg_col
+            bg[j] = bg[i]
+            wid[j] = 0
+        }
+    }
+
+    // Fills cells `[x0, x1) x [y0, y1)` (already clipped) with a background.
+    pub fn fill_rect(mut self, x0: i64, y0: i64, x1: i64, y1: i64, bg_col: i64) {
+        let mut bg = self.bg
+        let mut fg = self.fg
+        for r in y0..y1 {
+            for c in x0..x1 {
+                self.unlink(c, r)
+                let i = (r *% self.cols) +% c
+                self.blank_at(i)
+                fg[i] = 0
+                bg[i] = bg_col
+            }
+        }
+    }
+
+    // Draws the 1-cell border of the box as box-drawing glyphs.
+    fn border_box(mut self, x0: i64, y0: i64, x1: i64, y1: i64, k0: i64, k1: i64, k2: i64, k3: i64, col: i64) {
+        let r_end = y1 -% 1
+        let c_end = x1 -% 1
+        for r in frame::max_i64(y0, k1)..frame::min_i64(y1, k3) {
+            for c in frame::max_i64(x0, k0)..frame::min_i64(x1, k2) {
+                let top = r == y0
+                let bot = r == r_end
+                let left = c == x0
+                let right = c == c_end
+                let mut code = 0
+                if top && left {
+                    code = G_TL
+                } else if top && right {
+                    code = G_TR
+                } else if bot && left {
+                    code = G_BL
+                } else if bot && right {
+                    code = G_BR
+                } else if top || bot {
+                    code = G_H
+                } else if left || right {
+                    code = G_V
+                }
+                if code != 0 {
+                    self.set_glyph(c, r, code, 0, 1, col)
+                }
+            }
+        }
+    }
+
+    // Paints text at `(x0, y0)`; `x1`/`y1` bound the command box (wrapping
+    // happens only when it spans several rows) and `k*` is the clip rectangle.
+    pub fn put_text(mut self, text_bytes: Bytes, x0: i64, y0: i64, x1: i64, y1: i64, k0: i64, k1: i64, k2: i64, k3: i64, off: i64, len: i64, fg_col: i64) {
+        if len <= 0 || off < 0 || off > text_bytes.len -% len {
+            return
+        }
+        let multi = (y1 -% y0) > 1
+        let end = off +% len
+        let mut at = off
+        let mut c = x0
+        let mut r = y0
+        let mut last: i64 = -1
+        while at < end {
+            let (cp, next) = match bytes::next_codepoint(text_bytes, at) {
+                Some(v) => v,
+                None => (65533, at +% 1),
+            }
+            if cp == 10 {
+                if multi {
+                    r = r +% 1
+                    c = x0
+                }
+                last = -1
+            } else {
+                let w = cp_width(cp)
+                if w == 0 {
+                    let li = last
+                    if li >= 0 && self.g_off[li] >= 0 && self.g_off[li] +% self.g_len[li] == at {
+                        let mut g_len = self.g_len
+                        g_len[li] = g_len[li] +% (next -% at)
+                    }
+                } else {
+                    if multi && c > x0 && c +% w > x1 {
+                        r = r +% 1
+                        c = x0
+                    }
+                    if r >= k1 && r < k3 && r >= 0 && c >= k0 && c +% w <= k2 && c >= 0 && (!multi || r < y1) {
+                        self.set_glyph(c, r, at, next -% at, w, fg_col)
+                        last = (r *% self.cols) +% c
+                    } else {
+                        last = -1
+                    }
+                    c = c +% w
+                }
+            }
+            at = next
+        }
+    }
+
+    // Rasterizes the canonical draw list into the cell grid.
+    pub fn paint(mut self, header: frame::FrameHeader, cmds: Slice[i64], text_bytes: Bytes) {
+        self.clear()
+        let cols = self.cols
+        let rows = self.rows
+        let mut clip = self.clip
+        frame::set_i64(mut clip, 0, 0)
+        frame::set_i64(mut clip, 1, 0)
+        frame::set_i64(mut clip, 2, cols)
+        frame::set_i64(mut clip, 3, rows)
+        let mut depth: i64 = 0
+        let mut cb: i64 = 0
+        let vp_w = frame::max_i64(1, header.viewport_w_q64)
+        let vp_h = frame::max_i64(1, header.viewport_h_q64)
+        for ci in 0..header.draw_cmd_count {
+            let cmd = draw::decode_cmd(cmds, ci)
+            let k0 = frame::get_i64_or(clip, cb, 0)
+            let k1 = frame::get_i64_or(clip, cb +% 1, 0)
+            let k2 = frame::get_i64_or(clip, cb +% 2, 0)
+            let k3 = frame::get_i64_or(clip, cb +% 3, 0)
+            let x0 = to_cell(cmd.x, vp_w, cols)
+            let y0 = to_cell(cmd.y, vp_h, rows)
+            let x1 = to_cell(cmd.x +% cmd.w, vp_w, cols)
+            let y1 = to_cell(cmd.y +% cmd.h, vp_h, rows)
+            if cmd.op == frame::CMD_CLIP_PUSH {
+                if depth +% 1 < CLIP_DEPTH {
+                    depth = depth +% 1
+                    cb = cb +% 4
+                    frame::set_i64(mut clip, cb, frame::max_i64(k0, x0))
+                    frame::set_i64(mut clip, cb +% 1, frame::max_i64(k1, y0))
+                    frame::set_i64(mut clip, cb +% 2, frame::min_i64(k2, x1))
+                    frame::set_i64(mut clip, cb +% 3, frame::min_i64(k3, y1))
+                }
+            } else if cmd.op == frame::CMD_CLIP_POP {
+                if depth > 0 {
+                    depth = depth -% 1
+                    cb = cb -% 4
+                }
+            } else if cmd.op == frame::CMD_RECT {
+                let col = norm_color(cmd.a1)
+                if col != 0 {
+                    let ex1 = frame::max_i64(x0 +% 1, x1)
+                    let ey1 = frame::max_i64(y0 +% 1, y1)
+                    self.fill_rect(frame::max_i64(x0, k0), frame::max_i64(y0, k1), frame::min_i64(ex1, k2), frame::min_i64(ey1, k3), col)
+                }
+            } else if cmd.op == frame::CMD_BORDER {
+                let ex1 = frame::max_i64(x0 +% 2, x1)
+                let ey1 = frame::max_i64(y0 +% 2, y1)
+                self.border_box(x0, y0, ex1, ey1, k0, k1, k2, k3, norm_color(cmd.a2))
+            } else if cmd.op == frame::CMD_IMAGE {
+                let ex1 = frame::max_i64(x0 +% 1, x1)
+                let ey1 = frame::max_i64(y0 +% 1, y1)
+                for r in frame::max_i64(y0, k1)..frame::min_i64(ey1, k3) {
+                    for c in frame::max_i64(x0, k0)..frame::min_i64(ex1, k2) {
+                        self.set_glyph(c, r, G_SHADE, 0, 1, norm_color(cmd.a2))
+                    }
+                }
+            } else if cmd.op == frame::CMD_TEXT {
+                let ex1 = frame::max_i64(x0 +% 1, x1)
+                let ey1 = frame::max_i64(y0 +% 1, y1)
+                self.put_text(text_bytes, x0, y0, ex1, ey1, k0, k1, k2, k3, cmd.a2, cmd.a3, norm_color(cmd.a1))
+            }
+        }
+        self.finalize(text_bytes)
+    }
+
+    // Computes the per-cell content hashes used by the diff.
+    pub fn finalize(mut self, text_bytes: Bytes) {
+        let mut hash = self.hash
+        let total = self.cols *% self.rows
+        for i in 0..total {
+            let off = self.g_off[i]
+            if off < 0 {
+                hash[i] = off
+            } else {
+                let mut h: i64 = 5381
+                let len = self.g_len[i]
+                if off <= text_bytes.len -% len {
+                    for k in 0..len {
+                        h = (h *% 33) +% (text_bytes[off +% k] as i64)
+                    }
+                }
+                hash[i] = h
+            }
+        }
+    }
+
+    // Emits the ANSI needed to turn the previous frame into the current one,
+    // starting at cell `start`. Stops when the writer is nearly full and
+    // returns the next cell to process (`cols * rows` when done).
+    pub fn diff_chunk(mut self, text_bytes: Bytes, mut w: fmt::Writer, start: i64) -> i64 {
+        let total = self.cols *% self.rows
+        let mut i = start
+        if i == 0 && !self.valid {
+            let _ = w.write_byte(27)
+            let _ = w.write_str("[0m")
+            let _ = w.write_byte(27)
+            let _ = w.write_str("[2J")
+            self.out_r = -1
+            self.out_c = -1
+            self.out_fg = 0
+            self.out_bg = 0
+        }
+        let mut first = true
+        while i < total {
+            if !first && w.remaining() < 128 {
+                return i
+            }
+            first = false
+            let wd = self.wid[i]
+            if wd != 0 && self.cell_changed(i) {
+                let r = frame::div_nonneg(i, self.cols)
+                let c = i -% (r *% self.cols)
+                self.emit_cell(text_bytes, mut w, i, r, c, wd)
+            }
+            i = i +% 1
+        }
+        total
+    }
+
+    fn cell_changed(self, i: i64) -> bool {
+        !self.valid || self.hash[i] != self.p_hash[i] || self.fg[i] != self.p_fg[i] || self.bg[i] != self.p_bg[i] || self.wid[i] != self.p_wid[i]
+    }
+
+    fn emit_cell(mut self, text_bytes: Bytes, mut w: fmt::Writer, i: i64, r: i64, c: i64, wd: i64) {
+        if self.out_r != r || self.out_c != c {
+            let _ = w.write_byte(27)
+            let _ = w.write_str("[")
+            let _ = w.write_i64(r +% 1)
+            let _ = w.write_str(";")
+            let _ = w.write_i64(c +% 1)
+            let _ = w.write_str("H")
+        }
+        let fg = self.fg[i]
+        let bg = self.bg[i]
+        if fg != self.out_fg || bg != self.out_bg {
+            let _ = w.write_byte(27)
+            let _ = w.write_str("[0")
+            if fg != 0 {
+                let _ = w.write_str(";38;2;")
+                write_rgb(mut w, fg)
+            }
+            if bg != 0 {
+                let _ = w.write_str(";48;2;")
+                write_rgb(mut w, bg)
+            }
+            let _ = w.write_str("m")
+            self.out_fg = fg
+            self.out_bg = bg
+        }
+        let off = self.g_off[i]
+        if off >= 0 {
+            let len = self.g_len[i]
+            if off <= text_bytes.len -% len {
+                for k in 0..len {
+                    let _ = w.write_byte(text_bytes[off +% k])
+                }
+            } else {
+                let _ = w.write_byte(32)
+            }
+        } else {
+            write_box(mut w, off)
+        }
+        self.out_r = r
+        let nc = c +% wd
+        if nc >= self.cols {
+            // The terminal's pending-wrap state is unreliable; force a move.
+            self.out_c = -1
+        } else {
+            self.out_c = nc
+        }
+    }
+
+    // Records the current frame as what the terminal now shows.
+    pub fn commit(mut self) {
+        let mut p_hash = self.p_hash
+        let mut p_fg = self.p_fg
+        let mut p_bg = self.p_bg
+        let mut p_wid = self.p_wid
+        let total = self.cols *% self.rows
+        for i in 0..total {
+            p_hash[i] = self.hash[i]
+            p_fg[i] = self.fg[i]
+            p_bg[i] = self.bg[i]
+            p_wid[i] = self.wid[i]
+        }
+        self.valid = true
+    }
+
+    // Text of one cell row as a plain string for tests (continuations skipped).
+    pub fn glyph_at(self, c: i64, r: i64) -> (i64, i64, i64) {
+        let i = (r *% self.cols) +% c
+        (self.g_off[i], self.g_len[i], self.wid[i])
+    }
+}
+
+fn write_rgb(mut w: fmt::Writer, col: i64) {
+    let _ = w.write_i64((col >> 16) & 255)
+    let _ = w.write_str(";")
+    let _ = w.write_i64((col >> 8) & 255)
+    let _ = w.write_str(";")
+    let _ = w.write_i64(col & 255)
+}
+
+fn write_box(mut w: fmt::Writer, code: i64) {
+    if code == G_TL {
+        let _ = w.write_str("┌")
+    } else if code == G_TR {
+        let _ = w.write_str("┐")
+    } else if code == G_BL {
+        let _ = w.write_str("└")
+    } else if code == G_BR {
+        let _ = w.write_str("┘")
+    } else if code == G_H {
+        let _ = w.write_str("─")
+    } else if code == G_V {
+        let _ = w.write_str("│")
+    } else if code == G_SHADE {
+        let _ = w.write_str("░")
+    } else {
+        let _ = w.write_byte(32)
+    }
+}
+
+fn norm_color(rgba: i64) -> i64 {
+    if (rgba & 255) == 0 {
+        0
+    } else {
+        ((rgba >> 8) & 16777215) | COLOR_SET
+    }
+}
+
+fn to_cell(v_q64: i64, vp: i64, n: i64) -> i64 {
+    if vp <= 0 || n <= 0 || v_q64 <= 0 {
+        return 0
+    }
+    if v_q64 >= vp {
+        return n
+    }
+    frame::div_nonneg((v_q64 *% n) +% frame::div_nonneg(vp, 2), vp)
+}
+
+// Terminal columns of one Unicode scalar (0 for combining marks and controls).
+pub fn cp_width(cp: i64) -> i64 {
+    if cp < 32 || (cp >= 127 && cp < 160) {
+        return 0
+    }
+    if cp < 127 {
+        return 1
+    }
+    match text::char_from_u32(cp as u32) {
+        Some(ch) => unicode::char_width(ch),
+        None => 1,
+    }
+}
+
+// Unicode-aware replacement for the layout engine's fixed-width measurer.
+// Returns `(width, height)` in q64 using the same wrap rules as `put_text`.
+pub fn measure_text(text_bytes: Bytes, off: i64, len: i64, max_w_q64: i64) -> (i64, i64) {
+    if len <= 0 || off < 0 || off > text_bytes.len -% len {
+        return (0, CELL_H_Q64)
+    }
+    let max_c = if max_w_q64 > 0 {
+        frame::max_i64(1, frame::div_nonneg(max_w_q64, CELL_W_Q64))
+    } else {
+        0
+    }
+    let end = off +% len
+    let mut at = off
+    let mut lines: i64 = 1
+    let mut cur: i64 = 0
+    let mut widest: i64 = 0
+    while at < end {
+        let (cp, next) = match bytes::next_codepoint(text_bytes, at) {
+            Some(v) => v,
+            None => (65533, at +% 1),
+        }
+        if cp == 10 {
+            widest = frame::max_i64(widest, cur)
+            lines = lines +% 1
+            cur = 0
+        } else {
+            let w = cp_width(cp)
+            if w > 0 {
+                if max_c > 0 && cur > 0 && cur +% w > max_c {
+                    widest = frame::max_i64(widest, cur)
+                    lines = lines +% 1
+                    cur = 0
+                }
+                cur = cur +% w
+            }
+        }
+        at = next
+    }
+    widest = frame::max_i64(widest, cur)
+    (widest *% CELL_W_Q64, lines *% CELL_H_Q64)
+}
+
+// Fulfils the layout engine's pending text runs with terminal-cell metrics.
+pub fn fulfill_text_runs(header: frame::FrameHeader, mut cols: frame::FrameCols) -> i64 {
+    let runs = cols.text_runs
+    let mut tw = cols.text_w
+    let mut th = cols.text_h
+    let mut filled: i64 = 0
+    for r in 0..header.text_run_count {
+        let base = r *% frame::TEXT_RUN_STRIDE
+        if base >= 0 && runs.len >= frame::TEXT_RUN_STRIDE && base <= runs.len -% frame::TEXT_RUN_STRIDE {
+            let node = runs[base]
+            let (mw, mh) = measure_text(cols.text_bytes, runs[base +% 1], runs[base +% 2], runs[base +% 4])
+            if node >= 0 && node < tw.len && node < th.len {
+                tw[node] = mw
+                th[node] = mh
+                filled = filled +% 1
+            }
+        }
+    }
+    filled
+}
+
+fn text_bytes_of(mut p: @stack, s: Str) -> Result[Bytes, PoolFull] @p ! Alloc(p) {
+    Bytes::from_str(mut p, s)
+}
+
+@test
+fn measure_uses_terminal_cell_widths() {
+    pool p = StackPool::fixed(1024)
+    let t = match text_bytes_of(mut p, "ab漢é") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let (w, h) = measure_text(t, 0, t.len, 0)
+    assert(w == 5 * CELL_W_Q64 && h == CELL_H_Q64)
+    let (w2, h2) = measure_text(t, 0, t.len, 3 * CELL_W_Q64)
+    assert(w2 == 3 * CELL_W_Q64 && h2 == 2 * CELL_H_Q64)
+}
+
+@test
+fn wide_glyphs_take_two_cells_and_repair_on_overwrite() {
+    pool p = StackPool::fixed(1500000)
+    let t = match text_bytes_of(mut p, "a漢b") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut s = match new_screen(mut p, 8, 2) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    s.clear()
+    s.put_text(t, 0, 0, 8, 1, 0, 0, 8, 2, 0, t.len, 0)
+    let (_, _, w0) = s.glyph_at(0, 0)
+    let (_, l1, w1) = s.glyph_at(1, 0)
+    let (_, _, w2) = s.glyph_at(2, 0)
+    let (_, _, w3) = s.glyph_at(3, 0)
+    assert(w0 == 1 && w1 == 2 && w2 == 0 && w3 == 1 && l1 == 3)
+    s.fill_rect(2, 0, 3, 1, COLOR_SET | 255)
+    let (o1, _, v1) = s.glyph_at(1, 0)
+    assert(o1 == G_BLANK && v1 == 1)
+}
+
+@test
+fn text_is_clipped_and_wraps_only_in_multirow_boxes() {
+    pool p = StackPool::fixed(1500000)
+    let t = match text_bytes_of(mut p, "abcdef") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut s = match new_screen(mut p, 8, 3) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    s.clear()
+    s.put_text(t, 0, 0, 3, 1, 0, 0, 3, 3, 0, t.len, 0)
+    let (_, _, w3) = s.glyph_at(3, 0)
+    let (o2, _, _) = s.glyph_at(2, 0)
+    assert(o2 == 2 && w3 == 1)
+    let (o3, _, _) = s.glyph_at(3, 0)
+    assert(o3 == G_BLANK)
+    s.put_text(t, 0, 1, 3, 3, 0, 0, 8, 3, 0, t.len, 0)
+    let (o4, _, _) = s.glyph_at(0, 2)
+    assert(o4 == 3)
+}
+
+@test
+fn diff_emits_only_changed_cells() {
+    pool p = StackPool::fixed(1500000)
+    let t = match text_bytes_of(mut p, "hi") {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let mut s = match new_screen(mut p, 6, 2) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    s.clear()
+    s.put_text(t, 0, 0, 6, 1, 0, 0, 6, 2, 0, t.len, 0)
+    s.finalize(t)
+    let mut w = match fmt::writer(mut p, 1024) {
+        Ok(v) => v,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let next = s.diff_chunk(t, mut w, 0)
+    assert(next == 12)
+    let full = w.finish_view().len
+    assert(full > 0)
+    s.commit()
+    w.clear()
+    let again = s.diff_chunk(t, mut w, 0)
+    assert(again == 12 && w.finish_view().len == 0)
+    s.clear()
+    s.put_text(t, 0, 0, 6, 1, 0, 0, 6, 2, 1, 1, 0)
+    s.finalize(t)
+    let _ = s.diff_chunk(t, mut w, 0)
+    // One cell move (`ESC [ 1 ; 1 H`) plus an `i`, far smaller than a repaint.
+    assert(w.finish_view().len < full)
+    s.resize(4, 2)
+    s.clear()
+    s.finalize(t)
+    w.clear()
+    let _ = s.diff_chunk(t, mut w, 0)
+    assert(w.finish_view().len > 0)
+}

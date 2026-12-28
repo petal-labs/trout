@@ -1,0 +1,439 @@
+// Interactive terminal Todo app (Phase 2.5, #197): the Phase 2 Todo UI driven
+// by `trout-ui-tty` over a raw-mode TTY. Keys: Tab/Shift-Tab move focus, Enter
+// or Space activates, the mouse clicks, `q` or Ctrl-C quits.
+use std::bytes
+
+use std::fmt
+
+use std::tty
+
+use ui::frame
+
+use ui::view
+
+use ui::a11y
+
+use ui::engine
+
+use ui::test_host
+
+use tty_host::host
+
+use tty_host::input
+
+use tty_host::render
+
+const FILTER_ALL: i64 = 0
+
+const FILTER_ACTIVE: i64 = 1
+
+const FILTER_DONE: i64 = 2
+
+const MAX_TODOS: i64 = 8
+
+pub enum TodoMsg {
+    AddTask,
+    Toggle(i64),
+    Delete(i64),
+    SetFilter(i64),
+    ClearDone,
+}
+
+// Bitmask-backed fixed-capacity Todo state (pure value type, zero heap/GC).
+pub struct TodoApp {
+    pub count: i64,
+    pub active_mask: i64,
+    pub done_mask: i64,
+    pub filter: i64,
+}
+
+fn bit_is_set(mask: i64, idx: i64) -> bool {
+    if idx < 0 || idx >= 30 {
+        return false
+    }
+    ((mask >> idx) & 1) != 0
+}
+
+fn bit_set(mask: i64, idx: i64) -> i64 {
+    if idx < 0 || idx >= 30 {
+        return mask
+    }
+    mask | (1 << idx)
+}
+
+fn bit_clear(mask: i64, idx: i64) -> i64 {
+    if idx < 0 || idx >= 30 {
+        return mask
+    }
+    mask & (~(1 << idx))
+}
+
+fn bit_toggle(mask: i64, idx: i64) -> i64 {
+    if idx < 0 || idx >= 30 {
+        return mask
+    }
+    mask ^ (1 << idx)
+}
+
+fn task_label(idx: i64) -> Str {
+    if idx == 0 {
+        "Write spec"
+    } else if idx == 1 {
+        "Run verifier"
+    } else if idx == 2 {
+        "Check UI lint"
+    } else if idx == 3 {
+        "Ship Phase 2"
+    } else if idx == 4 {
+        "Add keyboard nav"
+    } else if idx == 5 {
+        "Verify 0 fps idle"
+    } else if idx == 6 {
+        "Review snapshots"
+    } else {
+        "Follow-up task"
+    }
+}
+
+fn item_key(idx: i64) -> Str {
+    if idx == 0 {
+        "item_0"
+    } else if idx == 1 {
+        "item_1"
+    } else if idx == 2 {
+        "item_2"
+    } else if idx == 3 {
+        "item_3"
+    } else if idx == 4 {
+        "item_4"
+    } else if idx == 5 {
+        "item_5"
+    } else if idx == 6 {
+        "item_6"
+    } else {
+        "item_7"
+    }
+}
+
+fn filter_name(f: i64) -> Str {
+    if f == FILTER_ACTIVE {
+        "active"
+    } else if f == FILTER_DONE {
+        "done"
+    } else {
+        "all"
+    }
+}
+
+fn msg_name(m: TodoMsg) -> Str {
+    match m {
+        AddTask => "AddTask",
+        Toggle(i) => {
+            if i == 0 {
+                "Toggle(0)"
+            } else if i == 1 {
+                "Toggle(1)"
+            } else if i == 2 {
+                "Toggle(2)"
+            } else if i == 3 {
+                "Toggle(3)"
+            } else {
+                "Toggle"
+            }
+        },
+        Delete(i) => {
+            if i == 0 {
+                "Delete(0)"
+            } else if i == 1 {
+                "Delete(1)"
+            } else if i == 2 {
+                "Delete(2)"
+            } else if i == 3 {
+                "Delete(3)"
+            } else {
+                "Delete"
+            }
+        },
+        SetFilter(f) => {
+            if f == FILTER_ACTIVE {
+                "SetFilter(active)"
+            } else if f == FILTER_DONE {
+                "SetFilter(done)"
+            } else {
+                "SetFilter(all)"
+            }
+        },
+        ClearDone => "ClearDone",
+    }
+}
+
+pub fn new_todo_app() -> TodoApp {
+    TodoApp { count: 3, active_mask: 7, done_mask: 1, filter: FILTER_ALL }
+}
+
+impl TodoApp {
+    pub fn total_items(self) -> i64 {
+        let mut n: i64 = 0
+        for i in 0..MAX_TODOS {
+            if bit_is_set(self.active_mask, i) {
+                n = n +% 1
+            }
+        }
+        n
+    }
+
+    pub fn remaining_items(self) -> i64 {
+        let mut n: i64 = 0
+        for i in 0..MAX_TODOS {
+            if bit_is_set(self.active_mask, i) && !bit_is_set(self.done_mask, i) {
+                n = n +% 1
+            }
+        }
+        n
+    }
+
+    pub fn update(mut self, m: TodoMsg) {
+        match m {
+            AddTask => {
+                if self.count < MAX_TODOS {
+                    let slot = self.count
+                    self.active_mask = bit_set(self.active_mask, slot)
+                    self.done_mask = bit_clear(self.done_mask, slot)
+                    self.count = self.count +% 1
+                }
+            },
+            Toggle(idx) => {
+                if bit_is_set(self.active_mask, idx) {
+                    self.done_mask = bit_toggle(self.done_mask, idx)
+                }
+            },
+            Delete(idx) => {
+                self.active_mask = bit_clear(self.active_mask, idx)
+                self.done_mask = bit_clear(self.done_mask, idx)
+            },
+            SetFilter(f) => {
+                self.filter = f
+            },
+            ClearDone => {
+                for i in 0..MAX_TODOS {
+                    if bit_is_set(self.done_mask, i) {
+                        self.active_mask = bit_clear(self.active_mask, i)
+                        self.done_mask = bit_clear(self.done_mask, i)
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn state_summary(self, mut p: @stack) -> Result[Str @p, PoolFull] ! Alloc(p) {
+        let mut w = fmt::writer(mut p, 128)?
+        let _ = w.write_str("total=")
+        let _ = w.write_i64(self.total_items())
+        let _ = w.write_str(" remaining=")
+        let _ = w.write_i64(self.remaining_items())
+        let _ = w.write_str(" filter=")
+        let _ = w.write_str(filter_name(self.filter))
+        match w.into_str() {
+            Ok(s) => Ok(s),
+            Err(_) => Ok(""),
+        }
+    }
+
+    pub fn draw(self, mut v: view::View[TodoMsg]) {
+        let root_opts = frame::default_opts().with_fill().with_bg(0x0d1117ff).with_pad(frame::pt(12)).with_gap(frame::pt(10)).with_border(frame::Q64, 0x30363dff, frame::pt(4))
+        let root = v.col("root", root_opts)
+        // Header: title, remaining count, and Add Task button
+        let hdr_opts = frame::default_opts().with_fill_w().with_h(frame::pt(36)).with_pad(frame::pt(4)).with_gap(frame::pt(10)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4))
+        let hdr = v.row("header", hdr_opts)
+        let _ = v.text("title", "Trout Todo", frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+        let _ = v.text_i64("remaining", self.remaining_items(), frame::default_opts().with_fg(0xf0f6fcff, frame::pt(14)))
+        let primary_btn = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x1f6febff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0x79c0ffff, frame::pt(4))
+        let _ = v.button("add", "Add Task", primary_btn, AddTask)
+        v.end(hdr)
+        // Filter toolbar (all controls >= 28pt tall and >= 4.5:1 contrast)
+        let bar_opts = frame::default_opts().with_fill_w().with_h(frame::pt(36)).with_pad(frame::pt(4)).with_gap(frame::pt(8)).with_align(frame::ALIGN_START, frame::ALIGN_CENTER)
+        let bar = v.row("filters", bar_opts)
+        let normal_btn = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x21262dff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4))
+        let active_btn = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x1f6febff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0x79c0ffff, frame::pt(4))
+        let all_opts = if self.filter == FILTER_ALL {
+            active_btn
+        } else {
+            normal_btn
+        }
+        let act_opts = if self.filter == FILTER_ACTIVE {
+            active_btn
+        } else {
+            normal_btn
+        }
+        let done_opts = if self.filter == FILTER_DONE {
+            active_btn
+        } else {
+            normal_btn
+        }
+        let _ = v.button("all", "All", all_opts, SetFilter(FILTER_ALL))
+        let _ = v.button("active", "Active", act_opts, SetFilter(FILTER_ACTIVE))
+        let _ = v.button("done", "Done", done_opts, SetFilter(FILTER_DONE))
+        let _ = v.button("clear_done", "Clear Done", normal_btn, ClearDone)
+        v.end(bar)
+        // Scrollable Todo list
+        let list_opts = frame::default_opts().with_fill().with_scroll(0, 0).with_pad(frame::pt(6)).with_gap(frame::pt(6)).with_bg(0x161b22ff).with_border(frame::Q64, 0x30363dff, frame::pt(4))
+        let list = v.scroll("list", list_opts)
+        let del_btn = frame::default_opts().with_w(frame::pt(72)).with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(8), frame::pt(4), frame::pt(8)).with_bg(0xb62324ff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0xff7b72ff, frame::pt(4))
+        for i in 0..MAX_TODOS {
+            if bit_is_set(self.active_mask, i) {
+                let is_done = bit_is_set(self.done_mask, i)
+                let show = self.filter == FILTER_ALL || (self.filter == FILTER_ACTIVE && !is_done) || (self.filter == FILTER_DONE && is_done)
+                if show {
+                    let row_tok = v.row(item_key(i), frame::default_opts().with_fill_w().with_h(frame::pt(32)).with_gap(frame::pt(8)).with_align(frame::ALIGN_SPACE_BETWEEN, frame::ALIGN_CENTER))
+                    let chk_opts = frame::default_opts().with_fill_w().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(8), frame::pt(4), frame::pt(8)).with_bg(0x21262dff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4)).with_checked(is_done)
+                    let _ = v.checkbox("toggle", task_label(i), chk_opts, Toggle(i))
+                    let _ = v.button("delete", "Delete", del_btn, Delete(i))
+                    v.end(row_tok)
+                }
+            }
+        }
+        v.end(list)
+        v.end(root)
+    }
+}
+
+fn rebuild_frame(app: TodoApp, mut eng: engine::Engine, cols: frame::FrameCols, a: a11y::A11yCols, msgs: Slice[Option[TodoMsg]], os: Slice[i64], lcs: Slice[i64]) -> (i64, frame::FrameHeader, frame::FrameCols, a11y::A11yCols, view::View[TodoMsg]) {
+    let mut v = view::new_view_with_a11y[TodoMsg](frame::new_header(eng.viewport_w_q64, eng.viewport_h_q64), cols, a, msgs, os, lcs)
+    app.draw(mut v)
+    let mut hdr = v.finish()
+    let mut fc = v.cols
+    let ac = v.a11y
+    eng.mark_rebuild()
+    let err = host::drive(mut eng, mut hdr, mut fc)
+    eng.sync_focus_after_rebuild(hdr, fc, ac)
+    (err, hdr, fc, ac, v)
+}
+
+pub fn main() -> i64 ! IO, Async, Process {
+    pool p = StackPool::fixed(2500000)
+    let enter = match host::enter_sequence(mut p) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    let reset = match host::reset_sequence(mut p) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    let (term_cols, term_rows) = host::terminal_cells()
+    let mut screen = match render::new_screen(mut p, term_cols, term_rows) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    let cols = match test_host::alloc_frame_cols(mut p, 128, 256, 8192) {
+        Ok(c) => c,
+        Err(_) => return 1,
+    }
+    let a = match a11y::alloc_a11y_cols(mut p, 128, 8192) {
+        Ok(x) => x,
+        Err(_) => return 1,
+    }
+    let msgs = match p.try_alloc_slice[Option[TodoMsg]](32, None) {
+        Ok(s) => s.freeze(),
+        Err(_) => return 1,
+    }
+    let os = match p.try_alloc_slice[i64](32, 0) {
+        Ok(s) => s.freeze(),
+        Err(_) => return 1,
+    }
+    let lcs = match p.try_alloc_slice[i64](32, frame::NO_NODE) {
+        Ok(s) => s.freeze(),
+        Err(_) => return 1,
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 256, 0) {
+        Ok(b) => b,
+        Err(_) => return 1,
+    }
+    let mut w = match fmt::writer(mut p, 8192) {
+        Ok(x) => x,
+        Err(_) => return 1,
+    }
+    let mut tasks = TaskPool::fixed(2)
+    let mut app = new_todo_app()
+    let mut eng = engine::new_engine(host::viewport_w(screen.cols), host::viewport_h(screen.rows), frame::Q64)
+    let (mut err, mut hdr, mut fc, mut ac, mut v) = rebuild_frame(app, mut eng, cols, a, msgs, os, lcs)
+    if err != 0 {
+        return 2
+    }
+    let raw = match tty::enter_raw_with_reset(mut p, reset) {
+        Ok(r) => r,
+        Err(_) => {
+            println("ui-todo-tty needs an interactive terminal")
+            return 10
+        },
+    }
+    let _ = host::listen_resize()
+    let mut ok = host::write_all(enter)
+    ok = ok && host::present(mut screen, hdr, fc, mut w)
+    let mut status: i64 = 0
+    let mut running = ok
+    while running {
+        let next = async scope(mut tasks) |s| {
+            let keys = s.spawn(host::read_chunk(mut buf))
+            let winch = s.spawn(host::wait_winch())
+            s.race(keys, winch).await
+        }
+        let got = match next {
+            Ok(n) => n,
+            Err(_) => host::INPUT_FAILED,
+        }
+        let mut dirty = false
+        if got == host::INPUT_WINCH {
+            let (c, r) = host::terminal_cells()
+            host::resize(mut eng, mut screen, c, r)
+            dirty = true
+        } else if got <= 0 {
+            running = false
+        } else {
+            let mut at: i64 = 0
+            while at < got && running {
+                let (ev, used) = input::parse(buf, at, got)
+                if used <= 0 {
+                    at = got
+                } else {
+                    at = at +% used
+                    let d = host::dispatch(mut eng, hdr, fc, ac, ev)
+                    if d.quit {
+                        running = false
+                    }
+                    if d.activated_node >= 0 {
+                        match v.message_at(d.activated_node) {
+                            Some(m) => {
+                                app.update(m)
+                                eng.mark_rebuild()
+                            },
+                            None => {
+                            },
+                        }
+                    }
+                }
+            }
+            dirty = true
+        }
+        if running && dirty {
+            if eng.needs_rebuild() {
+                let (e2, h2, fc2, ac2, v2) = rebuild_frame(app, mut eng, fc, ac, msgs, os, lcs)
+                err = e2
+                hdr = h2
+                fc = fc2
+                ac = ac2
+                v = v2
+            } else if eng.pending_kind != frame::FRAME_IDLE {
+                err = host::drive(mut eng, mut hdr, mut fc)
+            }
+            if err != 0 || !host::present(mut screen, hdr, fc, mut w) {
+                status = 3
+                running = false
+            }
+        }
+    }
+    if !tty::leave_raw(move raw) {
+        return 4
+    }
+    println("ui-todo-tty: bye")
+    status
+}

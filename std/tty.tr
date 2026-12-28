@@ -31,7 +31,15 @@ fn error(status: i64) -> TtyError {
 // Raw mode behaves like cfmakeraw: no echo, line buffering, signal keys or
 // output post-processing. Under simulation it succeeds without touching a terminal.
 pub fn enter_raw(mut p: @stack) -> Result[RawMode, TtyError] @p ! IO, Alloc(p) {
-    let id = core::tty_raw(mut p, "")
+    enter_raw_with_reset(mut p, "")
+}
+
+// Like `enter_raw`, and also writes `reset` to stdout whenever the terminal is
+// restored, including on traps, `process::exit` and terminating signals. Use it
+// for escape sequences that undo screen state, such as leaving the alternate
+// screen or showing the cursor.
+pub fn enter_raw_with_reset(mut p: @stack, reset: Str) -> Result[RawMode, TtyError] @p ! IO, Alloc(p) {
+    let id = core::tty_raw(mut p, reset)
     if id < 0 {
         return Err(error(id))
     }

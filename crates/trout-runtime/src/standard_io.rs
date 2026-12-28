@@ -815,7 +815,7 @@ impl FileTable {
         }
         true
     }
-    fn tty_input(&mut self, op: i64, arg: i64, owner: usize) -> i64 {
+    fn tty_input(&mut self, op: i64, arg: i64, owner: usize, reset: &[u8]) -> i64 {
         let sim = self.services.is_sim();
         if !sim && !cfg!(unix) {
             return io_error_code(ErrorKind::Unsupported);
@@ -835,7 +835,7 @@ impl FileTable {
         if !self.raw_modes.is_empty() {
             return io_error_code(ErrorKind::AlreadyExists);
         }
-        if !sim && let Err(e) = crate::tty::enter_raw() {
+        if !sim && let Err(e) = crate::tty::enter_raw(reset) {
             return io_error_code(e.kind());
         }
         let Some(id) = self.services.new_id() else {
@@ -2861,7 +2861,7 @@ impl FileTable {
             return self.services.signal(arg, op == Op::SignalWait as i64);
         }
         if (Op::TtyRaw as i64..=Op::TtySize as i64).contains(&op) {
-            return self.tty_input(op, arg, owner);
+            return self.tty_input(op, arg, owner, buf);
         }
         if op == Op::IsTty as i64 {
             use std::io::IsTerminal;

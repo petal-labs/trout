@@ -27,7 +27,7 @@ pub(crate) fn restore_on_exit() {
 mod other {
     use std::io;
 
-    pub fn enter_raw() -> io::Result<()> {
+    pub fn enter_raw(_: &[u8]) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
     pub fn leave_raw() {}
@@ -66,6 +66,8 @@ mod unix {
         original: Termios,
         // Writing here wakes the watcher thread so it can exit.
         stop: UnixStream,
+        // Written to stdout on restore, e.g. to leave the alternate screen.
+        reset: Vec<u8>,
         registrations: Vec<SigId>,
     }
 
@@ -91,7 +93,7 @@ mod unix {
         isatty(stdin())
     }
 
-    pub fn enter_raw() -> io::Result<()> {
+    pub fn enter_raw(reset: &[u8]) -> io::Result<()> {
         if !stdin_is_tty() {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -123,6 +125,7 @@ mod unix {
             original,
             stop: stop.1,
             registrations,
+            reset: reset.to_vec(),
         });
         Ok(())
     }
@@ -131,6 +134,14 @@ mod unix {
     pub fn leave_raw() {
         if let Some(active) = active().take() {
             let _ = tcsetattr(stdin(), OptionalActions::Now, &active.original);
+            let mut rest = active.reset.as_slice();
+            while !rest.is_empty() {
+                match rustix::io::write(stdout(), rest) {
+                    Ok(n) if n > 0 => rest = &rest[n..],
+                    Err(Errno::INTR) => {}
+                    _ => break,
+                }
+            }
             let _ = (&active.stop).write_all(&[0]);
             for id in active.registrations {
                 low_level::unregister(id);
