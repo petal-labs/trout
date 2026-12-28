@@ -2344,3 +2344,47 @@ fn cursor_terminates_and_compares_keys() {
         Err(_) => false,
     })
 }
+
+// Builds the Value by hand because parse rejects malformed text. The cursor may yield the
+// fields that precede the defect (at most max_fields), then must return None and keep doing so.
+fn malformed_ends(src: Str, max_fields: i64) -> bool {
+    let mut c = match object_cursor(Value { source: src }) {
+        Some(start) => start,
+        None => return false,
+    }
+    let mut yielded = 0
+    let mut ended = false
+    for _ in 0..max_fields + 1 {
+        if !ended {
+            match next_field(mut c) {
+                Some(_) => {
+                    yielded += 1
+                },
+                None => {
+                    ended = true
+                },
+            }
+        }
+    }
+    if !ended || yielded > max_fields {
+        return false
+    }
+    for _ in 0..3 {
+        let more = match next_field(mut c) {
+            Some(_) => true,
+            None => false,
+        }
+        if more {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn cursor_ends_on_malformed_objects() {
+    assert(malformed_ends("{\"a\":1,}", 1))
+    assert(malformed_ends("{\"a\" 1}", 0))
+    assert(malformed_ends("{\"a\":}", 0))
+    assert(malformed_ends("{\"a\"", 0))
+}
