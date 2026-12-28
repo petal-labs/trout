@@ -169,6 +169,28 @@ pub struct LinkInputs<'a> {
     pub entry: NativeEntry<'a>,
     pub object: &'a [u8],
     pub runtime: Option<(&'a [u8], &'a str)>,
+    pub ffi: FfiLinkInputs<'a>,
+}
+
+/// Verified prebuilt `[ffi.<name>]` archives plus declarative linker flags
+/// (`-framework X`, `-lY`). The bytes are staged in scratch so the linker reads
+/// exactly what was hash-checked.
+#[derive(Default, Clone, Copy)]
+pub struct FfiLinkInputs<'a> {
+    pub archives: &'a [Vec<u8>],
+    pub args: &'a [String],
+}
+
+fn stage_ffi(ffi: &FfiLinkInputs<'_>, dir: &Path) -> Result<Vec<PathBuf>, LlvmError> {
+    ffi.archives
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| {
+            let path = dir.join(format!("ffi{i}.a"));
+            fs::write(&path, bytes).map_err(link_io)?;
+            Ok(path)
+        })
+        .collect()
 }
 
 fn stage_entry(entry: NativeEntry<'_>, dir: &Path) -> Result<PathBuf, LlvmError> {
@@ -200,6 +222,7 @@ pub fn link_native_executable(
             entry: NativeEntry::C(entry),
             object: obj,
             runtime: None,
+            ffi: Default::default(),
         },
         lto,
         opt,
@@ -225,6 +248,7 @@ pub fn link_native(
     if let Some((bytes, _)) = inputs.runtime {
         fs::write(&archive, bytes).map_err(link_io)?;
     }
+    let ffi_paths = stage_ffi(&inputs.ffi, &dir)?;
     let cc = clang_binary();
     let link = |object: &Path, flags: &[&str]| {
         let mut cmd = Command::new(&cc);
@@ -239,6 +263,7 @@ pub fn link_native(
         if let Some((_, libs)) = inputs.runtime {
             cmd.arg(&archive).args(libs.split_whitespace());
         }
+        cmd.args(&ffi_paths).args(inputs.ffi.args);
         cmd.arg("-o").arg(bin).output().map_err(link_io)
     };
     if lto != LtoMode::Thin && !is_llvm_bitcode(inputs.object) {
@@ -318,6 +343,7 @@ pub fn link_native_for_target(
     if let Some((bytes, _)) = inputs.runtime {
         fs::write(&archive, bytes).map_err(link_io)?;
     }
+    let ffi_paths = stage_ffi(&inputs.ffi, &work)?;
 
     let cc = clang_binary();
     let link_cross = |object: &Path, extra_flags: &[&str]| {
@@ -328,6 +354,7 @@ pub fn link_native_for_target(
                 if let Some((_, libs)) = inputs.runtime {
                     cmd.arg(&archive).args(libs.split_whitespace());
                 }
+                cmd.args(&ffi_paths).args(inputs.ffi.args);
                 if target.is_wasi()
                     && !inputs
                         .runtime
@@ -397,6 +424,7 @@ pub fn link_native_for_target(
         if let Some((_, libs)) = inputs.runtime {
             cmd.arg(&archive).args(libs.split_whitespace());
         }
+        cmd.args(&ffi_paths).args(inputs.ffi.args);
         cmd.arg("-o").arg(bin).output().map_err(link_io)
     };
 
@@ -590,6 +618,7 @@ mod tests {
                     entry: NativeEntry::Object(&entry_obj),
                     object: &entry_obj,
                     runtime: None,
+                    ffi: Default::default(),
                 },
                 target,
                 LtoMode::None,

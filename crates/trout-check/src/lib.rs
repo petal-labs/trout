@@ -27,14 +27,14 @@ pub use lock::{
     LockViolation, SpecLockManifest, VerifierPolicy, compute_spec_lock, verify_against_baseline,
 };
 pub use manifest::{
-    AMBIENT_EFFECTS, DependencySource, DependencySpec, FfiLibDescriptor, ManifestError,
-    ResolvedProject, TroutManifest, WorkspaceConfig, manifest_dir, resolve_project,
+    AMBIENT_EFFECTS, DependencySource, DependencySpec, FfiLibDescriptor, FfiTargetDescriptor,
+    ManifestError, ResolvedProject, TroutManifest, WorkspaceConfig, manifest_dir, resolve_project,
     resolve_project_with_options,
 };
 pub use pkg::{
-    CapabilityWideningViolation, DependencyPolicy, LockedPackage, Lockfile, MvsMode, PackagePolicy,
-    ResolveOptions, ResolvedPackage, ResolvedWorkspace, SemVer, VersionReq, resolve_workspace,
-    vendor_workspace,
+    CapabilityWideningViolation, DependencyPolicy, FfiLinkSet, LockedPackage, Lockfile, MvsMode,
+    PackagePolicy, ResolveOptions, ResolvedPackage, ResolvedWorkspace, SemVer, VersionReq,
+    resolve_workspace, vendor_workspace,
 };
 
 #[cfg(test)]

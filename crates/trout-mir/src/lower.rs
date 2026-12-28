@@ -6102,6 +6102,24 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// `Some(reason)` when `ty` is a view whose in-memory layout C cannot read as `T*`.
+    fn ffi_view_unsupported(&self, ty: &ResolvedTy) -> Option<String> {
+        let ResolvedTy::Slice(elem) = ty else {
+            return None;
+        };
+        let c_layout = matches!(
+            elem.as_ref(),
+            ResolvedTy::Int(
+                IntKind::U8 | IntKind::I64 | IntKind::U64 | IntKind::Usize | IntKind::Isize
+            ) | ResolvedTy::F64
+        ) || Self::packed32(elem).is_some()
+            || self.packed_struct(elem).is_some();
+        (!c_layout).then(|| {
+            "FFI `Slice[T]` arguments require a C-compatible element layout (u8, i32, u32, f32, 64-bit scalars, or packed structs)"
+                .to_string()
+        })
+    }
+
     fn lower_ffi_call(&mut self, sig: &FnSig, args: &[CallArg]) -> Result<LoweredVal, LowerError> {
         let empty_subst = BTreeMap::new();
         let mut mir_args = Vec::with_capacity(args.len());
@@ -6114,11 +6132,20 @@ impl<'a> FnLowerer<'a> {
                 return Err(err("FFI parameters must be typed C ABI values"));
             };
             let pty = self.index.resolve_type(te, &empty_subst)?;
+            if let Some(why) = self.ffi_view_unsupported(&pty) {
+                return Err(err(why));
+            }
             let av = self.lower_expr(&a.expr, Some(&pty))?;
-            if let LoweredVal::Scalar { op, .. } = av {
-                mir_args.push((op, pty.scalar_mir_type()));
-            } else {
-                return Err(err("FFI call currently supports scalar C ABI arguments"));
+            match av {
+                LoweredVal::Scalar { op, .. } => mir_args.push((op, pty.scalar_mir_type())),
+                LoweredVal::AggregatePtr { ptr_local, .. } if ffi_is_view(&pty) => {
+                    mir_args.push((MirOperand::Local(ptr_local), MirType::PtrI64));
+                }
+                _ => {
+                    return Err(err(
+                        "FFI call supports scalar C ABI arguments and `Slice[T]`/`Str`/`Bytes` views",
+                    ));
+                }
             }
         }
         let ret_ty = match &sig.ret_type {
@@ -6146,6 +6173,13 @@ impl<'a> FnLowerer<'a> {
             })
         }
     }
+}
+
+fn ffi_is_view(ty: &ResolvedTy) -> bool {
+    matches!(
+        ty,
+        ResolvedTy::Slice(_) | ResolvedTy::Str | ResolvedTy::Bytes
+    )
 }
 
 /// Synthesizes a `MirExternFn` C import and a contract-guarded `trout_ffi_{name}` wrapper
@@ -6179,6 +6213,44 @@ fn synthesize_ffi_wrapper(
             return Err(err("FFI signature requires named typed parameters"));
         };
         let pty = index.resolve_type(te, &empty_subst)?;
+        if ffi_is_view(&pty) {
+            // A view crosses the C boundary as `(data pointer, length)`; contracts
+            // keep seeing the whole view through its header pointer.
+            ext_param_tys.push(MirType::PtrI64);
+            ext_param_tys.push(MirType::I64);
+            params.push(MirParam {
+                name: name.clone(),
+                ty: MirType::PtrI64,
+                readonly: true,
+                noalias: NoAliasJustification::None,
+            });
+            let ptr = format!("p_{name}_ptr");
+            let len = format!("p_{name}_len");
+            locals.insert(ptr.clone(), MirType::PtrI64);
+            locals.insert(len.clone(), MirType::I64);
+            entry_stmts.push(MirStmt::LoadPtr {
+                dst: ptr.clone(),
+                base: name.clone(),
+                idx: MirOperand::ConstI64(0),
+            });
+            entry_stmts.push(MirStmt::LoadI64 {
+                dst: len.clone(),
+                base: name.clone(),
+                idx: MirOperand::ConstI64(1),
+                bounds_proven: true,
+            });
+            fwd_args.push((MirOperand::Local(ptr), MirType::PtrI64));
+            fwd_args.push((MirOperand::Local(len), MirType::I64));
+            vars.insert(
+                name.clone(),
+                VarBinding {
+                    mir_name: name.clone(),
+                    ty: pty,
+                    is_ptr_to_scalar: false,
+                },
+            );
+            continue;
+        }
         let mty = pty.scalar_mir_type();
         ext_param_tys.push(mty);
         params.push(MirParam {

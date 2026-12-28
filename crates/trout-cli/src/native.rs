@@ -2,10 +2,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-use trout_check::TargetProfile;
+use trout_check::{FfiLinkSet, TargetProfile};
 use trout_llvm::{
-    CrossLinkConfig, LinkInputs, LlvmError, LtoMode, NativeEntry, compile_entry_object_for_target,
-    discover_lld_for_target, link_native, link_native_for_target,
+    CrossLinkConfig, FfiLinkInputs, LinkInputs, LlvmError, LtoMode, NativeEntry,
+    compile_entry_object_for_target, discover_lld_for_target, link_native, link_native_for_target,
 };
 use trout_mir::{MirModule, MirType};
 
@@ -248,6 +248,13 @@ pub fn resolve_cross_target_link(
     })
 }
 
+fn ffi_inputs(ffi: &FfiLinkSet) -> FfiLinkInputs<'_> {
+    FfiLinkInputs {
+        archives: &ffi.archives,
+        args: &ffi.args,
+    }
+}
+
 pub fn link_program(
     ret: MirType,
     obj: &[u8],
@@ -255,6 +262,7 @@ pub fn link_program(
     opt: &str,
     bin: &Path,
     dir: &Path,
+    ffi: &FfiLinkSet,
 ) -> Result<(), LlvmError> {
     let entry: &[u8] = match ret {
         MirType::Unit => include_bytes!(concat!(env!("OUT_DIR"), "/main-unit.o")),
@@ -265,7 +273,7 @@ pub fn link_program(
             });
         }
     };
-    link(NativeEntry::Object(entry), obj, lto, opt, bin, dir)
+    link(NativeEntry::Object(entry), obj, lto, opt, bin, dir, ffi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,9 +286,10 @@ pub fn link_program_for_target(
     bin: &Path,
     dir: &Path,
     resolved_cross: Option<&ResolvedTargetLink>,
+    ffi: &FfiLinkSet,
 ) -> Result<(), LlvmError> {
     let Some(cfg) = resolved_cross else {
-        return link_program(ret, obj, lto, opt, bin, dir);
+        return link_program(ret, obj, lto, opt, bin, dir, ffi);
     };
     let entry_obj;
     let entry = if target.is_freestanding_wasm() {
@@ -298,7 +307,7 @@ pub fn link_program_for_target(
         entry_obj = compile_entry_object_for_target(ENTRY_C, unit_main, target, dir)?;
         NativeEntry::Object(&entry_obj)
     };
-    link_entry_for_target(entry, target, obj, lto, opt, bin, dir, cfg)
+    link_entry_for_target(entry, target, obj, lto, opt, bin, dir, cfg, ffi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,6 +320,7 @@ pub fn link_entry_for_target(
     bin: &Path,
     dir: &Path,
     cfg: &ResolvedTargetLink,
+    ffi: &FfiLinkSet,
 ) -> Result<(), LlvmError> {
     let rt_bytes = cfg
         .runtime_archive
@@ -330,6 +340,7 @@ pub fn link_entry_for_target(
         runtime: rt_bytes
             .as_deref()
             .map(|bytes| (bytes, cfg.link_libs.as_str())),
+        ffi: ffi_inputs(ffi),
     };
     link_native_for_target(inputs, target, lto, opt, bin, dir, &cfg.cross)
 }
@@ -341,6 +352,7 @@ pub fn link(
     opt: &str,
     bin: &Path,
     dir: &Path,
+    ffi: &FfiLinkSet,
 ) -> Result<(), LlvmError> {
     let inputs = LinkInputs {
         entry,
@@ -349,6 +361,7 @@ pub fn link(
             include_bytes!(env!("TROUT_RUNTIME_ARCHIVE")),
             env!("TROUT_RUNTIME_LINK_LIBS"),
         )),
+        ffi: ffi_inputs(ffi),
     };
     link_native(inputs, lto, opt, bin, dir)
 }

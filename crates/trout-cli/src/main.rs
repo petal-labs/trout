@@ -1711,6 +1711,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
         });
         let opt_flag = if backend == "llvm" { "-O3" } else { "-O0" };
+        let ffi = match db.package_policy.resolve_ffi_link(target.triple) {
+            Ok(ffi) => ffi,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         if let Err(e) = native::link_program_for_target(
             main_ret,
             target,
@@ -1720,6 +1727,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             &bin_out,
             &tmp,
             resolved_cross.as_ref(),
+            &ffi,
         ) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -1992,6 +2000,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
     } else {
         "-O0"
     };
+    let ffi = match db.package_policy.resolve_ffi_link(target.triple) {
+        Ok(ffi) => ffi,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(e) = native::link_program_for_target(
         main_ret_ty,
         target,
@@ -2001,6 +2016,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         &bin_path,
         &tmp,
         config.as_ref(),
+        &ffi,
     ) {
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -2215,6 +2231,13 @@ fn cmd_test(args: &[String]) -> ExitCode {
             runner_c = test_dispatcher(&test_entries, &sim_test_names, seed, trace);
             NativeEntry::C(&runner_c)
         };
+        let ffi = match db.package_policy.resolve_ffi_link(target.triple) {
+            Ok(ffi) => ffi,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         let link = match config {
             Some(cfg) => native::link_entry_for_target(
                 entry,
@@ -2225,8 +2248,17 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 &bin_path,
                 &tmp,
                 &cfg,
+                &ffi,
             ),
-            None => native::link(entry, &obj_bytes, LtoMode::None, opt_flag, &bin_path, &tmp),
+            None => native::link(
+                entry,
+                &obj_bytes,
+                LtoMode::None,
+                opt_flag,
+                &bin_path,
+                &tmp,
+                &ffi,
+            ),
         };
         if let Err(e) = link {
             eprintln!("{e}");
@@ -2583,8 +2615,15 @@ fn cmd_bench(args: &[String]) -> ExitCode {
             (&last_cl_obj, "-O0", &cl_bin),
             (&last_ll_obj, "-O3", &ll_bin),
         ] {
-            if let Err(e) = native::link_program(main_fn.ret_ty, obj, LtoMode::None, opt, bin, &tmp)
-            {
+            if let Err(e) = native::link_program(
+                main_fn.ret_ty,
+                obj,
+                LtoMode::None,
+                opt,
+                bin,
+                &tmp,
+                &Default::default(),
+            ) {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
             }

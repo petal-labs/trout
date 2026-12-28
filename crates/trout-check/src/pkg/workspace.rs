@@ -116,6 +116,8 @@ pub struct DependencyPolicy {
     pub trusted_ffi: bool,
     pub trusted_unverified: bool,
     pub ffi_libs: Vec<FfiLibDescriptor>,
+    /// Package directory, the base of relative FFI archive paths.
+    pub dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +140,7 @@ pub struct PackagePolicy {
 }
 
 impl PackagePolicy {
-    pub fn from_standalone_manifest(m: &TroutManifest) -> Self {
+    pub fn from_standalone_manifest(m: &TroutManifest, dir: &Path) -> Self {
         let mut policy = Self {
             standalone_process: m
                 .capabilities
@@ -163,6 +165,7 @@ impl PackagePolicy {
                     trusted_ffi,
                     trusted_unverified: true,
                     ffi_libs: m.ffi_libs.values().cloned().collect(),
+                    dir: dir.to_path_buf(),
                 },
             );
         }
@@ -615,6 +618,7 @@ pub fn resolve_workspace(
                 },
                 trusted_unverified: if is_member { true } else { trusted_unverified },
                 ffi_libs: pkg_manifest.ffi_libs.values().cloned().collect(),
+                dir: pkg_dir.clone(),
             },
         );
 
@@ -2407,5 +2411,63 @@ fn relative_display(base: &Path, target: &Path) -> String {
         ".".to_string()
     } else {
         parts.join("/")
+    }
+}
+
+/// Verified prebuilt FFI libraries and linker flags for one target triple.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FfiLinkSet {
+    /// Archive bytes whose SHA-256 matched their manifest pin.
+    pub archives: Vec<Vec<u8>>,
+    /// Extra linker arguments (`-framework X`, `-lY`), in manifest order.
+    pub args: Vec<String>,
+}
+
+impl PackagePolicy {
+    /// Collect the `[ffi.<name>.<triple>]` inputs of every package for `triple`.
+    /// Archives are read and hash-verified here; a mismatch or an untrusted
+    /// package is a hard error, so unverified bytes never reach the linker.
+    pub fn resolve_ffi_link(&self, triple: &str) -> Result<FfiLinkSet, String> {
+        let mut set = FfiLinkSet::default();
+        for pkg in self.packages.values() {
+            for lib in &pkg.ffi_libs {
+                let Some(t) = lib.targets.get(triple) else {
+                    continue;
+                };
+                if !pkg.trusted_ffi {
+                    return Err(format!(
+                        "L0102: package `{}` links FFI library `{}` without root `[trust]`",
+                        pkg.package, lib.name
+                    ));
+                }
+                if let Some(rel) = &t.archive {
+                    let path = pkg.dir.join(rel);
+                    let bytes = fs::read(&path).map_err(|e| {
+                        format!(
+                            "[ffi.{}.{triple}] cannot read archive `{}`: {e}",
+                            lib.name,
+                            path.display()
+                        )
+                    })?;
+                    let want = t.sha256.as_deref().unwrap_or_default();
+                    let got = trout_core::sha256_hex(&bytes);
+                    if got != want {
+                        return Err(format!(
+                            "[ffi.{}.{triple}] archive `{rel}` sha256 mismatch: manifest pins {want}, file is {got}",
+                            lib.name
+                        ));
+                    }
+                    set.archives.push(bytes);
+                }
+                for f in &t.frameworks {
+                    set.args.push("-framework".into());
+                    set.args.push(f.clone());
+                }
+                for l in &t.libs {
+                    set.args.push(format!("-l{l}"));
+                }
+            }
+        }
+        Ok(set)
     }
 }

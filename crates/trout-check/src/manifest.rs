@@ -57,6 +57,19 @@ pub struct WorkspaceConfig {
     pub dependencies: BTreeMap<String, DependencySpec>,
 }
 
+/// A prebuilt library for one target triple, declared as `[ffi.<name>.<triple>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FfiTargetDescriptor {
+    /// Package-relative path of the prebuilt static archive.
+    pub archive: Option<String>,
+    /// Lowercase hex SHA-256 of `archive`, verified before every link.
+    pub sha256: Option<String>,
+    /// Platform frameworks (e.g. `Metal`), linked as `-framework <name>`.
+    pub frameworks: Vec<String>,
+    /// System libraries, linked as `-l<name>`.
+    pub libs: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfiLibDescriptor {
     pub name: String,
@@ -64,6 +77,7 @@ pub struct FfiLibDescriptor {
     pub kind: String,
     pub header: Option<String>,
     pub sha256: Option<String>,
+    pub targets: BTreeMap<String, FfiTargetDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,6 +244,14 @@ struct RawFfiBuilder {
     kind: Option<String>,
     header: Option<String>,
     sha256: Option<String>,
+    targets: BTreeMap<String, (usize, FfiTargetDescriptor)>,
+}
+
+fn ffi_token_ok(t: &str, extra: &[char]) -> bool {
+    !t.is_empty()
+        && !t.starts_with('-')
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || extra.contains(&c))
 }
 
 impl RawFfiBuilder {
@@ -280,12 +302,51 @@ impl RawFfiBuilder {
                 ),
             ));
         }
+        let mut targets = BTreeMap::new();
+        for (triple, (line, t)) in self.targets {
+            let bad =
+                |msg: String| manifest_error(line, format!("`[ffi.{}.{triple}]` {msg}", self.name));
+            if let Some(a) = &t.archive {
+                if a.is_empty()
+                    || Path::new(a).is_absolute()
+                    || a.split(['/', '\\']).any(|s| s == "..")
+                {
+                    return Err(bad(
+                        "`archive` must be a relative path inside the package".into()
+                    ));
+                }
+                match &t.sha256 {
+                    Some(h) if h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) => {}
+                    _ => {
+                        return Err(bad(
+                            "with `archive` requires a 64-digit hex `sha256` pin".into()
+                        ));
+                    }
+                }
+            } else if t.sha256.is_some() {
+                return Err(bad("`sha256` requires `archive`".into()));
+            }
+            if let Some(f) = t.frameworks.iter().find(|f| !ffi_token_ok(f, &[])) {
+                return Err(bad(format!("invalid framework name `{f}`")));
+            }
+            if let Some(l) = t.libs.iter().find(|l| !ffi_token_ok(l, &['-', '.', '+'])) {
+                return Err(bad(format!("invalid system library name `{l}`")));
+            }
+            targets.insert(
+                triple,
+                FfiTargetDescriptor {
+                    sha256: t.sha256.as_ref().map(|h| h.to_ascii_lowercase()),
+                    ..t
+                },
+            );
+        }
         Ok(FfiLibDescriptor {
             name: self.name,
             lib,
             kind,
             header: self.header,
             sha256: self.sha256,
+            targets,
         })
     }
 }
@@ -394,8 +455,30 @@ impl TroutManifest {
                                 line_no,
                             )?;
                         } else if let Some(rest) = hdr.strip_prefix("ffi.") {
-                            let name = rest.trim();
-                            if name.is_empty() || name.contains('.') {
+                            let rest = rest.trim();
+                            if let Some((name, triple)) = rest.split_once('.') {
+                                let name = name.trim();
+                                let triple = triple.trim();
+                                if triple.contains('.') || !ffi_token_ok(triple, &['-']) {
+                                    return Err(manifest_error(
+                                        line_no,
+                                        format!("invalid section [{hdr}]"),
+                                    ));
+                                }
+                                let Some(b) = pending_ffi.get_mut(name) else {
+                                    return Err(manifest_error(
+                                        line_no,
+                                        format!("`[{hdr}]` requires a preceding `[ffi.{name}]`"),
+                                    ));
+                                };
+                                b.targets.insert(
+                                    triple.to_string(),
+                                    (line_no, FfiTargetDescriptor::default()),
+                                );
+                                continue;
+                            }
+                            let name = rest;
+                            if name.is_empty() {
                                 return Err(manifest_error(
                                     line_no,
                                     format!("invalid section [{hdr}]"),
@@ -458,10 +541,17 @@ impl TroutManifest {
                     .expect("registered subtable");
                 set_dep_field(b, key, value, line_no)?;
             } else if let Some(ffi_name) = section.strip_prefix("ffi.") {
-                let b = pending_ffi
-                    .get_mut(ffi_name.trim())
-                    .expect("registered ffi table");
-                set_ffi_field(b, key, value, line_no)?;
+                if let Some((name, triple)) = ffi_name.split_once('.') {
+                    let b = pending_ffi
+                        .get_mut(name.trim())
+                        .expect("registered ffi table");
+                    set_ffi_target_field(b, triple.trim(), key, value, line_no)?;
+                } else {
+                    let b = pending_ffi
+                        .get_mut(ffi_name.trim())
+                        .expect("registered ffi table");
+                    set_ffi_field(b, key, value, line_no)?;
+                }
             } else {
                 manifest.set_key(&section, key, value, line_no)?;
             }
@@ -851,6 +941,33 @@ fn set_ffi_field(
     Ok(())
 }
 
+fn set_ffi_target_field(
+    b: &mut RawFfiBuilder,
+    triple: &str,
+    key: &str,
+    value: &str,
+    line: usize,
+) -> Result<(), ManifestError> {
+    let t = &mut b
+        .targets
+        .get_mut(triple)
+        .expect("registered target table")
+        .1;
+    match key {
+        "archive" => t.archive = Some(parse_toml_string(value, line)?),
+        "sha256" => t.sha256 = Some(parse_toml_string(value, line)?),
+        "frameworks" => t.frameworks = parse_toml_string_array(value, line)?,
+        "libs" => t.libs = parse_toml_string_array(value, line)?,
+        other => {
+            return Err(manifest_error(
+                line,
+                format!("unknown key `ffi.{}.{triple}.{other}`", b.name),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_effect_list(val: &str, line: usize) -> Result<Vec<String>, ManifestError> {
     let mut effs = parse_toml_string_array(val, line)?;
     for eff in &effs {
@@ -1089,7 +1206,7 @@ pub fn resolve_project_with_options(
         &mut ordered,
     )?;
 
-    let package_policy = PackagePolicy::from_standalone_manifest(&manifest);
+    let package_policy = PackagePolicy::from_standalone_manifest(&manifest, &root_dir);
 
     Ok(ResolvedProject {
         manifest,
@@ -1304,6 +1421,46 @@ fn parse_toml_string_array(val: &str, line: usize) -> Result<Vec<String>, Manife
 
 #[cfg(test)]
 mod tests {
+    fn ffi_manifest(target_body: &str) -> String {
+        format!(
+            "[package]\nname = \"p\"\nentry = \"src/main.tr\"\n[ffi.gpu]\nlib = \"gpu\"\nkind = \"static\"\n[ffi.gpu.aarch64-apple-darwin]\n{target_body}"
+        )
+    }
+
+    #[test]
+    fn ffi_target_tables_parse_and_validate() {
+        let h = "a".repeat(64);
+        let m = TroutManifest::parse_toml(&ffi_manifest(&format!(
+            "archive = \"native/libgpu.a\"\nsha256 = \"{}\"\nframeworks = [\"Metal\", \"AppKit\"]\nlibs = [\"c++\"]\n",
+            h.to_uppercase()
+        )))
+        .unwrap();
+        let t = &m.ffi_libs["gpu"].targets["aarch64-apple-darwin"];
+        assert_eq!(t.archive.as_deref(), Some("native/libgpu.a"));
+        assert_eq!(t.sha256.as_deref(), Some(h.as_str()));
+        assert_eq!(t.frameworks, ["Metal", "AppKit"]);
+        assert_eq!(t.libs, ["c++"]);
+
+        for bad in [
+            "archive = \"../x.a\"\nsha256 = \"".to_string() + &h + "\"\n",
+            "archive = \"/abs.a\"\nsha256 = \"".to_string() + &h + "\"\n",
+            "archive = \"x.a\"\n".to_string(),
+            "sha256 = \"".to_string() + &h + "\"\n",
+            "frameworks = [\"-F/evil\"]\n".to_string(),
+            "libs = [\"x y\"]\n".to_string(),
+            "bogus = \"1\"\n".to_string(),
+        ] {
+            assert!(
+                TroutManifest::parse_toml(&ffi_manifest(&bad)).is_err(),
+                "should reject: {bad}"
+            );
+        }
+        assert!(
+            TroutManifest::parse_toml("[ffi.x.aarch64-apple-darwin]\nlibs = []\n").is_err(),
+            "target table needs a base [ffi.x] table"
+        );
+    }
+
     use super::*;
 
     #[test]
