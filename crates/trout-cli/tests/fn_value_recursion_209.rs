@@ -1,8 +1,6 @@
 //! #209: recursion that forwards a function-typed parameter must compile and run, and a
 //! function value re-wrapped at every level must get a diagnostic. Every CLI run here is
 //! bounded by a kill timer, because the original bug hung the compiler.
-mod wasm_support;
-
 use std::{
     fs,
     io::Read,
@@ -11,7 +9,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use trout_check::TargetProfile;
 use trout_llvm::NativeScratch;
 
 const TIMEOUT_SECS: u64 = 60;
@@ -93,6 +90,7 @@ fn assert_lowering_diagnostic(source: &str) -> String {
     stderr
 }
 
+/// Also run on Wasm by `wasm_run_test.rs`, which CI's Wasm job runs.
 const FORWARDED_FN_REF: &str = r#"fn double(x: i64) -> i64 {
     x * 2
 }
@@ -237,7 +235,7 @@ fn main() ! IO {
 }
 
 #[test]
-fn recursive_async_callback_gives_diagnostic() {
+fn recursive_async_callback_forwarding_runs() {
     let dir = NativeScratch::create().unwrap();
     let file = write_source(
         &dir,
@@ -269,18 +267,12 @@ fn recursive_async_callback() ! Async, Clock {
     let (code, stdout, stderr) =
         trout_with_timeout(&["test", file.to_str().unwrap()], TIMEOUT_SECS);
     assert!(code.is_some(), "trout test timed out\nstderr:\n{stderr}");
+    assert_eq!(code, Some(0), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    // The test body asserts `count` returns 110.
     assert!(
-        !stderr.contains("stack overflow"),
-        "expected a result or a diagnostic, not a stack overflow\nstderr:\n{stderr}"
+        stdout.contains("test recursive_async_callback ... ok") && stdout.contains("1 passed"),
+        "stdout:\n{stdout}"
     );
-    if code == Some(0) {
-        assert!(stdout.contains("1 passed"), "stdout:\n{stdout}");
-    } else {
-        assert!(
-            stderr.contains("`count`"),
-            "the diagnostic must name `count`\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-    }
 }
 
 #[test]
@@ -334,21 +326,28 @@ fn scoped() ! Async, Clock {
 }
 
 #[test]
-fn forwarded_fn_ref_recursion_runs_on_wasm() {
-    let target = TargetProfile::WASM32_WASIP1;
-    if !wasm_support::available(target) {
-        return;
+fn rebuilt_pool_capturing_closure_gives_diagnostic() {
+    // Each level builds a new closure over its own pool, so no instance repeats.
+    let stderr = assert_lowering_diagnostic(
+        r#"fn number(mut p: @stack) -> i64 ! Alloc(p) {
+    match p.try_alloc_slice[i64](1, 1) { Ok(_) => 1, Err(_) => 0 }
+}
+
+fn count(n: i64, f: fn(i64) -> i64) -> i64 {
+    if n <= 0 {
+        return 0
     }
-    let dir = NativeScratch::create().unwrap();
-    let file = write_source(&dir, "main.tr", FORWARDED_FN_REF);
-    let (code, stdout, stderr) = trout_with_timeout(
-        &["run", "--target", target.triple, file.to_str().unwrap()],
-        TIMEOUT_SECS,
+    pool p = StackPool::fixed(1024)
+    f(n) + count(n - 1, |x| x * 2 + number(mut p) - 1)
+}
+
+fn main() ! IO {
+    println(count(10, |x| x * 2))
+}
+"#,
     );
     assert!(
-        code.is_some(),
-        "trout run (wasm) timed out\nstderr:\n{stderr}"
+        stderr.contains("recursive function `count`") && stderr.contains("parameter `f`"),
+        "diagnostic must name `count` and `f`\nstderr:\n{stderr}"
     );
-    assert_eq!(code, Some(0), "trout run (wasm) failed\nstderr:\n{stderr}");
-    assert_eq!(stdout.trim(), "110");
 }

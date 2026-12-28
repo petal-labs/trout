@@ -7,6 +7,8 @@ use trout_syntax::span::Span;
 /// Deepest `captured_closures` chain one function-typed binding may carry. Only a callback
 /// re-wrapped at every recursive call grows past it; no finite specialization exists then.
 const MAX_CLOSURE_NESTING: usize = 64;
+/// Distinct callback specializations one callee may have per type-argument list.
+pub(super) const MAX_CLOSURE_INSTANCES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Closure {

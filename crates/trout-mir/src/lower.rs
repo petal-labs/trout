@@ -687,19 +687,35 @@ impl WorkspaceIndex {
     }
 
     /// Returns the tag of the specialization `key` names, allocating one on first sight.
-    fn closure_tag_for(&mut self, key: ClosureInstanceKey) -> usize {
+    /// A callee may hold at most `MAX_CLOSURE_INSTANCES` distinct callback specializations per
+    /// type-argument list; past that, a recursive call is rebuilding its callback each level.
+    fn closure_tag_for(&mut self, key: ClosureInstanceKey) -> Result<usize, LowerError> {
         let (fn_name, type_args, bindings) = key;
+        let display = self
+            .fns
+            .get(&fn_name)
+            .map_or_else(|| fn_name.clone(), |t| t.decl.sig.name.clone());
         let instances = self
             .closure_instances
             .entry((fn_name, type_args))
             .or_default();
         if let Some((_, tag)) = instances.iter().find(|(b, _)| *b == bindings) {
-            return *tag;
+            return Ok(*tag);
+        }
+        if instances.len() >= closures::MAX_CLOSURE_INSTANCES {
+            let previous = instances.last().map(|(b, _)| b);
+            let param = bindings
+                .iter()
+                .find(|(name, c)| previous.and_then(|p| p.get(*name)) != Some(*c))
+                .map_or("", |(name, _)| name.as_str());
+            return Err(err(format!(
+                "recursive function `{display}` builds a new closure for its function parameter `{param}` at each call; pass `{param}` through unchanged or use a `dyn` spec"
+            )));
         }
         let tag = self.next_closure_tag;
         self.next_closure_tag += 1;
         instances.push((bindings, tag));
-        tag
+        Ok(tag)
     }
 
     fn enqueue_mono(
@@ -5334,13 +5350,15 @@ impl<'a> FnLowerer<'a> {
             &mut mir_args,
             &mut mut_scalar_writebacks,
         )?;
-        let closure_tag = (!closure_bindings.is_empty()).then(|| {
-            self.index.closure_tag_for((
+        let closure_tag = if closure_bindings.is_empty() {
+            None
+        } else {
+            Some(self.index.closure_tag_for((
                 fn_name.to_owned(),
                 type_args.clone(),
                 closure_bindings.clone(),
-            ))
-        });
+            ))?)
+        };
         let callee_export =
             self.index
                 .enqueue_mono(fn_name.to_owned(), type_args, closure_bindings, closure_tag);

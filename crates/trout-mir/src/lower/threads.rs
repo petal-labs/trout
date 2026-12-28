@@ -114,7 +114,7 @@ impl FnLowerer<'_> {
                 "std__thread__run_job".into(),
                 type_args.clone(),
                 bindings.clone(),
-            ));
+            ))?;
             let worker = self.index.enqueue_mono(
                 "std__thread__run_job".into(),
                 type_args,
