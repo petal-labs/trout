@@ -1507,6 +1507,24 @@ impl CallChecker<'_> {
         }
     }
 
+    /// True when `e` is known to evaluate to unit: a loop, `()`, an empty block, an `if` with
+    /// no `else`, or an expression whose inferred type is the empty tuple.
+    fn is_unit_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::While { .. } | ExprKind::For { .. } => true,
+            ExprKind::Tuple(items) => items.is_empty(),
+            ExprKind::Grouped(x) => self.is_unit_expr(x),
+            ExprKind::Block(b) => b.tail.is_none() && b.stmts.is_empty(),
+            ExprKind::If {
+                else_branch: None, ..
+            } => true,
+            _ => self
+                .types
+                .get(&e.span)
+                .is_some_and(|t| t.name == "()" && t.args.is_empty()),
+        }
+    }
+
     fn value_type(&self, e: &Expr) -> Option<ValueType> {
         let known = |x: &Expr| self.types.get(&x.span).cloned();
         match &e.kind {
@@ -2034,6 +2052,32 @@ fn is_integer_type_name(name: &str) -> bool {
     )
 }
 
+/// Source text of the arithmetic and bitwise operators that cannot take a unit operand.
+fn arithmetic_or_bitwise_symbol(op: BinOp) -> Option<&'static str> {
+    Some(match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::AddWrap => "+%",
+        BinOp::SubWrap => "-%",
+        BinOp::MulWrap => "*%",
+        BinOp::AddSat => "+|",
+        BinOp::SubSat => "-|",
+        BinOp::MulSat => "*|",
+        BinOp::AddChk => "+?",
+        BinOp::SubChk => "-?",
+        BinOp::MulChk => "*?",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        _ => return None,
+    })
+}
+
 fn is_known_non_integer_type(name: &str, structs: &BTreeMap<String, &StructDecl>) -> bool {
     !is_integer_type_name(name)
         && (matches!(
@@ -2113,6 +2157,43 @@ impl visit::VisitMut for CallChecker<'_> {
             self.locals = outer;
         } else {
             visit::walk_expr_mut(e, self);
+        }
+        let unit_operand = |this: &Self, operand: &Expr| this.is_unit_expr(operand);
+        match &e.kind {
+            ExprKind::Unary {
+                op: op @ (UnaryOp::Neg | UnaryOp::BitNot),
+                expr: inner,
+            } if unit_operand(self, inner) => {
+                let sym = if matches!(op, UnaryOp::Neg) { "-" } else { "~" };
+                self.diagnostics.push(CheckDiagnostic {
+                    code: "E0181",
+                    severity: "error",
+                    symbol: self.symbol.into(),
+                    span: e.span,
+                    message: format!("operator `{sym}` has a unit operand; unit has no value"),
+                });
+            }
+            ExprKind::Binary { op, lhs, rhs }
+                if arithmetic_or_bitwise_symbol(*op).is_some()
+                    && (unit_operand(self, lhs) || unit_operand(self, rhs)) =>
+            {
+                let sym = arithmetic_or_bitwise_symbol(*op).unwrap_or("?");
+                let side = if unit_operand(self, lhs) {
+                    "left"
+                } else {
+                    "right"
+                };
+                self.diagnostics.push(CheckDiagnostic {
+                    code: "E0181",
+                    severity: "error",
+                    symbol: self.symbol.into(),
+                    span: e.span,
+                    message: format!(
+                        "operator `{sym}` has a unit operand (the {side} operand is unit); unit has no value"
+                    ),
+                });
+            }
+            _ => {}
         }
         match &e.kind {
             ExprKind::Unary {
@@ -2221,7 +2302,24 @@ impl visit::VisitMut for CallChecker<'_> {
                     self.expr(value);
                     self.locals.insert(name.clone(), None);
                 }
-                StmtKind::Expr(value) => self.expr(value),
+                StmtKind::Expr(value) => {
+                    self.expr(value);
+                    if matches!(
+                        value.kind,
+                        ExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            ..
+                        }
+                    ) {
+                        self.diagnostics.push(CheckDiagnostic {
+                            code: "E0182",
+                            severity: "error",
+                            symbol: self.symbol.into(),
+                            span: value.span,
+                            message: "this negation has no effect; it may have been meant to continue the previous line as a subtraction".into(),
+                        });
+                    }
+                }
             }
         }
         if let Some(tail) = &mut block.tail {
