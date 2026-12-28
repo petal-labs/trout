@@ -79,4 +79,4 @@ The workspace forbids unsafe Rust except in the reviewed `trout-rt-abi` crate, w
 
 ### Link a C host
 
-Use `cargo build --release -p trout-rt-abi` to build `target/release/libtrout_rt.a`. Link the archive with the compiled Trout objects and include [trout_rt.h](crates/trout-rt-abi/include/trout_rt.h). Run `cargo rustc --release -p trout-rt-abi -- --print native-static-libs` to list the system libraries required by the target.
+Use `cargo build --profile runtime -p trout-rt-abi` to build `target/runtime/libtrout_rt.a`. Link the archive with the compiled Trout objects and include [trout_rt.h](crates/trout-rt-abi/include/trout_rt.h). Run `cargo rustc --profile runtime -p trout-rt-abi -- --print native-static-libs` to list the system libraries required by the target.

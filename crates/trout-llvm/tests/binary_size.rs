@@ -79,7 +79,8 @@ fn build_release_runtime_archive(scratch: &Path) -> (Vec<u8>, String) {
             manifest.to_str().unwrap(),
             "--locked",
             "--offline",
-            "--release",
+            "--profile",
+            "runtime",
             "--target-dir",
         ])
         .arg(&rt_target)
@@ -100,7 +101,7 @@ fn build_release_runtime_archive(scratch: &Path) -> (Vec<u8>, String) {
     );
 
     let archive =
-        fs::read(rt_target.join("release/libtrout_rt.a")).expect("read release/libtrout_rt.a");
+        fs::read(rt_target.join("runtime/libtrout_rt.a")).expect("read runtime/libtrout_rt.a");
     let link_libs = fs::read_to_string(&libs_file)
         .expect("read native-static-libs")
         .trim()

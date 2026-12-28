@@ -73,7 +73,11 @@ def discover_trout_rt_archive() -> Path | None:
     if env := os.environ.get("TROUT_RT_ARCHIVE"):
         p = Path(env)
         return p if p.is_file() else None
-    for cand in (REPO / "target/release/libtrout_rt.a", REPO / "target/debug/libtrout_rt.a"):
+    for cand in (
+        REPO / "target/runtime/libtrout_rt.a",
+        REPO / "target/release/libtrout_rt.a",
+        REPO / "target/debug/libtrout_rt.a",
+    ):
         if cand.is_file():
             return cand
     return None
@@ -350,7 +354,7 @@ def main() -> None:
     clang_bin = os.environ.get("TROUT_CC") or shutil.which("clang") or "clang"
 
     if "trout" in requested_langs and trout_bin is None:
-        sys.exit("error: trout binary not found; build with `cargo build --release -p trout-cli -p trout-rt-abi` or set TROUT_BIN")
+        sys.exit("error: trout binary not found; build with `cargo build --release -p trout-cli && cargo build --profile runtime -p trout-rt-abi` or set TROUT_BIN")
     if "rust" in requested_langs and rustc_bin is None:
         print("warning: rustc not found on PATH; skipping Rust benchmarks", file=sys.stderr)
     if "blood" in requested_langs and blood_bin is None:

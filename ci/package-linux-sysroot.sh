@@ -49,12 +49,12 @@ CARGO_ENCODED_RUSTFLAGS="-Cinstrument-coverage=off" \
     cargo rustc \
     --manifest-path "$ROOT_DIR/crates/trout-rt-abi/Cargo.toml" \
     --locked \
-    --release \
+    --profile runtime \
     --target "$TARGET" \
     --target-dir "$RT_TARGET_DIR" \
     -- --print "native-static-libs=$LIBS_FILE"
 
-cp "$RT_TARGET_DIR/$TARGET/release/libtrout_rt.a" "$OUT_DIR/lib/libtrout_rt.a"
+cp "$RT_TARGET_DIR/$TARGET/runtime/libtrout_rt.a" "$OUT_DIR/lib/libtrout_rt.a"
 rm -rf "$RT_TARGET_DIR"
 
 # Ensure link-libs.txt is clean single-line flags

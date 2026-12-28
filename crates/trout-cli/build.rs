@@ -43,7 +43,8 @@ fn main() {
             "../trout-rt-abi/Cargo.toml",
             "--locked",
             "--offline",
-            "--release",
+            "--profile",
+            "runtime",
             "--jobs",
             "1",
             "--target",
@@ -62,7 +63,7 @@ fn main() {
         .status()
         .expect("invoke Cargo for the native runtime");
     assert!(status.success(), "failed to build libtrout_rt.a");
-    let archive = dir.join(target).join("release/libtrout_rt.a");
+    let archive = dir.join(target).join("runtime/libtrout_rt.a");
     println!(
         "cargo:rustc-env=TROUT_RUNTIME_ARCHIVE={}",
         archive.display()

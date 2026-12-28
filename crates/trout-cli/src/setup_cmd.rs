@@ -73,7 +73,11 @@ fn discover_external_runtime_archive() -> Option<PathBuf> {
             }
         }
     }
-    for rel in ["target/release/libtrout_rt.a", "target/debug/libtrout_rt.a"] {
+    for rel in [
+        "target/runtime/libtrout_rt.a",
+        "target/release/libtrout_rt.a",
+        "target/debug/libtrout_rt.a",
+    ] {
         let p = PathBuf::from(rel);
         if p.is_file() {
             return Some(p);

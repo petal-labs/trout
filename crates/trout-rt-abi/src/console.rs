@@ -1,7 +1,7 @@
 //! Console output through the C library's `write`, with no Rust formatting or
 //! `std::io` machinery, so a program that only prints links almost no runtime.
 use std::ffi::c_void;
-use std::sync::Once;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(not(any(unix, target_os = "wasi")))]
 compile_error!("the console runtime needs a POSIX or wasi-libc C library");
@@ -57,23 +57,50 @@ extern "C" fn ignore_sigpipe(_sig: i32) {}
 /// resets to the default across exec, so spawned children are unaffected. It
 /// replaces whatever was installed before, unconditionally: the I/O runtime's
 /// own SIGPIPE registration only needs the signal to be caught, and if it
-/// registers later it chains to this handler. `Once` makes concurrent callers
-/// wait until the handler is in place.
+/// registers later it chains to this handler. An atomic state machine (0 = not
+/// started, 1 = installing, 2 = done) makes concurrent callers wait until the
+/// handler is in place; unlike `Once` it has no poisoning path, so no code that
+/// can panic is reachable from console output.
 #[cfg(unix)]
 fn catch_sigpipe() {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    if STATE
+        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire)
+        .is_ok()
+    {
         // SAFETY: `signal` is given a valid signal number and an `extern "C" fn(i32)`
         // handler that does nothing, which is async-signal-safe.
         let previous = unsafe { signal(SIGPIPE, ignore_sigpipe as extern "C" fn(i32) as usize) };
         if previous == SIG_ERR {
             leave(1);
         }
-    });
+        STATE.store(2, Ordering::Release);
+    } else {
+        while STATE.load(Ordering::Acquire) != 2 {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 #[cfg(not(unix))]
 fn catch_sigpipe() {}
+
+/// The bytes after the first `n`, or exit 1 if `n` exceeds the length (which a
+/// correct `write` never reports). Unlike `&bytes[n..]` it cannot panic.
+fn advance(bytes: &[u8], n: usize) -> &[u8] {
+    match bytes.get(n..) {
+        Some(rest) => rest,
+        None => leave(1),
+    }
+}
+
+/// Store `byte` at `buf[at]`, or exit 1 when `at` is out of range. Cannot panic.
+fn put(buf: &mut [u8], at: usize, byte: u8) {
+    match buf.get_mut(at) {
+        Some(slot) => *slot = byte,
+        None => leave(1),
+    }
+}
 
 /// Write every byte to `fd`, retrying EINTR and short writes; any other error exits 1.
 fn write_all(fd: i32, mut bytes: &[u8]) {
@@ -81,7 +108,7 @@ fn write_all(fd: i32, mut bytes: &[u8]) {
         // SAFETY: `bytes` is a live slice, so the pointer is readable for its length.
         let n = unsafe { write(fd, bytes.as_ptr().cast(), bytes.len()) };
         if n > 0 {
-            bytes = &bytes[n as usize..];
+            bytes = advance(bytes, n as usize);
         } else if n == 0 || last_errno() != EINTR {
             leave(1);
         }
@@ -94,9 +121,13 @@ pub fn write_line(bytes: &[u8]) {
     catch_sigpipe();
     let mut line = [0u8; 512];
     if bytes.len() < line.len() {
-        line[..bytes.len()].copy_from_slice(bytes);
-        line[bytes.len()] = b'\n';
-        write_all(1, &line[..=bytes.len()]);
+        // SAFETY: `bytes.len() < line.len()`, so the copy stays inside `line`, and a
+        // live `&[u8]` cannot overlap the local array.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), line.as_mut_ptr(), bytes.len()) };
+        put(&mut line, bytes.len(), b'\n');
+        // SAFETY: `bytes.len() + 1 <= line.len()`, so the pointer and length are in bounds.
+        let out = unsafe { core::slice::from_raw_parts(line.as_ptr(), bytes.len() + 1) };
+        write_all(1, out);
         return;
     }
     let iov = [
@@ -120,10 +151,23 @@ pub fn write_line(bytes: &[u8]) {
         }
     };
     if written < bytes.len() {
-        write_all(1, &bytes[written..]);
+        write_all(1, advance(bytes, written));
         write_all(1, b"\n");
     } else if written == bytes.len() {
         write_all(1, b"\n");
+    }
+}
+
+/// Fill `buf` from the end with the decimal digits of `rest`, returning the
+/// index of the first digit.
+fn digits_into(buf: &mut [u8], mut at: usize, mut rest: u64) -> usize {
+    loop {
+        at = at.wrapping_sub(1);
+        put(buf, at, b'0' + (rest % 10) as u8);
+        rest /= 10;
+        if rest == 0 {
+            return at;
+        }
     }
 }
 
@@ -131,22 +175,14 @@ pub fn write_line(bytes: &[u8]) {
 pub fn print_i64(value: i64) {
     let mut buf = [0u8; 21];
     let mut at = buf.len() - 1;
-    buf[at] = b'\n';
-    let mut rest = value.unsigned_abs();
-    loop {
-        at -= 1;
-        buf[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
+    put(&mut buf, at, b'\n');
+    at = digits_into(&mut buf, at, value.unsigned_abs());
     if value < 0 {
-        at -= 1;
-        buf[at] = b'-';
+        at = at.wrapping_sub(1);
+        put(&mut buf, at, b'-');
     }
     catch_sigpipe();
-    write_all(1, &buf[at..]);
+    write_all(1, advance(&buf, at));
 }
 
 /// Write `trout trap (<code>): <reason>` and a newline to stderr, then exit.
@@ -160,36 +196,36 @@ pub fn trap(code: i64) -> ! {
         _ => "runtime trap",
     };
     let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    let mut rest = code.unsigned_abs();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
+    let end = digits.len();
+    let at = digits_into(&mut digits, end, code.unsigned_abs());
     let mut line = [0u8; 96];
-    let mut len = 0;
+    let mut len = 0usize;
     let mut push = |bytes: &[u8]| {
-        line[len..len + bytes.len()].copy_from_slice(bytes);
+        if bytes.len() > line.len().wrapping_sub(len) {
+            leave((code & 255) as i32);
+        }
+        // SAFETY: the check above guarantees `len + bytes.len() <= line.len()`, and a
+        // live `&[u8]` cannot overlap the local array.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), line.as_mut_ptr().add(len), bytes.len())
+        };
         len += bytes.len();
     };
     push(b"trout trap (");
     if code < 0 {
         push(b"-");
     }
-    push(&digits[at..]);
+    push(advance(&digits, at));
     push(b"): ");
     push(reason.as_bytes());
     push(b"\n");
-    let mut out: &[u8] = &line[..len];
+    // SAFETY: `push` keeps `len <= line.len()`.
+    let mut out: &[u8] = unsafe { core::slice::from_raw_parts(line.as_ptr(), len) };
     while !out.is_empty() {
         // SAFETY: `out` is a live slice, so the pointer is readable for its length.
         let n = unsafe { write(2, out.as_ptr().cast(), out.len()) };
         if n > 0 {
-            out = &out[n as usize..];
+            out = advance(out, n as usize);
         } else if n == 0 || last_errno() != EINTR {
             break;
         }
