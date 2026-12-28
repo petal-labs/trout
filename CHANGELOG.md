@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Console printing of strings, bytes and integers, and the trap message, now write directly with `write(2)` instead of Rust's `std::io` and formatting, so programs that only print no longer link Rust's formatting machinery for output; stdout bytes, SIGPIPE handling (a closed pipe still exits 1, via a no-op handler that resets across `exec`) and trap text and exit codes are unchanged. (#149)
 - Programs that use `StackPool::virtual` but no host I/O no longer link the I/O runtime (compression, crypto, network, processes): pool teardown now releases handles through a late-bound hook that the I/O table installs on first use, so a pure-pool program has no link edge to it. Stripped `sieve` shrinks from 2.62 MB to 360 KB on macOS ARM64 and from 1.97 MB to 333 KB on native Linux ARM64; `matmul_f64` and `json_parse` shrink by the same amount. Handle release at scope exit is unchanged. (#147)
 - Freestanding `wasm32-unknown-unknown` modules now export only `main`, test functions in test builds, and `pub fn`s outside the standard library (including dependency packages) instead of every lowered function; all other functions are internal and not exported (they get internal linkage and are inlined or dropped), so a host that called a private function by name must make it `pub`. (#146)
 - Freestanding Wasm builds no longer fail with `undefined symbol: __multi3` when LLVM turns a loop (such as a sum of `i * i`) into a 128-bit closed form: the module now carries its own `__multi3`, which is not exported. (#173)

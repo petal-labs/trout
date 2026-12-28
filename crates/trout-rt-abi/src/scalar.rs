@@ -1,6 +1,8 @@
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::console;
 use trout_runtime::compiled_abi;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-forward!(trout_rt_print_i64(value: i64) -> () = compiled_abi::print_i64);
+forward!(trout_rt_print_i64(value: i64) -> () = console::print_i64);
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 forward!(trout_rt_print_f64(value: f64) -> () = compiled_abi::print_f64);
@@ -14,7 +16,7 @@ pub unsafe extern "C" fn trout_rt_print_str(text: *const std::ffi::c_char) {
         trout_rt_trap(100);
     }
     // SAFETY: the caller supplies a terminated string, and the borrow ends before returning.
-    compiled_abi::write_line(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes());
+    console::write_line(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes());
 }
 
 /// # Safety
@@ -23,7 +25,7 @@ pub unsafe extern "C" fn trout_rt_print_str(text: *const std::ffi::c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn trout_rt_print_bytes(data: *const u8, len: i64) {
     // SAFETY: the caller guarantees the lifetime and extent of this borrow.
-    compiled_abi::write_line(unsafe { byte_slice(data, len) });
+    console::write_line(unsafe { byte_slice(data, len) });
 }
 
 /// # Safety
@@ -46,4 +48,7 @@ pub(super) unsafe fn byte_slice<'a>(data: *const u8, len: i64) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(data, len as usize) }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+forward!(trout_rt_trap(code: i64) -> ! = console::trap);
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 forward!(trout_rt_trap(code: i64) -> ! = compiled_abi::trap);

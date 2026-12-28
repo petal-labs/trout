@@ -6,6 +6,8 @@ macro_rules! forward {
         pub extern "C" fn $name($($arg: $ty),*) -> $ret { $f($($arg),*) }
     };
 }
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod console;
 mod memory;
 mod scalar;
 mod scope;
