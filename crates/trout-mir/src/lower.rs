@@ -312,6 +312,12 @@ impl MonoInstanceKey {
     }
 }
 
+/// A function-value specialization: callee, type arguments and its bound callbacks, with
+/// captures already renamed to `capture.N` so a forwarded callback compares equal.
+type ClosureInstanceKey = (String, Vec<ResolvedTy>, BTreeMap<String, Closure>);
+/// Interned bindings and their tags for one `(callee, type arguments)` pair.
+type ClosureInstances = Vec<(BTreeMap<String, Closure>, usize)>;
+
 struct WorkspaceIndex {
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
@@ -327,6 +333,9 @@ struct WorkspaceIndex {
     variant_to_enum: BTreeMap<String, String>,
     mono_queue: VecDeque<MonoInstanceKey>,
     mono_seen: BTreeSet<String>,
+    /// Tags of function-value specializations, interned by structural key so a forwarded
+    /// callback (direct or mutual recursion) reuses its instance instead of minting a new one.
+    closure_instances: BTreeMap<(String, Vec<ResolvedTy>), ClosureInstances>,
     next_closure_tag: usize,
     runtime_fns: BTreeMap<String, MirExternFn>,
     helper_fns: BTreeMap<String, MirFn>,
@@ -353,6 +362,7 @@ impl WorkspaceIndex {
             variant_to_enum: BTreeMap::new(),
             mono_queue: VecDeque::new(),
             mono_seen: BTreeSet::new(),
+            closure_instances: BTreeMap::new(),
             next_closure_tag: 0,
             runtime_fns: BTreeMap::new(),
             helper_fns: BTreeMap::new(),
@@ -674,6 +684,22 @@ impl WorkspaceIndex {
                     "struct `{struct_name}` does not implement `spec {spec_name}`"
                 ))
             })
+    }
+
+    /// Returns the tag of the specialization `key` names, allocating one on first sight.
+    fn closure_tag_for(&mut self, key: ClosureInstanceKey) -> usize {
+        let (fn_name, type_args, bindings) = key;
+        let instances = self
+            .closure_instances
+            .entry((fn_name, type_args))
+            .or_default();
+        if let Some((_, tag)) = instances.iter().find(|(b, _)| *b == bindings) {
+            return *tag;
+        }
+        let tag = self.next_closure_tag;
+        self.next_closure_tag += 1;
+        instances.push((bindings, tag));
+        tag
     }
 
     fn enqueue_mono(
@@ -1112,7 +1138,7 @@ impl LoweredVal {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VarBinding {
     mir_name: String,
     ty: ResolvedTy,
@@ -5144,13 +5170,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
-        let closure_tag = if closure_bindings.is_empty() {
-            None
-        } else {
-            let tag = self.index.next_closure_tag;
-            self.index.next_closure_tag += 1;
-            Some(tag)
-        };
+        closures::check_closure_growth(&sig.name, &closure_bindings)?;
 
         let mut mut_scalar_writebacks: Vec<(VarBinding, String)> = Vec::new();
         for (p, a) in params.iter().zip(args) {
@@ -5249,7 +5269,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let type_args = sig
+        let type_args: Vec<ResolvedTy> = sig
             .generics
             .iter()
             .filter(|g| !g.is_effect)
@@ -5314,6 +5334,13 @@ impl<'a> FnLowerer<'a> {
             &mut mir_args,
             &mut mut_scalar_writebacks,
         )?;
+        let closure_tag = (!closure_bindings.is_empty()).then(|| {
+            self.index.closure_tag_for((
+                fn_name.to_owned(),
+                type_args.clone(),
+                closure_bindings.clone(),
+            ))
+        });
         let callee_export =
             self.index
                 .enqueue_mono(fn_name.to_owned(), type_args, closure_bindings, closure_tag);

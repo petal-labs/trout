@@ -103,10 +103,13 @@ impl FnLowerer<'_> {
         closures: BTreeMap<String, Closure>,
         ret: ResolvedTy,
     ) -> Result<LoweredVal, LowerError> {
+        // Inlining re-enters by name, so any recursion here would inline without bound,
+        // whatever callbacks it forwards; closure re-wrapping is bounded before this call.
         if self.inline.iter().any(|r| r.name == decl.sig.name) {
-            return Err(err(
-                "recursive suspension requires an unbounded future frame",
-            ));
+            return Err(err(format!(
+                "recursive function `{}` suspends inside an `async scope` task, which would need an unbounded future frame; rewrite the recursion as a loop",
+                decl.sig.name
+            )));
         }
         let vars = self.frame_parameters(&decl.sig, &subst, args)?;
         let (dst, scalar, label) = self.frame_return(&decl.sig.name, &ret)?;
