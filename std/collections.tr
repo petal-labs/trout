@@ -475,40 +475,70 @@ impl[K: Hash + Eq, V] HashMap[K, V] {
         self.len <= 0
     }
 
+    // Same probe sequence as `locate`, writing at the first matching or empty slot.
     pub fn insert(mut self, key: K, value: V) -> bool {
-        let i = locate[K, V](self, key)
-        if i < 0 {
-            return false
-        }
         let mut slots = self.slots
-        let slot = match core::get(slots, i) {
-            Some(x) => x,
-            None => return false,
-        }
-        let new = match slot {
-            Some(_) => 0,
-            None => 1,
-        }
-        if !core::set(mut slots, i, Some((key, value))) {
+        let n = slots.len
+        if n <= 0 {
             return false
         }
-        self.len += new
-        true
+        let mut i = (key.hash() % (n as u64)) as i64
+        for probes in 0..n {
+            let slot = match core::get(slots, i) {
+                Some(x) => x,
+                None => return false,
+            }
+            match slot {
+                Some(pair) => {
+                    let (k, v) = pair
+                    if k.eq(key) {
+                        return core::set(mut slots, i, Some((key, value)))
+                    }
+                },
+                None => {
+                    if !core::set(mut slots, i, Some((key, value))) {
+                        return false
+                    }
+                    self.len += 1
+                    return true
+                },
+            }
+            i += 1
+            if i == n {
+                i = 0
+            }
+        }
+        false
     }
 
+    // Same probe sequence as `locate`, returning the value without a second slot read.
     pub fn lookup(self, key: K) -> Option[V] {
-        let i = locate[K, V](self, key)
-        let slot = match core::get(self.slots, i) {
-            Some(x) => x,
-            None => return None,
+        let slots = self.slots
+        let n = slots.len
+        if n <= 0 {
+            return None
         }
-        match slot {
-            Some(pair) => {
-                let (k, v) = pair
-                Some(v)
-            },
-            None => None,
+        let mut i = (key.hash() % (n as u64)) as i64
+        for probes in 0..n {
+            let slot = match core::get(slots, i) {
+                Some(x) => x,
+                None => return None,
+            }
+            match slot {
+                Some(pair) => {
+                    let (k, v) = pair
+                    if k.eq(key) {
+                        return Some(v)
+                    }
+                },
+                None => return None,
+            }
+            i += 1
+            if i == n {
+                i = 0
+            }
         }
+        None
     }
 
     pub fn get(self, key: K) -> Option[V] {
@@ -702,7 +732,10 @@ fn locate[K: Hash + Eq, V](m: HashMap[K, V], key: K) -> i64 {
             },
             None => return i,
         }
-        i = next_slot(i, n)
+        i += 1
+        if i == n {
+            i = 0
+        }
     }
     return -1
 }
