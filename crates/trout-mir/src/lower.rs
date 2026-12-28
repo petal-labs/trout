@@ -1874,10 +1874,13 @@ impl<'a> FnLowerer<'a> {
                     return self.store_val_into_words(&final_val, &addr, 0);
                 }
                 let rhs = self.lower_expr(value, Some(&elem_ty))?;
+                let packed32 = Self::packed32(&elem_ty);
                 let final_val = if op == AssignOp::Eq {
                     rhs
                 } else {
-                    let cur = if elem_ty.is_f32() {
+                    let cur = if let Some(signed) = packed32 {
+                        self.load_packed32(&data_ptr, idx_op.clone(), &elem_ty, signed)
+                    } else if elem_ty.is_f32() {
                         let bits = self.fresh_local("sl_cur_f32b", MirType::I64);
                         self.emit(MirStmt::LoadI64 {
                             dst: bits.clone(),
@@ -1919,7 +1922,9 @@ impl<'a> FnLowerer<'a> {
                 let LoweredVal::Scalar { op: val_op, .. } = final_val else {
                     return Err(err("slice element assignment requires scalar element"));
                 };
-                if elem_ty.is_f32() {
+                if packed32.is_some() {
+                    self.store_packed32(&data_ptr, idx_op, val_op, &elem_ty);
+                } else if elem_ty.is_f32() {
                     let bits = self.fresh_local("sl_f32b", MirType::I64);
                     self.emit(MirStmt::BitcastF32ToI64 {
                         dst: bits.clone(),
@@ -2450,6 +2455,7 @@ impl<'a> FnLowerer<'a> {
                     lowered.push(ev);
                 }
                 let packed = elem_ty == ResolvedTy::Int(IntKind::U8);
+                let packed32 = Self::packed32(&elem_ty).is_some();
                 let data_ptr = self.fresh_local("arr_data", MirType::PtrI64);
                 if elems.is_empty() {
                     self.emit(MirStmt::ByteLiteral {
@@ -2461,6 +2467,8 @@ impl<'a> FnLowerer<'a> {
                         dst: data_ptr.clone(),
                         words: (if packed {
                             elems.len().div_ceil(8) as u64
+                        } else if packed32 {
+                            elems.len().div_ceil(2) as u64
                         } else {
                             elems.len() as u64 * self.index.word_count(&elem_ty)?
                         })
@@ -2477,6 +2485,16 @@ impl<'a> FnLowerer<'a> {
                             idx: MirOperand::ConstI64(i as i64),
                             val: op.clone(),
                         });
+                    } else if packed32 {
+                        let LoweredVal::Scalar { op, .. } = ev else {
+                            return Err(err("expected a 32-bit scalar"));
+                        };
+                        self.store_packed32(
+                            &data_ptr,
+                            MirOperand::ConstI64(i as i64),
+                            op.clone(),
+                            &elem_ty,
+                        );
                     } else {
                         self.store_val_into_words(
                             ev,
@@ -2552,18 +2570,8 @@ impl<'a> FnLowerer<'a> {
                         op: MirOperand::Local(dst),
                         ty: elem_ty.clone(),
                     })
-                } else if elem_ty.is_f32() {
-                    let bits = self.fresh_local("sl_f32b", MirType::I64);
-                    self.load_indexed_int(&bits, &data_ptr, idx_op, false);
-                    let dst = self.fresh_local("sl_f32", MirType::F32);
-                    self.emit(MirStmt::BitcastI64ToF32 {
-                        dst: dst.clone(),
-                        val: MirOperand::Local(bits),
-                    });
-                    Ok(LoweredVal::Scalar {
-                        op: MirOperand::Local(dst),
-                        ty: ResolvedTy::F32,
-                    })
+                } else if let Some(signed) = Self::packed32(&elem_ty) {
+                    Ok(self.load_packed32(&data_ptr, idx_op, &elem_ty, signed))
                 } else {
                     let dst = self.fresh_local("sl_v", MirType::I64);
                     self.load_indexed_int(
@@ -5462,6 +5470,14 @@ impl<'a> FnLowerer<'a> {
             });
         } else if elem_ty == ResolvedTy::Int(IntKind::U8) {
             self.emit(MirStmt::PoolAllocU8 {
+                pool: pool_mir.into(),
+                len: MirOperand::Local(len_loc.clone()),
+                dst_ok: ok_loc.clone(),
+                dst_ptr: ptr_loc.clone(),
+                fallible,
+            });
+        } else if Self::packed32(&elem_ty).is_some() {
+            self.emit(MirStmt::PoolAllocI32 {
                 pool: pool_mir.into(),
                 len: MirOperand::Local(len_loc.clone()),
                 dst_ok: ok_loc.clone(),

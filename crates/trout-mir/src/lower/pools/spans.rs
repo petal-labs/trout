@@ -1,9 +1,78 @@
 use super::*;
 
 impl FnLowerer<'_> {
+    /// Packed 32-bit scalar columns: `Some(signed)` for `i32`/`u32`/`f32`.
+    pub(in crate::lower) fn packed32(elem: &ResolvedTy) -> Option<bool> {
+        match elem {
+            ResolvedTy::Int(IntKind::I32) => Some(true),
+            ResolvedTy::Int(IntKind::U32) | ResolvedTy::F32 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Loads packed element `idx` of `data` as a scalar of type `elem`.
+    pub(in crate::lower) fn load_packed32(
+        &mut self,
+        data: &str,
+        idx: MirOperand,
+        elem: &ResolvedTy,
+        signed: bool,
+    ) -> LoweredVal {
+        let bits = self.fresh_local("p32", MirType::I64);
+        self.emit(MirStmt::LoadI32 {
+            dst: bits.clone(),
+            base: data.into(),
+            idx,
+            signed,
+        });
+        if elem.is_f32() {
+            let dst = self.fresh_local("p32f", MirType::F32);
+            self.emit(MirStmt::BitcastI64ToF32 {
+                dst: dst.clone(),
+                val: Local(bits),
+            });
+            return LoweredVal::Scalar {
+                op: Local(dst),
+                ty: ResolvedTy::F32,
+            };
+        }
+        LoweredVal::Scalar {
+            op: Local(bits),
+            ty: elem.clone(),
+        }
+    }
+
+    /// Stores scalar `val` (already of the element type) at packed element `idx`.
+    pub(in crate::lower) fn store_packed32(
+        &mut self,
+        data: &str,
+        idx: MirOperand,
+        val: MirOperand,
+        elem: &ResolvedTy,
+    ) {
+        let val = if elem.is_f32() {
+            let bits = self.fresh_local("p32b", MirType::I64);
+            self.emit(MirStmt::BitcastF32ToI64 {
+                dst: bits.clone(),
+                val,
+            });
+            Local(bits)
+        } else {
+            val
+        };
+        self.emit(MirStmt::StoreI32 {
+            base: data.into(),
+            idx,
+            val,
+        });
+    }
+
     pub(in crate::lower) fn element_bytes(&self, elem: &ResolvedTy) -> Result<i64, LowerError> {
         if *elem == ResolvedTy::Int(IntKind::U8) {
             return Ok(1);
+        }
+        if Self::packed32(elem).is_some() {
+            return Ok(4);
         }
         self.index
             .word_count(elem)?
@@ -26,6 +95,9 @@ impl FnLowerer<'_> {
                 ty: elem.clone(),
             });
         }
+        if let Some(signed) = Self::packed32(elem) {
+            return Ok(self.load_packed32(ptr, C(0), elem, signed));
+        }
         self.load_val_from_words(ptr, 0, elem)
     }
 
@@ -44,6 +116,13 @@ impl FnLowerer<'_> {
                 idx: C(0),
                 val: op.clone(),
             });
+            return Ok(());
+        }
+        if Self::packed32(elem).is_some() {
+            let LoweredVal::Scalar { op, .. } = val else {
+                return Err(err("expected a 32-bit scalar"));
+            };
+            self.store_packed32(ptr, C(0), op.clone(), elem);
             return Ok(());
         }
         self.store_val_into_words(val, ptr, 0)

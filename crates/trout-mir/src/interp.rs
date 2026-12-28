@@ -536,6 +536,13 @@ impl<'a> Machine<'a> {
                         dst_ptr,
                         ..
                     }
+                    | MirStmt::PoolAllocI32 {
+                        pool,
+                        len,
+                        dst_ok,
+                        dst_ptr,
+                        ..
+                    }
                     | MirStmt::PoolAllocI64 {
                         pool,
                         len,
@@ -556,8 +563,11 @@ impl<'a> Machine<'a> {
                             .ok_or_else(|| ierr(format!("unknown pool `{pool}`")))?
                             .as_ptr()?;
                         let n = eval_op(len, &env)?.as_i64()?;
-                        let packed = matches!(stmt, MirStmt::PoolAllocU8 { .. });
-                        let stride = if packed { 1 } else { 8 };
+                        let stride = match stmt {
+                            MirStmt::PoolAllocU8 { .. } => 1,
+                            MirStmt::PoolAllocI32 { .. } => 4,
+                            _ => 8,
+                        };
                         let needed = n.checked_mul(stride).and_then(|size| {
                             size.checked_add(stride - 1 + self.pool_slice_overhead as i64)
                         });
@@ -604,6 +614,33 @@ impl<'a> Machine<'a> {
                         let i = eval_op(idx, &env)?.as_i64()? as usize;
                         let byte = self.byte_at(id, i)?;
                         env.insert(dst.clone(), MVal::I64(i64::from(byte)));
+                    }
+                    MirStmt::LoadI32 {
+                        dst,
+                        base,
+                        idx,
+                        signed,
+                    } => {
+                        let id = env[base].as_ptr()?;
+                        let i = eval_op(idx, &env)?.as_i64()? as usize;
+                        let mut raw = [0u8; 4];
+                        for (k, slot) in raw.iter_mut().enumerate() {
+                            *slot = self.byte_at(id, i * 4 + k)?;
+                        }
+                        let v = if *signed {
+                            i64::from(i32::from_le_bytes(raw))
+                        } else {
+                            i64::from(u32::from_le_bytes(raw))
+                        };
+                        env.insert(dst.clone(), MVal::I64(v));
+                    }
+                    MirStmt::StoreI32 { base, idx, val } => {
+                        let id = env[base].as_ptr()?;
+                        let i = eval_op(idx, &env)?.as_i64()? as usize;
+                        let v = eval_op(val, &env)?.as_i64()? as u32;
+                        for (k, byte) in v.to_le_bytes().into_iter().enumerate() {
+                            self.store_byte(id, i * 4 + k, byte)?;
+                        }
                     }
                     MirStmt::StoreU8 { base, idx, val } => {
                         let id = env[base].as_ptr()?;

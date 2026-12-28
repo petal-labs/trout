@@ -1,0 +1,54 @@
+pub fn main() -> i64 ! IO {
+    pool p = StackPool::fixed(100)
+    let mut a = match p.try_alloc_slice[i32](8, 7) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    }
+    // 8 * 4 bytes + 3 bytes of alignment slack + 16 bytes of slice overhead,
+    // exactly what `trout query layout` / `layout_of[i32](8)` reports.
+    if p.remaining() != 100 - 51 {
+        return 2
+    }
+    a[1] = -5
+    a[2] += 10
+    a[7] = -2147483648
+    if a[0] != 7 || a[1] != -5 || a[2] != 17 || a[7] != -2147483648 {
+        return 3
+    }
+
+    pool q = StackPool::fixed(200)
+    let mut u = match q.try_alloc_slice[u32](3, 4000000000) {
+        Ok(s) => s,
+        Err(_) => return 4,
+    }
+    u[0] += 1
+    if u[0] != 4000000001 || u[1] != 4000000000 || q.remaining() != 200 - 31 {
+        return 5
+    }
+
+    pool r = StackPool::fixed(200)
+    let mut f = match r.try_alloc_slice[f32](2, 1.5) {
+        Ok(s) => s,
+        Err(_) => return 6,
+    }
+    f[1] = f[0] * 2.0
+    if f[1] != 3.0 || f[0] != 1.5 || r.remaining() != 200 - 27 {
+        return 7
+    }
+
+    pool w = StackPool::fixed(200)
+    let wide = match w.try_alloc_slice[i64](8, 1) {
+        Ok(s) => s,
+        Err(_) => return 8,
+    }
+    if wide[7] != 1 || w.remaining() != 200 - 87 {
+        return 9
+    }
+
+    let lit = [1, -2, 3]
+    if lit[0] + lit[1] + lit[2] != 2 {
+        return 10
+    }
+    println("ok")
+    0
+}

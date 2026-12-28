@@ -661,6 +661,13 @@ fn lower_fn_to_clif(
                     dst_ptr,
                     ..
                 }
+                | MirStmt::PoolAllocI32 {
+                    pool,
+                    len,
+                    dst_ok,
+                    dst_ptr,
+                    ..
+                }
                 | MirStmt::PoolAllocI64 {
                     pool,
                     len,
@@ -677,10 +684,10 @@ fn lower_fn_to_clif(
                 } => {
                     let p_ptr = builder.use_var(vars[pool]);
                     let n = eval_operand(len, &vars, &mut builder)?;
-                    let stride = if matches!(stmt, MirStmt::PoolAllocU8 { .. }) {
-                        1
-                    } else {
-                        8
+                    let stride = match stmt {
+                        MirStmt::PoolAllocU8 { .. } => 1,
+                        MirStmt::PoolAllocI32 { .. } => 4,
+                        _ => 8,
                     };
                     let overhead = pool_overhead as i64 + stride - 1;
                     let max_len = (i64::MAX - overhead) / stride;
@@ -731,6 +738,31 @@ fn lower_fn_to_clif(
                     let addr = builder.ins().iadd(p, i);
                     let byte = builder.ins().uload8(types::I64, trusted_mem, addr, 0);
                     builder.def_var(vars[dst], byte);
+                }
+                MirStmt::LoadI32 {
+                    dst,
+                    base,
+                    idx,
+                    signed,
+                } => {
+                    let p = builder.use_var(vars[base]);
+                    let i = eval_operand(idx, &vars, &mut builder)?;
+                    let off = builder.ins().imul_imm_s(i, 4);
+                    let addr = builder.ins().iadd(p, off);
+                    let v = if *signed {
+                        builder.ins().sload32(trusted_mem, addr, 0)
+                    } else {
+                        builder.ins().uload32(trusted_mem, addr, 0)
+                    };
+                    builder.def_var(vars[dst], v);
+                }
+                MirStmt::StoreI32 { base, idx, val } => {
+                    let p = builder.use_var(vars[base]);
+                    let i = eval_operand(idx, &vars, &mut builder)?;
+                    let v = eval_operand(val, &vars, &mut builder)?;
+                    let off = builder.ins().imul_imm_s(i, 4);
+                    let addr = builder.ins().iadd(p, off);
+                    builder.ins().istore32(trusted_mem, v, addr, 0);
                 }
                 MirStmt::StoreU8 { base, idx, val } => {
                     let p = builder.use_var(vars[base]);

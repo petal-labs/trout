@@ -837,6 +837,13 @@ fn emit_fn(
                     dst_ptr,
                     ..
                 }
+                | MirStmt::PoolAllocI32 {
+                    pool,
+                    len,
+                    dst_ok,
+                    dst_ptr,
+                    ..
+                }
                 | MirStmt::PoolAllocI64 {
                     pool,
                     len,
@@ -868,10 +875,10 @@ fn emit_fn(
                     let fail_lbl = format!("alloc_fail_{lbl_tag}");
                     let cont_lbl = format!("alloc_cont_{lbl_tag}");
 
-                    let stride = if matches!(stmt, MirStmt::PoolAllocU8 { .. }) {
-                        1i64
-                    } else {
-                        8
+                    let stride = match stmt {
+                        MirStmt::PoolAllocU8 { .. } => 1i64,
+                        MirStmt::PoolAllocI32 { .. } => 4,
+                        _ => 8,
                     };
                     let overhead = pool_overhead as i64 + stride - 1;
                     let valid = next_tmp();
@@ -942,6 +949,36 @@ fn emit_fn(
                     let _ = writeln!(out, "  {byte} = load i8, ptr {addr}, align 1");
                     let _ = writeln!(out, "  {ext} = zext i8 {byte} to i64");
                     let _ = writeln!(out, "  store i64 {ext}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::LoadI32 {
+                    dst,
+                    base,
+                    idx,
+                    signed,
+                } => {
+                    let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let (addr, word, ext) = (next_tmp(), next_tmp(), next_tmp());
+                    let _ = writeln!(
+                        out,
+                        "  {addr} = getelementptr inbounds i32, ptr {p}, i64 {i}"
+                    );
+                    let _ = writeln!(out, "  {word} = load i32, ptr {addr}, align 4");
+                    let op = if *signed { "sext" } else { "zext" };
+                    let _ = writeln!(out, "  {ext} = {op} i32 {word} to i64");
+                    let _ = writeln!(out, "  store i64 {ext}, ptr %{dst}.slot, align 8");
+                }
+                MirStmt::StoreI32 { base, idx, val } => {
+                    let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);
+                    let i = load_operand(out, idx, &mfn.locals, &mut next_tmp);
+                    let v = load_operand(out, val, &mfn.locals, &mut next_tmp);
+                    let (addr, word) = (next_tmp(), next_tmp());
+                    let _ = writeln!(
+                        out,
+                        "  {addr} = getelementptr inbounds i32, ptr {p}, i64 {i}"
+                    );
+                    let _ = writeln!(out, "  {word} = trunc i64 {v} to i32");
+                    let _ = writeln!(out, "  store i32 {word}, ptr {addr}, align 4");
                 }
                 MirStmt::StoreU8 { base, idx, val } => {
                     let p = load_ptr(out, base, &mfn.locals, &mut next_tmp);

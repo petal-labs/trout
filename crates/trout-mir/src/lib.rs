@@ -334,6 +334,26 @@ pub enum MirStmt {
         idx: MirOperand,
         val: MirOperand,
     },
+    /// Allocates `len` 4-byte, 4-aligned elements (packed `i32`/`u32`/`f32` columns).
+    PoolAllocI32 {
+        pool: String,
+        len: MirOperand,
+        dst_ok: String,
+        dst_ptr: String,
+        fallible: bool,
+    },
+    /// Loads the 4-byte element `idx`, sign- or zero-extending it to 64 bits.
+    LoadI32 {
+        dst: String,
+        base: String,
+        idx: MirOperand,
+        signed: bool,
+    },
+    StoreI32 {
+        base: String,
+        idx: MirOperand,
+        val: MirOperand,
+    },
     PoolAllocI64 {
         pool: String,
         len: MirOperand,
