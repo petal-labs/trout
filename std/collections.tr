@@ -2296,7 +2296,7 @@ fn hash_map_capacity_is_exact() {
 
 @test
 fn hash_map_randomized_against_reference() {
-    pool p = StackPool::fixed(1048576)
+    pool p = StackPool::fixed(262144)
     let mut m = match hash_map[i64, i64](mut p, 4096) {
         Ok(v) => v,
         Err(_) => {
