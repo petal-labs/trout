@@ -141,6 +141,7 @@ pub fn trap(code: i64) -> ! {
         _ => "runtime trap",
     };
     let _ = writeln!(io::stderr().lock(), "trout trap ({code}): {reason}");
+    crate::tty::restore_on_exit();
     std::process::exit((code & 255) as i32);
 }
 

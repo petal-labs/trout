@@ -35,7 +35,7 @@ getrandom = "0.4.4"
 
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
 # Stable std does not expose WASI device/inode metadata.
-rustix = { version = "1.1.7", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["fs", "termios", "event", "stdio"] }
 
 [target.'cfg(unix)'.dependencies]
 memmap2 = "0.9"

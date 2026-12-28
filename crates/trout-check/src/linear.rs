@@ -30,6 +30,7 @@ pub fn linear_handle(name: &str) -> bool {
             | "std__fs__TempFile"
             | "std__fs__Dir"
             | "std__process__Child"
+            | "std__tty__RawMode"
             | "std__process__ChildStdin"
             | "std__process__ChildStdout"
             | "std__process__ChildStderr"
@@ -111,7 +112,10 @@ pub(super) fn check(
         sigs,
         symbol: &d.sig.name,
         scope: None,
-        io_library: matches!(module, Some("std::fs" | "std::net" | "std::tls")),
+        io_library: matches!(
+            module,
+            Some("std::fs" | "std::net" | "std::tls" | "std::tty")
+        ),
         mapping_library: file.bundled_std && module == Some("std::fs"),
         compression_library: file.bundled_std && module == Some("std::compress"),
         crypto_library: module == Some("std::crypto"),

@@ -4,7 +4,7 @@ use crate::reactor::Reactor;
 use mio::{Interest, unix::SourceFd};
 use signal_hook::{
     SigId,
-    consts::{SIGHUP, SIGINT, SIGTERM},
+    consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH},
     low_level,
 };
 use std::collections::BTreeMap;
@@ -35,8 +35,10 @@ impl Signals {
             0 => SIGINT,
             1 => SIGTERM,
             2 => SIGHUP,
+            3 => SIGWINCH,
             _ => return Err(io::ErrorKind::InvalidInput.into()),
         };
+        crate::tty::note_listener(id);
         let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
         write.set_nonblocking(true)?;

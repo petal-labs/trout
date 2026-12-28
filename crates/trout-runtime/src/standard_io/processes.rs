@@ -72,6 +72,7 @@ impl FileTable {
         }
         if op == Op::ProcessExit && cfg!(any(unix, target_os = "wasi")) {
             let code = u8::try_from(arg).unwrap_or(1);
+            crate::tty::restore_on_exit();
             std::process::exit(i32::from(code));
         }
         #[cfg(unix)]

@@ -1,0 +1,66 @@
+use std::io
+
+pub enum TtyError {
+    Unsupported,
+    AlreadyRaw,
+    Failed(io::ErrorKind),
+}
+
+pub struct Size {
+    pub cols: i64,
+    pub rows: i64,
+}
+
+// Owns the terminal's raw mode. The original settings are restored by `leave_raw`,
+// when the owning pool exits, on a trap or `process::exit`, and on SIGINT,
+// SIGTERM or SIGHUP when the program does not listen for that signal.
+pub struct RawMode @p {
+    handle: i64,
+}
+
+fn error(status: i64) -> TtyError {
+    if status == -4 {
+        Unsupported
+    } else if status == -12 {
+        AlreadyRaw
+    } else {
+        Failed(io::error_kind_from_code(status))
+    }
+}
+
+// Raw mode behaves like cfmakeraw: no echo, line buffering, signal keys or
+// output post-processing. Under simulation it succeeds without touching a terminal.
+pub fn enter_raw(mut p: @stack) -> Result[RawMode, TtyError] @p ! IO, Alloc(p) {
+    let id = core::tty_raw(mut p, "")
+    if id < 0 {
+        return Err(error(id))
+    }
+    Ok(RawMode { handle: id })
+}
+
+// Terminal size of stdout, stderr or stdin, whichever is a terminal first.
+// Simulation reports 80 columns by 24 rows.
+pub fn size() -> Result[Size, TtyError] ! IO {
+    let packed = core::tty_size("", 0)
+    if packed < 0 {
+        return Err(error(packed))
+    }
+    Ok(Size { cols: packed / 65536, rows: packed % 65536 })
+}
+
+// Reads at least one available byte of stdin, bypassing line buffering. In an
+// async task this suspends until input arrives, so keystrokes, `Clock` timers
+// and other tasks make progress together. Returns Unsupported when stdin is
+// not a terminal and under simulation.
+pub fn read(mut buf: Bytes) -> Result[i64, TtyError] ! IO, Async {
+    let n = core::tty_read(mut buf, 0)
+    if n < 0 {
+        return Err(error(n))
+    }
+    Ok(n)
+}
+
+// Restores the original terminal settings and releases the handle.
+pub fn leave_raw(move raw: RawMode) -> bool ! IO {
+    core::tty_restore("", raw.handle) == 0
+}

@@ -33,6 +33,9 @@ fn simulated_probe(n: &str) -> Option<&'static str> {
         | "std__env__temp_dir"
         | "std__env__home_dir" => Some("Env"),
         "std__io__is_tty_stdin" | "std__io__is_tty_stdout" | "std__io__is_tty_stderr" => Some("IO"),
+        "std__tty__enter_raw" | "std__tty__leave_raw" | "std__tty__size" | "std__tty__read" => {
+            Some("IO")
+        }
         _ => None,
     }
 }
@@ -45,6 +48,8 @@ pub(super) fn host_effects(n: &str) -> &'static [&'static str] {
         "core::fs_mmap_view" | "core::fs_mmap_length" | "core::fs_mmap_close" => &["Mem"],
         "core::signal_listen" => &["Process"],
         "core::signal_wait" => &["Process", "Async"],
+        "core::tty_raw" | "core::tty_restore" | "core::tty_size" => &["IO"],
+        "core::tty_read" => &["IO", "Async"],
         "core::net_tls_system" => &["Net", "FS", "Env"],
         "core::net_tls_cert_file"
         | "core::net_tls_mutual_root_file"

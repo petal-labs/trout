@@ -35,6 +35,8 @@ pub fn main() -> i64 ! Async, Clock, FS, Env, Process {
         signal::Interrupt
     } else if name.eq("TERM") {
         signal::Terminate
+    } else if name.eq("WINCH") {
+        signal::Winch
     } else {
         signal::Hangup
     }

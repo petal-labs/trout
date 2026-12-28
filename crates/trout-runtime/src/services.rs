@@ -125,6 +125,38 @@ impl Services {
         let _ = (id, wait);
         crate::standard_io::io_error_code(io::ErrorKind::Unsupported)
     }
+    pub fn tty_read(&mut self, buf: &mut [u8]) -> i64 {
+        #[cfg(unix)]
+        if !self.is_sim() {
+            let pending = Wait {
+                op: Op::TtyRead,
+                id: 0,
+                deadline: Duration::MAX,
+                pending_socket: None,
+            };
+            loop {
+                let result = match crate::tty::read_ready(buf) {
+                    Ok(n) => i64::try_from(n).unwrap_or(-1),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if self.suspend(pending) {
+                            return crate::standard_io::IO_PENDING;
+                        }
+                        if let Err(e) = self.wait_for(&[pending]) {
+                            return crate::standard_io::io_error_code(e.kind());
+                        }
+                        continue;
+                    }
+                    Err(e) => crate::standard_io::io_error_code(e.kind()),
+                };
+                self.ack();
+                return result;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = buf;
+        crate::standard_io::io_error_code(io::ErrorKind::Unsupported)
+    }
     pub fn record(&mut self, event: impl FnOnce() -> String) {
         if self.is_sim() {
             self.trace

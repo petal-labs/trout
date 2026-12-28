@@ -1,0 +1,80 @@
+use std::bytes
+
+use std::clock
+
+use std::tty
+
+fn read_key() -> Result[i64, i64] ! IO, Async {
+    pool p = StackPool::fixed(64)
+    let mut buf = match Bytes::try_alloc(mut p, 8, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(9),
+    }
+    match tty::read(mut buf).await {
+        Ok(n) => if n > 0 && bytes::index_of_byte(buf, 113) >= 0 {
+            Err(7)
+        } else {
+            Err(8)
+        },
+        Err(_) => Err(9),
+    }
+}
+
+fn timer() -> Result[i64, i64] ! Async, Clock {
+    let _ = clock::sleep_ms(60000).await
+    Ok(0)
+}
+
+pub fn main() -> i64 ! IO, Async, Clock {
+    pool p = StackPool::fixed(128)
+    let raw = match tty::enter_raw(mut p) {
+        Ok(r) => r,
+        Err(tty::Unsupported) => return 10,
+        Err(_) => return 11,
+    }
+    let size = match tty::size() {
+        Ok(s) => s,
+        Err(_) => return 12,
+    }
+    if size.cols != 100 || size.rows != 30 {
+        return 13
+    }
+    println("ready")
+    let mut tasks = TaskPool::fixed(2)
+    let result = async scope(mut tasks) |s| {
+        let keys = s.spawn(read_key())
+        let tick = s.spawn(timer())
+        s.try_join(keys, tick).await
+    }
+    if !tty::leave_raw(move raw) {
+        return 14
+    }
+    match result {
+        Err(7) => 0,
+        _ => 15,
+    }
+}
+
+@sim_test
+fn simulation_has_a_virtual_terminal() ! IO, Async {
+    pool p = StackPool::fixed(128)
+    match tty::enter_raw(mut p) {
+        Ok(raw) => assert(tty::leave_raw(move raw)),
+        Err(_) => assert(false),
+    }
+    match tty::size() {
+        Ok(s) => {
+            assert_eq(s.cols, 80)
+            assert_eq(s.rows, 24)
+        },
+        Err(_) => assert(false),
+    }
+    let mut buf = match Bytes::try_alloc(mut p, 4, 0) {
+        Ok(b) => b,
+        Err(_) => return,
+    }
+    assert(match tty::read(mut buf).await {
+        Err(tty::Unsupported) => true,
+        _ => false,
+    })
+}

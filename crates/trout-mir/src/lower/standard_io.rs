@@ -588,7 +588,8 @@ impl FnLowerer<'_> {
                 | Op::MlDsa87Generate
                 | Op::MlDsa87FromSeed
                 | Op::SecretFromBytes
-                | Op::ProcessSpawn,
+                | Op::ProcessSpawn
+                | Op::TtyRaw,
                 [p, b],
             ) => (b, C(0), self.resource_owner(p)?),
             (

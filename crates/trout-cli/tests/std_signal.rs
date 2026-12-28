@@ -61,7 +61,7 @@ fn signals_wake_the_reactor_and_cancel_a_pending_sibling() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        for signal in ["INT", "TERM", "HUP"] {
+        for signal in ["INT", "TERM", "HUP", "WINCH"] {
             deliver(&dir, signal);
         }
     }

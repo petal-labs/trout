@@ -23,6 +23,7 @@ impl Wait {
             | Op::ClockSleepNs
             | Op::NetResolve
             | Op::SignalWait
+            | Op::TtyRead
             | Op::ScopePark
             | Op::ChannelWaitSend
             | Op::ChannelWaitRecv => None,
@@ -223,6 +224,11 @@ impl Services {
             .collect::<BTreeSet<_>>()
         {
             self.signals.register(&reactor, id)?;
+        }
+        #[cfg(unix)]
+        if waits.iter().any(|w| w.op == Op::TtyRead) {
+            use mio::unix::SourceFd;
+            reactor.register(&mut SourceFd(&0), usize::MAX - 64, Interest::READABLE)?;
         }
         let mut interests = BTreeMap::<i64, Interest>::new();
         for (id, write) in waits.iter().filter_map(|w| w.source()) {

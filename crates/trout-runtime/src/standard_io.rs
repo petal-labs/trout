@@ -601,6 +601,7 @@ pub struct FileTable {
     compression: BTreeMap<i64, (usize, compression::Stream)>,
     digests: BTreeMap<i64, (usize, crate::crypto::Sha256Stream)>,
     crypto_handles: BTreeMap<i64, (usize, crate::crypto::CryptoHandle)>,
+    raw_modes: BTreeMap<i64, (usize, ())>,
     events: Vec<(i64, i64)>,
     virtual_fs: Option<VirtualFs>,
     // The lowering stages a path or offset immediately before a two-argument op, without suspension.
@@ -633,6 +634,7 @@ impl FileTable {
             + self.subprocesses.len()
             + self.digests.len()
             + self.crypto_handles.len()
+            + self.raw_modes.len()
             + self.compression.len()
             + self.services.net.active()
             + usize::from(self.services.scope.is_some())
@@ -776,6 +778,7 @@ impl FileTable {
             .max(last_owned(&self.compression, start, extent))
             .max(last_owned(&self.digests, start, extent))
             .max(last_owned(&self.crypto_handles, start, extent))
+            .max(last_owned(&self.raw_modes, start, extent))
             .max(self.services.net.last_owned(start, extent))
         {
             self.release_handle(id);
@@ -791,12 +794,62 @@ impl FileTable {
             }
             return;
         }
-        if self.take_crypto_handle(id).is_some() {
+        if self.take_crypto_handle(id).is_some() || self.close_raw_mode(id) {
             return;
         }
         if self.take_digest(id).is_none() && !self.close(id) && !self.close_dir(id) {
             self.services.close(id);
         }
+    }
+    fn close_raw_mode(&mut self, id: i64) -> bool {
+        if self.raw_modes.remove(&id).is_none() {
+            return false;
+        }
+        if self.services.is_sim() {
+            self.services.record(|| format!("tty.restore {id}"));
+        } else {
+            crate::tty::leave_raw();
+        }
+        if let Some(scope) = &mut self.services.scope {
+            scope.released(id);
+        }
+        true
+    }
+    fn tty_input(&mut self, op: i64, arg: i64, owner: usize) -> i64 {
+        let sim = self.services.is_sim();
+        if !sim && !cfg!(unix) {
+            return io_error_code(ErrorKind::Unsupported);
+        }
+        if op == Op::TtyRestore as i64 {
+            return if self.close_raw_mode(arg) { 0 } else { -1 };
+        }
+        if op == Op::TtySize as i64 {
+            if sim {
+                return crate::tty::pack_size(80, 24);
+            }
+            return crate::tty::size().map_or_else(
+                |e| io_error_code(e.kind()),
+                |(cols, rows)| crate::tty::pack_size(cols, rows),
+            );
+        }
+        if !self.raw_modes.is_empty() {
+            return io_error_code(ErrorKind::AlreadyExists);
+        }
+        if !sim && let Err(e) = crate::tty::enter_raw() {
+            return io_error_code(e.kind());
+        }
+        let Some(id) = self.services.new_id() else {
+            crate::tty::leave_raw();
+            return io_error_code(ErrorKind::OutOfMemory);
+        };
+        self.raw_modes.insert(id, (owner, ()));
+        if sim {
+            self.services.record(|| format!("tty.raw {id}"));
+        }
+        if let Some(scope) = &mut self.services.scope {
+            scope.acquired(id);
+        }
+        id
     }
     fn new_crypto_handle(
         &mut self,
@@ -1361,6 +1414,10 @@ pub enum Op {
     IsTty,
     SignalListen,
     SignalWait,
+    TtyRaw,
+    TtyRestore,
+    TtySize,
+    TtyRead,
     ClockNowNs = 140,
     ClockSleepNs,
     ClockRealtime,
@@ -1790,6 +1847,10 @@ impl Op {
             "core::io_is_tty" => Self::IsTty,
             "core::signal_listen" => Self::SignalListen,
             "core::signal_wait" => Self::SignalWait,
+            "core::tty_raw" => Self::TtyRaw,
+            "core::tty_restore" => Self::TtyRestore,
+            "core::tty_size" => Self::TtySize,
+            "core::tty_read" => Self::TtyRead,
             "core::fs_temp_create" => Self::TempCreate,
             "core::fs_lock" => Self::FileLock,
             "core::fs_try_lock" => Self::FileTryLock,
@@ -1882,6 +1943,7 @@ impl Op {
                 | Self::ClockSleep
                 | Self::ClockSleepNs
                 | Self::SignalWait
+                | Self::TtyRead
                 | Self::NetAccept
                 | Self::NetUnixConnect
                 | Self::NetConnect
@@ -1952,6 +2014,7 @@ impl Op {
                 | Self::NetResolve
                 | Self::NetInterfaces
                 | Self::Stdin
+                | Self::TtyRead
                 | Self::Arg
                 | Self::CurrentDir
                 | Self::EnvVars
@@ -2797,6 +2860,9 @@ impl FileTable {
         if op == Op::SignalListen as i64 || op == Op::SignalWait as i64 {
             return self.services.signal(arg, op == Op::SignalWait as i64);
         }
+        if (Op::TtyRaw as i64..=Op::TtySize as i64).contains(&op) {
+            return self.tty_input(op, arg, owner);
+        }
         if op == Op::IsTty as i64 {
             use std::io::IsTerminal;
             return i64::from(
@@ -3090,6 +3156,9 @@ impl FileTable {
         }
         if let Some(op) = crate::threads::operation(op) {
             return self.threads.output(op, buf, arg);
+        }
+        if op == Op::TtyRead as i64 {
+            return self.services.tty_read(buf);
         }
         if op == Op::Zeroize as i64 {
             use zeroize::Zeroize;

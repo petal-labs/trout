@@ -224,7 +224,8 @@ The CLI embeds `std/` and also discovers `share/trout/std/`, `./std/`, or `TROUT
 - `std::io`          — `stdin`, `stdout`, `stderr`, `stdout_text`, `stderr_text`, `reader`, `buffered_writer` (`! IO`)
 - `std::env`         — arguments, variables, current directory and system paths (`! Env`), plus verified pure `exit_code`
 - `std::process`     — `command`, `spawn`, linear child pipes, bounded `output`, `id`, and `exit` (`! Process`)
-- `std::signal`      — register and asynchronously wait for interrupt, termination, or hangup
+- `std::signal`      — register and asynchronously wait for interrupt, termination, or hangup, or window resize
+- `std::tty`         — trap-safe raw mode, terminal size, and async stdin reads
 - `std::fs`          — `open`, `create`, `read`, `write`, `read_file`, `write_file`, `close` (`! FS`)
 - `std::clock`       — monotonic `Instant`, nanosecond `Duration`, `elapsed`, and `sleep`
 - `std::time`        — UTC `system_now` (`! Clock`), civil date arithmetic, and RFC 3339

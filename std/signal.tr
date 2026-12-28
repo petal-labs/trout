@@ -4,6 +4,7 @@ pub enum Signal {
     Interrupt,
     Terminate,
     Hangup,
+    Winch,
 }
 
 pub enum SignalError {
@@ -16,6 +17,7 @@ fn code(sig: Signal) -> i64 {
         Interrupt => 0,
         Terminate => 1,
         Hangup => 2,
+        Winch => 3,
     }
 }
 
