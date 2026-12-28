@@ -40,7 +40,7 @@ fn stripped_size(name: &str) -> u64 {
 
 #[test]
 fn hello_and_pure_pool_binaries_are_small() {
-    if Command::new("strip").arg("--version").output().is_err() && !cfg!(target_os = "macos") {
+    if Command::new("strip").arg("--version").output().is_err() {
         assert!(
             std::env::var_os("CI").is_none(),
             "strip is required in CI to measure binary sizes"
@@ -48,13 +48,21 @@ fn hello_and_pure_pool_binaries_are_small() {
         eprintln!("skipping: strip is not installed");
         return;
     }
-    // Mach-O arm64 pads each segment to 16 KB pages, so a stripped executable has
-    // a floor of about 32 KB regardless of code size; the macOS ceilings are the
-    // measured sizes plus one page of headroom.
+    // Ceilings are the measured stripped sizes plus headroom. Executables are padded to
+    // the target's segment alignment, which sets the floor regardless of code size:
+    // Mach-O arm64 uses 16 KB pages (hello: 33.8 KB, sieve and json_parse: 50.6 KB)
+    // and the GNU linker on aarch64 Linux uses 64 KB (every program here: 67.8 KB, of
+    // which `.text` is about 3.5 KB). x86-64 Linux has 4 KB pages (hello 14 KB).
     let limits: [(&str, u64); 3] = if cfg!(target_os = "macos") {
         [
             ("hello", 40 * 1024),
             ("sieve", 56 * 1024),
+            ("json_parse", 56 * 1024),
+        ]
+    } else if cfg!(target_arch = "aarch64") {
+        [
+            ("hello", 72 * 1024),
+            ("sieve", 72 * 1024),
             ("json_parse", 72 * 1024),
         ]
     } else {

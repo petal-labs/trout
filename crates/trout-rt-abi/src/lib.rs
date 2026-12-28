@@ -8,9 +8,13 @@ macro_rules! forward {
 }
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod console;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use console::trout_rt_trap;
 mod memory;
+mod pool_op;
 mod scalar;
 mod scope;
+mod utf8;
 pub use scalar::*;
 use trout_runtime::standard_io::{ReplayResult, process, vectored};
 

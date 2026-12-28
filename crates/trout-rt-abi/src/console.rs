@@ -72,6 +72,7 @@ fn catch_sigpipe() {
         // handler that does nothing, which is async-signal-safe.
         let previous = unsafe { signal(SIGPIPE, ignore_sigpipe as extern "C" fn(i32) as usize) };
         if previous == SIG_ERR {
+            // `leave` never returns, so waiting callers cannot spin forever.
             leave(1);
         }
         STATE.store(2, Ordering::Release);
@@ -231,4 +232,31 @@ pub fn trap(code: i64) -> ! {
         }
     }
     leave((code & 255) as i32)
+}
+
+// The C-ABI entry points that console-only programs reach live in this module so
+// that rustc places them in the same codegen unit as the code above. An ELF
+// linker extracts whole archive members, so sharing a unit with unrelated
+// entry points (for example `trout_rt_print_f64`) would pull in the host
+// services and std's panic and backtrace code through that unit's references.
+forward!(trout_rt_print_i64(value: i64) -> () = print_i64);
+forward!(trout_rt_trap(code: i64) -> ! = trap);
+
+/// # Safety
+/// A non-null pointer must refer to a readable NUL-terminated string for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trout_rt_print_str(text: *const std::ffi::c_char) {
+    if text.is_null() {
+        trap(100);
+    }
+    // SAFETY: the caller supplies a terminated string, and the borrow ends before returning.
+    write_line(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes());
+}
+
+/// # Safety
+/// For positive lengths, data must reference that many readable bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn trout_rt_print_bytes(data: *const u8, len: i64) {
+    // SAFETY: the caller guarantees the lifetime and extent of this borrow.
+    write_line(unsafe { crate::scalar::byte_slice(data, len) });
 }

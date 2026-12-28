@@ -1,15 +1,9 @@
 //! Value types for the native compiled-scope interface.
 use crate::CompiledScopeOutcome;
-use std::alloc::Layout;
 
-/// Layout of a mapping and its ownership header, including optional guard pages.
-pub fn mapping_layout(bytes: i64, header: Layout, guard: usize) -> Option<Layout> {
-    let inner = usize::try_from(bytes)
-        .ok()?
-        .checked_add(header.size())?
-        .checked_next_multiple_of(guard.max(1))?;
-    Layout::from_size_align(inner.checked_add(guard.checked_mul(2)?)?, header.align()).ok()
-}
+// Defined next to the pool operations so that a program that only maps pool memory
+// shares a codegen unit with no host services.
+pub use crate::pool_table::mapping_layout;
 
 #[repr(C)]
 pub struct ScopeResult {
@@ -229,7 +223,8 @@ pub fn os(
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, format_f64, mapping_layout};
+    use super::{format_f64, mapping_layout};
+    use std::alloc::Layout;
 
     #[test]
     fn mappings_account_for_headers_alignment_guards_and_overflow() {
