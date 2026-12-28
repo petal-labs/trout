@@ -596,6 +596,12 @@ fn pdq_break_patterns[T](mut xs: Slice[T], lo: i64, hi: i64) {
     }
 }
 
+// Bytes for the sort's 256-slot i64 range stack. The slots themselves take 2048 bytes and
+// the pool adds a little overhead (an allocation failed at 2048 and succeeded at 2104 on
+// ARM64). 4096 leaves ample margin across targets; if the allocation ever fails the sort
+// silently falls back to heapsort, which is about 3x slower, so a test pins it.
+const SORT_STACK_BYTES: i64 = 4096
+
 // Pattern-defeating quicksort for the whole slice. A whole slice that is already
 // ascending is left alone, and one that is strictly descending is reversed, in O(n).
 //
@@ -609,6 +615,11 @@ fn pdq_break_patterns[T](mut xs: Slice[T], lo: i64, hi: i64) {
 fn pdq_sort[T, !E](mut xs: Slice[T], less: fn(T, T) -> bool ! E) ! E {
     let n = xs.len
     if n < 2 {
+        return
+    }
+    // Small slices go straight to insertion sort: no pre-scan and no stack pool.
+    if n <= 24 {
+        pdq_insertion[T](mut xs, 0, n, less)
         return
     }
     let x0 = match core::get(xs, 0) {
@@ -645,7 +656,7 @@ fn pdq_sort[T, !E](mut xs: Slice[T], less: fn(T, T) -> bool ! E) ! E {
         m = m / 2
         limit += 2
     }
-    pool frames = StackPool::fixed(2304)
+    pool frames = StackPool::fixed(SORT_STACK_BYTES)
     let mut stack = match frames.try_alloc_slice[i64](256, 0) {
         Ok(s) => s,
         Err(_) => {
@@ -1215,6 +1226,17 @@ fn sort_ord_patterns() {
 @test
 fn sort_heapsort_fallback_patterns() {
     check_sort_patterns(3)
+}
+
+// The sort silently falls back to heapsort when its range stack cannot be allocated.
+@test
+fn sort_stack_allocation_succeeds() {
+    pool frames = StackPool::fixed(SORT_STACK_BYTES)
+    let ok = match frames.try_alloc_slice[i64](256, 0) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    assert(ok)
 }
 
 @test
