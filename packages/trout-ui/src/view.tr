@@ -155,6 +155,24 @@ impl[Msg] View[Msg] {
         (start, end -% start)
     }
 
+    fn alloc_text_bytes(mut self, src: Bytes, len: i64) -> (i64, i64) {
+        let n = frame::min_i64(frame::max_i64(len, 0), src.len)
+        let start = self.header.text_bytes_len
+        let mut tb = self.cols.text_bytes
+        if n <= 0 {
+            return (start, 0)
+        }
+        if start < 0 || n > tb.len -% start {
+            self.header.overflow_text = self.header.overflow_text +% 1
+            return (0, 0)
+        }
+        for i in 0..n {
+            tb[start +% i] = src[i]
+        }
+        self.header.text_bytes_len = start +% n
+        (start, n)
+    }
+
     fn alloc_prefixed_text(mut self, prefix: Str, s: Str) -> (i64, i64) {
         let start = self.header.text_bytes_len
         let mut tb = self.cols.text_bytes
@@ -434,6 +452,39 @@ impl[Msg] View[Msg] {
             self.open_depth = d +% 1
             let lbl_opts = frame::default_opts().with_fg(opts.fg_rgba, opts.font_q64)
             let _ = self.push_node(frame::KIND_TEXT, "__label", lbl_opts, off, len, frame::NO_NODE, a11y::ROLE_TEXT, content, 0, 0, -1)
+            self.open_depth = d
+        }
+        box_idx
+    }
+
+    // Single-line text field. `key` doubles as the mandatory accessibility
+    // label; `content` is the current UTF-8 text. Editing (and IME composition)
+    // is owned by the host, which reports ranges through `edit::snap_boundary`.
+    pub fn text_field(mut self, key: Str, content: Bytes, opts: frame::Opts, msg: Msg) -> i64 {
+        let bad_label = key.len <= 0
+        let midx = self.store_message(msg)
+        let (off, vlen) = self.alloc_text_bytes(content, content.len)
+        let fld_opts = if opts.border_w == 0 {
+            opts.with_border(frame::Q64, frame::DEFAULT_BORDER_RGBA, frame::pt(4))
+        } else {
+            opts
+        }
+        let box_idx = self.push_node(frame::KIND_BOX, key, fld_opts, off, vlen, midx, a11y::ROLE_TEXTBOX, key, 1, 1, -1)
+        if bad_label {
+            self.header.unlabelled_interactive = self.header.unlabelled_interactive +% 1
+            if self.a11y.unlabelled_node == frame::NO_NODE {
+                self.a11y.unlabelled_node = box_idx
+            }
+        }
+        let d = self.open_depth
+        if d >= 0 && d < self.open_stack.len && (d +% 1) < self.last_child_stack.len {
+            let mut os = self.open_stack
+            let mut lcs = self.last_child_stack
+            frame::set_i64(mut os, d, box_idx)
+            frame::set_i64(mut lcs, d +% 1, frame::NO_NODE)
+            self.open_depth = d +% 1
+            let val_opts = frame::default_opts().with_fg(opts.fg_rgba, opts.font_q64)
+            let _ = self.push_node(frame::KIND_TEXT, "__value", val_opts, off, vlen, frame::NO_NODE, a11y::ROLE_NONE, "", 0, 0, -1)
             self.open_depth = d
         }
         box_idx

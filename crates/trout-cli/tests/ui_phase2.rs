@@ -141,9 +141,12 @@ fn trout_ui_public_widgets_enforce_uniform_argument_order_and_no_variants() {
                             params[1].0, "content",
                             "widget `{name}` param 1 must be `content`"
                         );
+                        // `text_field` takes the editable UTF-8 value as `Bytes`;
+                        // its accessibility label is `key`.
+                        let content_ty = if name == "text_field" { "Bytes" } else { "Str" };
                         assert_eq!(
                             param_type_str(params[1].1),
-                            "Str",
+                            content_ty,
                             "interactive widget `{name}` must take an accessibility label `content: Str`"
                         );
                         assert_eq!(

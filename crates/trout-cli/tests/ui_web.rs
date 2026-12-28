@@ -5,10 +5,11 @@ use std::process::Command;
 use trout_check::TargetProfile;
 use trout_llvm::NativeScratch;
 
-const WASM_SOURCES: [&str; 9] = [
+const WASM_SOURCES: [&str; 10] = [
     "frame",
     "layout",
     "draw",
+    "edit",
     "a11y",
     "view",
     "test_host",
@@ -124,4 +125,34 @@ fn trout_ui_png_renders_canvas2d_when_playwright_available() {
     let data = std::fs::read(&png).expect("png written");
     assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n");
     assert!(data.len() > 1500, "png looks blank ({} bytes)", data.len());
+}
+
+#[test]
+fn trout_ui_web_ime_proxy_follows_cdp_composition_when_playwright_available() {
+    let have = Command::new("python3")
+        .args(["-c", "import playwright.sync_api"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !have || !wasm_support::available(TargetProfile::WASM32_UNKNOWN) {
+        eprintln!("skipping IME browser test: Playwright or Wasm toolchain unavailable");
+        return;
+    }
+    let dir = NativeScratch::create().expect("scratch dir");
+    let wasm = dir.join("trout_ui_web.wasm");
+    build_web_wasm(&wasm);
+    let run = Command::new("python3")
+        .arg(repo_root().join("packages/trout-ui-web/test/ime_test.py"))
+        .arg(&wasm)
+        .output()
+        .expect("run ime_test.py");
+    if !run.status.success() {
+        let err = String::from_utf8_lossy(&run.stderr);
+        if err.contains("Executable doesn't exist")
+            && std::env::var_os("TROUT_REQUIRE_WASM_TESTS").is_none()
+        {
+            eprintln!("skipping IME browser test: Chromium not installed");
+            return;
+        }
+        panic!("IME browser test failed:\n{err}");
+    }
 }

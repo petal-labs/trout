@@ -20,6 +20,8 @@ pub const ROLE_BUTTON: i64 = 6
 
 pub const ROLE_CHECKBOX: i64 = 7
 
+pub const ROLE_TEXTBOX: i64 = 8
+
 pub struct A11yCols {
     pub role: Slice[i64],
     pub interactive: Slice[i64],

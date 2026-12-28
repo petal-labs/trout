@@ -1,0 +1,72 @@
+// Pure, verified single-line text-edit state for `trout-ui` text fields.
+// Offsets are UTF-8 byte offsets into a host-owned buffer. The host (a DOM
+// input proxy on the web, which handles IME composition) reports raw selection
+// and composition ranges; `snap_boundary` snaps them to valid UTF-8 character
+// boundaries so the core never renders or stores a split code point.
+pub const NO_COMPOSITION: i64 = -1
+
+pub struct EditState {
+    pub caret: i64,
+    pub anchor: i64,
+    pub comp_start: i64,
+    pub comp_end: i64,
+}
+
+pub fn empty_edit() -> EditState {
+    EditState { caret: 0, anchor: 0, comp_start: NO_COMPOSITION, comp_end: NO_COMPOSITION }
+}
+
+// Largest character boundary at or before `off`, clamped into `0..=min(len, text.len)`.
+pub fn snap_boundary(text: Bytes, len: i64, off: i64) -> i64
+  ens ret >= 0 && ret <= text.len
+{
+    let mut hi = len
+    if hi > text.len {
+        hi = text.len
+    }
+    if hi < 0 {
+        hi = 0
+    }
+    let mut pos = off
+    if pos > hi {
+        pos = hi
+    }
+    if pos < 0 {
+        pos = 0
+    }
+    while pos > 0 && pos < hi && text[pos] >= 128 && text[pos] < 192
+      inv pos >= 0 && pos <= hi
+      dec pos
+    {
+        pos = pos - 1
+    }
+    pos
+}
+
+pub fn snap_comp_start(text: Bytes, len: i64, comp_start: i64, comp_end: i64) -> i64 {
+    let s = snap_boundary(text, len, comp_start)
+    let e = snap_boundary(text, len, comp_end)
+    if comp_start >= 0 && comp_end >= 0 && s < e {
+        s
+    } else {
+        NO_COMPOSITION
+    }
+}
+
+pub fn snap_comp_end(text: Bytes, len: i64, comp_start: i64, comp_end: i64) -> i64 {
+    let s = snap_boundary(text, len, comp_start)
+    let e = snap_boundary(text, len, comp_end)
+    if comp_start >= 0 && comp_end >= 0 && s < e {
+        e
+    } else {
+        NO_COMPOSITION
+    }
+}
+
+pub fn has_selection(st: EditState) -> bool {
+    st.caret != st.anchor
+}
+
+pub fn is_composing(st: EditState) -> bool {
+    st.comp_start >= 0 && st.comp_end > st.comp_start
+}

@@ -2,7 +2,7 @@
 // renders with Canvas 2D, mirrors accessibility into the DOM and routes input.
 import { UiSession, KEY, POINTER_DOWN, POINTER_MOVE, POINTER_UP, FRAME_IDLE } from "./session.mjs";
 import { A11yMirror } from "./a11y.mjs";
-import { canvasMeasurer, renderCanvas2d } from "./canvas2d.mjs";
+import { canvasMeasurer, renderCanvas2d, renderTextOverlay } from "./canvas2d.mjs";
 
 export async function startUi({ canvas, a11yRoot, wasmUrl, width, height }) {
   const dpr = globalThis.devicePixelRatio || 1;
@@ -24,7 +24,12 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height }) {
     scheduled = false;
     if (session.frame() === FRAME_IDLE) return;
     renderCanvas2d(ctx, session.drawList(), session, canvas.clientWidth || width, canvas.clientHeight || height, dpr);
-    mirror.sync(session.a11yNodes(), session.focusedNode);
+    const nodes = session.a11yNodes();
+    const field = nodes.find((n) => n.role === "textbox");
+    if (field && field.index === session.focusedNode) {
+      renderTextOverlay(ctx, session.drawList(), session, field.index, session.textEdit(), dpr);
+    }
+    mirror.sync(nodes, session.focusedNode);
     canvas.dataset.frame = String(session.header.get("frame_no"));
   };
   const schedule = () => {
@@ -39,12 +44,24 @@ export async function startUi({ canvas, a11yRoot, wasmUrl, width, height }) {
       schedule();
     }
   };
-  mirror = new A11yMirror(a11yRoot, activate, (node) => {
-    if (session.focusedNode !== node) {
-      session.focus(node);
+  mirror = new A11yMirror(
+    a11yRoot,
+    activate,
+    (node) => {
+      if (session.focusedNode !== node) {
+        session.focus(node);
+        schedule();
+      }
+    },
+    (_node, value, selStart, selEnd, composition) => {
+      if (session.setText(value, selStart, selEnd, composition)) schedule();
+    },
+    (e) => {
+      session.key(KEY[e.key], e.shiftKey);
       schedule();
-    }
-  });
+      return true;
+    },
+  );
 
   const pos = (e) => {
     const r = canvas.getBoundingClientRect();

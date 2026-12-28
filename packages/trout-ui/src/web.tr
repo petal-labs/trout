@@ -6,6 +6,8 @@ use a11y
 
 use draw
 
+use edit
+
 use engine
 
 use frame
@@ -30,14 +32,20 @@ pub enum TodoMsg {
     Delete(i64),
     SetFilter(i64),
     ClearDone,
+    FocusNote,
 }
 
-// Todo state as four words (host-persisted, little more than a bitmask pair).
+// Todo state plus the note field's text-edit state (host-persisted).
 pub struct App {
     pub count: i64,
     pub active_mask: i64,
     pub done_mask: i64,
     pub filter: i64,
+    pub caret: i64,
+    pub anchor: i64,
+    pub comp_start: i64,
+    pub comp_end: i64,
+    pub text: Bytes,
 }
 
 fn bit_is_set(mask: i64, idx: i64) -> bool {
@@ -132,6 +140,8 @@ fn update(mut app: App, m: TodoMsg) {
         SetFilter(f) => {
             app.filter = f
         },
+        FocusNote => {
+        },
         ClearDone => {
             for i in 0..MAX_TODOS {
                 if bit_is_set(app.done_mask, i) {
@@ -151,6 +161,8 @@ fn draw_app(app: App, mut v: view::View[TodoMsg]) {
     let primary = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x1f6febff).with_fg(0xffffffff, frame::pt(14)).with_border(frame::Q64, 0x79c0ffff, frame::pt(4))
     let _ = v.button("add", "Add Task", primary, Add)
     v.end(hdr)
+    let note_opts = frame::default_opts().with_fill_w().with_h(frame::pt(32)).with_pad_edges(frame::pt(6), frame::pt(10), frame::pt(6), frame::pt(10)).with_bg(0x0d1117ff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4))
+    let _ = v.text_field("note", app.text, note_opts, FocusNote)
     let bar = v.row("filters", frame::default_opts().with_fill_w().with_h(frame::pt(36)).with_pad(frame::pt(4)).with_gap(frame::pt(8)).with_align(frame::ALIGN_START, frame::ALIGN_CENTER))
     let normal = frame::default_opts().with_h(frame::pt(28)).with_pad_edges(frame::pt(4), frame::pt(10), frame::pt(4), frame::pt(10)).with_bg(0x21262dff).with_fg(0xf0f6fcff, frame::pt(14)).with_border(frame::Q64, 0x6e7681ff, frame::pt(4))
     let all_opts = if app.filter == FILTER_ALL {
@@ -198,11 +210,30 @@ pub fn ui_abi() -> i64
     1
 }
 
-pub fn ui_app_init(mut app: App) {
+pub fn ui_app_init(mut app: App, text: Bytes) {
+    app.text = text
+    app.caret = 0
+    app.anchor = 0
+    app.comp_start = edit::NO_COMPOSITION
+    app.comp_end = edit::NO_COMPOSITION
     app.count = 3
     app.active_mask = 7
     app.done_mask = 1
     app.filter = FILTER_ALL
+}
+
+// Stores the host-reported edit state. The host has already written the UTF-8
+// bytes into its buffer and set `app.text`'s slice length to the used byte
+// count; offsets are snapped to character boundaries and a composition range
+// is kept only while it is non-empty. Returns the text byte length.
+pub fn ui_text_set(mut app: App, caret: i64, anchor: i64, comp_start: i64, comp_end: i64) -> i64 {
+    let t = app.text
+    let len = t.len
+    app.caret = edit::snap_boundary(t, len, caret)
+    app.anchor = edit::snap_boundary(t, len, anchor)
+    app.comp_start = edit::snap_comp_start(t, len, comp_start, comp_end)
+    app.comp_end = edit::snap_comp_end(t, len, comp_start, comp_end)
+    len
 }
 
 pub fn ui_engine_init(mut eng: engine::Engine, vw_q64: i64, vh_q64: i64, scale_q64: i64) {

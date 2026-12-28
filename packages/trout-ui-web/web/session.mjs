@@ -43,7 +43,7 @@ export const KEY = {
   End: 10,
 };
 
-export const ROLE_NAMES = ["none", "group", "list", "grid", "text", "image", "button", "checkbox"];
+export const ROLE_NAMES = ["none", "group", "list", "grid", "text", "image", "button", "checkbox", "textbox"];
 
 // Field orders mirror packages/trout-ui/src/{frame,a11y,engine,web}.tr.
 // `ci/test_ui_web.mjs` re-derives them from the Trout sources to catch drift.
@@ -76,7 +76,13 @@ export const ENGINE_FIELDS = [
   "hovered_node", "pressed_node", "viewport_w_q64", "viewport_h_q64", "scale_q64",
 ];
 
-export const APP_FIELDS = ["count", "active_mask", "done_mask", "filter"];
+export const APP_FIELDS = [
+  "count", "active_mask", "done_mask", "filter",
+  "caret", "anchor", "comp_start", "comp_end", "text",
+];
+export const TEXT_CAP = 256;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 const SLICE_DEFAULTS = {
   parent: NO_NODE, prev: NO_NODE, msg_idx: NO_NODE, font_q64: DEFAULT_FONT_Q64,
@@ -133,6 +139,10 @@ class Struct {
     this.dv.setBigInt64(this.ptr + this.offsets[field], BigInt(value), true);
   }
 
+  sliceLen(field) {
+    return Number(this.dv.getBigInt64(this.ptr + this.offsets[field] + 8, true));
+  }
+
   setSlice(field, dataPtr, len) {
     const o = this.ptr + this.offsets[field];
     this.dv.setUint32(o, dataPtr >>> 0, true);
@@ -166,7 +176,7 @@ export class UiSession {
     const a11yKinds = Object.fromEntries([...A11Y_SLICES, "meta_bytes"].map((f) => [f, "slice"]));
     this.a11y = new Struct(this, A11Y_FIELDS, a11yKinds);
     this.engine = new Struct(this, ENGINE_FIELDS);
-    this.app = new Struct(this, APP_FIELDS);
+    this.app = new Struct(this, APP_FIELDS, { text: "slice" });
 
     this.colData = {};
     for (const f of COLUMN_FIELDS) {
@@ -196,7 +206,12 @@ export class UiSession {
     this.a11y.set("unclosed_node", NO_NODE);
     for (let i = 0; i < nodeCap; i += 1) this.setCol("a11y.checked", i, -1);
 
-    this.x.ui_app_init(this.app.ptr);
+    this.textPtr = this.arena.alloc(TEXT_CAP);
+    const textHeader = this.arena.alloc(16);
+    this.dv.setUint32(textHeader, this.textPtr, true);
+    this.dv.setUint32(textHeader + 4, 0, true);
+    this.dv.setBigInt64(textHeader + 8, 0n, true);
+    this.x.ui_app_init(this.app.ptr, textHeader);
     this.x.ui_header_init(this.header.ptr, BigInt(width * Q64), BigInt(height * Q64));
     this.x.ui_engine_init(this.engine.ptr, BigInt(width * Q64), BigInt(height * Q64), BigInt(Q64));
     this.scale = scale;
@@ -330,6 +345,39 @@ export class UiSession {
     return this.activate(node);
   }
 
+  // Pushes the DOM input proxy state into the app. Offsets are UTF-16 code
+  // units (as the DOM reports them) and are converted to UTF-8 byte offsets;
+  // `comp` is `[start, end]` while an IME composition is active.
+  setText(value, selStart, selEnd, comp = null) {
+    const bytes = textEncoder.encode(value);
+    if (bytes.length > TEXT_CAP) return false;
+    const u8 = (n) => textEncoder.encode(value.slice(0, n)).length;
+    new Uint8Array(this.memory.buffer, this.textPtr, bytes.length).set(bytes);
+    this.app.setSlice("text", this.textPtr, bytes.length);
+    const r = Number(this.x.ui_text_set(
+      this.app.ptr, BigInt(u8(selEnd)), BigInt(u8(selStart)),
+      BigInt(comp ? u8(comp[0]) : -1), BigInt(comp ? u8(comp[1]) : -1),
+    ));
+    if (r < 0) return false;
+    this.engine.set("pending_kind", Math.max(this.engine.get("pending_kind"), FRAME_REBUILD));
+    return true;
+  }
+
+  // Current text-edit state with UTF-8 offsets converted back to UTF-16.
+  textEdit() {
+    const len = this.app.sliceLen("text");
+    const bytes = new Uint8Array(this.memory.buffer, this.textPtr, len);
+    const value = textDecoder.decode(bytes);
+    const u16 = (off) => (off < 0 ? -1 : textDecoder.decode(bytes.subarray(0, off)).length);
+    const cs = this.app.get("comp_start");
+    return {
+      value,
+      caret: u16(this.app.get("caret")),
+      anchor: u16(this.app.get("anchor")),
+      composition: cs < 0 ? null : [u16(cs), u16(this.app.get("comp_end"))],
+    };
+  }
+
   focus(node) {
     const key = node >= 0 ? this.getCol("key_id", node) : 0;
     this.engine.set("focused_node", node);
@@ -341,6 +389,7 @@ export class UiSession {
   a11yNodes() {
     const out = [];
     const n = this.nodeCount;
+    const edit = this.textEdit();
     for (let i = 0; i < n; i += 1) {
       const role = this.getCol("a11y.role", i);
       const interactive = this.getCol("a11y.interactive", i) !== 0;
@@ -356,6 +405,9 @@ export class UiSession {
         checked: checked < 0 ? null : checked !== 0,
         name: nameLen > 0 ? this.meta(this.getCol("a11y.name_off", i), nameLen) : "",
         keyPath: keyLen > 0 ? this.meta(this.getCol("a11y.key_off", i), keyLen) : "",
+        ...(ROLE_NAMES[role] === "textbox"
+          ? { value: edit.value, selStart: Math.min(edit.anchor, edit.caret), selEnd: Math.max(edit.anchor, edit.caret) }
+          : {}),
         parent: this.getCol("parent", i),
         x: this.getCol("out_x", i) / Q64,
         y: this.getCol("out_y", i) / Q64,

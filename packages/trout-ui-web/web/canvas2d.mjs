@@ -99,3 +99,47 @@ export function canvasMeasurer(ctx) {
     return { w: Math.max(...lines.map(widthOf)), h: lines.length * pt * 1.25 };
   };
 }
+
+// Where the single-line value of text field `node` is painted: the CMD_TEXT
+// for its child text node (`node + 1`), or the field's padding box when the
+// value is empty and no command was emitted.
+export function textFieldOrigin(cmds, session, node) {
+  for (let i = 0; i < cmds.length; i += DRAW_CMD_STRIDE) {
+    if (Number(cmds[i]) === CMD_TEXT && Number(cmds[i + 11]) === node + 1) {
+      return {
+        x: Number(cmds[i + 1]) / Q64,
+        y: Number(cmds[i + 2]) / Q64,
+        pt: Number(cmds[i + 5]) / Q64,
+      };
+    }
+  }
+  return {
+    x: session.getCol("out_x", node) / Q64 + 10,
+    y: session.getCol("out_y", node) / Q64 + 6,
+    pt: 14,
+  };
+}
+
+// Selection, composition underline and caret for the focused text field. The
+// draw list carries no editing state, so the host paints it after the frame.
+export function renderTextOverlay(ctx, cmds, session, node, edit, dpr = 1) {
+  const o = textFieldOrigin(cmds, session, node);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.font = fontCss(o.pt);
+  const xAt = (n) => o.x + ctx.measureText(edit.value.slice(0, n)).width;
+  const h = o.pt * 1.25;
+  if (edit.anchor !== edit.caret) {
+    const a = xAt(Math.min(edit.anchor, edit.caret));
+    const b = xAt(Math.max(edit.anchor, edit.caret));
+    ctx.fillStyle = "rgba(60,120,255,0.3)";
+    ctx.fillRect(a, o.y, b - a, h);
+  }
+  if (edit.composition) {
+    const a = xAt(edit.composition[0]);
+    const b = xAt(edit.composition[1]);
+    ctx.fillStyle = "rgba(60,120,255,1)";
+    ctx.fillRect(a, o.y + h - 1.5, b - a, 1.5);
+  }
+  ctx.fillStyle = "rgba(20,20,20,1)";
+  ctx.fillRect(xAt(edit.caret), o.y, 1, h);
+}

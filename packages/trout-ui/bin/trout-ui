@@ -466,7 +466,7 @@ def run_mcp_server() -> int:
     return 0
 
 
-WEB_WASM_SOURCES = ["frame", "layout", "draw", "a11y", "view", "test_host", "engine", "core_step", "web"]
+WEB_WASM_SOURCES = ["frame", "layout", "draw", "edit", "a11y", "view", "test_host", "engine", "core_step", "web"]
 
 
 def build_web_wasm(out: Path) -> None:
