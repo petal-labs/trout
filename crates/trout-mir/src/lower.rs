@@ -285,6 +285,8 @@ struct FnTemplate {
     proven: bool,
     receiver_type: Option<TypeExpr>,
     channel_library: bool,
+    /// Declared in a std file: its bare variant names never resolve to user enums.
+    std_code: bool,
     /// Root-file `pub fn` or an included test: eligible for external linkage.
     exported: bool,
 }
@@ -338,7 +340,8 @@ struct WorkspaceIndex {
     methods: BTreeMap<(String, String), String>,
     /// Every enum that declares each variant name. A bare variant resolves from the expected
     /// type when several enums share the name; `trout check` reports the rest as E0180.
-    variant_to_enum: BTreeMap<String, Vec<String>>,
+    /// Each entry also records whether the enum is declared in a std file.
+    variant_to_enum: BTreeMap<String, Vec<(String, bool)>>,
     mono_queue: VecDeque<MonoInstanceKey>,
     mono_seen: BTreeSet<String>,
     /// Tags of function-value specializations, interned by structural key so a forwarded
@@ -354,20 +357,30 @@ struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
-    fn add_variant(&mut self, variant: &str, enum_name: &str) {
+    fn add_variant(&mut self, variant: &str, enum_name: &str, std_enum: bool) {
         let enums = self.variant_to_enum.entry(variant.to_owned()).or_default();
-        if !enums.iter().any(|e| e == enum_name) {
-            enums.push(enum_name.to_owned());
+        if !enums.iter().any(|(e, _)| e == enum_name) {
+            enums.push((enum_name.to_owned(), std_enum));
         }
     }
 
+    /// Whether an enum visible from std (`std_code`) or user code declares `variant`.
+    fn declares_variant(&self, variant: &str, std_code: bool) -> bool {
+        self.variant_to_enum
+            .get(variant)
+            .is_some_and(|es| es.iter().any(|(_, s)| *s || !std_code))
+    }
+
     /// The enum a bare variant name builds: the expected enum when it declares the variant,
-    /// else the only enum that does. `None` when no enum declares it. Several candidates with
-    /// no deciding expected type never reach lowering: `trout check` reports them as E0180.
+    /// else the only enum that does. `None` when no enum declares it. Without a deciding
+    /// expected type, std code (`std_code`) sees only built-in and std enums, so a user enum
+    /// never makes std ambiguous. Several candidates with no deciding expected type never
+    /// reach lowering: `trout check` reports them as E0180.
     fn variant_enum(
         &self,
         variant: &str,
         expected: Option<&ResolvedTy>,
+        std_code: bool,
     ) -> Result<Option<String>, LowerError> {
         let builtin = match variant {
             "Some" | "None" => Some("Option"),
@@ -375,13 +388,19 @@ impl WorkspaceIndex {
             _ => None,
         };
         let declared = self.variant_to_enum.get(variant).map(Vec::as_slice);
-        let mut candidates: Vec<&str> = builtin.into_iter().collect();
-        candidates.extend(declared.unwrap_or_default().iter().map(String::as_str));
+        let declared = declared.unwrap_or_default();
         if let Some(ResolvedTy::Enum { name, .. }) = expected
-            && candidates.contains(&name.as_str())
+            && (builtin == Some(name.as_str()) || declared.iter().any(|(e, _)| e == name))
         {
             return Ok(Some(name.clone()));
         }
+        let mut candidates: Vec<&str> = builtin.into_iter().collect();
+        candidates.extend(
+            declared
+                .iter()
+                .filter(|(_, std_enum)| *std_enum || !std_code)
+                .map(|(e, _)| e.as_str()),
+        );
         match candidates.as_slice() {
             [] => Ok(None),
             [only] => Ok(Some((*only).to_owned())),
@@ -428,7 +447,7 @@ impl WorkspaceIndex {
                     }
                     TopItemKind::Enum(e) => {
                         for v in &e.variants {
-                            idx.add_variant(&v.name, &e.name);
+                            idx.add_variant(&v.name, &e.name, f.std_module.is_some());
                         }
                         idx.enums.insert(e.name.clone(), e.clone());
                     }
@@ -462,7 +481,7 @@ impl WorkspaceIndex {
                                 }
                                 SpecMemberKind::Enum(e) => {
                                     for v in &e.variants {
-                                        idx.add_variant(&v.name, &e.name);
+                                        idx.add_variant(&v.name, &e.name, f.std_module.is_some());
                                     }
                                     idx.enums.insert(e.name.clone(), e.clone());
                                 }
@@ -511,6 +530,7 @@ impl WorkspaceIndex {
                                     receiver_type: None,
                                     channel_library: f.bundled_std
                                         && f.std_module.as_deref() == Some("std::channel"),
+                                    std_code: f.std_module.is_some(),
                                     exported: trout_check::is_test_attrs(&item.attrs)
                                         || (f.std_module.is_none() && item.is_pub),
                                 },
@@ -574,6 +594,7 @@ impl WorkspaceIndex {
                                         receiver_type: recv.map(|_| receiver_type.clone()),
                                         channel_library: f.bundled_std
                                             && f.std_module.as_deref() == Some("std::channel"),
+                                        std_code: f.std_module.is_some(),
                                         exported: trout_check::is_test_attrs(&m.attrs)
                                             || (f.std_module.is_none() && m.is_pub),
                                     };
@@ -1230,6 +1251,8 @@ struct VarBinding {
 struct FnLowerer<'a> {
     index: &'a mut WorkspaceIndex,
     channel_library: bool,
+    /// Lowering std code: bare variant names resolve only among built-in and std enums.
+    std_code: bool,
     capture_context: String,
     subst: BTreeMap<String, ResolvedTy>,
     task: Option<scope::Child>,
@@ -2333,10 +2356,10 @@ impl<'a> FnLowerer<'a> {
                 // `Some`, `Ok` and `Err` take a payload, so bare they name a variant only
                 // when a declared enum has a variant of that name.
                 let payload_builtin = matches!(name.as_str(), "Some" | "Ok" | "Err")
-                    && !self.index.variant_to_enum.contains_key(name);
+                    && !self.index.declares_variant(name, self.std_code);
                 if name != "PoolFull"
                     && !payload_builtin
-                    && let Some(ename) = self.index.variant_enum(name, expected)?
+                    && let Some(ename) = self.index.variant_enum(name, expected, self.std_code)?
                 {
                     return self.construct_variant(&ename, name, &[], expected);
                 }
@@ -5080,7 +5103,7 @@ impl<'a> FnLowerer<'a> {
         // 2. Enum variant constructors (`Some`, `Ok`, `Err`, `Enum::Variant(...)`, bare `Variant(...)`)
         match &callee.kind {
             ExprKind::Ident(n) => {
-                if let Some(ename) = self.index.variant_enum(n, expected)? {
+                if let Some(ename) = self.index.variant_enum(n, expected, self.std_code)? {
                     return self.construct_variant(&ename, n, args, expected);
                 }
             }
@@ -5400,9 +5423,12 @@ impl<'a> FnLowerer<'a> {
                 };
             }
             let library = std::mem::replace(&mut self.channel_library, tmpl.channel_library);
+            let std_code = std::mem::replace(&mut self.std_code, tmpl.std_code);
             let result =
-                self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty)?;
+                self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty);
+            self.std_code = std_code;
             self.channel_library = library;
+            let result = result?;
             self.write_back(mut_scalar_writebacks)?;
             return Ok(result);
         }
@@ -6265,6 +6291,7 @@ fn synthesize_ffi_wrapper(
         index,
         subst: empty_subst,
         channel_library: false,
+        std_code: false,
         capture_context: sig.name.clone(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr: None,
@@ -6535,6 +6562,7 @@ fn lower_single_fn(
         index,
         subst: subst.clone(),
         channel_library: tmpl.channel_library,
+        std_code: tmpl.std_code,
         capture_context: export_name.to_owned(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr,

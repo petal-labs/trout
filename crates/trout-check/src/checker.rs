@@ -1354,8 +1354,9 @@ struct CallIndex<'a> {
     consts: BTreeMap<String, ValueType>,
     structs: BTreeMap<String, &'a StructDecl>,
     enums: BTreeMap<String, &'a EnumDecl>,
-    /// Every enum that declares each variant name, in declaration order.
-    variants: BTreeMap<String, Vec<String>>,
+    /// Every enum that declares each variant name, in declaration order, and whether that
+    /// enum is declared in a std file.
+    variants: BTreeMap<String, Vec<(String, bool)>>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
     names: crate::callable_keys::CallableNames,
@@ -1364,7 +1365,11 @@ struct CallIndex<'a> {
 impl<'a> CallIndex<'a> {
     fn new(files: &'a [SourceFile]) -> Self {
         let mut index = Self::default();
-        for item in files.iter().flat_map(|f| &f.items) {
+        for (f, item) in files
+            .iter()
+            .flat_map(|f| f.items.iter().map(move |i| (f, i)))
+        {
+            let std_file = f.std_module.is_some();
             match &item.kind {
                 TopItemKind::Const(c) => {
                     if let Some(ty) = ValueType::from_ast(&c.ty, &BTreeMap::new()) {
@@ -1375,7 +1380,7 @@ impl<'a> CallIndex<'a> {
                     index.structs.insert(s.name.clone(), s);
                 }
                 TopItemKind::Enum(e) => {
-                    index.add_variants(e);
+                    index.add_variants(e, std_file);
                     index.enums.insert(e.name.clone(), e);
                 }
                 TopItemKind::Impl(i) => {
@@ -1414,7 +1419,7 @@ impl<'a> CallIndex<'a> {
                             SpecMemberKind::Struct(s) => {
                                 index.structs.insert(s.name.clone(), s);
                             }
-                            SpecMemberKind::Enum(e) => index.add_variants(e),
+                            SpecMemberKind::Enum(e) => index.add_variants(e, std_file),
                             _ => {}
                         }
                     }
@@ -1441,18 +1446,19 @@ impl<'a> CallIndex<'a> {
         index
     }
 
-    fn add_variants(&mut self, e: &EnumDecl) {
+    fn add_variants(&mut self, e: &EnumDecl, std_file: bool) {
         for v in &e.variants {
             let enums = self.variants.entry(v.name.clone()).or_default();
-            if !enums.contains(&e.name) {
-                enums.push(e.name.clone());
+            if !enums.iter().any(|(n, _)| n == &e.name) {
+                enums.push((e.name.clone(), std_file));
             }
         }
     }
 
     /// The enums a bare variant name can build: the built-in `Option` or `Result` for
-    /// `Some`, `None`, `Ok` and `Err`, then every declared enum with the variant.
-    fn variant_candidates(&self, variant: &str) -> Vec<String> {
+    /// `Some`, `None`, `Ok` and `Err`, then every declared enum with the variant. In std code
+    /// (`std_code`) user enums are not candidates, so a user enum never makes std ambiguous.
+    fn variant_candidates(&self, variant: &str, std_code: bool) -> Vec<String> {
         let builtin = match variant {
             "Some" | "None" => Some("Option"),
             "Ok" | "Err" => Some("Result"),
@@ -1461,7 +1467,14 @@ impl<'a> CallIndex<'a> {
         builtin
             .map(str::to_owned)
             .into_iter()
-            .chain(self.variants.get(variant).into_iter().flatten().cloned())
+            .chain(
+                self.variants
+                    .get(variant)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, std_enum)| *std_enum || !std_code)
+                    .map(|(e, _)| e.clone()),
+            )
             .collect()
     }
 
@@ -1550,6 +1563,8 @@ struct CallChecker<'a> {
     types: HashMap<Span, ValueType>,
     // Calls whose resolved callee declares no return type, so they evaluate to unit.
     unit_calls: HashSet<Span>,
+    /// Checking a function declared in a std file.
+    std_code: bool,
     /// The declared return type that `return` values and the body's tail are expected to have.
     ret: Option<ValueType>,
     /// Bare variant names that several enums declare and no expected type has settled yet.
@@ -1568,7 +1583,7 @@ struct PendingVariant {
 impl CallChecker<'_> {
     /// Holds a bare variant use that several enums declare until an expected type settles it.
     fn note_bare_variant(&mut self, span: Span, name: &str) {
-        let candidates = self.index.variant_candidates(name);
+        let candidates = self.index.variant_candidates(name, self.std_code);
         if candidates.len() > 1 {
             self.pending_variants.push(PendingVariant {
                 span,
@@ -1598,7 +1613,7 @@ impl CallChecker<'_> {
                     let ty = expected.filter(|t| p.candidates.contains(&t.name))?;
                     return Some((ty.name.clone(), n.clone()));
                 }
-                match self.index.variant_candidates(n).as_slice() {
+                match self.index.variant_candidates(n, self.std_code).as_slice() {
                     [only] => Some((only.clone(), n.clone())),
                     _ => None,
                 }
@@ -1635,6 +1650,7 @@ impl CallChecker<'_> {
                 }
             }
             ExprKind::Ident(_) => self.settle_variant(e.span, ty),
+            ExprKind::StructLit { path, fields } => self.expect_fields(path, fields, Some(ty)),
             ExprKind::Call { callee, args } => {
                 if let Some((enum_name, variant)) = self.variant_target(e.span, callee, Some(ty)) {
                     self.settle_variant(e.span, ty);
@@ -1642,6 +1658,48 @@ impl CallChecker<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Expected types of struct literal fields. The struct's type parameters bind from
+    /// `outer` when it names the struct, then from earlier fields whose types are known.
+    fn expect_fields(&mut self, path: &Path, fields: &[StructLitField], outer: Option<&ValueType>) {
+        let Some(decl) = self.index.structs.get(path.last_ident()) else {
+            return;
+        };
+        let mut bindings: BTreeMap<String, ValueType> = outer
+            .filter(|t| t.name == decl.name)
+            .map(|t| {
+                decl.generics
+                    .iter()
+                    .filter(|g| !g.is_effect)
+                    .zip(&t.args)
+                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Lowering binds in source order, so a field sees only earlier fields' types.
+        for field in fields {
+            let Some(formal) = decl.fields.iter().find(|f| f.name == field.name) else {
+                continue;
+            };
+            if let Some(ty) = ValueType::from_ast(&formal.ty, &bindings) {
+                self.expect(&field.value, &ty);
+            }
+            if let Some(actual) = self.types.get(&field.value.span) {
+                let mut inferred = bindings.clone();
+                if infer_type_arguments(
+                    &formal.ty,
+                    actual,
+                    &decl.generics,
+                    &mut inferred,
+                    ValueType::children,
+                )
+                .is_ok()
+                {
+                    bindings = inferred;
+                }
+            }
         }
     }
 
@@ -2562,17 +2620,7 @@ impl visit::VisitMut for CallChecker<'_> {
                     self.expect(value, &ret);
                 }
             }
-            ExprKind::StructLit { path, fields } => {
-                if let Some(decl) = self.index.structs.get(path.last_ident()) {
-                    for field in fields {
-                        if let Some(formal) = decl.fields.iter().find(|f| f.name == field.name)
-                            && let Some(ty) = ValueType::from_ast(&formal.ty, &BTreeMap::new())
-                        {
-                            self.expect(&field.value, &ty);
-                        }
-                    }
-                }
-            }
+            ExprKind::StructLit { path, fields } => self.expect_fields(path, fields, None),
             ExprKind::Binary { lhs, rhs, .. } => {
                 if let Some(ty) = self.types.get(&lhs.span).cloned() {
                     self.expect(rhs, &ty);
@@ -2690,6 +2738,7 @@ fn resolve_calls<'a>(
             locals,
             types: Default::default(),
             unit_calls: Default::default(),
+            std_code: files[file_idx].std_module.is_some(),
             ret,
             pending_variants: Vec::new(),
             resolved_calls: &mut resolved_calls,

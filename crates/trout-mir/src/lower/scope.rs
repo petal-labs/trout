@@ -661,6 +661,7 @@ mod tests {
             index: &mut index,
             subst: BTreeMap::new(),
             channel_library: false,
+            std_code: false,
             capture_context: "routing".into(),
             ret_ty: ResolvedTy::Unit,
             ret_out_ptr: None,

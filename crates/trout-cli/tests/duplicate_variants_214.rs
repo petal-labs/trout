@@ -49,3 +49,11 @@ fn module_qualified_variant_across_files() {
         "7\n3\n"
     );
 }
+
+/// A user enum declaring `None` leaves std's own bare `None` (here inside
+/// `collections::pop`) resolving to `Option`, while user code picks `Slot::None` from the
+/// annotation.
+#[test]
+fn user_none_variant_leaves_std_collections_working() {
+    assert_eq!(build_and_run(&["user_none.tr"]), "1\n20\n-1\n1\n");
+}

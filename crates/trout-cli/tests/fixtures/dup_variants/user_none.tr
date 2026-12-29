@@ -1,0 +1,33 @@
+use std::collections as coll
+
+enum Slot {
+    None,
+    Empty,
+}
+
+fn slot_code(s: Slot) -> i64 {
+    match s {
+        Slot::None => 1,
+        Slot::Empty => 2,
+    }
+}
+
+fn main() -> i64 ! IO, Mem {
+    pool arena = StackPool::fixed(256)
+    let mut v = match coll::vector[i64](mut arena, 2) {
+        Ok(v) => v,
+        Err(_) => return 1,
+    }
+    println(coll::push(mut v, 20))
+    println(match coll::pop(mut v) {
+        Some(x) => x,
+        None => 0 - 1,
+    })
+    println(match coll::pop(mut v) {
+        Some(x) => x,
+        None => 0 - 1,
+    })
+    let s: Slot = None
+    println(slot_code(s))
+    0
+}
