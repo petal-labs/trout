@@ -1,0 +1,101 @@
+use std::clock
+
+use std::env
+
+use std::fmt
+
+use std::net
+
+fn open_idle_pairs(pairs: i64, idle_ms: i64) -> Result[i64, net::NetError] ! Async, Clock, Net, Mem {
+    pool lp = StackPool::fixed(1024)
+    let mut listener = net::listen(mut lp, "127.0.0.1:0")?
+    let mut abuf = match Bytes::try_alloc(mut lp, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(net::Failed),
+    }
+    let n = net::listener_addr(listener, mut abuf)?
+    let view = match core::view(abuf, 0, n) {
+        Some(v) => v,
+        None => return Err(net::Failed),
+    }
+    let addr = match Str::from_bytes(mut lp, view) {
+        Ok(s) => s,
+        Err(_) => return Err(net::Failed),
+    }
+    let mut opened: i64 = 0
+    {
+        pool conn_pool = StackPool::virtual(4096)
+        for _i in 0..pairs {
+            let _c = net::connect(mut conn_pool, addr, 5000).await?
+            let _s = net::accept(mut conn_pool, mut listener, 5000).await?
+            opened += 2
+        }
+        if idle_ms > 0 {
+            let _ = clock::sleep_ms(idle_ms).await
+        }
+    }
+    let _ = listener.close()
+    Ok(opened)
+}
+
+@sim_test
+fn deterministic_idle_loopback_sockets() ! Async, Clock, Net, Mem {
+    let opened = match open_idle_pairs(16, 10).await {
+        Ok(n) => n,
+        Err(_) => -1,
+    }
+    assert_eq(opened, 32)
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Net, Mem {
+    pool arg_pool = StackPool::fixed(4096)
+    let mut pairs: i64 = 256
+    let mut idle_ms: i64 = 100
+    match env::args(mut arg_pool, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            pairs = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v >= 0 {
+                            idle_ms = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    match open_idle_pairs(pairs, idle_ms).await {
+        Ok(opened) => {
+            let mut w = match fmt::writer(mut arg_pool, 256) {
+                Ok(w) => w,
+                Err(_) => return 2,
+            }
+            let _ = w.write_str("sockets=")
+            let _ = w.write_i64(opened)
+            let _ = w.write_str(" pairs=")
+            let _ = w.write_i64(pairs)
+            let _ = w.write_str(" idle_ms=")
+            let _ = w.write_i64(idle_ms)
+            let _ = w.write_str(" checksum=")
+            let _ = w.write_i64(opened)
+            println(fmt::finish_view(w))
+            0
+        },
+        Err(_) => 1,
+    }
+}

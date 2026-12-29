@@ -3,6 +3,7 @@ use crate::{
     SimRng,
     scheduler::{Scope, Wait},
     standard_io::Op,
+    telemetry::{ReactorWaitStats, SchedulerTelemetry, TelemetrySnapshot},
 };
 use std::{io, time::Duration};
 
@@ -25,7 +26,7 @@ pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
         sources: &[(i64, bool)],
         signals: &[(usize, std::os::fd::RawFd)],
         end: Option<std::time::Instant>,
-    ) -> io::Result<()>;
+    ) -> io::Result<ReactorWaitStats>;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
@@ -59,6 +60,7 @@ pub(crate) struct Services {
     pub(super) scope_parents: Vec<Scope>,
     pub(super) wait_ticket: u64,
     timeout: i64,
+    pub(crate) telemetry: SchedulerTelemetry,
 }
 impl Default for Services {
     fn default() -> Self {
@@ -86,6 +88,28 @@ impl Services {
             scope_parents: Vec::new(),
             wait_ticket: 0,
             timeout: 0,
+            telemetry: SchedulerTelemetry::disabled(),
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn from_env() -> Self {
+        Self {
+            telemetry: SchedulerTelemetry::from_env(),
+            ..Self::default()
+        }
+    }
+    pub fn enable_telemetry(&mut self, enabled: bool) {
+        self.telemetry.set_enabled(enabled);
+    }
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        self.telemetry.snapshot(self.is_sim(), self.monotonic())
+    }
+    #[inline]
+    pub(super) fn telemetry_now(&self) -> Option<Duration> {
+        if self.telemetry.enabled {
+            self.monotonic()
+        } else {
+            None
         }
     }
     fn set_resolve_target(&mut self, host: String, port: u16) {
@@ -271,11 +295,30 @@ impl Services {
     }
     pub fn close(&mut self, id: i64) -> i64 {
         let ok = self.net.as_mut().is_some_and(|net| net.close(id));
-        if ok && let Some(scope) = &mut self.scope {
-            scope.released(id);
+        if ok {
+            self.telemetry.on_handles_released(1);
+            if let Some(scope) = &mut self.scope {
+                scope.released(id);
+            }
         }
         self.record(|| format!("net.close {id} {ok}"));
         if ok { 0 } else { -1 }
+    }
+    fn net_active(&self) -> usize {
+        self.net.as_ref().map_or(0, |net| net.active())
+    }
+    fn sync_net_handles(&mut self, before: usize) {
+        if !self.telemetry.enabled {
+            return;
+        }
+        let after = self.net_active();
+        if after > before {
+            for _ in 0..(after - before) {
+                self.telemetry.on_handle_acquired();
+            }
+        } else if before > after {
+            self.telemetry.on_handles_released((before - after) as u64);
+        }
     }
     fn operation_timeout(&self, op: Op) -> i64 {
         if op.can_suspend() {
@@ -328,9 +371,11 @@ impl Services {
         if op == Op::NetClose {
             return self.close(arg);
         }
+        let before = self.net_active();
         let result = self.drive(op, arg, self.operation_timeout(op), io_status, |s, w| {
             s.try_net_input(op, buf, arg, owner, w)
         });
+        self.sync_net_handles(before);
         self.input_done(op, buf, arg, result)
     }
     /// A Tls op. TLS runs over the network's sockets, so it may use Net code.
@@ -345,6 +390,7 @@ impl Services {
             if self.is_sim() {
                 return -4;
             }
+            let before = self.net_active();
             let timeout = self.operation_timeout(op);
             let result = self.drive(
                 op,
@@ -353,6 +399,7 @@ impl Services {
                 crate::network::tls::error_status,
                 |s, w| s.try_tls_input(op, buf, arg, owner, w),
             );
+            self.sync_net_handles(before);
             self.input_done(op, buf, arg, result)
         }
     }
@@ -680,6 +727,9 @@ impl Services {
                 return -1;
             };
             wait.deadline = deadline;
+            if matches!(op, Op::ClockSleep | Op::ClockSleepNs) {
+                self.telemetry.on_timer_sleep();
+            }
         }
         let result = loop {
             match attempt(self, &mut wait) {
@@ -699,6 +749,13 @@ impl Services {
                 Err(e) => break status(op, &e),
             }
         };
+        if result == 0
+            && matches!(op, Op::ClockSleep | Op::ClockSleepNs)
+            && let Some(now) = self.telemetry_now()
+        {
+            self.telemetry
+                .on_timer_deadline_error(self.is_sim(), now.saturating_sub(wait.deadline));
+        }
         if result < 0
             && let Some(id) = wait.abort_handle()
         {

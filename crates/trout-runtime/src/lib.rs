@@ -25,6 +25,7 @@ pub mod standard;
 pub use shared_pool::{SharedChunk, SharedPool};
 pub mod task_graph;
 mod task_pool;
+pub mod telemetry;
 pub mod threads;
 
 pub use async_sim::{
@@ -39,6 +40,10 @@ pub use pools::{
     SlicePoolMark, SlotPool, StackPool, SubPool,
 };
 pub use task_graph::{TaskGraph, TaskNode};
+pub use task_pool::TaskPoolTelemetry;
+pub use telemetry::{
+    LatencySummary, ReactorWaitStats, TelemetrySnapshot, ThreadDispatchStats, TimeDomainMetrics,
+};
 
 #[cfg(test)]
 mod tests {

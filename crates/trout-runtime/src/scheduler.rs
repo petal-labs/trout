@@ -44,12 +44,17 @@ struct Task {
     timeout: i64,
     resolve: Option<(String, u16)>,
     handles: BTreeSet<i64>,
+    cancelled: bool,
+    failed: bool,
+    ready: bool,
+    woken_at: Option<Duration>,
 }
 #[derive(Debug)]
 pub(crate) struct Scope {
     task: usize,
     tasks: Vec<Task>,
     pool: TaskPool,
+    reserved_bytes: u64,
 }
 impl Scope {
     fn new(capacity: usize, count: usize) -> Option<Self> {
@@ -58,12 +63,17 @@ impl Scope {
         tasks.try_reserve_exact(count).ok()?;
         for _ in 0..count {
             pool.try_spawn_slot().ok()?;
-            tasks.push(Task::default());
+            tasks.push(Task {
+                ready: true,
+                ..Task::default()
+            });
         }
+        let reserved_bytes = (capacity as u64).saturating_mul(std::mem::size_of::<Task>() as u64);
         Some(Self {
             task: 0,
             tasks,
             pool,
+            reserved_bytes,
         })
     }
     fn waits(&self, out: &mut Vec<Wait>) {
@@ -93,20 +103,39 @@ impl Scope {
             })
             .min()
     }
-    fn wake(&mut self, ticket: u64) -> Option<usize> {
+    fn wake(&mut self, ticket: u64, woken_at: Option<Duration>) -> Option<(usize, bool)> {
         for (i, t) in self.tasks.iter_mut().enumerate() {
             if let Some(s) = &mut t.nested {
-                if let Some(j) = s.wake(ticket) {
-                    return Some(j);
+                if let Some(found) = s.wake(ticket, woken_at) {
+                    return Some(found);
                 }
             } else if t.ticket == ticket
                 && let Some(w) = &mut t.wait
             {
                 w.deadline = Duration::ZERO;
-                return Some(i);
+                let became_ready = !t.ready;
+                t.ready = true;
+                t.woken_at = woken_at;
+                return Some((i, became_ready));
             }
         }
         None
+    }
+    fn mark_due_ready(&mut self, now: Duration) -> u64 {
+        let mut woken = 0u64;
+        for t in &mut self.tasks {
+            if let Some(s) = &mut t.nested {
+                woken = woken.saturating_add(s.mark_due_ready(now));
+            } else if let Some(w) = t.wait
+                && w.deadline <= now
+                && !t.ready
+            {
+                t.ready = true;
+                t.woken_at = Some(now);
+                woken = woken.saturating_add(1);
+            }
+        }
+        woken
     }
     pub fn acquired(&mut self, id: i64) {
         self.tasks[self.task].handles.insert(id);
@@ -149,17 +178,38 @@ impl Services {
         if first {
             self.wait_ticket = self.wait_ticket.saturating_add(1);
             s.tasks[task].ticket = self.wait_ticket;
+            let was_ready = std::mem::replace(&mut s.tasks[task].ready, false);
+            s.tasks[task].woken_at = None;
             s.pool.begin_io();
+            self.telemetry.on_io_begin(was_ready);
+            if matches!(w.op, Op::ChannelWaitSend) {
+                self.telemetry.on_admission_stall();
+            }
             self.record(|| format!("async.pending {task} {:?}", w.op));
         }
         true
     }
     pub(super) fn ack(&mut self) {
+        let now = self.telemetry_now();
+        let is_sim = self.is_sim();
         if let Some(s) = self.scope.as_mut()
             && s.tasks[s.task].wait.take().is_some()
         {
             s.pool.ack_io_complete();
             let task = s.task;
+            let cancelled = s.tasks[task].cancelled;
+            let woken_at = s.tasks[task].woken_at.take();
+            let became_ready = if !cancelled && !s.tasks[task].ready {
+                s.tasks[task].ready = true;
+                true
+            } else {
+                false
+            };
+            self.telemetry.on_io_ack(became_ready);
+            if !cancelled && let (Some(ts), Some(now)) = (woken_at, now) {
+                self.telemetry
+                    .on_wake_to_poll(is_sim, now.saturating_sub(ts));
+            }
             self.record(|| format!("async.ack {task}"));
         }
     }
@@ -190,7 +240,10 @@ impl Services {
                 .filter_map(|w| w.source())
                 .any(|(id, write)| net.is_none_or(|n| n.ready(id, write)))
             {
+                let before = self.virtual_time;
                 self.virtual_time = self.virtual_time.max(deadline);
+                self.telemetry
+                    .on_wait(true, self.virtual_time.saturating_sub(before));
             }
             return Ok(());
         }
@@ -199,10 +252,24 @@ impl Services {
             Err(io::ErrorKind::Unsupported.into())
         }
         #[cfg(not(target_family = "wasm"))]
-        self.wait_for_host(waits, deadline)
+        {
+            let started = self.telemetry.enabled.then(std::time::Instant::now);
+            let stats = self.wait_for_host(waits, deadline)?;
+            if let Some(t0) = started {
+                self.telemetry.on_wait(false, t0.elapsed());
+                if stats.polls > 0 || stats.registrations > 0 || stats.events > 0 {
+                    self.telemetry.on_reactor_wait(stats);
+                }
+            }
+            Ok(())
+        }
     }
     #[cfg(not(target_family = "wasm"))]
-    fn wait_for_host(&self, waits: &[Wait], deadline: Duration) -> io::Result<()> {
+    fn wait_for_host(
+        &self,
+        waits: &[Wait],
+        deadline: Duration,
+    ) -> io::Result<crate::telemetry::ReactorWaitStats> {
         use std::time::Instant;
         let remaining =
             deadline.saturating_sub(self.monotonic().ok_or(io::ErrorKind::Unsupported)?);
@@ -212,7 +279,7 @@ impl Services {
         {
             // A timer-only wait need not round up to the OS poller's millisecond timeout.
             std::thread::sleep(remaining);
-            return Ok(());
+            return Ok(crate::telemetry::ReactorWaitStats::default());
         }
         #[cfg(unix)]
         let signals: Vec<i64> = waits
@@ -249,12 +316,15 @@ impl Services {
             return Err(io::ErrorKind::NotFound.into());
         }
         #[cfg(unix)]
-        return self.signals.wait(&signals, end);
+        {
+            self.signals.wait(&signals, end)?;
+            Ok(crate::telemetry::ReactorWaitStats::default())
+        }
         #[cfg(not(unix))]
         match end {
             Some(end) => {
                 std::thread::sleep(end.saturating_duration_since(Instant::now()));
-                Ok(())
+                Ok(crate::telemetry::ReactorWaitStats::default())
             }
             None => loop {
                 std::thread::park();
@@ -264,17 +334,22 @@ impl Services {
     pub fn channel_operation(&mut self, code: i64, id: i64) -> i64 {
         if code == Op::ScopeBeginMany as i64 {
             let Ok(count) = usize::try_from(id) else {
+                self.telemetry.on_admission_stall();
                 return -1;
             };
             if count < 2 {
+                self.telemetry.on_admission_stall();
                 return -1;
             }
             let Some(scope) = Scope::new(count, count) else {
+                self.telemetry.on_admission_stall();
                 return -1;
             };
+            let reserved_bytes = scope.reserved_bytes;
             if let Some(parent) = self.scope.replace(scope) {
                 self.scope_parents.push(parent);
             }
+            self.telemetry.on_scope_begin(count as u64, reserved_bytes);
             self.record(|| "async.begin".into());
             return 0;
         }
@@ -352,12 +427,16 @@ impl Services {
             .filter_map(|s| s.first_waiter(id, notify))
             .min()
         {
-            let task = self
+            let woken_at = self.telemetry_now();
+            let (task, became_ready) = self
                 .scope
                 .iter_mut()
                 .chain(&mut self.scope_parents)
-                .find_map(|s| s.wake(ticket))
+                .find_map(|s| s.wake(ticket, woken_at))
                 .unwrap();
+            if became_ready {
+                self.telemetry.on_wakeup();
+            }
             self.record(|| format!("channel.wake {id} {task}"));
             if notify.is_some() {
                 break;
@@ -370,15 +449,21 @@ impl Services {
         match op {
             Op::ScopeBegin => {
                 if self.scope.is_some() {
+                    self.telemetry.on_admission_stall();
                     return -1;
                 }
                 let Some(scope) = Scope::new(usize::try_from(arg).unwrap_or(0), 2) else {
+                    self.telemetry.on_admission_stall();
                     return -1;
                 };
+                let reserved_bytes = scope.reserved_bytes;
                 self.scope = Some(scope);
+                self.telemetry.on_scope_begin(2, reserved_bytes);
                 self.record(|| "async.begin".into());
             }
             Op::ScopeTask | Op::ScopeCancel => {
+                let now = self.telemetry_now();
+                let is_sim = self.is_sim();
                 let Some(s) = self.scope.as_mut() else {
                     return -1;
                 };
@@ -386,7 +471,21 @@ impl Services {
                     return -1;
                 };
                 s.task = task;
-                if op == Op::ScopeCancel {
+                if op == Op::ScopeTask {
+                    self.telemetry.on_poll();
+                    let woken_at = s.tasks[task].woken_at.take();
+                    if let (Some(ts), Some(now)) = (woken_at, now) {
+                        self.telemetry
+                            .on_wake_to_poll(is_sim, now.saturating_sub(ts));
+                    }
+                } else {
+                    let first_cancel = !s.tasks[task].cancelled;
+                    if first_cancel {
+                        s.tasks[task].cancelled = true;
+                        let was_ready = std::mem::replace(&mut s.tasks[task].ready, false);
+                        s.tasks[task].woken_at = None;
+                        self.telemetry.on_cancel_requested(was_ready);
+                    }
                     self.record(|| format!("async.cancel {task}"));
                     if let Some(id) = self.current_wait().and_then(Wait::abort_handle) {
                         self.close(id);
@@ -395,6 +494,13 @@ impl Services {
                         self.ack();
                     } else {
                         self.record(|| format!("async.ack {task}"));
+                    }
+                    if first_cancel {
+                        let delay = self
+                            .telemetry_now()
+                            .zip(now)
+                            .map_or(Duration::ZERO, |(end, start)| end.saturating_sub(start));
+                        self.telemetry.on_cancel_acked(is_sim, delay);
                     }
                 }
             }
@@ -411,6 +517,14 @@ impl Services {
                 if result.is_err() {
                     return -1;
                 }
+                if let Some(now) = self.telemetry_now()
+                    && let Some(scope) = self.scope.as_mut()
+                {
+                    let woken = scope.mark_due_ready(now);
+                    for _ in 0..woken {
+                        self.telemetry.on_wakeup();
+                    }
+                }
             }
             Op::ScopeEnd => {
                 let Some(scope) = self.scope.as_mut() else {
@@ -419,20 +533,53 @@ impl Services {
                 if scope.tasks.iter().any(|t| t.nested.is_some())
                     || scope.pool.try_reclaim_scope().is_err()
                 {
+                    if scope.pool.in_flight_io() > 0 {
+                        self.telemetry.on_premature_reclaim_rejected();
+                    }
                     return -1;
                 }
                 let mut completed = self.scope.take().unwrap();
+                let mut completed_tasks = 0u64;
+                let mut failed_tasks = 0u64;
+                let mut ready_remaining = 0u64;
+                for t in &completed.tasks {
+                    if t.ready {
+                        ready_remaining = ready_remaining.saturating_add(1);
+                    }
+                    if !t.cancelled {
+                        if t.failed {
+                            failed_tasks = failed_tasks.saturating_add(1);
+                        } else {
+                            completed_tasks = completed_tasks.saturating_add(1);
+                        }
+                    }
+                }
+                let reclaimed_slots = completed.tasks.len() as u64;
+                let reserved_bytes = completed.reserved_bytes;
                 self.scope = self.scope_parents.pop();
                 if let Some(parent) = &mut self.scope {
                     for task in &mut completed.tasks {
                         parent.tasks[parent.task].handles.append(&mut task.handles);
                     }
                 }
+                self.telemetry.on_scope_end(
+                    completed_tasks,
+                    failed_tasks,
+                    reclaimed_slots,
+                    reserved_bytes,
+                    ready_remaining,
+                );
                 self.record(|| "async.reclaim".into());
             }
             _ => return -1,
         }
         0
+    }
+    #[cfg(test)]
+    pub(crate) fn mark_current_task_failed(&mut self) {
+        if let Some(s) = self.scope.as_mut() {
+            s.tasks[s.task].failed = true;
+        }
     }
 }
 
@@ -521,5 +668,156 @@ mod tests {
         let mismatch = replay(1, different);
         assert_eq!((mismatch.deterministic, mismatch.passed), (0, 0));
         assert_eq!(process(|p| FileTable::active(p)), 0);
+    }
+
+    #[test]
+    fn telemetry_is_disabled_by_default_and_never_changes_sim_traces() {
+        let drive = |enable: bool| {
+            let mut s = Services::seeded(77);
+            if enable {
+                s.enable_telemetry(true);
+            }
+            assert_eq!(s.schedule(Op::ScopeBegin, 1), -1); // admission stall
+            assert_eq!(s.schedule(Op::ScopeBegin, 2), 0);
+            assert_eq!(s.schedule(Op::ScopeTask, 0), 0);
+            assert_eq!(s.sleep_for(Op::ClockSleep, 5, 0), IO_PENDING);
+            assert_eq!(s.schedule(Op::ScopeTask, 1), 0);
+            assert_eq!(
+                s.channel_operation(Op::ChannelWaitSend as i64, 9),
+                IO_PENDING
+            );
+            assert_eq!(s.schedule(Op::ScopeEnd, 0), -1); // premature reclaim rejected
+            assert_eq!(s.channel_operation(Op::ChannelReceived as i64, 9), 0);
+            assert_eq!(s.schedule(Op::ScopeTask, 1), 0);
+            assert_eq!(s.channel_operation(Op::ChannelWaitSend as i64, 9), 0);
+            assert_eq!(s.schedule(Op::ScopeWait, 0), 0);
+            assert_eq!(s.schedule(Op::ScopeTask, 0), 0);
+            assert_eq!(s.sleep_for(Op::ClockSleep, 5, 0), 0);
+            assert_eq!(s.schedule(Op::ScopeEnd, 0), 0);
+            let snap = s.telemetry_snapshot();
+            (s.trace, s.virtual_time, snap)
+        };
+
+        let (trace_off, vt_off, snap_off) = drive(false);
+        let (trace_on, vt_on, snap_on) = drive(true);
+        assert_eq!(trace_off, trace_on, "telemetry must not alter sim traces");
+        assert_eq!(vt_off, vt_on);
+        assert!(!snap_off.enabled);
+        assert_eq!(snap_off.tasks_admitted, 0);
+        assert_eq!(snap_off.poll_count, 0);
+        assert!(snap_on.enabled);
+        assert!(snap_on.is_sim);
+        assert!(snap_on.is_reconciled());
+        assert_eq!(snap_on.scopes_started, 1);
+        assert_eq!(snap_on.scopes_completed, 1);
+        assert_eq!(snap_on.live_scopes, 0);
+        assert_eq!(snap_on.peak_scopes, 1);
+        assert_eq!(snap_on.tasks_admitted, 2);
+        assert_eq!(snap_on.tasks_completed, 2);
+        assert_eq!(snap_on.tasks_failed, 0);
+        assert_eq!(snap_on.tasks_cancelled, 0);
+        assert_eq!(snap_on.live_tasks, 0);
+        assert_eq!(snap_on.peak_tasks, 2);
+        assert_eq!(snap_on.slots_reclaimed, 2);
+        assert_eq!(snap_on.admission_stalls, 2); // failed ScopeBegin + ChannelWaitSend
+        assert_eq!(snap_on.premature_reclaim_rejections, 1);
+        assert_eq!(snap_on.outstanding_io_current, 0);
+        assert_eq!(snap_on.outstanding_io_peak, 2);
+        assert_eq!(snap_on.acks_total, 2);
+        assert!(snap_on.poll_count >= 4);
+        assert!(snap_on.wakeups >= 2);
+        assert!(snap_on.reserved_bytes_peak > 0);
+        assert_eq!(snap_on.reserved_bytes_live, 0);
+        assert_eq!(snap_on.ready_depth_current, 0);
+        assert_eq!(snap_on.timer_sleeps, 1);
+        assert_eq!(snap_on.sim_time.elapsed_ns, 5_000_000);
+        assert_eq!(snap_on.sim_time.wait_ns, 5_000_000);
+        assert_eq!(snap_on.sim_time.timer_deadline_error.count, 1);
+        assert_eq!(snap_on.sim_time.timer_deadline_error.max_ns, 0);
+        assert_eq!(
+            snap_on.wall_time,
+            crate::TimeDomainMetrics::default(),
+            "sim snapshots must keep native wall_time strictly zero"
+        );
+        let json = snap_on.to_json_string();
+        assert!(json.contains("\"time_domain\":\"sim\""));
+        assert!(json.contains("\"reconciled\":true"));
+    }
+
+    #[test]
+    fn telemetry_reconciles_completed_failed_cancelled_and_live_tasks() {
+        let mut s = Services::seeded(99);
+        s.enable_telemetry(true);
+        assert_eq!(s.channel_operation(Op::ScopeBeginMany as i64, 3), 0);
+        let mid = s.telemetry_snapshot();
+        assert_eq!(mid.tasks_admitted, 3);
+        assert_eq!(mid.live_tasks, 3);
+        assert!(mid.is_reconciled());
+
+        // Task 0 completes normally, task 1 fails, task 2 is cancelled while waiting.
+        assert_eq!(s.schedule(Op::ScopeTask, 1), 0);
+        s.mark_current_task_failed();
+        assert_eq!(s.schedule(Op::ScopeTask, 2), 0);
+        assert_eq!(s.sleep_for(Op::ClockSleep, 10, 0), IO_PENDING);
+        assert_eq!(s.schedule(Op::ScopeCancel, 2), 0);
+        let after_cancel = s.telemetry_snapshot();
+        assert_eq!(after_cancel.tasks_cancelled, 1);
+        assert_eq!(after_cancel.live_tasks, 2);
+        assert_eq!(after_cancel.cancellations_requested, 1);
+        assert_eq!(after_cancel.cancellations_acked, 1);
+        assert!(after_cancel.is_reconciled());
+
+        assert_eq!(s.schedule(Op::ScopeEnd, 0), 0);
+        let done = s.telemetry_snapshot();
+        assert_eq!(done.tasks_admitted, 3);
+        assert_eq!(done.tasks_completed, 1);
+        assert_eq!(done.tasks_failed, 1);
+        assert_eq!(done.tasks_cancelled, 1);
+        assert_eq!(done.live_tasks, 0);
+        assert_eq!(done.slots_reclaimed, 3);
+        assert!(done.is_reconciled());
+    }
+
+    #[test]
+    fn task_pool_and_native_telemetry_track_handles_and_wall_time() {
+        let mut pool = TaskPool::with_telemetry(2, 64);
+        assert_eq!(pool.capacity(), 2);
+        pool.try_spawn_slot().unwrap();
+        pool.try_spawn_slot().unwrap();
+        assert!(pool.try_spawn_slot().is_err());
+        pool.begin_io();
+        assert!(pool.try_reclaim_scope().is_err());
+        pool.ack_io_complete();
+        pool.try_reclaim_scope().unwrap();
+        let pt = pool.telemetry().unwrap();
+        assert_eq!(pt.slots_admitted, 2);
+        assert_eq!(pt.slots_reclaimed, 2);
+        assert_eq!(pt.live_slots, 0);
+        assert_eq!(pt.peak_slots, 2);
+        assert_eq!(pt.admission_stalls, 1);
+        assert_eq!(pt.reserved_bytes_live, 0);
+        assert_eq!(pt.reserved_bytes_peak, 128);
+        assert_eq!(pt.outstanding_io_current, 0);
+        assert_eq!(pt.outstanding_io_peak, 1);
+        assert_eq!(pt.io_acks, 1);
+        assert_eq!(pt.premature_reclaim_rejections, 1);
+
+        let mut table = FileTable::default();
+        table.enable_telemetry(true);
+        let sock = table.input(Op::NetUdpBind as i64, b"127.0.0.1:0", 0, 100);
+        assert!(sock > 0);
+        assert_eq!(table.telemetry_snapshot().handles_live, 1);
+        assert_eq!(table.input(Op::NetClose as i64, &[], sock, 0), 0);
+        let snap = table.telemetry_snapshot();
+        assert!(!snap.is_sim);
+        assert_eq!(snap.handles_acquired, 1);
+        assert_eq!(snap.handles_released, 1);
+        assert_eq!(snap.handles_live, 0);
+        assert_eq!(snap.handles_peak, 1);
+        assert_eq!(
+            snap.sim_time,
+            crate::TimeDomainMetrics::default(),
+            "native snapshots must keep sim_time strictly zero"
+        );
     }
 }

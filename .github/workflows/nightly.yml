@@ -10,6 +10,9 @@ on:
       - '.github/workflows/nightly.yml'
       - 'ci/nightly.py'
       - 'ci/generative/**'
+      - 'benchmarks/concurrency.py'
+      - 'benchmarks/concurrency/**'
+      - 'benchmarks/test_concurrency.py'
       - 'crates/trout-syntax/src/parser_properties.rs'
       - 'crates/trout-cli/tests/generative.rs'
 
@@ -31,13 +34,23 @@ jobs:
         run: TROUT_FUZZ_CASES=4096 cargo test --locked -p trout-cli --test generative fuzz_alethe_certificates
       - name: Compare generated programs across MIR, Cranelift and LLVM O3
         run: TROUT_FUZZ_CASES=64 cargo test --locked -p trout-cli --test generative fuzz_differential_backends
-      - run: cargo build --release --locked -p trout-cli
+      - name: Build pinned release compiler and runtime archive
+        run: |
+          cargo build --release --locked -p trout-cli
+          cargo build --profile runtime --locked -p trout-rt-abi
       - name: Replay seeded DST soak
         run: python3 ci/nightly.py soak "$TROUT_FUZZ_SEED"
       - name: Measure compile latency and runtime parity
         run: python3 ci/nightly.py bench bench.json
+      - name: Run concurrency baseline and telemetry verification
+        run: python3 ci/nightly.py concurrency concurrency-bench.json --suite standard --runs 7
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && hashFiles('bench.json') != '' }}
         with:
           name: trout-bench
           path: bench.json
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && hashFiles('concurrency-bench.json') != '' }}
+        with:
+          name: trout-concurrency-bench
+          path: concurrency-bench.json

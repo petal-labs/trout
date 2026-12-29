@@ -153,7 +153,7 @@ impl NetSlot for Network {
         sources: &[(i64, bool)],
         signals: &[(usize, std::os::fd::RawFd)],
         end: Option<Instant>,
-    ) -> io::Result<()> {
+    ) -> io::Result<crate::telemetry::ReactorWaitStats> {
         let mut reactor = Reactor::new()?;
         for (token, fd) in signals {
             reactor.register(&mut SourceFd(fd), *token, Interest::READABLE)?;
@@ -174,7 +174,8 @@ impl NetSlot for Network {
         for (id, interest) in interests {
             self.register(&reactor, id, interest)?;
         }
-        reactor.poll_until(end)
+        reactor.poll_until(end)?;
+        Ok(reactor.stats())
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self

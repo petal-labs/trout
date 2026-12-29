@@ -632,6 +632,19 @@ pub struct FileTable {
     close_log: Vec<i64>,
 }
 impl FileTable {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn from_env() -> Self {
+        Self {
+            services: crate::services::Services::from_env(),
+            ..Self::default()
+        }
+    }
+    pub fn enable_telemetry(&mut self, enabled: bool) {
+        self.services.enable_telemetry(enabled);
+    }
+    pub fn telemetry_snapshot(&self) -> crate::telemetry::TelemetrySnapshot {
+        self.services.telemetry_snapshot()
+    }
     pub fn simulated() -> Self {
         Self::seeded(0)
     }
@@ -780,6 +793,7 @@ impl FileTable {
             OpenFile::Host(file)
         };
         self.files.insert(id, (owner, file));
+        self.services.telemetry.on_handle_acquired();
         if let Some(scope) = &mut self.services.scope {
             scope.acquired(id);
         }
@@ -787,7 +801,14 @@ impl FileTable {
     }
     pub fn release(&mut self, start: usize, extent: usize) {
         // Only the thread slot releases ahead of the loop.
+        let slots_before = self.slots.active();
         self.slots.release_first(start, extent);
+        let slots_after = self.slots.active();
+        if slots_before > slots_after {
+            self.services
+                .telemetry
+                .on_handles_released((slots_before - slots_after) as u64);
+        }
         while let Some(id) = last_owned(&self.files, start, extent)
             .max(last_owned(&self.dirs, start, extent))
             .max(self.slots.last_owned(start, extent))
@@ -833,6 +854,7 @@ impl FileTable {
         let Some((_, file)) = self.files.remove(&id) else {
             return false;
         };
+        self.services.telemetry.on_handles_released(1);
         if let OpenFile::Virtual { location: FileLocation::Unlinked(key), .. } = file
             && !self.files.values().any(|(_, f)| matches!(f, OpenFile::Virtual { location: FileLocation::Unlinked(k), .. } if *k == key))
             && let Some(fs) = &mut self.virtual_fs
@@ -852,6 +874,7 @@ impl FileTable {
         if self.dirs.remove(&id).is_none() {
             return false;
         }
+        self.services.telemetry.on_handles_released(1);
         if let Some(scope) = &mut self.services.scope {
             scope.released(id);
         }
@@ -1171,6 +1194,7 @@ impl FileTable {
             OpenDir::Host(fs::read_dir(path)?)
         };
         self.dirs.insert(id, (owner, dir));
+        self.services.telemetry.on_handle_acquired();
         if let Some(scope) = &mut self.services.scope {
             scope.acquired(id);
         }
@@ -2716,9 +2740,15 @@ impl FileTable {
             return UNKNOWN_OP;
         }
         match crate::threads::operation(op) {
-            Some(op) => self
-                .slot_mut::<crate::threads::Resources>()
-                .input(op, buf, arg, owner),
+            Some(op) => {
+                let result = self
+                    .slot_mut::<crate::threads::Resources>()
+                    .input(op, buf, arg, owner);
+                if result > 0 && crate::threads::creates(op) {
+                    self.services.telemetry.on_handle_acquired();
+                }
+                result
+            }
             None => -1,
         }
     }
@@ -3007,8 +3037,29 @@ impl Process {
             Self::Sim(s) => s.files_mut(),
         }
     }
+    fn host() -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::Host(FileTable::from_env())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Self::Host(FileTable::default())
+        }
+    }
 }
-thread_local! {static PROCESS:std::cell::RefCell<Process>=std::cell::RefCell::new(Process::Host(FileTable::default()));}
+#[cfg(not(target_family = "wasm"))]
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Self::Host(files) = self {
+            files
+                .services
+                .telemetry
+                .flush_to_file(files.services.is_sim(), files.services.monotonic());
+        }
+    }
+}
+thread_local! {static PROCESS:std::cell::RefCell<Process>=std::cell::RefCell::new(Process::host());}
 fn release_owned(base: usize, extent: usize) {
     PROCESS.with_borrow_mut(|p| p.files().release(base, extent));
 }
@@ -3085,10 +3136,19 @@ pub fn print_trace() {
     });
 }
 pub fn replay(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
+    #[cfg(not(target_family = "wasm"))]
+    let telemetry_out = std::env::var_os("TROUT_TELEMETRY_OUT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let run = || {
-        let previous = PROCESS.replace(Process::Sim(crate::SimRuntime::seeded(seed)));
+        let mut sim = crate::SimRuntime::seeded(seed);
+        #[cfg(not(target_family = "wasm"))]
+        if telemetry_out.is_some() {
+            sim.enable_telemetry(true);
+        }
+        let previous = PROCESS.replace(Process::Sim(sim));
         let result = test();
-        let Process::Sim(mut sim) = PROCESS.replace(previous) else {
+        let Process::Sim(ref mut sim) = PROCESS.replace(previous) else {
             unreachable!()
         };
         (result, sim.now_ms(), std::mem::take(sim.files_mut()))
@@ -3102,6 +3162,13 @@ pub fn replay(seed: u64, test: extern "C" fn() -> i64) -> ReplayResult {
         && first.events == second.events
         && first.services.trace == second.services.trace;
     let passed = deterministic && a == 0 && first.active() == 0 && second.active() == 0;
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(path) = telemetry_out {
+        let _ = fs::write(path, first.telemetry_snapshot().to_json_string());
+        PROCESS.with_borrow_mut(|p| {
+            p.files().services.telemetry.out_path = None;
+        });
+    }
     LAST_TRACE.set(first.services.trace);
     ReplayResult {
         passed: passed.into(),

@@ -46,10 +46,86 @@ python3 benchmarks/run.py --out benchmarks/out/after.json
 python3 benchmarks/run.py --compare benchmarks/out/before.json benchmarks/out/after.json
 ```
 
-`--compare` warns on stderr when the two reports measured RSS differently (for example, a report from before the C launcher), since their memory and timing columns are not comparable.
+`--compare` warns on stderr when the two reports measured RSS differently (for example, a report from before the C launcher) or used different `trout` binaries.
 
 Environment overrides: `TROUT_BIN`, `TROUT_RT_ARCHIVE`, `RUSTC_BIN`, `BLOOD_BIN`, `TROUT_CC`.
 
-Every benchmark enforces **exact stdout checksum parity** across all enabled toolchains and profiles before timing is recorded. Build outputs and JSON reports in `benchmarks/out/` are gitignored.
+When `TROUT_BIN` or `TROUT_RT_ARCHIVE` is unset, `benchmarks/run.py` selects the newest binary/archive by mtime (preventing a stale `target/release/trout` from shadowing a fresh build), prints the chosen path and build time, warns if it is older than sources under `crates/` or `std/`, and records path + SHA-256 digests in `meta`.
 
-Peak RSS (`maxrss_kib`) is measured by a small C launcher, `benchmarks/measure_rss.c`, which `run.py` compiles into `benchmarks/out/` with the system C compiler and uses to `wait4` each benchmark process. Measuring from Python would report Python's own ~18 MB high-water mark for every benchmark on Linux, because a forked child inherits it. If no compiler is available, `run.py` warns and falls back to Python's `wait4`; `meta.rss_source` records which was used (`launcher` or `python-wait4`).
+Every benchmark enforces **exact stdout checksum parity** across all enabled toolchains and profiles before timing is recorded. Build outputs and JSON reports in `benchmarks/out/` are gitignored. Tracked release baseline snapshots live under `benchmarks/baselines/`.
+
+Peak RSS (`maxrss_kib`) and CPU time (`--rusage`) are measured by a small C launcher, `benchmarks/measure_rss.c`, which `run.py` compiles into `benchmarks/out/` with the system C compiler and uses to `wait4` each benchmark process. Measuring from Python would report Python's own ~18 MB high-water mark for every benchmark on Linux, because a forked child inherits it. If no compiler is available, `run.py` warns and falls back to Python's `wait4`; `meta.rss_source` records which was used (`launcher` or `python-wait4`).
+
+## Concurrency Suite & Opt-In Scheduler Telemetry (#230)
+
+`benchmarks/concurrency.py` provides a reproducible concurrency baseline, versioned JSON (`schema_version = 1`), raw samples, paired comparisons with deterministic 95% bootstrap confidence intervals, and an opt-in runtime telemetry verification path.
+
+### Concurrency Workloads (`benchmarks/concurrency/`)
+
+| Workload | Matrix Target | Baseline Implementation |
+| --- | --- | --- |
+| `spawn_completions` | 100,000 cumulative child completions with bounded in-flight work | Repeated fixed `async scope` `try_join` pairs (`peak_slots = 2`, 50,000 × 2 completions) |
+| `channel_pingpong_cap1`, `channel_pingpong_cap64`, `channel_oneshot` | Channel ping-pong (capacities 1 & 64) + oneshot | `std::channel::bounded` and `std::channel::oneshot` with strict FIFO order and RTT p50/p95/p99 |
+| `timers_loop` | 10,000 timers | Native timer deadline accuracy + 10,000-timer deterministic `@sim_test` |
+| `idle_loopback_sockets` | Up to 10,000 idle loopback sockets | Loopback TCP pairs held idle to measure RSS/conn, idle CPU, and handle cleanup; explicitly skipped with reason if `RLIMIT_NOFILE` is insufficient (never a synthetic zero) |
+| `http_loopback_serial` | HTTP/1.1 slow peers mixed with fast clients | Serial `std::http::Server::serve_tcp_once` baseline driven by mixed fast + slow clients |
+| `tls_loopback_serial` | TLS 1.3 slow peers mixed with fast clients | Serial `std::http::Server::serve_tls_once` baseline driven by mixed fast + slow clients |
+| `cancel_teardown_exhaustion` | Cancellation, pool exhaustion, repeated teardown | `StackPool` exhaustion + eager `try_join` UDP cleanup + 3-way `race` teardown + `@sim_test` |
+| `scoped_cpu_matmul` | Scoped CPU work + serial matrix multiplication | Serial vs 2-worker `std::thread::scope` matmul with exact checksum parity, speedup, and CPU time |
+| `multifile_build` | Multi-file build control | Cold and incremental builds of `examples/project_demo/trout.toml` |
+
+Dynamic workloads not yet implemented on `main` (`dynamic_task_group_completions` for #231, `http_concurrent_mixed_peers` / `tls_concurrent_mixed_peers` for #232, `multithreaded_executor_matmul` for #234) are recorded explicitly with `"status": "pending"` and `"blocked_by"`.
+
+### Reproducible Commands
+
+```sh
+# 1. Build and pin the exact CLI and runtime archive
+cargo build --locked --release -p trout-cli
+cargo build --locked --profile runtime -p trout-rt-abi
+export TROUT_BIN="$PWD/target/release/trout"
+export TROUT_RT_ARCHIVE="$PWD/target/runtime/libtrout_rt.a"
+
+# 2. Capture release and dev baselines (including synchronous controls and telemetry off/on overhead)
+python3 benchmarks/concurrency.py run --profile release --suite standard --runs 7 --warmup 2 \
+  --telemetry both --include-controls --out benchmarks/out/release-baseline.json
+python3 benchmarks/concurrency.py run --profile dev --suite standard --runs 7 --warmup 2 \
+  --telemetry both --out benchmarks/out/dev-baseline.json
+
+# 3. Release-gate paired A/B comparison (30 trials, independent caches, 2 warmups)
+python3 benchmarks/concurrency.py ab \
+  --base-trout "$BASE_TROUT" --base-rt "$BASE_RT" \
+  --cand-trout "$CAND_TROUT" --cand-rt "$CAND_RT" \
+  --profile release --suite standard --runs 30 --warmup 2 --strict-toolchain --strict-gate \
+  --out-dir benchmarks/out/ab
+
+# 4. Compare two saved reports (rejects incompatible host/profile/seed/load/rss_source/stale toolchains)
+python3 benchmarks/concurrency.py compare base.json cand.json --strict-gate
+
+# 5. Optional Go and Tokio reference comparisons (kept separate from Trout's regression gate)
+python3 benchmarks/concurrency.py run --profile release --suite standard --runs 7 --warmup 2 \
+  --reference go,tokio --out benchmarks/out/with-references.json
+
+# 6. Run fixture tests + deterministic PR smoke correctness suite
+python3 -m unittest -v benchmarks/test_concurrency.py
+```
+
+Exit codes for `compare` and `ab`: `0` = pass, `1` = regression or incompatible/invalid report, `2` = inconclusive noise under `--strict-gate` (95% CI exceeds the 2% median / 5% p95 precision target).
+
+### Opt-In Scheduler Telemetry
+
+Runtime counters in `crates/trout-runtime/src/{telemetry,scheduler,task_pool,reactor,services,threads}.rs` are **off by default** (zero global lock, zero per-event allocation, zero observable trace or stdout changes). To collect a reconciled JSON snapshot from any compiled Trout binary or `@sim_test`, set:
+
+```sh
+TROUT_TELEMETRY_OUT=/tmp/telemetry.json ./my_trout_binary
+```
+
+Logical simulation time (`sim_time`) and native monotonic wall time (`wall_time`) are recorded in strictly separate JSON objects. On clean exit, `reconciled` verifies `tasks_admitted == tasks_completed + tasks_failed + tasks_cancelled + live_tasks` and zero residual tasks, scopes, handles, threads, or in-flight I/O.
+
+### Adding Workloads in Later Issues (#231–#236) Without Breaking Older Baselines
+
+`benchmarks/concurrency.py compare` is designed to stay forward-compatible as Epic #229 lands:
+
+1. **Promoting a `pending` workload**: When #231 implements dynamic task groups (or #232 adds concurrent HTTP/TLS, or #234 adds the multithreaded executor), replace the `"status": "pending"` placeholder with an active `"status": "ok"` entry under the same key. Comparing a new report against an older `#230` baseline automatically records the workload under `promoted_workloads` without breaking compatibility for all existing protected workloads.
+2. **Adding a brand-new workload**: Register the new workload key in `ACTIVE_WORKLOAD_ORDER` and `TIER_PRESETS`. Comparing against older reports records it under `added_workloads` while continuing to gate all shared workloads.
+3. **Changing existing workload parameters or semantics**: Never silently mutate an existing workload's `config` (capacities, rounds, payload, or checksum) under the same key—`compare` intentionally rejects config mismatches. Add a new workload key or bump `SCHEMA_VERSION` only for structural schema changes.
+

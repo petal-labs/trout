@@ -145,6 +145,14 @@ impl SimRuntime {
         &mut self.files
     }
 
+    pub fn enable_telemetry(&mut self, enabled: bool) {
+        self.files.enable_telemetry(enabled);
+    }
+
+    pub fn telemetry_snapshot(&self) -> crate::telemetry::TelemetrySnapshot {
+        self.files.telemetry_snapshot()
+    }
+
     pub fn seeded(seed: u64) -> Self {
         Self {
             files: crate::standard_io::FileTable::seeded(seed),

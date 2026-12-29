@@ -119,6 +119,11 @@ jobs:
       - name: CLI JSON schemas and negative lock and verifier mutations
         run: python3 ci/test_cli.py
 
+      - name: Concurrency benchmark fixture tests and deterministic smoke correctness
+        run: |
+          target/debug/trout fmt --check benchmarks/concurrency/*.tr
+          TROUT_BIN="$PWD/target/debug/trout" python3 -m unittest -v benchmarks/test_concurrency.py
+
       - name: Verify transitive spec lock against the approved base
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}

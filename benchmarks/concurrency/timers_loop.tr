@@ -1,0 +1,131 @@
+use std::clock
+
+use std::env
+
+use std::fmt
+
+use std::slice
+
+fn run_timers(count: i64, period_ns: i64, mut errors: Slice[i64]) -> i64 ! Async, Clock {
+    let mut completed: i64 = 0
+    for i in 0..count {
+        let t0 = clock::now_ns()
+        if !clock::sleep_ns(period_ns).await {
+            return -1
+        }
+        let elapsed = clock::now_ns() - t0
+        let err = if elapsed > period_ns {
+            elapsed - period_ns
+        } else {
+            0
+        }
+        if i < errors.len {
+            let _ = core::set(mut errors, i, err)
+        }
+        completed += 1
+    }
+    completed
+}
+
+fn pct(sorted: Slice[i64], num: i64) -> i64 {
+    if sorted.len <= 0 || num < 0 || num > 100 {
+        return 0
+    }
+    let idx = ((sorted.len - 1) * num) / 100
+    match core::get(sorted, idx) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+@sim_test
+fn deterministic_10k_virtual_timers() ! Async, Clock, Mem {
+    let count: i64 = 10000
+    let period_ns: i64 = 100000
+    pool ep = StackPool::virtual(count * 8 + 4096)
+    let mut errs = match ep.try_alloc_slice[i64](count, 0) {
+        Ok(s) => s,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let start = clock::now_ns()
+    let done = run_timers(count, period_ns, mut errs).await
+    assert_eq(done, count)
+    assert_eq(clock::now_ns() - start, count * period_ns)
+    assert_eq(errs[0], 0)
+    assert_eq(errs[count - 1], 0)
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Mem {
+    pool arg_pool = StackPool::fixed(4096)
+    let mut count: i64 = 1000
+    let mut period_ns: i64 = 50000
+    match env::args(mut arg_pool, 128) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            count = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v >= 0 {
+                            period_ns = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    pool err_pool = StackPool::virtual(count * 8 + 4096)
+    let mut errs = match err_pool.try_alloc_slice[i64](count, 0) {
+        Ok(s) => s,
+        Err(_) => return 2,
+    }
+    let done = run_timers(count, period_ns, mut errs).await
+    if done != count {
+        return 1
+    }
+    slice::sort[i64](mut errs)
+    let p50 = pct(errs, 50)
+    let p95 = pct(errs, 95)
+    let p99 = pct(errs, 99)
+    let mx = if errs.len > 0 {
+        errs[errs.len - 1]
+    } else {
+        0
+    }
+    let mut w = match fmt::writer(mut arg_pool, 256) {
+        Ok(w) => w,
+        Err(_) => return 3,
+    }
+    let _ = w.write_str("timers=")
+    let _ = w.write_i64(done)
+    let _ = w.write_str(" period_ns=")
+    let _ = w.write_i64(period_ns)
+    let _ = w.write_str(" checksum=")
+    let _ = w.write_i64(done)
+    let _ = w.write_str(" err_p50_ns=")
+    let _ = w.write_i64(p50)
+    let _ = w.write_str(" err_p95_ns=")
+    let _ = w.write_i64(p95)
+    let _ = w.write_str(" err_p99_ns=")
+    let _ = w.write_i64(p99)
+    let _ = w.write_str(" err_max_ns=")
+    let _ = w.write_i64(mx)
+    println(fmt::finish_view(w))
+    0
+}

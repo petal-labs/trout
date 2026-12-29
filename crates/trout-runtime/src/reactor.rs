@@ -1,11 +1,16 @@
 //! The only readiness adapter. Mio owns the epoll/kqueue descriptor and registrations.
+use crate::telemetry::ReactorWaitStats;
 use mio::{Events, Interest, Poll, Token, event::Source};
+use std::cell::Cell;
 use std::io;
 use std::time::Instant;
 
 pub(crate) struct Reactor {
     poll: Poll,
     events: Events,
+    registrations: Cell<u64>,
+    polls: u64,
+    event_count: u64,
 }
 
 impl Reactor {
@@ -13,6 +18,9 @@ impl Reactor {
         Ok(Self {
             poll: Poll::new()?,
             events: Events::with_capacity(16),
+            registrations: Cell::new(0),
+            polls: 0,
+            event_count: 0,
         })
     }
     pub fn register(
@@ -23,7 +31,10 @@ impl Reactor {
     ) -> io::Result<()> {
         self.poll
             .registry()
-            .register(source, Token(token), interest)
+            .register(source, Token(token), interest)?;
+        self.registrations
+            .set(self.registrations.get().saturating_add(1));
+        Ok(())
     }
     pub fn wait(&mut self, deadline: Instant) -> io::Result<()> {
         self.poll_until(Some(deadline))
@@ -33,7 +44,14 @@ impl Reactor {
             let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
             match self.poll.poll(&mut self.events, timeout) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                result => return result,
+                Ok(()) => {
+                    self.polls = self.polls.saturating_add(1);
+                    self.event_count = self
+                        .event_count
+                        .saturating_add(self.events.iter().count() as u64);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -41,5 +59,12 @@ impl Reactor {
         self.events
             .iter()
             .any(|event| event.token() == Token(token))
+    }
+    pub fn stats(&self) -> ReactorWaitStats {
+        ReactorWaitStats {
+            registrations: self.registrations.get(),
+            polls: self.polls,
+            events: self.event_count,
+        }
     }
 }
