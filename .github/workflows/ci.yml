@@ -129,6 +129,17 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: bash ci/spec-baseline.sh "$BASE_SHA"
 
+  windows-target:
+    name: Windows x64 target, locks and strict proofs
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate native MSVC layout and cross-host spec locks
+        run: cargo test --locked -p trout-check --test windows_abi
+      - name: Exercise target selection, cache isolation and checked certificates
+        run: cargo test --locked -p trout-check -p trout-db -p trout-verify --lib windows_ -- --nocapture
+
   wasm:
     name: WebAssembly conformance (WASI and freestanding)
     runs-on: ubuntu-latest

@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use trout_check::{
-    AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject,
-    TARGET_ARITH_PROFILE, VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
+    AsyncFrameLayout, CheckOptions, CheckOutput, PackagePolicy, ResolvedProject, TargetProfile,
+    VerifierPolicy, check_workspace_with_policy, compute_spec_lock,
 };
 use trout_core::{Sha256, sha256_prefixed};
 use trout_kernel::{KERNEL_VERSION, ProofStatus, ProofTier};
@@ -37,7 +37,9 @@ pub struct TroutDb {
     source_roots: BTreeSet<String>,
     parsed: BTreeMap<String, (String, SourceFile)>, // path -> (src_hash, ast)
     proof_cache: BTreeMap<String, (ProofStatus, String)>, // proof_key -> (status, obligations)
-    layout_cache: BTreeMap<String, (String, AsyncFrameLayout)>, // fn_name -> (layout_dep_hash, layout)
+    // Keep one generation per target and function so switching back is a hit.
+    layout_cache: BTreeMap<(&'static str, String), (String, AsyncFrameLayout)>,
+    selected_target: Option<TargetProfile>,
     disk_cache_dir: Option<PathBuf>,
     pub policy: VerifierPolicy,
     pub trust_modules: Vec<String>,
@@ -48,6 +50,19 @@ pub struct TroutDb {
 impl TroutDb {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Select before checking or querying caches. A manifest reload may change
+    /// resource limits, but must preserve an explicit client target.
+    pub fn set_target(&mut self, target: TargetProfile) {
+        self.selected_target = Some(target);
+        self.policy.target_arith = target.arithmetic.into();
+    }
+
+    fn target_triple(&self) -> &'static str {
+        self.selected_target
+            .or_else(|| TargetProfile::host().ok())
+            .map_or(std::env::consts::ARCH, |t| t.triple)
     }
 
     /// Enables persistent content-addressed disk caching of verified proofs and compiled objects.
@@ -123,7 +138,7 @@ impl TroutDb {
     }
 
     pub fn set_resolved_project(&mut self, proj: ResolvedProject) {
-        self.policy = proj.manifest.verifier_policy();
+        self.policy.rlimit = proj.manifest.rlimit;
         self.trust_modules = proj.manifest.effective_trust_entries();
         self.package_policy = proj.package_policy;
         self.parsed.clear();
@@ -180,10 +195,10 @@ impl TroutDb {
         let files = self.files();
         let lock = compute_spec_lock(&files, &self.trust_modules, &self.policy);
         let mut h = Sha256::new();
-        h.update(b"trout-proof-graph-v2\0");
+        h.update(b"trout-proof-graph-v3\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
-        h.update(TARGET_ARITH_PROFILE.as_bytes());
+        h.update(self.policy.target_arith.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
         h.update(b"\0");
@@ -245,12 +260,7 @@ impl TroutDb {
 
     /// Computes a deterministic content-addressed key for caching a compiled native object.
     pub fn object_cache_key(&self, backend: &str, lto_mode: &str, mir_fingerprint: &str) -> String {
-        self.object_key_for_triple(
-            trout_check::TargetProfile::host().map_or(std::env::consts::ARCH, |t| t.triple),
-            backend,
-            lto_mode,
-            mir_fingerprint,
-        )
+        self.object_key_for_triple(self.target_triple(), backend, lto_mode, mir_fingerprint)
     }
 
     fn object_key_for_triple(
@@ -261,7 +271,7 @@ impl TroutDb {
         mir_fingerprint: &str,
     ) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-object-cache-v3\0");
+        h.update(b"trout-object-cache-v4\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(triple.as_bytes());
@@ -292,7 +302,7 @@ impl TroutDb {
 
     pub fn query_object_for_target<E>(
         &mut self,
-        target: trout_check::TargetProfile,
+        target: TargetProfile,
         backend: &str,
         lto_mode: &str,
         mir_fingerprint: &str,
@@ -321,7 +331,7 @@ impl TroutDb {
     /// suitable for workspace-level verification or build artifact caching.
     pub fn workspace_fingerprint(&self) -> String {
         let mut h = Sha256::new();
-        h.update(b"trout-workspace-v1\0");
+        h.update(b"trout-workspace-v2\0");
         h.update(KERNEL_VERSION.as_bytes());
         h.update(b"\0");
         h.update(self.policy.canonical_str().as_bytes());
@@ -347,7 +357,7 @@ impl TroutDb {
         spec_closure_hash: &str,
         workspace_fp: &str,
     ) -> Option<(ProofStatus, String)> {
-        let key = Self::symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
+        let key = self.symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
         if let Some(cached) = self.proof_cache.get(&key) {
             self.metrics.proof_cache_hits += 1;
             return Some(cached.clone());
@@ -374,7 +384,7 @@ impl TroutDb {
         if !status.is_proven() {
             return;
         }
-        let key = Self::symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
+        let key = self.symbol_disk_key(symbol, spec_closure_hash, workspace_fp);
         self.metrics.proof_cache_misses += 1;
         if self.store_disk_proof(&key, status, obligations) {
             self.metrics.disk_proof_writes += 1;
@@ -383,7 +393,7 @@ impl TroutDb {
             .insert(key, (status.clone(), obligations.to_string()));
     }
 
-    fn symbol_disk_key(symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
+    fn symbol_disk_key(&self, symbol: &str, spec_closure_hash: &str, workspace_fp: &str) -> String {
         let mut h = Sha256::new();
         // v2 verdicts could omit preconditions on non-generic calls; v3 verdicts could
         // verify a spec impl against its own signature or a test member as a callee. Two
@@ -397,9 +407,12 @@ impl TroutDb {
         // its obligations with their evidence, and a symbol with a bundle-proven obligation
         // is never stored; a v7 entry has no obligations and may hold a bundled verdict.
         // v9: Tier 1 is gone, so an entry's obligations carry no evidence column and only
-        // Tier 0 verdicts are stored.
-        h.update(b"trout-sym-proof-v9\0");
+        // Tier 0 verdicts are stored. v10 binds the policy directly, even if
+        // a caller supplies a workspace fingerprint from a different target.
+        h.update(b"trout-sym-proof-v10\0");
         h.update(KERNEL_VERSION.as_bytes());
+        h.update(b"\0");
+        h.update(self.policy.canonical_str().as_bytes());
         h.update(b"\0");
         h.update(symbol.as_bytes());
         h.update(b"\0");
@@ -585,9 +598,12 @@ impl TroutDb {
             strict_verify: false,
         });
         let computed = out.async_frames.get(fn_name)?.clone();
+        let key = (self.target_triple(), fn_name.to_owned());
         let dep_hash = {
             let mut h = Sha256::new();
-            h.update(b"trout-layout-graph-v1\0");
+            h.update(b"trout-layout-graph-v2\0");
+            h.update(self.policy.target_arith.as_bytes());
+            h.update(b"\0");
             h.update(fn_name.as_bytes());
             h.update(b"\0");
             h.update(&computed.total_size.to_le_bytes());
@@ -603,7 +619,7 @@ impl TroutDb {
             format!("sha256:{}", h.finalize_hex())
         };
 
-        if let Some((old_hash, old_layout)) = self.layout_cache.get(fn_name)
+        if let Some((old_hash, old_layout)) = self.layout_cache.get(&key)
             && old_hash == &dep_hash
             && old_layout == &computed
         {
@@ -612,8 +628,7 @@ impl TroutDb {
         }
 
         self.metrics.layout_rebuilds += 1;
-        self.layout_cache
-            .insert(fn_name.to_string(), (dep_hash, computed.clone()));
+        self.layout_cache.insert(key, (dep_hash, computed.clone()));
         Some(computed)
     }
 }
@@ -637,16 +652,69 @@ mod tests {
     use super::*;
     use trout_kernel::ProofTier;
 
-    /// The proof cache key is versioned `trout-sym-proof-v9`: verdicts under older keys
+    #[test]
+    fn windows_target_switch_partitions_proofs_frames_and_objects() {
+        let dir = std::env::temp_dir().join(format!("trout target cache {}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut db = TroutDb::new().with_disk_cache(&dir);
+        let src = "pub fn read(x: u64) -> u64 ! Async { let r: u64 = ping(x).await r }";
+        db.set_file("read.tr", src).unwrap();
+        let linux = TargetProfile::LINUX_X64;
+        let windows = TargetProfile::WINDOWS_X64;
+        for (target, hit) in [
+            (linux, false),
+            (linux, true),
+            (windows, false),
+            (windows, true),
+            (linux, true),
+        ] {
+            db.set_target(target);
+            let status = db.query_proof("read", src, &[], || {
+                assert!(!hit);
+                ProofStatus::proven("proof", ProofTier::Tier0Builtin, target.arithmetic)
+            });
+            assert_eq!(status.cert().unwrap().cache_key, target.arithmetic);
+            let previous = db.metrics.layout_cache_hits;
+            let start = std::time::Instant::now();
+            db.query_async_frame_layout("read").unwrap();
+            eprintln!("{} layout hit={hit} {:?}", target.triple, start.elapsed());
+            assert_eq!(db.metrics.layout_cache_hits - previous, usize::from(hit));
+            let (bytes, cached) = db
+                .query_object::<(), _>("llvm", "off", "same-mir", || {
+                    Ok(target.triple.as_bytes().to_vec())
+                })
+                .unwrap();
+            assert_eq!(cached, hit);
+            assert_eq!(bytes, target.triple.as_bytes());
+        }
+        assert_eq!(
+            (db.metrics.proof_cache_misses, db.metrics.proof_cache_hits),
+            (2, 3)
+        );
+        assert_eq!(
+            (db.metrics.layout_rebuilds, db.metrics.layout_cache_hits),
+            (2, 3)
+        );
+        assert_eq!(
+            (db.metrics.disk_object_misses, db.metrics.disk_object_hits),
+            (2, 3)
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The proof cache key is versioned `trout-sym-proof-v10`: verdicts under older keys
     /// (see `symbol_disk_key`) are never reused.
     #[test]
-    fn symbol_disk_key_is_versioned_v9() {
+    fn symbol_disk_key_is_versioned_v10() {
         let mut h = Sha256::new();
-        h.update(b"trout-sym-proof-v9\0");
+        h.update(b"trout-sym-proof-v10\0");
         h.update(KERNEL_VERSION.as_bytes());
+        let db = TroutDb::new();
+        h.update(b"\0");
+        h.update(db.policy.canonical_str().as_bytes());
         h.update(b"\0sym\0spec\0ws");
         assert_eq!(
-            TroutDb::symbol_disk_key("sym", "spec", "ws"),
+            db.symbol_disk_key("sym", "spec", "ws"),
             format!("sha256:{}", h.finalize_hex())
         );
     }

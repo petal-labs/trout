@@ -66,6 +66,7 @@ pub fn compile_mir_to_object_for_target(
     mir: &MirModule,
     target: TargetProfile,
 ) -> Result<CraneliftArtifact, CraneliftError> {
+    target.require_codegen().map_err(err)?;
     let start = Instant::now();
 
     let mut flag_builder = settings::builder();

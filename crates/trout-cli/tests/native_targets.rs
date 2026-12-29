@@ -113,7 +113,7 @@ fn rejects_unknown_targets_and_foreign_binary_links_before_emission() {
         ),
         (
             vec!["--target", "x86_64-pc-windows-msvc"],
-            "unsupported target",
+            "verification and layout only",
         ),
         (vec!["--target", foreign, "--bin"], "link"),
     ] {
@@ -248,5 +248,69 @@ fn parallel_llvm_compilations_can_share_a_scratch_directory() {
             handle.join().unwrap();
         }
     });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn strict_verification_switches_policy_in_a_shared_disk_cache() {
+    let dir = scratch("target_proofs");
+    let src = dir.join("verified.tr");
+    fs::write(&src, "pub fn identity(x: i64) -> i64 ens ret == x { x }").unwrap();
+    let windows = "x86_64-pc-windows-msvc";
+    for (target, hits) in [
+        (LINUX, 0),
+        (LINUX, 1),
+        (windows, 0),
+        (windows, 1),
+        (LINUX, 1),
+    ] {
+        let report = success(
+            trout()
+                .args([
+                    "verify",
+                    "--strict",
+                    "--json",
+                    "--target",
+                    target,
+                    "--cache-dir",
+                ])
+                .arg(&dir)
+                .arg(&src)
+                .output()
+                .unwrap(),
+        );
+        assert!(report.contains("\"total_obligations\": 1"), "{report}");
+        assert!(
+            report.contains(&format!("\"disk_proof_hits\": {hits}")),
+            "{report}"
+        );
+    }
+    let baseline = dir.join("approved.spec");
+    success(
+        trout()
+            .args(["spec", "lock", "--target", windows, "-o"])
+            .arg(&baseline)
+            .arg(&src)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        fs::read_to_string(&baseline)
+            .unwrap()
+            .contains("llp64-ieee754-strict-v0.3")
+    );
+    for target in [windows, LINUX] {
+        let out = trout()
+            .current_dir(&dir)
+            .args(["verify", "--strict", "--target", target, "--lock-baseline"])
+            .arg(&baseline)
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), target == windows);
+        if target == LINUX {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("verifier policy changed"));
+        }
+    }
     fs::remove_dir_all(dir).unwrap();
 }

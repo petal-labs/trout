@@ -9,7 +9,7 @@ pub mod vc_gen;
 
 use crate::cache_key::{ProofCacheKeyInput, compute_proof_cache_key};
 use std::collections::{BTreeMap, BTreeSet};
-use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy, compute_spec_lock, layout_of_slice};
+use trout_check::{VerifierPolicy, compute_spec_lock, layout_of_slice};
 use trout_core::sha256_prefixed;
 use trout_kernel::{
     CheckedCertificate, FunSort, ProofStatus, ProofTier, Signature, Sort, UnknownReason,
@@ -1396,7 +1396,7 @@ fn prove_via_alethe(
 ) -> ProofStatus {
     let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
         regenerated_vc_sexpr: vc_sexpr,
-        target_arith_profile: TARGET_ARITH_PROFILE,
+        target_arith_profile: &policy.target_arith,
         transitive_def_hashes: &[spec_hash.to_string()],
         verifier_policy: &policy.canonical_str(),
     });
@@ -1549,6 +1549,62 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use trout_syntax::parse_source;
+
+    #[test]
+    fn windows_strict_proofs_keep_all_three_verdicts() {
+        let spec = load_example("prefix_sums/prefix.spec.tr");
+        let imp = load_example("prefix_sums/prefix.tr");
+        let bad = load_example("mutants/prefix_sums_pool_too_small.tr");
+        let mut policy = VerifierPolicy::for_target(trout_check::TargetProfile::WINDOWS_X64);
+        let files = [spec.clone(), imp];
+        let good = verify_workspace(&files, &[], &policy);
+        assert!(good.iter().all(|r| r.overall.is_proven()));
+        assert!(
+            good.iter()
+                .flat_map(|r| &r.obligations)
+                .any(|o| o.status.cert().is_some())
+        );
+        let mutant = verify_workspace(&[spec, bad], &[], &policy);
+        assert!(
+            mutant
+                .iter()
+                .any(|r| matches!(r.overall, ProofStatus::Refuted { .. }))
+        );
+        policy.rlimit = 0;
+        let exhausted = verify_workspace(&files, &[], &policy);
+        assert!(
+            !exhausted.is_empty()
+                && exhausted
+                    .iter()
+                    .all(|r| matches!(r.overall, ProofStatus::Unknown { .. }))
+        );
+    }
+
+    #[test]
+    fn windows_policy_partitions_checked_certificates_and_rejects_invalid_ones() {
+        use trout_check::TargetProfile;
+        let sig = int_signature(["x".to_string()]);
+        let cert = "(assume h1 (<= x 10))\n(assume h2 (>= x 11))\n(step t1 (cl) :rule la_generic :premises (h1 h2) :args (1 1))";
+        let check = |target, text: &str| {
+            prove_via_alethe(
+                text,
+                &sig,
+                "same-vc",
+                "same-spec",
+                &VerifierPolicy::for_target(target),
+            )
+        };
+        let lp = check(TargetProfile::LINUX_X64, cert);
+        let win = check(TargetProfile::WINDOWS_X64, cert);
+        let (a, b) = (lp.cert().unwrap(), win.cert().unwrap());
+        assert_eq!(a.hash, b.hash);
+        assert_ne!(a.cache_key, b.cache_key);
+        let invalid = cert.replace(">= x 11", ">= x 10");
+        assert!(matches!(
+            check(TargetProfile::WINDOWS_X64, &invalid),
+            ProofStatus::Unknown { .. }
+        ));
+    }
 
     #[test]
     fn certificate_hash_matches_kernel_era_hash() {

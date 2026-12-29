@@ -60,7 +60,7 @@ fn manifest_resolves_portable_entry_separators_and_canonical_module_identity() {
 }
 
 #[test]
-fn target_layouts_keep_the_frozen_lp64_policy_and_reserve_windows() {
+fn native_layouts_distinguish_lp64_and_llp64() {
     use trout_check::{TARGET_ARITH_PROFILE, TargetProfile, layout::primitive_layout_for_target};
     for profile in [
         TargetProfile::LINUX_X64,
@@ -88,10 +88,27 @@ fn target_layouts_keep_the_frozen_lp64_policy_and_reserve_windows() {
             ("o", "")
         );
     }
-    let reserved = TargetProfile::WINDOWS_X64;
-    assert!(TargetProfile::for_triple(reserved.triple).is_err());
+    let windows = TargetProfile::WINDOWS_X64;
+    assert_eq!(TargetProfile::for_triple(windows.triple), Ok(windows));
+    assert_eq!(windows.arithmetic, "llp64-ieee754-strict-v0.3");
+    assert_eq!(windows.stack_align, 16);
+    assert_eq!((windows.pointer.size, windows.pointer.align), (8, 8));
+    assert_eq!((windows.c_long.size, windows.c_long.align), (4, 4));
+    for name in ["usize", "i64", "f64", "u32", "i128", "Slice"] {
+        assert_eq!(
+            primitive_layout_for_target(name, windows),
+            trout_check::primitive_layout(name)
+        );
+    }
+    for bad in [
+        "x86_64-pc-windows-gnu",
+        "aarch64-pc-windows-msvc",
+        "i686-pc-windows-msvc",
+    ] {
+        assert!(TargetProfile::for_triple(bad).unwrap_err().contains(bad));
+    }
     assert_eq!(
-        (reserved.object_extension, reserved.executable_extension),
+        (windows.object_extension, windows.executable_extension),
         ("obj", "exe")
     );
 }
@@ -102,7 +119,7 @@ fn wasm_layouts_use_32_bit_pointers_and_trout_word_arithmetic() {
         TARGET_ARITH_PROFILE, TargetProfile,
         layout::{TypeLayout, primitive_layout_for_target},
     };
-    let unsupported = TargetProfile::for_triple(TargetProfile::WINDOWS_X64.triple).unwrap_err();
+    let unsupported = TargetProfile::for_triple("wasm64-unknown-unknown").unwrap_err();
     for (triple, profile, wasi) in [
         ("wasm32-wasip1", TargetProfile::WASM32_WASIP1, true),
         (
