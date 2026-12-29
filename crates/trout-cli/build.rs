@@ -64,13 +64,21 @@ fn main() {
         .status()
         .expect("invoke Cargo for the native runtime");
     assert!(status.success(), "failed to build libtrout_rt.a");
-    let archive = dir.join(target).join("runtime/libtrout_rt.a");
+    // The nested Cargo invocation produces a staticlib for TARGET, which
+    // can differ from the platform running this build script.
+    let archive_name = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        "trout_rt.lib"
+    } else {
+        "libtrout_rt.a"
+    };
+    let archive = dir.join(target).join("runtime").join(archive_name);
     println!(
         "cargo:rustc-env=TROUT_RUNTIME_ARCHIVE={}",
         archive.display()
     );
     // The content hash names the archive's cache directory, so link steps need not rehash ~50 MiB.
-    let bytes = std::fs::read(&archive).expect("read libtrout_rt.a");
+    let bytes = std::fs::read(&archive)
+        .unwrap_or_else(|e| panic!("read runtime archive {}: {e}", archive.display()));
     let hex = Sha256::digest(&bytes)
         .iter()
         .fold(String::new(), |mut acc, b| {
