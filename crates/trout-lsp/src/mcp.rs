@@ -151,6 +151,10 @@ fn prop_str_array(desc: &str) -> JsonVal {
 fn workspace_input_props() -> BTreeMap<String, JsonVal> {
     let mut props = BTreeMap::new();
     props.insert(
+        "target".into(),
+        prop_str("Optional target triple for analysis or execution."),
+    );
+    props.insert(
         "files".into(),
         prop_str_array("List of `.tr` source file paths or a `trout.toml` path."),
     );
@@ -327,6 +331,7 @@ fn list_all_tools() -> Vec<JsonVal> {
 
     // 11. trout_fmt
     let mut fmt_props = workspace_input_props();
+    fmt_props.remove("target");
     fmt_props.insert(
         "source".into(),
         prop_str("Optional inline Trout source string to format in-memory without touching disk."),
@@ -402,6 +407,11 @@ fn resolve_options_from_args(args: Option<&JsonVal>, include_dev_deps: bool) -> 
 fn load_db_from_args(args: Option<&JsonVal>) -> Result<TroutDb, String> {
     let opts = resolve_options_from_args(args, false);
     let mut db = TroutDb::new();
+    if let Some(args) = args
+        && let Some(target) = crate::requested_target(args)?
+    {
+        db.set_target(target);
+    }
     if let Some(manifest_str) = args
         .and_then(|a| json_obj_get(a, "manifest"))
         .and_then(json_str)
@@ -535,6 +545,11 @@ fn run_trout_subcommand_json(subcmd: &str, args: Option<&JsonVal>) -> Result<Jso
     let bin = resolve_trout_binary()?;
     let mut cmd = Command::new(&bin);
     cmd.arg(subcmd).arg("--json");
+    if let Some(args) = args
+        && let Some(target) = crate::requested_target(args)?
+    {
+        cmd.arg("--target").arg(target.triple);
+    }
 
     if let Some(backend) = args
         .and_then(|a| json_obj_get(a, "backend"))

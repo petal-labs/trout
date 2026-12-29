@@ -402,6 +402,10 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         }
     };
 
+    if let Err(error) = target.require_codegen() {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     let mut bundle_dir: Option<PathBuf> = None;
     let mut sysroot_src: Option<PathBuf> = None;
     let mut runtime_src: Option<PathBuf> = None;

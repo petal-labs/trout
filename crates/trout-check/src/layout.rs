@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use trout_syntax::ast::*;
 
-/// Canonical v0.1 target arithmetic & ABI layout profile included in every proof cache key.
+/// Frozen arithmetic profile for LP64, Wasm, and portable dependency metadata.
 pub const TARGET_ARITH_PROFILE: &str = "lp64-ieee754-strict-v0.1";
 
 /// Fixed per-slice header overhead (pointer + length metadata) in `@stack` bump pools.
@@ -52,7 +52,8 @@ pub fn primitive_layout(name: &str) -> Option<TypeLayout> {
     })
 }
 
-/// All supported targets share Trout's arithmetic and pool layout.
+/// Trout words and pool handles keep their fixed sizes even on Wasm and LLP64.
+/// C ABI widths live on the target and are never exposed as Trout primitives.
 pub fn primitive_layout_for_target(
     name: &str,
     _target: crate::TargetProfile,

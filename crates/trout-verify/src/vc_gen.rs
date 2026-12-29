@@ -12,15 +12,12 @@
 
 pub(crate) mod structured;
 
-use crate::cache_key::{ProofCacheKeyInput, compute_proof_cache_key};
-use crate::{Callee, Callees, ObligationResult, certificate_hash};
+use crate::{Callee, Callees, ObligationResult, prove_via_alethe};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use trout_check::{TARGET_ARITH_PROFILE, VerifierPolicy};
+use trout_check::VerifierPolicy;
 use trout_kernel::alethe::I256;
-use trout_kernel::{
-    ProofStatus, ProofTier, UnknownReason, ValidatedCounterexample, check_alethe_proof,
-};
+use trout_kernel::{ProofStatus, UnknownReason, ValidatedCounterexample};
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
 
@@ -2800,23 +2797,7 @@ fn emit_and_check_farkas_cert(
     let cert_src = lines.join("\n");
     // Every Fourier-Motzkin variable is an `Int` constant.
     let sig = crate::int_signature(atoms.iter().flat_map(|a| a.lhs.terms.keys().cloned()));
-    let cache_key = compute_proof_cache_key(&ProofCacheKeyInput {
-        regenerated_vc_sexpr: vc_label,
-        target_arith_profile: TARGET_ARITH_PROFILE,
-        transitive_def_hashes: &[spec_hash.to_string()],
-        verifier_policy: &policy.canonical_str(),
-    });
-    match check_alethe_proof(&cert_src, &sig) {
-        Ok(checked) => ProofStatus::proven(
-            certificate_hash(&checked),
-            ProofTier::Tier0Builtin,
-            cache_key,
-        ),
-        Err(err) => ProofStatus::Unknown {
-            reason: err.reason,
-            detail: err.message,
-        },
-    }
+    prove_via_alethe(&cert_src, &sig, vc_label, spec_hash, policy)
 }
 
 /// General AST-to-SMT symbolic verifier for arbitrary linear-arithmetic Trout functions

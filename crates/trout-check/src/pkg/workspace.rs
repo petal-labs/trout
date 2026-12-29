@@ -544,7 +544,12 @@ pub fn resolve_workspace(
     let root_trust_ffi: BTreeSet<String> = root_manifest.trust_ffi.iter().cloned().collect();
     let root_trust_modules = root_manifest.trust_modules.clone();
 
-    let verifier_policy = root_manifest.verifier_policy();
+    // Dependency pins describe the published source surface. Keep their v1
+    // policy portable even when local verification uses LLP64 (trout.lock.spec).
+    let verifier_policy = VerifierPolicy {
+        target_arith: crate::TARGET_ARITH_PROFILE.into(),
+        ..root_manifest.verifier_policy()
+    };
     let mut resolved_packages: BTreeMap<String, ResolvedPackage> = BTreeMap::new();
     let mut policy_map: BTreeMap<String, DependencyPolicy> = BTreeMap::new();
     let mut widening_violations: Vec<CapabilityWideningViolation> = Vec::new();

@@ -25,6 +25,7 @@ pub struct CrossLinkConfig {
 
 /// Finds the target's LLD driver, including rustc's bundled Wasm linker.
 pub fn discover_lld_for_target(target: TargetProfile) -> Option<PathBuf> {
+    target.require_codegen().ok()?;
     let names: &[&str] = if target.is_wasm() {
         &["wasm-ld"]
     } else if target == TargetProfile::MACOS_ARM64 {
@@ -141,6 +142,9 @@ pub fn compile_entry_object_for_target(
     target: TargetProfile,
     dir: &Path,
 ) -> Result<Vec<u8>, LlvmError> {
+    target
+        .require_codegen()
+        .map_err(|message| LlvmError { message })?;
     fs::create_dir_all(dir).map_err(link_io)?;
     let work = super::NativeScratch::in_dir(dir).map_err(link_io)?;
     let src = work.join("entry.c");
@@ -379,6 +383,9 @@ pub fn link_native_for_target(
     dir: &Path,
     cross: &CrossLinkConfig,
 ) -> Result<(), LlvmError> {
+    target
+        .require_codegen()
+        .map_err(|message| LlvmError { message })?;
     if TargetProfile::host().ok() == Some(target)
         && cross.sysroot.is_none()
         && cross.linker.is_none()
