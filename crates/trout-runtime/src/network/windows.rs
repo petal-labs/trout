@@ -32,6 +32,11 @@ impl Selector {
         })
     }
 
+    /// A poll returning at the deadline need not have delivered this socket.
+    pub(super) fn delivered(&self, id: i64) -> bool {
+        matches!(self.registered.get(&id), Some(None))
+    }
+
     pub(super) fn wait(
         &mut self,
         entries: &mut BTreeMap<i64, Entry>,
@@ -113,6 +118,7 @@ mod tests {
                 .unwrap();
             assert_eq!(stats.registrations, expected);
             assert_eq!(stats.events, 0);
+            assert!(!net.selector.as_ref().unwrap().delivered(64));
         }
         // A packet queued for an old scope cannot wake the next one.
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -126,6 +132,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tokens, [64]);
+        let selector = net.selector.as_ref().unwrap();
+        assert!(selector.delivered(64));
+        assert!(!selector.delivered(1));
         for id in 1..=64 {
             assert!(net.close(id));
         }

@@ -32,6 +32,7 @@ REQUIRED = {
                'virtual_memory_and_disjoint_shared_chunks_match_on_all_backends',
                'win64_interpreter_reference_and_unsupported_imports'],
     'services': ['tls_listener_survives_malformed_client_rejects_wrong_name_and_serves_http',
+                 'a_connect_deadline_never_returns_a_pending_socket_as_connected',
                  'native_rendezvous_and_deterministic_replay',
                  'three_way_differential_bounded_reuse_fifo_and_capacities',
                  'cancellation_fault_injection_fail_fast_reuse_early_return_and_outer_race'],

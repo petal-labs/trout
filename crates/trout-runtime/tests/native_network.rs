@@ -54,6 +54,26 @@ impl Host {
 }
 
 #[test]
+fn a_connect_deadline_never_returns_a_pending_socket_as_connected() {
+    // Reserve a loopback port without listening. This avoids a race with
+    // another process claiming the port between closing and connecting.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    socket.bind(&local.into()).unwrap();
+    let addr = socket.local_addr().unwrap().as_socket().unwrap();
+    let mut h = Host::new();
+    h.timeout(25);
+    let result = h.input(Op::NetConnect, addr.to_string().as_bytes(), 0);
+    // A host may report refusal immediately or retry until the deadline.
+    assert!(
+        matches!(result, -14 | -3),
+        "unexpected connect result {result}"
+    );
+    assert_eq!(h.0.active(), 0);
+    h.release();
+}
+
+#[test]
 fn ipv4_and_ipv6_connect_partial_reads_half_close_timeout_and_handle_reuse() {
     let mut h = Host::new();
     for bind in ["127.0.0.1:0", "[::1]:0"] {

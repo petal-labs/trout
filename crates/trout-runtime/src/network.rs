@@ -656,6 +656,13 @@ impl Network {
     ) -> io::Result<i64> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(id) = *pending {
+            // A deadline or another socket may wake the scheduler while
+            // Winsock is still retrying. A peer address and no pending error
+            // alone do not establish that this connect finished.
+            #[cfg(windows)]
+            if !self.selector.as_ref().is_some_and(|s| s.delivered(id)) {
+                return Err(ErrorKind::WouldBlock.into());
+            }
             let Socket::Stream(stream) = &self.entry(id)?.socket else {
                 return Err(ErrorKind::InvalidInput.into());
             };

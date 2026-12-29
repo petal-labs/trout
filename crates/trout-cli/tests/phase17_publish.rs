@@ -1088,7 +1088,16 @@ curl() {
   cp served-toolchain.txt "$out"
 }
 "#;
-    Command::new("bash")
+    // System32's bash.exe launches WSL, even when Git's bin directory
+    // precedes System32 on PATH. Invoke Git Bash by its full path.
+    #[cfg(windows)]
+    let bash = std::env::var_os("ProgramFiles")
+        .map(|root| PathBuf::from(root).join("Git/bin/bash.exe"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("bash"));
+    #[cfg(not(windows))]
+    let bash = "bash";
+    Command::new(bash)
         .current_dir(dir)
         .args(["-e", "-c", &format!("{stub}\n{script}")])
         .env("RUNNER_TEMP", "runner-temp")
