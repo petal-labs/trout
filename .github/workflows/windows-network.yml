@@ -36,8 +36,8 @@ jobs:
           }
           rustc -vV
           cargo --version
-          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
-          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption,Version,OSArchitecture
+          Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors
       - name: Native TCP, UDP, DNS, HTTP, TLS, scheduler and workers
         run: cargo test --locked -p trout-runtime --lib --test native_network --no-fail-fast
       - name: Run host fixtures and compare seeded service traces
