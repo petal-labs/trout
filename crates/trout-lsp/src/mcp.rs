@@ -86,7 +86,7 @@ pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                     .and_then(json_str)
                     .unwrap_or("");
                 let args = params.and_then(|p| json_obj_get(p, "arguments"));
-                match dispatch_tool(name, args) {
+                match normalize_inputs(args).and_then(|args| dispatch_tool(name, args.as_ref())) {
                     Ok(payload) => {
                         let mut text_block = BTreeMap::new();
                         text_block.insert("type".into(), JsonVal::Str("text".into()));
@@ -115,6 +115,44 @@ pub fn run_mcp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Decode file URIs once at the transport boundary, including for the CLI
+/// subprocess tools. Native paths are never percent-decoded.
+fn normalize_inputs(args: Option<&JsonVal>) -> Result<Option<JsonVal>, String> {
+    fn path(value: &str) -> Result<String, String> {
+        if value
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        {
+            return trout_check::paths::path_from_uri(value)
+                .and_then(|p| p.into_os_string().into_string().ok())
+                .ok_or_else(|| "invalid file URI".into());
+        }
+        if value.contains("://") && !Path::new(value).is_absolute() {
+            return Err("expected a native path or file URI".into());
+        }
+        Ok(value.to_string())
+    }
+    let mut args = args.cloned();
+    if let Some(JsonVal::Object(fields)) = &mut args {
+        for key in ["manifest", "output", "baseline"] {
+            if let Some(JsonVal::Str(p)) = fields.get_mut(key) {
+                *p = path(p)?;
+            }
+        }
+        if let Some(JsonVal::Array(values)) = fields.get_mut("files") {
+            let paths = values
+                .iter()
+                .map(|v| path(json_str(v).ok_or("expected file path")?))
+                .collect::<Result<Vec<_>, _>>()?;
+            *values = trout_check::paths::unique_inputs(&paths)
+                .into_iter()
+                .map(|p| JsonVal::Str(p.clone()))
+                .collect();
+        }
+    }
+    Ok(args)
 }
 
 fn prop_str(desc: &str) -> JsonVal {
@@ -685,7 +723,7 @@ fn dispatch_fmt(args: Option<&JsonVal>) -> Result<JsonVal, String> {
         if formatted != src {
             changed_files.push(path.display().to_string());
             if !check_only && write_back {
-                fs::write(path, formatted)
+                trout_check::pkg::atomic::write_formatted(path, formatted.as_bytes())
                     .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
             }
         }
@@ -745,7 +783,7 @@ fn dispatch_spec_lock(args: Option<&JsonVal>) -> Result<JsonVal, String> {
         .and_then(|a| json_obj_get(a, "output"))
         .and_then(json_str)
     {
-        fs::write(out_path, &lockfile_text)
+        trout_check::pkg::write_atomic(Path::new(out_path), lockfile_text.as_bytes())
             .map_err(|e| format!("failed writing spec lock `{out_path}`: {e}"))?;
         written_path = Some(out_path.to_string());
     }

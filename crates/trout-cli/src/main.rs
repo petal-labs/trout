@@ -251,8 +251,8 @@ pub(crate) fn load_db_with_options(
         return Err(missing_manifest_error());
     }
     let mut db = TroutDb::new();
-    let sources = paths
-        .iter()
+    let sources = trout_check::paths::unique_inputs(paths)
+        .into_iter()
         .map(|p| {
             fs::read_to_string(p)
                 .map(|src| (p.clone(), src))

@@ -4,6 +4,8 @@ pub mod json_rpc;
 pub mod lsp;
 mod lsp_features;
 pub mod mcp;
+mod positions;
+mod session;
 
 pub use lsp::run_lsp;
 pub use mcp::run_mcp;
@@ -55,7 +57,7 @@ mod tests {
     fn lsp_initialize_did_open_publishes_verification_diagnostics_and_hover() {
         let bad_src =
             "pub fn vacuous(x: i64) -> i64\n  req x > 5 && x < 3\n  ens ret == 0\n{\n    0\n}\n";
-        let escaped = bad_src.replace('\n', "\\n");
+        let escaped = bad_src.replace('\r', "\\r").replace('\n', "\\n");
         let input = [
             frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#),
             frame(&format!(
@@ -95,8 +97,8 @@ mod tests {
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n\
              {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{{}}}}\n\
              {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"trout_verify\",\"arguments\":{{\"files\":[\"{}\",\"{}\"]}}}}}}\n",
-            spec.display(),
-            imp.display()
+            trout_check::paths::file_uri(&spec),
+            trout_check::paths::file_uri(&imp)
         );
 
         let mut reader = Cursor::new(input.as_bytes());
@@ -128,6 +130,7 @@ mod tests {
         let main_escaped = main_src
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
+            .replace('\r', "\\r")
             .replace('\n', "\\n");
         let root_uri = trout_check::paths::file_uri(&proj_dir);
         let main_uri = trout_check::paths::file_uri(&main_path);
@@ -225,8 +228,8 @@ mod tests {
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n\
              {{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"trout_surface\",\"arguments\":{{\"manifest\":\"{}\"}}}}}}\n\
              {{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"trout_definition\",\"arguments\":{{\"manifest\":\"{}\",\"symbol\":\"Account::credit\"}}}}}}\n",
-            manifest.display(),
-            manifest.display()
+            trout_check::paths::file_uri(&manifest),
+            trout_check::paths::file_uri(&manifest)
         );
 
         let mut reader = Cursor::new(input.as_bytes());
