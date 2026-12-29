@@ -18,29 +18,68 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// - On unix the directory is then flushed so the rename is durable. A failure of that
 ///   flush is ignored: the rename has already taken effect, so the write did happen.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    replace_with(path, true, |f| f.write_all(contents))
+}
+
+/// Guard explicit symlink inputs, retaining in-place writes and hard links on Unix.
+/// Windows uses same-directory replacement so a sharing violation keeps the
+/// original source intact. Source formatting does not require a lock's fsync.
+pub fn write_formatted(path: &Path, contents: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::write(write_target(path)?, contents);
+    #[cfg(not(unix))]
+    replace_with(path, false, |f| f.write_all(contents))
+}
+
+fn replace_with(
+    path: &Path,
+    durable: bool,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     let target = write_target(path)?;
     let existing = match fs::metadata(&target) {
         Ok(meta) => Some(meta.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let tmp = temp_path(&target)?;
-    let result = (|| {
-        let mut file = create_temp(&tmp, existing.as_ref())?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &target)
+    #[cfg(windows)]
+    if existing.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (tmp, mut file) = loop {
+        let tmp = temp_path(&target)?;
+        match create_temp(&tmp, existing.as_ref()) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            other => break (tmp, other?),
+        }
+    };
+    let written = (|| {
+        // A restrictive umask may have narrowed the creation mode.
+        if let Some(perms) = existing {
+            file.set_permissions(perms)?;
+        }
+        write(&mut file)?;
+        if durable {
+            file.sync_all()?;
+        }
+        Ok(())
     })();
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, &target));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
         return result;
     }
-    let _ = sync_parent(&target);
+    if durable {
+        let _ = sync_parent(&target);
+    }
     Ok(())
 }
 
 /// Creates the temporary file, with the replaced file's permissions when there is one.
 fn create_temp(tmp: &Path, perms: Option<&fs::Permissions>) -> io::Result<fs::File> {
+    #[cfg(not(unix))]
+    let _ = perms;
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -48,19 +87,14 @@ fn create_temp(tmp: &Path, perms: Option<&fs::Permissions>) -> io::Result<fs::Fi
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         opts.mode(perms.mode());
     }
-    let file = opts.open(tmp)?;
-    // The creation mode is narrowed by the umask; set it exactly before any byte is written.
-    if let Some(perms) = perms {
-        file.set_permissions(perms.clone())?;
-    }
-    Ok(file)
+    opts.open(tmp)
 }
 
 /// The file to replace: `path`, or the existing file a symlink at `path` resolves to when
 /// that file's directory is inside the directory holding the link.
 fn write_target(path: &Path) -> io::Result<PathBuf> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {}
+        Ok(meta) if crate::paths::is_link(&meta) => {}
         _ => return Ok(path.to_path_buf()),
     }
     let target = fs::canonicalize(path).map_err(|e| {
@@ -118,7 +152,9 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
         )
     })?;
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{}.tmp-{}-{n}", name.to_string_lossy(), std::process::id());
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp-{}-{n}", std::process::id()));
     Ok(path.with_file_name(tmp_name))
 }
 
@@ -140,6 +176,21 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn interrupted_write_discards_only_the_private_temp() {
+        let dir = fresh("interrupted");
+        let path = dir.join("trout.lock.spec");
+        fs::write(&path, b"previous lock").unwrap();
+        let failed = replace_with(&path, true, |f| {
+            f.write_all(b"partial")?;
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(&path).unwrap(), b"previous lock");
+        assert_eq!(names(&dir), ["trout.lock.spec"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -222,6 +273,7 @@ mod tests {
         fs::write(&outside, b"precious").unwrap();
         let escape = project.join("trout.toml");
         symlink("../bashrc", &escape).unwrap();
+        assert!(write_formatted(&escape, b"overwritten").is_err());
         let err = write_atomic(&escape, b"overwritten").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("outside"), "{msg}");

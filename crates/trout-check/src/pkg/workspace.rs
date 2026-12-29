@@ -16,8 +16,8 @@ use crate::pkg::mvs::{
 use crate::pkg::registry::{DeclaredSurface, RegistryBackend, RegistryVersion};
 use crate::pkg::semver::{SemVer, VersionReq};
 use crate::pkg::source::{
-    GitCache, compute_tree_merkle_hash, compute_tree_merkle_hash_with_manifest, copy_package_tree,
-    global_cache_dir, validate_no_build_scripts,
+    GitCache, copy_package_tree, global_cache_dir, hash_tree, source_files,
+    validate_no_build_scripts,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -248,9 +248,9 @@ impl ResolvedWorkspace {
                 continue;
             }
             let pkg = &self.packages[name];
-            load_package_bound_units(pkg, true, &mut bound_units)?;
+            load_package_bound_units(pkg, None, &mut bound_units)?;
         }
-        load_package_bound_units(member, false, &mut bound_units)?;
+        load_package_bound_units(member, Some(self), &mut bound_units)?;
 
         let linked_pkg = link_packages(bound_units)?;
         let raw_units: Vec<(PathBuf, String, SourceFile)> = linked_pkg
@@ -504,11 +504,10 @@ fn trusted_by_root(root_manifest: &TroutManifest, pkg_name: &str, for_unverified
     if !for_unverified && listed(&root_manifest.trust_ffi) {
         return true;
     }
-    root_manifest.trust_modules.iter().any(|m| {
-        m == pkg_name
-            || m.starts_with(&format!("{pkg_name}::"))
-            || m.starts_with(&format!("{pkg_name}/"))
-    })
+    root_manifest
+        .trust_modules
+        .iter()
+        .any(|m| m == pkg_name || m.starts_with(&format!("{pkg_name}::")))
 }
 
 /// Resolves an entire Trout workspace or standalone package with dependencies.
@@ -628,8 +627,10 @@ pub fn resolve_workspace(
             .as_ref()
             .filter(|(path, _)| *path == pkg_dir.join("trout.toml"))
             .map(|(_, text)| text.as_bytes());
-        let source_hash = compute_tree_merkle_hash_with_manifest(&pkg_dir, pending_manifest)?;
-        let spec_closure_hash = compute_package_spec_closure(&pkg_dir, &verifier_policy)?;
+        let checkout = is_member || rel.source_key.starts_with("path:");
+        let files = source_files(&pkg_dir)?;
+        let source_hash = hash_tree(&files, pending_manifest, checkout)?;
+        let spec_closure_hash = spec_closure_for_files(files, &verifier_policy)?;
 
         // Build alias map for this package's imports
         let mut dep_aliases = BTreeMap::new();
@@ -670,7 +671,7 @@ pub fn resolve_workspace(
             let rev = rel.rev.as_deref().unwrap_or("");
             (format!("git+{git_url}#{rev}"), None)
         } else {
-            let rp = relative_display(&ws_root_dir, &pkg_dir);
+            let rp = relative_display(&ws_root_dir, &pkg_dir)?;
             ("path".to_string(), Some(rp))
         };
 
@@ -852,6 +853,9 @@ fn select_workspace(
                     code: "E0148",
                     message: format!("workspace member `{rel}` not found: {e}"),
                 })?;
+            if !mdir.starts_with(&ws_root_dir) {
+                return Err(crate::paths::invalid(&mdir));
+            }
             let msrc =
                 read_manifest_src(&mdir.join("trout.toml"), opts).map_err(|e| ManifestError {
                     code: "E0148",
@@ -922,11 +926,12 @@ fn select_workspace(
             opts.include_dev_deps,
             &mut provider,
         )?;
+        let identity = mdir.to_str().ok_or_else(|| crate::paths::invalid(mdir))?;
         root_edges.push(MvsEdge {
             package: name.clone(),
-            source_key: format!("path:{}", mdir.display()),
+            source_key: format!("path:{identity}"),
             pin: PinKind::Path {
-                canonical_dir: mdir.display().to_string(),
+                canonical_dir: identity.to_string(),
                 version_req: None,
             },
         });
@@ -1162,7 +1167,7 @@ impl VendorStage {
             }
             let copy = stage.staging.join(&slug);
             copy_package_tree(&pkg.root_dir, &copy)?;
-            let actual_hash = compute_tree_merkle_hash(&copy)?;
+            let actual_hash = hash_tree(&source_files(&copy)?, None, pkg.source_label == "path")?;
             if actual_hash != pkg.source_hash {
                 return Err(ManifestError {
                     code: "L0201",
@@ -1274,7 +1279,7 @@ fn scratch_dir(ws_root: &Path, vendor_dir: &Path) -> Result<PathBuf, ManifestErr
         ),
     };
     match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(meta) if meta.is_dir() && !crate::paths::is_link(&meta) => {}
         Ok(_) => return Err(not_a_dir()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir(&target).map_err(|e| failed("creating", &target, e))?;
@@ -1436,9 +1441,17 @@ pub fn compute_package_spec_closure(
     pkg_dir: &Path,
     policy: &VerifierPolicy,
 ) -> Result<String, ManifestError> {
-    let mut tr_files = Vec::new();
-    collect_pkg_tr_files(pkg_dir, pkg_dir, &mut tr_files)?;
-    tr_files.sort_by(|a, b| a.0.cmp(&b.0));
+    spec_closure_for_files(source_files(pkg_dir)?, policy)
+}
+
+fn spec_closure_for_files(
+    files: BTreeMap<String, PathBuf>,
+    policy: &VerifierPolicy,
+) -> Result<String, ManifestError> {
+    let tr_files: Vec<_> = files
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".tr"))
+        .collect();
 
     let mut asts = Vec::with_capacity(tr_files.len());
     for (_, path) in &tr_files {
@@ -1508,46 +1521,9 @@ fn strip_item_bodies(item: &mut TopItem) {
     }
 }
 
-fn collect_pkg_tr_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<(), ManifestError> {
-    let entries = fs::read_dir(dir).map_err(|e| ManifestError {
-        code: "E0150",
-        message: format!("failed reading `{}`: {e}", dir.display()),
-    })?;
-    for entry in entries {
-        let path = entry
-            .map_err(|e| ManifestError {
-                code: "E0150",
-                message: format!("failed reading dir entry: {e}"),
-            })?
-            .path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(
-            name,
-            ".git" | "target" | ".trout-cache" | "vendor" | "proofs"
-        ) {
-            continue;
-        }
-        if path.is_dir() {
-            collect_pkg_tr_files(root, &path, out)?;
-        } else if name.ends_with(".tr") {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path));
-        }
-    }
-    Ok(())
-}
-
 fn load_package_bound_units(
     pkg: &ResolvedPackage,
-    mangle_pkg: bool,
+    workspace: Option<&ResolvedWorkspace>,
     out: &mut Vec<BoundUnit>,
 ) -> Result<(), ManifestError> {
     let entry_path = pkg.manifest.resolved_entry_path(&pkg.root_dir);
@@ -1555,6 +1531,9 @@ fn load_package_bound_units(
         .parent()
         .unwrap_or(pkg.root_dir.as_path())
         .to_path_buf();
+    let src_root = src_root
+        .canonicalize()
+        .map_err(|_| crate::paths::invalid(&src_root))?;
     let dep_alias_set: BTreeSet<String> = pkg.dep_aliases.keys().cloned().collect();
 
     let mut visited = BTreeSet::new();
@@ -1570,6 +1549,15 @@ fn load_package_bound_units(
         &mut ordered,
     )?;
 
+    if let Some(ws) = workspace {
+        crate::manifest::validate_module_trust(
+            &ws.root_dir,
+            &ws.root_manifest,
+            &pkg.name,
+            &ordered,
+        )?;
+    }
+    let mangle_pkg = workspace.is_none();
     let canon_entry = entry_path.canonicalize().unwrap_or(entry_path);
     // Compute local submodule keys for files other than the package entry
     let mut local_submodules = BTreeMap::new();
@@ -1582,9 +1570,11 @@ fn load_package_bound_units(
         } else {
             let stem = fpath
                 .strip_prefix(&src_root)
-                .unwrap_or(fpath)
+                .or_else(|_| fpath.strip_prefix(&pkg.root_dir))
+                .map_err(|_| crate::paths::invalid(fpath))?
                 .with_extension("")
-                .to_string_lossy()
+                .to_str()
+                .ok_or_else(|| crate::paths::invalid(fpath))?
                 .replace(['/', '\\'], "::");
             let clean = stem.strip_suffix(".spec").unwrap_or(&stem);
             if clean
@@ -1692,15 +1682,21 @@ impl RawVendoredEntry {
             None => {
                 let dir = self.get("dir").unwrap_or_default();
                 let mut parts = Path::new(dir).components();
-                if !matches!(
-                    (parts.next(), parts.next()),
-                    (Some(std::path::Component::Normal(_)), None)
-                ) {
+                if !crate::paths::component(dir)
+                    || !matches!(
+                        (parts.next(), parts.next()),
+                        (Some(std::path::Component::Normal(_)), None)
+                    )
+                {
                     return Err(invalid(format!(
                         "`dir` `{dir}` is not a directory name inside `vendor/`"
                     )));
                 }
-                vendor_dir.join(dir)
+                let path = vendor_dir.join(dir);
+                if fs::symlink_metadata(&path).is_ok_and(|meta| crate::paths::is_link(&meta)) {
+                    return Err(invalid(format!("redirected vendor directory {dir}")));
+                }
+                path
             }
         };
         Ok(Some(VendoredEntry {
@@ -1720,6 +1716,9 @@ fn load_vendor_index(ws_root: &Path) -> Result<BTreeMap<String, VendoredEntry>, 
     let mut out = BTreeMap::new();
     if !index_path.is_file() {
         return Ok(out);
+    }
+    if fs::symlink_metadata(&vendor_dir).is_ok_and(|meta| crate::paths::is_link(&meta)) {
+        return Err(crate::paths::invalid(&vendor_dir));
     }
     let text = fs::read_to_string(&index_path).map_err(|e| ManifestError {
         code: "E0150",
@@ -2139,7 +2138,7 @@ fn collect_dep_edges(
         match &spec.source {
             DependencySource::Path(rel) => {
                 // If vendored and original path is absent (air-gapped vendor build), resolve via vendor dir
-                let raw_path = base_dir.join(rel);
+                let raw_path = crate::paths::manifest_entry(base_dir, rel);
                 let canon_dir = if raw_path.exists() {
                     raw_path.canonicalize().map_err(|e| ManifestError {
                         code: "E0150",
@@ -2185,11 +2184,14 @@ fn collect_dep_edges(
                 } else {
                     target_name
                 };
+                let identity = canon_dir
+                    .to_str()
+                    .ok_or_else(|| crate::paths::invalid(&canon_dir))?;
                 edges.push(MvsEdge {
                     package: pkg_name,
-                    source_key: format!("path:{}", canon_dir.display()),
+                    source_key: format!("path:{identity}"),
                     pin: PinKind::Path {
-                        canonical_dir: canon_dir.display().to_string(),
+                        canonical_dir: identity.to_string(),
                         version_req,
                     },
                 });
@@ -2370,14 +2372,14 @@ fn resolve_dep_target_name(
         return p.clone();
     }
     if let DependencySource::Path(rel) = &spec.source {
-        let raw = declaring_dir.join(rel);
+        let raw = crate::paths::manifest_entry(declaring_dir, rel);
         if let Ok(canon) = raw.canonicalize()
             && let Some(m) = provider.loaded_manifests.get(&canon)
             && m.has_package
         {
             return m.package_name.clone();
         }
-        let ws_raw = ws_root.join(rel);
+        let ws_raw = crate::paths::manifest_entry(ws_root, rel);
         if let Ok(canon) = ws_raw.canonicalize()
             && let Some(m) = provider.loaded_manifests.get(&canon)
             && m.has_package
@@ -2388,29 +2390,52 @@ fn resolve_dep_target_name(
     spec.alias.clone()
 }
 
-fn relative_display(base: &Path, target: &Path) -> String {
-    if let Ok(rel) = target.strip_prefix(base) {
-        let s = rel.to_string_lossy().replace('\\', "/");
-        return if s.is_empty() { ".".to_string() } else { s };
-    }
-    // Compute relative path with `..` when target is sibling of workspace
-    let base_comps: Vec<_> = base.components().collect();
-    let target_comps: Vec<_> = target.components().collect();
-    let common = base_comps
-        .iter()
-        .zip(&target_comps)
+fn relative_display(base: &Path, target: &Path) -> Result<String, ManifestError> {
+    // Canonical paths share their native prefix and root or have no relative
+    // representation (e.g. another drive or UNC share).
+    let common = base
+        .components()
+        .zip(target.components())
         .take_while(|(a, b)| a == b)
         .count();
-    let mut parts = Vec::new();
-    for _ in common..base_comps.len() {
-        parts.push("..".to_string());
+    let mut parts = vec![".."; base.components().count() - common];
+    for part in target.components().skip(common) {
+        let std::path::Component::Normal(name) = part else {
+            return Err(crate::paths::invalid(target));
+        };
+        parts.push(crate::paths::portable_component(name)?);
     }
-    for c in &target_comps[common..] {
-        parts.push(c.as_os_str().to_string_lossy().into_owned());
-    }
-    if parts.is_empty() {
-        ".".to_string()
+    Ok(if parts.is_empty() {
+        ".".into()
     } else {
         parts.join("/")
+    })
+}
+
+#[cfg(all(test, windows))]
+mod native_paths {
+    use super::*;
+    #[test]
+    fn drive_and_share_prefixes_do_not_enter_lock_paths() {
+        for root in [r"\\?\C:\src", r"\\?\UNC\host\share\src"] {
+            let root = Path::new(root);
+            assert_eq!(
+                relative_display(root, &root.join(r"sub\dep")).unwrap(),
+                "sub/dep"
+            );
+            assert_eq!(
+                relative_display(&root.join("a"), &root.join("b")).unwrap(),
+                "../b"
+            );
+            assert_eq!(
+                relative_display(root, Path::new(r"\\?\D:\other"))
+                    .unwrap_err()
+                    .code,
+                "E0164"
+            );
+        }
+        assert!(
+            relative_display(Path::new(r"\\host\one\root"), Path::new(r"\\host\two\dep")).is_err()
+        );
     }
 }

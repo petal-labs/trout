@@ -555,23 +555,23 @@ impl TroutManifest {
                 self.version = ver;
             }
             ("package", "entry") => {
-                self.entry = parse_toml_string(value, line)?;
+                let raw = parse_toml_string(value, line)?;
+                self.entry = crate::paths::relative(&raw).ok_or_else(|| {
+                    manifest_error(line, "expected a portable package-relative entry path")
+                })?;
                 self.entry_explicit = true;
             }
             ("workspace", "members") => {
-                let members = parse_toml_string_array(value, line)?;
-                for m in &members {
-                    if m.is_empty()
-                        || Path::new(m).is_absolute()
-                        || m.split(['/', '\\']).any(|s| s == "..")
-                    {
-                        return Err(manifest_error(
+                let mut members = parse_toml_string_array(value, line)?;
+                for m in &mut members {
+                    *m = crate::paths::relative(m).ok_or_else(|| {
+                        manifest_error(
                             line,
                             format!(
-                                "workspace member `{m}` must be a relative path inside the workspace"
+                                "workspace member {m} must be a relative path inside the workspace"
                             ),
-                        ));
-                    }
+                        )
+                    })?;
                 }
                 self.workspace
                     .get_or_insert_with(WorkspaceConfig::default)
@@ -624,7 +624,24 @@ impl TroutManifest {
                     .parse()
                     .map_err(|_| manifest_error(line, "`strict` must be `true` or `false`"))?;
             }
-            ("trust", "modules") => self.trust_modules = parse_toml_string_array(value, line)?,
+            ("trust", "modules") => {
+                let mut entries = parse_toml_string_array(value, line)?;
+                for entry in &mut entries {
+                    // Legacy qualified module identifiers are separate from file paths.
+                    if entry.contains("::") && entry.split("::").all(crate::paths::component) {
+                        continue;
+                    }
+                    if entry.contains(['/', '\\']) && !entry.ends_with(".tr") {
+                        return Err(manifest_error(line, "a trust path must name a .tr file"));
+                    }
+                    *entry = crate::paths::relative(entry)
+                        .filter(|s| s != "." && !s.contains(','))
+                        .ok_or_else(|| {
+                            manifest_error(line, format!("invalid [trust] module path {entry}"))
+                        })?;
+                }
+                self.trust_modules = entries;
+            }
             ("trust", "packages") => self.trust_packages = parse_toml_string_array(value, line)?,
             ("trust", "unverified") => {
                 self.trust_unverified = parse_toml_string_array(value, line)?
@@ -1089,6 +1106,7 @@ pub fn resolve_project_with_options(
         &mut ordered,
     )?;
 
+    validate_module_trust(&root_dir, &manifest, &manifest.package_name, &ordered)?;
     let package_policy = PackagePolicy::from_standalone_manifest(&manifest);
 
     Ok(ResolvedProject {
@@ -1100,6 +1118,51 @@ pub fn resolve_project_with_options(
         packages: BTreeMap::new(),
         lockfile: None,
     })
+}
+
+/// Module paths authorize precisely one canonical source inside the root. A
+/// package grant remains an explicit alternative, but a sibling's grant is not.
+pub(crate) fn validate_module_trust(
+    root: &Path,
+    manifest: &TroutManifest,
+    package: &str,
+    files: &[(PathBuf, String, SourceFile)],
+) -> Result<(), ManifestError> {
+    if manifest
+        .trust_ffi
+        .iter()
+        .chain(&manifest.trust_packages)
+        .chain(&manifest.trust_modules)
+        .any(|name| name == package)
+        || manifest.effective_trust_entries().is_empty()
+    {
+        return Ok(());
+    }
+    let root = root
+        .canonicalize()
+        .map_err(|_| crate::paths::invalid(root))?;
+    for (path, _, ast) in files {
+        if ast
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, trout_syntax::ast::TopItemKind::ExternBlock(_)))
+            && !manifest.trust_modules.iter().any(|entry| {
+                let requested = crate::paths::manifest_entry(&root, entry);
+                requested
+                    .canonicalize()
+                    .is_ok_and(|allowed| allowed.starts_with(&root) && &allowed == path)
+            })
+        {
+            return Err(ManifestError {
+                code: "L0102",
+                message: format!(
+                    "trusted extern in {} requires approval of this module in root [trust]",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn visit_local_module(
@@ -1115,6 +1178,12 @@ pub(crate) fn visit_local_module(
         code: "E0150",
         message: format!("failed resolving module `{}`: {e}", path.display()),
     })?;
+    if !root_dir
+        .canonicalize()
+        .is_ok_and(|root| canon.starts_with(root))
+    {
+        return Err(crate::paths::invalid(&canon));
+    }
     if visited.contains(&canon) {
         return Ok(());
     }
@@ -1229,6 +1298,71 @@ pub(crate) fn locate_import(
     })
 }
 
+/// Normalize only path values in local manifest leaves. Reformatting the entire
+/// document would erase unrelated changes to comments, Git URLs or FFI metadata.
+pub(crate) fn checkout_manifest(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut section = "";
+    let mut paths = false;
+    for line in text.split_inclusive('\n') {
+        let code = strip_toml_comment(line);
+        if let Some(header) = code
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            section = header;
+            paths = false;
+        }
+        let mut field = 0;
+        let mut copied = 0;
+        let mut chars = code.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '{' | ',' => field = i + 1,
+                ']' | '}' => paths = false,
+                '=' => {
+                    let key = toml_key(&code[field..i], 0).unwrap_or_default();
+                    paths = match (section, key.as_str()) {
+                        ("package", "entry") | ("trust", "modules") | ("workspace", "members") => {
+                            true
+                        }
+                        (_, "path") => {
+                            section
+                                .trim_start_matches("workspace.")
+                                .trim_start_matches("dev-")
+                                .split('.')
+                                .next()
+                                == Some("dependencies")
+                        }
+                        _ => false,
+                    };
+                }
+                '"' => {
+                    while let Some((end, ch)) = chars.next() {
+                        if ch == '\\' {
+                            chars.next();
+                        } else if ch == '"' {
+                            if paths
+                                && let Ok(raw) = parse_toml_string(&code[i..=end], 0)
+                                && let Some(path) = crate::paths::relative_with_parents(&raw)
+                            {
+                                out.push_str(&line[copied..=i]);
+                                out.push_str(&path);
+                                copied = end;
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push_str(&line[copied..]);
+    }
+    out
+}
+
 pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
@@ -1305,6 +1439,28 @@ fn parse_toml_string_array(val: &str, line: usize) -> Result<Vec<String>, Manife
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_manifest_only_rewrites_path_values() {
+        let text = r#"[package]
+entry = ".\\src\\main.tr" # entry = "./keep"
+[trust]
+modules = [
+    "src//a.tr", "./src/b.tr"
+]
+[dependencies]
+lib = { path = "..\\lib", version = "1" }
+other = { git = "https://example.invalid/path=./repo" }
+"#;
+        let expected = text
+            .replace(r".\\src\\main.tr", "src/main.tr")
+            .replace("src//a.tr", "src/a.tr")
+            .replace("./src/b.tr", "src/b.tr")
+            .replace(r"..\\lib", "../lib");
+        assert_eq!(checkout_manifest(text), expected);
+        assert_eq!(checkout_manifest(&expected), expected);
+        assert!(TroutManifest::parse_toml("[trust]\nmodules = [\"./lib\"]").is_err());
+    }
 
     #[test]
     fn rejects_unknown_manifest_sections_and_keys_at_their_source_line() {

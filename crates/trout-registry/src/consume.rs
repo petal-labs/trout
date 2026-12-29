@@ -689,14 +689,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         ));
     };
     fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
-    let tmp = parent.join(format!(".tmp-{}", unique_name()));
-    let written = fs::write(&tmp, bytes)
-        .map_err(|e| io_err("write", &tmp, e))
-        .and_then(|()| fs::rename(&tmp, path).map_err(|e| io_err("rename into", path, e)));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
+    trout_db::publish_cache_file(path, bytes).map_err(|e| io_err("write", path, e))
 }
 
 /// A uniquely named staging directory, removed when dropped unless promoted.

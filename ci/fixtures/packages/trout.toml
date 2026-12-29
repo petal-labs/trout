@@ -1,0 +1,9 @@
+[workspace]
+members = [".\\apps\\client"]
+
+[verify]
+rlimit = 500_000
+strict = true
+
+[trust]
+modules = [".\\apps\\client\\src\\main.tr"]

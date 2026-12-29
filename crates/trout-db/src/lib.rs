@@ -7,6 +7,7 @@
 //!    rebuilds caller layouts WITHOUT invalidating valid caller proofs!
 
 mod atomic;
+pub use atomic::replace as publish_cache_file;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

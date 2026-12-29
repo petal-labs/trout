@@ -243,9 +243,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", crate::lock::unique_name()));
-    std::fs::write(&tmp, bytes).map_err(io)?;
-    std::fs::rename(&tmp, path).map_err(io)
+    trout_db::publish_cache_file(path, bytes).map_err(io)
 }
 
 fn origin_key(origin: &str) -> String {
