@@ -1,0 +1,24 @@
+enum Maybe[T] {
+    Nothing,
+    Just(T),
+}
+
+enum Other {
+    Nothing,
+    Just(i64),
+}
+
+fn or_else[T](m: Maybe[T], fallback: T) -> T {
+    match m {
+        Just(x) => x,
+        Nothing => fallback,
+    }
+}
+
+fn main() -> i64 ! IO {
+    println(or_else[i64](Just(7), 0))
+    println(or_else[i64](Nothing, 8))
+    let m: Maybe[i64] = Just(9)
+    println(or_else(m, 0))
+    0
+}

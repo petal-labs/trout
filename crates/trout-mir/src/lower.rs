@@ -1253,6 +1253,10 @@ struct FnLowerer<'a> {
     channel_library: bool,
     /// Lowering std code: bare variant names resolve only among built-in and std enums.
     std_code: bool,
+    /// Enum heads (`Option`, `Result`, a user enum) of expected types whose type arguments
+    /// are not yet bound, keyed by the span of the expression that receives them. A bare
+    /// variant there resolves to that enum, as `trout check` does.
+    variant_heads: BTreeMap<(usize, usize), String>,
     capture_context: String,
     subst: BTreeMap<String, ResolvedTy>,
     task: Option<scope::Child>,
@@ -2215,6 +2219,65 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// Lowers `expr` against `formal`. When `formal` could not be resolved yet (an
+    /// `Option[T]` whose `T` is still unbound) but names an enum, a bare variant that `expr`
+    /// evaluates to resolves to that enum.
+    fn lower_with_variant_head(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&ResolvedTy>,
+        formal: &TypeExpr,
+    ) -> Result<LoweredVal, LowerError> {
+        let head = match (&formal.kind, expected) {
+            (TypeKind::Named { path, .. }, None) => {
+                let name = path.last_ident();
+                (matches!(name, "Option" | "Result") || self.index.enums.contains_key(name))
+                    .then(|| name.to_owned())
+            }
+            _ => None,
+        };
+        let Some(head) = head else {
+            return self.lower_expr(expr, expected);
+        };
+        let mut spans = Vec::new();
+        value_spans(expr, &mut spans);
+        let saved: Vec<_> = spans
+            .iter()
+            .map(|k| (*k, self.variant_heads.insert(*k, head.clone())))
+            .collect();
+        let result = self.lower_expr(expr, expected);
+        for (k, old) in saved {
+            match old {
+                Some(v) => self.variant_heads.insert(k, v),
+                None => self.variant_heads.remove(&k),
+            };
+        }
+        result
+    }
+
+    /// The enum a bare `variant` at `expr` builds from an unresolved expected enum head.
+    fn variant_head(
+        &self,
+        expr: &Expr,
+        variant: &str,
+        expected: Option<&ResolvedTy>,
+    ) -> Option<String> {
+        if expected.is_some() {
+            return None;
+        }
+        let head = self.variant_heads.get(&(expr.span.start, expr.span.end))?;
+        let declares = match head.as_str() {
+            "Option" => matches!(variant, "Some" | "None"),
+            "Result" => matches!(variant, "Ok" | "Err"),
+            other => self
+                .index
+                .enums
+                .get(other)
+                .is_some_and(|e| e.variants.iter().any(|v| v.name == variant)),
+        };
+        declares.then(|| head.clone())
+    }
+
     fn lower_expr(
         &mut self,
         expr: &Expr,
@@ -2355,6 +2418,9 @@ impl<'a> FnLowerer<'a> {
                 }
                 // `Some`, `Ok` and `Err` take a payload, so bare they name a variant only
                 // when a declared enum has a variant of that name.
+                if let Some(ename) = self.variant_head(expr, name, expected) {
+                    return self.construct_variant(&ename, name, &[], None);
+                }
                 let payload_builtin = matches!(name.as_str(), "Some" | "Ok" | "Err")
                     && !self.index.declares_variant(name, self.std_code);
                 if name != "PoolFull"
@@ -2755,7 +2821,8 @@ impl<'a> FnLowerer<'a> {
                         .ok_or_else(|| err(format!("unknown field `{}` in `{sname}`", field.name)))?
                         .ty;
                     let expected = self.index.resolve_type(formal, &bindings).ok();
-                    let mut value = self.lower_expr(&field.value, expected.as_ref())?;
+                    let mut value =
+                        self.lower_with_variant_head(&field.value, expected.as_ref(), formal)?;
                     if let LoweredVal::StrConst(text) = &value {
                         value = self.materialize_str_const(text)?;
                     }
@@ -3162,7 +3229,16 @@ impl<'a> FnLowerer<'a> {
                 body,
             } => self.lower_scope(pool_expr, scope_var, body, expected),
             ExprKind::Try(inner) => self.lower_try(inner),
-            ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(n) = &callee.kind
+                    && !self.vars.contains_key(n)
+                    && !self.closures.contains_key(n)
+                    && let Some(ename) = self.variant_head(expr, n, expected)
+                {
+                    return self.construct_variant(&ename, n, args, None);
+                }
+                self.lower_call(callee, args, expected)
+            }
             _ => Err(err(format!(
                 "unsupported expression in general MIR lowerer: {:?}",
                 expr.kind
@@ -5336,7 +5412,8 @@ impl<'a> FnLowerer<'a> {
                         }
                     } else {
                         let expected = self.index.resolve_type(te, &call_subst).ok();
-                        let mut av = self.lower_expr(&a.expr, expected.as_ref())?;
+                        let mut av =
+                            self.lower_with_variant_head(&a.expr, expected.as_ref(), te)?;
                         if let LoweredVal::StrConst(s) = &av {
                             av = self.materialize_str_const(s)?;
                         }
@@ -6292,6 +6369,7 @@ fn synthesize_ffi_wrapper(
         subst: empty_subst,
         channel_library: false,
         std_code: false,
+        variant_heads: BTreeMap::new(),
         capture_context: sig.name.clone(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr: None,
@@ -6563,6 +6641,7 @@ fn lower_single_fn(
         subst: subst.clone(),
         channel_library: tmpl.channel_library,
         std_code: tmpl.std_code,
+        variant_heads: BTreeMap::new(),
         capture_context: export_name.to_owned(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr,
@@ -6632,5 +6711,37 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
 fn err(msg: impl Into<String>) -> LowerError {
     LowerError {
         message: msg.into(),
+    }
+}
+
+/// Spans of the expressions whose value `expr` evaluates to: itself, and through groups,
+/// block tails, `if` branches and `match` arms.
+fn value_spans(expr: &Expr, out: &mut Vec<(usize, usize)>) {
+    out.push((expr.span.start, expr.span.end));
+    match &expr.kind {
+        ExprKind::Grouped(x) => value_spans(x, out),
+        ExprKind::Block(b) => {
+            if let Some(t) = &b.tail {
+                value_spans(t, out);
+            }
+        }
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            if let Some(t) = &then_branch.tail {
+                value_spans(t, out);
+            }
+            if let Some(e) = else_branch {
+                value_spans(e, out);
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for arm in arms {
+                value_spans(&arm.body, out);
+            }
+        }
+        _ => {}
     }
 }
