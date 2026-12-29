@@ -304,7 +304,7 @@ def generate_bundle(trout: Path) -> tuple[dict[str, Any], str]:
         for spec in BUDGET_VARIANTS:
             vid = spec["id"]
             src_path = tmp / f"{vid}.tr"
-            src_path.write_text(spec["source"], encoding="utf-8")
+            src_path.write_bytes(spec["source"].encode("utf-8"))
             check_canonical_format(trout, src_path, vid)
 
             verify_proc = run_trout(trout, "verify", "--strict", "--json", str(src_path))
@@ -331,7 +331,7 @@ def generate_bundle(trout: Path) -> tuple[dict[str, Any], str]:
             fits = cap >= POOL_MINIMUM_CAPACITY_BYTES
             src = pool_source(cap)
             src_path = tmp / f"{vid}.tr"
-            src_path.write_text(src, encoding="utf-8")
+            src_path.write_bytes(src.encode("utf-8"))
             check_canonical_format(trout, src_path, vid)
 
             verify_proc = run_trout(trout, "verify", "--strict", "--json", str(src_path))
@@ -361,7 +361,7 @@ def generate_bundle(trout: Path) -> tuple[dict[str, Any], str]:
         # 3. Scope deterministic cancellation trace (seed 42)
         scope_id = f"scope_cancel_reclaim_seed_{SCOPE_SEED}"
         scope_path = tmp / f"{scope_id}.tr"
-        scope_path.write_text(SCOPE_SOURCE, encoding="utf-8")
+        scope_path.write_bytes(SCOPE_SOURCE.encode("utf-8"))
         check_canonical_format(trout, scope_path, scope_id)
 
         scope_verify_proc = run_trout(

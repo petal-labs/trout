@@ -66,8 +66,10 @@ def workspace():
         for line in proc.stdout:
             print(line, end='', flush=True)
             log.write(line)
-            if match := re.match(r'\s*(?:Running|Doc-tests) (.+?)(?: \(|$)', line):
-                suite = match[1]
+            if match := re.match(r'\s*(?:Running|Doc-tests) (.+)', line):
+                # Keep the executable name so different crates' src/lib.rs
+                # counts and identically named integration suites stay distinct.
+                suite = match[1].strip()
             if match := re.fullmatch(r'test (.+) \.\.\. ok', line.strip()):
                 names.add(match[1].split('::')[-1])
                 counts[suite] += 1

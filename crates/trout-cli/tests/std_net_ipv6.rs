@@ -31,34 +31,52 @@ use std::fs
 use std::net
 use std::tls
 
-fn run_native(lo_iface: Str, zone_str: Str, ca_path: Str, cert_path: Str, key_path: Str) -> Result[i64, net::NetError] ! Async, Net, Rand, Clock, FS {
+// Preserve assertion traps, but identify the operation on hosts where we
+// cannot inspect the process directly.
+fn expect_true(operation: Str, ok: bool) ! IO {
+    if !ok {
+        println(operation)
+    }
+    assert(ok)
+}
+
+fn expect_value(operation: Str, actual: i64, expected: i64) ! IO {
+    if actual != expected {
+        println(operation)
+        println(actual)
+        println(expected)
+    }
+    assert_eq(actual, expected)
+}
+
+fn run_native(lo_iface: Str, zone_str: Str, ca_path: Str, cert_path: Str, key_path: Str) -> Result[i64, net::NetError] ! Async, Net, Rand, Clock, FS, IO {
     pool p = StackPool::fixed(65536)
 
     // 1. Typed IPv6 RFC 4291/5952 + scope_id resolution via the OS interface name
     let zone_id = net::resolve_scope_id(lo_iface)?
-    assert(zone_id > (0 as u32))
+    expect_true("loopback interface index", zone_id > (0 as u32))
     let parsed_ll = net::parse_socket_addr(zone_str)?
-    assert(parsed_ll.is_ipv6())
-    assert_eq(parsed_ll.port() as i64, 8080)
-    assert_eq(parsed_ll.scope_id() as i64, zone_id as i64)
+    expect_true("zone address family", parsed_ll.is_ipv6())
+    expect_value("zone address port", parsed_ll.port() as i64, 8080)
+    expect_value("zone interface index", parsed_ll.scope_id() as i64, zone_id as i64)
 
     // 2. Native DNS resolution for localhost (returns IPv6 and/or IPv4)
     let resolved = net::resolve(mut p, "localhost", 443 as u16, 2000).await?
-    assert(resolved.len >= 1)
+    expect_true("localhost address count", resolved.len >= 1)
     let mut saw_loopback = false
     for i in 0..resolved.len {
-        assert_eq(resolved[i].port() as i64, 443)
+        expect_value("localhost service port", resolved[i].port() as i64, 443)
         if resolved[i].ip().is_loopback() {
             saw_loopback = true
         }
     }
-    assert(saw_loopback)
+    expect_true("localhost loopback address", saw_loopback)
 
     // 3. Native IPv6 TCP loopback: local_addr/peer_addr, set_nodelay, 8 KiB read_until, shutdown(Write)
     let mut l6 = net::listen_addr(mut p, net::socket_addr_v6(net::ipv6_localhost(), 0 as u16, 0 as u32))?
     let l6_addr = l6.local_socket_addr()?
-    assert(l6_addr.is_ipv6())
-    assert(l6_addr.port() > (0 as u16))
+    expect_true("listener family", l6_addr.is_ipv6())
+    expect_true("listener port", l6_addr.port() > (0 as u16))
 
     let mut c6 = net::connect_addr(mut p, l6_addr, 2000).await?
     let mut s6 = l6.accept(mut p, 2000).await?
@@ -66,18 +84,18 @@ fn run_native(lo_iface: Str, zone_str: Str, ca_path: Str, cert_path: Str, key_pa
     let c6_local = c6.local_socket_addr()?
     let c6_peer = c6.peer_socket_addr()?
     let s6_peer = s6.peer_socket_addr()?
-    assert(c6_local.is_ipv6())
-    assert(c6_peer.eq(l6_addr))
-    assert(s6_peer.eq(c6_local))
+    expect_true("client family", c6_local.is_ipv6())
+    expect_true("client peer matches listener", c6_peer.eq(l6_addr))
+    expect_true("accepted peer matches client", s6_peer.eq(c6_local))
 
     let mut raw_addr = match Bytes::try_alloc(mut p, 64, 0) {
         Ok(b) => b,
         Err(_) => return Err(net::NetPoolFull),
     }
     let n_local = c6.local_addr(mut raw_addr)?
-    assert(n_local > 0)
+    expect_true("local endpoint length", n_local > 0)
     let n_peer = c6.peer_addr(mut raw_addr)?
-    assert(n_peer > 0)
+    expect_true("peer endpoint length", n_peer > 0)
 
     let _ = c6.set_nodelay(true)?
     let _ = s6.set_nodelay(true)?
@@ -93,42 +111,44 @@ fn run_native(lo_iface: Str, zone_str: Str, ca_path: Str, cert_path: Str, key_pa
     big[8195] = 65 as u8
     big[8196] = 73 as u8
     big[8197] = 76 as u8
-    assert_eq(c6.send_all(big, 2000).await?, 8198)
+    expect_value("send frame", c6.send_all(big, 2000).await?, 8198)
 
     let delim = match Bytes::from_str(mut p, "\r\n") {
         Ok(b) => b,
         Err(_) => return Err(net::NetPoolFull),
     }
     let frame = s6.read_until(mut p, delim, 9000, 2000).await?
-    assert_eq(frame.len, 8194)
-    assert_eq(core::octet(frame, 0), 65)
-    assert_eq(core::octet(frame, 8191), 65)
-    assert_eq(core::octet(frame, 8192), 13)
-    assert_eq(core::octet(frame, 8193), 10)
+    expect_value("frame length", frame.len, 8194)
+    expect_value("first data byte", core::octet(frame, 0), 65)
+    expect_value("last data byte", core::octet(frame, 8191), 65)
+    expect_value("delimiter CR", core::octet(frame, 8192), 13)
+    expect_value("delimiter LF", core::octet(frame, 8193), 10)
 
     // Verify trailing "TAIL" was preserved untouched!
     let mut tail = match Bytes::try_alloc(mut p, 4, 0) {
         Ok(b) => b,
         Err(_) => return Err(net::NetPoolFull),
     }
-    assert_eq(s6.receive_exact(mut tail, 2000).await?, 4)
-    assert_eq(core::octet(tail, 0), 84)
-    assert_eq(core::octet(tail, 3), 76)
+    expect_value("receive tail", s6.receive_exact(mut tail, 2000).await?, 4)
+    expect_value("tail T", core::octet(tail, 0), 84)
+    expect_value("tail A", core::octet(tail, 1), 65)
+    expect_value("tail I", core::octet(tail, 2), 73)
+    expect_value("tail L", core::octet(tail, 3), 76)
 
     // Half-close write on client -> server sees EOF (0), server still writes "OK" back!
     let _ = c6.shutdown(net::Write)?
-    assert_eq(s6.receive(mut tail, 2000).await?, 0)
-    assert_eq(s6.send_text("OK", 2000).await?, 2)
+    expect_value("EOF after half-close", s6.receive(mut tail, 2000).await?, 0)
+    expect_value("send acknowledgement", s6.send_text("OK", 2000).await?, 2)
     let mut ack = match Bytes::try_alloc(mut p, 2, 0) {
         Ok(b) => b,
         Err(_) => return Err(net::NetPoolFull),
     }
-    assert_eq(c6.receive_exact(mut ack, 2000).await?, 2)
-    assert_eq(core::octet(ack, 0), 79)
-    assert_eq(core::octet(ack, 1), 75)
-    assert(c6.close())
-    assert(s6.close())
-    assert(l6.close())
+    expect_value("receive acknowledgement", c6.receive_exact(mut ack, 2000).await?, 2)
+    expect_value("acknowledgement O", core::octet(ack, 0), 79)
+    expect_value("acknowledgement K", core::octet(ack, 1), 75)
+    expect_true("close client", c6.close())
+    expect_true("close accepted stream", s6.close())
+    expect_true("close listener", l6.close())
 
     // 4. Native IPv6 UDP loopback with typed addresses
     let mut u_rx = net::udp_bind_addr(mut p, net::socket_addr_v6(net::ipv6_localhost(), 0 as u16, 0 as u32))?
@@ -139,39 +159,39 @@ fn run_native(lo_iface: Str, zone_str: Str, ca_path: Str, cert_path: Str, key_pa
         Ok(b) => b,
         Err(_) => return Err(net::NetPoolFull),
     }
-    assert_eq(u_tx.send_to_addr(u_rx_addr, ping, 2000).await?, 5)
+    expect_value("send datagram", u_tx.send_to_addr(u_rx_addr, ping, 2000).await?, 5)
     let mut u_buf = match Bytes::try_alloc(mut p, 16, 0) {
         Ok(b) => b,
         Err(_) => return Err(net::NetPoolFull),
     }
-    assert_eq(u_rx.recv_from(mut u_buf, 2000).await?, 5)
+    expect_value("receive datagram", u_rx.recv_from(mut u_buf, 2000).await?, 5)
     let sender = u_rx.sender_socket_addr()?
-    assert(sender.eq(u_tx_addr))
-    assert(u_rx.close())
-    assert(u_tx.close())
+    expect_true("datagram sender matches local endpoint", sender.eq(u_tx_addr))
+    expect_true("close UDP receiver", u_rx.close())
+    expect_true("close UDP sender", u_tx.close())
 
     // 5. Native IPV6_V6ONLY = true vs false (dual-stack)
     let v6_only_opts = net::listen_options().set_only_v6(true).set_reuse_addr(true)
     let mut l_only = net::listen_addr_with(mut p, net::socket_addr_v6(net::ipv6_unspecified(), 0 as u16, 0 as u32), v6_only_opts)?
     let only_port = l_only.local_socket_addr()?.port()
-    assert(match net::connect_addr(mut p, net::socket_addr_v4(net::ipv4_localhost(), only_port), 500).await {
+    expect_true("IPv6-only listener rejects IPv4", match net::connect_addr(mut p, net::socket_addr_v4(net::ipv4_localhost(), only_port), 500).await {
         Err(_) => true,
         Ok(s) => {
             let _ = s.close()
             false
         },
     })
-    assert(l_only.close())
+    expect_true("close IPv6-only listener", l_only.close())
 
     let dual_opts = net::listen_options().set_only_v6(false).set_reuse_addr(true)
     let mut l_dual = net::listen_addr_with(mut p, net::socket_addr_v6(net::ipv6_unspecified(), 0 as u16, 0 as u32), dual_opts)?
     let dual_port = l_dual.local_socket_addr()?.port()
     let mut c_v4 = net::connect_addr(mut p, net::socket_addr_v4(net::ipv4_localhost(), dual_port), 2000).await?
     let mut s_v4 = l_dual.accept(mut p, 2000).await?
-    assert(s_v4.peer_socket_addr()?.is_ipv6())
-    assert(c_v4.close())
-    assert(s_v4.close())
-    assert(l_dual.close())
+    expect_true("dual-stack peer family", s_v4.peer_socket_addr()?.is_ipv6())
+    expect_true("close IPv4 client", c_v4.close())
+    expect_true("close dual-stack stream", s_v4.close())
+    expect_true("close dual-stack listener", l_dual.close())
 
     // 6. Native IPv6 TLS 1.3 loopback + TlsStream::local_addr / peer_addr / set_nodelay
     let mut tls_l = match tls::listen_from_files(mut p, "[::1]:0", cert_path, key_path, tls::PreferHybrid) {
@@ -208,8 +228,8 @@ fn run_native(lo_iface: Str, zone_str: Str, ca_path: Str, cert_path: Str, key_pa
         Ok((ca, cb)) => ca && cb,
         Err(code) => return Ok(100 + code),
     }
-    assert(tls_ok)
-    assert(tls::close_listener(move tls_l))
+    expect_true("TLS tasks completed", tls_ok)
+    expect_true("close TLS listener", tls::close_listener(move tls_l))
 
     Ok(0)
 }
@@ -275,11 +295,23 @@ fn tls_server_task(mut listener: tls::TlsListener) -> Result[bool, i64] ! Async,
         Ok(b) => b,
         Err(_) => return Err(15),
     }
-    let n = match tls::receive(mut st, mut buf, 5000).await {
-        Ok(k) => k,
-        Err(_) => return Err(16),
+    // Stream reads may split a TLS record. Require the full payload.
+    let mut used = 0
+    while used < 4 {
+        let mut tail = match core::view(buf, used, 4) {
+            Some(v) => v,
+            None => return Err(15),
+        }
+        let n = match tls::receive(mut st, mut tail, 5000).await {
+            Ok(k) => k,
+            Err(_) => return Err(16),
+        }
+        if n <= 0 {
+            return Err(16)
+        }
+        used += n
     }
-    if n != 4 || core::octet(buf, 0) != 116 {
+    if used != 4 || core::octet(buf, 0) != 116 || core::octet(buf, 1) != 108 || core::octet(buf, 2) != 115 || core::octet(buf, 3) != 54 {
         return Err(17)
     }
     let _ = match tls::close(move st, 5000).await {
@@ -289,7 +321,7 @@ fn tls_server_task(mut listener: tls::TlsListener) -> Result[bool, i64] ! Async,
     Ok(true)
 }
 
-fn main() -> i64 ! Async, Net, Rand, Clock, FS, Env {
+fn main() -> i64 ! Async, Net, Rand, Clock, FS, Env, IO {
     pool ep = StackPool::fixed(8192)
     let argv = match env::args(mut ep, 2048) {
         Ok(a) => a,

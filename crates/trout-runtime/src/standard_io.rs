@@ -252,6 +252,18 @@ fn host_symlink(target: &Path, link: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
+        // Windows stores a relative symlink target verbatim. Use native separators
+        // so the kernel can follow it without making it relative to the process cwd.
+        let native;
+        let target = if target.is_relative() {
+            native = target
+                .to_str()
+                .ok_or(ErrorKind::InvalidInput)?
+                .replace('/', "\\");
+            Path::new(&native)
+        } else {
+            target
+        };
         let resolved = link.parent().unwrap_or(Path::new(".")).join(target);
         if resolved.is_dir() {
             std::os::windows::fs::symlink_dir(target, link)

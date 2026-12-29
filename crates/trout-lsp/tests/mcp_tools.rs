@@ -79,7 +79,7 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
             trout_check::paths::file_uri(&fmt_file)
         ),
         format!(
-            r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"trout_spec_lock","arguments":{{"files":["{}","{}"],"baseline":"{}","output":"{}"}}}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"trout_spec_lock","arguments":{{"target":"x86_64-unknown-linux-gnu","files":["{}","{}"],"baseline":"{}","output":"{}"}}}}}}"#,
             trout_check::paths::file_uri(&prefix_spec),
             trout_check::paths::file_uri(&prefix_impl),
             trout_check::paths::file_uri(&prefix_baseline),
@@ -96,6 +96,12 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
         format!(
             r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"trout_trust_audit","arguments":{{"manifest":"{}"}}}}}}"#,
             trout_check::paths::file_uri(&project_manifest)
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"trout_spec_lock","arguments":{{"target":"x86_64-pc-windows-msvc","files":["{}","{}"],"baseline":"{}"}}}}}}"#,
+            trout_check::paths::file_uri(&prefix_spec),
+            trout_check::paths::file_uri(&prefix_impl),
+            trout_check::paths::file_uri(&prefix_baseline)
         ),
     ];
 
@@ -184,7 +190,26 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
             .and_then(json_str)
             .is_some_and(|h| h.starts_with("sha256:"))
     );
-    assert!(lock_out.is_file());
+    // The checked-in lock uses LP64, regardless of the host running MCP.
+    assert_eq!(
+        std::fs::read_to_string(&lock_out).unwrap(),
+        std::fs::read_to_string(&prefix_baseline)
+            .unwrap()
+            .replace("\r\n", "\n")
+    );
+    let windows = tool_payload(&msgs, 12);
+    assert_eq!(
+        json_obj_get(&windows, "ok").and_then(json_bool),
+        Some(false)
+    );
+    let Some(JsonVal::Array(violations)) = json_obj_get(&windows, "violations") else {
+        panic!("expected a lock policy mismatch: {windows:?}");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| json_obj_get(v, "code").and_then(json_str) == Some("L0101"))
+    );
 
     // 6. trout_effects, trout_layout, trout_trust_audit
     let effs = tool_payload(&msgs, 9);

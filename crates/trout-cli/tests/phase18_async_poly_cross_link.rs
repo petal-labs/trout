@@ -260,6 +260,9 @@ fn main() {
 
     // Auto-discovers installed sysroot from TROUT_HOME while using explicit `--linker`!
     let build = Command::new(trout_bin())
+        // Cargo exports the CLI build script's host archive to integration
+        // tests. Cross-linking must discover the installed target archive.
+        .env_remove("TROUT_RUNTIME_ARCHIVE")
         .env("TROUT_HOME", &trout_home)
         .args([
             "build",
@@ -285,14 +288,22 @@ fn main() {
 
     let logged_args = fs::read_to_string(&args_log).unwrap();
     let logged_magics = fs::read_to_string(&obj_magic_log).unwrap();
+    let installed = trout_home
+        .join("sysroots")
+        .join(foreign.triple)
+        .join("lib/libtrout_rt.a");
+    assert!(
+        logged_args.lines().any(|arg| Path::new(arg) == installed),
+        "expected installed target runtime archive in linker arguments:\n{logged_args}"
+    );
     if foreign == TargetProfile::LINUX_X64 {
         assert!(
             logged_args.contains("--sysroot="),
             "expected --sysroot passed to ld.lld:\n{logged_args}"
         );
         assert!(
-            logged_args.contains("-lpthread") && logged_args.contains("libtrout_rt.a"),
-            "expected runtime archive & link-libs passed to ld.lld:\n{logged_args}"
+            logged_args.contains("-lpthread"),
+            "expected link-libs passed to ld.lld:\n{logged_args}"
         );
         // Both compiled entry.o and trout.o MUST have ELF magic `7f454c46`!
         let elf_count = logged_magics
@@ -304,10 +315,6 @@ fn main() {
             "expected both entry.o and trout.o to be ELF objects:\n{logged_magics}"
         );
     } else {
-        assert!(
-            logged_args.contains("libtrout_rt.a"),
-            "expected runtime archive passed to ld64.lld:\n{logged_args}"
-        );
         let macho_count = logged_magics
             .lines()
             .filter(|l| l.ends_with("cffaedfe"))

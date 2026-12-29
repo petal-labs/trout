@@ -980,8 +980,10 @@ fn feed_files(dir: &Path) -> Vec<String> {
                 out.push(
                     path.strip_prefix(root)
                         .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
+                        .components()
+                        .map(|part| part.as_os_str().to_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join("/"),
                 );
             }
         }

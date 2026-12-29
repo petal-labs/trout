@@ -55,6 +55,9 @@ def pe_symbols(path):
     offset, = struct.unpack_from("<I", image, 60)
     signature, machine, _, _, _, symbols = struct.unpack_from("<4sHHIII", image, offset)
     assert (signature, machine) == (b"PE\0\0", 0x8664), path
+    # PE32+ SizeOfStackReserve follows the signature and COFF header.
+    reserve, = struct.unpack_from("<Q", image, offset + 24 + 72)
+    assert reserve >= 8 * 1024 * 1024, (path, reserve)
     return symbols
 
 

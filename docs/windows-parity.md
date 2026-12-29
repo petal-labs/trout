@@ -39,6 +39,10 @@ bits and fork-based process fixtures remain on Unix. Native Windows host,
 network, ABI, code generation, protocol and package jobs supply additional
 coverage, including process handling, FFI, traps and benchmark smoke tests.
 
+Trout-linked Windows executables reserve 8 MiB for the main thread stack.
+The OS commits pages on demand. This allows nested optimized regular
+expression calls to exceed the default 1 MiB reserve.
+
 The language driver runs strict verification in fresh caches. It checks
 positive Tier 0 certificate evidence and the refuted and unsupported
 verdicts. The workspace runs the actual kernel rejection tests for invalid

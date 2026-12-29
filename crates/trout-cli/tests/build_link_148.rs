@@ -19,7 +19,12 @@ fn executable(dir: &Path, name: impl AsRef<Path>) -> PathBuf {
 
 fn trout_build(cache: &Path, extra: &[&str], src: &Path, out: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trout"));
-    cmd.env("TROUT_CACHE_DIR", cache)
+    // Cargo exports build.rs's archive path to tests. Exercise the bundled
+    // runtime cache, not the Windows external-archive override.
+    cmd.env_remove("TROUT_RUNTIME_ARCHIVE")
+        .env_remove("TROUT_RUNTIME_ARCHIVE_X86_64_PC_WINDOWS_MSVC")
+        .env("TROUT_HOME", cache.join("home"))
+        .env("TROUT_CACHE_DIR", cache)
         .args(["build", "--bin", "--allow-unverified"])
         .args(extra)
         .arg("-o")
