@@ -2,9 +2,11 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added [Windows x64 MSVC executable builds](docs/cli.md#windows-executable-builds) with Cranelift, LLVM O3 and ThinLTO, native run, test and bench commands, and an executable toolchain probe in doctor. (#251)
+
 - Added [Windows x64 MSVC object generation](docs/cli.md#verification-targets) with Cranelift, LLVM O3 and ThinLTO. Native tests cover the Win64 ABI, unwind data and stack probes. (#250)
 
-- Added [Win32 guarded pool mappings and console output](docs/windows-abi.md) to the low-level runtime, with native x64 MSVC tests. Windows CLI linking remains in development. (#247)
+- Added [Win32 guarded pool mappings and console output](docs/windows-abi.md) to the low-level runtime, with native x64 MSVC tests. (#247)
 
 - Added [Windows x64 MSVC analysis](docs/cli.md#verification-targets) for checking, verification, queries and spec locks. LLP64 proofs and layouts are isolated from LP64 results. Existing caches rebuild once. (#246)
 

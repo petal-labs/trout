@@ -16,11 +16,21 @@ fn main() {
     emit_build_commit();
     let target = env::var("TARGET").unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    if msvc {
+        // The debug compiler recursively lowers full standard-library modules.
+        println!("cargo:rustc-link-arg-bin=trout=/STACK:16777216");
+    }
+    let ext = if msvc { "obj" } else { "o" };
+    println!("cargo:rerun-if-env-changed=TROUT_CC");
+    let compiler = env::var_os("TROUT_CC")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clang".into());
     for (name, flag) in [
-        ("main-unit.o", "-DTROUT_UNIT_MAIN"),
-        ("main-i64.o", "-UTROUT_UNIT_MAIN"),
+        ("main-unit", "-DTROUT_UNIT_MAIN"),
+        ("main-i64", "-UTROUT_UNIT_MAIN"),
     ] {
-        let status = Command::new("clang")
+        let status = Command::new(&compiler)
             .args([
                 "-target",
                 &target,
@@ -30,11 +40,12 @@ fn main() {
                 "../trout-rt-abi/entry.c",
                 "-o",
             ])
-            .arg(out.join(name))
+            .arg(out.join(name).with_extension(ext))
             .status()
             .expect("compile native entry object");
         assert!(status.success(), "failed to build {name}");
     }
+    println!("cargo:rustc-env=TROUT_ENTRY_EXT={ext}");
     let libs = out.join("native-libs");
     let dir = out.join("runtime");
     let status = Command::new(env::var_os("CARGO").unwrap())
@@ -65,7 +76,7 @@ fn main() {
         .expect("invoke Cargo for the native runtime");
     // The nested Cargo invocation produces a staticlib for TARGET, which
     // can differ from the platform running this build script.
-    let archive_name = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    let archive_name = if msvc {
         "trout_rt.lib"
     } else {
         "libtrout_rt.a"

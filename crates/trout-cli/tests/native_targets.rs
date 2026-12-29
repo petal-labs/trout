@@ -124,6 +124,7 @@ fn rejects_unknown_targets_and_foreign_binary_links_before_emission() {
             vec!["--target", "some-unknown-target"],
             "unsupported target",
         ),
+        #[cfg(not(windows))]
         (
             vec!["--target", WINDOWS, "--bin"],
             "Windows executable linking",
