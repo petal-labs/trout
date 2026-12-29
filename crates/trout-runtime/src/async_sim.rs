@@ -163,6 +163,11 @@ impl SimRuntime {
         }
     }
 
+    /// Ordered virtual service events for comparing independent interpreted runs.
+    pub fn service_trace(&self) -> &[String] {
+        &self.files.services.trace
+    }
+
     pub fn now_ms(&self) -> u64 {
         self.files
             .services

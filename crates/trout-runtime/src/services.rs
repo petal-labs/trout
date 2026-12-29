@@ -25,7 +25,7 @@ pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
     /// ready socket/signal tokens reported by the OS reactor.
     #[cfg(not(target_family = "wasm"))]
     fn wait(
-        &self,
+        &mut self,
         sources: &[(i64, bool)],
         #[cfg(unix)] signals: &[(usize, std::os::fd::RawFd)],
         end: Option<std::time::Instant>,
@@ -746,8 +746,8 @@ impl Services {
                     if self.suspend(wait) {
                         return crate::standard_io::IO_PENDING;
                     }
-                    if self.wait_for(&[wait]).is_err() {
-                        break -1;
+                    if let Err(e) = self.wait_for(&[wait]) {
+                        break status(op, &e);
                     }
                 }
                 Err(e) => break status(op, &e),

@@ -1,0 +1,50 @@
+name: Windows networking and concurrency
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  network:
+    name: Windows x64 MSVC loopback, concurrency and replay
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      RUST_MIN_STACK: 16777216
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up stable Rust and NASM for AWS-LC
+        id: tools
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          if (!(Get-Command nasm.exe -ErrorAction Ignore)) {
+            $dir = Join-Path $env:ProgramFiles NASM
+            if (!(Test-Path (Join-Path $dir nasm.exe))) {
+              choco install nasm --yes --no-progress
+            }
+            $dir >> $env:GITHUB_PATH
+          }
+          rustc -vV
+          cargo --version
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,OSArchitecture
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
+      - name: Native TCP, UDP, DNS, HTTP, TLS, scheduler and workers
+        run: cargo test --locked -p trout-runtime --lib --test native_network --no-fail-fast
+      - name: Run host fixtures and compare seeded service traces
+        if: "!cancelled() && steps.tools.outcome == 'success'"
+        id: replay
+        run: cargo run --locked -p trout-mir --example network_replay
+      - name: Measure concurrency workloads with the MIR interpreter
+        if: "!cancelled() && steps.replay.outcome == 'success'"
+        shell: pwsh
+        run: ./ci/windows-network.ps1

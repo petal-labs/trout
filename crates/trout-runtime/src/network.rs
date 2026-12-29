@@ -1,5 +1,5 @@
 //! Nonblocking host sockets and process-local virtual endpoints. No user buffer is retained.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 use crate::reactor::Reactor;
 use crate::services::{NetSlot, Services};
 use crate::standard_io::Op;
@@ -26,6 +26,8 @@ use std::{
 mod multicast;
 mod unix_socket;
 mod virtual_socket;
+#[cfg(windows)]
+mod windows;
 use virtual_socket::Stream;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod tls;
@@ -89,6 +91,8 @@ pub(super) trait TlsSocket: std::fmt::Debug + std::any::Any {
     fn listener(&self) -> Option<&TcpListener>;
     /// Whether a session has TLS records queued to send.
     fn wants_write(&self) -> bool;
+    #[cfg(windows)]
+    fn source(&mut self) -> io::Result<&mut dyn mio::event::Source>;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
@@ -102,6 +106,8 @@ struct Entry {
 #[derive(Debug)]
 pub(crate) struct Network {
     entries: BTreeMap<i64, Entry>,
+    #[cfg(windows)]
+    selector: Option<windows::Selector>,
     faults: BTreeSet<SocketAddr>,
     dns_sim: BTreeMap<String, Vec<IpAddr>>,
     dns_timeouts: BTreeSet<String>,
@@ -114,6 +120,8 @@ impl Default for Network {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
+            #[cfg(windows)]
+            selector: None,
             faults: BTreeSet::new(),
             dns_sim: BTreeMap::new(),
             dns_timeouts: BTreeSet::new(),
@@ -136,7 +144,12 @@ impl NetSlot for Network {
             .map(|(id, _)| *id)
     }
     fn close(&mut self, id: i64) -> bool {
-        self.entries.remove(&id).is_some()
+        let closed = self.entries.remove(&id).is_some();
+        #[cfg(windows)]
+        if self.entries.is_empty() {
+            self.selector = None;
+        }
+        closed
     }
     fn reown(&mut self, id: i64, owner: usize) -> bool {
         let Some(entry) = self.entries.get_mut(&id) else {
@@ -158,20 +171,12 @@ impl NetSlot for Network {
     }
     #[cfg(not(target_family = "wasm"))]
     fn wait(
-        &self,
+        &mut self,
         sources: &[(i64, bool)],
         #[cfg(unix)] signals: &[(usize, std::os::fd::RawFd)],
         end: Option<Instant>,
         ready_out: Option<&mut Vec<usize>>,
     ) -> io::Result<crate::telemetry::ReactorWaitStats> {
-        let capacity = sources.len();
-        #[cfg(unix)]
-        let capacity = capacity.saturating_add(signals.len());
-        let mut reactor = Reactor::with_capacity(capacity)?;
-        #[cfg(unix)]
-        for (token, fd) in signals {
-            reactor.register(&mut SourceFd(fd), *token, Interest::READABLE)?;
-        }
         let mut interests = BTreeMap::<i64, Interest>::new();
         for &(id, write) in sources {
             // Handshake and record reads may also need to flush a TLS flight.
@@ -185,25 +190,33 @@ impl NetSlot for Network {
                 .and_modify(|v| *v = v.add(interest))
                 .or_insert(interest);
         }
-        // Mio on Windows associates a source with a single selector. Keep the
-        // duplicate handles alive for this poll, leaving the originals unbound.
         #[cfg(windows)]
-        let mut registered = Vec::with_capacity(interests.len());
-        for (id, interest) in interests {
-            #[cfg(unix)]
-            self.register(&reactor, id, interest)?;
-            #[cfg(windows)]
-            {
-                let mut source = self.poll_source(id)?;
-                reactor.register(&mut source, id as usize, interest)?;
-                registered.push(source);
+        {
+            if self.selector.is_none() {
+                self.selector = Some(windows::Selector::new(interests.len())?);
             }
+            self.selector.as_mut().expect("initialized selector").wait(
+                &mut self.entries,
+                &interests,
+                end,
+                ready_out,
+            )
         }
-        reactor.poll_until(end)?;
-        if let Some(out) = ready_out {
-            reactor.ready_tokens(out);
+        #[cfg(unix)]
+        {
+            let mut reactor = Reactor::with_capacity(sources.len().saturating_add(signals.len()))?;
+            for (token, fd) in signals {
+                reactor.register(&mut SourceFd(fd), *token, Interest::READABLE)?;
+            }
+            for (id, interest) in interests {
+                self.register(&reactor, id, interest)?;
+            }
+            reactor.poll_until(end)?;
+            if let Some(out) = ready_out {
+                reactor.ready_tokens(out);
+            }
+            Ok(reactor.stats())
         }
-        Ok(reactor.stats())
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
@@ -233,7 +246,15 @@ pub(crate) fn resolve_zone_id(zone: &str, sim: bool) -> io::Result<u32> {
     if sim {
         return Err(ErrorKind::Unsupported.into());
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(windows)]
+    {
+        if_addrs::get_if_addrs()?
+            .into_iter()
+            .find(|iface| iface.ip().is_ipv6() && iface.name.eq_ignore_ascii_case(zone))
+            .and_then(|iface| iface.index)
+            .ok_or(ErrorKind::InvalidInput.into())
+    }
+    #[cfg(unix)]
     {
         let probe = format!("fe80::1%{zone}");
         let iter = (probe.as_str(), 0u16)
@@ -524,18 +545,24 @@ impl Network {
         let host_owned = host.to_owned();
         let remaining = deadline.saturating_duration_since(Instant::now());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let lookup = std::thread::Builder::new().spawn(move || {
             let res = (host_owned.as_str(), port)
                 .to_socket_addrs()
                 .map(|it| it.collect::<Vec<_>>());
             let _ = tx.send(res);
-        });
+        })?;
         let wait_dur = if remaining.is_zero() {
             Duration::from_millis(1)
         } else {
             remaining
         };
-        let resolved = match rx.recv_timeout(wait_dur) {
+        let result = rx.recv_timeout(wait_dur);
+        // A platform resolver call cannot be interrupted once started. Never
+        // block past a timeout, but join every completed lookup before return.
+        if !matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            lookup.join().map_err(|_| ErrorKind::AddrNotAvailable)?;
+        }
+        let resolved = match result {
             Ok(Ok(list)) => list,
             Ok(Err(e)) => {
                 return Err(if e.kind() == ErrorKind::Other {
@@ -843,34 +870,6 @@ impl Network {
             Socket::VStream(s) => {
                 crate::standard_io::vectored::transfer(views.iter().map(|b| (b.len(), s.send(b))))
             }
-            _ => Err(ErrorKind::InvalidInput.into()),
-        }
-    }
-
-    #[cfg(windows)]
-    fn poll_source(&self, id: i64) -> io::Result<Box<dyn mio::event::Source>> {
-        use socket2::SockRef;
-        let listener = |s: &TcpListener| -> io::Result<Box<dyn mio::event::Source>> {
-            Ok(Box::new(TcpListener::from_std(
-                SockRef::from(s).try_clone()?.into(),
-            )))
-        };
-        let stream = |s: &TcpStream| -> io::Result<Box<dyn mio::event::Source>> {
-            Ok(Box::new(TcpStream::from_std(
-                SockRef::from(s).try_clone()?.into(),
-            )))
-        };
-        match &self.entries.get(&id).ok_or(ErrorKind::NotFound)?.socket {
-            Socket::Listener(s) => listener(s),
-            Socket::Stream(s) => stream(s),
-            Socket::Udp(s) => Ok(Box::new(UdpSocket::from_std(
-                SockRef::from(s).try_clone()?.into(),
-            ))),
-            Socket::Tls(t) => match (t.listener(), t.stream()) {
-                (Some(l), _) => listener(l),
-                (None, Some(s)) => stream(s?),
-                (None, None) => Err(ErrorKind::InvalidInput.into()),
-            },
             _ => Err(ErrorKind::InvalidInput.into()),
         }
     }

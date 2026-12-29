@@ -745,7 +745,7 @@ impl Services {
 
     #[cfg(not(target_family = "wasm"))]
     fn wait_for_host(
-        &self,
+        &mut self,
         waits: &[Wait],
         deadline: Duration,
         ready_out: Option<&mut Vec<usize>>,
@@ -781,7 +781,7 @@ impl Services {
             )
         };
         // Socket readiness needs the network's reactor, which only the network slot reaches.
-        if let Some(net) = self.net.as_deref() {
+        if let Some(net) = self.net.as_deref_mut() {
             #[cfg(unix)]
             let signals: Vec<_> = signals
                 .iter()

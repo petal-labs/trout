@@ -52,6 +52,14 @@ impl TlsSocket for Tls {
             _ => None,
         }
     }
+    #[cfg(windows)]
+    fn source(&mut self) -> io::Result<&mut dyn mio::event::Source> {
+        match self {
+            Self::Listener(listener, ..) => Ok(listener),
+            Self::Session(session) => Ok(session.tcp.as_mut().ok_or(ErrorKind::NotConnected)?),
+            _ => Err(ErrorKind::InvalidInput.into()),
+        }
+    }
     fn wants_write(&self) -> bool {
         matches!(self, Self::Session(session) if session.conn.wants_write())
     }
