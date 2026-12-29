@@ -105,10 +105,12 @@ per-crate blocker reports. Timings are diagnostic only. Each invocation
 uses a fresh build directory keyed by the complete target triple, verbose
 Rust version and Cargo.lock hash. Only that invocation reuses it.
 
-The moving `windows-latest` image is recorded separately from the tested
-host and tools. No minimum Windows, SDK, MSVC, Rust or LLVM version has
-been qualified. Record a tested floor from a passing pinned host in #255
-before claiming support.
+The [first successful native probe](https://github.com/petal-labs/trout/actions/runs/52455283114/job/162270872784)
+ran on Windows Server 2025 x64 (build 26100), PowerShell 7.6.11, MSVC
+14.52.37025, SDK 10.0.26100.0, Rust 1.101.0, Clang and LLD 20.1.8, NASM
+2.16.01 and CMake 4.5.0. This is the earliest tested configuration for
+the probe. The moving `windows-latest` label is recorded separately.
+Qualify minimum versions for the full toolchain in #255.
 
 | Temporary blocker | Owner and removal condition |
 | --- | --- |

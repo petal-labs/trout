@@ -123,7 +123,10 @@ try {
 
     # These crates already build independently of the Unix-only runtime.
     Invoke-Checked cargo.exe ($base + @('-p','trout-syntax','-p','trout-core','-p','trout-kernel',
-        '-p','trout-check','-p','trout-db','-p','trout-lir','-p','trout-verify','-p','aws-lc-sys'))
+        '-p','trout-check','-p','trout-db','-p','trout-lir','-p','trout-verify'))
+    # Resolve the transitive native dependency separately. It isn't part of
+    # the feature graph of the compiler-only selection above.
+    Invoke-Checked cargo.exe ($base + @('-p','aws-lc-sys'))
 } finally {
     Stop-Transcript | Out-Null
     Remove-Item -LiteralPath $scratch -Force -Recurse
