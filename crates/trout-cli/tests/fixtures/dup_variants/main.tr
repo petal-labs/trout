@@ -1,0 +1,18 @@
+use view
+
+use todo
+
+pub enum DemoMsg {
+    Add(i64),
+    Reset,
+}
+
+fn demo_count() -> i64 {
+    let mut v = view::new_view[DemoMsg]()
+    let _ = v.button(Reset)
+    v.button(Add(5))
+}
+
+fn main() ! IO {
+    println(demo_count() + todo::todo_count())
+}

@@ -4,7 +4,13 @@
 use super::*;
 use trout_syntax::span::Span;
 
-#[derive(Debug, Clone)]
+/// Deepest `captured_closures` chain one function-typed binding may carry. Only a callback
+/// re-wrapped at every recursive call grows past it; no finite specialization exists then.
+const MAX_CLOSURE_NESTING: usize = 64;
+/// Distinct callback specializations one callee may have per type-argument list.
+pub(super) const MAX_CLOSURE_INSTANCES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Closure {
     pub(super) params: Vec<String>,
     pub(super) body: Expr,
@@ -13,6 +19,9 @@ pub(super) struct Closure {
     // Original pool identities survive capture-parameter renaming during specialization.
     pool_accesses: BTreeMap<(String, String), bool>,
     pub(super) suspends: bool,
+    /// Whether the creating code is std. The body resolves bare variants as its author
+    /// wrote it, even when a std callee inlines it.
+    pub(super) std_code: bool,
 }
 
 impl Closure {
@@ -33,6 +42,37 @@ impl Closure {
             inner.visit_captures_mut(f);
         }
     }
+}
+
+impl Closure {
+    /// Depth of the `captured_closures` chain, counting this closure, capped at `limit + 1`.
+    fn nesting_depth(&self, limit: usize) -> usize {
+        if limit == 0 {
+            return 1;
+        }
+        1 + self
+            .captured_closures
+            .values()
+            .map(|c| c.nesting_depth(limit - 1))
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Rejects a binding whose closure nesting shows `callee` re-wrapping a function parameter at
+/// each recursive call, which would otherwise specialize (or inline) without bound.
+pub(super) fn check_closure_growth(
+    callee: &str,
+    bindings: &BTreeMap<String, Closure>,
+) -> Result<(), LowerError> {
+    for (param, closure) in bindings {
+        if closure.nesting_depth(MAX_CLOSURE_NESTING) > MAX_CLOSURE_NESTING {
+            return Err(err(format!(
+                "recursive function `{callee}` wraps its function parameter `{param}` in a new closure at each call; pass `{param}` through unchanged or use a `dyn` spec"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn decl_has_direct_async(decl: &FnDecl) -> bool {
@@ -203,6 +243,7 @@ impl FnLowerer<'_> {
             captured_closures,
             pool_accesses: self.pool_accesses(body, params),
             suspends,
+            std_code: self.std_code,
         }
     }
 
@@ -249,6 +290,7 @@ impl FnLowerer<'_> {
             captured_closures: BTreeMap::new(),
             pool_accesses: BTreeMap::new(),
             suspends: decl_has_direct_async(&tmpl.decl),
+            std_code: self.std_code,
         })
     }
 

@@ -285,6 +285,8 @@ struct FnTemplate {
     proven: bool,
     receiver_type: Option<TypeExpr>,
     channel_library: bool,
+    /// Declared in a std file: its bare variant names never resolve to user enums.
+    std_code: bool,
     /// Root-file `pub fn` or an included test: eligible for external linkage.
     exported: bool,
 }
@@ -312,6 +314,18 @@ impl MonoInstanceKey {
     }
 }
 
+/// A function-value specialization: callee, type arguments and its bound callbacks, with
+/// captures already renamed to `capture.N` so a forwarded callback compares equal.
+type ClosureInstanceKey = (String, Vec<ResolvedTy>, BTreeMap<String, Closure>);
+/// Interned bindings and their tags for one `(callee, type arguments)` pair.
+#[derive(Default)]
+struct ClosureInstances {
+    entries: Vec<(BTreeMap<String, Closure>, usize)>,
+    /// Index into `entries` of each instance requested from within the callee's own
+    /// recursion (direct or mutual); only these count toward `MAX_CLOSURE_INSTANCES`.
+    recursive: Vec<usize>,
+}
+
 struct WorkspaceIndex {
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
@@ -324,15 +338,78 @@ struct WorkspaceIndex {
     /// Bare-name and partial-path resolution, shared with the checker and the verifier.
     names: CallableNames,
     methods: BTreeMap<(String, String), String>,
-    variant_to_enum: BTreeMap<String, String>,
+    /// Every enum that declares each variant name. A bare variant resolves from the expected
+    /// type when several enums share the name; `trout check` reports the rest as E0180.
+    /// Each entry also records whether the enum is declared in a std file.
+    variant_to_enum: BTreeMap<String, Vec<(String, bool)>>,
     mono_queue: VecDeque<MonoInstanceKey>,
     mono_seen: BTreeSet<String>,
+    /// Tags of function-value specializations, interned by structural key so a forwarded
+    /// callback (direct or mutual recursion) reuses its instance instead of minting a new one.
+    closure_instances: BTreeMap<(String, Vec<ResolvedTy>), ClosureInstances>,
+    /// Functions whose specializations led to each closure tag being requested.
+    tag_chains: BTreeMap<usize, BTreeSet<String>>,
+    /// The chain of the instance being lowered, including its own function.
+    lowering_chain: BTreeSet<String>,
     next_closure_tag: usize,
     runtime_fns: BTreeMap<String, MirExternFn>,
     helper_fns: BTreeMap<String, MirFn>,
 }
 
 impl WorkspaceIndex {
+    fn add_variant(&mut self, variant: &str, enum_name: &str, std_enum: bool) {
+        let enums = self.variant_to_enum.entry(variant.to_owned()).or_default();
+        if !enums.iter().any(|(e, _)| e == enum_name) {
+            enums.push((enum_name.to_owned(), std_enum));
+        }
+    }
+
+    /// Whether an enum visible from std (`std_code`) or user code declares `variant`.
+    fn declares_variant(&self, variant: &str, std_code: bool) -> bool {
+        self.variant_to_enum
+            .get(variant)
+            .is_some_and(|es| es.iter().any(|(_, s)| *s || !std_code))
+    }
+
+    /// The enum a bare variant name builds: the expected enum when it declares the variant,
+    /// else the only enum that does. `None` when no enum declares it. Without a deciding
+    /// expected type, std code (`std_code`) sees only built-in and std enums, so a user enum
+    /// never makes std ambiguous. Several candidates with no deciding expected type never
+    /// reach lowering: `trout check` reports them as E0180.
+    fn variant_enum(
+        &self,
+        variant: &str,
+        expected: Option<&ResolvedTy>,
+        std_code: bool,
+    ) -> Result<Option<String>, LowerError> {
+        let builtin = match variant {
+            "Some" | "None" => Some("Option"),
+            "Ok" | "Err" => Some("Result"),
+            _ => None,
+        };
+        let declared = self.variant_to_enum.get(variant).map(Vec::as_slice);
+        let declared = declared.unwrap_or_default();
+        if let Some(ResolvedTy::Enum { name, .. }) = expected
+            && (builtin == Some(name.as_str()) || declared.iter().any(|(e, _)| e == name))
+        {
+            return Ok(Some(name.clone()));
+        }
+        let mut candidates: Vec<&str> = builtin.into_iter().collect();
+        candidates.extend(
+            declared
+                .iter()
+                .filter(|(e, std_enum)| (*std_enum || !std_code) && builtin != Some(e.as_str()))
+                .map(|(e, _)| e.as_str()),
+        );
+        match candidates.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some((*only).to_owned())),
+            _ => Err(err(format!(
+                "ambiguous variant `{variant}` reached MIR; trout check should have reported E0180"
+            ))),
+        }
+    }
+
     fn new(
         files: &[SourceFile],
         proven_symbols: &BTreeMap<String, bool>,
@@ -353,6 +430,9 @@ impl WorkspaceIndex {
             variant_to_enum: BTreeMap::new(),
             mono_queue: VecDeque::new(),
             mono_seen: BTreeSet::new(),
+            closure_instances: BTreeMap::new(),
+            tag_chains: BTreeMap::new(),
+            lowering_chain: BTreeSet::new(),
             next_closure_tag: 0,
             runtime_fns: BTreeMap::new(),
             helper_fns: BTreeMap::new(),
@@ -367,7 +447,7 @@ impl WorkspaceIndex {
                     }
                     TopItemKind::Enum(e) => {
                         for v in &e.variants {
-                            idx.variant_to_enum.insert(v.name.clone(), e.name.clone());
+                            idx.add_variant(&v.name, &e.name, f.std_module.is_some());
                         }
                         idx.enums.insert(e.name.clone(), e.clone());
                     }
@@ -401,7 +481,7 @@ impl WorkspaceIndex {
                                 }
                                 SpecMemberKind::Enum(e) => {
                                     for v in &e.variants {
-                                        idx.variant_to_enum.insert(v.name.clone(), e.name.clone());
+                                        idx.add_variant(&v.name, &e.name, f.std_module.is_some());
                                     }
                                     idx.enums.insert(e.name.clone(), e.clone());
                                 }
@@ -450,6 +530,7 @@ impl WorkspaceIndex {
                                     receiver_type: None,
                                     channel_library: f.bundled_std
                                         && f.std_module.as_deref() == Some("std::channel"),
+                                    std_code: f.std_module.is_some(),
                                     exported: trout_check::is_test_attrs(&item.attrs)
                                         || (f.std_module.is_none() && item.is_pub),
                                 },
@@ -513,6 +594,7 @@ impl WorkspaceIndex {
                                         receiver_type: recv.map(|_| receiver_type.clone()),
                                         channel_library: f.bundled_std
                                             && f.std_module.as_deref() == Some("std::channel"),
+                                        std_code: f.std_module.is_some(),
                                         exported: trout_check::is_test_attrs(&m.attrs)
                                             || (f.std_module.is_none() && m.is_pub),
                                     };
@@ -674,6 +756,45 @@ impl WorkspaceIndex {
                     "struct `{struct_name}` does not implement `spec {spec_name}`"
                 ))
             })
+    }
+
+    /// Returns the tag of the specialization `key` names, allocating one on first sight.
+    /// Instances a callee requests from within its own recursion (it is already in the chain
+    /// of the instance being lowered) are capped at `MAX_CLOSURE_INSTANCES` per type-argument
+    /// list: past that, the recursion is building a new callback at each level. Instances
+    /// requested from ordinary call sites are unlimited.
+    fn closure_tag_for(&mut self, key: ClosureInstanceKey) -> Result<usize, LowerError> {
+        let (fn_name, type_args, bindings) = key;
+        let recursive = self.lowering_chain.contains(&fn_name);
+        let display = self
+            .fns
+            .get(&fn_name)
+            .map_or_else(|| fn_name.clone(), |t| t.decl.sig.name.clone());
+        let instances = self
+            .closure_instances
+            .entry((fn_name, type_args))
+            .or_default();
+        if let Some((_, tag)) = instances.entries.iter().find(|(b, _)| *b == bindings) {
+            return Ok(*tag);
+        }
+        if recursive && instances.recursive.len() >= closures::MAX_CLOSURE_INSTANCES {
+            let previous = instances.recursive.last().map(|&i| &instances.entries[i].0);
+            let param = bindings
+                .iter()
+                .find(|(name, c)| previous.and_then(|p| p.get(*name)) != Some(*c))
+                .map_or("", |(name, _)| name.as_str());
+            return Err(err(format!(
+                "recursive function `{display}` builds a new closure for its function parameter `{param}` at each call; pass `{param}` through unchanged or use a `dyn` spec"
+            )));
+        }
+        let tag = self.next_closure_tag;
+        self.next_closure_tag += 1;
+        if recursive {
+            instances.recursive.push(instances.entries.len());
+        }
+        instances.entries.push((bindings, tag));
+        self.tag_chains.insert(tag, self.lowering_chain.clone());
+        Ok(tag)
     }
 
     fn enqueue_mono(
@@ -1056,6 +1177,14 @@ pub fn lower_general_functions(
         {
             subst.insert(gp.name.clone(), ta.clone());
         }
+        // An instance's chain is its requester's chain plus itself; untagged instances are
+        // shared by every caller, so they start a fresh chain.
+        let mut chain = key
+            .closure_tag
+            .and_then(|tag| index.tag_chains.get(&tag).cloned())
+            .unwrap_or_default();
+        chain.insert(key.fn_name.clone());
+        index.lowering_chain = chain;
         let mfn = lower_single_fn(
             &tmpl,
             &key.export_name(),
@@ -1112,7 +1241,7 @@ impl LoweredVal {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VarBinding {
     mir_name: String,
     ty: ResolvedTy,
@@ -1122,6 +1251,12 @@ struct VarBinding {
 struct FnLowerer<'a> {
     index: &'a mut WorkspaceIndex,
     channel_library: bool,
+    /// Lowering std code: bare variant names resolve only among built-in and std enums.
+    std_code: bool,
+    /// Enum heads (`Option`, `Result`, a user enum) of expected types whose type arguments
+    /// are not yet bound, keyed by the span of the expression that receives them. A bare
+    /// variant there resolves to that enum, as `trout check` does.
+    variant_heads: BTreeMap<(usize, usize), String>,
     capture_context: String,
     subst: BTreeMap<String, ResolvedTy>,
     task: Option<scope::Child>,
@@ -2084,6 +2219,65 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// Lowers `expr` against `formal`. When `formal` could not be resolved yet (an
+    /// `Option[T]` whose `T` is still unbound) but names an enum, a bare variant that `expr`
+    /// evaluates to resolves to that enum.
+    fn lower_with_variant_head(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&ResolvedTy>,
+        formal: &TypeExpr,
+    ) -> Result<LoweredVal, LowerError> {
+        let head = match (&formal.kind, expected) {
+            (TypeKind::Named { path, .. }, None) => {
+                let name = path.last_ident();
+                (matches!(name, "Option" | "Result") || self.index.enums.contains_key(name))
+                    .then(|| name.to_owned())
+            }
+            _ => None,
+        };
+        let Some(head) = head else {
+            return self.lower_expr(expr, expected);
+        };
+        let mut spans = Vec::new();
+        value_spans(expr, &mut spans);
+        let saved: Vec<_> = spans
+            .iter()
+            .map(|k| (*k, self.variant_heads.insert(*k, head.clone())))
+            .collect();
+        let result = self.lower_expr(expr, expected);
+        for (k, old) in saved {
+            match old {
+                Some(v) => self.variant_heads.insert(k, v),
+                None => self.variant_heads.remove(&k),
+            };
+        }
+        result
+    }
+
+    /// The enum a bare `variant` at `expr` builds from an unresolved expected enum head.
+    fn variant_head(
+        &self,
+        expr: &Expr,
+        variant: &str,
+        expected: Option<&ResolvedTy>,
+    ) -> Option<String> {
+        if expected.is_some() {
+            return None;
+        }
+        let head = self.variant_heads.get(&(expr.span.start, expr.span.end))?;
+        let declares = match head.as_str() {
+            "Option" => matches!(variant, "Some" | "None"),
+            "Result" => matches!(variant, "Ok" | "Err"),
+            other => self
+                .index
+                .enums
+                .get(other)
+                .is_some_and(|e| e.variants.iter().any(|v| v.name == variant)),
+        };
+        declares.then(|| head.clone())
+    }
+
     fn lower_expr(
         &mut self,
         expr: &Expr,
@@ -2222,14 +2416,21 @@ impl<'a> FnLowerer<'a> {
                 if let Some(b) = self.vars.get(name).cloned() {
                     return Ok(self.read_var(&b));
                 }
-                if name == "None" {
-                    return self.construct_variant("Option", "None", &[], expected);
+                // `Some`, `Ok` and `Err` take a payload, so bare they name a variant only
+                // when a declared enum has a variant of that name.
+                if let Some(ename) = self.variant_head(expr, name, expected) {
+                    return self.construct_variant(&ename, name, &[], None);
+                }
+                let payload_builtin = matches!(name.as_str(), "Some" | "Ok" | "Err")
+                    && !self.index.declares_variant(name, self.std_code);
+                if name != "PoolFull"
+                    && !payload_builtin
+                    && let Some(ename) = self.index.variant_enum(name, expected, self.std_code)?
+                {
+                    return self.construct_variant(&ename, name, &[], expected);
                 }
                 if name == "PoolFull" {
                     return self.construct_variant("PoolFull", "PoolFull", &[], expected);
-                }
-                if let Some(ename) = self.index.variant_to_enum.get(name).cloned() {
-                    return self.construct_variant(&ename, name, &[], expected);
                 }
                 if let Some((cty, cexpr)) = self.index.consts.get(name).cloned() {
                     let rty = self.index.resolve_type(&cty, &self.subst)?;
@@ -2620,7 +2821,8 @@ impl<'a> FnLowerer<'a> {
                         .ok_or_else(|| err(format!("unknown field `{}` in `{sname}`", field.name)))?
                         .ty;
                     let expected = self.index.resolve_type(formal, &bindings).ok();
-                    let mut value = self.lower_expr(&field.value, expected.as_ref())?;
+                    let mut value =
+                        self.lower_with_variant_head(&field.value, expected.as_ref(), formal)?;
                     if let LoweredVal::StrConst(text) = &value {
                         value = self.materialize_str_const(text)?;
                     }
@@ -3027,7 +3229,16 @@ impl<'a> FnLowerer<'a> {
                 body,
             } => self.lower_scope(pool_expr, scope_var, body, expected),
             ExprKind::Try(inner) => self.lower_try(inner),
-            ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(n) = &callee.kind
+                    && !self.vars.contains_key(n)
+                    && !self.closures.contains_key(n)
+                    && let Some(ename) = self.variant_head(expr, n, expected)
+                {
+                    return self.construct_variant(&ename, n, args, None);
+                }
+                self.lower_call(callee, args, expected)
+            }
             _ => Err(err(format!(
                 "unsupported expression in general MIR lowerer: {:?}",
                 expr.kind
@@ -4428,10 +4639,12 @@ impl<'a> FnLowerer<'a> {
             for (pname, aval) in closure.params.iter().zip(arg_vals) {
                 self.bind_pattern(&Pattern::Ident(pname.clone(), callee.span), aval, None)?;
             }
-            let res = self.lower_expr(&closure.body, expected)?;
+            let saved_std = std::mem::replace(&mut self.std_code, closure.std_code);
+            let res = self.lower_expr(&closure.body, expected);
+            self.std_code = saved_std;
             self.vars = saved_vars;
             self.closures = saved_closures;
-            return Ok(res);
+            return res;
         }
 
         if let ExprKind::Path(p) = &callee.kind
@@ -4967,18 +5180,10 @@ impl<'a> FnLowerer<'a> {
 
         // 2. Enum variant constructors (`Some`, `Ok`, `Err`, `Enum::Variant(...)`, bare `Variant(...)`)
         match &callee.kind {
-            ExprKind::Ident(n) if n == "Some" => {
-                return self.construct_variant("Option", "Some", args, expected);
-            }
-            ExprKind::Ident(n) if n == "Ok" => {
-                return self.construct_variant("Result", "Ok", args, expected);
-            }
-            ExprKind::Ident(n) if n == "Err" => {
-                return self.construct_variant("Result", "Err", args, expected);
-            }
-            ExprKind::Ident(n) if self.index.variant_to_enum.contains_key(n) => {
-                let ename = self.index.variant_to_enum[n].clone();
-                return self.construct_variant(&ename, n, args, expected);
+            ExprKind::Ident(n) => {
+                if let Some(ename) = self.index.variant_enum(n, expected, self.std_code)? {
+                    return self.construct_variant(&ename, n, args, expected);
+                }
             }
             ExprKind::Path(p) if p.segments.len() >= 2 => {
                 let ename = &p.segments[p.segments.len() - 2].name;
@@ -5144,13 +5349,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
         }
-        let closure_tag = if closure_bindings.is_empty() {
-            None
-        } else {
-            let tag = self.index.next_closure_tag;
-            self.index.next_closure_tag += 1;
-            Some(tag)
-        };
+        closures::check_closure_growth(&sig.name, &closure_bindings)?;
 
         let mut mut_scalar_writebacks: Vec<(VarBinding, String)> = Vec::new();
         for (p, a) in params.iter().zip(args) {
@@ -5215,7 +5414,8 @@ impl<'a> FnLowerer<'a> {
                         }
                     } else {
                         let expected = self.index.resolve_type(te, &call_subst).ok();
-                        let mut av = self.lower_expr(&a.expr, expected.as_ref())?;
+                        let mut av =
+                            self.lower_with_variant_head(&a.expr, expected.as_ref(), te)?;
                         if let LoweredVal::StrConst(s) = &av {
                             av = self.materialize_str_const(s)?;
                         }
@@ -5249,7 +5449,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let type_args = sig
+        let type_args: Vec<ResolvedTy> = sig
             .generics
             .iter()
             .filter(|g| !g.is_effect)
@@ -5302,9 +5502,12 @@ impl<'a> FnLowerer<'a> {
                 };
             }
             let library = std::mem::replace(&mut self.channel_library, tmpl.channel_library);
+            let std_code = std::mem::replace(&mut self.std_code, tmpl.std_code);
             let result =
-                self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty)?;
+                self.inline_async(&decl, call_subst, mir_args, closure_bindings, callee_ret_ty);
+            self.std_code = std_code;
             self.channel_library = library;
+            let result = result?;
             self.write_back(mut_scalar_writebacks)?;
             return Ok(result);
         }
@@ -5314,6 +5517,15 @@ impl<'a> FnLowerer<'a> {
             &mut mir_args,
             &mut mut_scalar_writebacks,
         )?;
+        let closure_tag = if closure_bindings.is_empty() {
+            None
+        } else {
+            Some(self.index.closure_tag_for((
+                fn_name.to_owned(),
+                type_args.clone(),
+                closure_bindings.clone(),
+            ))?)
+        };
         let callee_export =
             self.index
                 .enqueue_mono(fn_name.to_owned(), type_args, closure_bindings, closure_tag);
@@ -6158,6 +6370,8 @@ fn synthesize_ffi_wrapper(
         index,
         subst: empty_subst,
         channel_library: false,
+        std_code: false,
+        variant_heads: BTreeMap::new(),
         capture_context: sig.name.clone(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr: None,
@@ -6428,6 +6642,8 @@ fn lower_single_fn(
         index,
         subst: subst.clone(),
         channel_library: tmpl.channel_library,
+        std_code: tmpl.std_code,
+        variant_heads: BTreeMap::new(),
         capture_context: export_name.to_owned(),
         ret_ty: ret_ty.clone(),
         ret_out_ptr,
@@ -6497,5 +6713,37 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
 fn err(msg: impl Into<String>) -> LowerError {
     LowerError {
         message: msg.into(),
+    }
+}
+
+/// Spans of the expressions whose value `expr` evaluates to: itself, and through groups,
+/// block tails, `if` branches and `match` arms.
+fn value_spans(expr: &Expr, out: &mut Vec<(usize, usize)>) {
+    out.push((expr.span.start, expr.span.end));
+    match &expr.kind {
+        ExprKind::Grouped(x) => value_spans(x, out),
+        ExprKind::Block(b) => {
+            if let Some(t) = &b.tail {
+                value_spans(t, out);
+            }
+        }
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            if let Some(t) = &then_branch.tail {
+                value_spans(t, out);
+            }
+            if let Some(e) = else_branch {
+                value_spans(e, out);
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for arm in arms {
+                value_spans(&arm.body, out);
+            }
+        }
+        _ => {}
     }
 }

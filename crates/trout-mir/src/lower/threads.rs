@@ -109,12 +109,16 @@ impl FnLowerer<'_> {
                     "thread workers must take captures explicitly as copied arguments and cannot suspend",
                 ));
             }
-            let tag = self.index.next_closure_tag;
-            self.index.next_closure_tag += 1;
+            let bindings = BTreeMap::from([("work".into(), closure)]);
+            let tag = self.index.closure_tag_for((
+                "std__thread__run_job".into(),
+                type_args.clone(),
+                bindings.clone(),
+            ))?;
             let worker = self.index.enqueue_mono(
                 "std__thread__run_job".into(),
                 type_args,
-                BTreeMap::from([("work".into(), closure)]),
+                bindings,
                 Some(tag),
             );
             jobs.push((worker, ptr_local, words));

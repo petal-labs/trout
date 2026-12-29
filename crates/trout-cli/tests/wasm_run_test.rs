@@ -62,6 +62,37 @@ fn secure_entropy_and_tls_report_target_capabilities() {
 }
 
 #[test]
+fn recursion_forwarding_a_function_reference_runs() {
+    // #209: forwarding `f` unchanged reuses one specialization instead of minting new ones.
+    let target = TargetProfile::WASM32_WASIP1;
+    if !wasm_support::available(target) {
+        return;
+    }
+    let dir = NativeScratch::create().unwrap();
+    let file = dir.join("count.tr");
+    fs::write(
+        &file,
+        r#"fn double(x: i64) -> i64 {
+    x * 2
+}
+
+fn count(n: i64, f: fn(i64) -> i64) -> i64 {
+    if n <= 0 {
+        return 0
+    }
+    f(n) + count(n - 1, f)
+}
+
+fn main() ! IO {
+    println(count(10, double))
+}
+"#,
+    )
+    .unwrap();
+    assert_stdout(target, &file, "110\n", 0);
+}
+
+#[test]
 fn node_runner_handles_structs_slices_fixed_pools_and_exit_status() {
     let target = TargetProfile::WASM32_UNKNOWN;
     if !wasm_support::available(target) {

@@ -1,0 +1,11 @@
+use std::option
+
+enum Slot {
+    None,
+    Empty,
+}
+
+fn main() -> i64 ! IO {
+    println(option::unwrap_or(None, 3))
+    0
+}

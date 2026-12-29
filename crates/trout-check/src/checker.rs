@@ -12,7 +12,7 @@ use crate::layout::{
 use crate::manifest::TroutManifest;
 use crate::pkg::{PackagePolicy, display_pkg_symbol};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use trout_syntax::ast::*;
 use trout_syntax::span::Span;
 use trout_syntax::visit;
@@ -1354,6 +1354,9 @@ struct CallIndex<'a> {
     consts: BTreeMap<String, ValueType>,
     structs: BTreeMap<String, &'a StructDecl>,
     enums: BTreeMap<String, &'a EnumDecl>,
+    /// Every enum that declares each variant name, in declaration order, and whether that
+    /// enum is declared in a std file.
+    variants: BTreeMap<String, Vec<(String, bool)>>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
     names: crate::callable_keys::CallableNames,
@@ -1362,7 +1365,11 @@ struct CallIndex<'a> {
 impl<'a> CallIndex<'a> {
     fn new(files: &'a [SourceFile]) -> Self {
         let mut index = Self::default();
-        for item in files.iter().flat_map(|f| &f.items) {
+        for (f, item) in files
+            .iter()
+            .flat_map(|f| f.items.iter().map(move |i| (f, i)))
+        {
+            let std_file = f.std_module.is_some();
             match &item.kind {
                 TopItemKind::Const(c) => {
                     if let Some(ty) = ValueType::from_ast(&c.ty, &BTreeMap::new()) {
@@ -1373,6 +1380,7 @@ impl<'a> CallIndex<'a> {
                     index.structs.insert(s.name.clone(), s);
                 }
                 TopItemKind::Enum(e) => {
+                    index.add_variants(e, std_file);
                     index.enums.insert(e.name.clone(), e);
                 }
                 TopItemKind::Impl(i) => {
@@ -1407,8 +1415,12 @@ impl<'a> CallIndex<'a> {
                 TopItemKind::Spec(s) => {
                     index.specs.insert(s.path.last_ident(), s);
                     for m in &s.members {
-                        if let SpecMemberKind::Struct(s) = &m.kind {
-                            index.structs.insert(s.name.clone(), s);
+                        match &m.kind {
+                            SpecMemberKind::Struct(s) => {
+                                index.structs.insert(s.name.clone(), s);
+                            }
+                            SpecMemberKind::Enum(e) => index.add_variants(e, std_file),
+                            _ => {}
                         }
                     }
                 }
@@ -1432,6 +1444,79 @@ impl<'a> CallIndex<'a> {
             }
         }
         index
+    }
+
+    fn add_variants(&mut self, e: &EnumDecl, std_file: bool) {
+        for v in &e.variants {
+            let enums = self.variants.entry(v.name.clone()).or_default();
+            if !enums.iter().any(|(n, _)| n == &e.name) {
+                enums.push((e.name.clone(), std_file));
+            }
+        }
+    }
+
+    /// The enums a bare variant name can build: the built-in `Option` or `Result` for
+    /// `Some`, `None`, `Ok` and `Err`, then every other declared enum with the variant. An
+    /// enum declared under the built-in's own name is that one candidate, not a second one.
+    /// In std code (`std_code`) user enums are not candidates, so a user enum never makes
+    /// std ambiguous.
+    fn variant_candidates(&self, variant: &str, std_code: bool) -> Vec<String> {
+        let builtin = match variant {
+            "Some" | "None" => Some("Option"),
+            "Ok" | "Err" => Some("Result"),
+            _ => None,
+        };
+        builtin
+            .map(str::to_owned)
+            .into_iter()
+            .chain(
+                self.variants
+                    .get(variant)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(e, std_enum)| (*std_enum || !std_code) && builtin != Some(e.as_str()))
+                    .map(|(e, _)| e.clone()),
+            )
+            .collect()
+    }
+
+    /// The payload types of `enum_name::variant`, instantiated from `outer` when it names
+    /// that enum.
+    fn variant_fields(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        outer: Option<&ValueType>,
+    ) -> Vec<Option<ValueType>> {
+        let outer = outer.filter(|t| t.name == enum_name);
+        match (enum_name, variant) {
+            ("Option", "Some") | ("Result", "Ok") => {
+                vec![outer.and_then(|t| t.args.first()).cloned()]
+            }
+            ("Result", "Err") => vec![outer.and_then(|t| t.args.get(1)).cloned()],
+            _ => {
+                let Some(decl) = self.enums.get(enum_name) else {
+                    return Vec::new();
+                };
+                let Some(v) = decl.variants.iter().find(|v| v.name == variant) else {
+                    return Vec::new();
+                };
+                let bindings = outer
+                    .map(|t| {
+                        decl.generics
+                            .iter()
+                            .filter(|g| !g.is_effect)
+                            .zip(&t.args)
+                            .map(|(g, a)| (g.name.clone(), a.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                v.fields
+                    .iter()
+                    .map(|f| ValueType::from_ast(f, &bindings))
+                    .collect()
+            }
+        }
     }
 
     fn implements(&self, ty: &str, bound: &str) -> bool {
@@ -1478,11 +1563,218 @@ struct CallChecker<'a> {
     // Even a local with an unknown type shadows a static namespace.
     locals: BTreeMap<String, Option<ValueType>>,
     types: HashMap<Span, ValueType>,
+    // Calls whose resolved callee declares no return type, so they evaluate to unit.
+    unit_calls: HashSet<Span>,
+    /// Checking a function declared in a std file.
+    std_code: bool,
+    /// The declared return type that `return` values and the body's tail are expected to have.
+    ret: Option<ValueType>,
+    /// Bare variant names that several enums declare and no expected type has settled yet.
+    pending_variants: Vec<PendingVariant>,
     resolved_calls: &'a mut ResolvedCalls,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
 }
 
+/// A bare use of a variant name that more than one enum declares.
+struct PendingVariant {
+    span: Span,
+    name: String,
+    candidates: Vec<String>,
+}
+
 impl CallChecker<'_> {
+    /// Holds a bare variant use that several enums declare until an expected type settles it.
+    fn note_bare_variant(&mut self, span: Span, name: &str) {
+        let candidates = self.index.variant_candidates(name, self.std_code);
+        if candidates.len() > 1 {
+            self.pending_variants.push(PendingVariant {
+                span,
+                name: name.to_owned(),
+                candidates,
+            });
+        }
+    }
+
+    /// Settles the pending variant at `span` when `ty` names one of its candidate enums.
+    fn settle_variant(&mut self, span: Span, ty: &ValueType) {
+        self.pending_variants
+            .retain(|p| p.span != span || !p.candidates.contains(&ty.name));
+    }
+
+    /// The enum and variant a constructor call builds: the qualifier of `Enum::Variant(..)`,
+    /// else the expected enum of a pending bare name, else the only enum that declares it.
+    fn variant_target(
+        &self,
+        span: Span,
+        callee: &Expr,
+        expected: Option<&ValueType>,
+    ) -> Option<(String, String)> {
+        match &callee.kind {
+            ExprKind::Ident(n) => {
+                if let Some(p) = self.pending_variants.iter().find(|p| p.span == span) {
+                    let ty = expected.filter(|t| p.candidates.contains(&t.name))?;
+                    return Some((ty.name.clone(), n.clone()));
+                }
+                match self.index.variant_candidates(n, self.std_code).as_slice() {
+                    [only] => Some((only.clone(), n.clone())),
+                    _ => None,
+                }
+            }
+            ExprKind::Path(p) if p.segments.len() >= 2 => {
+                let enum_name = &p.segments[p.segments.len() - 2].name;
+                let known = matches!(enum_name.as_str(), "Option" | "Result")
+                    || self.index.enums.contains_key(enum_name);
+                known.then(|| (enum_name.clone(), p.last_ident().to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Passes the expected type of `e` down to the bare variants it evaluates to, the way
+    /// lowering does: through blocks, `if` and `match` arms, and variant payloads.
+    fn expect(&mut self, e: &Expr, ty: &ValueType) {
+        match &e.kind {
+            ExprKind::Grouped(x) => self.expect(x, ty),
+            ExprKind::Block(b) => self.expect_tail(b, ty),
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.expect_tail(then_branch, ty);
+                if let Some(other) = else_branch {
+                    self.expect(other, ty);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.expect(&arm.body, ty);
+                }
+            }
+            ExprKind::Ident(_) => self.settle_variant(e.span, ty),
+            ExprKind::StructLit { path, fields } => self.expect_fields(path, fields, Some(ty)),
+            ExprKind::Call { callee, args } => {
+                if let Some((enum_name, variant)) = self.variant_target(e.span, callee, Some(ty)) {
+                    self.settle_variant(e.span, ty);
+                    self.expect_payload(&enum_name, &variant, args, Some(ty));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Expected types of struct literal fields. The struct's type parameters bind from
+    /// `outer` when it names the struct, then from earlier fields whose types are known.
+    fn expect_fields(&mut self, path: &Path, fields: &[StructLitField], outer: Option<&ValueType>) {
+        let Some(decl) = self.index.structs.get(path.last_ident()) else {
+            return;
+        };
+        let mut bindings: BTreeMap<String, ValueType> = outer
+            .filter(|t| t.name == decl.name)
+            .map(|t| {
+                decl.generics
+                    .iter()
+                    .filter(|g| !g.is_effect)
+                    .zip(&t.args)
+                    .map(|(g, a)| (g.name.clone(), a.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Lowering binds in source order, so a field sees only earlier fields' types.
+        for field in fields {
+            let Some(formal) = decl.fields.iter().find(|f| f.name == field.name) else {
+                continue;
+            };
+            if let Some(ty) = ValueType::from_ast(&formal.ty, &bindings) {
+                self.expect(&field.value, &ty);
+            }
+            if let Some(actual) = self.types.get(&field.value.span) {
+                let mut inferred = bindings.clone();
+                if infer_type_arguments(
+                    &formal.ty,
+                    actual,
+                    &decl.generics,
+                    &mut inferred,
+                    ValueType::children,
+                )
+                .is_ok()
+                {
+                    bindings = inferred;
+                }
+            }
+        }
+    }
+
+    fn expect_tail(&mut self, b: &Block, ty: &ValueType) {
+        if let Some(tail) = &b.tail {
+            self.expect(tail, ty);
+        }
+    }
+
+    fn expect_payload(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        args: &[CallArg],
+        outer: Option<&ValueType>,
+    ) {
+        let fields = self.index.variant_fields(enum_name, variant, outer);
+        for (field, arg) in fields.iter().zip(args) {
+            if let Some(ty) = field {
+                self.expect(&arg.expr, ty);
+            }
+        }
+    }
+
+    /// Expected types of call arguments, from the parameters with the bindings known so far.
+    fn expect_args(
+        &mut self,
+        params: &[Param],
+        args: &[CallArg],
+        bindings: &BTreeMap<String, ValueType>,
+    ) {
+        for (param, arg) in params.iter().zip(args) {
+            if let Param::Named {
+                ty: ParamType::Type(formal),
+                ..
+            } = param
+                && let Some(ty) = ValueType::from_ast(formal, bindings)
+            {
+                self.expect(&arg.expr, &ty);
+            }
+        }
+    }
+
+    /// Reports every bare variant use that no expected type settled (`E0180`).
+    fn report_ambiguous_variants(&mut self) {
+        for p in std::mem::take(&mut self.pending_variants) {
+            let enums = p
+                .candidates
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>();
+            let (last, rest) = enums.split_last().expect("two or more candidates");
+            let quantifier = if rest.len() == 1 { "both" } else { "all" };
+            let qualified = p
+                .candidates
+                .iter()
+                .map(|c| format!("`{c}::{}`", p.name))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            self.diagnostics.push(CheckDiagnostic {
+                code: "E0180",
+                severity: "error",
+                symbol: self.symbol.into(),
+                span: p.span,
+                message: format!(
+                    "variant `{}` is ambiguous: {} and {last} {quantifier} declare it, and no expected type chooses one; write {qualified}",
+                    p.name,
+                    rest.join(", "),
+                ),
+            });
+        }
+    }
+
     fn bind(&mut self, pat: &Pattern, ty: Option<&ValueType>) {
         match pat {
             Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
@@ -1504,6 +1796,47 @@ impl CallChecker<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// True when `e` is known to evaluate to unit: a loop, `()`, a call whose callee declares
+    /// no return type, a block that ends without a tail, an `if` without `else`, a `match` or
+    /// `if`/`else` with a unit arm, or an expression whose inferred type is the empty tuple.
+    fn is_unit_expr(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::While { .. } | ExprKind::For { .. } => true,
+            ExprKind::Tuple(items) => items.is_empty(),
+            ExprKind::Grouped(x) => self.is_unit_expr(x),
+            ExprKind::Block(b) => self.is_unit_block(b),
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => match else_branch {
+                None => true,
+                Some(other) => self.is_unit_block(then_branch) || self.is_unit_expr(other),
+            },
+            ExprKind::Match { arms, .. } => arms.iter().any(|a| self.is_unit_expr(&a.body)),
+            ExprKind::Call { .. } if self.unit_calls.contains(&e.span) => true,
+            _ => self
+                .types
+                .get(&e.span)
+                .is_some_and(|t| t.name == "()" && t.args.is_empty()),
+        }
+    }
+
+    /// A block is unit when its tail is, or when it has no tail and does not end by leaving
+    /// the enclosing code.
+    fn is_unit_block(&self, b: &Block) -> bool {
+        match &b.tail {
+            Some(tail) => self.is_unit_expr(tail),
+            None => !matches!(
+                b.stmts.last().map(|s| &s.kind),
+                Some(StmtKind::Expr(Expr {
+                    kind: ExprKind::Return(_) | ExprKind::Break | ExprKind::Continue,
+                    ..
+                }))
+            ),
         }
     }
 
@@ -1712,9 +2045,10 @@ impl CallChecker<'_> {
             _ => (callee, &[][..]),
         };
         let receiver = match &target.kind {
-            ExprKind::Field { target, .. } => self.types.get(&target.span),
+            ExprKind::Field { target, .. } => self.types.get(&target.span).cloned(),
             _ => None,
         };
+        let receiver = receiver.as_ref();
         let name = match &target.kind {
             ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
             ExprKind::Path(p) => {
@@ -1759,8 +2093,12 @@ impl CallChecker<'_> {
                                 ));
                             }
                         }
+                        let returns_unit = sig.ret_type.is_none();
                         self.resolved_calls
                             .insert((self.file_idx, call_span), resolved);
+                        if returns_unit {
+                            self.unit_calls.insert(call_span);
+                        }
                         return Ok(result);
                     }
                     if is_integer_type_name(&r.name)
@@ -1926,6 +2264,7 @@ impl CallChecker<'_> {
                     }
                 }
             }
+            self.expect_args(params, args, &bindings);
             // Expose the implicit receiver to the ordinary MVS, pool and effect checks.
             if let Some(Param::Receiver { mode, .. }) = decl.sig.params.first()
                 && let ExprKind::Field { target: recv, .. } =
@@ -1940,12 +2279,18 @@ impl CallChecker<'_> {
                     },
                 );
             }
+        } else {
+            let params = &decl.sig.params[usize::from(receiver.is_some())..];
+            self.expect_args(params, args, &bindings);
         }
         let result = decl
             .sig
             .ret_type
             .as_ref()
             .and_then(|t| ValueType::from_ast(t, &bindings));
+        if decl.sig.ret_type.is_none() {
+            self.unit_calls.insert(call_span);
+        }
         let mut resolved = ResolvedCall {
             method: receiver.map(|_| ResolvedMethod {
                 signature: decl.sig.clone(),
@@ -2034,6 +2379,32 @@ fn is_integer_type_name(name: &str) -> bool {
     )
 }
 
+/// Source text of the arithmetic and bitwise operators that cannot take a unit operand.
+fn arithmetic_or_bitwise_symbol(op: BinOp) -> Option<&'static str> {
+    Some(match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::AddWrap => "+%",
+        BinOp::SubWrap => "-%",
+        BinOp::MulWrap => "*%",
+        BinOp::AddSat => "+|",
+        BinOp::SubSat => "-|",
+        BinOp::MulSat => "*|",
+        BinOp::AddChk => "+?",
+        BinOp::SubChk => "-?",
+        BinOp::MulChk => "*?",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        _ => return None,
+    })
+}
+
 fn is_known_non_integer_type(name: &str, structs: &BTreeMap<String, &StructDecl>) -> bool {
     !is_integer_type_name(name)
         && (matches!(
@@ -2109,10 +2480,45 @@ impl visit::VisitMut for CallChecker<'_> {
             for p in params {
                 self.locals.insert(p.clone(), None);
             }
+            let outer_ret = self.ret.take();
             self.expr(body);
+            self.ret = outer_ret;
             self.locals = outer;
         } else {
             visit::walk_expr_mut(e, self);
+        }
+        match &e.kind {
+            ExprKind::Unary {
+                op: op @ (UnaryOp::Neg | UnaryOp::BitNot),
+                expr: inner,
+            } if self.is_unit_expr(inner) => {
+                let sym = if matches!(op, UnaryOp::Neg) { "-" } else { "~" };
+                self.diagnostics.push(CheckDiagnostic {
+                    code: "E0181",
+                    severity: "error",
+                    symbol: self.symbol.into(),
+                    span: e.span,
+                    message: format!("operator `{sym}` has a unit operand; unit has no value"),
+                });
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                if let Some(sym) = arithmetic_or_bitwise_symbol(*op) {
+                    let lhs_unit = self.is_unit_expr(lhs);
+                    if lhs_unit || self.is_unit_expr(rhs) {
+                        let side = if lhs_unit { "left" } else { "right" };
+                        self.diagnostics.push(CheckDiagnostic {
+                            code: "E0181",
+                            severity: "error",
+                            symbol: self.symbol.into(),
+                            span: e.span,
+                            message: format!(
+                                "operator `{sym}` has a unit operand (the {side} operand is unit); unit has no value"
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
         match &e.kind {
             ExprKind::Unary {
@@ -2197,6 +2603,33 @@ impl visit::VisitMut for CallChecker<'_> {
         if let Some(ty) = ty {
             self.types.insert(e.span, ty);
         }
+        match &e.kind {
+            ExprKind::Ident(n) if !self.locals.contains_key(n) => self.note_bare_variant(e.span, n),
+            ExprKind::Call { callee, args } => {
+                // The callee name was noted as an expression of its own; the call is the use.
+                self.pending_variants.retain(|p| p.span != callee.span);
+                if let ExprKind::Ident(n) = &callee.kind
+                    && !self.locals.contains_key(n)
+                {
+                    self.note_bare_variant(e.span, n);
+                }
+                if let Some((enum_name, variant)) = self.variant_target(e.span, callee, None) {
+                    self.expect_payload(&enum_name, &variant, args, None);
+                }
+            }
+            ExprKind::Return(Some(value)) => {
+                if let Some(ret) = self.ret.clone() {
+                    self.expect(value, &ret);
+                }
+            }
+            ExprKind::StructLit { path, fields } => self.expect_fields(path, fields, None),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                if let Some(ty) = self.types.get(&lhs.span).cloned() {
+                    self.expect(rhs, &ty);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn block(&mut self, block: &mut Block) {
@@ -2207,27 +2640,101 @@ impl visit::VisitMut for CallChecker<'_> {
                     pattern, ty, value, ..
                 } => {
                     self.expr(value);
-                    let ty = ty
+                    let annotated = ty
                         .as_ref()
-                        .and_then(|t| ValueType::from_ast(t, &BTreeMap::new()))
-                        .or_else(|| self.types.get(&value.span).cloned());
+                        .and_then(|t| ValueType::from_ast(t, &BTreeMap::new()));
+                    if let Some(t) = &annotated {
+                        self.expect(value, t);
+                    }
+                    let ty = annotated.or_else(|| self.types.get(&value.span).cloned());
                     self.bind(pattern, ty.as_ref());
                 }
                 StmtKind::Assign { target, value, .. } => {
                     self.expr(target);
                     self.expr(value);
+                    if let Some(t) = self.types.get(&target.span).cloned() {
+                        self.expect(value, &t);
+                    }
                 }
                 StmtKind::Pool { name, value } => {
                     self.expr(value);
                     self.locals.insert(name.clone(), None);
                 }
-                StmtKind::Expr(value) => self.expr(value),
+                StmtKind::Expr(value) => {
+                    self.expr(value);
+                    if let ExprKind::Unary {
+                        op: UnaryOp::Neg,
+                        expr,
+                    } = &value.kind
+                    {
+                        let what = if is_pure_value(expr) {
+                            "this negation has no effect"
+                        } else {
+                            "the value of this negation is discarded"
+                        };
+                        self.diagnostics.push(CheckDiagnostic {
+                            code: "E0182",
+                            severity: "error",
+                            symbol: self.symbol.into(),
+                            span: value.span,
+                            message: format!("{what}; if it was meant to continue the previous line as a subtraction, put the `-` on that line"),
+                        });
+                    }
+                }
             }
         }
         if let Some(tail) = &mut block.tail {
+            // `a` then `- b` on the next line, ending a block, parses as a discarded `a`
+            // and a `-b` result: almost always a subtraction split across lines.
+            if matches!(
+                tail.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    ..
+                }
+            ) && let Some(Stmt {
+                kind: StmtKind::Expr(prev),
+                ..
+            }) = block.stmts.last()
+                && is_pure_value(prev)
+            {
+                self.diagnostics.push(CheckDiagnostic {
+                    code: "E0182",
+                    severity: "error",
+                    symbol: self.symbol.into(),
+                    span: tail.span,
+                    message: "this negation starts a new expression, so the value of the previous line is discarded; if it was meant to continue the previous line as a subtraction, put the `-` on that line".into(),
+                });
+            }
             self.expr(tail);
         }
         self.locals = outer;
+    }
+}
+
+/// Whether evaluating `e` only computes a value: identifiers, literals, field accesses, and
+/// arithmetic or comparisons of those. Calls, method calls, `await`, control flow and
+/// assignments (blocks with a non-expression statement) are not pure values.
+fn is_pure_value(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::StringLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Path(_)
+        | ExprKind::SelfRef => true,
+        ExprKind::Grouped(inner) | ExprKind::Unary { expr: inner, .. } => is_pure_value(inner),
+        ExprKind::Cast { expr, .. } => is_pure_value(expr),
+        ExprKind::Field { target, .. } => is_pure_value(target),
+        ExprKind::Binary { lhs, rhs, .. } => is_pure_value(lhs) && is_pure_value(rhs),
+        ExprKind::Block(b) => {
+            b.stmts
+                .iter()
+                .all(|st| matches!(&st.kind, StmtKind::Expr(v) if is_pure_value(v)))
+                && b.tail.as_deref().is_none_or(is_pure_value)
+        }
+        _ => false,
     }
 }
 
@@ -2262,6 +2769,18 @@ fn resolve_calls<'a>(
                 locals.insert(name.clone(), None);
             }
         }
+        let ret = f
+            .sig
+            .ret_type
+            .as_ref()
+            .and_then(|t| match (&t.kind, receiver) {
+                (TypeKind::Named { path, args, .. }, Some(recv))
+                    if args.is_empty() && path.last_ident() == "Self" =>
+                {
+                    ValueType::from_ast(recv, &BTreeMap::new())
+                }
+                _ => ValueType::from_ast(t, &BTreeMap::new()),
+            });
         let mut checker = CallChecker {
             generics: &f.sig.generics,
             thread_library: files[file_idx].bundled_std
@@ -2271,6 +2790,10 @@ fn resolve_calls<'a>(
             symbol: &f.sig.name,
             locals,
             types: Default::default(),
+            unit_calls: Default::default(),
+            std_code: files[file_idx].std_module.is_some(),
+            ret,
+            pending_variants: Vec::new(),
             resolved_calls: &mut resolved_calls,
             diagnostics,
         };
@@ -2278,6 +2801,10 @@ fn resolve_calls<'a>(
             checker.expr(&mut c.expr);
         }
         checker.block(&mut f.body);
+        if let (Some(ret), Some(tail)) = (checker.ret.clone(), &f.body.tail) {
+            checker.expect(tail, &ret);
+        }
+        checker.report_ambiguous_variants();
     };
     for (file_idx, file) in checked.iter_mut().enumerate() {
         for item in &mut file.items {

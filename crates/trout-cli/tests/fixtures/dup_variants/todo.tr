@@ -1,0 +1,12 @@
+use view
+
+pub enum TodoMsg {
+    Add,
+    Toggle(i64),
+}
+
+pub fn todo_count() -> i64 {
+    let mut v = view::new_view[TodoMsg]()
+    let _ = v.button(Toggle(1))
+    v.button(Add)
+}

@@ -1,0 +1,4 @@
+pub enum TodoMsg {
+    Add,
+    Toggle(i64),
+}

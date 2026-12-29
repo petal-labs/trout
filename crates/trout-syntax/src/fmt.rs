@@ -498,8 +498,16 @@ impl Formatter {
     fn fmt_block(&mut self, blk: &Block) {
         self.out.push_str("{\n");
         self.indent += 1;
-        for st in &blk.stmts {
+        let keep_semi = blk.tail.is_none();
+        for (i, st) in blk.stmts.iter().enumerate() {
             self.fmt_stmt(st);
+            // A final expression statement without a tail needs its `;`, or
+            // re-parsing would turn it into the block's value.
+            if keep_semi && i + 1 == blk.stmts.len() && matches!(st.kind, StmtKind::Expr(_)) {
+                debug_assert!(self.out.ends_with('\n'));
+                self.out.pop();
+                self.out.push_str(";\n");
+            }
         }
         if let Some(tail) = &blk.tail {
             self.write_indent();

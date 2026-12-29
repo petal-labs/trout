@@ -1,0 +1,52 @@
+enum Shape {
+    Circle(i64),
+    Square(i64),
+    Empty,
+}
+
+struct Holder {
+    shape: Shape,
+}
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Circle(r) => r * r * 3,
+        Square(w) => w * w,
+        Empty => 0,
+    }
+}
+
+fn maybe(n: i64) -> Option[i64] {
+    if n > 0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn checked(n: i64) -> Result[i64, i64] {
+    if n > 0 {
+        return Ok(n)
+    }
+    Err(0 - n)
+}
+
+fn fallback() -> Shape {
+    Empty
+}
+
+fn main() -> i64 {
+    let a = Circle(2)
+    let b: Shape = Square(3)
+    let e = Empty
+    let h = Holder { shape: Shape::Square(1) }
+    let m = match maybe(4) {
+        Some(x) => x,
+        None => 0,
+    }
+    let c = match checked(5) {
+        Ok(x) => x,
+        Err(x) => x,
+    }
+    area(a) + area(b) + area(e) + area(h.shape) + area(fallback()) + m + c
+}

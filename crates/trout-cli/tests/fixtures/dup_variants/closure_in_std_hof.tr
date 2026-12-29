@@ -1,0 +1,52 @@
+use std::result
+use std::option
+use std::slice
+use std::thread
+
+enum Shade {
+    Dark,
+    Light(i64),
+}
+
+fn code(s: Shade) -> i64 {
+    match s {
+        Shade::Dark => 1,
+        Shade::Light(n) => n,
+    }
+}
+
+fn main() -> i64 ! IO, Thread {
+    let r: Result[i64, i64] = Ok(5)
+    match result::map[i64, i64, i64](r, |x| {
+        let s = Dark
+        let t = Light(x)
+        code(s) + code(t)
+    }) {
+        Ok(v) => println(v),
+        Err(_) => println(0),
+    }
+    let o: Option[i64] = Some(7)
+    match option::map[i64, i64](o, |x| {
+        let s = Dark
+        code(s) + x
+    }) {
+        Some(v) => println(v),
+        None => println(0),
+    }
+    let xs = [1, 2, 3]
+    println(slice::fold[i64, i64](xs, 0, |acc, x| {
+        let s = Dark
+        acc + x * code(s)
+    }))
+    match thread::scope(|x| {
+        let s = Dark
+        code(s) + x
+    }, 10, |x| {
+        let t = Light(x)
+        code(t)
+    }, 20) {
+        Ok((a, b)) => println(a + b),
+        Err(_) => println(0),
+    }
+    0
+}
