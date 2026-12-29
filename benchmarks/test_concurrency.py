@@ -104,8 +104,8 @@ class ToolchainDiscoveryTests(unittest.TestCase):
     def test_discover_prefers_newer_mtime_between_release_and_debug(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_repo = Path(tmp)
-            rel = fake_repo / "target/release/trout"
-            dbg = fake_repo / "target/debug/trout"
+            rel = fake_repo / "target/release" / bench_run.executable("trout")
+            dbg = fake_repo / "target/debug" / bench_run.executable("trout")
             rel.parent.mkdir(parents=True)
             dbg.parent.mkdir(parents=True)
             rel.write_text("old-release")
@@ -128,7 +128,7 @@ class ToolchainDiscoveryTests(unittest.TestCase):
             src = fake_repo / "crates/trout-runtime/src/lib.rs"
             src.parent.mkdir(parents=True)
             src.write_text("// src")
-            art = fake_repo / "target/release/trout"
+            art = fake_repo / "target/release" / bench_run.executable("trout")
             art.parent.mkdir(parents=True)
             art.write_text("bin")
             os.utime(art, (1_700_000_000, 1_700_000_000))

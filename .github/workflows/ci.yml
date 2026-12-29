@@ -122,7 +122,7 @@ jobs:
       - name: Concurrency benchmark fixture tests and deterministic smoke correctness
         run: |
           target/debug/trout fmt --check benchmarks/concurrency/*.tr
-          TROUT_BIN="$PWD/target/debug/trout" python3 -m unittest -v benchmarks/test_concurrency.py
+          TROUT_BIN="$PWD/target/debug/trout" python3 -m unittest -v benchmarks/test_concurrency.py benchmarks/test_measurement.py
 
       - name: Verify transitive spec lock against the approved base
         env:

@@ -20,13 +20,13 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from contextlib import ExitStack
 import datetime
 import json
 import math
 import os
 import platform
 import random
-import resource
 import shutil
 import socket
 import ssl
@@ -180,15 +180,19 @@ def cpu_model() -> str:
 
 
 def host_info() -> dict[str, Any]:
-    soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
+    soft_fd = hard_fd = None
+    if sys.platform != "win32":
+        import resource
+
+        soft_fd, hard_fd = resource.getrlimit(resource.RLIMIT_NOFILE)
     return {
         "os": platform.system(),
         "os_release": platform.release(),
         "arch": platform.machine(),
         "cpu_model": cpu_model(),
         "cpu_count": os.cpu_count() or 1,
-        "rlimit_nofile_soft": int(soft_fd),
-        "rlimit_nofile_hard": int(hard_fd),
+        "rlimit_nofile_soft": soft_fd,
+        "rlimit_nofile_hard": hard_fd,
     }
 
 
@@ -206,6 +210,8 @@ def resolve_toolchain(
     trout_bin = trout_bin.resolve()
     trout_rt = trout_rt_arg or bench_run.discover_trout_rt_archive(repo)
     if trout_rt is not None:
+        if not trout_rt.is_file():
+            raise SystemExit(f"error: runtime archive not found: {trout_rt}")
         trout_rt = trout_rt.resolve()
 
     trout_stale, newest_src = bench_run.check_artifact_staleness(trout_bin, repo)
@@ -230,14 +236,18 @@ def resolve_toolchain(
             raise SystemExit(f"error: stale toolchain: {msg}")
         print(f"warning: {msg}; rebuild or pass --trout-rt", file=sys.stderr)
 
-    clang_bin = os.environ.get("TROUT_CC") or shutil.which("clang") or "clang"
+    clang_bin = bench_run.clang_driver()
     try:
         clang_ver = subprocess.check_output([clang_bin, "--version"], text=True).splitlines()[0]
     except Exception:
         clang_ver = "unknown"
-    lld = shutil.which("ld.lld") or shutil.which("lld") or "system-default"
+    provenance = {}
+    if sys.platform == "win32":
+        lld = bench_run.windows_host.linker()
+        provenance["windows"] = bench_run.windows_host.provenance(bench_run.sha256_file)
+    else:
+        lld = shutil.which("ld.lld") or shutil.which("lld") or "system-default"
     trout_ver = subprocess.check_output([str(trout_bin), "--version"], text=True).strip()
-    rss_source = "launcher" if bench_run.ensure_launcher() is not None else "python-wait4"
 
     return {
         "trout_bin": str(trout_bin),
@@ -253,7 +263,8 @@ def resolve_toolchain(
         "clang_bin": clang_bin,
         "clang_version": clang_ver,
         "linker": lld,
-        "rss_source": rss_source,
+        "rss_source": bench_run.rss_source(),
+        **provenance,
     }
 
 
@@ -449,8 +460,20 @@ def validate_telemetry_snapshot(tel: dict[str, Any], *, expected_domain: str = "
 # Building & Running Trout Workloads
 # ---------------------------------------------------------------------------
 
+PROFILE_FLAGS = {
+    "dev": ["--backend", "cranelift"],
+    "release": ["--release"],
+    "thin": ["--release", "--lto=thin"],
+}
+
+
+def trout_command(toolchain: dict, profile: str, action: str) -> list[str]:
+    return [toolchain["trout_bin"], action, *PROFILE_FLAGS[profile],
+            *bench_run.native_flags(toolchain.get("trout_rt_archive"))]
+
+
 def build_trout_binary(
-    trout_bin: Path,
+    toolchain: dict,
     src: Path,
     out_bin: Path,
     profile: str,
@@ -461,11 +484,7 @@ def build_trout_binary(
     cache_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["TROUT_CACHE_DIR"] = str(cache_dir)
-    cmd = [str(trout_bin), "build", "--bin"]
-    if profile == "release":
-        cmd.append("--release")
-    else:
-        cmd.extend(["--backend", "cranelift"])
+    cmd = [*trout_command(toolchain, profile, "build"), "--bin"]
     cmd.extend(["-o", str(out_bin), str(src)])
 
     cold_s = bench_run.build_cmd(cmd, cwd=REPO, env=env)
@@ -479,7 +498,7 @@ def build_trout_binary(
 
 
 def run_sim_test_check(
-    trout_bin: Path,
+    toolchain: dict,
     src: Path,
     profile: str,
     seed: int,
@@ -488,11 +507,7 @@ def run_sim_test_check(
 ) -> dict[str, Any]:
     env = os.environ.copy()
     env["TROUT_CACHE_DIR"] = str(cache_dir)
-    cmd = [str(trout_bin), "test", "--json", "--seed", str(seed)]
-    if profile == "release":
-        cmd.append("--release")
-    else:
-        cmd.extend(["--backend", "cranelift"])
+    cmd = [*trout_command(toolchain, profile, "test"), "--json", "--seed", str(seed)]
     cmd.append(str(src))
 
     tel_snap = None
@@ -652,6 +667,14 @@ def _http_client_once(
         return False, (time.perf_counter() - t0) * 1e6
 
 
+def stop_server(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        # On Windows killing the launcher closes its job and terminates the
+        # whole process tree, including a server with malformed startup output.
+        proc.kill()
+        proc.communicate()
+
+
 def run_loopback_server_trial(
     server_cmd: list[str],
     *,
@@ -669,7 +692,7 @@ def run_loopback_server_trial(
         ssl_ctx = ssl.create_default_context(cafile=str(cert_path))
         ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         tel_path = Path(tmp) / "srv_telemetry.json"
         env = os.environ.copy()
         if telemetry_enabled:
@@ -679,7 +702,7 @@ def run_loopback_server_trial(
 
         launcher = bench_run.ensure_launcher()
         stats_path = Path(tmp) / "srv_stats"
-        launch_cmd = [str(launcher), "--rusage", str(stats_path), *server_cmd] if launcher else server_cmd
+        launch_cmd = bench_run.launcher_command(launcher, stats_path, server_cmd) if launcher else server_cmd
 
         proc = subprocess.Popen(
             launch_cmd,
@@ -689,11 +712,14 @@ def run_loopback_server_trial(
             stderr=subprocess.PIPE,
             text=True,
         )
+        if sys.platform == "win32":
+            cleanup.callback(stop_server, proc)
         assert proc.stdout is not None and proc.stderr is not None
         addr_line = proc.stdout.readline().strip()
         if ":" not in addr_line:
-            err = proc.stderr.read()
-            proc.wait(timeout=5)
+            if sys.platform == "win32" and proc.poll() is None:
+                proc.kill()
+            _, err = proc.communicate()
             raise RuntimeError(f"server failed to print bind address: {addr_line!r} stderr={err}")
         host, port_s = addr_line.rsplit(":", 1)
         port = int(port_s)
@@ -745,9 +771,9 @@ def run_loopback_server_trial(
                     err_count += 1
         elapsed_s = time.perf_counter() - t_start
 
-        rem_stdout = proc.stdout.read().strip()
-        stderr = proc.stderr.read().strip()
-        rc = proc.wait(timeout=10)
+        rem_stdout, stderr = proc.communicate()
+        rem_stdout = rem_stdout.strip()
+        rc = proc.returncode
         if rc != 0:
             raise RuntimeError(f"server exited {rc}: stdout={rem_stdout!r} stderr={stderr!r}")
 
@@ -761,14 +787,9 @@ def run_loopback_server_trial(
         if ok_count < fast_clients:
             raise RuntimeError(f"fast client failures: only {ok_count}/{total_conns} succeeded")
 
-        maxrss_kib = 0
-        user_ms = 0.0
-        sys_ms = 0.0
-        if launcher and stats_path.is_file():
-            parts = stats_path.read_text().split()
-            maxrss_kib = int(parts[2])
-            user_ms = int(parts[3]) / 1000.0 if len(parts) > 3 else 0.0
-            sys_ms = int(parts[4]) / 1000.0 if len(parts) > 4 else 0.0
+        maxrss_kib = user_ms = sys_ms = None
+        if launcher:
+            _, _, maxrss_kib, user_ms, sys_ms = bench_run.read_usage(stats_path)
 
         tel = None
         if telemetry_enabled:
@@ -810,6 +831,17 @@ def run_loopback_server_trial(
 # Suite Execution
 # ---------------------------------------------------------------------------
 
+def server_counters(trials: list[dict]) -> dict:
+    if any(t["maxrss_kib"] is None for t in trials):
+        return {"unsupported": "native launcher unavailable for interactive server CPU and peak memory"}
+    rss = [t["maxrss_kib"] for t in trials]
+    return {
+        "maxrss_kib": {"median": int(statistics.median(rss)), "max": max(rss), "samples": rss},
+        "cpu_user_ms": summarize_samples([t["user_ms"] for t in trials]),
+        "cpu_sys_ms": summarize_samples([t["sys_ms"] for t in trials]),
+    }
+
+
 def run_suite(
     *,
     toolchain: dict[str, Any],
@@ -848,9 +880,9 @@ def run_suite(
         capacities["spawn_completions"] = {"in_flight_bound": cfg["in_flight_bound"]}
         loads["spawn_completions"] = {"pairs": pairs, "cumulative_completions": pairs * 2}
         src = CONC_DIR / "spawn_completions.tr"
-        exe = bin_dir / "spawn_completions"
-        build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "spawn", scratch)
-        sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "spawn_sim", telemetry_enabled)
+        exe = bin_dir / bench_run.executable("spawn_completions")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "spawn", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "spawn_sim", telemetry_enabled)
 
         def _val_spawn(out: str) -> dict[str, str]:
             kv = parse_kv_line(out)
@@ -904,9 +936,9 @@ def run_suite(
         capacities["dynamic_task_group_completions"] = {"in_flight_bound": cap, "sweep": [1, 2, 64, 1024]}
         loads["dynamic_task_group_completions"] = {"cumulative_completions": total_ops, "sweep_completions": sweep_n}
         src = CONC_DIR / "dynamic_task_group.tr"
-        exe = bin_dir / "dynamic_task_group"
-        build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "dyn_group", scratch)
-        sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "dyn_group_sim", telemetry_enabled)
+        exe = bin_dir / bench_run.executable("dynamic_task_group")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "dyn_group", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "dyn_group_sim", telemetry_enabled)
 
         def _make_tg_validator(exp_total: int, exp_cap: int, exp_mode: int, exp_checksum: int | None):
             def _val(out: str) -> dict[str, str]:
@@ -1028,9 +1060,9 @@ def run_suite(
     ]
     if any(_selected(name) for name, _ in chan_modes):
         src = CONC_DIR / "channel_pingpong.tr"
-        exe = bin_dir / "channel_pingpong"
-        chan_build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "channel", scratch)
-        chan_sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "channel_sim", telemetry_enabled)
+        exe = bin_dir / bench_run.executable("channel_pingpong")
+        chan_build = build_trout_binary(toolchain, src, exe, profile, cache_root / "channel", scratch)
+        chan_sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "channel_sim", telemetry_enabled)
         for name, mode in chan_modes:
             if not _selected(name):
                 continue
@@ -1096,9 +1128,9 @@ def run_suite(
         capacities["timers_loop"] = {"sim_timers": cfg["sim_count"]}
         loads["timers_loop"] = {"count": count, "period_ns": period_ns}
         src = CONC_DIR / "timers_loop.tr"
-        exe = bin_dir / "timers_loop"
-        build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "timers", scratch)
-        sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "timers_sim", telemetry_enabled)
+        exe = bin_dir / bench_run.executable("timers_loop")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "timers", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "timers_sim", telemetry_enabled)
 
         def _val_timers(out: str) -> dict[str, str]:
             kv = parse_kv_line(out)
@@ -1153,7 +1185,7 @@ def run_suite(
         required_fds = pairs * 2 + 64
         capacities["idle_loopback_sockets"] = {"target_sockets": pairs * 2, "required_fds": required_fds}
         loads["idle_loopback_sockets"] = {"pairs": pairs, "idle_ms": idle_ms}
-        if host["rlimit_nofile_soft"] < required_fds:
+        if host["rlimit_nofile_soft"] is not None and host["rlimit_nofile_soft"] < required_fds:
             workloads["idle_loopback_sockets"] = {
                 "status": "skipped",
                 "reason": (
@@ -1165,9 +1197,9 @@ def run_suite(
             }
         else:
             src = CONC_DIR / "idle_sockets.tr"
-            exe = bin_dir / "idle_sockets"
-            build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "sockets", scratch)
-            sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "sockets_sim", telemetry_enabled)
+            exe = bin_dir / bench_run.executable("idle_sockets")
+            build = build_trout_binary(toolchain, src, exe, profile, cache_root / "sockets", scratch)
+            sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "sockets_sim", telemetry_enabled)
             expected = pairs * 2
 
             def _val_socks(out: str) -> dict[str, str]:
@@ -1213,8 +1245,8 @@ def run_suite(
         capacities["http_loopback_serial"] = {"server_concurrency": 1}
         loads["http_loopback_serial"] = dict(cfg)
         src = CONC_DIR / "http_server.tr"
-        exe = bin_dir / "http_server"
-        build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "http", scratch)
+        exe = bin_dir / bench_run.executable("http_server")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "http", scratch)
         srv_cmd = [str(exe), str(total_conns), str(cfg["read_timeout_ms"])]
         for _ in range(warmup):
             run_loopback_server_trial(
@@ -1266,11 +1298,7 @@ def run_suite(
                     "p95": round(statistics.median(t["fast_client_latency_us"]["p95"] for t in trials), 2),
                     "p99": round(statistics.median(t["fast_client_latency_us"]["p99"] for t in trials), 2),
                 },
-                "maxrss_kib": {
-                    "median": int(statistics.median(t["maxrss_kib"] for t in trials)),
-                    "max": max(t["maxrss_kib"] for t in trials),
-                    "samples": [t["maxrss_kib"] for t in trials],
-                },
+                **server_counters(trials),
             },
             "telemetry": trials[-1]["telemetry"],
         }
@@ -1292,8 +1320,8 @@ def run_suite(
         else:
             cert_path, key_path = certs
             src = CONC_DIR / "tls_server.tr"
-            exe = bin_dir / "tls_server"
-            build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "tls", scratch)
+            exe = bin_dir / bench_run.executable("tls_server")
+            build = build_trout_binary(toolchain, src, exe, profile, cache_root / "tls", scratch)
             srv_cmd = [str(exe), str(cert_path), str(key_path), str(total_conns), str(cfg["read_timeout_ms"])]
             for _ in range(warmup):
                 run_loopback_server_trial(
@@ -1345,11 +1373,7 @@ def run_suite(
                         "p95": round(statistics.median(t["fast_client_latency_us"]["p95"] for t in trials), 2),
                         "p99": round(statistics.median(t["fast_client_latency_us"]["p99"] for t in trials), 2),
                     },
-                    "maxrss_kib": {
-                        "median": int(statistics.median(t["maxrss_kib"] for t in trials)),
-                        "max": max(t["maxrss_kib"] for t in trials),
-                        "samples": [t["maxrss_kib"] for t in trials],
-                    },
+                    **server_counters(trials),
                 },
                 "telemetry": trials[-1]["telemetry"],
             }
@@ -1362,9 +1386,9 @@ def run_suite(
         capacities["cancel_teardown_exhaustion"] = {"tiny_pool_bytes": 16, "task_slots": 3}
         loads["cancel_teardown_exhaustion"] = {"rounds": rounds}
         src = CONC_DIR / "cancel_teardown.tr"
-        exe = bin_dir / "cancel_teardown"
-        build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "cancel", scratch)
-        sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "cancel_sim", telemetry_enabled)
+        exe = bin_dir / bench_run.executable("cancel_teardown")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "cancel", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "cancel_sim", telemetry_enabled)
 
         def _val_cancel(out: str) -> dict[str, str]:
             kv = parse_kv_line(out)
@@ -1422,9 +1446,9 @@ def run_suite(
         capacities["scoped_cpu_matmul"] = {"workers": cfg["workers"]}
         loads["scoped_cpu_matmul"] = {"n": n, "rounds": rounds}
         src = CONC_DIR / "scoped_matmul.tr"
-        exe = bin_dir / "scoped_matmul"
-        build = build_trout_binary(trout_bin, src, exe, profile, cache_root / "matmul", scratch)
-        sim = run_sim_test_check(trout_bin, src, profile, seed, cache_root / "matmul_sim", telemetry_enabled)
+        exe = bin_dir / bench_run.executable("scoped_matmul")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "matmul", scratch)
+        sim = run_sim_test_check(toolchain, src, profile, seed, cache_root / "matmul_sim", telemetry_enabled)
 
         def _val_mm(mode: str):
             def _v(out: str) -> dict[str, str]:
@@ -1491,7 +1515,7 @@ def run_suite(
         rss_samples: list[int] = []
         user_samples: list[float] = []
         sys_samples: list[float] = []
-        out_bin = bin_dir / "project_demo"
+        out_bin = bin_dir / bench_run.executable("project_demo")
         raw_bytes = 0
         strip_bytes = 0
         checksum = ""
@@ -1499,11 +1523,7 @@ def run_suite(
             with tempfile.TemporaryDirectory() as tmp_cache:
                 env = os.environ.copy()
                 env["TROUT_CACHE_DIR"] = tmp_cache
-                cmd = [str(trout_bin), "build", "--bin"]
-                if profile == "release":
-                    cmd.append("--release")
-                else:
-                    cmd.extend(["--backend", "cranelift"])
+                cmd = [*trout_command(toolchain, profile, "build"), "--bin"]
                 cmd.extend(["-o", str(out_bin), "--manifest", str(manifest)])
                 rc_c, _, cold_s, cold_rss, cold_user, cold_sys = bench_run.run_timed_child_rusage(
                     cmd, cwd=REPO, env=env
@@ -1655,7 +1675,7 @@ def run_reference_fixtures(
                 }
                 continue
             go_ver = subprocess.check_output([go_bin, "version"], text=True).strip()
-            go_exe = scratch / "ref_go"
+            go_exe = scratch / bench_run.executable("ref_go")
             build_proc = subprocess.run(
                 [go_bin, "build", "-o", str(go_exe), "."],
                 cwd=str(REF_DIR / "go"),
@@ -1708,7 +1728,7 @@ def run_reference_fixtures(
                     ),
                 }
                 continue
-            tokio_exe = target_dir / "release" / "trout-bench-tokio-ref"
+            tokio_exe = target_dir / "release" / bench_run.executable("trout-bench-tokio-ref")
             rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
             out["runtimes"]["tokio"] = _run_ref_binary(
                 name="tokio",
@@ -1824,11 +1844,7 @@ def _run_ref_binary(
         "status": "ok",
         "wall_ms": summarize_samples([t["wall_ms"] for t in htrials]),
         "throughput_rps": round(statistics.median(t["throughput_rps"] for t in htrials), 2),
-        "maxrss_kib": {
-            "median": int(statistics.median(t["maxrss_kib"] for t in htrials)),
-            "max": max(t["maxrss_kib"] for t in htrials),
-            "samples": [t["maxrss_kib"] for t in htrials],
-        },
+        **server_counters(htrials),
         "payload": "trout-bench-ok\\n",
         "queue_bound": 1,
     }
@@ -1881,16 +1897,18 @@ def validate_report_pair(
             errors.append(f"host.{field} mismatch: base={bh.get(field)} cand={ch.get(field)}")
 
     bt, ct = base.get("toolchain", {}), cand.get("toolchain", {})
+    if bh.get("os") == "Windows":
+        errors.extend(bench_run.windows_host.compatibility(bt, ct))
     if bt.get("rss_source") != ct.get("rss_source"):
         errors.append(f"rss_source mismatch: base={bt.get('rss_source')} cand={ct.get('rss_source')}")
-    if reject_stale:
+    if reject_stale or bh.get("os") == "Windows":
         if bt.get("trout_stale") or bt.get("trout_rt_stale"):
             errors.append("baseline report was produced with a stale toolchain")
         if ct.get("trout_stale") or ct.get("trout_rt_stale"):
             errors.append("candidate report was produced with a stale toolchain")
 
     bc, cc = base.get("config", {}), cand.get("config", {})
-    cfg_fields = ["profile", "trace_mode", "seed", "workers"]
+    cfg_fields = ["profile", "suite_tier", "trace_mode", "seed", "workers"]
     if not allow_telemetry_diff:
         cfg_fields.append("telemetry_mode")
     for field in cfg_fields:
@@ -1991,8 +2009,8 @@ def compare_reports(
         elif verdict == "inconclusive" and overall == "pass":
             overall = "inconclusive"
 
-        b_rss = bi["metrics"].get("maxrss_kib", {}).get("median", 0)
-        c_rss = ci["metrics"].get("maxrss_kib", {}).get("median", 0)
+        b_rss = bi["metrics"].get("maxrss_kib", {}).get("median")
+        c_rss = ci["metrics"].get("maxrss_kib", {}).get("median")
         b_strip = bi.get("build", {}).get("stripped_bytes", 0)
         c_strip = ci.get("build", {}).get("stripped_bytes", 0)
 
@@ -2003,7 +2021,7 @@ def compare_reports(
             "p95_ms": p95_ci,
             "p99_ms": p99_ci,
             "resource_deltas": {
-                "maxrss_kib_delta": c_rss - b_rss,
+                "maxrss_kib_delta": c_rss - b_rss if None not in (b_rss, c_rss) else None,
                 "stripped_bytes_delta": c_strip - b_strip,
             },
         }
@@ -2039,9 +2057,10 @@ def print_comparison_table(comp: dict[str, Any]) -> None:
         m = info["median_ms"]
         ci_str = f"[{m['ci95_low_pct']:+.2f}%, {m['ci95_high_pct']:+.2f}%]"
         rss_d = info["resource_deltas"]["maxrss_kib_delta"]
+        rss_text = "n/a" if rss_d is None else f"{rss_d:+d}"
         print(
             f"{name:28s} {m['base']:10.2f} {m['cand']:10.2f} {m['delta_pct']:+8.2f}% "
-            f"{ci_str:>18s} {rss_d:+9d} {info['verdict']:>12s}"
+            f"{ci_str:>18s} {rss_text:>9s} {info['verdict']:>12s}"
         )
     if comp["added_workloads"]:
         print(f"Added workloads (ignored for gate): {', '.join(comp['added_workloads'])}")
@@ -2233,7 +2252,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_run = sub.add_parser("run", help="Run concurrency workloads and write a versioned JSON report.")
-    p_run.add_argument("--profile", choices=["dev", "release"], default="release")
+    p_run.add_argument("--profile", choices=list(PROFILE_FLAGS), default="release")
     p_run.add_argument("--suite", choices=["smoke", "standard", "full"], default="standard")
     p_run.add_argument("--runs", type=int, default=7)
     p_run.add_argument("--warmup", type=int, default=2)
@@ -2245,7 +2264,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--reference", type=str, default="", help="Optional comma-separated references: go,tokio")
     p_run.add_argument("--trout-bin", type=str, default=None)
     p_run.add_argument("--trout-rt", type=str, default=None)
-    p_run.add_argument("--strict-toolchain", action="store_true", help="Fail if trout or libtrout_rt.a is stale")
+    p_run.add_argument("--strict-toolchain", action="store_true", help="Fail if the compiler or runtime archive is stale")
     p_run.add_argument("--out", type=Path, default=OUT / "concurrency.json")
 
     p_cmp = sub.add_parser("compare", help="Compare two saved concurrency JSON reports.")
@@ -2264,7 +2283,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--base-rt", type=str, default=None)
     p_ab.add_argument("--cand-trout", type=str, default=None)
     p_ab.add_argument("--cand-rt", type=str, default=None)
-    p_ab.add_argument("--profile", choices=["dev", "release"], default="release")
+    p_ab.add_argument("--profile", choices=list(PROFILE_FLAGS), default="release")
     p_ab.add_argument("--suite", choices=["smoke", "standard", "full"], default="standard")
     p_ab.add_argument("--runs", type=int, default=30)
     p_ab.add_argument("--warmup", type=int, default=2)

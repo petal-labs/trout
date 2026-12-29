@@ -6,6 +6,93 @@ Reproducible performance, binary size, peak RSS, and compile-latency benchmarks 
 - **Rust** (`rustc -C opt-level=3`, `-C target-cpu=x86-64-v3`, lean `lto=fat`/`panic=abort`/`strip=symbols`, and `-C opt-level=z`)
 - **Blood** (`blood build` default target CPU, `BLOOD_CPU=generic`, and `blood build --opt z`)
 
+## Windows x64 MSVC
+
+Run these commands from the repository root in x64 Developer PowerShell 7 with
+the Windows SDK, MSVC tools, Python 3.10+, NASM, LLVM (Clang and `lld-link`)
+and the stable x64 MSVC Rust toolchain. No Unix shell or Python `resource`
+module is required.
+
+```powershell
+$PSNativeCommandUseErrorActionPreference = $true
+$env:PYTHONUTF8 = '1'
+cargo build --release --locked -p trout-cli
+cargo build --profile runtime --locked -p trout-rt-abi
+$env:TROUT_BIN = (Resolve-Path target/release/trout.exe).Path
+$env:TROUT_RT_ARCHIVE = (Resolve-Path target/runtime/trout_rt.lib).Path
+python -m unittest -v benchmarks/test_measurement.py benchmarks/test_concurrency.py
+python benchmarks/run.py --langs trout --only noop,hello,sieve,matmul_f64,json_parse --out target/benchmarks/controls.json
+python ci/nightly.py bench target/benchmarks/nightly.json
+python benchmarks/concurrency.py run --profile thin --suite smoke --runs 1 --warmup 0 --strict-toolchain --out target/benchmarks/async.json
+python benchmarks/windows_baseline.py --out target/benchmarks/smoke.json
+```
+
+The CLI and archive overrides pin the paths and SHA-256 digests in reports.
+Without overrides, the workload tools prefer the newest local build. Nightly
+defaults to the release CLI and runtime profile. Set `TROUT_CC` and
+`TROUT_LINKER` to full paths to select a different Clang or `lld-link`.
+The target-specific linker override takes precedence. Use a developer shell
+so SDK and VC tool versions are available for comparison.
+
+The **Windows code generation** workflow uploads `win64-benchmarks` with a
+single same-revision pair on a hosted runner. It checks counters, exit codes,
+timeouts, cache transitions, backend selection, checksums and loopback errors.
+Timing on a hosted runner does not determine pass or fail.
+
+### Capturing a controlled baseline
+
+Use a dedicated, idle, native x64 Windows machine on AC power. Pin the
+revision, toolchain, SDK, CPU configuration and power mode. Build fresh release
+artifacts as above, then run the full capture and archive the JSON with the
+revision. Recheck the power plan before accepting a run.
+
+```powershell
+$rev = git rev-parse HEAD
+powercfg /getactivescheme
+python benchmarks/windows_baseline.py --controlled --out "target/benchmarks/windows-$rev.json"
+powercfg /getactivescheme
+Compress-Archive -Path "target/benchmarks/windows-$rev.json" -DestinationPath "target/windows-$rev.zip"
+```
+
+For each of Cranelift, LLVM O3 and ThinLTO, two warmup pairs precede 30
+measured pairs, alternating AB and BA. Both lanes use the **same** compiler
+and runtime with separate fresh caches. Each lane builds and executes
+`noop`, `hello`, `sieve`, `matmul_f64` and `json_parse` from cold, unchanged,
+then edited source. The expected object-cache sequence is miss, hit, miss.
+The harness checks each output against fixed values and verifies matching
+spawn/join, channel, timer, idle socket and mixed-peer HTTP results across
+lanes and profiles. The full capture uses the standard concurrency tier.
+
+The JSON contains raw pairs, compiler reports, Windows link arguments and
+times, exit codes, sizes, samples, medians, p95, p99 and paired 95% bootstrap
+intervals for timings. A full run estimates same-revision noise. Repeat
+inconclusive measurements. Do not infer a speedup from this check or compare
+timings across operating systems. `run.py --compare` and
+`concurrency.py compare` check platform and Windows metadata on their own
+report formats. Keep these reports separate from the paired capture.
+
+| Measurement | Scope and units |
+| --- | --- |
+| `maxrss_kib` | Child peak working set from `GetProcessMemoryInfo`, in KiB. This includes resident shared pages and differs from private committed memory. |
+| CPU | Child user and kernel time from `GetProcessTimes`, in ms. Short tasks can finish within one accounting tick. |
+| Elapsed | `QueryPerformanceCounter` across process creation through exit, in ms. HTTP uses the client batch duration and retains request latencies in µs. |
+| Size | Raw PE file bytes and bytes without COFF symbols. A symbol-free PE already has its stripped size. External PDBs are excluded. |
+
+`measure_windows.c` starts a suspended child and assigns it to a kill-on-close
+job before resuming it. The child inherits the two captured streams. A timeout
+ends the process tree. A missing CPU or memory counter fails the measurement.
+The counters exclude Python, the launcher and descendants such as the linker.
+Private commit, peak OS handles and internal compiler phase breakdowns beyond
+the CLI and link traces are unavailable here. A null power overlay indicates
+that Windows did not expose an overlay GUID. The active plan is recorded
+separately. Linux and macOS retain the `wait4` RSS and CPU methodology.
+
+Optional Rust and Blood cases require native compilers. Missing compilers are
+skipped with a diagnostic. The Unix x86-64-v3 IR relink and corresponding Rust
+probe are skipped on Windows. The optional Go and Tokio fixtures record a
+skip if the toolchain is missing or their build fails. TLS fixtures require
+OpenSSL to issue a temporary localhost certificate.
+
 ## Workloads
 
 ### Size Ladder (Startup & Runtime Floor)
