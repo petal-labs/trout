@@ -25,7 +25,7 @@ pub(crate) trait NetSlot: std::any::Any + std::fmt::Debug {
     /// ready socket/signal tokens reported by the OS reactor.
     #[cfg(not(target_family = "wasm"))]
     fn wait(
-        &self,
+        &mut self,
         sources: &[(i64, bool)],
         #[cfg(unix)] signals: &[(usize, std::os::fd::RawFd)],
         end: Option<std::time::Instant>,
@@ -256,12 +256,8 @@ impl Services {
             return -1;
         }
         let duration = Duration::from_millis(ms) + Duration::from_nanos(submillis as u64);
-        self.drive_for(op, 0, duration, io_status, |this, wait| {
-            if this.monotonic().is_some_and(|now| now >= wait.deadline) {
-                Ok(0)
-            } else {
-                Err(io::ErrorKind::WouldBlock.into())
-            }
+        self.drive_for(op, 0, duration, io_status, |_, _| {
+            Err(io::ErrorKind::WouldBlock.into())
         })
     }
     pub fn random(&mut self, buf: &mut [u8]) -> i64 {
@@ -741,13 +737,18 @@ impl Services {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if self.monotonic().unwrap_or_default() >= wait.deadline {
-                        break -3;
+                        // Check once. A sleep completes at its deadline, even if
+                        // the thread was preempted just before checking the clock.
+                        break match op {
+                            Op::ClockSleep | Op::ClockSleepNs => 0,
+                            _ => -3,
+                        };
                     }
                     if self.suspend(wait) {
                         return crate::standard_io::IO_PENDING;
                     }
-                    if self.wait_for(&[wait]).is_err() {
-                        break -1;
+                    if let Err(e) = self.wait_for(&[wait]) {
+                        break status(op, &e);
                     }
                 }
                 Err(e) => break status(op, &e),
@@ -845,6 +846,22 @@ mod clock_tests {
         let read = UNIX_EPOCH + Duration::new(secs.try_into().unwrap(), ns);
         assert!((before..=after).contains(&read));
         assert!(clock.clock_snapshot(true, &mut []) < 0);
+    }
+
+    #[test]
+    fn deadline_reached_during_attempt_completes_sleep_and_times_out_io() {
+        for (op, expected) in [
+            (Op::ClockSleepNs, 0),
+            (Op::ClockSleep, 0),
+            (Op::NetRecv, -3),
+        ] {
+            let mut s = Services::seeded(1);
+            let result = s.drive_for(op, 0, Duration::from_nanos(1), io_status, |s, wait| {
+                s.virtual_time = wait.deadline;
+                Err(io::ErrorKind::WouldBlock.into())
+            });
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]

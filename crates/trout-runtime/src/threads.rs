@@ -632,6 +632,60 @@ mod tests {
         assert_eq!(resources.input(Op::ThreadLockRead, &[], id, 0), INVALID);
     }
     #[test]
+    fn repeated_native_barrier_semaphore_atomic_and_mutex_scopes_join_before_release() {
+        let mut owner = Resources::default();
+        for _ in 0..32 {
+            let mut create = |op, n: i64| owner.input(op, &n.to_ne_bytes(), 0, 80);
+            let barrier = create(Op::ThreadBarrierNew, 2);
+            let permits = create(Op::ThreadSemaphoreNew, 0);
+            let count = create(Op::ThreadAtomicNew, 0);
+            let lock = create(Op::ThreadMutexNew, 0);
+            let worker = |producer| {
+                let mut r = Resources::default();
+                assert!(matches!(r.input(Op::ThreadWait, &[], barrier, 0), 0 | 1));
+                let op = if producer {
+                    Op::ThreadRelease
+                } else {
+                    Op::ThreadAcquire
+                };
+                assert_eq!(r.input(op, &[], permits, 0), 0);
+                for _ in 0..16 {
+                    assert_eq!(
+                        r.output(Op::ThreadAtomicAdd, &mut 1i64.to_ne_bytes(), count),
+                        0
+                    );
+                    assert_eq!(r.input(Op::ThreadLockWrite, &[], lock, 0), 0);
+                    let mut value = [0; 8];
+                    assert_eq!(r.output(Op::ThreadValueGet, &mut value, lock), 0);
+                    let next = i64::from_ne_bytes(value) + 1;
+                    assert_eq!(r.input(Op::ThreadValueSet, &next.to_ne_bytes(), lock, 0), 0);
+                    assert_eq!(r.input(Op::ThreadUnlock, &[], lock, 0), 0);
+                }
+            };
+            let (code, events, stats) = dispatch(
+                owner.registry(),
+                false,
+                true,
+                || worker(true),
+                || worker(false),
+            );
+            assert_eq!(code, 0);
+            assert!(events.is_empty());
+            assert_eq!(stats.threads_spawned, 1);
+            let mut result = [0; 8];
+            assert_eq!(owner.output(Op::ThreadAtomicLoad, &mut result, count), 0);
+            assert_eq!(i64::from_ne_bytes(result), 32);
+            assert_eq!(owner.input(Op::ThreadLockRead, &[], lock, 0), 0);
+            assert_eq!(owner.output(Op::ThreadValueGet, &mut result, lock), 0);
+            assert_eq!(i64::from_ne_bytes(result), 32);
+            assert_eq!(owner.input(Op::ThreadUnlock, &[], lock, 0), 0);
+            owner.release(80, 1);
+            assert_eq!(owner.active(), 0);
+            assert_eq!(Arc::strong_count(&owner.registry), 1);
+        }
+    }
+
+    #[test]
     fn invalid_frames_and_overflowing_semaphores_return_errors() {
         static CALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         extern "C" fn run(_: *mut i64) {

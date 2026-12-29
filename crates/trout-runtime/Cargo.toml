@@ -42,9 +42,9 @@ winapi-util = "0.1"
 
 [target.'cfg(any(unix, windows))'.dependencies]
 memmap2 = "0.9"
+if-addrs = { version = "0.16", features = ["link-local"] }
 
 [target.'cfg(unix)'.dependencies]
-if-addrs = { version = "0.16", features = ["link-local"] }
 signal-hook = { version = "0.4.6", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

@@ -1,10 +1,11 @@
-//! The only readiness adapter. Mio owns the epoll/kqueue descriptor and registrations.
+//! The only readiness adapter. Mio owns the epoll, kqueue or Windows completion port and registrations.
 use crate::telemetry::ReactorWaitStats;
 use mio::{Events, Interest, Poll, Token, event::Source};
 use std::cell::Cell;
 use std::io;
 use std::time::Instant;
 
+#[derive(Debug)]
 pub(crate) struct Reactor {
     poll: Poll,
     events: Events,
@@ -28,7 +29,7 @@ impl Reactor {
     }
     pub fn register(
         &self,
-        source: &mut impl Source,
+        source: &mut (impl Source + ?Sized),
         token: usize,
         interest: Interest,
     ) -> io::Result<()> {
@@ -39,6 +40,33 @@ impl Reactor {
             .set(self.registrations.get().saturating_add(1));
         Ok(())
     }
+    #[cfg(windows)]
+    pub fn reregister(
+        &self,
+        source: &mut dyn Source,
+        token: usize,
+        interest: Interest,
+    ) -> io::Result<()> {
+        self.poll
+            .registry()
+            .reregister(source, Token(token), interest)?;
+        self.registrations
+            .set(self.registrations.get().saturating_add(1));
+        Ok(())
+    }
+    #[cfg(windows)]
+    pub fn deregister(&self, source: &mut dyn Source) -> io::Result<()> {
+        self.poll.registry().deregister(source)
+    }
+    #[cfg(windows)]
+    pub fn take_stats(&mut self) -> ReactorWaitStats {
+        let stats = self.stats();
+        self.registrations.set(0);
+        self.polls = 0;
+        self.event_count = 0;
+        stats
+    }
+
     pub fn wait(&mut self, deadline: Instant) -> io::Result<()> {
         self.poll_until(Some(deadline))
     }

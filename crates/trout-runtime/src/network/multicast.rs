@@ -128,7 +128,7 @@ fn bsd_interface_ip(ip: IpAddr, index: u32) -> IpAddr {
 
 impl Network {
     pub fn multicast(&mut self, op: Op, id: i64, buf: &[u8], sim: bool) -> io::Result<i64> {
-        if !sim && !cfg!(unix) {
+        if !sim && !cfg!(any(unix, windows)) {
             return Err(ErrorKind::Unsupported.into());
         }
         let socket = &mut self.entry(id)?.socket;
@@ -137,7 +137,7 @@ impl Network {
                 let g = membership(op, buf)?;
                 let join = matches!(op, Op::NetJoinV4 | Op::NetJoinV6);
                 match socket {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     Socket::Udp(s) => match (g, join) {
                         (Group::V4(a, i), true) => s.join_multicast_v4(&a, &i)?,
                         (Group::V4(a, i), false) => s.leave_multicast_v4(&a, &i)?,
@@ -169,7 +169,7 @@ impl Network {
                 }
             }
             _ => match socket {
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 Socket::Udp(s) => {
                     let sock = socket2::SockRef::from(&*s);
                     match op {
@@ -239,7 +239,7 @@ impl Network {
                 ]),
             );
         } else {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             for iface in if_addrs::get_if_addrs()? {
                 if let Some(index) = iface.index {
                     let ip = iface.ip();
@@ -248,7 +248,7 @@ impl Network {
                     groups.entry((index, iface.name)).or_default().insert(ip);
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             return Err(ErrorKind::Unsupported.into());
         }
         let count = |n: usize| {
