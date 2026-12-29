@@ -8,6 +8,17 @@ pub mod mcp;
 pub use lsp::run_lsp;
 pub use mcp::run_mcp;
 
+/// Shared by LSP initializationOptions and MCP workspace arguments.
+fn requested_target(
+    options: &trout_core::JsonVal,
+) -> Result<Option<trout_check::TargetProfile>, String> {
+    let Some(value) = json_rpc::json_obj_get(options, "target") else {
+        return Ok(None);
+    };
+    let triple = json_rpc::json_str(value).ok_or("`target` must be a target triple")?;
+    trout_check::TargetProfile::for_triple(triple).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15,6 +26,29 @@ mod tests {
 
     fn frame(json: &str) -> String {
         format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+    }
+
+    #[test]
+    fn editor_target_policy_is_validated_and_used_for_locks() {
+        let request = frame(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"target":"x86_64-pc-windows-gnu"}}}"#,
+        );
+        let mut out = Vec::new();
+        run_lsp(&mut Cursor::new(request), &mut out).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("unsupported target")
+        );
+
+        let lock = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trout_spec_lock","arguments":{"target":"x86_64-pc-windows-msvc","files":[]}}}"#;
+        let mut out = Vec::new();
+        run_mcp(&mut Cursor::new(format!("{lock}\n")), &mut out).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("llp64-ieee754-strict-v0.3")
+        );
     }
 
     #[test]

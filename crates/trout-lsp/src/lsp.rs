@@ -80,7 +80,7 @@ impl LspState {
                 }
                 if let Ok(proj) = resolve_project(&candidate) {
                     self.db.trust_modules = proj.manifest.effective_trust_entries();
-                    self.db.policy = proj.manifest.verifier_policy();
+                    self.db.policy.rlimit = proj.manifest.rlimit;
                     self.db.package_policy = proj.package_policy.clone();
                     self.workspace_root = Some(proj.root_dir.clone());
                     self.manifest_loaded = Some(candidate);
@@ -268,6 +268,18 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
             "initialize" => {
                 // Discover trout.toml from rootUri / rootPath / workspaceFolders[0].uri
                 if let Some(params) = json_obj_get(&msg, "params") {
+                    if let Some(options) = json_obj_get(params, "initializationOptions") {
+                        match crate::requested_target(options) {
+                            Ok(Some(target)) => state.db.set_target(target),
+                            Ok(None) => {}
+                            Err(message) => {
+                                if let Some(id) = id {
+                                    write_lsp_message(writer, &rpc_error(id, -32602, message))?;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let root_str = json_obj_get(params, "rootUri")
                         .and_then(json_str)
                         .or_else(|| json_obj_get(params, "rootPath").and_then(json_str))

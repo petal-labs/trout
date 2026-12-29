@@ -119,8 +119,8 @@ fn print_usage() {
          \x20 trout registry expired-claims --feed DIR --registrations DIR   (prints a JSON list of names)\n\
          \x20 trout registry yanks --file PATH   (validates a .trout/yanks.toml, prints canonical JSON)\n\
          \x20 trout fmt [--check] [--manifest trout.toml | <files...>]\n\
-         \x20 trout check [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
-         \x20 trout verify [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
+         \x20 trout check [--target TRIPLE] [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
+         \x20 trout verify [--target TRIPLE] [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--symbols] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
          \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout test [--trace] [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
@@ -130,8 +130,8 @@ fn print_usage() {
          \x20 trout doctor [--json]\n\
          \x20 trout setup sysroot <TRIPLE> [--bundle DIR | [--sysroot DIR] --runtime-archive PATH] [--link-libs FLAGS] [--dir DIR] [--force] [--json]\n\
          \x20 trout guide [topic] [--json]\n\
-         \x20 trout spec lock [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
-         \x20 trout query <surface|proof|effects|layout|trust-audit> [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
+         \x20 trout spec lock [--target TRIPLE] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>] [-o trout.lock.spec]\n\
+         \x20 trout query <surface|proof|effects|layout|trust-audit> [--target TRIPLE] [--json] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout lsp\n\
          \x20 trout mcp",
         env!("CARGO_PKG_VERSION")
@@ -388,14 +388,36 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
     }
 }
 
+fn load_analysis_db(
+    paths: &[String],
+    opts: &ResolveOptions,
+    requested: Option<&str>,
+) -> Result<TroutDb, String> {
+    let target = match requested {
+        Some("") => return Err("`--target` requires a target triple".into()),
+        Some(triple) => Some(TargetProfile::for_triple(triple)?),
+        None => None,
+    };
+    let mut db = load_db_with_options(paths, opts)?;
+    if let Some(target) = target {
+        db.set_target(target);
+    }
+    Ok(db)
+}
+
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut strict = true;
+    let mut target = None;
     let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--target" => {
+                i += 1;
+                target = Some(args.get(i).map_or("", String::as_str));
+            }
             "--json" => json = true,
             "--no-strict" => strict = false,
             "--strict" => strict = true,
@@ -423,7 +445,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
         i += 1;
     }
-    let db = match load_db_with_options(&paths, &resolve_opts) {
+    let db = match load_analysis_db(&paths, &resolve_opts, target) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1128,6 +1150,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     let mut rlimit_override: Option<u64> = None;
     let mut lock_baseline: Option<String> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut target = None;
     let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
 
@@ -1136,6 +1159,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             flag @ ("--allow" | "--trust-ffi" | "--trust-unverified") => {
                 return grants::refuse_grant_flag("verify", flag);
+            }
+            "--target" => {
+                i += 1;
+                target = Some(args.get(i).map_or("", String::as_str));
             }
             "--json" => json = true,
             "--strict" => strict = true,
@@ -1196,7 +1223,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     }
 
     resolve_opts.cache_dir = cache_dir.clone();
-    let mut db = match load_db_with_options(&paths, &resolve_opts) {
+    let mut db = match load_analysis_db(&paths, &resolve_opts, target) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1484,6 +1511,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = target.require_codegen() {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
     match native::wasm_backend(target, explicit_backend) {
         Ok(Some(selected)) => backend = selected.to_owned(),
         Ok(None) => {}
@@ -1521,6 +1552,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     if let Some(cd) = cache_dir {
         db.set_disk_cache(Some(cd));
     }
+    db.set_target(target);
     let files = db.files();
     let checked = db.check(CheckOptions {
         strict_verify: !allow_unverified,
@@ -1781,6 +1813,7 @@ impl ExecutionOptions {
             }
         }
         let target = triple.map_or_else(TargetProfile::host, TargetProfile::for_triple)?;
+        target.require_codegen()?;
         if !target.is_wasm() && TargetProfile::host().ok() != Some(target) {
             return Err(format!(
                 "cannot execute {} on this host; use trout build for a cross-compiled native binary",
@@ -1854,6 +1887,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    db.set_target(options.target);
     let files = db.files();
     let checked = db.check(CheckOptions {
         strict_verify: !options.allow_unverified,
@@ -2035,6 +2069,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    db.set_target(options.target);
     let files = db.files();
     let checked = db.check(CheckOptions {
         strict_verify: !options.allow_unverified,
@@ -2672,6 +2707,7 @@ fn cmd_spec(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let mut out_path: Option<String> = None;
+    let mut target = None;
     let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
     let mut i = 1;
@@ -2679,6 +2715,9 @@ fn cmd_spec(args: &[String]) -> ExitCode {
         if args[i] == "-o" {
             i += 1;
             out_path = args.get(i).cloned();
+        } else if args[i] == "--target" {
+            i += 1;
+            target = Some(args.get(i).map_or("", String::as_str));
         } else if args[i] == "--offline" {
             resolve_opts.offline = true;
         } else if args[i] == "--locked" {
@@ -2697,7 +2736,7 @@ fn cmd_spec(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let db = match load_db_with_options(&paths, &resolve_opts) {
+    let db = match load_analysis_db(&paths, &resolve_opts, target) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");
@@ -2730,12 +2769,16 @@ fn cmd_query(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let mut json = false;
+    let mut target = None;
     let mut resolve_opts = ResolveOptions::default();
     let mut paths = Vec::new();
     let mut qi = 1;
     while qi < args.len() {
         if args[qi] == "--json" {
             json = true;
+        } else if args[qi] == "--target" {
+            qi += 1;
+            target = Some(args.get(qi).map_or("", String::as_str));
         } else if args[qi] == "--offline" {
             resolve_opts.offline = true;
         } else if args[qi] == "--locked" {
@@ -2753,7 +2796,7 @@ fn cmd_query(args: &[String]) -> ExitCode {
         }
         qi += 1;
     }
-    let db = match load_db_with_options(&paths, &resolve_opts) {
+    let db = match load_analysis_db(&paths, &resolve_opts, target) {
         Ok(db) => db,
         Err(e) => {
             eprintln!("error: {e}");

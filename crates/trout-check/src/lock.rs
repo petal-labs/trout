@@ -8,7 +8,7 @@
 //! - `[trust]` manifest declarations
 //! - verifier policy (`rlimit`, target arithmetic profile, `trout-kernel` version)
 
-use crate::layout::TARGET_ARITH_PROFILE;
+use crate::{TargetProfile, layout::TARGET_ARITH_PROFILE};
 use std::collections::{BTreeMap, BTreeSet};
 use trout_core::Sha256;
 use trout_kernel::KERNEL_VERSION;
@@ -26,13 +26,22 @@ impl Default for VerifierPolicy {
     fn default() -> Self {
         Self {
             rlimit: 500_000,
-            target_arith: TARGET_ARITH_PROFILE.to_string(),
+            target_arith: TargetProfile::host()
+                .map_or(TARGET_ARITH_PROFILE, |t| t.arithmetic)
+                .into(),
             kernel_version: KERNEL_VERSION.to_string(),
         }
     }
 }
 
 impl VerifierPolicy {
+    pub fn for_target(target: TargetProfile) -> Self {
+        Self {
+            target_arith: target.arithmetic.into(),
+            ..Self::default()
+        }
+    }
+
     pub fn canonical_str(&self) -> String {
         format!(
             "rlimit={};target={};kernel={}",

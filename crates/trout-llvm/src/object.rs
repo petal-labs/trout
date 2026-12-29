@@ -27,6 +27,9 @@ pub fn compile_mir_to_object_for_target(
     lto: LtoMode,
     target: TargetProfile,
 ) -> Result<LlvmArtifact, LlvmError> {
+    target
+        .require_codegen()
+        .map_err(|message| LlvmError { message })?;
     let start = Instant::now();
     let llvm_ir = emit_llvm_ir_for_target(mir, target);
     let work = super::NativeScratch::in_dir(scratch_dir).map_err(|e| LlvmError {

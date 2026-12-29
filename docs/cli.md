@@ -49,6 +49,22 @@ Use `--backend cranelift` or `--backend llvm` to select a backend explicitly for
 
 Each `@sim_test` runs twice with the same seed. Trout compares event order and checks that all scopes and handles were released. Virtual time advances to the next deadline. Use `net::fail_next(addr)` to trigger a one-time endpoint failure. See the [simulation guide](book/src/async-and-dst.md), [native and simulated scopes](../crates/trout-cli/tests/fixtures/scope.tr), and [socket APIs](../std/net.tr).
 
+### Verification targets
+
+Use `--target TRIPLE` with `check`, `verify`, `query` and `spec lock` to analyze another target. The default on supported hosts is the native profile. Editors can pass `initializationOptions.target` to the language server or `target` to MCP analysis tools.
+
+```sh
+trout verify --strict --target x86_64-pc-windows-msvc examples/runnable/verified_contracts.tr
+trout spec lock --target x86_64-pc-windows-msvc -o windows.spec examples/runnable/verified_contracts.tr
+trout verify --target x86_64-pc-windows-msvc --lock-baseline windows.spec examples/runnable/verified_contracts.tr
+```
+
+The Windows x64 MSVC profile supports analysis only. Object generation, linking and execution remain unavailable. Windows GNU and ARM64 triples are rejected. MSVC uses LLP64 with 8-byte pointers and 4-byte C `long`. Trout integer widths, 64-bit `usize`, pool layouts and strict IEEE-754 semantics stay fixed. The object and executable suffixes are `.obj` and `.exe`.
+
+Linux, macOS and both Wasm targets retain `lp64-ieee754-strict-v0.1`. Windows uses `llp64-ieee754-strict-v0.3`. Identical inputs under the same policy produce the same `trout.lock.spec` bytes on any host. Changing policy requires reviewing a separate baseline. A mismatch reports `L0101`. The local `trout.lock.spec`, when present, must still match the approved baseline. Dependency pins in `trout.lock` keep their portable v1 policy.
+
+Proof, layout and object cache keys are versioned. Old entries become cold misses and need no manual migration. Proofs share an arithmetic policy across LP64 and Wasm. Frame and object caches distinguish concrete target triples even when arithmetic agrees.
+
 ### Cross-compilation
 
 Both backends can produce objects for Linux x86-64, Linux ARM64 and macOS Apple Silicon (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`).
