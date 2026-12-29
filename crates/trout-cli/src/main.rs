@@ -122,8 +122,8 @@ fn print_usage() {
          \x20 trout check [--target TRIPLE] [--json] [--strict] [--locked] [--offline] [--package PKG] [--manifest trout.toml | <files...>]\n\
          \x20 trout verify [--target TRIPLE] [--json] [--strict] [--locked] [--offline] [--package PKG] [--rlimit N] [--cache-dir DIR] [--lock-baseline FILE] [--manifest trout.toml | <files...>]\n\
          \x20 trout build [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--symbols] [--lto thin|off] [--bin] [--emit-ir] [--cache-dir DIR] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [-o OUT] [--manifest trout.toml | <files...>]\n\
-         \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
-         \x20 trout test [--trace] [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout run [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto=thin] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
+         \x20 trout test [--trace] [--target TRIPLE] [--sysroot DIR] [--runtime-archive PATH] [--linker PATH] [--backend cranelift|llvm] [--release] [--lto=thin] [--seed U64] [--locked] [--offline] [--package PKG] [--allow-unverified] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout sim [--seed U64] [--json]\n\
          \x20 trout bench [--iters N] [--json] [--manifest trout.toml | <files...>]\n\
          \x20 trout doc [--format html|markdown] [-o DIR] [--no-verify] [--json] [--manifest trout.toml | <files...>]\n\
@@ -1479,7 +1479,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 if let Some(p) = args.get(i) {
                     cross_opts.runtime_archive = Some(PathBuf::from(p));
                 } else {
-                    eprintln!("error: `--runtime-archive` requires a path to `libtrout_rt.a`");
+                    eprintln!("error: `--runtime-archive` requires a runtime archive path");
                     return ExitCode::FAILURE;
                 }
             }
@@ -1521,6 +1521,13 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if target == TargetProfile::WINDOWS_X64
+        && lto == LtoMode::Thin
+        && explicit_backend == Some("cranelift")
+    {
+        eprintln!("error: Windows ThinLTO requires --backend llvm");
+        return ExitCode::FAILURE;
+    }
     if build_bin && let Err(error) = target.require_linking() {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
@@ -1537,6 +1544,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let native_cross = if build_bin
         && !target.is_wasm()
         && (is_foreign_target
+            || target == TargetProfile::WINDOWS_X64
             || cross_opts.sysroot.is_some()
             || cross_opts.runtime_archive.is_some()
             || cross_opts.linker.is_some())
@@ -1629,7 +1637,25 @@ fn cmd_build(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mir_fp = sha256_prefixed(format!("{mir:?}").as_bytes());
+    let mut mir_fp = sha256_prefixed(format!("{mir:?}").as_bytes());
+    if target == TargetProfile::WINDOWS_X64 && db.disk_cache_dir().is_some() {
+        // The database already keys by triple, backend and LTO mode. Invalidate
+        // COFF/bitcode when the code generator changes, including a replaced Clang.
+        mir_fp.push_str(env!("TROUT_BUILD_COMMIT"));
+        if backend == "llvm" {
+            let cc = trout_llvm::clang_binary();
+            let version = match Command::new(&cc).arg("--version").output() {
+                Ok(out) if out.status.success() => out.stdout,
+                _ => {
+                    eprintln!(
+                        "error: cannot identify Clang at {cc:?}. Install LLVM or set TROUT_CC"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            };
+            mir_fp.push_str(&format!("{cc:?}{}", sha256_prefixed(&version)));
+        }
+    }
     let compile_start = Instant::now();
     let tmp = match trout_llvm::NativeScratch::create() {
         Ok(dir) => dir,
@@ -1693,6 +1719,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
         println!("{emitted_ir}");
     }
 
+    if target == TargetProfile::WINDOWS_X64 && !build_bin && !emit_ir && out_path.is_none() {
+        out_path = Some(PathBuf::from("a").with_extension(target.object_extension));
+    }
     let (artifact_kind, final_path_str, final_size) = if build_bin {
         let bin_out = out_path.unwrap_or_else(|| {
             if target.executable_extension.is_empty() {
@@ -1765,6 +1794,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
 }
 
 struct ExecutionOptions {
+    lto: LtoMode,
     backend: String,
     target: TargetProfile,
     cross: native::CrossBuildOptions,
@@ -1787,6 +1817,7 @@ impl ExecutionOptions {
         let mut triple = None;
         let mut explicit_backend = None;
         let mut backend = "cranelift";
+        let mut lto = LtoMode::None;
         let mut allow_unverified = false;
         let mut json = false;
         let mut trace = false;
@@ -1815,6 +1846,10 @@ impl ExecutionOptions {
                     explicit_backend = Some(backend);
                 }
                 "--release" => backend = "llvm",
+                "--lto=thin" => {
+                    backend = "llvm";
+                    lto = LtoMode::Thin;
+                }
                 "--allow-unverified" => allow_unverified = true,
                 "--json" => json = true,
                 "--trace" if testing => trace = true,
@@ -1824,6 +1859,9 @@ impl ExecutionOptions {
         }
         let target = triple.map_or_else(TargetProfile::host, TargetProfile::for_triple)?;
         target.require_linking()?;
+        if lto == LtoMode::Thin && (target.is_wasm() || explicit_backend == Some("cranelift")) {
+            return Err("ThinLTO requires the native LLVM backend".into());
+        }
         if !target.is_wasm() && TargetProfile::host().ok() != Some(target) {
             return Err(format!(
                 "cannot execute {} on this host; use trout build for a cross-compiled native binary",
@@ -1839,6 +1877,7 @@ impl ExecutionOptions {
         Ok(Self {
             target,
             backend: backend.into(),
+            lto,
             cross,
             paths,
             resolve,
@@ -1851,7 +1890,7 @@ impl ExecutionOptions {
 
     fn compile(&self, mir: &trout_mir::MirModule, dir: &Path) -> Result<Vec<u8>, String> {
         if self.backend == "llvm" {
-            compile_llvm_for_target(mir, dir, LtoMode::None, self.target)
+            compile_llvm_for_target(mir, dir, self.lto, self.target)
                 .map(|a| a.object_bytes)
                 .map_err(|e| e.to_string())
         } else {
@@ -1866,6 +1905,7 @@ impl ExecutionOptions {
         mir: &trout_mir::MirModule,
     ) -> Result<Option<native::ResolvedTargetLink>, String> {
         if self.target.is_wasm()
+            || self.target == TargetProfile::WINDOWS_X64
             || self.cross.sysroot.is_some()
             || self.cross.runtime_archive.is_some()
             || self.cross.linker.is_some()
@@ -1990,7 +2030,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         main_ret_ty,
         target,
         &obj_bytes,
-        LtoMode::None,
+        options.lto,
         opt_flag,
         false,
         &bin_path,
@@ -2216,7 +2256,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 entry,
                 target,
                 &obj_bytes,
-                LtoMode::None,
+                options.lto,
                 opt_flag,
                 false,
                 &bin_path,
@@ -2226,7 +2266,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             None => native::link(
                 entry,
                 &obj_bytes,
-                LtoMode::None,
+                options.lto,
                 opt_flag,
                 false,
                 &bin_path,
@@ -2582,8 +2622,12 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     // If `trout_main` exists, also benchmark native execution throughput & verify backend parity!
     let mut runtime_bench: Option<(i128, i128, bool)> = None;
     if let Some(main_fn) = mir.functions.iter().find(|f| f.export_name == "trout_main") {
-        let cl_bin = tmp.join("bench_cl");
-        let ll_bin = tmp.join("bench_ll");
+        let cl_bin = tmp
+            .join("bench_cl")
+            .with_extension(std::env::consts::EXE_EXTENSION);
+        let ll_bin = tmp
+            .join("bench_ll")
+            .with_extension(std::env::consts::EXE_EXTENSION);
         for (obj, opt, bin) in [
             (&last_cl_obj, "-O0", &cl_bin),
             (&last_ll_obj, "-O3", &ll_bin),

@@ -1,6 +1,7 @@
 //! Developer toolchain diagnostics (`trout doctor`) and cross-linking sysroot setup
 //! (`trout setup sysroot`).
 
+use crate::native::HOST_ARCHIVE;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -60,12 +61,12 @@ fn discover_external_runtime_archive() -> Option<PathBuf> {
         && let Some(bin) = exe.parent()
     {
         for cand in [
-            bin.join("libtrout_rt.a"),
+            bin.join(HOST_ARCHIVE),
             bin.parent()
-                .map(|p| p.join("lib/libtrout_rt.a"))
+                .map(|p| p.join("lib").join(HOST_ARCHIVE))
                 .unwrap_or_default(),
             bin.parent()
-                .map(|p| p.join("libtrout_rt.a"))
+                .map(|p| p.join(HOST_ARCHIVE))
                 .unwrap_or_default(),
         ] {
             if !cand.as_os_str().is_empty() && cand.is_file() {
@@ -73,17 +74,65 @@ fn discover_external_runtime_archive() -> Option<PathBuf> {
             }
         }
     }
-    for rel in [
-        "target/runtime/libtrout_rt.a",
-        "target/release/libtrout_rt.a",
-        "target/debug/libtrout_rt.a",
-    ] {
-        let p = PathBuf::from(rel);
+    for rel in ["target/runtime", "target/release", "target/debug"] {
+        let p = Path::new(rel).join(HOST_ARCHIVE);
         if p.is_file() {
             return Some(p);
         }
     }
     None
+}
+
+// Exercise the same entry, runtime, CRT discovery and ThinLTO path as a real
+// build. Requiring both the marker and exit code detects a stale or wrong PE.
+fn probe_windows(cc: &std::ffi::OsStr) -> Result<String, String> {
+    let scratch = NativeScratch::create().map_err(|e| e.to_string())?;
+    let source = scratch.join("probe.c");
+    let object = scratch.join("probe.obj");
+    let bin = scratch.join("probe.exe");
+    fs::write(&source, "#include <stdint.h>\nextern void trout_rt_print_i64(int64_t);\nint64_t trout_main(void) { trout_rt_print_i64(251); return 37; }\n")
+        .map_err(|e| e.to_string())?;
+    let compile = Command::new(cc)
+        .args([
+            "-target",
+            TargetProfile::WINDOWS_X64.triple,
+            "-ffreestanding",
+            "-O3",
+            "-flto=thin",
+            "-c",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .map_err(|e| format!("Clang: {e}"))?;
+    if !compile.status.success() {
+        return Err(format!(
+            "Clang ThinLTO compile failed: {}",
+            first_line(&compile.stderr)
+        ));
+    }
+    let bytes = fs::read(&object).map_err(|e| e.to_string())?;
+    crate::native::link_program(
+        trout_mir::MirType::I64,
+        &bytes,
+        trout_llvm::LtoMode::Thin,
+        "-O3",
+        true,
+        &bin,
+        &scratch,
+    )
+    .map_err(|e| e.to_string())?;
+    let output = Command::new(bin)
+        .output()
+        .map_err(|e| format!("cannot run Windows probe: {e}"))?;
+    if output.status.code() != Some(37) || output.stdout != b"251\n" {
+        return Err(format!(
+            "unexpected Windows probe output or status {}",
+            output.status
+        ));
+    }
+    Ok("lld-link, MSVC CRT and Windows SDK compiled, linked and ran the runtime probe".into())
 }
 
 fn probe_thin_lto(cc: &std::ffi::OsStr) -> (bool, String) {
@@ -174,7 +223,17 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
 
     // 2. Native runtime archive check (embedded inside CLI + optional external libtrout_rt.a)
     let embedded_rt_bytes = include_bytes!(env!("TROUT_RUNTIME_ARCHIVE")).len();
-    let external_rt = discover_external_runtime_archive();
+    let external_rt = if cfg!(windows) {
+        crate::native::resolve_cross_target_link(
+            TargetProfile::WINDOWS_X64,
+            &Default::default(),
+            true,
+        )
+        .ok()
+        .and_then(|cfg| cfg.runtime_archive)
+    } else {
+        discover_external_runtime_archive()
+    };
     let rt_ok = embedded_rt_bytes > 0;
 
     // 3. C compiler (`TROUT_CC` or `clang`) & ThinLTO probe
@@ -182,6 +241,8 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
     let cc_display = cc_os.to_string_lossy().to_string();
     let cc_source = if env::var_os("TROUT_CC").is_some_and(|v| !v.is_empty()) {
         "TROUT_CC"
+    } else if cfg!(windows) {
+        "Windows toolchain discovery"
     } else {
         "PATH"
     };
@@ -191,7 +252,14 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
         Err(e) => (false, e.to_string()),
     };
     let (thin_lto_ok, thin_lto_detail) = if cc_ok {
-        probe_thin_lto(&cc_os)
+        if cfg!(windows) {
+            match probe_windows(&cc_os) {
+                Ok(detail) => (true, detail),
+                Err(detail) => (false, detail),
+            }
+        } else {
+            probe_thin_lto(&cc_os)
+        }
     } else {
         (false, "skipped (C compiler not found)".into())
     };
@@ -206,7 +274,7 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
         .collect();
     let installed_sysroots = crate::native::list_installed_sysroots();
 
-    let overall_ok = host_ok && std_ok && rt_ok && cc_ok;
+    let overall_ok = host_ok && std_ok && rt_ok && cc_ok && (!cfg!(windows) || thin_lto_ok);
 
     if json {
         let mut root = BTreeMap::new();
@@ -311,11 +379,11 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
         }
         match &external_rt {
             Some(p) => println!(
-                "  [ok] libtrout_rt.a  : {} (embedded: {} bytes)",
+                "  [ok] {HOST_ARCHIVE}  : {} (embedded: {} bytes)",
                 p.display(),
                 embedded_rt_bytes
             ),
-            None => println!("  [ok] libtrout_rt.a  : embedded ({embedded_rt_bytes} bytes)"),
+            None => println!("  [ok] {HOST_ARCHIVE}  : embedded ({embedded_rt_bytes} bytes)"),
         }
         println!(
             "  [{}] c compiler     : {cc_display} ({cc_source}) — {cc_version}",
@@ -323,7 +391,13 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
         );
         println!(
             "  [{}] ThinLTO link   : {thin_lto_detail}",
-            if thin_lto_ok { "ok" } else { "warn" }
+            if thin_lto_ok {
+                "ok"
+            } else if cfg!(windows) {
+                "FAIL"
+            } else {
+                "warn"
+            }
         );
         if let Some(p) = &lld_elf {
             println!("  [ok] cross linker   : {} (ELF/lld)", p.display());
@@ -406,6 +480,12 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
+    let windows = target == TargetProfile::WINDOWS_X64;
+    let archive_name = if windows {
+        "trout_rt.lib"
+    } else {
+        "libtrout_rt.a"
+    };
     let mut bundle_dir: Option<PathBuf> = None;
     let mut sysroot_src: Option<PathBuf> = None;
     let mut runtime_src: Option<PathBuf> = None;
@@ -436,7 +516,7 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
             "--runtime-archive" => {
                 i += 1;
                 let Some(p) = args.get(i) else {
-                    eprintln!("error: `--runtime-archive` requires a path to `libtrout_rt.a`");
+                    eprintln!("error: `--runtime-archive` requires a path to {archive_name}");
                     return ExitCode::FAILURE;
                 };
                 runtime_src = Some(PathBuf::from(p));
@@ -468,12 +548,15 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
     }
 
     if let Some(ref b) = bundle_dir {
-        if sysroot_src.is_none() && !target.is_freestanding_wasm() {
+        if windows && sysroot_src.is_none() && b.join("sysroot").is_dir() {
+            sysroot_src = Some(b.join("sysroot"));
+        }
+        if sysroot_src.is_none() && !windows && !target.is_freestanding_wasm() {
             let sub = b.join("sysroot");
             sysroot_src = Some(if sub.is_dir() { sub } else { b.clone() });
         }
         if runtime_src.is_none() {
-            for cand in [b.join("lib/libtrout_rt.a"), b.join("libtrout_rt.a")] {
+            for cand in [b.join("lib").join(archive_name), b.join(archive_name)] {
                 if cand.is_file() {
                     runtime_src = Some(cand);
                     break;
@@ -493,13 +576,13 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         }
     }
 
-    if sysroot_src.is_none() && !target.is_freestanding_wasm() {
+    if sysroot_src.is_none() && !windows && !target.is_freestanding_wasm() {
         eprintln!("error: `trout setup sysroot` requires `--bundle DIR` or `--sysroot DIR`");
         return ExitCode::FAILURE;
     }
     let Some(src_rt) = runtime_src else {
         eprintln!(
-            "error: `trout setup sysroot` requires `--runtime-archive PATH` (or `lib/libtrout_rt.a` inside `--bundle DIR`)"
+            "error: `trout setup sysroot` requires `--runtime-archive PATH` (or lib/{archive_name} inside `--bundle DIR`)"
         );
         return ExitCode::FAILURE;
     };
@@ -520,6 +603,10 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if windows && let Err(e) = trout_llvm::windows::validate_runtime(&src_rt) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     let target_dir = match dest_dir.or_else(|| crate::native::default_sysroot_dir(target.triple)) {
         Some(d) => d,
         None => {
@@ -530,6 +617,7 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
     if let Err(e) = install_sysroot(
         &target_dir,
         &src_rt,
+        archive_name,
         sysroot_src.as_deref(),
         link_libs.as_deref(),
         force,
@@ -551,7 +639,13 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
         );
         o.insert(
             "runtime_archive".into(),
-            JsonVal::Str(target_dir.join("lib/libtrout_rt.a").display().to_string()),
+            JsonVal::Str(
+                target_dir
+                    .join("lib")
+                    .join(archive_name)
+                    .display()
+                    .to_string(),
+            ),
         );
         o.insert(
             "sysroot".into(),
@@ -576,6 +670,7 @@ fn cmd_setup_sysroot(args: &[String]) -> ExitCode {
 fn install_sysroot(
     dest: &Path,
     archive: &Path,
+    archive_name: &str,
     sysroot: Option<&Path>,
     libs: Option<&str>,
     force: bool,
@@ -590,7 +685,7 @@ fn install_sysroot(
     let work = NativeScratch::in_dir(parent)?;
     let next = work.join("bundle");
     fs::create_dir_all(next.join("lib"))?;
-    fs::copy(archive, next.join("lib/libtrout_rt.a"))?;
+    fs::copy(archive, next.join("lib").join(archive_name))?;
     if let Some(src) = sysroot {
         if work.canonicalize()?.starts_with(src.canonicalize()?) {
             return Err(Error::new(
@@ -606,6 +701,13 @@ fn install_sysroot(
 
     // Stage every input before replacing an installation, including an archive
     // supplied from the existing bundle. Serialize the rename pair across installers.
+    #[cfg(windows)]
+    let directory = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join(".trout-sysroot.lock"))?;
+    #[cfg(not(windows))]
     let directory = fs::File::open(parent)?;
     directory.lock()?;
     let previous = work.join("previous");

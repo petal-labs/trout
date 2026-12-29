@@ -33,6 +33,7 @@ jobs:
           }
           rustc -vV
       - name: Build the CLI and check interpreter, FFI and verification expectations
+        id: build
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked -p trout-cli
@@ -44,6 +45,11 @@ jobs:
           & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           $env:PATH += ";$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin"
           python ci/test_win64_codegen.py
+          if ($LASTEXITCODE) { throw 'Win64 code generation checks failed.' }
+          python -X utf8 ci/test_windows_link.py developer
+      - name: Test the bundled CLI from ordinary PowerShell
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python -X utf8 ci/test_windows_link.py standard
       - uses: actions/upload-artifact@v4
         if: always()
         with:
