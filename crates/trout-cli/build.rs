@@ -63,7 +63,6 @@ fn main() {
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .status()
         .expect("invoke Cargo for the native runtime");
-    assert!(status.success(), "failed to build libtrout_rt.a");
     // The nested Cargo invocation produces a staticlib for TARGET, which
     // can differ from the platform running this build script.
     let archive_name = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -71,6 +70,7 @@ fn main() {
     } else {
         "libtrout_rt.a"
     };
+    assert!(status.success(), "failed to build {archive_name}");
     let archive = dir.join(target).join("runtime").join(archive_name);
     println!(
         "cargo:rustc-env=TROUT_RUNTIME_ARCHIVE={}",
