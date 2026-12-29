@@ -175,8 +175,16 @@ impl Machine<'_> {
                     dest.extend_from_slice(&buf);
                     return Ok(Some(MVal::I64(n as i64)));
                 }
-                let owner = owner.as_ptr()?;
-                let root = self.views.get(&owner).map_or(owner, |(root, _)| *root);
+                let root = if code >= Op::GroupBegin as i64 && code <= Op::GroupReownHandle as i64 {
+                    match *owner {
+                        MVal::Ptr(p) => p,
+                        MVal::I64(n) => n as usize,
+                        other => other.as_ptr()?,
+                    }
+                } else {
+                    let owner = owner.as_ptr()?;
+                    self.views.get(&owner).map_or(owner, |(root, _)| *root)
+                };
                 MVal::I64(self.files.input(op.as_i64()?, &buf, arg.as_i64()?, root))
             }
             ("trout_rt_output", [op, ptr, len, arg]) => {

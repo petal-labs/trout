@@ -2,7 +2,9 @@
 //! per-instance path-dependent pool identity, sync-only effect polymorphism,
 //! executable contract subset, and transitive `@unverified` trust auditing.
 
+mod task_group;
 mod threads;
+pub use task_group::group_connection_handle;
 pub use threads::thread_handle;
 
 use crate::layout::{
@@ -1573,6 +1575,7 @@ struct CallChecker<'a> {
     pending_variants: Vec<PendingVariant>,
     resolved_calls: &'a mut ResolvedCalls,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
+    scope_var: Option<String>,
 }
 
 /// A bare use of a variant name that more than one enum declares.
@@ -1786,13 +1789,40 @@ impl CallChecker<'_> {
                 }
             }
             Pattern::Variant { path, args, .. } => {
-                let inner = ty.and_then(|t| match (t.name.as_str(), path.last_ident()) {
-                    ("Option", "Some") | ("Result", "Ok") => t.args.first(),
-                    ("Result", "Err") => t.args.get(1),
-                    _ => None,
-                });
+                let vname = path.last_ident();
+                if let Some(t) = ty {
+                    if let Some(inner) = match (t.name.as_str(), vname) {
+                        ("Option", "Some") | ("Result", "Ok") => t.args.first(),
+                        ("Result", "Err") => t.args.get(1),
+                        _ => None,
+                    } {
+                        for p in args {
+                            self.bind(p, Some(inner));
+                        }
+                        return;
+                    }
+                    if let Some(e) = self.index.enums.get(&t.name)
+                        && let Some(v) = e.variants.iter().find(|v| v.name == vname)
+                    {
+                        let bindings: BTreeMap<String, ValueType> = e
+                            .generics
+                            .iter()
+                            .filter(|g| !g.is_effect)
+                            .map(|g| g.name.clone())
+                            .zip(t.args.iter().cloned())
+                            .collect();
+                        for (i, p) in args.iter().enumerate() {
+                            let fty = v
+                                .fields
+                                .get(i)
+                                .and_then(|ft| ValueType::from_ast(ft, &bindings));
+                            self.bind(p, fty.as_ref());
+                        }
+                        return;
+                    }
+                }
                 for p in args {
-                    self.bind(p, inner);
+                    self.bind(p, None);
                 }
             }
             _ => {}
@@ -2044,6 +2074,12 @@ impl CallChecker<'_> {
             ExprKind::Bracket { target, items } => (target.as_mut(), items.as_slice()),
             _ => (callee, &[][..]),
         };
+        if let ExprKind::Field { target: recv, name } = &target.kind
+            && matches!(&recv.kind, ExprKind::Ident(s) if Some(s) == self.scope_var.as_ref())
+            && matches!(name.as_str(), "group" | "group_with")
+        {
+            return self.check_task_group_call(call_span, name, explicit, args);
+        }
         let receiver = match &target.kind {
             ExprKind::Field { target, .. } => self.types.get(&target.span).cloned(),
             _ => None,
@@ -2484,6 +2520,19 @@ impl visit::VisitMut for CallChecker<'_> {
             self.expr(body);
             self.ret = outer_ret;
             self.locals = outer;
+        } else if let ExprKind::AsyncScope {
+            pool_expr,
+            scope_var,
+            body,
+        } = &mut e.kind
+        {
+            self.expr(&mut pool_expr.expr);
+            let prev_scope = self.scope_var.replace(scope_var.clone());
+            let outer = self.locals.clone();
+            self.locals.insert(scope_var.clone(), None);
+            self.block(body);
+            self.locals = outer;
+            self.scope_var = prev_scope;
         } else {
             visit::walk_expr_mut(e, self);
         }
@@ -2796,6 +2845,7 @@ fn resolve_calls<'a>(
             pending_variants: Vec::new(),
             resolved_calls: &mut resolved_calls,
             diagnostics,
+            scope_var: None,
         };
         for c in &mut f.sig.contracts {
             checker.expr(&mut c.expr);

@@ -150,7 +150,25 @@ impl Op {
             | Self::ChannelWaitRecv
             | Self::ChannelSent
             | Self::ChannelReceived
-            | Self::ChannelClosed => Core,
+            | Self::ChannelClosed
+            | Self::GroupBegin
+            | Self::GroupReserve
+            | Self::GroupReleasePermit
+            | Self::GroupSpawnReserved
+            | Self::GroupSelectSlot
+            | Self::GroupSelectProducer
+            | Self::GroupPopReady
+            | Self::GroupCompleteOk
+            | Self::GroupCompleteErr
+            | Self::GroupPopNext
+            | Self::GroupTakeErrorSlot
+            | Self::GroupReclaimSlot
+            | Self::GroupPopCancel
+            | Self::GroupCancelAck
+            | Self::GroupClose
+            | Self::GroupCancelAll
+            | Self::GroupQuery
+            | Self::GroupReownHandle => Core,
 
             Self::FileOpen
             | Self::FileCreate

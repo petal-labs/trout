@@ -75,6 +75,7 @@ impl CallChecker<'_> {
                     pending_variants: Vec::new(),
                     resolved_calls: &mut calls,
                     diagnostics: &mut diagnostics,
+                    scope_var: None,
                 };
                 visit::VisitMut::expr(&mut checker, &mut typed);
                 if let Some(error) = diagnostics.into_iter().next() {

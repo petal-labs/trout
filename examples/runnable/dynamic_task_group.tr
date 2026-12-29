@@ -1,0 +1,80 @@
+//! Runnable producer/consumer example using a bounded dynamic task group (`std::task`).
+//!
+//! Completes more tasks than its fixed capacity while reusing disjoint stackless frames
+//! and preserving structured cancellation and completion-before-reclaim invariants.
+use std::clock
+
+use std::task
+
+fn process_item(id: i64) -> Result[i64, i64] ! Async, Clock {
+    let delay_ms = (id % 3) + 1
+    clock::sleep_ms(delay_ms).await
+    Ok(id * id + 1)
+}
+
+fn run_bounded_pipeline(total: i64, capacity: i64) -> Result[i64, i64] ! Async, Clock {
+    let mut tasks = TaskPool::fixed(capacity)
+    pool frames = StackPool::fixed(32768)
+    let res = async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, capacity, process_item) {
+            Ok(group) => group,
+            Err(_) => return Err(-1),
+        }
+        let mut submitted = 0
+        let mut completed = 0
+        let mut checksum = 0
+        while submitted < total {
+            match g.try_reserve() {
+                Ok(permit) => {
+                    let _ = g.spawn_reserved(move permit, submitted)
+                    submitted += 1
+                },
+                Err(task::Full) => {
+                    match g.next().await {
+                        Ok(Some(v)) => {
+                            checksum += v
+                            completed += 1
+                        },
+                        Ok(None) => break,
+                        Err(e) => return Err(e),
+                    }
+                },
+                Err(_) => return Err(-2),
+            }
+        }
+        let _ = g.close()
+        while true {
+            match g.next().await {
+                Ok(Some(v)) => {
+                    checksum += v
+                    completed += 1
+                },
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if completed != total {
+            return Err(-3)
+        }
+        Ok(checksum)
+    }
+    res
+}
+
+@sim_test(42)
+fn bounded_pipeline_reuses_slots_deterministically() ! Async, Clock {
+    match run_bounded_pipeline(64, 4).await {
+        Ok(sum) => assert(sum == 85408),
+        Err(_) => assert(false),
+    }
+}
+
+fn main() -> i64 ! Async, Clock, IO {
+    match run_bounded_pipeline(32, 4).await {
+        Ok(sum) => {
+            println(sum)
+            0
+        },
+        Err(code) => code,
+    }
+}

@@ -94,6 +94,7 @@ pub struct TelemetrySnapshot {
     pub cancellations_acked: u64,
     pub acks_total: u64,
     pub premature_reclaim_rejections: u64,
+    pub stale_wakes_rejected: u64,
     // I/O & reactor
     pub outstanding_io_current: u64,
     pub outstanding_io_peak: u64,
@@ -143,7 +144,7 @@ impl TelemetrySnapshot {
                 "\"reserved_bytes_live\":{},\"reserved_bytes_peak\":{},",
                 "\"ready_depth_current\":{},\"ready_depth_peak\":{},\"poll_count\":{},\"wakeups\":{},",
                 "\"cancellations_requested\":{},\"cancellations_acked\":{},\"acks_total\":{},",
-                "\"premature_reclaim_rejections\":{},",
+                "\"premature_reclaim_rejections\":{},\"stale_wakes_rejected\":{},",
                 "\"outstanding_io_current\":{},\"outstanding_io_peak\":{},",
                 "\"reactor_registrations\":{},\"reactor_polls\":{},\"reactor_events\":{},\"timer_sleeps\":{},",
                 "\"threads_spawned\":{},\"threads_live\":{},\"threads_peak\":{},",
@@ -177,6 +178,7 @@ impl TelemetrySnapshot {
             self.cancellations_acked,
             self.acks_total,
             self.premature_reclaim_rejections,
+            self.stale_wakes_rejected,
             self.outstanding_io_current,
             self.outstanding_io_peak,
             self.reactor_registrations,
@@ -268,6 +270,7 @@ impl SchedulerTelemetry {
                 cancellations_acked: 0,
                 acks_total: 0,
                 premature_reclaim_rejections: 0,
+                stale_wakes_rejected: 0,
                 outstanding_io_current: 0,
                 outstanding_io_peak: 0,
                 reactor_registrations: 0,
@@ -531,6 +534,84 @@ impl SchedulerTelemetry {
         }
         self.snapshot.premature_reclaim_rejections =
             self.snapshot.premature_reclaim_rejections.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_stale_wake_rejected(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.stale_wakes_rejected = self.snapshot.stale_wakes_rejected.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_group_begin(&mut self, reserved_bytes: u64) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.scopes_started = s.scopes_started.saturating_add(1);
+        s.live_scopes = s.live_scopes.saturating_add(1);
+        if s.live_scopes > s.peak_scopes {
+            s.peak_scopes = s.live_scopes;
+        }
+        s.reserved_bytes_live = s.reserved_bytes_live.saturating_add(reserved_bytes);
+        if s.reserved_bytes_live > s.reserved_bytes_peak {
+            s.reserved_bytes_peak = s.reserved_bytes_live;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_group_admit(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.tasks_admitted = s.tasks_admitted.saturating_add(1);
+        s.live_tasks = s.live_tasks.saturating_add(1);
+        if s.live_tasks > s.peak_tasks {
+            s.peak_tasks = s.live_tasks;
+        }
+        s.ready_depth_current = s.ready_depth_current.saturating_add(1);
+        if s.ready_depth_current > s.ready_depth_peak {
+            s.ready_depth_peak = s.ready_depth_current;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_group_complete(&mut self, failed: bool, was_ready: bool) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        if failed {
+            s.tasks_failed = s.tasks_failed.saturating_add(1);
+        } else {
+            s.tasks_completed = s.tasks_completed.saturating_add(1);
+        }
+        s.live_tasks = s.live_tasks.saturating_sub(1);
+        if was_ready {
+            s.ready_depth_current = s.ready_depth_current.saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_group_slot_reclaimed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.snapshot.slots_reclaimed = self.snapshot.slots_reclaimed.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn on_group_end(&mut self, reserved_bytes: u64) {
+        if !self.enabled {
+            return;
+        }
+        let s = &mut self.snapshot;
+        s.scopes_completed = s.scopes_completed.saturating_add(1);
+        s.live_scopes = s.live_scopes.saturating_sub(1);
+        s.reserved_bytes_live = s.reserved_bytes_live.saturating_sub(reserved_bytes);
     }
 
     #[inline]

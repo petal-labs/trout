@@ -17,14 +17,14 @@ pub(super) struct InlineReturn {
 }
 #[derive(Clone)]
 pub(super) struct Child {
-    pc: String,
-    dispatch: String,
-    start: String,
-    next: String,
-    failed: String,
-    assembled: String,
-    depth: usize,
-    sites: Vec<(String, String)>,
+    pub(super) pc: String,
+    pub(super) dispatch: String,
+    pub(super) start: String,
+    pub(super) next: String,
+    pub(super) failed: String,
+    pub(super) assembled: String,
+    pub(super) depth: usize,
+    pub(super) sites: Vec<(String, String)>,
 }
 struct Payload {
     ptr: String,
@@ -243,7 +243,13 @@ impl FnLowerer<'_> {
         name: &str,
         params: Vec<(MirOperand, MirType)>,
     ) -> MirOperand {
-        if self.task.is_none() || !op.can_suspend() {
+        if !op.can_suspend() {
+            return self.runtime_call(name, MirType::I64, params);
+        }
+        if self.task.is_none() {
+            if self.group_scope.is_some() {
+                return self.group_producer_suspendable_call(op, name, params);
+            }
             return self.runtime_call(name, MirType::I64, params);
         }
         let resume = self.fresh_bb("resume_io");
@@ -292,6 +298,20 @@ impl FnLowerer<'_> {
         };
         if pool.mode != ParamMode::Mut {
             return Err(err("async scope requires mut TaskPool"));
+        }
+        let (group_uses, static_uses) = task_group::scan_scope_uses(body, scope);
+        if group_uses > 0 {
+            if static_uses > 0 {
+                return Err(err(
+                    "cannot mix `scope.group` with static `spawn`/`try_join`/`race` in the same `async scope`",
+                ));
+            }
+            if group_uses > 1 {
+                return Err(err(
+                    "at most one `scope.group` or `scope.group_with` is allowed per `async scope`",
+                ));
+            }
+            return self.lower_dynamic_group_scope(capacity, scope, body, expected);
         }
         let race = body.tail.as_deref().and_then(|tail| {
             if let ExprKind::Await(call) = &tail.kind {
@@ -454,7 +474,7 @@ impl FnLowerer<'_> {
 
     // Nested frames yield to their parent round, preserving child PCs. Restore
     // the same parked scope before normal resumption or cancellation cleanup.
-    fn park_scope(&mut self, parent: &mut Child, cancel_nested: &str) {
+    pub(super) fn park_scope(&mut self, parent: &mut Child, cancel_nested: &str) {
         let resume = self.fresh_bb("resume_scope");
         let cancel = self.fresh_bb("cancel_scope");
         self.schedule(Op::ScopePark, C(0));
@@ -678,6 +698,7 @@ mod tests {
             regions: Regions::default(),
             task: None,
             inline: Vec::new(),
+            group_scope: None,
             loop_stack: Vec::new(),
         };
         for op in Op::ALL.iter().copied() {
