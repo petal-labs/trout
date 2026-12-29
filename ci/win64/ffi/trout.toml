@@ -4,4 +4,4 @@ version = "0.1.0"
 entry = "interop.tr"
 
 [trust]
-modules = ["ffi.win64"]
+modules = ["interop.tr"]

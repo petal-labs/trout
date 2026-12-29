@@ -61,6 +61,7 @@ fn module_approval_checks_the_source_and_does_not_authorize_a_sibling() {
         "src/main.tr",
         "src//main.tr",
         "src/other.tr",
+        "ffi.win64",
     ] {
         fs::write(
             root.join("trout.toml"),
@@ -75,7 +76,7 @@ fn module_approval_checks_the_source_and_does_not_authorize_a_sibling() {
             } else {
                 resolve_project(&root)
             };
-            if path.ends_with("other.tr") {
+            if matches!(path, "src/other.tr" | "ffi.win64") {
                 assert_eq!(result.unwrap_err().code, "L0102");
             } else {
                 assert_eq!(result.unwrap().manifest.trust_modules, ["src/main.tr"]);
