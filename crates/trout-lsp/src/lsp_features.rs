@@ -10,6 +10,7 @@ use crate::json_rpc::{json_bool, json_int, json_obj_get, json_str};
 use crate::lsp::{
     IndexedSymbol, LspState, build_formatting_edits, fmt_type, make_location, span_to_lsp_range,
 };
+use crate::positions::{EditorMap, lsp_pos_to_offset};
 use std::collections::{BTreeMap, BTreeSet};
 use trout_check::CheckOptions;
 use trout_core::JsonVal;
@@ -17,7 +18,7 @@ use trout_kernel::ProofStatus;
 use trout_syntax::ast::*;
 use trout_syntax::lexer::{Keyword, TokenKind, lex};
 use trout_syntax::parser::is_primitive_type;
-use trout_syntax::{SourceFileMap, Span, parse_source};
+use trout_syntax::{Span, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
 
 pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
@@ -308,7 +309,8 @@ fn scan_comment_spans(src: &str) -> Vec<Span> {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-            out.push(Span::new(start, i));
+            let end = if bytes[i - 1] == b'\r' { i - 1 } else { i };
+            out.push(Span::new(start, end));
             continue;
         }
         i += 1;
@@ -322,7 +324,7 @@ pub fn build_semantic_tokens_full(state: &LspState, uri: &str) -> JsonVal {
         o.insert("data".into(), JsonVal::Array(vec![]));
         return JsonVal::Object(o);
     };
-    let map = SourceFileMap::new(uri, src);
+    let map = EditorMap::new(uri, src);
     let symbols = state.index_symbols();
     let ctx = parse_source(src)
         .map(|ast| collect_semantic_context(&ast, &symbols))
@@ -849,7 +851,7 @@ fn collect_block_inlay_hints(
     blk: &Block,
     env: &mut BTreeMap<String, String>,
     fn_sigs: &BTreeMap<String, FnSig>,
-    map: &SourceFileMap,
+    map: &EditorMap,
     range: Option<((usize, usize), (usize, usize))>,
     hints: &mut Vec<JsonVal>,
 ) {
@@ -932,7 +934,7 @@ fn collect_expr_nested_blocks(
     expr: &Expr,
     env: &mut BTreeMap<String, String>,
     fn_sigs: &BTreeMap<String, FnSig>,
-    map: &SourceFileMap,
+    map: &EditorMap,
     range: Option<((usize, usize), (usize, usize))>,
     hints: &mut Vec<JsonVal>,
 ) {
@@ -1026,7 +1028,7 @@ pub fn build_inlay_hints(state: &LspState, uri: &str, params: Option<&JsonVal>) 
     let Ok(ast) = parse_source(src) else {
         return JsonVal::Array(vec![]);
     };
-    let map = SourceFileMap::new(uri, src);
+    let map = EditorMap::new(uri, src);
     let range = parse_lsp_range(params);
     let checked = state.db.check(CheckOptions {
         strict_verify: false,
@@ -1126,7 +1128,7 @@ pub fn build_proof_status(state: &LspState, uri: &str) -> JsonVal {
     if let Some(src) = state.raw_docs.get(uri)
         && let Ok(ast) = parse_source(src)
     {
-        let map = SourceFileMap::new(uri, src);
+        let map = EditorMap::new(uri, src);
         let files = state.db.files();
         let reports = verify_workspace(&files, &state.db.trust_modules, &state.db.policy);
 
@@ -1206,27 +1208,6 @@ pub fn build_proof_status(state: &LspState, uri: &str) -> JsonVal {
 // -----------------------------------------------------------------------------
 // Find References & Rename (`textDocument/references`, `prepareRename`, `rename`)
 // -----------------------------------------------------------------------------
-
-fn lsp_pos_to_offset(src: &str, line: usize, character: usize) -> usize {
-    let mut cur_line = 0usize;
-    let mut line_start = 0usize;
-    for (idx, b) in src.bytes().enumerate() {
-        if cur_line == line {
-            line_start = idx;
-            break;
-        }
-        if b == b'\n' {
-            cur_line += 1;
-            line_start = idx + 1;
-        }
-    }
-    if cur_line < line {
-        return src.len();
-    }
-    let line_slice = &src[line_start..];
-    let line_end = line_slice.find('\n').unwrap_or(line_slice.len());
-    line_start + character.min(line_end)
-}
 
 fn ident_token_at(src: &str, line: usize, character: usize) -> Option<(String, Span)> {
     let offset = lsp_pos_to_offset(src, line, character);
@@ -1371,7 +1352,7 @@ pub fn build_references(
             if !include_decl && is_declaration_token(doc_src, sp, &word) {
                 continue;
             }
-            let map = SourceFileMap::new(&doc_uri, doc_src);
+            let map = EditorMap::new(&doc_uri, doc_src);
             locs.push(make_location(&doc_uri, sp, &map));
         }
     }
@@ -1385,7 +1366,7 @@ pub fn build_prepare_rename(state: &LspState, uri: &str, pos: (usize, usize)) ->
     let Some((word, span)) = ident_token_at(src, pos.0, pos.1) else {
         return JsonVal::Null;
     };
-    let map = SourceFileMap::new(uri, src);
+    let map = EditorMap::new(uri, src);
     let mut o = BTreeMap::new();
     o.insert("range".into(), span_to_lsp_range(span, &map));
     o.insert("placeholder".into(), JsonVal::Str(word));
@@ -1426,7 +1407,7 @@ pub fn build_rename(
     let mut by_uri: BTreeMap<String, Vec<JsonVal>> = BTreeMap::new();
     for (doc_uri, sp) in hits {
         if let Some(doc_src) = state.raw_docs.get(&doc_uri) {
-            let map = SourceFileMap::new(&doc_uri, doc_src);
+            let map = EditorMap::new(&doc_uri, doc_src);
             let mut edit = BTreeMap::new();
             edit.insert("range".into(), span_to_lsp_range(sp, &map));
             edit.insert("newText".into(), JsonVal::Str(new_name.to_string()));
@@ -1552,7 +1533,7 @@ fn make_single_edit_code_action(
     uri: &str,
     insert_span: Span,
     new_text: String,
-    map: &SourceFileMap,
+    map: &EditorMap,
 ) -> JsonVal {
     let mut edit = BTreeMap::new();
     edit.insert("range".into(), span_to_lsp_range(insert_span, map));
@@ -1609,7 +1590,7 @@ pub fn build_code_actions(
     let Ok(ast) = parse_source(src) else {
         return JsonVal::Array(vec![]);
     };
-    let map = SourceFileMap::new(uri, src);
+    let map = EditorMap::new(uri, src);
     let req_range = parse_lsp_range(params);
 
     let mut actions = Vec::new();

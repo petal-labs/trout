@@ -176,6 +176,42 @@ See the [manifest example](book/src/packages-and-workspaces.md) and [registry pr
 - `trout query surface --json` lists public signatures and contracts. Other queries include `proof`, `effects`, `layout` and `trust-audit`.
 - `trout lsp` and `trout mcp` start the [editor and coding agent servers](book/src/editor-and-agents.md) over standard input and output.
 
+## Editor and agent protocols
+
+Run `trout lsp` or `trout mcp` directly with binary pipes. Protocol messages use
+UTF-8. LSP counts body **bytes** in `Content-Length`, while MCP sends one JSON
+object per line. Read stderr separately. Requests run synchronously. A late
+cancellation notification is harmless, but cannot interrupt a running tool.
+For orderly LSP shutdown, wait for the `shutdown` response and send `exit`.
+Closing stdin ends either server.
+
+LSP accepts absolute file URIs such as `file:///C:/Trout%20work/a%23b.tr`.
+Windows also accepts `file://server/share/src/main.tr`. Escape literal percent
+signs as `%25`. Encode each path component separately and leave separators
+intact. MCP accepts these URIs or native paths for project inputs, files,
+baselines and output. Native paths are literal. Existing file aliases in a
+file list count once, with the first path retained for diagnostics.
+
+LSP positions count UTF-16 code units from zero. A non-BMP scalar takes two
+units. LF and CRLF each advance one line. For a CLI or MCP byte column, count
+the UTF-16 units in the text before the indicated byte on that line. Subtract
+one from one-based line numbers for LSP.
+
+The nearest `trout.toml` selects the project. The server uses full document
+sync. Saves and file renames refresh disk modules while preserving open
+buffers. Closing a document drops its overlay. Use
+`initializationOptions.target` to select a target or send
+`workspace/didChangeConfiguration` with
+`{"settings":{"trout":{"target":"x86_64-pc-windows-msvc"}}}` to recheck
+open buffers. MCP reads the project from disk on each call.
+
+To reproduce the native protocol checks, run `cargo build --locked -p trout-cli`
+and `python3 -X utf8 ci/test_protocols.py` (use `python` on Windows). Set
+`TROUT_BIN` to exercise an installed executable. The harness copies the
+executable outside the checkout, uses isolated caches and records startup,
+edit, query and resource samples in `target/protocols/results.json`.
+Compare results only on matching hardware and builds.
+
 ## Try the examples
 
 From the repository root, pass a file or a manifest directly.

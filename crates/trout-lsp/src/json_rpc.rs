@@ -70,10 +70,12 @@ pub fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<JsonVal>, St
         if trimmed.is_empty() {
             break;
         }
-        if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
+        if let Some((key, rest)) = trimmed.split_once(':')
+            && key.eq_ignore_ascii_case("Content-Length")
         {
+            if content_len.is_some() {
+                return Err("duplicate Content-Length header".into());
+            }
             content_len = Some(
                 rest.trim()
                     .parse::<usize>()
@@ -370,6 +372,18 @@ impl<'a> JsonParser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lengths_count_utf8_bytes_and_duplicate_headers_are_ambiguous() {
+        let body = r#""🐟""#;
+        let frame = format!("CONTENT-LENGTH: {}\r\n\r\n{body}", body.len());
+        assert_eq!(
+            super::read_lsp_message(&mut frame.as_bytes()).unwrap(),
+            Some(super::JsonVal::Str("🐟".into()))
+        );
+        let duplicate = format!("Content-Length: 1\r\n{frame}");
+        assert!(super::read_lsp_message(&mut duplicate.as_bytes()).is_err());
+    }
 
     #[test]
     fn unicode_escapes_decode_surrogate_pairs_and_refuse_unpaired_ones() {

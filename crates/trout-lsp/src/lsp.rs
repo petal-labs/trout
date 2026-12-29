@@ -24,15 +24,16 @@ use crate::lsp_features::{
     build_code_actions, build_inlay_hints, build_prepare_rename, build_proof_status,
     build_references, build_rename, build_semantic_tokens_full, semantic_tokens_capability,
 };
+use crate::positions::{EditorMap, byte_column};
+use crate::session::{Session, document_uri};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
-use trout_check::manifest::resolve_project;
+use std::path::PathBuf;
 use trout_check::{CheckOptions, VerifierPolicy};
 use trout_core::JsonVal;
 use trout_db::TroutDb;
 use trout_syntax::ast::*;
-use trout_syntax::{SourceFileMap, Span, format_file, parse_source};
+use trout_syntax::{Span, format_file, parse_source};
 use trout_verify::{VerificationReport, verify_workspace};
 
 #[derive(Debug, Clone)]
@@ -51,53 +52,13 @@ pub(crate) struct IndexedSymbol {
 pub(crate) struct LspState {
     pub(crate) db: TroutDb,
     pub(crate) raw_docs: BTreeMap<String, String>,
-    pub(crate) workspace_root: Option<PathBuf>,
-    pub(crate) manifest_loaded: Option<PathBuf>,
+    pub(crate) open: BTreeMap<String, String>,
+    pub(crate) manifest: Option<PathBuf>,
+    pub(crate) target: Option<trout_check::TargetProfile>,
+    pub(crate) error: Option<String>,
 }
 
 impl LspState {
-    fn new() -> Self {
-        Self {
-            db: TroutDb::new(),
-            raw_docs: BTreeMap::new(),
-            workspace_root: None,
-            manifest_loaded: None,
-        }
-    }
-
-    /// Discovers `trout.toml` from `dir` or its ancestors and loads all project modules into `db`.
-    fn maybe_load_manifest_for_path(&mut self, start: &Path) {
-        let mut cur = if start.is_dir() {
-            Some(start)
-        } else {
-            start.parent()
-        };
-        while let Some(dir) = cur {
-            let candidate = dir.join("trout.toml");
-            if candidate.is_file() {
-                if self.manifest_loaded.as_deref() == Some(candidate.as_path()) {
-                    return;
-                }
-                if let Ok(proj) = resolve_project(&candidate) {
-                    self.db.trust_modules = proj.manifest.effective_trust_entries();
-                    self.db.policy.rlimit = proj.manifest.rlimit;
-                    self.db.package_policy = proj.package_policy.clone();
-                    self.workspace_root = Some(proj.root_dir.clone());
-                    self.manifest_loaded = Some(candidate);
-                    for (fpath, src, _) in proj.files {
-                        let uri = trout_check::paths::file_uri(&fpath);
-                        if !self.raw_docs.contains_key(&uri) {
-                            let _ = self.db.set_file(&uri, &src);
-                            self.raw_docs.insert(uri, src);
-                        }
-                    }
-                }
-                return;
-            }
-            cur = dir.parent();
-        }
-    }
-
     pub(crate) fn index_symbols(&self) -> Vec<IndexedSymbol> {
         let mut out = Vec::new();
         for (uri, src, ast) in self.db.parsed_entries() {
@@ -255,7 +216,7 @@ impl LspState {
 }
 
 pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(), String> {
-    let mut state = LspState::new();
+    let mut session = Session::default();
     let mut shutdown_requested = false;
 
     while let Some(msg) = read_lsp_message(reader)? {
@@ -264,48 +225,38 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
             .unwrap_or("");
         let id = json_obj_get(&msg, "id").cloned();
 
+        if method == "exit" {
+            break;
+        }
+        if shutdown_requested {
+            if let Some(id) = id {
+                write_lsp_message(writer, &rpc_error(id, -32600, "server is shutting down"))?;
+            }
+            continue;
+        }
+        let params = json_obj_get(&msg, "params");
+        let client = params
+            .and_then(|p| json_obj_get(p, "textDocument"))
+            .and_then(|td| json_obj_get(td, "uri"))
+            .and_then(json_str)
+            .unwrap_or("");
+        let Some(uri) = document_uri(client) else {
+            if let Some(id) = id {
+                write_lsp_message(writer, &rpc_error(id, -32602, "invalid file URI"))?;
+            }
+            continue;
+        };
+        let state = session.project(&uri);
         match method {
             "initialize" => {
-                // Discover trout.toml from rootUri / rootPath / workspaceFolders[0].uri
-                if let Some(params) = json_obj_get(&msg, "params") {
-                    if let Some(options) = json_obj_get(params, "initializationOptions") {
-                        match crate::requested_target(options) {
-                            Ok(Some(target)) => state.db.set_target(target),
-                            Ok(None) => {}
-                            Err(message) => {
-                                if let Some(id) = id {
-                                    write_lsp_message(writer, &rpc_error(id, -32602, message))?;
-                                }
-                                continue;
-                            }
-                        }
+                if let Some(params) = params
+                    && let Err(message) = session.initialize(params)
+                {
+                    if let Some(id) = id {
+                        write_lsp_message(writer, &rpc_error(id, -32602, message))?;
                     }
-                    let root_str = json_obj_get(params, "rootUri")
-                        .and_then(json_str)
-                        .or_else(|| json_obj_get(params, "rootPath").and_then(json_str))
-                        .or_else(|| {
-                            if let Some(JsonVal::Array(ws)) =
-                                json_obj_get(params, "workspaceFolders")
-                            {
-                                ws.first()
-                                    .and_then(|w| json_obj_get(w, "uri"))
-                                    .and_then(json_str)
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(p) = root_str.and_then(|rs| {
-                        if rs.contains("://") {
-                            trout_check::paths::path_from_uri(rs)
-                        } else {
-                            Some(PathBuf::from(rs))
-                        }
-                    }) {
-                        state.workspace_root = Some(p.clone());
-                        state.maybe_load_manifest_for_path(&p);
-                    }
+                    continue;
                 }
-
                 let mut comp_opts = BTreeMap::new();
                 comp_opts.insert(
                     "triggerCharacters".into(),
@@ -325,7 +276,15 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                 );
 
                 let mut caps = BTreeMap::new();
-                caps.insert("textDocumentSync".into(), JsonVal::Int(1)); // Full sync
+                caps.insert("positionEncoding".into(), JsonVal::Str("utf-16".into()));
+                caps.insert(
+                    "textDocumentSync".into(),
+                    crate::json_rpc::parse_json(
+                        r#"{"openClose":true,"change":1,"save":{"includeText":true}}"#,
+                    )?,
+                );
+                caps.insert("workspace".into(), crate::json_rpc::parse_json(
+                    r#"{"fileOperations":{"didRename":{"filters":[{"scheme":"file","pattern":{"glob":"**/*.tr"}}]}}}"#)?);
                 caps.insert("hoverProvider".into(), JsonVal::Bool(true));
                 caps.insert("definitionProvider".into(), JsonVal::Bool(true));
                 caps.insert("referencesProvider".into(), JsonVal::Bool(true));
@@ -357,85 +316,50 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                 }
             }
             "initialized" => {}
-            "textDocument/didOpen" => {
-                if let Some(params) = json_obj_get(&msg, "params")
-                    && let Some(td) = json_obj_get(params, "textDocument")
-                    && let (Some(uri), Some(text)) = (
-                        json_obj_get(td, "uri").and_then(json_str),
-                        json_obj_get(td, "text").and_then(json_str),
-                    )
+            "textDocument/didOpen"
+            | "textDocument/didChange"
+            | "textDocument/didSave"
+            | "textDocument/didClose" => {
+                if let Some(params) = params
+                    && !uri.is_empty()
                 {
-                    if let Some(path) = trout_check::paths::path_from_uri(uri) {
-                        state.maybe_load_manifest_for_path(&path);
-                    }
-                    let norm_uri = canonicalize_uri(uri);
-                    state.raw_docs.insert(norm_uri.clone(), text.to_string());
-                    let diags = update_and_diagnose(&mut state.db, &norm_uri, text);
-                    write_lsp_message(writer, &publish_diagnostics_notif(uri, diags))?;
+                    state.sync(method, &uri, client, params, writer)?;
                 }
             }
-            "textDocument/didChange" => {
-                if let Some(params) = json_obj_get(&msg, "params")
-                    && let Some(td) = json_obj_get(params, "textDocument")
-                    && let Some(uri) = json_obj_get(td, "uri").and_then(json_str)
-                    && let Some(JsonVal::Array(changes)) = json_obj_get(params, "contentChanges")
-                    && let Some(last) = changes.last()
-                    && let Some(text) = json_obj_get(last, "text").and_then(json_str)
-                {
-                    let norm_uri = canonicalize_uri(uri);
-                    state.raw_docs.insert(norm_uri.clone(), text.to_string());
-                    let diags = update_and_diagnose(&mut state.db, &norm_uri, text);
-                    write_lsp_message(writer, &publish_diagnostics_notif(uri, diags))?;
+            "workspace/didChangeConfiguration" => {
+                if let Some(params) = params {
+                    session.configure(params, writer)?;
                 }
             }
-            "textDocument/didClose" => {}
+            "workspace/didRenameFiles" => {
+                if let Some(params) = params {
+                    session.rename(params, writer)?;
+                }
+            }
             "textDocument/hover" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
                     let pos = extract_position(params);
-                    let hover = build_hover(&state, &canonicalize_uri(uri), pos);
+                    let hover = build_hover(state, &uri, pos);
                     write_lsp_message(writer, &rpc_result(req_id, hover))?;
                 }
             }
             "textDocument/definition" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
                     let pos = extract_position(params);
-                    let loc = build_definition(&state, &canonicalize_uri(uri), pos);
+                    let loc = build_definition(state, &uri, pos);
                     write_lsp_message(writer, &rpc_result(req_id, loc))?;
                 }
             }
             "textDocument/completion" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
                     let pos = extract_position(params);
-                    let items = build_completions(&state, &canonicalize_uri(uri), pos);
+                    let items = build_completions(state, &uri, pos);
                     write_lsp_message(writer, &rpc_result(req_id, items))?;
                 }
             }
             "textDocument/documentSymbol" => {
                 if let Some(req_id) = id {
-                    let uri = json_obj_get(&msg, "params")
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
-                    let syms = build_document_symbols(&state, &canonicalize_uri(uri));
+                    let syms = build_document_symbols(state, &uri);
                     write_lsp_message(writer, &rpc_result(req_id, syms))?;
                 }
             }
@@ -445,84 +369,50 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                         .and_then(|p| json_obj_get(p, "query"))
                         .and_then(json_str)
                         .unwrap_or("");
-                    let syms = build_workspace_symbols(&state, query);
+                    let syms = build_workspace_symbols(state, query);
                     write_lsp_message(writer, &rpc_result(req_id, syms))?;
                 }
             }
             "textDocument/formatting" => {
                 if let Some(req_id) = id {
-                    let uri = json_obj_get(&msg, "params")
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
-                    let edits = build_formatting_edits(&state.raw_docs, &canonicalize_uri(uri));
+                    let edits = build_formatting_edits(&state.raw_docs, &uri);
                     write_lsp_message(writer, &rpc_result(req_id, edits))?;
                 }
             }
             "textDocument/semanticTokens/full" => {
                 if let Some(req_id) = id {
-                    let uri = json_obj_get(&msg, "params")
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
-                    let tokens = build_semantic_tokens_full(&state, &canonicalize_uri(uri));
+                    let tokens = build_semantic_tokens_full(state, &uri);
                     write_lsp_message(writer, &rpc_result(req_id, tokens))?;
                 }
             }
             "textDocument/inlayHint" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
-                    let hints = build_inlay_hints(&state, &canonicalize_uri(uri), params);
+                    let hints = build_inlay_hints(state, &uri, params);
                     write_lsp_message(writer, &rpc_result(req_id, hints))?;
                 }
             }
             "textDocument/references" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
                     let pos = extract_position(params);
-                    let refs = build_references(&state, &canonicalize_uri(uri), pos, params);
+                    let refs = build_references(state, &uri, pos, params);
                     write_lsp_message(writer, &rpc_result(req_id, refs))?;
                 }
             }
             "textDocument/prepareRename" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
                     let pos = extract_position(params);
-                    let prep = build_prepare_rename(&state, &canonicalize_uri(uri), pos);
+                    let prep = build_prepare_rename(state, &uri, pos);
                     write_lsp_message(writer, &rpc_result(req_id, prep))?;
                 }
             }
             "textDocument/rename" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
                     let pos = extract_position(params);
                     let new_name = params
                         .and_then(|p| json_obj_get(p, "newName"))
                         .and_then(json_str)
                         .unwrap_or("");
-                    match build_rename(&state, &canonicalize_uri(uri), pos, new_name) {
+                    match build_rename(state, &uri, pos, new_name) {
                         Ok(edit) => write_lsp_message(writer, &rpc_result(req_id, edit))?,
                         Err(e) => write_lsp_message(writer, &rpc_error(req_id, -32602, e))?,
                     }
@@ -530,24 +420,13 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
             }
             "textDocument/codeAction" => {
                 if let Some(req_id) = id {
-                    let params = json_obj_get(&msg, "params");
-                    let uri = params
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
-                    let actions = build_code_actions(&state, &canonicalize_uri(uri), uri, params);
+                    let actions = build_code_actions(state, &uri, client, params);
                     write_lsp_message(writer, &rpc_result(req_id, actions))?;
                 }
             }
             "trout/proofStatus" => {
                 if let Some(req_id) = id {
-                    let uri = json_obj_get(&msg, "params")
-                        .and_then(|p| json_obj_get(p, "textDocument"))
-                        .and_then(|t| json_obj_get(t, "uri"))
-                        .and_then(json_str)
-                        .unwrap_or("");
-                    let status = build_proof_status(&state, &canonicalize_uri(uri));
+                    let status = build_proof_status(state, &uri);
                     write_lsp_message(writer, &rpc_result(req_id, status))?;
                 }
             }
@@ -557,16 +436,9 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
                     write_lsp_message(writer, &rpc_result(req_id, JsonVal::Null))?;
                 }
             }
-            "exit" => {
-                break;
-            }
             _ => {
                 if let Some(req_id) = id {
-                    let msg_txt = if shutdown_requested {
-                        "server is shutting down".to_string()
-                    } else {
-                        format!("method not supported: `{method}`")
-                    };
+                    let msg_txt = format!("method not supported: `{method}`");
                     write_lsp_message(writer, &rpc_error(req_id, -32601, msg_txt))?;
                 }
             }
@@ -574,11 +446,6 @@ pub fn run_lsp(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<(),
     }
 
     Ok(())
-}
-
-fn canonicalize_uri(uri: &str) -> String {
-    trout_check::paths::path_from_uri(uri)
-        .map_or_else(|| uri.to_owned(), |p| trout_check::paths::file_uri(&p))
 }
 
 fn extract_position(params: Option<&JsonVal>) -> (usize, usize) {
@@ -602,7 +469,7 @@ fn token_at_position(src: &str, line: usize, character: usize) -> Option<(String
     if bytes.is_empty() {
         return None;
     }
-    let idx = character.min(bytes.len().saturating_sub(1));
+    let idx = byte_column(line_str, character).min(bytes.len().saturating_sub(1));
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut s = idx;
     if !is_ident(bytes[s]) && s > 0 && is_ident(bytes[s - 1]) {
@@ -624,35 +491,90 @@ fn token_at_position(src: &str, line: usize, character: usize) -> Option<(String
     Some((word, prefix))
 }
 
-fn update_and_diagnose(db: &mut TroutDb, uri: &str, text: &str) -> Vec<JsonVal> {
-    let map = SourceFileMap::new(uri, text);
-    let mut diags = Vec::new();
-
-    if let Err(err_msg) = db.set_file(uri, text) {
-        let span = parse_source(text).err().map(|e| e.span).unwrap_or_default();
-        diags.push(lsp_diag("E0101", 1, &err_msg, span, &map));
-        return diags;
-    }
-
-    let checked = db.check(CheckOptions::default());
-    for d in &checked.diagnostics {
-        diags.push(lsp_diag(d.code, 1, &d.message, d.span, &map));
-    }
-
-    let files = db.files();
-    let reports = verify_workspace(&files, &db.trust_modules, &db.policy);
-    for r in &reports {
-        for ob in &r.obligations {
-            if !ob.status.is_proven() {
-                diags.push(lsp_diag(ob.code, 1, &ob.message, ob.span, &map));
+impl LspState {
+    pub(crate) fn publish(&self, primary: &str, writer: &mut impl Write) -> Result<(), String> {
+        let Some(first) = self.open.keys().next() else {
+            return Ok(());
+        };
+        let primary = if self.open.contains_key(primary) {
+            primary
+        } else {
+            first
+        };
+        let mut diagnostics: BTreeMap<&str, Vec<JsonVal>> = BTreeMap::new();
+        if let Some(error) = &self.error {
+            for uri in self.open.keys() {
+                let text = &self.raw_docs[uri];
+                if let Err(err) = parse_source(text) {
+                    diagnostics.entry(uri).or_default().push(lsp_diag(
+                        "E0101",
+                        1,
+                        &err.message,
+                        err.span,
+                        &EditorMap::new(uri, text),
+                    ));
+                }
+            }
+            if diagnostics.is_empty() {
+                diagnostics.entry(primary).or_default().push(lsp_diag(
+                    "E0101",
+                    1,
+                    error,
+                    Span::default(),
+                    &EditorMap::new(primary, &self.raw_docs[primary]),
+                ));
+            }
+        } else {
+            // Avoid building signatures and line maps on clean edits.
+            let symbols = std::cell::LazyCell::new(|| self.index_symbols());
+            let mut maps = BTreeMap::new();
+            let mut add = |name: &str, code: &str, message: &str, span| {
+                let owner = symbols
+                    .iter()
+                    .find(|s| s.qualified_name == name)
+                    .map_or(primary, |s| s.uri.as_str());
+                // A source span is local to its defining file.
+                if let Some((uri, _)) = self.open.get_key_value(owner) {
+                    let map = maps
+                        .entry(uri)
+                        .or_insert_with(|| EditorMap::new(uri, &self.raw_docs[uri]));
+                    diagnostics
+                        .entry(uri.as_str())
+                        .or_default()
+                        .push(lsp_diag(code, 1, message, span, map));
+                }
+            };
+            let checked = self.db.check(CheckOptions::default());
+            for d in &checked.diagnostics {
+                add(&d.symbol, d.code, &d.message, d.span);
+            }
+            for r in verify_workspace(&self.db.files(), &self.db.trust_modules, &self.db.policy) {
+                for ob in r.obligations {
+                    if !ob.status.is_proven() {
+                        add(&r.symbol, ob.code, &ob.message, ob.span);
+                    }
+                }
             }
         }
+        for uri in std::iter::once(primary).chain(
+            self.open
+                .keys()
+                .map(String::as_str)
+                .filter(|u| *u != primary),
+        ) {
+            write_lsp_message(
+                writer,
+                &publish_diagnostics_notif(
+                    &self.open[uri],
+                    diagnostics.remove(uri).unwrap_or_default(),
+                ),
+            )?;
+        }
+        Ok(())
     }
-
-    diags
 }
 
-pub(crate) fn span_to_lsp_range(span: Span, map: &SourceFileMap) -> JsonVal {
+pub(crate) fn span_to_lsp_range(span: Span, map: &EditorMap) -> JsonVal {
     let start = map.line_col(span.start);
     let end = map.line_col(span.end);
 
@@ -682,7 +604,7 @@ pub(crate) fn span_to_lsp_range(span: Span, map: &SourceFileMap) -> JsonVal {
     JsonVal::Object(range)
 }
 
-fn lsp_diag(code: &str, severity: i128, message: &str, span: Span, map: &SourceFileMap) -> JsonVal {
+fn lsp_diag(code: &str, severity: i128, message: &str, span: Span, map: &EditorMap) -> JsonVal {
     let mut d = BTreeMap::new();
     d.insert("range".into(), span_to_lsp_range(span, map));
     d.insert("severity".into(), JsonVal::Int(severity));
@@ -692,7 +614,7 @@ fn lsp_diag(code: &str, severity: i128, message: &str, span: Span, map: &SourceF
     JsonVal::Object(d)
 }
 
-fn publish_diagnostics_notif(uri: &str, diags: Vec<JsonVal>) -> JsonVal {
+pub(crate) fn publish_diagnostics_notif(uri: &str, diags: Vec<JsonVal>) -> JsonVal {
     let mut params = BTreeMap::new();
     params.insert("uri".into(), JsonVal::Str(uri.into()));
     params.insert("diagnostics".into(), JsonVal::Array(diags));
@@ -789,7 +711,7 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
     if prefix == "use" || prefix.ends_with(" use") {
         let suffix = format!("/{word}.tr");
         if let Some(target_uri) = state.raw_docs.keys().find(|u| u.ends_with(&suffix)) {
-            let map = SourceFileMap::new(target_uri, &state.raw_docs[target_uri]);
+            let map = EditorMap::new(target_uri, &state.raw_docs[target_uri]);
             return make_location(target_uri, Span::new(0, 0), &map);
         }
     }
@@ -812,14 +734,14 @@ fn build_definition(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVal
     if let Some(sym) = best
         && let Some(target_src) = state.raw_docs.get(&sym.uri)
     {
-        let map = SourceFileMap::new(&sym.uri, target_src);
+        let map = EditorMap::new(&sym.uri, target_src);
         return make_location(&sym.uri, sym.span, &map);
     }
 
     JsonVal::Null
 }
 
-pub(crate) fn make_location(uri: &str, span: Span, map: &SourceFileMap) -> JsonVal {
+pub(crate) fn make_location(uri: &str, span: Span, map: &EditorMap) -> JsonVal {
     let mut loc = BTreeMap::new();
     loc.insert("uri".into(), JsonVal::Str(uri.into()));
     loc.insert("range".into(), span_to_lsp_range(span, map));
@@ -832,7 +754,7 @@ fn build_completions(state: &LspState, uri: &str, pos: (usize, usize)) -> JsonVa
         .raw_docs
         .get(uri)
         .and_then(|s| s.lines().nth(pos.0))
-        .map(|l| &l[..pos.1.min(l.len())])
+        .map(|l| &l[..byte_column(l, pos.1)])
         .unwrap_or("");
     let is_dot = line_prefix.trim_end().ends_with('.');
     let is_colon = line_prefix.trim_end().ends_with("::");
@@ -927,7 +849,7 @@ fn build_document_symbols(state: &LspState, uri: &str) -> JsonVal {
     let Some(src) = state.raw_docs.get(uri) else {
         return JsonVal::Array(vec![]);
     };
-    let map = SourceFileMap::new(uri, src);
+    let map = EditorMap::new(uri, src);
     let syms = state.index_symbols();
     JsonVal::Array(
         syms.into_iter()
@@ -949,14 +871,14 @@ fn build_workspace_symbols(state: &LspState, query: &str) -> JsonVal {
             continue;
         }
         if let Some(src) = state.raw_docs.get(&s.uri) {
-            let map = SourceFileMap::new(&s.uri, src);
+            let map = EditorMap::new(&s.uri, src);
             out.push(make_symbol_info(&s, &map));
         }
     }
     JsonVal::Array(out)
 }
 
-fn make_symbol_info(sym: &IndexedSymbol, map: &SourceFileMap) -> JsonVal {
+fn make_symbol_info(sym: &IndexedSymbol, map: &EditorMap) -> JsonVal {
     let mut o = BTreeMap::new();
     o.insert("name".into(), JsonVal::Str(sym.qualified_name.clone()));
     o.insert("kind".into(), JsonVal::Int(sym.lsp_kind));
@@ -978,20 +900,9 @@ pub(crate) fn build_formatting_edits(raw_docs: &BTreeMap<String, String>, uri: &
     if &formatted == src {
         return JsonVal::Array(vec![]);
     }
-    let line_count = src.lines().count();
-    let mut s_pos = BTreeMap::new();
-    s_pos.insert("line".into(), JsonVal::Int(0));
-    s_pos.insert("character".into(), JsonVal::Int(0));
-    let mut e_pos = BTreeMap::new();
-    e_pos.insert("line".into(), JsonVal::Int(line_count as i128 + 1));
-    e_pos.insert("character".into(), JsonVal::Int(0));
-
-    let mut range = BTreeMap::new();
-    range.insert("start".into(), JsonVal::Object(s_pos));
-    range.insert("end".into(), JsonVal::Object(e_pos));
-
+    let range = span_to_lsp_range(Span::new(0, src.len()), &EditorMap::new(uri, src));
     let mut edit = BTreeMap::new();
-    edit.insert("range".into(), JsonVal::Object(range));
+    edit.insert("range".into(), range);
     edit.insert("newText".into(), JsonVal::Str(formatted));
     JsonVal::Array(vec![JsonVal::Object(edit)])
 }

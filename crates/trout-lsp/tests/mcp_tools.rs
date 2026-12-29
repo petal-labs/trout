@@ -66,36 +66,36 @@ fn mcp_exposes_all_12_tools_and_executes_in_process_tools() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"trout_check","arguments":{{"manifest":"{}"}}}}}}"#,
-            project_manifest.display()
+            trout_check::paths::file_uri(&project_manifest)
         ),
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"trout_sim","arguments":{"seed":"0xA1B2_C3D4"}}}"#.to_string(),
         r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"trout_fmt","arguments":{"source":"pub fn f(x:i64)->i64{x+1}"}}}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"trout_fmt","arguments":{{"files":["{}"],"check":true}}}}}}"#,
-            fmt_file.display()
+            trout_check::paths::file_uri(&fmt_file)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"trout_fmt","arguments":{{"files":["{}"],"check":false,"write":true}}}}}}"#,
-            fmt_file.display()
+            trout_check::paths::file_uri(&fmt_file)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"trout_spec_lock","arguments":{{"files":["{}","{}"],"baseline":"{}","output":"{}"}}}}}}"#,
-            prefix_spec.display(),
-            prefix_impl.display(),
-            prefix_baseline.display(),
-            lock_out.display()
+            trout_check::paths::file_uri(&prefix_spec),
+            trout_check::paths::file_uri(&prefix_impl),
+            trout_check::paths::file_uri(&prefix_baseline),
+            trout_check::paths::file_uri(&lock_out)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"trout_effects","arguments":{{"manifest":"{}"}}}}}}"#,
-            project_manifest.display()
+            trout_check::paths::file_uri(&project_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"trout_layout","arguments":{{"manifest":"{}"}}}}}}"#,
-            project_manifest.display()
+            trout_check::paths::file_uri(&project_manifest)
         ),
         format!(
             r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"trout_trust_audit","arguments":{{"manifest":"{}"}}}}}}"#,
-            project_manifest.display()
+            trout_check::paths::file_uri(&project_manifest)
         ),
     ];
 
@@ -238,7 +238,7 @@ fn mcp_verify_ignores_dependency_proofs() {
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
         format!(
             r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"trout_verify","arguments":{{"manifest":"{}"}}}}}}"#,
-            dir.join("app/trout.toml").display()
+            trout_check::paths::file_uri(&dir.join("app/trout.toml"))
         ),
     ]);
     let verify = tool_payload(&msgs, 2);

@@ -152,3 +152,58 @@ fn wasm_layouts_use_32_bit_pointers_and_trout_word_arithmetic() {
         }
     }
 }
+
+#[test]
+fn protocol_paths_reject_ambiguous_references_and_deduplicate_aliases() {
+    for bad in [
+        "file:///a#b",
+        "file:///a%",
+        "file:///a%2f",
+        "file:////server/share",
+        "file://user@server/share",
+        "file://./pipe/file",
+        "file:///C:relative",
+        "file:///a\\b",
+    ] {
+        assert!(path_from_uri(bad).is_none(), "{bad}");
+    }
+    let path = std::env::current_dir().unwrap().join("Cargo.toml");
+    let first = path.display().to_string();
+    let alt = path
+        .parent()
+        .unwrap()
+        .join("./Cargo.toml")
+        .display()
+        .to_string();
+    let inputs = vec![first.clone(), alt];
+    assert_eq!(trout_check::paths::unique_inputs(&inputs), vec![&first]);
+    assert_eq!(
+        file_uri(
+            &path_from_uri(&file_uri(&path).replacen("file://", "FILE://LOCALHOST", 1)).unwrap()
+        ),
+        file_uri(&path)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_and_unc_uri_variants_decode_to_native_paths() {
+    for uri in ["file:///c%3a/work/a%25.tr", r"file:///c:\work\a%25.tr"] {
+        assert_eq!(
+            file_uri(&path_from_uri(uri).unwrap()),
+            "file:///C:/work/a%25.tr"
+        );
+    }
+    assert_eq!(
+        path_from_uri("file://server/share/a%23.tr").unwrap(),
+        Path::new(r"\\server\share\a#.tr")
+    );
+    for bad in [
+        "file:///C:/a%5Cb",
+        "file:///C:/nul",
+        "file:///C:/a:stream",
+        "file://server/",
+    ] {
+        assert!(path_from_uri(bad).is_none(), "{bad}");
+    }
+}
