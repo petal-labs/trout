@@ -2,6 +2,8 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Added [Win32 guarded pool mappings and console output](docs/windows-abi.md) to the low-level runtime, with native x64 MSVC tests. Windows CLI linking remains in development. (#247)
+
 - Added [Windows x64 MSVC analysis](docs/cli.md#verification-targets) for checking, verification, queries and spec locks. LLP64 proofs and layouts are isolated from LP64 results. Existing caches rebuild once. Windows object emission and linking remain unavailable. (#246)
 
 - Added [Windows x64 runtime host services](docs/windows-host.md) for files, mappings, locks, temporary replacement and child processes, including bounded concurrent stdout and stderr capture. (#248)

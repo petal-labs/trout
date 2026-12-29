@@ -112,13 +112,10 @@ ran on Windows Server 2025 x64 (build 26100), PowerShell 7.6.11, MSVC
 the probe. The moving `windows-latest` label is recorded separately.
 Qualify minimum versions for the full toolchain in #255.
 
-| Temporary blocker | Owner and removal condition |
-| --- | --- |
-| Existing POSIX console and mapping errors in `trout-rt-abi` | #247, require the full workspace as soon as the Win32 console module lands |
-| CLI nested archive failure alongside those exact three ABI errors | #247, remove with the ABI diagnostics. Native executable linking remains in #251 |
-| Full workspace parity | #255, run `./ci/windows.ps1 -RequireFullWorkspace` and retire the temporary allowances |
-
-The syntax, core, kernel, checker, database, LIR, verifier, runtime and native
-AWS-LC builds are mandatory. New compiler errors and setup failures fail
-the job. Promote newly portable crates to the required check as their
-dependencies land.
+The full locked MSVC workspace must pass both the first and warm Cargo
+checks. The former descriptor and ABI exceptions are retired. The
+`-RequireFullWorkspace` switch remains accepted for compatibility.
+The native runtime and ABI have separate executable tests, described in
+[host services](docs/windows-host.md) and [guarded mappings and console
+output](docs/windows-abi.md). Native Trout object emission and executable
+linking remain in development under #250 and #251.

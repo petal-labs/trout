@@ -1,8 +1,12 @@
-//! Lexically owned mappings: guarded pages on POSIX, zeroed linear memory on Wasm.
+//! Lexically owned mappings: guarded pages on Unix and Windows, zeroed linear memory on Wasm.
 use std::{alloc::Layout, ptr};
-use trout_runtime::compiled_abi::mapping_layout;
+use trout_runtime::pool_table::mapping_layout;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(windows)]
+#[path = "memory/windows.rs"]
+mod windows;
+
+#[cfg(unix)]
 unsafe extern "C" {
     fn getpagesize() -> i32;
     fn mmap(a: *mut u8, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
@@ -30,17 +34,21 @@ pub unsafe extern "C" fn trout_rt_vm_map(owner: *mut *mut Map, bytes: i64) -> *m
         return ptr::null_mut();
     }
     // SAFETY: getpagesize takes no arguments; all mapping extents are checked before use.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(unix)]
     let page = unsafe { getpagesize() } as usize;
+    #[cfg(windows)]
+    let Some(page) = windows::page_size() else {
+        return ptr::null_mut();
+    };
     #[cfg(target_family = "wasm")]
     let page = 0;
     let Some(layout) = mapping_layout(bytes, Layout::new::<Map>(), page) else {
         return ptr::null_mut();
     };
     let total = layout.size();
-    // SAFETY: layout covers the header and payload. Only the interior is writable on POSIX.
+    // SAFETY: layout covers the header and payload. Only the interior is writable on Unix and Windows.
     unsafe {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(unix)]
         let base = {
             let base = mmap(ptr::null_mut(), total, 0, 2 | ANON, -1, 0);
             if base.addr() == usize::MAX {
@@ -52,6 +60,8 @@ pub unsafe extern "C" fn trout_rt_vm_map(owner: *mut *mut Map, bytes: i64) -> *m
             }
             base
         };
+        #[cfg(windows)]
+        let base = windows::allocate(total, page);
         #[cfg(target_family = "wasm")]
         let base = std::alloc::alloc_zeroed(layout);
         if base.is_null() {
@@ -83,7 +93,9 @@ pub unsafe extern "C" fn trout_rt_vm_drop(owner: *mut *mut Map) {
                 let layout = Layout::from_size_align(node.total, align_of::<Map>()).unwrap();
                 std::alloc::dealloc(node.base, layout);
             }
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(windows)]
+            windows::release(node.base);
+            #[cfg(unix)]
             if munmap(node.base, node.total) != 0 {
                 super::trout_rt_trap(106);
             }

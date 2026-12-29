@@ -23,9 +23,12 @@ try {
     Test-Report $known[0..1] 101 $true
     Test-Report ($known + 'crates/trout-rt-abi/src/console.rs:43:20: error[E0308]: mismatched types') 101 $true
     $cli = 'error: failed to run custom build command for `trout-cli v0.2.0`'
+    Test-Report @('Finished') 0 $false
     Test-Report @('Finished') 0 $false $true
-    Test-Report $known 101 $false
-    Test-Report ($known + $cli + '  failed to build trout_rt.lib') 101 $false
+    Test-Report @('No compiler diagnostics') 101 $true
+    Test-Report $known 0 $true
+    Test-Report $known 101 $true
+    Test-Report ($known + $cli + '  failed to build trout_rt.lib') 101 $true
     Test-Report ($known + $cli) 101 $true
     Test-Report ($known + 'crates/trout-runtime/src/network.rs:11:3: error[E0308]: mismatched types') 101 $true
     Test-Report ($known + 'error: failed to run custom build command for `aws-lc-sys v0.48.0`') 101 $true

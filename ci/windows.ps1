@@ -110,8 +110,6 @@ try {
     $env:CARGO_TARGET_DIR = Join-Path $scratch $key
     Write-Host "Build directory $env:CARGO_TARGET_DIR, key inputs $identity"
     $base = @('check','--locked','--target',$target)
-    # After #247 lands, even a recurrence of the old ABI errors must fail.
-    $strict = $RequireFullWorkspace -or (Test-Path 'crates/trout-rt-abi/src/console/windows.rs')
     foreach ($pass in 'first','warm') {
         $log = Join-Path $logs "$pass.log"
         $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -120,7 +118,7 @@ try {
             ForEach-Object { "$_" } | Tee-Object -FilePath $log
         $status = $LASTEXITCODE
         Write-Host "$pass workspace check ms = $($watch.ElapsedMilliseconds), exit = $status"
-        & (Join-Path $PSScriptRoot 'windows-blockers.ps1') -Log $log -Status $status -RequireFullWorkspace:$strict
+        & (Join-Path $PSScriptRoot 'windows-blockers.ps1') -Log $log -Status $status -RequireFullWorkspace:$RequireFullWorkspace
     }
 
     # Require the host runtime independently of CLI bundling.
