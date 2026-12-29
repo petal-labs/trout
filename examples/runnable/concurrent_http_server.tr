@@ -1,0 +1,210 @@
+//! Runnable concurrent HTTP/1.1 server example (`std::http` + `std::task`).
+//!
+//! Demonstrates bounded single-thread admission (`Server::serve_tcp_concurrent_stats`),
+//! keep-alive connection reuse, slow-peer isolation, and graceful shutdown with deterministic
+//! simulation testing (`@sim_test`).
+use std::bytes
+
+use std::channel
+
+use std::clock
+
+use std::fmt
+
+use std::http
+
+use std::net
+
+struct GreetingHandler {
+    version: i64,
+}
+
+impl http::Handler for GreetingHandler {
+    pub fn handle(mut self, mut p: @stack, request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        if request_msg.target.eq("/health") {
+            return http::response_text(mut p, http::status_ok(), "ok")
+        }
+        if request_msg.target.eq("/slow") {
+            return http::response_text(mut p, http::status_ok(), "slow-ok")
+        }
+        http::response_text(mut p, http::status_ok(), "hello from concurrent trout")
+    }
+}
+
+fn server_task(move listener: net::TcpListener, stop: channel::Channel[bool]) -> Result[http::ConcurrentStats, http::HttpError] ! Async, Net, Clock, Mem {
+    let mut cfg = http::default_server_config()
+    cfg.accept_poll_ms = 10
+    cfg.read_timeout_ms = 1000
+    cfg.write_timeout_ms = 1000
+    cfg.keep_alive_timeout_ms = 1000
+    let mut opts = http::default_concurrent_config()
+    opts.max_connections = 8
+    opts.overload = http::Backpressure
+    opts.shutdown_grace_ms = 500
+    let srv = http::server(cfg)
+    srv.serve_tcp_concurrent_stats[GreetingHandler](move listener, stop, opts, GreetingHandler { version: 1 }).await
+}
+
+fn slow_header_client(addr: Str) -> Result[bool, http::HttpError] ! Async, Net, Clock {
+    pool p = StackPool::fixed(8192)
+    let mut st = match net::connect(mut p, addr, 1000).await {
+        Ok(s) => s,
+        Err(_) => return Err(http::Closed),
+    }
+    let head_part = match Bytes::from_str(mut p, "GET /slow ") {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = st.close()
+            return Err(http::HttpPoolFull)
+        },
+    }
+    let _ = st.send_all(head_part, 500).await
+    clock::sleep_ms(30).await
+    let tail_part = match Bytes::from_str(mut p, "HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = st.close()
+            return Err(http::HttpPoolFull)
+        },
+    }
+    let _ = st.send_all(tail_part, 500).await
+    let mut rbuf = match Bytes::try_alloc(mut p, 512, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = st.close()
+            return Err(http::HttpPoolFull)
+        },
+    }
+    let n = match st.receive(mut rbuf, 500).await {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+    let _ = st.close()
+    Ok(n > 0)
+}
+
+fn fast_keepalive_client(addr: Str, stop_in: channel::Channel[bool]) -> Result[bool, http::HttpError] ! Async, Net, Clock {
+    let mut stop = stop_in
+    pool p = StackPool::fixed(32768)
+    clock::sleep_ms(5).await
+    let mut st = match net::connect(mut p, addr, 1000).await {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = stop.try_send(true)
+            return Err(http::Closed)
+        },
+    }
+    let mut cbuf = http::conn_buf(mut p, 8192, http::default_limits())?
+    let mut req1 = http::request_new(mut p, http::Get, "/health")?
+    let _ = req1.headers.set("Host", "localhost")?
+    let r1 = http::send_request_tcp(mut p, mut st, mut cbuf, req1, 500).await?
+    let mut req2 = http::request_new(mut p, http::Get, "/")?
+    let _ = req2.headers.set("Host", "localhost")?
+    let _ = req2.headers.set("Connection", "close")?
+    let r2 = http::send_request_tcp(mut p, mut st, mut cbuf, req2, 500).await?
+    let _ = st.close()
+    // Wait for slow peer to finish before initiating graceful shutdown.
+    clock::sleep_ms(50).await
+    let _ = stop.try_send(true)
+    Ok(r1.status.code == (200 as u16) && r2.status.code == (200 as u16))
+}
+
+fn clients_task(addr: Str, stop: channel::Channel[bool]) -> Result[bool, http::HttpError] ! Async, Net, Clock {
+    let mut tasks = TaskPool::fixed(2)
+    let res = async scope(mut tasks) |s| {
+        let slow = s.spawn(slow_header_client(addr))
+        let fast = s.spawn(fast_keepalive_client(addr, stop))
+        s.try_join(slow, fast).await
+    }
+    match res {
+        Ok((a, b)) => Ok(a && b),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_demo() -> Result[http::ConcurrentStats, http::HttpError] ! Async, Net, Clock, Mem {
+    pool p = StackPool::fixed(4096)
+    let listener = match net::listen(mut p, "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return Err(http::Closed),
+    }
+    let mut abuf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = listener.close()
+            return Err(http::HttpPoolFull)
+        },
+    }
+    let alen = match listener.local_addr(mut abuf) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = listener.close()
+            return Err(http::Closed)
+        },
+    }
+    let view = match bytes::slice(abuf, 0, alen) {
+        Some(v) => v,
+        None => {
+            let _ = listener.close()
+            return Err(http::Closed)
+        },
+    }
+    let addr = match Str::from_bytes(mut p, view) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = listener.close()
+            return Err(http::Closed)
+        },
+    }
+    let stop_srv = match channel::bounded[bool](mut p, 1) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = listener.close()
+            return Err(http::HttpPoolFull)
+        },
+    }
+    let stop_cli = stop_srv
+    let mut tasks = TaskPool::fixed(2)
+    let joined = async scope(mut tasks) |s| {
+        let srv = s.spawn(server_task(move listener, stop_srv))
+        let cli = s.spawn(clients_task(addr, stop_cli))
+        s.try_join(srv, cli).await
+    }
+    match joined {
+        Ok((stats, ok)) => {
+            if ok {
+                Ok(stats)
+            } else {
+                Err(http::Closed)
+            }
+        },
+        Err(e) => Err(e),
+    }
+}
+
+@sim_test(42)
+fn concurrent_http_server_sim_demo() ! Async, Net, Clock, Mem {
+    match run_demo().await {
+        Ok(st) => assert(st.served_requests == 3 && st.accepted_conns == 2 && st.cancelled_on_shutdown == 0),
+        Err(_) => assert(false),
+    }
+}
+
+fn main() -> i64 ! Async, Net, Clock, Mem, IO {
+    pool p = StackPool::fixed(256)
+    match run_demo().await {
+        Ok(st) => {
+            let mut w = match fmt::writer(mut p, 128) {
+                Ok(x) => x,
+                Err(_) => return 1,
+            }
+            let _ = w.write_str("served=")
+            let _ = w.write_i64(st.served_requests)
+            let _ = w.write_str(" accepted=")
+            let _ = w.write_i64(st.accepted_conns)
+            println(fmt::finish_view(w))
+            0
+        },
+        Err(_) => 1,
+    }
+}

@@ -1554,6 +1554,8 @@ ops! {
     GroupCancelAll,
     GroupQuery,
     GroupReownHandle,
+    TlsAcceptRaw = 827,
+    TlsHandshake,
     ThreadSupported = 840,
     ThreadAtomicNew,
     ThreadAtomicLoad,
@@ -1741,6 +1743,7 @@ impl Op {
     #[cfg(test)]
     pub(crate) fn is_tls(self) -> bool {
         (Self::TlsSystem as i64..=Self::TlsAddSpiffeUri as i64).contains(&(self as i64))
+            || matches!(self, Self::TlsAcceptRaw | Self::TlsHandshake)
     }
 
     // Appended after the original ABI opcodes. The names are shared with the replay trace.
@@ -1808,6 +1811,12 @@ impl Op {
     ];
 
     fn service(op: i64) -> Option<Self> {
+        if op == Self::TlsAcceptRaw as i64 {
+            return Some(Self::TlsAcceptRaw);
+        }
+        if op == Self::TlsHandshake as i64 {
+            return Some(Self::TlsHandshake);
+        }
         if (Self::NetUnixListen as i64..=Self::NetInterfaces as i64).contains(&op) {
             return Self::LOCAL_NET_OPS
                 .get((op - Self::NetUnixListen as i64) as usize)
@@ -1846,6 +1855,12 @@ impl Op {
         .copied()
     }
     pub fn named(s: &str) -> Option<Self> {
+        if s == "core::net_tls_accept_raw" {
+            return Some(Self::TlsAcceptRaw);
+        }
+        if s == "core::net_tls_handshake" {
+            return Some(Self::TlsHandshake);
+        }
         if let Some((op, _)) = Self::LOCAL_NET_OPS.iter().find(|(_, name)| *name == s) {
             return Some(*op);
         }
@@ -2053,6 +2068,8 @@ impl Op {
                 | Self::TlsRecv
                 | Self::TlsClose
                 | Self::TlsAccept
+                | Self::TlsAcceptRaw
+                | Self::TlsHandshake
         )
     }
     pub fn writes(self) -> bool {

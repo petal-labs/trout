@@ -12,6 +12,8 @@ use std::net
 
 use std::str
 
+use std::task
+
 use std::tls
 
 use std::url
@@ -47,6 +49,7 @@ pub enum HttpError {
     TlsFailed(tls::TlsError),
     HttpPoolFull,
     Closed,
+    InvalidConfig,
 }
 
 /// Supported HTTP protocol versions.
@@ -188,6 +191,33 @@ pub struct ServerConfig {
     pub accept_poll_ms: i64,
 }
 
+/// Policy applied when active connections reach `ConcurrentServerConfig.max_connections`.
+pub enum OverloadPolicy {
+    Backpressure,
+    Reject503,
+}
+
+/// Opt-in configuration for bounded concurrent HTTP/1.1 TCP and TLS serving.
+pub struct ConcurrentServerConfig {
+    pub max_connections: i64,
+    pub per_connection_bytes: i64,
+    pub overload: OverloadPolicy,
+    pub handshake_timeout_ms: i64,
+    pub shutdown_grace_ms: i64,
+    pub max_reject_burst: i64,
+}
+
+/// Connection and request counters returned by concurrent serving methods.
+pub struct ConcurrentStats {
+    pub served_requests: i64,
+    pub accepted_conns: i64,
+    pub rejected_conns: i64,
+    pub failed_conns: i64,
+    pub timed_out_conns: i64,
+    pub handshake_failures: i64,
+    pub cancelled_on_shutdown: i64,
+}
+
 /// HTTP/1.1 server driver for `TcpListener` and `TlsListener`.
 pub struct Server {
     pub config: ServerConfig,
@@ -211,6 +241,12 @@ pub fn default_client_config() -> ClientConfig {
 /// Default server configuration (10s read/write deadlines, 30s keep-alive, 100 requests/conn).
 pub fn default_server_config() -> ServerConfig {
     ServerConfig { limits: default_limits(), read_timeout_ms: 10000, write_timeout_ms: 10000, keep_alive_timeout_ms: 30000, max_requests_per_conn: 100, accept_poll_ms: 50 }
+}
+
+/// Default concurrent server options (64 active connections, 128 KiB per-slot frame budget,
+/// backpressure overload policy, 5s TLS handshake deadline, 5s graceful shutdown window).
+pub fn default_concurrent_config() -> ConcurrentServerConfig {
+    ConcurrentServerConfig { max_connections: 64, per_connection_bytes: 131072, overload: Backpressure, handshake_timeout_ms: 5000, shutdown_grace_ms: 5000, max_reject_burst: 16 }
 }
 
 pub fn client(config: ClientConfig) -> Client {
@@ -3623,6 +3659,487 @@ impl Server {
         let _ = tls::close_listener(move l)
         Ok(total)
     }
+
+    /// Accept and serve up to `opts.max_connections` concurrent TCP connections on one scheduler
+    /// thread with reserve-before-accept admission, per-connection disjoint storage, configured
+    /// overload handling, and bounded graceful shutdown. Returns detailed `ConcurrentStats`.
+    pub fn serve_tcp_concurrent_stats[H: Handler](self, move listener: net::TcpListener, shutdown: channel::Channel[bool], opts: ConcurrentServerConfig, handler: H) -> Result[ConcurrentStats, HttpError] ! Async, Net, Clock, Mem {
+        let mut l = listener
+        let total_bytes = match task::checked_frame_bytes(opts.max_connections, opts.per_connection_bytes) {
+            Some(n) => n,
+            None => {
+                let _ = l.close()
+                return Err(InvalidConfig)
+            },
+        }
+        let poll_ms = if self.config.accept_poll_ms > 0 {
+            self.config.accept_poll_ms
+        } else {
+            50
+        }
+        let grace_ms = if opts.shutdown_grace_ms >= 0 {
+            opts.shutdown_grace_ms
+        } else {
+            0
+        }
+        let reject_burst = if opts.max_reject_burst > 0 {
+            opts.max_reject_burst
+        } else {
+            1
+        }
+        let reject_503 = match opts.overload {
+            Reject503 => true,
+            Backpressure => false,
+        }
+        let mut tasks = TaskPool::fixed(opts.max_connections)
+        pool frames = StackPool::virtual(total_bytes)
+        let ctx = TcpConnCtx { config: self.config, handler: handler }
+        let mut stats = zero_concurrent_stats()
+        let mut fatal_err: Option[HttpError] = None
+        let scope_err: Option[HttpError] = async scope(mut tasks) |s| {
+            let mut g = match s.group_with(mut frames, opts.max_connections, ctx, tcp_conn_worker[H]) {
+                Ok(gr) => gr,
+                Err(task::InvalidCapacity) => return Some(InvalidConfig),
+                Err(_) => return Some(HttpPoolFull),
+            }
+            let mut stopping = false
+            while !stopping {
+                if shutdown_requested(shutdown) {
+                    stopping = true
+                    break
+                }
+                let mut draining_ready = true
+                while draining_ready {
+                    match g.try_next() {
+                        Ok(Some(out)) => {
+                            stats = tally_conn_outcome(stats, out)
+                        },
+                        _ => {
+                            draining_ready = false
+                        },
+                    }
+                }
+                match g.try_reserve() {
+                    Ok(permit) => {
+                        pool accept_pool = StackPool::fixed(256)
+                        match l.accept(mut accept_pool, poll_ms).await {
+                            Ok(stream) => {
+                                let _ = g.spawn_reserved(move permit, move stream)
+                                stats.accepted_conns += 1
+                            },
+                            Err(net::TimedOut) => {
+                                let _ = g.release_permit(move permit)
+                            },
+                            Err(e) => {
+                                let _ = g.release_permit(move permit)
+                                if is_fatal_tcp_accept_err(e) {
+                                    fatal_err = Some(map_net_err(e))
+                                    break
+                                }
+                            },
+                        }
+                    },
+                    Err(task::Full) => {
+                        if reject_503 {
+                            let mut rejected_here = 0
+                            while rejected_here < reject_burst && !stopping {
+                                if shutdown_requested(shutdown) {
+                                    stopping = true
+                                    break
+                                }
+                                let mut freed = false
+                                while true {
+                                    match g.try_next() {
+                                        Ok(Some(out)) => {
+                                            stats = tally_conn_outcome(stats, out)
+                                            freed = true
+                                        },
+                                        _ => break,
+                                    }
+                                }
+                                if freed {
+                                    break
+                                }
+                                pool rej_pool = StackPool::fixed(512)
+                                match l.accept(mut rej_pool, 1).await {
+                                    Ok(rej_stream) => {
+                                        let _ = send_503_and_close(mut rej_pool, move rej_stream).await
+                                        stats.rejected_conns += 1
+                                        rejected_here += 1
+                                    },
+                                    Err(net::TimedOut) => break,
+                                    Err(e) => {
+                                        if is_fatal_tcp_accept_err(e) {
+                                            fatal_err = Some(map_net_err(e))
+                                        }
+                                        break
+                                    },
+                                }
+                            }
+                            match fatal_err {
+                                Some(_) => break,
+                                None => {
+                                },
+                            }
+                        }
+                        if !stopping && shutdown_requested(shutdown) {
+                            stopping = true
+                        }
+                        if !stopping && g.completed() == 0 && g.live() >= opts.max_connections {
+                            match g.next_timeout(poll_ms).await {
+                                Ok(Some(out)) => {
+                                    stats = tally_conn_outcome(stats, out)
+                                },
+                                _ => {
+                                },
+                            }
+                        }
+                    },
+                    Err(_) => break,
+                }
+            }
+            let _ = g.close()
+            let deadline_ms = clock::now_ms() +% grace_ms
+            while g.live() > 0 || g.completed() > 0 {
+                let mut draining_tail = true
+                while draining_tail {
+                    match g.try_next() {
+                        Ok(Some(out)) => {
+                            stats = tally_conn_outcome(stats, out)
+                        },
+                        _ => {
+                            draining_tail = false
+                        },
+                    }
+                }
+                if g.live() == 0 && g.completed() == 0 {
+                    break
+                }
+                let rem = deadline_ms -% clock::now_ms()
+                if rem <= 0 {
+                    stats.cancelled_on_shutdown += g.live()
+                    let _ = g.cancel_all()
+                    break
+                }
+                match g.next_timeout(rem).await {
+                    Ok(Some(out)) => {
+                        stats = tally_conn_outcome(stats, out)
+                    },
+                    _ => {
+                    },
+                }
+            }
+            let _ = g.drain().await
+            None
+        }
+        let _ = l.close()
+        match scope_err {
+            Some(e) => return Err(e),
+            None => {
+            },
+        }
+        match fatal_err {
+            Some(e) => Err(e),
+            None => Ok(stats),
+        }
+    }
+
+    /// Accept and serve concurrent TCP connections with bounded admission and graceful shutdown,
+    /// returning the total number of requests served (matching `serve_tcp` result semantics).
+    pub fn serve_tcp_concurrent[H: Handler](self, move listener: net::TcpListener, shutdown: channel::Channel[bool], opts: ConcurrentServerConfig, handler: H) -> Result[i64, HttpError] ! Async, Net, Clock, Mem {
+        let stats = self.serve_tcp_concurrent_stats[H](move listener, shutdown, opts, handler).await?
+        Ok(stats.served_requests)
+    }
+
+    /// Accept and serve up to `opts.max_connections` concurrent TLS 1.3 connections on one scheduler
+    /// thread. Transport acceptance (`tls::accept_raw`) is separated from handshake progression
+    /// (`tls::handshake`) inside each bounded slot so stalled handshakes cannot block peers.
+    pub fn serve_tls_concurrent_stats[H: Handler](self, move listener: tls::TlsListener, shutdown: channel::Channel[bool], opts: ConcurrentServerConfig, handler: H) -> Result[ConcurrentStats, HttpError] ! Async, Net, Rand, Clock, Mem {
+        let mut l = listener
+        let total_bytes = match task::checked_frame_bytes(opts.max_connections, opts.per_connection_bytes) {
+            Some(n) => n,
+            None => {
+                let _ = tls::close_listener(move l)
+                return Err(InvalidConfig)
+            },
+        }
+        let poll_ms = if self.config.accept_poll_ms > 0 {
+            self.config.accept_poll_ms
+        } else {
+            50
+        }
+        let grace_ms = if opts.shutdown_grace_ms >= 0 {
+            opts.shutdown_grace_ms
+        } else {
+            0
+        }
+        let hs_ms = if opts.handshake_timeout_ms > 0 {
+            opts.handshake_timeout_ms
+        } else {
+            5000
+        }
+        let reject_burst = if opts.max_reject_burst > 0 {
+            opts.max_reject_burst
+        } else {
+            1
+        }
+        let reject_overload = match opts.overload {
+            Reject503 => true,
+            Backpressure => false,
+        }
+        let mut tasks = TaskPool::fixed(opts.max_connections)
+        pool frames = StackPool::virtual(total_bytes)
+        let ctx = TlsConnCtx { config: self.config, handshake_timeout_ms: hs_ms, handler: handler }
+        let mut stats = zero_concurrent_stats()
+        let mut fatal_err: Option[HttpError] = None
+        let scope_err: Option[HttpError] = async scope(mut tasks) |s| {
+            let mut g = match s.group_with(mut frames, opts.max_connections, ctx, tls_conn_worker[H]) {
+                Ok(gr) => gr,
+                Err(task::InvalidCapacity) => return Some(InvalidConfig),
+                Err(_) => return Some(HttpPoolFull),
+            }
+            let mut stopping = false
+            while !stopping {
+                if shutdown_requested(shutdown) {
+                    stopping = true
+                    break
+                }
+                let mut draining_ready = true
+                while draining_ready {
+                    match g.try_next() {
+                        Ok(Some(out)) => {
+                            stats = tally_conn_outcome(stats, out)
+                        },
+                        _ => {
+                            draining_ready = false
+                        },
+                    }
+                }
+                match g.try_reserve() {
+                    Ok(permit) => {
+                        pool accept_pool = StackPool::fixed(256)
+                        match tls::accept_raw(mut accept_pool, mut l, poll_ms).await {
+                            Ok(stream) => {
+                                let _ = g.spawn_reserved(move permit, move stream)
+                                stats.accepted_conns += 1
+                            },
+                            Err(tls::TimedOut) => {
+                                let _ = g.release_permit(move permit)
+                            },
+                            Err(e) => {
+                                let _ = g.release_permit(move permit)
+                                if is_fatal_tls_accept_err(e) {
+                                    fatal_err = Some(map_tls_err(e))
+                                    break
+                                }
+                            },
+                        }
+                    },
+                    Err(task::Full) => {
+                        if reject_overload {
+                            let mut rejected_here = 0
+                            while rejected_here < reject_burst && !stopping {
+                                if shutdown_requested(shutdown) {
+                                    stopping = true
+                                    break
+                                }
+                                let mut freed = false
+                                while true {
+                                    match g.try_next() {
+                                        Ok(Some(out)) => {
+                                            stats = tally_conn_outcome(stats, out)
+                                            freed = true
+                                        },
+                                        _ => break,
+                                    }
+                                }
+                                if freed {
+                                    break
+                                }
+                                pool rej_pool = StackPool::fixed(256)
+                                match tls::accept_raw(mut rej_pool, mut l, 1).await {
+                                    Ok(rej_stream) => {
+                                        let _ = tls::close(move rej_stream, 50).await
+                                        stats.rejected_conns += 1
+                                        rejected_here += 1
+                                    },
+                                    Err(tls::TimedOut) => break,
+                                    Err(e) => {
+                                        if is_fatal_tls_accept_err(e) {
+                                            fatal_err = Some(map_tls_err(e))
+                                        }
+                                        break
+                                    },
+                                }
+                            }
+                            match fatal_err {
+                                Some(_) => break,
+                                None => {
+                                },
+                            }
+                        }
+                        if !stopping && shutdown_requested(shutdown) {
+                            stopping = true
+                        }
+                        if !stopping && g.completed() == 0 && g.live() >= opts.max_connections {
+                            match g.next_timeout(poll_ms).await {
+                                Ok(Some(out)) => {
+                                    stats = tally_conn_outcome(stats, out)
+                                },
+                                _ => {
+                                },
+                            }
+                        }
+                    },
+                    Err(_) => break,
+                }
+            }
+            let _ = g.close()
+            let deadline_ms = clock::now_ms() +% grace_ms
+            while g.live() > 0 || g.completed() > 0 {
+                let mut draining_tail = true
+                while draining_tail {
+                    match g.try_next() {
+                        Ok(Some(out)) => {
+                            stats = tally_conn_outcome(stats, out)
+                        },
+                        _ => {
+                            draining_tail = false
+                        },
+                    }
+                }
+                if g.live() == 0 && g.completed() == 0 {
+                    break
+                }
+                let rem = deadline_ms -% clock::now_ms()
+                if rem <= 0 {
+                    stats.cancelled_on_shutdown += g.live()
+                    let _ = g.cancel_all()
+                    break
+                }
+                match g.next_timeout(rem).await {
+                    Ok(Some(out)) => {
+                        stats = tally_conn_outcome(stats, out)
+                    },
+                    _ => {
+                    },
+                }
+            }
+            let _ = g.drain().await
+            None
+        }
+        let _ = tls::close_listener(move l)
+        match scope_err {
+            Some(e) => return Err(e),
+            None => {
+            },
+        }
+        match fatal_err {
+            Some(e) => Err(e),
+            None => Ok(stats),
+        }
+    }
+
+    /// Accept and serve concurrent TLS connections with bounded admission and graceful shutdown,
+    /// returning the total number of requests served (matching `serve_tls` result semantics).
+    pub fn serve_tls_concurrent[H: Handler](self, move listener: tls::TlsListener, shutdown: channel::Channel[bool], opts: ConcurrentServerConfig, handler: H) -> Result[i64, HttpError] ! Async, Net, Rand, Clock, Mem {
+        let stats = self.serve_tls_concurrent_stats[H](move listener, shutdown, opts, handler).await?
+        Ok(stats.served_requests)
+    }
+}
+
+struct ConnOutcome {
+    served: i64,
+    status: i64,
+}
+
+struct TcpConnCtx[H] {
+    config: ServerConfig,
+    handler: H,
+}
+
+struct TlsConnCtx[H] {
+    config: ServerConfig,
+    handshake_timeout_ms: i64,
+    handler: H,
+}
+
+fn zero_concurrent_stats() -> ConcurrentStats {
+    ConcurrentStats { served_requests: 0, accepted_conns: 0, rejected_conns: 0, failed_conns: 0, timed_out_conns: 0, handshake_failures: 0, cancelled_on_shutdown: 0 }
+}
+
+fn tally_conn_outcome(mut stats: ConcurrentStats, out: ConnOutcome) -> ConcurrentStats {
+    stats.served_requests += out.served
+    if out.status == 1 {
+        stats.timed_out_conns += 1
+    } else if out.status == 2 {
+        stats.failed_conns += 1
+    } else if out.status == 3 {
+        stats.handshake_failures += 1
+    }
+    stats
+}
+
+fn is_fatal_tcp_accept_err(e: net::NetError) -> bool {
+    match e {
+        net::InvalidInput => true,
+        net::Unsupported => true,
+        net::PermissionDenied => true,
+        net::NetPoolFull => true,
+        _ => false,
+    }
+}
+
+fn is_fatal_tls_accept_err(e: tls::TlsError) -> bool {
+    match e {
+        tls::Unavailable => true,
+        tls::InvalidConfiguration => true,
+        tls::TlsPoolFull => true,
+        _ => false,
+    }
+}
+
+fn send_503_and_close(mut p: @stack, move stream: net::TcpStream) -> bool ! Async, Net, Alloc(p) {
+    let mut st = stream
+    match Bytes::from_str(mut p, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable") {
+        Ok(body) => {
+            let _ = st.send_all(body, 50).await
+        },
+        Err(_) => {
+        },
+    }
+    let _ = net::close_stream(move st)
+    true
+}
+
+fn tcp_conn_worker[H: Handler](ctx: TcpConnCtx[H], move stream: net::TcpStream) -> Result[ConnOutcome, HttpError] ! Async, Net, Clock {
+    let mut st = stream
+    let outcome = match serve_conn[H](mut st, ctx.config, ctx.handler).await {
+        Ok(n) => ConnOutcome { served: n, status: 0 },
+        Err(TimedOut) => ConnOutcome { served: 0, status: 1 },
+        Err(_) => ConnOutcome { served: 0, status: 2 },
+    }
+    let _ = net::close_stream(move st)
+    Ok(outcome)
+}
+
+fn tls_conn_worker[H: Handler](ctx: TlsConnCtx[H], move stream: tls::TlsStream) -> Result[ConnOutcome, HttpError] ! Async, Net, Rand, Clock {
+    let mut st = stream
+    match tls::handshake(mut st, ctx.handshake_timeout_ms).await {
+        Ok(_) => {
+        },
+        Err(_) => {
+            let _ = tls::close(move st, 250).await
+            return Ok(ConnOutcome { served: 0, status: 3 })
+        },
+    }
+    let outcome = match serve_tls_conn[H](mut st, ctx.config, ctx.handler).await {
+        Ok(n) => ConnOutcome { served: n, status: 0 },
+        Err(TimedOut) => ConnOutcome { served: 0, status: 1 },
+        Err(_) => ConnOutcome { served: 0, status: 2 },
+    }
+    let _ = tls::close(move st, 1000).await
+    Ok(outcome)
 }
 
 // ============================================================================

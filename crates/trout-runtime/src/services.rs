@@ -422,6 +422,7 @@ impl Services {
                     | Op::TlsMutualRootFile
                     | Op::TlsPrepareListener
                     | Op::TlsAccept
+                    | Op::TlsAcceptRaw
             )
             && let Some(scope) = &mut self.scope
         {
@@ -471,6 +472,19 @@ impl Services {
                     }
                 };
                 self.network().tls_handshake(id, deadline)
+            }
+            Op::TlsAcceptRaw => {
+                let id = self
+                    .next_id
+                    .checked_add(1)
+                    .ok_or(io::ErrorKind::OutOfMemory)?;
+                self.network().tls_accept(arg, owner, id)?;
+                self.next_id = id;
+                Ok(id)
+            }
+            Op::TlsHandshake => {
+                let deadline = self.host_deadline(w)?;
+                self.network().tls_handshake(arg, deadline)
             }
             _ => {
                 let deadline = self.host_deadline(w)?;

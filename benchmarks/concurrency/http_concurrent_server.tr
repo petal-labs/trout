@@ -1,0 +1,235 @@
+use std::bytes
+
+use std::channel
+
+use std::clock
+
+use std::env
+
+use std::fmt
+
+use std::http
+
+use std::net
+
+struct BenchConcurrentHandler {
+    tag: i64,
+}
+
+impl http::Handler for BenchConcurrentHandler {
+    pub fn handle(mut self, mut p: @stack, _request_msg: http::Request) -> Result[http::Response, http::HttpError] @p ! Alloc(p) {
+        http::response_text(mut p, http::status_ok(), "trout-bench-ok\n")
+    }
+}
+
+fn ctrl_watcher(move ctl: net::TcpListener, stop_in: channel::Channel[bool]) -> Result[i64, i64] ! Async, Net, Clock {
+    let mut stop = stop_in
+    let mut l = ctl
+    pool p = StackPool::fixed(512)
+    match l.accept(mut p, 60000).await {
+        Ok(st) => {
+            let _ = net::close_stream(move st)
+        },
+        Err(_) => {
+        },
+    }
+    let _ = l.close()
+    let t_stop = clock::now_ms()
+    let _ = stop.try_send(true)
+    Ok(t_stop)
+}
+
+fn run_srv(move listener: net::TcpListener, stop: channel::Channel[bool], max_conns: i64, read_ms: i64, grace_ms: i64, reject_mode: i64, max_reqs: i64) -> Result[(http::ConcurrentStats, i64), i64] ! Async, Net, Clock, Mem {
+    let mut cfg = http::default_server_config()
+    cfg.read_timeout_ms = read_ms
+    cfg.write_timeout_ms = read_ms
+    cfg.keep_alive_timeout_ms = read_ms
+    cfg.accept_poll_ms = 5
+    cfg.max_requests_per_conn = max_reqs
+    let mut opts = http::default_concurrent_config()
+    opts.max_connections = max_conns
+    opts.shutdown_grace_ms = grace_ms
+    opts.max_reject_burst = 8
+    opts.overload = if reject_mode == 1 {
+        http::Reject503
+    } else {
+        http::Backpressure
+    }
+    let srv = http::Server { config: cfg }
+    match srv.serve_tcp_concurrent_stats[BenchConcurrentHandler](move listener, stop, opts, BenchConcurrentHandler { tag: 1 }).await {
+        Ok(st) => Ok((st, clock::now_ms())),
+        Err(_) => Err(1),
+    }
+}
+
+fn addr_str(mut p: @stack, l: net::TcpListener) -> Result[Str, i64] @p ! Alloc(p), Net {
+    let mut abuf = match Bytes::try_alloc(mut p, 64, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(1),
+    }
+    let n = match net::listener_addr(l, mut abuf) {
+        Ok(v) => v,
+        Err(_) => return Err(2),
+    }
+    let view = match bytes::slice(abuf, 0, n) {
+        Some(v) => v,
+        None => return Err(3),
+    }
+    match Str::from_bytes(mut p, view) {
+        Ok(s) => Ok(s),
+        Err(_) => Err(4),
+    }
+}
+
+pub fn main() -> i64 ! Async, Clock, Env, IO, Net, Mem {
+    pool p = StackPool::fixed(16384)
+    let mut max_conns: i64 = 16
+    let mut read_ms: i64 = 500
+    let mut grace_ms: i64 = 500
+    let mut reject_mode: i64 = 0
+    let mut max_reqs: i64 = 1
+    match env::args(mut p, 1024) {
+        Ok(args) => {
+            if args.len > 1 {
+                match fmt::parse_i64(args[1]) {
+                    Some(v) => {
+                        if v > 0 {
+                            max_conns = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 2 {
+                match fmt::parse_i64(args[2]) {
+                    Some(v) => {
+                        if v > 0 {
+                            read_ms = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 3 {
+                match fmt::parse_i64(args[3]) {
+                    Some(v) => {
+                        if v >= 0 {
+                            grace_ms = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 4 {
+                match fmt::parse_i64(args[4]) {
+                    Some(v) => {
+                        reject_mode = v
+                    },
+                    None => {
+                    },
+                }
+            }
+            if args.len > 5 {
+                match fmt::parse_i64(args[5]) {
+                    Some(v) => {
+                        if v > 0 {
+                            max_reqs = v
+                        }
+                    },
+                    None => {
+                    },
+                }
+            }
+        },
+        Err(_) => {
+        },
+    }
+    let data_l = match net::listen(mut p, "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => return 1,
+    }
+    let ctl_l = match net::listen(mut p, "127.0.0.1:0") {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = data_l.close()
+            return 2
+        },
+    }
+    let data_addr = match addr_str(mut p, data_l) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = data_l.close()
+            let _ = ctl_l.close()
+            return 3
+        },
+    }
+    let ctl_addr = match addr_str(mut p, ctl_l) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = data_l.close()
+            let _ = ctl_l.close()
+            return 4
+        },
+    }
+    let stop = match channel::bounded[bool](mut p, 1) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = data_l.close()
+            let _ = ctl_l.close()
+            return 5
+        },
+    }
+    let stop_ctl = stop
+    let mut rw = match fmt::writer(mut p, 256) {
+        Ok(w) => w,
+        Err(_) => {
+            let _ = data_l.close()
+            let _ = ctl_l.close()
+            return 6
+        },
+    }
+    let _ = rw.write_str("READY ")
+    let _ = rw.write_str(data_addr)
+    let _ = rw.write_str(" ")
+    let _ = rw.write_str(ctl_addr)
+    println(fmt::finish_view(rw))
+    let mut outer_tasks = TaskPool::fixed(2)
+    let joined = async scope(mut outer_tasks) |s| {
+        let t_srv = s.spawn(run_srv(move data_l, stop, max_conns, read_ms, grace_ms, reject_mode, max_reqs))
+        let t_ctl = s.spawn(ctrl_watcher(move ctl_l, stop_ctl))
+        s.try_join(t_srv, t_ctl).await
+    }
+    match joined {
+        Ok(((st, t_done), t_stop)) => {
+            let drain_ms = if t_done > t_stop {
+                t_done - t_stop
+            } else {
+                0
+            }
+            let mut w = match fmt::writer(mut p, 256) {
+                Ok(x) => x,
+                Err(_) => return 7,
+            }
+            let _ = w.write_str("served=")
+            let _ = w.write_i64(st.served_requests)
+            let _ = w.write_str(" accepted=")
+            let _ = w.write_i64(st.accepted_conns)
+            let _ = w.write_str(" rejected=")
+            let _ = w.write_i64(st.rejected_conns)
+            let _ = w.write_str(" errors=")
+            let _ = w.write_i64(st.failed_conns + st.timed_out_conns + st.handshake_failures)
+            let _ = w.write_str(" timed_out=")
+            let _ = w.write_i64(st.timed_out_conns)
+            let _ = w.write_str(" cancelled=")
+            let _ = w.write_i64(st.cancelled_on_shutdown)
+            let _ = w.write_str(" drain_ms=")
+            let _ = w.write_i64(drain_ms)
+            println(fmt::finish_view(w))
+            0
+        },
+        Err(_) => 8,
+    }
+}

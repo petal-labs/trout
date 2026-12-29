@@ -6,8 +6,28 @@ use trout_syntax::{ast::*, span::Span};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Owned,
+    OwnedGroup,
     Borrowed,
+    BorrowedGroup,
     Moved,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lin {
+    None,
+    Handle,
+    Group,
+}
+impl Lin {
+    fn is_linear(self) -> bool {
+        self != Lin::None
+    }
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Lin::Handle, _) | (_, Lin::Handle) => Lin::Handle,
+            (Lin::Group, _) | (_, Lin::Group) => Lin::Group,
+            (Lin::None, Lin::None) => Lin::None,
+        }
+    }
 }
 type Locals = BTreeMap<String, State>;
 pub fn linear_handle(name: &str) -> bool {
@@ -44,17 +64,28 @@ pub fn linear_handle(name: &str) -> bool {
             | "std__task__TaskGroup"
     )
 }
-fn resource(t: &TypeExpr) -> bool {
+fn resource_kind(t: &TypeExpr) -> Lin {
     match &t.kind {
         TypeKind::Named { path, args, .. } => {
-            linear_handle(path.last_ident())
-                || args
-                    .iter()
-                    .any(|a| matches!(a,TypeArg::Type(t) if resource(t)))
+            if path.last_ident() == "std__task__TaskGroup" {
+                Lin::Group
+            } else if linear_handle(path.last_ident()) {
+                Lin::Handle
+            } else {
+                args.iter().fold(Lin::None, |acc, a| match a {
+                    TypeArg::Type(inner) => acc.merge(resource_kind(inner)),
+                    _ => acc,
+                })
+            }
         }
-        TypeKind::Tuple(es) => es.iter().any(resource),
-        _ => false,
+        TypeKind::Tuple(es) => es
+            .iter()
+            .fold(Lin::None, |acc, e| acc.merge(resource_kind(e))),
+        _ => Lin::None,
     }
+}
+fn resource(t: &TypeExpr) -> bool {
+    resource_kind(t).is_linear()
 }
 fn type_mentions_generic(t: &TypeExpr, name: &str) -> bool {
     match &t.kind {
@@ -98,16 +129,19 @@ pub(super) fn check(
             ty: ParamType::Type(t),
             ..
         } = p
-            && resource(t)
         {
-            locals.insert(
-                name.clone(),
-                if *mode == ParamMode::Move {
-                    State::Owned
-                } else {
-                    State::Borrowed
-                },
-            );
+            let kind = resource_kind(t);
+            if kind.is_linear() {
+                locals.insert(
+                    name.clone(),
+                    match (*mode == ParamMode::Move, kind) {
+                        (true, Lin::Group) => State::OwnedGroup,
+                        (true, _) => State::Owned,
+                        (false, Lin::Group) => State::BorrowedGroup,
+                        (false, _) => State::Borrowed,
+                    },
+                );
+            }
         }
     }
     Check {
@@ -126,18 +160,22 @@ pub(super) fn check(
     }
     .block(&d.body, &mut locals, true);
 }
-fn bind(p: &Pattern, linear: bool, locals: &mut Locals) {
+fn bind(p: &Pattern, kind: Lin, locals: &mut Locals) {
     match p {
-        Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
-            if linear {
+        Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => match kind {
+            Lin::Handle => {
                 locals.insert(n.clone(), State::Owned);
-            } else {
+            }
+            Lin::Group => {
+                locals.insert(n.clone(), State::OwnedGroup);
+            }
+            Lin::None => {
                 locals.remove(n);
             }
-        }
+        },
         Pattern::Tuple(ps, _) | Pattern::Variant { args: ps, .. } => {
             for p in ps {
-                bind(p, linear, locals);
+                bind(p, kind, locals);
             }
         }
         _ => {}
@@ -201,7 +239,7 @@ impl Check<'_> {
             span,
         });
     }
-    fn block(&mut self, b: &Block, locals: &mut Locals, take: bool) -> bool {
+    fn block(&mut self, b: &Block, locals: &mut Locals, take: bool) -> Lin {
         let mut env = locals.clone();
         for s in &b.stmts {
             match &s.kind {
@@ -209,7 +247,8 @@ impl Check<'_> {
                     pattern, ty, value, ..
                 } => {
                     let r = self.expr(value, &mut env, true);
-                    bind(pattern, r || ty.as_ref().is_some_and(resource), &mut env);
+                    let ty_kind = ty.as_ref().map(resource_kind).unwrap_or(Lin::None);
+                    bind(pattern, r.merge(ty_kind), &mut env);
                 }
                 StmtKind::Assign { target, value, .. } => {
                     self.expr(target, &mut env, false);
@@ -223,23 +262,28 @@ impl Check<'_> {
         let r = b
             .tail
             .as_ref()
-            .is_some_and(|e| self.expr(e, &mut env, take));
+            .map(|e| self.expr(e, &mut env, take))
+            .unwrap_or(Lin::None);
         join(locals, &env);
         r
     }
-    fn expr(&mut self, e: &Expr, env: &mut Locals, take: bool) -> bool {
+    fn expr(&mut self, e: &Expr, env: &mut Locals, take: bool) -> Lin {
         match &e.kind {
             ExprKind::Path(_) => self.process_primitive(e),
             ExprKind::Ident(n) => {
                 if let Some(s) = env.get_mut(n) {
+                    let kind = match *s {
+                        State::OwnedGroup | State::BorrowedGroup => Lin::Group,
+                        State::Owned | State::Borrowed | State::Moved => Lin::Handle,
+                    };
                     if *s == State::Moved {
                         self.fail(e.span, "use after move of a linear handle");
-                    } else if take && *s == State::Borrowed {
+                    } else if take && matches!(*s, State::Borrowed | State::BorrowedGroup) {
                         self.fail(e.span, "cannot move a borrowed handle");
                     } else if take {
                         *s = State::Moved;
                     }
-                    return true;
+                    return kind;
                 }
             }
             ExprKind::AsyncScope {
@@ -263,9 +307,12 @@ impl Check<'_> {
                     )
                 {
                     let is_group = matches!(name.as_str(), "group" | "group_with");
-                    let mut linear = is_group;
+                    let mut linear = if is_group { Lin::Group } else { Lin::None };
                     for a in args {
-                        linear |= self.expr(&a.expr, env, true);
+                        let ak = self.expr(&a.expr, env, true);
+                        if !is_group {
+                            linear = linear.merge(ak);
+                        }
                     }
                     return linear;
                 }
@@ -313,7 +360,7 @@ impl Check<'_> {
                 self.process_primitive(base);
                 // The function the shared resolver names (the method for `x.name(..)`).
                 let sig = self.sigs.callee(base);
-                let mut payload = false;
+                let mut payload = Lin::None;
                 let mut generic_linear_returned = false;
                 let task_group_method = match &base.kind {
                     ExprKind::Field { name, .. }
@@ -340,7 +387,8 @@ impl Check<'_> {
                         )
                     });
                     let r = self.expr(target, env, receiver_move);
-                    if r && let Some(s) = sig
+                    if r == Lin::Handle
+                        && let Some(s) = sig
                         && s.ret_type.as_ref().is_some_and(|rt| {
                             s.generics
                                 .iter()
@@ -380,7 +428,7 @@ impl Check<'_> {
                         || receiver_move
                         || task_input_consume;
                     let r = self.expr(&a.expr, env, consuming);
-                    if r && !constructor {
+                    if r.is_linear() && !constructor {
                         let allowed_param = if task_input_consume {
                             if matches!(task_group_method, Some("try_spawn" | "spawn")) {
                                 generic_linear_returned = true;
@@ -435,7 +483,8 @@ impl Check<'_> {
                                 "linear handle requires a declared resource parameter",
                             );
                         }
-                        if let (Some(s), Some(Param::Receiver { .. })) = (sig, param)
+                        if r == Lin::Handle
+                            && let (Some(s), Some(Param::Receiver { .. })) = (sig, param)
                             && s.ret_type.as_ref().is_some_and(|rt| {
                                 s.generics
                                     .iter()
@@ -445,14 +494,23 @@ impl Check<'_> {
                             generic_linear_returned = true;
                         }
                     }
-                    payload |= constructor && r;
+                    if constructor {
+                        payload = payload.merge(r);
+                    }
                 }
-                return payload
-                    || generic_linear_returned
-                    || sig.and_then(|s| s.ret_type.as_ref()).is_some_and(resource);
+                let ret_kind = sig
+                    .and_then(|s| s.ret_type.as_ref())
+                    .map(resource_kind)
+                    .unwrap_or(Lin::None);
+                let gen_kind = if generic_linear_returned {
+                    Lin::Handle
+                } else {
+                    Lin::None
+                };
+                return payload.merge(gen_kind).merge(ret_kind);
             }
             ExprKind::Field { target, .. } => {
-                if self.expr(target, env, false)
+                if self.expr(target, env, false).is_linear()
                     && !self.io_library
                     && !self.compression_library
                     && !self.crypto_library
@@ -466,9 +524,9 @@ impl Check<'_> {
                 }
             }
             ExprKind::StructLit { path, fields } => {
-                let mut r = false;
+                let mut r = Lin::None;
                 for f in fields {
-                    r |= self.expr(&f.value, env, true);
+                    r = r.merge(self.expr(&f.value, env, true));
                 }
                 if linear_handle(path.last_ident()) {
                     let authorized = if path.last_ident() == "std__fs__Mmap" {
@@ -490,26 +548,38 @@ impl Check<'_> {
                             "linear handles must be opened through their standard module",
                         );
                     }
-                    return true;
+                    return if path.last_ident() == "std__task__TaskGroup" {
+                        Lin::Group
+                    } else {
+                        Lin::Handle
+                    };
                 }
-                if r {
+                if r.is_linear() {
                     self.fail(e.span, "handle ownership must remain explicit");
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
                 let r = self.expr(scrutinee, env, true);
                 let err_linear = is_err_linear_expr(scrutinee);
-                let mut yes = false;
+                let mut yes = Lin::None;
                 let mut end = env.clone();
                 for a in arms {
                     let mut arm = env.clone();
                     let arm_linear = if err_linear {
-                        r && matches!(&a.pattern, Pattern::Variant { path, .. } if path.last_ident() == "Err")
+                        if matches!(&a.pattern, Pattern::Variant { path, .. } if path.last_ident() == "Err")
+                        {
+                            r
+                        } else {
+                            Lin::None
+                        }
+                    } else if !matches!(&a.pattern, Pattern::Variant { path, .. } if path.last_ident() == "Err")
+                    {
+                        r
                     } else {
-                        r && !matches!(&a.pattern, Pattern::Variant { path, .. } if path.last_ident() == "Err")
+                        Lin::None
                     };
                     bind(&a.pattern, arm_linear, &mut arm);
-                    yes |= self.expr(&a.body, &mut arm, take);
+                    yes = yes.merge(self.expr(&a.body, &mut arm, take));
                     if !expr_diverges(&a.body) {
                         join(&mut end, &arm);
                     }
@@ -533,7 +603,8 @@ impl Check<'_> {
                 let mut b = env.clone();
                 let no = else_branch
                     .as_ref()
-                    .is_some_and(|x| self.expr(x, &mut b, take));
+                    .map(|x| self.expr(x, &mut b, take))
+                    .unwrap_or(Lin::None);
                 let then_div = block_diverges(then_branch);
                 let else_div = else_branch.as_ref().is_some_and(|x| expr_diverges(x));
                 match (then_div, else_div) {
@@ -545,7 +616,7 @@ impl Check<'_> {
                     (false, true) => *env = a,
                     (true, true) => {}
                 }
-                return yes || no;
+                return yes.merge(no);
             }
             ExprKind::For { iter, body, .. }
             | ExprKind::While {
@@ -560,14 +631,14 @@ impl Check<'_> {
             }
             ExprKind::Tuple(es) | ExprKind::ArrayLit(es) => {
                 for x in es {
-                    if self.expr(x, env, true) {
+                    if self.expr(x, env, true).is_linear() {
                         self.fail(x.span, "handle ownership must remain explicit");
                     }
                 }
             }
             ExprKind::Await(x) => return self.expr(x, env, take),
             ExprKind::Unary { expr: x, .. } | ExprKind::Cast { expr: x, .. } | ExprKind::Old(x) => {
-                if self.expr(x, env, false) {
+                if self.expr(x, env, false).is_linear() {
                     self.fail(e.span, "linear handle used as a scalar");
                 }
             }
@@ -592,7 +663,7 @@ impl Check<'_> {
             }
             _ => {}
         }
-        false
+        Lin::None
     }
 }
 

@@ -838,4 +838,98 @@ fn consume(ev: Event) -> i64 {
 "#;
         assert_eq!(check_src(src), Ok(()));
     }
+
+    #[test]
+    fn task_group_output_struct_is_not_tainted_linear_while_group_remains_linear() {
+        let ok_src = r#"
+use std::task
+
+struct Out {
+    val: i64,
+}
+
+fn tally(acc: i64, out: Out) -> i64 {
+    acc + out.val
+}
+
+fn worker(x: i64) -> Result[Out, i64] {
+    Ok(Out { val: x + 1 })
+}
+
+fn main() -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(2)
+    pool frames = StackPool::fixed(8192)
+    async scope(mut tasks) |s| {
+        let mut g = match s.group(mut frames, 2, worker) {
+            Ok(gr) => gr,
+            Err(_) => return -1,
+        }
+        let _ = g.try_spawn(41)
+        let _ = g.close()
+        let mut sum = 0
+        match g.next_timeout(5).await {
+            Ok(Some(out)) => {
+                sum = tally(sum, out)
+            },
+            _ => {},
+        }
+        match g.try_next() {
+            Ok(Some(out)) => {
+                sum = tally(sum, out)
+            },
+            _ => {},
+        }
+        let _ = g.drain().await
+        sum
+    }
+}
+"#;
+        assert_eq!(check_src(ok_src), Ok(()));
+
+        // Passing a TaskGroup into a non-resource function parameter must still fail E0320.
+        let bad_src = r#"
+use std::task
+
+fn worker(x: i64) -> Result[i64, i64] {
+    Ok(x)
+}
+
+fn sink(x: i64) -> i64 {
+    x
+}
+
+fn main() -> i64 ! Async {
+    let mut tasks = TaskPool::fixed(2)
+    pool frames = StackPool::fixed(8192)
+    async scope(mut tasks) |s| {
+        let g = match s.group(mut frames, 2, worker) {
+            Ok(gr) => gr,
+            Err(_) => return -1,
+        }
+        sink(g)
+    }
+}
+"#;
+        assert!(check_src(bad_src).is_err());
+    }
+
+    #[test]
+    fn split_tls_accept_raw_and_handshake_enforce_effects() {
+        let missing_rand = r#"
+use std::tls
+
+fn bad(mut p: @stack, mut l: tls::TlsListener) -> i64 ! Async, Net, Clock, Alloc(p) {
+    match tls::accept_raw(mut p, mut l, 50).await {
+        Ok(st) => {
+            let mut s = st
+            let _ = tls::handshake(mut s, 50).await
+            let _ = tls::close(move s, 50).await
+            0
+        },
+        Err(_) => 1,
+    }
+}
+"#;
+        assert!(check_src(missing_rand).is_err());
+    }
 }

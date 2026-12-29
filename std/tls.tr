@@ -81,7 +81,7 @@ fn timeout(ms: i64) -> Result[i64, TlsError] ! Net {
     status(core::net_timeout("", ms))
 }
 
-fn handshake(id: i64, addr: Str, server_name: Str, timeout_ms: i64) -> Result[i64, TlsError] ! Async, Net, Rand, Clock {
+fn client_handshake(id: i64, addr: Str, server_name: Str, timeout_ms: i64) -> Result[i64, TlsError] ! Async, Net, Rand, Clock {
     if timeout_ms < 0 {
         let _ = core::net_close("", id)
         return Err(InvalidConfiguration)
@@ -104,7 +104,7 @@ pub fn connect(mut p: @stack, addr: Str, server_name: Str, timeout_ms: i64) -> R
 /// Authenticate with platform roots and the specified key exchange policy.
 pub fn connect_with_policy(mut p: @stack, addr: Str, server_name: Str, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, FS, Env, Alloc(p) {
     let id = status(core::net_tls_system(mut p, "", policy_code(policy)))?
-    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    let stream = client_handshake(id, addr, server_name, timeout_ms).await?
     Ok(TlsStream { handle: stream })
 }
 
@@ -112,7 +112,7 @@ pub fn connect_with_policy(mut p: @stack, addr: Str, server_name: Str, policy: H
 /// name, and validity checks apply as for connect.
 pub fn connect_with_root(mut p: @stack, addr: Str, server_name: Str, root_der: Bytes, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, Alloc(p) {
     let id = status(core::net_tls_root(mut p, root_der, policy_code(policy)))?
-    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    let stream = client_handshake(id, addr, server_name, timeout_ms).await?
     Ok(TlsStream { handle: stream })
 }
 
@@ -138,7 +138,7 @@ fn load_identity_files(id: i64, certificate_path: Str, private_key_path: Str) ->
 pub fn connect_mutual(mut p: @stack, addr: Str, server_name: Str, server_ca: Bytes, client_chain: Bytes, client_key: Bytes, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, Alloc(p) {
     let id = status(core::net_tls_mutual_root(mut p, server_ca, policy_code(policy)))?
     let _ = load_identity(id, client_chain, client_key)?
-    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    let stream = client_handshake(id, addr, server_name, timeout_ms).await?
     Ok(TlsStream { handle: stream })
 }
 
@@ -146,7 +146,7 @@ pub fn connect_mutual(mut p: @stack, addr: Str, server_name: Str, server_ca: Byt
 pub fn connect_mutual_from_files(mut p: @stack, addr: Str, server_name: Str, server_ca_path: Str, client_chain_path: Str, client_key_path: Str, policy: HybridPolicy, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, FS, Alloc(p) {
     let id = status(core::net_tls_mutual_root_file(mut p, server_ca_path, policy_code(policy)))?
     let _ = load_identity_files(id, client_chain_path, client_key_path)?
-    let stream = handshake(id, addr, server_name, timeout_ms).await?
+    let stream = client_handshake(id, addr, server_name, timeout_ms).await?
     Ok(TlsStream { handle: stream })
 }
 
@@ -226,6 +226,23 @@ pub fn accept(mut p: @stack, mut listener: TlsListener, timeout_ms: i64) -> Resu
     Ok(TlsStream { handle: id })
 }
 
+/// Accept the underlying TCP transport from a TLS listener without running the TLS handshake.
+/// Call `tls::handshake` (or `stream.handshake`) on the returned stream—typically inside a
+/// concurrent task slot—so a slow or stalled handshake cannot block the accept loop.
+pub fn accept_raw(mut p: @stack, mut listener: TlsListener, timeout_ms: i64) -> Result[TlsStream, TlsError] @p ! Async, Net, Rand, Clock, Alloc(p) {
+    let _ = timeout(timeout_ms)?
+    let id = status(core::net_tls_accept_raw(mut p, "", listener.handle))?
+    Ok(TlsStream { handle: id })
+}
+
+/// Drive the server-side TLS 1.3 handshake and any configured client certificate / SPIFFE
+/// authorization to completion under `timeout_ms`.
+pub fn handshake(mut stream: TlsStream, timeout_ms: i64) -> Result[bool, TlsError] ! Async, Net, Rand, Clock {
+    let _ = timeout(timeout_ms)?
+    let _ = status(core::net_tls_handshake("", stream.handle))?
+    Ok(true)
+}
+
 /// Write the bound numeric address and port into dest and return the byte count.
 pub fn listener_addr(listener: TlsListener, mut dest: Bytes) -> Result[i64, TlsError] ! Net {
     status(core::net_local(mut dest, listener.handle))
@@ -253,6 +270,10 @@ pub fn set_nodelay(mut stream: TlsStream, nodelay: bool) -> Result[bool, TlsErro
 }
 
 impl TlsStream {
+    pub fn handshake(mut self, timeout_ms: i64) -> Result[bool, TlsError] ! Async, Net, Rand, Clock {
+        handshake(mut self, timeout_ms).await
+    }
+
     pub fn local_addr(self, mut dest: Bytes) -> Result[i64, TlsError] ! Net {
         status(core::net_local(mut dest, self.handle))
     }

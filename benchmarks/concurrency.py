@@ -51,18 +51,8 @@ import run as bench_run  # noqa: E402
 
 SCHEMA_VERSION = 1
 
-# Pending dynamic workloads reserved for downstream issues (#232, #234).
+# Pending dynamic workloads reserved for downstream issues (#234).
 PENDING_WORKLOADS: dict[str, dict[str, str]] = {
-    "http_concurrent_mixed_peers": {
-        "blocked_by": "#232",
-        "reason": "concurrent HTTP/1.1 connection handling not yet implemented on main",
-        "kind": "http",
-    },
-    "tls_concurrent_mixed_peers": {
-        "blocked_by": "#232",
-        "reason": "concurrent TLS 1.3 connection handling not yet implemented on main",
-        "kind": "tls",
-    },
     "multithreaded_executor_matmul": {
         "blocked_by": "#234",
         "reason": "persistent multithreaded executor not yet implemented on main",
@@ -80,6 +70,8 @@ ACTIVE_WORKLOAD_ORDER = [
     "idle_loopback_sockets",
     "http_loopback_serial",
     "tls_loopback_serial",
+    "http_concurrent_mixed_peers",
+    "tls_concurrent_mixed_peers",
     "cancel_teardown_exhaustion",
     "scoped_cpu_matmul",
     "multifile_build",
@@ -101,6 +93,28 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         "idle_loopback_sockets": {"pairs": 32, "idle_ms": 25},
         "http_loopback_serial": {"fast_clients": 6, "slow_peers": 1, "slow_delay_ms": 40, "read_timeout_ms": 500},
         "tls_loopback_serial": {"fast_clients": 4, "slow_peers": 1, "slow_delay_ms": 40, "read_timeout_ms": 1000},
+        "http_concurrent_mixed_peers": {
+            "fast_clients": 6,
+            "slow_peers": 1,
+            "slow_delay_ms": 40,
+            "read_timeout_ms": 500,
+            "capacity": 16,
+            "keep_alive_reqs": 2,
+            "sweep_fast": 4,
+            "sweep_slow": 1,
+        },
+        "tls_concurrent_mixed_peers": {
+            "fast_clients": 4,
+            "slow_peers": 1,
+            "stalled_handshakes": 1,
+            "slow_delay_ms": 40,
+            "hs_timeout_ms": 400,
+            "read_timeout_ms": 1000,
+            "capacity": 16,
+            "keep_alive_reqs": 2,
+            "sweep_fast": 4,
+            "sweep_slow": 1,
+        },
         "cancel_teardown_exhaustion": {"rounds": 40},
         "scoped_cpu_matmul": {"n": 96, "rounds": 1, "workers": 2},
         "multifile_build": {"files": 3},
@@ -120,6 +134,28 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         "idle_loopback_sockets": {"pairs": 256, "idle_ms": 50},
         "http_loopback_serial": {"fast_clients": 20, "slow_peers": 2, "slow_delay_ms": 50, "read_timeout_ms": 500},
         "tls_loopback_serial": {"fast_clients": 10, "slow_peers": 1, "slow_delay_ms": 50, "read_timeout_ms": 1000},
+        "http_concurrent_mixed_peers": {
+            "fast_clients": 20,
+            "slow_peers": 2,
+            "slow_delay_ms": 50,
+            "read_timeout_ms": 500,
+            "capacity": 16,
+            "keep_alive_reqs": 4,
+            "sweep_fast": 16,
+            "sweep_slow": 2,
+        },
+        "tls_concurrent_mixed_peers": {
+            "fast_clients": 10,
+            "slow_peers": 1,
+            "stalled_handshakes": 1,
+            "slow_delay_ms": 50,
+            "hs_timeout_ms": 400,
+            "read_timeout_ms": 1000,
+            "capacity": 16,
+            "keep_alive_reqs": 2,
+            "sweep_fast": 8,
+            "sweep_slow": 1,
+        },
         "cancel_teardown_exhaustion": {"rounds": 200},
         "scoped_cpu_matmul": {"n": 192, "rounds": 2, "workers": 2},
         "multifile_build": {"files": 3},
@@ -139,6 +175,28 @@ TIER_PRESETS: dict[str, dict[str, dict[str, int]]] = {
         "idle_loopback_sockets": {"pairs": 5000, "idle_ms": 100},
         "http_loopback_serial": {"fast_clients": 64, "slow_peers": 4, "slow_delay_ms": 75, "read_timeout_ms": 500},
         "tls_loopback_serial": {"fast_clients": 32, "slow_peers": 2, "slow_delay_ms": 75, "read_timeout_ms": 1000},
+        "http_concurrent_mixed_peers": {
+            "fast_clients": 64,
+            "slow_peers": 4,
+            "slow_delay_ms": 75,
+            "read_timeout_ms": 500,
+            "capacity": 64,
+            "keep_alive_reqs": 4,
+            "sweep_fast": 32,
+            "sweep_slow": 2,
+        },
+        "tls_concurrent_mixed_peers": {
+            "fast_clients": 32,
+            "slow_peers": 2,
+            "stalled_handshakes": 2,
+            "slow_delay_ms": 75,
+            "hs_timeout_ms": 400,
+            "read_timeout_ms": 1000,
+            "capacity": 32,
+            "keep_alive_reqs": 2,
+            "sweep_fast": 16,
+            "sweep_slow": 2,
+        },
         "cancel_teardown_exhaustion": {"rounds": 1000},
         "scoped_cpu_matmul": {"n": 256, "rounds": 4, "workers": 2},
         "multifile_build": {"files": 3},
@@ -827,6 +885,295 @@ def run_loopback_server_trial(
         }
 
 
+def _read_one_http_response(sock: socket.socket, buf: bytearray) -> bytes:
+    while True:
+        hdr_pos = buf.find(b"\r\n\r\n")
+        if hdr_pos != -1:
+            hend = hdr_pos + 4
+            cl = None
+            for line in bytes(buf[:hdr_pos]).decode("latin-1").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    if k.strip().lower() == "content-length":
+                        cl = int(v.strip())
+                        break
+            if cl is not None:
+                while len(buf) < hend + cl:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                msg = bytes(buf[: hend + cl])
+                del buf[: hend + cl]
+                return msg
+        chunk = sock.recv(4096)
+        if not chunk:
+            msg = bytes(buf)
+            buf.clear()
+            return msg
+        buf.extend(chunk)
+
+
+def _http_client_keepalive(
+    host: str,
+    port: int,
+    *,
+    use_tls: bool,
+    ssl_ctx: ssl.SSLContext | None,
+    expected_body: bytes,
+    slow_delay_ms: int,
+    requests_per_conn: int = 1,
+    timeout_s: float = 5.0,
+) -> tuple[int, int, bool, float]:
+    """Run `requests_per_conn` HTTP/1.1 requests on one TCP/TLS connection.
+    Returns `(ok_reqs, rejected_503, had_error, total_latency_us)`.
+    """
+    t0 = time.perf_counter()
+    ok_reqs = 0
+    rejected = 0
+    try:
+        raw = socket.create_connection((host, port), timeout=timeout_s)
+        raw.settimeout(timeout_s)
+        sock: socket.socket = raw
+        if use_tls:
+            assert ssl_ctx is not None
+            sock = ssl_ctx.wrap_socket(raw, server_hostname="localhost")
+        buf = bytearray()
+        with sock:
+            for idx in range(requests_per_conn):
+                close_hdr = "Connection: close\r\n" if idx + 1 == requests_per_conn else ""
+                if slow_delay_ms > 0 and idx == 0:
+                    sock.sendall(b"GET /slow ")
+                    time.sleep(slow_delay_ms / 1000.0)
+                    sock.sendall(f"HTTP/1.1\r\nHost: localhost\r\n{close_hdr}\r\n".encode("ascii"))
+                else:
+                    sock.sendall(f"GET /fast HTTP/1.1\r\nHost: localhost\r\n{close_hdr}\r\n".encode("ascii"))
+                resp = _read_one_http_response(sock, buf)
+                if resp.startswith(b"HTTP/1.1 503 "):
+                    rejected += 1
+                    return ok_reqs, rejected, False, (time.perf_counter() - t0) * 1e6
+                if b"200 OK" in resp and expected_body in resp:
+                    ok_reqs += 1
+                else:
+                    return ok_reqs, rejected, True, (time.perf_counter() - t0) * 1e6
+        return ok_reqs, rejected, False, (time.perf_counter() - t0) * 1e6
+    except Exception:
+        return ok_reqs, rejected, True, (time.perf_counter() - t0) * 1e6
+
+
+def _tls_stalled_handshake_peer(
+    host: str,
+    port: int,
+    hold_ms: int,
+    *,
+    partial_hello: bool = False,
+) -> bool:
+    try:
+        sock = socket.create_connection((host, port), timeout=4.0)
+        with sock:
+            if partial_hello:
+                sock.sendall(b"\x16\x03\x01\x00\x80")
+            time.sleep(hold_ms / 1000.0)
+        return True
+    except Exception:
+        return False
+
+
+def run_concurrent_server_trial(
+    server_cmd: list[str],
+    *,
+    fast_clients: int,
+    slow_peers: int,
+    slow_delay_ms: int,
+    stalled_handshakes: int = 0,
+    stalled_hold_ms: int = 80,
+    requests_per_conn: int = 1,
+    use_tls: bool,
+    cert_path: Path | None,
+    expected_body: bytes,
+    telemetry_enabled: bool,
+    allow_rejections: bool = False,
+) -> dict[str, Any]:
+    ssl_ctx = None
+    if use_tls:
+        ssl_ctx = ssl.create_default_context(cafile=str(cert_path))
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+        tel_path = Path(tmp) / "conc_srv_telemetry.json"
+        env = os.environ.copy()
+        if telemetry_enabled:
+            env["TROUT_TELEMETRY_OUT"] = str(tel_path)
+        else:
+            env.pop("TROUT_TELEMETRY_OUT", None)
+
+        launcher = bench_run.ensure_launcher()
+        stats_path = Path(tmp) / "conc_srv_stats"
+        launch_cmd = bench_run.launcher_command(launcher, stats_path, server_cmd) if launcher else server_cmd
+
+        proc = subprocess.Popen(
+            launch_cmd,
+            cwd=str(REPO),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if sys.platform == "win32":
+            cleanup.callback(stop_server, proc)
+        assert proc.stdout is not None and proc.stderr is not None
+        ready_line = proc.stdout.readline().strip()
+        parts = ready_line.split()
+        if len(parts) != 3 or parts[0] != "READY":
+            if sys.platform == "win32" and proc.poll() is None:
+                proc.kill()
+            _, err = proc.communicate()
+            raise RuntimeError(f"concurrent server failed READY handshake: {ready_line!r} stderr={err}")
+        host, port_s = parts[1].rsplit(":", 1)
+        port = int(port_s)
+        ctrl_host, ctrl_port_s = parts[2].rsplit(":", 1)
+        ctrl_port = int(ctrl_port_s)
+
+        # Deterministic interleaved schedule: slow peers + fast clients (plus optional stalled TLS handshakes).
+        schedule: list[int] = []
+        slow_left = slow_peers
+        fast_left = fast_clients
+        while slow_left > 0 or fast_left > 0:
+            if slow_left > 0:
+                schedule.append(slow_delay_ms)
+                slow_left -= 1
+            batch = min(fast_left, max(1, fast_clients // max(1, slow_peers)))
+            for _ in range(batch):
+                schedule.append(0)
+                fast_left -= 1
+
+        t_start = time.perf_counter()
+        latencies_us: list[float] = []
+        fast_latencies_us: list[float] = []
+        ok_reqs_total = 0
+        rejected_clients = 0
+        client_errors = 0
+        max_workers = min(32, max(2, len(schedule) + stalled_handshakes))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            stalled_futs = [
+                pool.submit(
+                    _tls_stalled_handshake_peer,
+                    host,
+                    port,
+                    stalled_hold_ms,
+                    partial_hello=(i % 2 == 1),
+                )
+                for i in range(stalled_handshakes)
+            ]
+            if stalled_handshakes > 0:
+                time.sleep(0.015)
+            futs = [
+                (
+                    delay,
+                    pool.submit(
+                        _http_client_keepalive,
+                        host,
+                        port,
+                        use_tls=use_tls,
+                        ssl_ctx=ssl_ctx,
+                        expected_body=expected_body,
+                        slow_delay_ms=delay,
+                        requests_per_conn=requests_per_conn if delay == 0 else 1,
+                    ),
+                )
+                for delay in schedule
+            ]
+            for delay, fut in futs:
+                ok_reqs, rej, had_err, lat_us = fut.result()
+                latencies_us.append(lat_us)
+                if delay == 0:
+                    fast_latencies_us.append(lat_us)
+                ok_reqs_total += ok_reqs
+                rejected_clients += rej
+                if had_err:
+                    client_errors += 1
+            for sf in stalled_futs:
+                sf.result()
+        elapsed_s = time.perf_counter() - t_start
+
+        # Trigger deterministic graceful shutdown via control socket.
+        try:
+            with socket.create_connection((ctrl_host, ctrl_port), timeout=4.0):
+                pass
+        except OSError:
+            pass
+
+        rem_stdout, stderr = proc.communicate(timeout=15)
+        rem_stdout = rem_stdout.strip()
+        stderr = stderr.strip()
+        rc = proc.returncode
+        if rc != 0:
+            raise RuntimeError(f"concurrent server exited {rc}: stdout={rem_stdout!r} stderr={stderr!r}")
+
+        kv = parse_kv_line(rem_stdout)
+        served = int(kv.get("served", "-1"))
+        srv_errors = int(kv.get("errors", "0"))
+        srv_rejected = int(kv.get("rejected", "0"))
+        hs_failures = int(kv.get("handshake_failures", "0"))
+        cancelled = int(kv.get("cancelled", "0"))
+        drain_ms = int(kv.get("drain_ms", "0"))
+
+        expected_reqs = fast_clients * requests_per_conn + slow_peers
+        if not allow_rejections:
+            if served != expected_reqs:
+                raise RuntimeError(
+                    f"concurrent served mismatch: served={served} expected={expected_reqs} line={rem_stdout!r}"
+                )
+            if ok_reqs_total != expected_reqs:
+                raise RuntimeError(
+                    f"concurrent client ok mismatch: ok={ok_reqs_total} expected={expected_reqs} errs={client_errors}"
+                )
+
+        maxrss_kib = user_ms = sys_ms = None
+        if launcher:
+            _, _, maxrss_kib, user_ms, sys_ms = bench_run.read_usage(stats_path)
+
+        tel = None
+        if telemetry_enabled:
+            if not tel_path.is_file():
+                raise RuntimeError("concurrent server telemetry file not written")
+            tel = json.loads(tel_path.read_text())
+            errs = validate_telemetry_snapshot(tel, expected_domain="native")
+            if errs:
+                raise RuntimeError(f"concurrent server telemetry invariant failed: {errs}")
+
+        lat_sorted = sorted(latencies_us) if latencies_us else [0.0]
+        fast_sorted = sorted(fast_latencies_us) if fast_latencies_us else [0.0]
+        return {
+            "wall_ms": elapsed_s * 1000.0,
+            "throughput_rps": ok_reqs_total / elapsed_s if elapsed_s > 0 else 0.0,
+            "served": served,
+            "ok_requests": ok_reqs_total,
+            "rejected_clients": rejected_clients,
+            "server_rejected": srv_rejected,
+            "client_errors": client_errors,
+            "server_errors": srv_errors,
+            "handshake_failures": hs_failures,
+            "cancelled": cancelled,
+            "drain_ms": drain_ms,
+            "maxrss_kib": maxrss_kib,
+            "user_ms": user_ms,
+            "sys_ms": sys_ms,
+            "latency_us": {
+                "p50": round(percentile(lat_sorted, 50.0), 2),
+                "p95": round(percentile(lat_sorted, 95.0), 2),
+                "p99": round(percentile(lat_sorted, 99.0), 2),
+                "max": round(lat_sorted[-1], 2),
+            },
+            "fast_client_latency_us": {
+                "p50": round(percentile(fast_sorted, 50.0), 2),
+                "p95": round(percentile(fast_sorted, 95.0), 2),
+                "p99": round(percentile(fast_sorted, 99.0), 2),
+            },
+            "telemetry": tel,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Suite Execution
 # ---------------------------------------------------------------------------
@@ -1374,6 +1721,298 @@ def run_suite(
                         "p99": round(statistics.median(t["fast_client_latency_us"]["p99"] for t in trials), 2),
                     },
                     **server_counters(trials),
+                },
+                "telemetry": trials[-1]["telemetry"],
+            }
+
+    # 4c. Concurrent HTTP/1.1 loopback (mixed slow-header + fast peers, keep-alive, cap 1/16/256 sweep)
+    if _selected("http_concurrent_mixed_peers"):
+        cfg = preset["http_concurrent_mixed_peers"]
+        cap = cfg["capacity"]
+        expected_reqs = cfg["fast_clients"] + cfg["slow_peers"]
+        capacities["http_concurrent_mixed_peers"] = {"server_concurrency": cap}
+        loads["http_concurrent_mixed_peers"] = dict(cfg)
+        src = CONC_DIR / "http_concurrent_server.tr"
+        exe = bin_dir / bench_run.executable("http_concurrent_server")
+        build = build_trout_binary(toolchain, src, exe, profile, cache_root / "http_conc", scratch)
+        srv_cmd = [str(exe), str(cap), str(cfg["read_timeout_ms"]), "500", "0", "1"]
+        for _ in range(warmup):
+            run_concurrent_server_trial(
+                srv_cmd,
+                fast_clients=cfg["fast_clients"],
+                slow_peers=cfg["slow_peers"],
+                slow_delay_ms=cfg["slow_delay_ms"],
+                requests_per_conn=1,
+                use_tls=False,
+                cert_path=None,
+                expected_body=b"trout-bench-ok",
+                telemetry_enabled=False,
+            )
+        trials = [
+            run_concurrent_server_trial(
+                srv_cmd,
+                fast_clients=cfg["fast_clients"],
+                slow_peers=cfg["slow_peers"],
+                slow_delay_ms=cfg["slow_delay_ms"],
+                requests_per_conn=1,
+                use_tls=False,
+                cert_path=None,
+                expected_body=b"trout-bench-ok",
+                telemetry_enabled=telemetry_enabled,
+            )
+            for _ in range(runs)
+        ]
+        # Capacity sweep (1, 16, 256) + keep-alive on + overload burst (Reject503).
+        cap_sweep: dict[str, Any] = {}
+        for sweep_cap in (1, 16, 256):
+            scmd = [str(exe), str(sweep_cap), str(cfg["read_timeout_ms"]), "500", "0", "1"]
+            st = run_concurrent_server_trial(
+                scmd,
+                fast_clients=cfg["sweep_fast"],
+                slow_peers=cfg["sweep_slow"],
+                slow_delay_ms=cfg["slow_delay_ms"],
+                requests_per_conn=1,
+                use_tls=False,
+                cert_path=None,
+                expected_body=b"trout-bench-ok",
+                telemetry_enabled=False,
+            )
+            cap_sweep[f"cap_{sweep_cap}"] = {
+                "wall_ms": round(st["wall_ms"], 3),
+                "throughput_rps": round(st["throughput_rps"], 2),
+                "fast_p50_us": st["fast_client_latency_us"]["p50"],
+                "fast_p95_us": st["fast_client_latency_us"]["p95"],
+                "fast_p99_us": st["fast_client_latency_us"]["p99"],
+                "maxrss_kib": st["maxrss_kib"],
+                "drain_ms": st["drain_ms"],
+            }
+        ka_cmd = [str(exe), str(cap), str(cfg["read_timeout_ms"]), "500", "0", str(cfg["keep_alive_reqs"])]
+        ka_trial = run_concurrent_server_trial(
+            ka_cmd,
+            fast_clients=cfg["sweep_fast"],
+            slow_peers=cfg["sweep_slow"],
+            slow_delay_ms=cfg["slow_delay_ms"],
+            requests_per_conn=cfg["keep_alive_reqs"],
+            use_tls=False,
+            cert_path=None,
+            expected_body=b"trout-bench-ok",
+            telemetry_enabled=False,
+        )
+        burst_cmd = [str(exe), "2", str(cfg["read_timeout_ms"]), "500", "1", "1"]
+        burst_trial = run_concurrent_server_trial(
+            burst_cmd,
+            fast_clients=cfg["sweep_fast"],
+            slow_peers=2,
+            slow_delay_ms=cfg["slow_delay_ms"],
+            requests_per_conn=1,
+            use_tls=False,
+            cert_path=None,
+            expected_body=b"trout-bench-ok",
+            telemetry_enabled=False,
+            allow_rejections=True,
+        )
+        workloads["http_concurrent_mixed_peers"] = {
+            "status": "ok",
+            "kind": "http",
+            "config": {"server_concurrency": cap, **cfg},
+            "build": build,
+            "correctness": {
+                "checksum": f"served={expected_reqs}",
+                "expected_checksum": f"served={expected_reqs}",
+                "request_count": sum(t["ok_requests"] for t in trials),
+                "client_errors": sum(t["client_errors"] for t in trials),
+                "server_errors": sum(t["server_errors"] for t in trials),
+                "verified": True,
+            },
+            "metrics": {
+                "wall_ms": summarize_samples([t["wall_ms"] for t in trials]),
+                "throughput_rps": round(statistics.median(t["throughput_rps"] for t in trials), 2),
+                "client_latency_us": {
+                    "p50": round(statistics.median(t["latency_us"]["p50"] for t in trials), 2),
+                    "p95": round(statistics.median(t["latency_us"]["p95"] for t in trials), 2),
+                    "p99": round(statistics.median(t["latency_us"]["p99"] for t in trials), 2),
+                },
+                "fast_client_latency_us": {
+                    "p50": round(statistics.median(t["fast_client_latency_us"]["p50"] for t in trials), 2),
+                    "p95": round(statistics.median(t["fast_client_latency_us"]["p95"] for t in trials), 2),
+                    "p99": round(statistics.median(t["fast_client_latency_us"]["p99"] for t in trials), 2),
+                },
+                "drain_ms_median": int(statistics.median(t["drain_ms"] for t in trials)),
+                **server_counters(trials),
+                "capacity_sweep": cap_sweep,
+                "keep_alive": {
+                    "requests_per_conn": cfg["keep_alive_reqs"],
+                    "throughput_rps": round(ka_trial["throughput_rps"], 2),
+                    "fast_p50_us": ka_trial["fast_client_latency_us"]["p50"],
+                    "fast_p95_us": ka_trial["fast_client_latency_us"]["p95"],
+                },
+                "overload_burst_reject503": {
+                    "capacity": 2,
+                    "served": burst_trial["served"],
+                    "rejected_503": burst_trial["server_rejected"],
+                    "drain_ms": burst_trial["drain_ms"],
+                },
+            },
+            "telemetry": trials[-1]["telemetry"],
+        }
+
+    # 4d. Concurrent TLS 1.3 loopback (mixed stalled handshakes + slow headers + fast peers, cap 1/16/256)
+    if _selected("tls_concurrent_mixed_peers"):
+        cfg = preset["tls_concurrent_mixed_peers"]
+        cap = cfg["capacity"]
+        expected_reqs = cfg["fast_clients"] + cfg["slow_peers"]
+        capacities["tls_concurrent_mixed_peers"] = {"server_concurrency": cap}
+        loads["tls_concurrent_mixed_peers"] = dict(cfg)
+        certs = ensure_tls_fixture_certs(scratch / "certs")
+        if certs is None:
+            workloads["tls_concurrent_mixed_peers"] = {
+                "status": "skipped",
+                "reason": "openssl unavailable to generate ephemeral localhost TLS 1.3 fixture certificate",
+                "kind": "tls",
+                "config": {"server_concurrency": cap, **cfg},
+            }
+        else:
+            cert_path, key_path = certs
+            src = CONC_DIR / "tls_concurrent_server.tr"
+            exe = bin_dir / bench_run.executable("tls_concurrent_server")
+            build = build_trout_binary(toolchain, src, exe, profile, cache_root / "tls_conc", scratch)
+            srv_cmd = [
+                str(exe),
+                str(cert_path),
+                str(key_path),
+                str(cap),
+                str(cfg["hs_timeout_ms"]),
+                str(cfg["read_timeout_ms"]),
+                "500",
+                "0",
+                "1",
+            ]
+            for _ in range(warmup):
+                run_concurrent_server_trial(
+                    srv_cmd,
+                    fast_clients=cfg["fast_clients"],
+                    slow_peers=cfg["slow_peers"],
+                    slow_delay_ms=cfg["slow_delay_ms"],
+                    stalled_handshakes=cfg["stalled_handshakes"],
+                    stalled_hold_ms=cfg["slow_delay_ms"] + 25,
+                    requests_per_conn=1,
+                    use_tls=True,
+                    cert_path=cert_path,
+                    expected_body=b"trout-tls-bench-ok",
+                    telemetry_enabled=False,
+                )
+            trials = [
+                run_concurrent_server_trial(
+                    srv_cmd,
+                    fast_clients=cfg["fast_clients"],
+                    slow_peers=cfg["slow_peers"],
+                    slow_delay_ms=cfg["slow_delay_ms"],
+                    stalled_handshakes=cfg["stalled_handshakes"],
+                    stalled_hold_ms=cfg["slow_delay_ms"] + 25,
+                    requests_per_conn=1,
+                    use_tls=True,
+                    cert_path=cert_path,
+                    expected_body=b"trout-tls-bench-ok",
+                    telemetry_enabled=telemetry_enabled,
+                )
+                for _ in range(runs)
+            ]
+            cap_sweep = {}
+            for sweep_cap in (1, 16, 256):
+                scmd = [
+                    str(exe),
+                    str(cert_path),
+                    str(key_path),
+                    str(sweep_cap),
+                    str(cfg["hs_timeout_ms"]),
+                    str(cfg["read_timeout_ms"]),
+                    "500",
+                    "0",
+                    "1",
+                ]
+                st = run_concurrent_server_trial(
+                    scmd,
+                    fast_clients=cfg["sweep_fast"],
+                    slow_peers=cfg["sweep_slow"],
+                    slow_delay_ms=cfg["slow_delay_ms"],
+                    stalled_handshakes=0 if sweep_cap == 1 else 1,
+                    stalled_hold_ms=cfg["slow_delay_ms"] + 25,
+                    requests_per_conn=1,
+                    use_tls=True,
+                    cert_path=cert_path,
+                    expected_body=b"trout-tls-bench-ok",
+                    telemetry_enabled=False,
+                )
+                cap_sweep[f"cap_{sweep_cap}"] = {
+                    "wall_ms": round(st["wall_ms"], 3),
+                    "throughput_rps": round(st["throughput_rps"], 2),
+                    "fast_p50_us": st["fast_client_latency_us"]["p50"],
+                    "fast_p95_us": st["fast_client_latency_us"]["p95"],
+                    "fast_p99_us": st["fast_client_latency_us"]["p99"],
+                    "handshake_failures": st["handshake_failures"],
+                    "maxrss_kib": st["maxrss_kib"],
+                    "drain_ms": st["drain_ms"],
+                }
+            ka_cmd = [
+                str(exe),
+                str(cert_path),
+                str(key_path),
+                str(cap),
+                str(cfg["hs_timeout_ms"]),
+                str(cfg["read_timeout_ms"]),
+                "500",
+                "0",
+                str(cfg["keep_alive_reqs"]),
+            ]
+            ka_trial = run_concurrent_server_trial(
+                ka_cmd,
+                fast_clients=cfg["sweep_fast"],
+                slow_peers=cfg["sweep_slow"],
+                slow_delay_ms=cfg["slow_delay_ms"],
+                stalled_handshakes=1,
+                stalled_hold_ms=cfg["slow_delay_ms"] + 25,
+                requests_per_conn=cfg["keep_alive_reqs"],
+                use_tls=True,
+                cert_path=cert_path,
+                expected_body=b"trout-tls-bench-ok",
+                telemetry_enabled=False,
+            )
+            workloads["tls_concurrent_mixed_peers"] = {
+                "status": "ok",
+                "kind": "tls",
+                "config": {"server_concurrency": cap, **cfg},
+                "build": build,
+                "correctness": {
+                    "checksum": f"served={expected_reqs}",
+                    "expected_checksum": f"served={expected_reqs}",
+                    "request_count": sum(t["ok_requests"] for t in trials),
+                    "client_errors": sum(t["client_errors"] for t in trials),
+                    "server_errors": sum(t["server_errors"] for t in trials),
+                    "handshake_failures": sum(t["handshake_failures"] for t in trials),
+                    "verified": True,
+                },
+                "metrics": {
+                    "wall_ms": summarize_samples([t["wall_ms"] for t in trials]),
+                    "throughput_rps": round(statistics.median(t["throughput_rps"] for t in trials), 2),
+                    "client_latency_us": {
+                        "p50": round(statistics.median(t["latency_us"]["p50"] for t in trials), 2),
+                        "p95": round(statistics.median(t["latency_us"]["p95"] for t in trials), 2),
+                        "p99": round(statistics.median(t["latency_us"]["p99"] for t in trials), 2),
+                    },
+                    "fast_client_latency_us": {
+                        "p50": round(statistics.median(t["fast_client_latency_us"]["p50"] for t in trials), 2),
+                        "p95": round(statistics.median(t["fast_client_latency_us"]["p95"] for t in trials), 2),
+                        "p99": round(statistics.median(t["fast_client_latency_us"]["p99"] for t in trials), 2),
+                    },
+                    "drain_ms_median": int(statistics.median(t["drain_ms"] for t in trials)),
+                    **server_counters(trials),
+                    "capacity_sweep": cap_sweep,
+                    "keep_alive": {
+                        "requests_per_conn": cfg["keep_alive_reqs"],
+                        "throughput_rps": round(ka_trial["throughput_rps"], 2),
+                        "fast_p50_us": ka_trial["fast_client_latency_us"]["p50"],
+                        "fast_p95_us": ka_trial["fast_client_latency_us"]["p95"],
+                    },
                 },
                 "telemetry": trials[-1]["telemetry"],
             }
