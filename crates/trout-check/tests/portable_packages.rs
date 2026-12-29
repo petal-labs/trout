@@ -130,7 +130,14 @@ fn non_utf8_and_literal_backslash_are_never_serialized_lossily() {
     let root = fixture("invalid");
     for bad in [b"x\xff.tr".as_slice(), br"src\main.tr"] {
         let file = root.join(std::ffi::OsStr::from_bytes(bad));
-        fs::write(&file, "").unwrap();
+        match fs::write(&file, "") {
+            Ok(()) => {}
+            // APFS rejects ill-formed UTF-8 at creation (Darwin EILSEQ).
+            // Still exercise the literal backslash on this filesystem.
+            #[cfg(target_os = "macos")]
+            Err(e) if file.to_str().is_none() && e.raw_os_error() == Some(92) => continue,
+            Err(e) => panic!("creating {file:?}: {e}"),
+        }
         assert_eq!(compute_tree_merkle_hash(&root).unwrap_err().code, "E0164");
         fs::remove_file(file).unwrap();
     }
