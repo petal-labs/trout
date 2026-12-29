@@ -76,7 +76,7 @@ fn long_nested() -> i64 ! Async, Clock, Net {
     clock::race[i64](slow_socket, slow).await
 }
 
-fn composite() ! Async, Clock, Net {
+fn composite(fast_budget_ns: i64) ! Async, Clock, Net {
     let choice = clock::select[i64, Str](slow, text_result).await
     assert(match choice {
         clock::Second(v) => v.eq("ready"),
@@ -93,7 +93,14 @@ fn composite() ! Async, Clock, Net {
         Err(_) => true,
         _ => false,
     })
-    assert(match clock::timeout[i64](dur, fast).await {
+    let fast_budget = match clock::from_nanos(fast_budget_ns) {
+        Some(v) => v,
+        None => {
+            assert(false)
+            return
+        },
+    }
+    assert(match clock::timeout[i64](fast_budget, fast).await {
         Ok(v) => v == 2,
         _ => false,
     })
@@ -326,7 +333,7 @@ fn pipeline() ! Async, Clock {
 
 @sim_test
 fn selections() ! Async, Clock, Net {
-    composite()
+    composite(500000)
 }
 
 @sim_test
@@ -363,6 +370,7 @@ fn regular_ticks() ! Async, Clock {
 fn main() ! Async, Clock, Net {
     nested_channel()
     run()
-    composite()
+    // Hosted runners can resume a 1 us sleep several milliseconds later.
+    composite(100000000)
     channel_edges()
 }
