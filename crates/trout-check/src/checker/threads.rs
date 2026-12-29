@@ -70,6 +70,8 @@ impl CallChecker<'_> {
                     locals: params.iter().map(|p| (p.clone(), input.cloned())).collect(),
                     types: HashMap::new(),
                     unit_calls: Default::default(),
+                    ret: None,
+                    pending_variants: Vec::new(),
                     resolved_calls: &mut calls,
                     diagnostics: &mut diagnostics,
                 };

@@ -1,0 +1,1772 @@
+MirModule {
+    name: "entry",
+    functions: [
+        MirFn {
+            name: "area",
+            export_name: "trout_area",
+            params: [
+                MirParam {
+                    name: "s",
+                    ty: PtrI64,
+                    readonly: true,
+                    noalias: None,
+                },
+            ],
+            ret_ty: I64,
+            locals: {
+                "iop_4": I64,
+                "iop_5": I64,
+                "iop_8": I64,
+                "ld_2": I64,
+                "ld_6": I64,
+                "match_res_0": I64,
+                "tag_1": I64,
+                "var_r_3": I64,
+                "var_w_7": I64,
+            },
+            blocks: [
+                MirBlock {
+                    label: "entry",
+                    stmts: [
+                        LoadI64 {
+                            dst: "tag_1",
+                            base: "s",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Jump(
+                        "match_arm_0_1",
+                    ),
+                },
+                MirBlock {
+                    label: "match_arm_0_1",
+                    stmts: [],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "tag_1",
+                        ),
+                        cmp: Eq,
+                        rhs: ConstI64(
+                            0,
+                        ),
+                        then_bb: "match_body_0_2",
+                        else_bb: "match_next_1_3",
+                    },
+                },
+                MirBlock {
+                    label: "match_body_0_2",
+                    stmts: [
+                        LoadI64 {
+                            dst: "ld_2",
+                            base: "s",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        Assign {
+                            dst: "var_r_3",
+                            val: Local(
+                                "ld_2",
+                            ),
+                        },
+                        BinOp {
+                            dst: "iop_4",
+                            op: Mul,
+                            lhs: Local(
+                                "var_r_3",
+                            ),
+                            rhs: Local(
+                                "var_r_3",
+                            ),
+                            nsw: false,
+                        },
+                        BinOp {
+                            dst: "iop_5",
+                            op: Mul,
+                            lhs: Local(
+                                "iop_4",
+                            ),
+                            rhs: ConstI64(
+                                3,
+                            ),
+                            nsw: false,
+                        },
+                        Assign {
+                            dst: "match_res_0",
+                            val: Local(
+                                "iop_5",
+                            ),
+                        },
+                    ],
+                    term: Jump(
+                        "match_join_0",
+                    ),
+                },
+                MirBlock {
+                    label: "match_next_1_3",
+                    stmts: [],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "tag_1",
+                        ),
+                        cmp: Eq,
+                        rhs: ConstI64(
+                            1,
+                        ),
+                        then_bb: "match_body_1_4",
+                        else_bb: "match_next_2_5",
+                    },
+                },
+                MirBlock {
+                    label: "match_body_1_4",
+                    stmts: [
+                        LoadI64 {
+                            dst: "ld_6",
+                            base: "s",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        Assign {
+                            dst: "var_w_7",
+                            val: Local(
+                                "ld_6",
+                            ),
+                        },
+                        BinOp {
+                            dst: "iop_8",
+                            op: Mul,
+                            lhs: Local(
+                                "var_w_7",
+                            ),
+                            rhs: Local(
+                                "var_w_7",
+                            ),
+                            nsw: false,
+                        },
+                        Assign {
+                            dst: "match_res_0",
+                            val: Local(
+                                "iop_8",
+                            ),
+                        },
+                    ],
+                    term: Jump(
+                        "match_join_0",
+                    ),
+                },
+                MirBlock {
+                    label: "match_next_2_5",
+                    stmts: [],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "tag_1",
+                        ),
+                        cmp: Eq,
+                        rhs: ConstI64(
+                            2,
+                        ),
+                        then_bb: "match_body_2_6",
+                        else_bb: "match_next_3_7",
+                    },
+                },
+                MirBlock {
+                    label: "match_body_2_6",
+                    stmts: [
+                        Assign {
+                            dst: "match_res_0",
+                            val: ConstI64(
+                                0,
+                            ),
+                        },
+                    ],
+                    term: Jump(
+                        "match_join_0",
+                    ),
+                },
+                MirBlock {
+                    label: "match_next_3_7",
+                    stmts: [],
+                    term: Jump(
+                        "match_join_0",
+                    ),
+                },
+                MirBlock {
+                    label: "match_join_0",
+                    stmts: [],
+                    term: ReturnVal(
+                        Local(
+                            "match_res_0",
+                        ),
+                    ),
+                },
+            ],
+            proven_verified: false,
+            exported: false,
+        },
+        MirFn {
+            name: "checked",
+            export_name: "trout_checked",
+            params: [
+                MirParam {
+                    name: "n",
+                    ty: I64,
+                    readonly: true,
+                    noalias: None,
+                },
+                MirParam {
+                    name: "out_ret",
+                    ty: PtrI64,
+                    readonly: false,
+                    noalias: FreshCallerOutSlot,
+                },
+            ],
+            ret_ty: Unit,
+            locals: {
+                "cmp_0": I64,
+                "cp_2": I64,
+                "cp_3": I64,
+                "cp_6": I64,
+                "cp_7": I64,
+                "en_Err_4": PtrI64,
+                "en_Ok_1": PtrI64,
+                "iop_5": I64,
+                "p_n": I64,
+            },
+            blocks: [
+                MirBlock {
+                    label: "entry",
+                    stmts: [
+                        Assign {
+                            dst: "p_n",
+                            val: Local(
+                                "n",
+                            ),
+                        },
+                        Cmp {
+                            dst: "cmp_0",
+                            lhs: Local(
+                                "p_n",
+                            ),
+                            cmp: Gt,
+                            rhs: ConstI64(
+                                0,
+                            ),
+                        },
+                    ],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "cmp_0",
+                        ),
+                        cmp: Ne,
+                        rhs: ConstI64(
+                            0,
+                        ),
+                        then_bb: "if_then_0",
+                        else_bb: "if_else_1",
+                    },
+                },
+                MirBlock {
+                    label: "if_then_0",
+                    stmts: [
+                        StackAllocWords {
+                            dst: "en_Ok_1",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Ok_1",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "en_Ok_1",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "p_n",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_2",
+                            base: "en_Ok_1",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_2",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_3",
+                            base: "en_Ok_1",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_3",
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Return,
+                },
+                MirBlock {
+                    label: "if_else_1",
+                    stmts: [],
+                    term: Jump(
+                        "if_join_2",
+                    ),
+                },
+                MirBlock {
+                    label: "if_join_2",
+                    stmts: [
+                        StackAllocWords {
+                            dst: "en_Err_4",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Err_4",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        BinOp {
+                            dst: "iop_5",
+                            op: Sub,
+                            lhs: ConstI64(
+                                0,
+                            ),
+                            rhs: Local(
+                                "p_n",
+                            ),
+                            nsw: false,
+                        },
+                        StoreI64 {
+                            base: "en_Err_4",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "iop_5",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_6",
+                            base: "en_Err_4",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_6",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_7",
+                            base: "en_Err_4",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_7",
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Return,
+                },
+            ],
+            proven_verified: false,
+            exported: false,
+        },
+        MirFn {
+            name: "fallback",
+            export_name: "trout_fallback",
+            params: [
+                MirParam {
+                    name: "out_ret",
+                    ty: PtrI64,
+                    readonly: false,
+                    noalias: FreshCallerOutSlot,
+                },
+            ],
+            ret_ty: Unit,
+            locals: {
+                "cp_1": I64,
+                "cp_2": I64,
+                "en_Empty_0": PtrI64,
+            },
+            blocks: [
+                MirBlock {
+                    label: "entry",
+                    stmts: [
+                        StackAllocWords {
+                            dst: "en_Empty_0",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Empty_0",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                2,
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_1",
+                            base: "en_Empty_0",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_1",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_2",
+                            base: "en_Empty_0",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_2",
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Return,
+                },
+            ],
+            proven_verified: false,
+            exported: false,
+        },
+        MirFn {
+            name: "main",
+            export_name: "trout_main",
+            params: [],
+            ret_ty: I64,
+            locals: {
+                "agg_cp_47": PtrI64,
+                "arg_cp_33": PtrI64,
+                "arg_cp_37": PtrI64,
+                "arg_cp_42": PtrI64,
+                "arg_cp_50": PtrI64,
+                "arg_cp_56": PtrI64,
+                "call_ret_19": PtrI64,
+                "call_ret_25": PtrI64,
+                "call_ret_55": PtrI64,
+                "call_v_36": I64,
+                "call_v_40": I64,
+                "call_v_45": I64,
+                "call_v_53": I64,
+                "call_v_59": I64,
+                "cp_10": I64,
+                "cp_11": I64,
+                "cp_14": I64,
+                "cp_15": I64,
+                "cp_17": I64,
+                "cp_18": I64,
+                "cp_2": I64,
+                "cp_3": I64,
+                "cp_34": I64,
+                "cp_35": I64,
+                "cp_38": I64,
+                "cp_39": I64,
+                "cp_43": I64,
+                "cp_44": I64,
+                "cp_48": I64,
+                "cp_49": I64,
+                "cp_51": I64,
+                "cp_52": I64,
+                "cp_57": I64,
+                "cp_58": I64,
+                "cp_6": I64,
+                "cp_7": I64,
+                "en_Circle_0": PtrI64,
+                "en_Empty_8": PtrI64,
+                "en_Square_12": PtrI64,
+                "en_Square_4": PtrI64,
+                "iop_41": I64,
+                "iop_46": I64,
+                "iop_54": I64,
+                "iop_60": I64,
+                "iop_61": I64,
+                "iop_62": I64,
+                "ld_21": I64,
+                "ld_27": I64,
+                "ld_30": I64,
+                "match_res_23": I64,
+                "match_res_29": I64,
+                "st_Holder_13": PtrI64,
+                "tag_20": I64,
+                "tag_26": I64,
+                "var_a_1": PtrI64,
+                "var_b_5": PtrI64,
+                "var_c_32": I64,
+                "var_e_9": PtrI64,
+                "var_h_16": PtrI64,
+                "var_m_24": I64,
+                "var_x_22": I64,
+                "var_x_28": I64,
+                "var_x_31": I64,
+            },
+            blocks: [
+                MirBlock {
+                    label: "entry",
+                    stmts: [
+                        StackAllocWords {
+                            dst: "en_Circle_0",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Circle_0",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "en_Circle_0",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: ConstI64(
+                                2,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "var_a_1",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_2",
+                            base: "en_Circle_0",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_a_1",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_2",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_3",
+                            base: "en_Circle_0",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_a_1",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_3",
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "en_Square_4",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Square_4",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "en_Square_4",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: ConstI64(
+                                3,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "var_b_5",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_6",
+                            base: "en_Square_4",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_b_5",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_6",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_7",
+                            base: "en_Square_4",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_b_5",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_7",
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "en_Empty_8",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Empty_8",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                2,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "var_e_9",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_10",
+                            base: "en_Empty_8",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_e_9",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_10",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_11",
+                            base: "en_Empty_8",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_e_9",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_11",
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "en_Square_12",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Square_12",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "en_Square_12",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "st_Holder_13",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_14",
+                            base: "en_Square_12",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "st_Holder_13",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_14",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_15",
+                            base: "en_Square_12",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "st_Holder_13",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_15",
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "var_h_16",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_17",
+                            base: "st_Holder_13",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_h_16",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_17",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_18",
+                            base: "st_Holder_13",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "var_h_16",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_18",
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "call_ret_19",
+                            words: 2,
+                        },
+                        Call {
+                            dst: None,
+                            callee: "trout_maybe",
+                            args: [
+                                (
+                                    ConstI64(
+                                        4,
+                                    ),
+                                    I64,
+                                ),
+                                (
+                                    Local(
+                                        "call_ret_19",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        LoadI64 {
+                            dst: "tag_20",
+                            base: "call_ret_19",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Jump(
+                        "match_arm_0_1",
+                    ),
+                },
+                MirBlock {
+                    label: "match_arm_0_1",
+                    stmts: [],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "tag_20",
+                        ),
+                        cmp: Eq,
+                        rhs: ConstI64(
+                            1,
+                        ),
+                        then_bb: "match_body_0_2",
+                        else_bb: "match_next_1_3",
+                    },
+                },
+                MirBlock {
+                    label: "match_body_0_2",
+                    stmts: [
+                        LoadI64 {
+                            dst: "ld_21",
+                            base: "call_ret_19",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        Assign {
+                            dst: "var_x_22",
+                            val: Local(
+                                "ld_21",
+                            ),
+                        },
+                        Assign {
+                            dst: "match_res_23",
+                            val: Local(
+                                "var_x_22",
+                            ),
+                        },
+                    ],
+                    term: Jump(
+                        "match_join_0",
+                    ),
+                },
+                MirBlock {
+                    label: "match_next_1_3",
+                    stmts: [],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "tag_20",
+                        ),
+                        cmp: Eq,
+                        rhs: ConstI64(
+                            0,
+                        ),
+                        then_bb: "match_body_1_4",
+                        else_bb: "match_next_2_5",
+                    },
+                },
+                MirBlock {
+                    label: "match_body_1_4",
+                    stmts: [
+                        Assign {
+                            dst: "match_res_23",
+                            val: ConstI64(
+                                0,
+                            ),
+                        },
+                    ],
+                    term: Jump(
+                        "match_join_0",
+                    ),
+                },
+                MirBlock {
+                    label: "match_next_2_5",
+                    stmts: [],
+                    term: Jump(
+                        "match_join_0",
+                    ),
+                },
+                MirBlock {
+                    label: "match_join_0",
+                    stmts: [
+                        Assign {
+                            dst: "var_m_24",
+                            val: Local(
+                                "match_res_23",
+                            ),
+                        },
+                        StackAllocWords {
+                            dst: "call_ret_25",
+                            words: 2,
+                        },
+                        Call {
+                            dst: None,
+                            callee: "trout_checked",
+                            args: [
+                                (
+                                    ConstI64(
+                                        5,
+                                    ),
+                                    I64,
+                                ),
+                                (
+                                    Local(
+                                        "call_ret_25",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        LoadI64 {
+                            dst: "tag_26",
+                            base: "call_ret_25",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Jump(
+                        "match_arm_0_7",
+                    ),
+                },
+                MirBlock {
+                    label: "match_arm_0_7",
+                    stmts: [],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "tag_26",
+                        ),
+                        cmp: Eq,
+                        rhs: ConstI64(
+                            1,
+                        ),
+                        then_bb: "match_body_0_8",
+                        else_bb: "match_next_1_9",
+                    },
+                },
+                MirBlock {
+                    label: "match_body_0_8",
+                    stmts: [
+                        LoadI64 {
+                            dst: "ld_27",
+                            base: "call_ret_25",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        Assign {
+                            dst: "var_x_28",
+                            val: Local(
+                                "ld_27",
+                            ),
+                        },
+                        Assign {
+                            dst: "match_res_29",
+                            val: Local(
+                                "var_x_28",
+                            ),
+                        },
+                    ],
+                    term: Jump(
+                        "match_join_6",
+                    ),
+                },
+                MirBlock {
+                    label: "match_next_1_9",
+                    stmts: [],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "tag_26",
+                        ),
+                        cmp: Eq,
+                        rhs: ConstI64(
+                            0,
+                        ),
+                        then_bb: "match_body_1_10",
+                        else_bb: "match_next_2_11",
+                    },
+                },
+                MirBlock {
+                    label: "match_body_1_10",
+                    stmts: [
+                        LoadI64 {
+                            dst: "ld_30",
+                            base: "call_ret_25",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        Assign {
+                            dst: "var_x_31",
+                            val: Local(
+                                "ld_30",
+                            ),
+                        },
+                        Assign {
+                            dst: "match_res_29",
+                            val: Local(
+                                "var_x_31",
+                            ),
+                        },
+                    ],
+                    term: Jump(
+                        "match_join_6",
+                    ),
+                },
+                MirBlock {
+                    label: "match_next_2_11",
+                    stmts: [],
+                    term: Jump(
+                        "match_join_6",
+                    ),
+                },
+                MirBlock {
+                    label: "match_join_6",
+                    stmts: [
+                        Assign {
+                            dst: "var_c_32",
+                            val: Local(
+                                "match_res_29",
+                            ),
+                        },
+                        StackAllocWords {
+                            dst: "arg_cp_33",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_34",
+                            base: "var_a_1",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_33",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_34",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_35",
+                            base: "var_a_1",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_33",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_35",
+                            ),
+                            bounds_proven: true,
+                        },
+                        Call {
+                            dst: Some(
+                                "call_v_36",
+                            ),
+                            callee: "trout_area",
+                            args: [
+                                (
+                                    Local(
+                                        "arg_cp_33",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        StackAllocWords {
+                            dst: "arg_cp_37",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_38",
+                            base: "var_b_5",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_37",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_38",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_39",
+                            base: "var_b_5",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_37",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_39",
+                            ),
+                            bounds_proven: true,
+                        },
+                        Call {
+                            dst: Some(
+                                "call_v_40",
+                            ),
+                            callee: "trout_area",
+                            args: [
+                                (
+                                    Local(
+                                        "arg_cp_37",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        BinOp {
+                            dst: "iop_41",
+                            op: Add,
+                            lhs: Local(
+                                "call_v_36",
+                            ),
+                            rhs: Local(
+                                "call_v_40",
+                            ),
+                            nsw: false,
+                        },
+                        StackAllocWords {
+                            dst: "arg_cp_42",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_43",
+                            base: "var_e_9",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_42",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_43",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_44",
+                            base: "var_e_9",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_42",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_44",
+                            ),
+                            bounds_proven: true,
+                        },
+                        Call {
+                            dst: Some(
+                                "call_v_45",
+                            ),
+                            callee: "trout_area",
+                            args: [
+                                (
+                                    Local(
+                                        "arg_cp_42",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        BinOp {
+                            dst: "iop_46",
+                            op: Add,
+                            lhs: Local(
+                                "iop_41",
+                            ),
+                            rhs: Local(
+                                "call_v_45",
+                            ),
+                            nsw: false,
+                        },
+                        StackAllocWords {
+                            dst: "agg_cp_47",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_48",
+                            base: "var_h_16",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "agg_cp_47",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_48",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_49",
+                            base: "var_h_16",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "agg_cp_47",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_49",
+                            ),
+                            bounds_proven: true,
+                        },
+                        StackAllocWords {
+                            dst: "arg_cp_50",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_51",
+                            base: "agg_cp_47",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_50",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_51",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_52",
+                            base: "agg_cp_47",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_50",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_52",
+                            ),
+                            bounds_proven: true,
+                        },
+                        Call {
+                            dst: Some(
+                                "call_v_53",
+                            ),
+                            callee: "trout_area",
+                            args: [
+                                (
+                                    Local(
+                                        "arg_cp_50",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        BinOp {
+                            dst: "iop_54",
+                            op: Add,
+                            lhs: Local(
+                                "iop_46",
+                            ),
+                            rhs: Local(
+                                "call_v_53",
+                            ),
+                            nsw: false,
+                        },
+                        StackAllocWords {
+                            dst: "call_ret_55",
+                            words: 2,
+                        },
+                        Call {
+                            dst: None,
+                            callee: "trout_fallback",
+                            args: [
+                                (
+                                    Local(
+                                        "call_ret_55",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        StackAllocWords {
+                            dst: "arg_cp_56",
+                            words: 2,
+                        },
+                        LoadI64 {
+                            dst: "cp_57",
+                            base: "call_ret_55",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_56",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_57",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_58",
+                            base: "call_ret_55",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "arg_cp_56",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_58",
+                            ),
+                            bounds_proven: true,
+                        },
+                        Call {
+                            dst: Some(
+                                "call_v_59",
+                            ),
+                            callee: "trout_area",
+                            args: [
+                                (
+                                    Local(
+                                        "arg_cp_56",
+                                    ),
+                                    PtrI64,
+                                ),
+                            ],
+                        },
+                        BinOp {
+                            dst: "iop_60",
+                            op: Add,
+                            lhs: Local(
+                                "iop_54",
+                            ),
+                            rhs: Local(
+                                "call_v_59",
+                            ),
+                            nsw: false,
+                        },
+                        BinOp {
+                            dst: "iop_61",
+                            op: Add,
+                            lhs: Local(
+                                "iop_60",
+                            ),
+                            rhs: Local(
+                                "var_m_24",
+                            ),
+                            nsw: false,
+                        },
+                        BinOp {
+                            dst: "iop_62",
+                            op: Add,
+                            lhs: Local(
+                                "iop_61",
+                            ),
+                            rhs: Local(
+                                "var_c_32",
+                            ),
+                            nsw: false,
+                        },
+                    ],
+                    term: ReturnVal(
+                        Local(
+                            "iop_62",
+                        ),
+                    ),
+                },
+            ],
+            proven_verified: false,
+            exported: true,
+        },
+        MirFn {
+            name: "maybe",
+            export_name: "trout_maybe",
+            params: [
+                MirParam {
+                    name: "n",
+                    ty: I64,
+                    readonly: true,
+                    noalias: None,
+                },
+                MirParam {
+                    name: "out_ret",
+                    ty: PtrI64,
+                    readonly: false,
+                    noalias: FreshCallerOutSlot,
+                },
+            ],
+            ret_ty: Unit,
+            locals: {
+                "cmp_0": I64,
+                "cp_3": I64,
+                "cp_4": I64,
+                "cp_6": I64,
+                "cp_7": I64,
+                "cp_8": I64,
+                "cp_9": I64,
+                "en_None_5": PtrI64,
+                "en_Some_1": PtrI64,
+                "if_agg_2": PtrI64,
+                "p_n": I64,
+            },
+            blocks: [
+                MirBlock {
+                    label: "entry",
+                    stmts: [
+                        StackAllocWords {
+                            dst: "if_agg_2",
+                            words: 2,
+                        },
+                        Assign {
+                            dst: "p_n",
+                            val: Local(
+                                "n",
+                            ),
+                        },
+                        Cmp {
+                            dst: "cmp_0",
+                            lhs: Local(
+                                "p_n",
+                            ),
+                            cmp: Gt,
+                            rhs: ConstI64(
+                                0,
+                            ),
+                        },
+                    ],
+                    term: BranchCmp {
+                        lhs: Local(
+                            "cmp_0",
+                        ),
+                        cmp: Ne,
+                        rhs: ConstI64(
+                            0,
+                        ),
+                        then_bb: "if_then_0",
+                        else_bb: "if_else_1",
+                    },
+                },
+                MirBlock {
+                    label: "if_then_0",
+                    stmts: [
+                        StackAllocWords {
+                            dst: "en_Some_1",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_Some_1",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "en_Some_1",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "p_n",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_3",
+                            base: "en_Some_1",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "if_agg_2",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_3",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_4",
+                            base: "en_Some_1",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "if_agg_2",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_4",
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Jump(
+                        "if_join_2",
+                    ),
+                },
+                MirBlock {
+                    label: "if_else_1",
+                    stmts: [
+                        StackAllocWords {
+                            dst: "en_None_5",
+                            words: 2,
+                        },
+                        StoreI64 {
+                            base: "en_None_5",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_6",
+                            base: "en_None_5",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "if_agg_2",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_6",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_7",
+                            base: "en_None_5",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "if_agg_2",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_7",
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Jump(
+                        "if_join_2",
+                    ),
+                },
+                MirBlock {
+                    label: "if_join_2",
+                    stmts: [
+                        LoadI64 {
+                            dst: "cp_8",
+                            base: "if_agg_2",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                0,
+                            ),
+                            val: Local(
+                                "cp_8",
+                            ),
+                            bounds_proven: true,
+                        },
+                        LoadI64 {
+                            dst: "cp_9",
+                            base: "if_agg_2",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            bounds_proven: true,
+                        },
+                        StoreI64 {
+                            base: "out_ret",
+                            idx: ConstI64(
+                                1,
+                            ),
+                            val: Local(
+                                "cp_9",
+                            ),
+                            bounds_proven: true,
+                        },
+                    ],
+                    term: Return,
+                },
+            ],
+            proven_verified: false,
+            exported: false,
+        },
+    ],
+    extern_fns: [],
+    pool_slice_overhead: 16,
+}

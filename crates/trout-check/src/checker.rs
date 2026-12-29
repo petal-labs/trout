@@ -1354,6 +1354,8 @@ struct CallIndex<'a> {
     consts: BTreeMap<String, ValueType>,
     structs: BTreeMap<String, &'a StructDecl>,
     enums: BTreeMap<String, &'a EnumDecl>,
+    /// Every enum that declares each variant name, in declaration order.
+    variants: BTreeMap<String, Vec<String>>,
     specs: BTreeMap<&'a str, &'a SpecDecl>,
     implementations: BTreeSet<(&'a str, &'a str)>,
     names: crate::callable_keys::CallableNames,
@@ -1373,6 +1375,7 @@ impl<'a> CallIndex<'a> {
                     index.structs.insert(s.name.clone(), s);
                 }
                 TopItemKind::Enum(e) => {
+                    index.add_variants(e);
                     index.enums.insert(e.name.clone(), e);
                 }
                 TopItemKind::Impl(i) => {
@@ -1407,8 +1410,12 @@ impl<'a> CallIndex<'a> {
                 TopItemKind::Spec(s) => {
                     index.specs.insert(s.path.last_ident(), s);
                     for m in &s.members {
-                        if let SpecMemberKind::Struct(s) = &m.kind {
-                            index.structs.insert(s.name.clone(), s);
+                        match &m.kind {
+                            SpecMemberKind::Struct(s) => {
+                                index.structs.insert(s.name.clone(), s);
+                            }
+                            SpecMemberKind::Enum(e) => index.add_variants(e),
+                            _ => {}
                         }
                     }
                 }
@@ -1432,6 +1439,69 @@ impl<'a> CallIndex<'a> {
             }
         }
         index
+    }
+
+    fn add_variants(&mut self, e: &EnumDecl) {
+        for v in &e.variants {
+            let enums = self.variants.entry(v.name.clone()).or_default();
+            if !enums.contains(&e.name) {
+                enums.push(e.name.clone());
+            }
+        }
+    }
+
+    /// The enums a bare variant name can build: the built-in `Option` or `Result` for
+    /// `Some`, `None`, `Ok` and `Err`, then every declared enum with the variant.
+    fn variant_candidates(&self, variant: &str) -> Vec<String> {
+        let builtin = match variant {
+            "Some" | "None" => Some("Option"),
+            "Ok" | "Err" => Some("Result"),
+            _ => None,
+        };
+        builtin
+            .map(str::to_owned)
+            .into_iter()
+            .chain(self.variants.get(variant).into_iter().flatten().cloned())
+            .collect()
+    }
+
+    /// The payload types of `enum_name::variant`, instantiated from `outer` when it names
+    /// that enum.
+    fn variant_fields(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        outer: Option<&ValueType>,
+    ) -> Vec<Option<ValueType>> {
+        let outer = outer.filter(|t| t.name == enum_name);
+        match (enum_name, variant) {
+            ("Option", "Some") | ("Result", "Ok") => {
+                vec![outer.and_then(|t| t.args.first()).cloned()]
+            }
+            ("Result", "Err") => vec![outer.and_then(|t| t.args.get(1)).cloned()],
+            _ => {
+                let Some(decl) = self.enums.get(enum_name) else {
+                    return Vec::new();
+                };
+                let Some(v) = decl.variants.iter().find(|v| v.name == variant) else {
+                    return Vec::new();
+                };
+                let bindings = outer
+                    .map(|t| {
+                        decl.generics
+                            .iter()
+                            .filter(|g| !g.is_effect)
+                            .zip(&t.args)
+                            .map(|(g, a)| (g.name.clone(), a.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                v.fields
+                    .iter()
+                    .map(|f| ValueType::from_ast(f, &bindings))
+                    .collect()
+            }
+        }
     }
 
     fn implements(&self, ty: &str, bound: &str) -> bool {
@@ -1480,11 +1550,171 @@ struct CallChecker<'a> {
     types: HashMap<Span, ValueType>,
     // Calls whose resolved callee declares no return type, so they evaluate to unit.
     unit_calls: HashSet<Span>,
+    /// The declared return type that `return` values and the body's tail are expected to have.
+    ret: Option<ValueType>,
+    /// Bare variant names that several enums declare and no expected type has settled yet.
+    pending_variants: Vec<PendingVariant>,
     resolved_calls: &'a mut ResolvedCalls,
     diagnostics: &'a mut Vec<CheckDiagnostic>,
 }
 
+/// A bare use of a variant name that more than one enum declares.
+struct PendingVariant {
+    span: Span,
+    name: String,
+    candidates: Vec<String>,
+}
+
 impl CallChecker<'_> {
+    /// Holds a bare variant use that several enums declare until an expected type settles it.
+    fn note_bare_variant(&mut self, span: Span, name: &str) {
+        let candidates = self.index.variant_candidates(name);
+        if candidates.len() > 1 {
+            self.pending_variants.push(PendingVariant {
+                span,
+                name: name.to_owned(),
+                candidates,
+            });
+        }
+    }
+
+    /// Settles the pending variant at `span` when `ty` names one of its candidate enums.
+    fn settle_variant(&mut self, span: Span, ty: &ValueType) {
+        self.pending_variants
+            .retain(|p| p.span != span || !p.candidates.contains(&ty.name));
+    }
+
+    /// The enum and variant a constructor call builds: the qualifier of `Enum::Variant(..)`,
+    /// else the expected enum of a pending bare name, else the only enum that declares it.
+    fn variant_target(
+        &self,
+        span: Span,
+        callee: &Expr,
+        expected: Option<&ValueType>,
+    ) -> Option<(String, String)> {
+        match &callee.kind {
+            ExprKind::Ident(n) => {
+                if let Some(p) = self.pending_variants.iter().find(|p| p.span == span) {
+                    let ty = expected.filter(|t| p.candidates.contains(&t.name))?;
+                    return Some((ty.name.clone(), n.clone()));
+                }
+                match self.index.variant_candidates(n).as_slice() {
+                    [only] => Some((only.clone(), n.clone())),
+                    _ => None,
+                }
+            }
+            ExprKind::Path(p) if p.segments.len() >= 2 => {
+                let enum_name = &p.segments[p.segments.len() - 2].name;
+                let known = matches!(enum_name.as_str(), "Option" | "Result")
+                    || self.index.enums.contains_key(enum_name);
+                known.then(|| (enum_name.clone(), p.last_ident().to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Passes the expected type of `e` down to the bare variants it evaluates to, the way
+    /// lowering does: through blocks, `if` and `match` arms, and variant payloads.
+    fn expect(&mut self, e: &Expr, ty: &ValueType) {
+        match &e.kind {
+            ExprKind::Grouped(x) => self.expect(x, ty),
+            ExprKind::Block(b) => self.expect_tail(b, ty),
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.expect_tail(then_branch, ty);
+                if let Some(other) = else_branch {
+                    self.expect(other, ty);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.expect(&arm.body, ty);
+                }
+            }
+            ExprKind::Ident(_) => self.settle_variant(e.span, ty),
+            ExprKind::Call { callee, args } => {
+                if let Some((enum_name, variant)) = self.variant_target(e.span, callee, Some(ty)) {
+                    self.settle_variant(e.span, ty);
+                    self.expect_payload(&enum_name, &variant, args, Some(ty));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expect_tail(&mut self, b: &Block, ty: &ValueType) {
+        if let Some(tail) = &b.tail {
+            self.expect(tail, ty);
+        }
+    }
+
+    fn expect_payload(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        args: &[CallArg],
+        outer: Option<&ValueType>,
+    ) {
+        let fields = self.index.variant_fields(enum_name, variant, outer);
+        for (field, arg) in fields.iter().zip(args) {
+            if let Some(ty) = field {
+                self.expect(&arg.expr, ty);
+            }
+        }
+    }
+
+    /// Expected types of call arguments, from the parameters with the bindings known so far.
+    fn expect_args(
+        &mut self,
+        params: &[Param],
+        args: &[CallArg],
+        bindings: &BTreeMap<String, ValueType>,
+    ) {
+        for (param, arg) in params.iter().zip(args) {
+            if let Param::Named {
+                ty: ParamType::Type(formal),
+                ..
+            } = param
+                && let Some(ty) = ValueType::from_ast(formal, bindings)
+            {
+                self.expect(&arg.expr, &ty);
+            }
+        }
+    }
+
+    /// Reports every bare variant use that no expected type settled (`E0180`).
+    fn report_ambiguous_variants(&mut self) {
+        for p in std::mem::take(&mut self.pending_variants) {
+            let enums = p
+                .candidates
+                .iter()
+                .map(|c| format!("`{c}`"))
+                .collect::<Vec<_>>();
+            let (last, rest) = enums.split_last().expect("two or more candidates");
+            let quantifier = if rest.len() == 1 { "both" } else { "all" };
+            let qualified = p
+                .candidates
+                .iter()
+                .map(|c| format!("`{c}::{}`", p.name))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            self.diagnostics.push(CheckDiagnostic {
+                code: "E0180",
+                severity: "error",
+                symbol: self.symbol.into(),
+                span: p.span,
+                message: format!(
+                    "variant `{}` is ambiguous: {} and {last} {quantifier} declare it, and no expected type chooses one; write {qualified}",
+                    p.name,
+                    rest.join(", "),
+                ),
+            });
+        }
+    }
+
     fn bind(&mut self, pat: &Pattern, ty: Option<&ValueType>) {
         match pat {
             Pattern::Ident(n, _) | Pattern::MutIdent(n, _) => {
@@ -1755,9 +1985,10 @@ impl CallChecker<'_> {
             _ => (callee, &[][..]),
         };
         let receiver = match &target.kind {
-            ExprKind::Field { target, .. } => self.types.get(&target.span),
+            ExprKind::Field { target, .. } => self.types.get(&target.span).cloned(),
             _ => None,
         };
+        let receiver = receiver.as_ref();
         let name = match &target.kind {
             ExprKind::Ident(n) if !self.locals.contains_key(n) => n.clone(),
             ExprKind::Path(p) => {
@@ -1973,6 +2204,7 @@ impl CallChecker<'_> {
                     }
                 }
             }
+            self.expect_args(params, args, &bindings);
             // Expose the implicit receiver to the ordinary MVS, pool and effect checks.
             if let Some(Param::Receiver { mode, .. }) = decl.sig.params.first()
                 && let ExprKind::Field { target: recv, .. } =
@@ -1987,6 +2219,9 @@ impl CallChecker<'_> {
                     },
                 );
             }
+        } else {
+            let params = &decl.sig.params[usize::from(receiver.is_some())..];
+            self.expect_args(params, args, &bindings);
         }
         let result = decl
             .sig
@@ -2185,7 +2420,9 @@ impl visit::VisitMut for CallChecker<'_> {
             for p in params {
                 self.locals.insert(p.clone(), None);
             }
+            let outer_ret = self.ret.take();
             self.expr(body);
+            self.ret = outer_ret;
             self.locals = outer;
         } else {
             visit::walk_expr_mut(e, self);
@@ -2306,6 +2543,43 @@ impl visit::VisitMut for CallChecker<'_> {
         if let Some(ty) = ty {
             self.types.insert(e.span, ty);
         }
+        match &e.kind {
+            ExprKind::Ident(n) if !self.locals.contains_key(n) => self.note_bare_variant(e.span, n),
+            ExprKind::Call { callee, args } => {
+                // The callee name was noted as an expression of its own; the call is the use.
+                self.pending_variants.retain(|p| p.span != callee.span);
+                if let ExprKind::Ident(n) = &callee.kind
+                    && !self.locals.contains_key(n)
+                {
+                    self.note_bare_variant(e.span, n);
+                }
+                if let Some((enum_name, variant)) = self.variant_target(e.span, callee, None) {
+                    self.expect_payload(&enum_name, &variant, args, None);
+                }
+            }
+            ExprKind::Return(Some(value)) => {
+                if let Some(ret) = self.ret.clone() {
+                    self.expect(value, &ret);
+                }
+            }
+            ExprKind::StructLit { path, fields } => {
+                if let Some(decl) = self.index.structs.get(path.last_ident()) {
+                    for field in fields {
+                        if let Some(formal) = decl.fields.iter().find(|f| f.name == field.name)
+                            && let Some(ty) = ValueType::from_ast(&formal.ty, &BTreeMap::new())
+                        {
+                            self.expect(&field.value, &ty);
+                        }
+                    }
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                if let Some(ty) = self.types.get(&lhs.span).cloned() {
+                    self.expect(rhs, &ty);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn block(&mut self, block: &mut Block) {
@@ -2316,15 +2590,21 @@ impl visit::VisitMut for CallChecker<'_> {
                     pattern, ty, value, ..
                 } => {
                     self.expr(value);
-                    let ty = ty
+                    let annotated = ty
                         .as_ref()
-                        .and_then(|t| ValueType::from_ast(t, &BTreeMap::new()))
-                        .or_else(|| self.types.get(&value.span).cloned());
+                        .and_then(|t| ValueType::from_ast(t, &BTreeMap::new()));
+                    if let Some(t) = &annotated {
+                        self.expect(value, t);
+                    }
+                    let ty = annotated.or_else(|| self.types.get(&value.span).cloned());
                     self.bind(pattern, ty.as_ref());
                 }
                 StmtKind::Assign { target, value, .. } => {
                     self.expr(target);
                     self.expr(value);
+                    if let Some(t) = self.types.get(&target.span).cloned() {
+                        self.expect(value, &t);
+                    }
                 }
                 StmtKind::Pool { name, value } => {
                     self.expr(value);
@@ -2388,6 +2668,18 @@ fn resolve_calls<'a>(
                 locals.insert(name.clone(), None);
             }
         }
+        let ret = f
+            .sig
+            .ret_type
+            .as_ref()
+            .and_then(|t| match (&t.kind, receiver) {
+                (TypeKind::Named { path, args, .. }, Some(recv))
+                    if args.is_empty() && path.last_ident() == "Self" =>
+                {
+                    ValueType::from_ast(recv, &BTreeMap::new())
+                }
+                _ => ValueType::from_ast(t, &BTreeMap::new()),
+            });
         let mut checker = CallChecker {
             generics: &f.sig.generics,
             thread_library: files[file_idx].bundled_std
@@ -2398,6 +2690,8 @@ fn resolve_calls<'a>(
             locals,
             types: Default::default(),
             unit_calls: Default::default(),
+            ret,
+            pending_variants: Vec::new(),
             resolved_calls: &mut resolved_calls,
             diagnostics,
         };
@@ -2405,6 +2699,10 @@ fn resolve_calls<'a>(
             checker.expr(&mut c.expr);
         }
         checker.block(&mut f.body);
+        if let (Some(ret), Some(tail)) = (checker.ret.clone(), &f.body.tail) {
+            checker.expect(tail, &ret);
+        }
+        checker.report_ambiguous_variants();
     };
     for (file_idx, file) in checked.iter_mut().enumerate() {
         for item in &mut file.items {

@@ -53,3 +53,53 @@ fn a_spec_impl_receiverless_function_called_by_type_reaches_its_own_body() {
                  impl T {\n    pub fn new() -> i64 {\n        2\n    }\n}\n";
     assert_eq!(run(items, "S::new() * 10 + T::new()"), 12);
 }
+
+const SHARED_VARIANTS: &str = "enum DemoMsg {\n    Add(i64),\n    Reset,\n}\n\n\
+                               enum TodoMsg {\n    Toggle(i64),\n    Add,\n    Reset,\n}\n\n\
+                               fn pick(m: DemoMsg) -> i64 {\n    match m {\n        Add(n) => n,\n        Reset => 100,\n    }\n}\n";
+
+/// `TodoMsg` is indexed last, so a bare-name table would build `TodoMsg::Add` (tag 1, no
+/// payload). The parameter type names `DemoMsg`, which is the enum the variant must come from.
+#[test]
+fn shared_variant_name_lowers_by_expected_type() {
+    assert_eq!(run(SHARED_VARIANTS, "pick(Add(5))"), 5);
+    assert_eq!(run(SHARED_VARIANTS, "pick(Reset)"), 100);
+    assert_eq!(
+        run(SHARED_VARIANTS, "let m: DemoMsg = Add(7)\n    pick(m)"),
+        7
+    );
+    let src = format!("{TYPES}{SHARED_VARIANTS}\nfn main() -> i64 {{\n    pick(Add(5))\n}}\n");
+    let file = parse_source(&src).unwrap();
+    let mir = lower_to_mir("entry", &[file], &BTreeMap::new()).unwrap();
+    let main = mir.functions.iter().find(|f| f.name == "main").unwrap();
+    let dump = format!("{main:?}");
+    // `DemoMsg::Add` is tag 0 with a one-word payload; `TodoMsg::Add` would be tag 1.
+    let tag = "StoreI64 { base: \"en_Add_0\", idx: ConstI64(0), val: ConstI64(0),";
+    let payload = "StoreI64 { base: \"en_Add_0\", idx: ConstI64(1), val: ConstI64(5),";
+    assert!(dump.contains(tag) && dump.contains(payload), "{dump}");
+}
+
+/// With no expected type, two candidates is an internal error: `trout check` reports E0180
+/// first, so lowering never guesses.
+#[test]
+fn ambiguous_variant_without_expected_type_is_an_internal_error() {
+    let src =
+        format!("{TYPES}{SHARED_VARIANTS}\nfn main() -> i64 {{\n    let m = Add(5)\n    0\n}}\n");
+    let file = parse_source(&src).unwrap();
+    let e = lower_to_mir("entry", &[file], &BTreeMap::new()).unwrap_err();
+    assert!(format!("{e}").contains("ambiguous variant `Add`"), "{e}");
+}
+
+/// A program whose variant names are unique lowers to the same MIR as before shared
+/// variant names were resolved by expected type (dump made at 93e7beb).
+#[test]
+fn no_duplicate_variants_mir_unchanged() {
+    let src = include_str!("fixtures/unique_variants.tr");
+    let file = parse_source(src).unwrap();
+    let mir = lower_to_mir("entry", &[file], &BTreeMap::new()).unwrap();
+    assert_eq!(
+        format!("{mir:#?}\n"),
+        include_str!("fixtures/unique_variants.mir.txt")
+    );
+    assert_eq!(run_mir_main(&mir, 50_000).unwrap().ret_i64, 31);
+}

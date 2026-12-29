@@ -1,0 +1,19 @@
+use todo
+
+enum DemoMsg {
+    Add(i64),
+    Reset,
+}
+
+fn main() ! IO {
+    let t = todo::TodoMsg::Toggle(7)
+    match t {
+        Toggle(x) => println(x),
+        Add => println(1),
+    }
+    let d = DemoMsg::Add(3)
+    match d {
+        Add(n) => println(n),
+        Reset => println(0),
+    }
+}

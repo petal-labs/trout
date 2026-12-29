@@ -1,0 +1,16 @@
+pub struct View[Msg] {
+    pub last: Option[Msg],
+    pub count: i64,
+}
+
+pub fn new_view[Msg]() -> View[Msg] {
+    View { last: None, count: 0 }
+}
+
+impl[Msg] View[Msg] {
+    pub fn button(mut self, msg: Msg) -> i64 {
+        self.last = Some(msg)
+        self.count = self.count + 1
+        self.count
+    }
+}

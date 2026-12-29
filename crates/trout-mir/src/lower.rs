@@ -336,7 +336,9 @@ struct WorkspaceIndex {
     /// Bare-name and partial-path resolution, shared with the checker and the verifier.
     names: CallableNames,
     methods: BTreeMap<(String, String), String>,
-    variant_to_enum: BTreeMap<String, String>,
+    /// Every enum that declares each variant name. A bare variant resolves from the expected
+    /// type when several enums share the name; `trout check` reports the rest as E0180.
+    variant_to_enum: BTreeMap<String, Vec<String>>,
     mono_queue: VecDeque<MonoInstanceKey>,
     mono_seen: BTreeSet<String>,
     /// Tags of function-value specializations, interned by structural key so a forwarded
@@ -352,6 +354,43 @@ struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
+    fn add_variant(&mut self, variant: &str, enum_name: &str) {
+        let enums = self.variant_to_enum.entry(variant.to_owned()).or_default();
+        if !enums.iter().any(|e| e == enum_name) {
+            enums.push(enum_name.to_owned());
+        }
+    }
+
+    /// The enum a bare variant name builds: the expected enum when it declares the variant,
+    /// else the only enum that does. `None` when no enum declares it. Several candidates with
+    /// no deciding expected type never reach lowering: `trout check` reports them as E0180.
+    fn variant_enum(
+        &self,
+        variant: &str,
+        expected: Option<&ResolvedTy>,
+    ) -> Result<Option<String>, LowerError> {
+        let builtin = match variant {
+            "Some" | "None" => Some("Option"),
+            "Ok" | "Err" => Some("Result"),
+            _ => None,
+        };
+        let declared = self.variant_to_enum.get(variant).map(Vec::as_slice);
+        let mut candidates: Vec<&str> = builtin.into_iter().collect();
+        candidates.extend(declared.unwrap_or_default().iter().map(String::as_str));
+        if let Some(ResolvedTy::Enum { name, .. }) = expected
+            && candidates.contains(&name.as_str())
+        {
+            return Ok(Some(name.clone()));
+        }
+        match candidates.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some((*only).to_owned())),
+            _ => Err(err(format!(
+                "ambiguous variant `{variant}` reached MIR; trout check should have reported E0180"
+            ))),
+        }
+    }
+
     fn new(
         files: &[SourceFile],
         proven_symbols: &BTreeMap<String, bool>,
@@ -389,7 +428,7 @@ impl WorkspaceIndex {
                     }
                     TopItemKind::Enum(e) => {
                         for v in &e.variants {
-                            idx.variant_to_enum.insert(v.name.clone(), e.name.clone());
+                            idx.add_variant(&v.name, &e.name);
                         }
                         idx.enums.insert(e.name.clone(), e.clone());
                     }
@@ -423,7 +462,7 @@ impl WorkspaceIndex {
                                 }
                                 SpecMemberKind::Enum(e) => {
                                     for v in &e.variants {
-                                        idx.variant_to_enum.insert(v.name.clone(), e.name.clone());
+                                        idx.add_variant(&v.name, &e.name);
                                     }
                                     idx.enums.insert(e.name.clone(), e.clone());
                                 }
@@ -2291,14 +2330,18 @@ impl<'a> FnLowerer<'a> {
                 if let Some(b) = self.vars.get(name).cloned() {
                     return Ok(self.read_var(&b));
                 }
-                if name == "None" {
-                    return self.construct_variant("Option", "None", &[], expected);
+                // `Some`, `Ok` and `Err` take a payload, so bare they name a variant only
+                // when a declared enum has a variant of that name.
+                let payload_builtin = matches!(name.as_str(), "Some" | "Ok" | "Err")
+                    && !self.index.variant_to_enum.contains_key(name);
+                if name != "PoolFull"
+                    && !payload_builtin
+                    && let Some(ename) = self.index.variant_enum(name, expected)?
+                {
+                    return self.construct_variant(&ename, name, &[], expected);
                 }
                 if name == "PoolFull" {
                     return self.construct_variant("PoolFull", "PoolFull", &[], expected);
-                }
-                if let Some(ename) = self.index.variant_to_enum.get(name).cloned() {
-                    return self.construct_variant(&ename, name, &[], expected);
                 }
                 if let Some((cty, cexpr)) = self.index.consts.get(name).cloned() {
                     let rty = self.index.resolve_type(&cty, &self.subst)?;
@@ -5036,18 +5079,10 @@ impl<'a> FnLowerer<'a> {
 
         // 2. Enum variant constructors (`Some`, `Ok`, `Err`, `Enum::Variant(...)`, bare `Variant(...)`)
         match &callee.kind {
-            ExprKind::Ident(n) if n == "Some" => {
-                return self.construct_variant("Option", "Some", args, expected);
-            }
-            ExprKind::Ident(n) if n == "Ok" => {
-                return self.construct_variant("Result", "Ok", args, expected);
-            }
-            ExprKind::Ident(n) if n == "Err" => {
-                return self.construct_variant("Result", "Err", args, expected);
-            }
-            ExprKind::Ident(n) if self.index.variant_to_enum.contains_key(n) => {
-                let ename = self.index.variant_to_enum[n].clone();
-                return self.construct_variant(&ename, n, args, expected);
+            ExprKind::Ident(n) => {
+                if let Some(ename) = self.index.variant_enum(n, expected)? {
+                    return self.construct_variant(&ename, n, args, expected);
+                }
             }
             ExprKind::Path(p) if p.segments.len() >= 2 => {
                 let ename = &p.segments[p.segments.len() - 2].name;

@@ -2,6 +2,7 @@
 
 ## Unreleased (v0.3.0-dev)
 
+- Enum variants with the same name in different enums now resolve by qualifier (`Enum::Variant`, `module::Enum::Variant`) or by the expected type. A bare ambiguous use is reported by `trout check` as `E0180`; previously MIR silently picked one enum. (#214)
 - `trout check` reports arithmetic or bitwise operators on unit operands (`E0181`) and expression statements that only negate a value (`E0182`). (#211)
 - A line starting with `-` now always begins a new expression instead of continuing the previous line as a subtraction, so `x`, newline, `-n` is a statement followed by `-n`, and a block ending in `while ... { }` then `-1` returns `-1`. Operators such as `+`, `*` and `.` still continue the previous line. (#211)
 - `trout fmt` keeps the `;` on a block's final expression statement, so formatting no longer turns it into the block's value. (#162)
