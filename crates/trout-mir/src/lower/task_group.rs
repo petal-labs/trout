@@ -2917,6 +2917,66 @@ fn main() -> i64 ! Async {
     }
 
     #[test]
+    fn mir_interpreter_lifts_f32_f64_bool_pool_across_yield() {
+        let src = r#"
+use std::clock
+use std::task
+
+struct MixCtx {
+    scale: f64,
+    bump: f32,
+}
+
+fn yielding_worker(ctx: MixCtx, x: i64) -> Result[i64, i64] ! Async, Clock {
+    pool local_p = StackPool::fixed(512)
+    let mut scratch = match Bytes::try_alloc(mut local_p, 8, 0) {
+        Ok(b) => b,
+        Err(_) => return Err(99),
+    }
+    let a: f64 = (x as f64) * ctx.scale
+    let b: f32 = (x as f32) + ctx.bump
+    let flag: bool = x > 0
+    clock::sleep_ns(1).await
+    if flag && scratch.len == 8 {
+        Ok((a as i64) + (b as i64))
+    } else {
+        Err(1)
+    }
+}
+
+fn main() -> i64 ! Async, Clock {
+    let mut tasks = TaskPool::fixed(2)
+    pool frames = StackPool::fixed(65536)
+    let ctx = MixCtx { scale: 2.0, bump: 1.0 }
+    async scope(mut tasks) |s| {
+        let mut g = match s.group_with(mut frames, 2, ctx, yielding_worker) {
+            Ok(gr) => gr,
+            Err(_) => return -1,
+        }
+        let _ = g.try_spawn(3)
+        let _ = g.try_spawn(5)
+        let mut total: i64 = 0
+        let mut done: bool = false
+        while !done {
+            match g.next().await {
+                Ok(Some(v)) => { total += v },
+                Ok(None) => { done = true },
+                Err(_) => return -2,
+            }
+        }
+        let _ = g.drain().await
+        total
+    }
+}
+"#;
+        let ast = parse_source(src).expect("parse");
+        let mir = lower_to_mir("tg_yield_unit", &[ast], &BTreeMap::new()).expect("lower");
+        let out = run_mir_main(&mir, 2_000_000).expect("interp");
+        // x=3: 6 + 4 = 10; x=5: 10 + 6 = 16 -> 26
+        assert_eq!(out.ret_i64, 26);
+    }
+
+    #[test]
     fn stmt_uses_defs_tracks_operands_across_mir_variants() {
         let mut uses = BTreeSet::new();
         let mut defs = BTreeSet::new();

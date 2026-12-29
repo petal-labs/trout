@@ -787,4 +787,55 @@ fn main() -> i64 ! Async {
             );
         }
     }
+
+    #[test]
+    fn pure_enum_variant_next_not_charged_task_group_async() {
+        let src = r#"
+use std::task
+
+struct Iter {
+    n: i64,
+}
+
+impl Iter {
+    fn next(mut self) -> Option[i64] {
+        if self.n > 0 {
+            self.n -= 1
+            Some(self.n)
+        } else {
+            None
+        }
+    }
+}
+
+struct Wrapper {
+    count: i64,
+}
+
+impl Wrapper {
+    fn iter(self) -> Iter {
+        Iter { n: self.count }
+    }
+}
+
+enum Event {
+    Start(Wrapper),
+    End,
+}
+
+fn consume(ev: Event) -> i64 {
+    match ev {
+        Start(w) => {
+            let mut it = w.iter()
+            match it.next() {
+                Some(v) => v,
+                None => 0,
+            }
+        },
+        End => 0,
+    }
+}
+"#;
+        assert_eq!(check_src(src), Ok(()));
+    }
 }

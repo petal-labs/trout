@@ -1789,13 +1789,40 @@ impl CallChecker<'_> {
                 }
             }
             Pattern::Variant { path, args, .. } => {
-                let inner = ty.and_then(|t| match (t.name.as_str(), path.last_ident()) {
-                    ("Option", "Some") | ("Result", "Ok") => t.args.first(),
-                    ("Result", "Err") => t.args.get(1),
-                    _ => None,
-                });
+                let vname = path.last_ident();
+                if let Some(t) = ty {
+                    if let Some(inner) = match (t.name.as_str(), vname) {
+                        ("Option", "Some") | ("Result", "Ok") => t.args.first(),
+                        ("Result", "Err") => t.args.get(1),
+                        _ => None,
+                    } {
+                        for p in args {
+                            self.bind(p, Some(inner));
+                        }
+                        return;
+                    }
+                    if let Some(e) = self.index.enums.get(&t.name)
+                        && let Some(v) = e.variants.iter().find(|v| v.name == vname)
+                    {
+                        let bindings: BTreeMap<String, ValueType> = e
+                            .generics
+                            .iter()
+                            .filter(|g| !g.is_effect)
+                            .map(|g| g.name.clone())
+                            .zip(t.args.iter().cloned())
+                            .collect();
+                        for (i, p) in args.iter().enumerate() {
+                            let fty = v
+                                .fields
+                                .get(i)
+                                .and_then(|ft| ValueType::from_ast(ft, &bindings));
+                            self.bind(p, fty.as_ref());
+                        }
+                        return;
+                    }
+                }
                 for p in args {
-                    self.bind(p, inner);
+                    self.bind(p, None);
                 }
             }
             _ => {}
